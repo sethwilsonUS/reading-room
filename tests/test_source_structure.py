@@ -9,7 +9,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from book_library import service
+from book_library import block_records, service
 from book_library.extract import extract_file
 from test_service import seed, annotate
 
@@ -73,7 +73,7 @@ def test_flattened_anthology_sections_survive_sync_and_curation(tmp_path, monkey
     assert [s['title'] for s in book['sections']] == ['Front matter'] + [h[2] for h in HEADINGS]
     nature = next(s for s in book['sections'] if s['title'] == 'Nature')
     with lib._db() as db:
-        blocks = [json.loads(r[0]) for r in db.execute('SELECT data FROM blocks ORDER BY ordinal')]
+        blocks = block_records.blocks_for_work(db, work_id)
         attribution = db.execute('SELECT attribution FROM passages WHERE section_id=?', (nature['id'],)).fetchone()[0]
     assert attribution.startswith('Contributor unverified; edited by ')
     source = extract_file(path)['blocks']

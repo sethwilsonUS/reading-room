@@ -238,3 +238,376 @@ def test_create_memory_blocks_populates_standard_schema_readable_by_accessor():
         assert [b['file_id'] for b in loaded] == ['f1', '']
         assert [b['text'] for b in loaded] == ['Alpha', 'Beta']
         assert [b['locator']['page'] for b in loaded] == ['5', '6']
+
+
+def test_block_writer_round_trips_normalized_blocks_and_deduplicates_storage():
+    with _make_db() as db:
+        writer = block_records.BlockWriter('work_1')
+        file_one_path = '/synthetic/series/vol1/part1.epub'
+        file_two_path = '/synthetic/series/vol1/part2.epub'
+        writer.register_file('file_1', file_one_path, ['Synthetic warning one'])
+        writer.register_file('file_2', file_two_path, [])
+
+        records = [
+            {
+                'id': 'b1',
+                'ordinal': 0,
+                'global_ordinal': 1,
+                'file_id': 'file_1',
+                'kind': 'heading',
+                'level': 1,
+                'source_kind': 'heading',
+                'source_level': 1,
+                'text': 'Chapter 1: Harbor Bells',
+                'search_text': 'Chapter 1: Harbor Bells',
+                'heading_path': ['Chapter 1: Harbor Bells'],
+                'source_heading_path': ['Chapter 1: Harbor Bells'],
+                'locator': {'member': 'EPUB/ch1.xhtml', 'element_ordinal': 1, 'element_id': 'h1'},
+                'path': file_one_path,
+                'location': 'part1.epub · EPUB/ch1.xhtml · block 1',
+                'attribution': 'Hannah Lindqvist',
+                'text_type': 'unknown',
+                'is_boilerplate': False,
+                'note_refs': [],
+                'image_refs': [],
+                'extraction_warnings': ['Synthetic warning one'],
+            },
+            {
+                'id': 'b2',
+                'ordinal': 1,
+                'global_ordinal': 2,
+                'file_id': 'file_1',
+                'kind': 'paragraph',
+                'source_kind': 'paragraph',
+                'source_level': None,
+                'text': 'Coastal bells sounded across the winter fog.',
+                'search_text': 'Coastal bells sounded across the winter fog.',
+                'heading_path': ['Chapter 1: Harbor Bells'],
+                'source_heading_path': ['Chapter 1: Harbor Bells'],
+                'locator': {'member': 'EPUB/ch1.xhtml', 'element_ordinal': 2, 'page': '12'},
+                'path': file_one_path,
+                'location': 'part1.epub · EPUB/ch1.xhtml · page 12',
+                'attribution': 'Hannah Lindqvist',
+                'text_type': 'unknown',
+                'is_boilerplate': False,
+                'note_refs': [{'id': 'fn1', 'label': '1'}],
+                'image_refs': [],
+                'extraction_warnings': ['Synthetic warning one'],
+                # Colliding compact keys must be escaped without clobbering internal fields.
+                'k': 'custom-k-value',
+                'hp': 'custom-hp-value',
+            },
+            {
+                'id': 'b3',
+                'ordinal': 2,
+                'global_ordinal': 3,
+                'file_id': 'file_1',
+                'kind': 'pagebreak',
+                'source_kind': 'pagebreak',
+                'source_level': None,
+                'text': '13',
+                'search_text': '13',
+                'heading_path': ['Chapter 1: Harbor Bells'],
+                'source_heading_path': ['Chapter 1: Harbor Bells'],
+                'locator': {'member': 'EPUB/ch1.xhtml', 'element_ordinal': 3, 'page': '13'},
+                'path': file_one_path,
+                'location': 'part1.epub · EPUB/ch1.xhtml · page 13',
+                'attribution': 'Hannah Lindqvist',
+                'text_type': 'unknown',
+                'printed_page': True,
+                'is_boilerplate': False,
+                'note_refs': [],
+                'image_refs': [],
+                'extraction_warnings': ['Synthetic warning one'],
+            },
+            {
+                'id': 'b4',
+                'ordinal': 3,
+                'global_ordinal': 4,
+                'file_id': 'file_1',
+                'kind': 'image',
+                'source_kind': 'image',
+                'source_level': None,
+                'text': '',
+                'search_text': '',
+                'heading_path': ['Chapter 1: Harbor Bells'],
+                'source_heading_path': ['Chapter 1: Harbor Bells'],
+                'locator': {'member': 'EPUB/ch1.xhtml', 'element_ordinal': 4, 'page': '13'},
+                'path': file_one_path,
+                'location': 'part1.epub · EPUB/ch1.xhtml · page 13',
+                'attribution': 'Hannah Lindqvist',
+                'is_boilerplate': False,
+                'note_refs': [],
+                'image_refs': ['EPUB/fig1.png'],
+                'extraction_warnings': ['Synthetic warning one'],
+            },
+            {
+                'id': 'b5',
+                'ordinal': 0,
+                'global_ordinal': 5,
+                'file_id': 'file_2',
+                'kind': 'note',
+                'source_kind': 'paragraph',
+                'source_level': None,
+                'text': 'Note 1: Measured from the northern pier.',
+                'search_text': 'Note 1: Measured from the northern pier.',
+                'heading_path': ['Chapter 1: Harbor Bells'],
+                'source_heading_path': ['Notes'],
+                'locator': {'element_ordinal': 1},  # no member in locator
+                'path': file_two_path,
+                'location': 'custom explicit location label',
+                'attribution': 'Hannah Lindqvist',
+                'text_type': 'unknown',
+                'is_boilerplate': False,
+                'note_refs': [],
+                'image_refs': [],
+            },
+            {
+                'id': 'b6',
+                'ordinal': 1,
+                'global_ordinal': 6,
+                'file_id': 'file_2',
+                'kind': 'paragraph',
+                'text': 'Minimal block lacking optional structure metadata.',
+                'locator': {'member': 'EPUB/ch2.xhtml'},
+                'path': file_two_path,
+                'location': 'part2.epub · EPUB/ch2.xhtml · block 2',
+                'heading_path': [],
+                'is_boilerplate': True,
+                'note_refs': [],
+                'image_refs': [],
+                'text_type': None,
+            },
+        ]
+
+        for rec in records:
+            writer.add_block(
+                rec['id'],
+                'sec_1' if rec['id'] != 'b6' else 'sec_2',
+                rec['global_ordinal'],
+                rec['file_id'],
+                rec['text'],
+                dict(rec),
+            )
+        # Apply passage/segment update through BlockWriter before flushing.
+        writer.update_block(
+            'b2',
+            {
+                'attribution': 'Nora Vance',
+                'attribution_scope': 'segment',
+                'text_type': 'commentary',
+                'segment_id': 'b2',
+                'passage_id': 'p_1',
+            },
+        )
+        records[1].update(
+            attribution='Nora Vance',
+            attribution_scope='segment',
+            text_type='commentary',
+            segment_id='b2',
+            passage_id='p_1',
+        )
+        writer.flush(db)
+        # Double flush is a safe no-op.
+        writer.flush(db)
+
+        db.execute('INSERT INTO unit_blocks VALUES(?,?,?,?)', ('u1', 'b5', 5, 'note'))
+        db.execute('INSERT INTO unit_blocks VALUES(?,?,?,?)', ('u1', 'b2', 2, 'body'))
+
+        # Verify normalized reference tables store each shared fact once.
+        assert db.execute('SELECT count(*) FROM block_files').fetchone()[0] == 2
+        assert db.execute('SELECT count(*) FROM block_sections').fetchone()[0] == 2
+        assert db.execute('SELECT count(*) FROM block_heading_paths').fetchone()[0] == 2
+        assert db.execute('SELECT count(*) FROM block_members').fetchone()[0] == 2
+
+        # Verify raw blocks.data does not duplicate text, search_text, path, or standard headings/locations.
+        raw_by_id = {
+            row['id']: json.loads(row['data'])
+            for row in db.execute('SELECT id, data FROM blocks')
+        }
+        for bid, payload in raw_by_id.items():
+            assert payload['_v'] == block_records.NORMALIZED_BLOCK_VERSION
+            for forbidden in ('text', 'search_text', 'id', 'file_id', 'global_ordinal', 'path', 'heading_path'):
+                assert forbidden not in payload, f'{forbidden} leaked into {bid}'
+            if bid != 'b5':
+                assert 'location' not in payload
+        assert raw_by_id['b5']['location'] == 'custom explicit location label'
+        assert 'k' not in raw_by_id['b2']  # default paragraph kind omitted; colliding 'k' escaped in _x
+        assert raw_by_id['b2']['_x'] == {'k': 'custom-k-value', 'hp': 'custom-hp-value'}
+
+        # Verify lossless round-trip through every accessor path.
+        loaded_work = block_records.blocks_for_work(db, 'work_1')
+        assert len(loaded_work) == len(records)
+        for expected, actual in zip(records, loaded_work, strict=True):
+            expected_copy = {k: v for k, v in expected.items() if k != 'search_text'}
+            expected_copy['work_id'] = 'work_1'
+            expected_copy['section_id'] = 'sec_1' if expected['id'] != 'b6' else 'sec_2'
+            assert actual == expected_copy
+
+        assert block_records.blocks_in_range(db, 'work_1', 2, 3) == loaded_work[1:3]
+        assert block_records.blocks_for_section(db, 'sec_2') == [loaded_work[5]]
+        assert block_records.blocks_for_file(db, 'file_2') == loaded_work[4:6]
+        assert block_records.blocks_matching_text(db, 'work_1', ['winter fog']) == [loaded_work[1]]
+
+        unit_blocks = block_records.blocks_for_unit(db, 'u1')
+        assert [(b['id'], b['role']) for b in unit_blocks] == [('b2', 'body'), ('b5', 'note')]
+        assert unit_blocks[1]['source_heading_path'] == ['Notes']
+        assert unit_blocks[1]['heading_path'] == ['Chapter 1: Harbor Bells']
+
+        # decode_block_row with db=... reconstructs normalized rows too.
+        raw_row = db.execute('SELECT * FROM blocks WHERE id=?', ('b2',)).fetchone()
+        assert block_records.decode_block_row(raw_row, db=db) == loaded_work[1]
+
+        # Lazy BlockTextView understands compact normalized kind encoding (including escaped _x.kind).
+        views = list(block_records.iter_block_text_views_in_range(db, 'work_1', 1, 3))
+        assert [(v.id, v.kind) for v in views] == [
+            ('b1', 'heading'),
+            ('b2', 'paragraph'),
+            ('b3', 'pagebreak'),
+        ]
+        assert block_records.BlockTextView('bx', 'x', json.dumps({'_v': 1, '_x': {'kind': None}})).kind == ''
+        assert block_records.BlockTextView('by', 'y', json.dumps({'_v': 1, '_x': {'kind': 7}})).kind == '7'
+        with pytest.raises(ValueError, match='extra payload'):
+            _ = block_records.BlockTextView('bz', 'z', json.dumps({'_v': 1, '_x': ['bad']})).kind
+
+
+def test_normalized_decode_rejects_malformed_payloads_and_missing_lookups():
+    with _make_db() as db:
+        writer = block_records.BlockWriter('work_1')
+        writer.register_file('file_1', '/synthetic/book.epub', [])
+        writer.add_block(
+            'b1',
+            'sec_1',
+            1,
+            'file_1',
+            'Valid paragraph.',
+            {
+                'ordinal': 0,
+                'kind': 'paragraph',
+                'heading_path': ['Chapter 1'],
+                'source_heading_path': ['Chapter 1'],
+                'source_kind': 'paragraph',
+                'source_level': None,
+                'locator': {'member': 'ch1.xhtml'},
+                'path': '/synthetic/book.epub',
+                'location': 'book.epub · ch1.xhtml · block 1',
+                'attribution': 'Author',
+                'text_type': 'unknown',
+                'is_boilerplate': False,
+                'note_refs': [],
+                'image_refs': [],
+            },
+        )
+        with pytest.raises(KeyError, match='Unknown block ID'):
+            writer.update_block('missing', {'text_type': 'prose'})
+        writer.flush(db)
+
+        raw_row = db.execute('SELECT * FROM blocks WHERE id=?', ('b1',)).fetchone()
+        # Decoding a normalized row without a database connection must fail explicitly.
+        with pytest.raises(ValueError, match='require a database connection'):
+            block_records.decode_block_row(raw_row)
+
+        # Unsupported or boolean _v values must fail on both decode and BlockTextView.
+        for bad_version in (0, 2, True, '1', None):
+            bad_payload = json.dumps({'_v': bad_version, 'o': 0})
+            with pytest.raises(ValueError, match='Unsupported normalized block record version'):
+                block_records.decode_block_row(
+                    {
+                        'id': 'bx',
+                        'work_id': 'work_1',
+                        'section_id': 'sec_1',
+                        'ordinal': 1,
+                        'file_id': 'file_1',
+                        'text': 'x',
+                        'data': bad_payload,
+                    },
+                    db=db,
+                )
+            with pytest.raises(ValueError, match='Unsupported normalized block record version'):
+                _ = block_records.BlockTextView('bx', 'x', bad_payload).kind
+
+        # Invalid field types inside a _v=1 payload must be rejected at the boundary.
+        bad_payloads = [
+            {'_v': 1, 'o': True},
+            {'_v': 1, 'o': '0'},
+            {'_v': 1, 'o': 0, 'k': 42},
+            {'_v': 1, 'o': 0, 'hp': -1},
+            {'_v': 1, 'o': 0, 'hp': True},
+            {'_v': 1, 'o': 0, 'shp': -2},
+            {'_v': 1, 'o': 0, 'm': 0},
+            {'_v': 1, 'o': 0, 'm': False},
+            {'_v': 1, 'o': 0, 'l': ['not-an-object']},
+            {'_v': 1, 'o': 0, '_x': ['not-an-object']},
+            {'_v': 1, 'o': 0, 'path': 123},
+        ]
+        for bad in bad_payloads:
+            with pytest.raises(ValueError):
+                block_records.decode_block_row(
+                    {
+                        'id': 'bx',
+                        'work_id': 'work_1',
+                        'section_id': 'sec_1',
+                        'ordinal': 1,
+                        'file_id': 'file_1',
+                        'text': 'x',
+                        'data': json.dumps(bad),
+                    },
+                    db=db,
+                )
+
+        # Missing referenced lookup rows fail clearly on both lazy and preloaded paths.
+        db.execute('DELETE FROM block_heading_paths')
+        with pytest.raises(ValueError, match='Missing normalized heading path'):
+            block_records.blocks_in_range(db, 'work_1', 1, 1)
+        with pytest.raises(ValueError, match='Missing normalized heading path'):
+            block_records.blocks_for_work(db, 'work_1')
+
+        # Corrupt lookup JSON fails clearly.
+        db.execute('INSERT INTO block_heading_paths VALUES(?,?,?)', ('work_1', 1, 'not-json'))
+        with pytest.raises(ValueError, match='not valid JSON'):
+            block_records.blocks_in_range(db, 'work_1', 1, 1)
+
+        # Missing lookup tables altogether on a normalized row fails cleanly.
+        db.execute('DROP TABLE block_files')
+        with pytest.raises(ValueError, match='missing or unreadable'):
+            block_records.blocks_in_range(db, 'work_1', 1, 1)
+        with pytest.raises(ValueError, match='missing or unreadable'):
+            block_records.blocks_for_work(db, 'work_1')
+
+
+def test_mixed_normalized_and_legacy_rows_coexist_in_same_database():
+    with _make_db() as db:
+        writer = block_records.BlockWriter('work_1')
+        writer.register_file('file_1', '/synthetic/book.epub', [])
+        writer.add_block(
+            'b1',
+            'sec_1',
+            1,
+            'file_1',
+            'Normalized paragraph.',
+            {
+                'ordinal': 0,
+                'kind': 'paragraph',
+                'heading_path': ['Chapter 1'],
+                'source_heading_path': ['Chapter 1'],
+                'source_kind': 'paragraph',
+                'source_level': None,
+                'locator': {'member': 'ch1.xhtml', 'page': '10'},
+                'path': '/synthetic/book.epub',
+                'location': 'book.epub · ch1.xhtml · page 10',
+                'attribution': 'Author',
+                'text_type': 'unknown',
+                'is_boilerplate': False,
+                'note_refs': [],
+                'image_refs': [],
+            },
+        )
+        writer.flush(db)
+        # Insert a full legacy-style block row directly into the same database.
+        _insert_block(db, bid='b2', work_id='work_1', section_id='sec_1', global_ordinal=2, file_id='file_1', text='Legacy row.')
+
+        loaded = block_records.blocks_for_work(db, 'work_1')
+        assert [(b['id'], b['text'], b['location']) for b in loaded] == [
+            ('b1', 'Normalized paragraph.', 'book.epub · ch1.xhtml · page 10'),
+            ('b2', 'Legacy row.', 'book.epub · ch1.xhtml · page 12'),
+        ]

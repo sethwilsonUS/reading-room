@@ -9,7 +9,7 @@ from .install_defaults import default_library_root
 FACETS = {'subjects','disciplines','themes','motifs','questions','forms','people','places','works','artworks','biblical_references','periods','cultures','traditions','media','approaches'}
 STOP = set('a an the of for to in on with and or is are was were how what which who why when does do can about from by into as that this me find show passages passage book books discuss discussion'.split())
 EXTRACT_VERSION = '2'
-INDEX_VERSION = '6'  # Source-backed outlines, reading units, and preserved excerpt extents.
+INDEX_VERSION = '7'  # Normalized single-fact block storage.
 
 
 def norm(text):
@@ -56,12 +56,9 @@ def excerpt_near(text,needles,limit=700):
 
 
 def location(block, file):
-    loc=block.get('locator',{}); parts=[Path(file['path']).name]
-    if loc.get('member'): parts.append(loc['member'])
-    if loc.get('page'): parts.append('page '+str(loc['page']))
-    elif block.get('page'): parts.append('page '+str(block['page']))
-    else: parts.append('block '+str(block.get('ordinal',0)+1))
-    return ' · '.join(parts)
+    return block_records.format_block_location(
+        file['path'], block.get('locator'), block.get('ordinal', 0), block.get('page')
+    )
 
 
 class Library:
@@ -346,7 +343,9 @@ class Library:
                     self._index_work(db,w,files,edits)
                     db.execute('INSERT INTO works VALUES(?,?,?,?)',(workid,w['title'],w['author'],compact(w)))
                 db.execute("INSERT INTO passage_fts(passage_fts) VALUES('rebuild')")
-                db.execute('INSERT INTO metadata VALUES(?,?)',('generation',gen)); db.commit()
+                db.execute('INSERT INTO metadata VALUES(?,?)',('generation',gen))
+                db.execute('INSERT INTO metadata VALUES(?,?)',('block_format',block_records.BLOCK_FORMAT))
+                db.commit()
                 db.execute('PRAGMA optimize'); db.close()
                 atomic_json(self.state/'section-identities.json',self._section_registry)
                 atomic_json(self.state/'current.json',{'generation':gen,'database':dbfile.name,'built_at':now(),'curation_hash':curation_hash,'source_signature':source_signature,'extract_version':EXTRACT_VERSION,'index_version':INDEX_VERSION,'structure_version':ANALYZER_VERSION})
@@ -418,6 +417,7 @@ class Library:
 
     def _index_work(self,db,w,files,edits):
         workid=w['id']; ordinal=0; section_no=0; passage_no=0; section=None; buffer=[]; occurrences=collections.Counter()
+        block_writer=block_records.BlockWriter(workid)
         # Feasting prints contributors at the end of each essay and gathers
         # several essays' notes afterward. Analyze the ordered work, including
         # split-file seams, before assigning section and note ownership.
@@ -508,15 +508,17 @@ class Library:
                 info['limitations'].append('This passage contains separately credited portions. Use its component citations for the portion quoted.')
                 for segment in segments:
                     for block in segment['blocks']:
-                        block.update(attribution=segment['attribution'],attribution_scope='segment',text_type=segment['text_type'],segment_id=segment['segment_id'],passage_id=pid)
-                        db.execute('UPDATE blocks SET data=? WHERE id=?',(compact(block),block['id']))
+                        updates={'attribution':segment['attribution'],'attribution_scope':'segment','text_type':segment['text_type'],'segment_id':segment['segment_id'],'passage_id':pid}
+                        block.update(updates)
+                        block_writer.update_block(block['id'],updates)
             if not segments:
                 if credit:info['attribution_scope']='passage'
                 for block in buffer:
-                    block['text_type']=info['text_type']
+                    updates={'text_type':info['text_type']}
                     if credit:
-                        block['attribution']=attribution;block['attribution_scope']='passage';block['text_type']=info['text_type']
-                    db.execute('UPDATE blocks SET data=? WHERE id=?',(compact(block),block['id']))
+                        updates.update(attribution=attribution,attribution_scope='passage')
+                    block.update(updates)
+                    block_writer.update_block(block['id'],updates)
             if (pid,'notes') in edits:info['notes']=edits[(pid,'notes')]['value']
             boiler=int(all(b.get('is_boilerplate') or not b['text'].strip() for b in buffer))
             db.execute('INSERT INTO passages VALUES(?,?,?,?,?,?,?,?,?,?,?)',(pid,workid,section['id'],passage_no,buffer[0]['global_ordinal'],buffer[-1]['global_ordinal'],text,section['title'],str(attribution),boiler,compact(info)))
@@ -535,6 +537,7 @@ class Library:
                 with gzip.open(self.state/'extractions'/f['cache'],'rt',encoding='utf-8') as inp:
                     extraction=json.load(inp)
             f['extraction_warnings']=extraction.get('warnings',[]);f['block_count']=len(extraction['blocks']);f['illustration_count']=len(extraction.get('images',[]))
+            block_writer.register_file(f['id'],f['path'],f['extraction_warnings'])
             source_blocks=extraction['blocks']; heading_evidence={}; evidence_counts=collections.Counter()
             if not any(b['text'].strip() and not b.get('is_boilerplate') for b in source_blocks):
                 flush();continuity_gap=True
@@ -586,7 +589,7 @@ class Library:
                 ordinal+=1; bid=stable('block',f['id'],f['sha256'],b['ordinal'])
                 rec={**b,'id':bid,'file_id':f['id'],'path':f['path'],'location':location(b,f),'global_ordinal':ordinal,'attribution':b.get('attribution') or section['attribution']}
                 if extraction.get('warnings'): rec['extraction_warnings']=extraction['warnings']
-                db.execute('INSERT INTO blocks VALUES(?,?,?,?,?,?,?)',(bid,workid,section['id'],ordinal,f['id'],b['text'],compact(rec)))
+                block_writer.add_block(bid,section['id'],ordinal,f['id'],b['text'],rec)
                 if not b['text'].strip():
                     if note:section=normal_section
                     continue
@@ -595,6 +598,7 @@ class Library:
                 if sum(len(x['text']) for x in buffer)>=1800 or b['kind'] in ('table','note'): flush()
                 if note:section=normal_section
         flush()
+        block_writer.flush(db)
         index_work_structure(db,w,files,structure_report)
 
     def _facets(self,db,target,work,profile,event):

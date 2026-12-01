@@ -4,6 +4,7 @@ import sqlite3
 
 import pytest
 
+from book_library import block_records
 from book_library.unit_citations import (create_selection, selection, cite_selection,
                                          cite_unit, record_target_usage)
 from book_library.storage import jsonl, open_sqlite
@@ -26,13 +27,14 @@ def install_unit(lib, work_id, section_ids, unit_id='unit_test'):
         db.execute('INSERT OR REPLACE INTO reading_units VALUES(?,?,?,?,?,?)',
                    (unit_id, work_id, section_ids[0], root['title'], 0, json.dumps(data)))
         db.execute('DELETE FROM unit_blocks WHERE unit_id=?', (unit_id,))
-        placeholders = ','.join('?' for _ in section_ids)
-        rows = db.execute(f'SELECT id,ordinal,data FROM blocks WHERE section_id IN ({placeholders}) ORDER BY ordinal', section_ids).fetchall()
-        for row in rows:
-            block = json.loads(row['data'])
+        blocks = sorted(
+            (block for sid in section_ids for block in block_records.blocks_for_section(db, sid)),
+            key=lambda b: b['global_ordinal'],
+        )
+        for block in blocks:
             db.execute('INSERT INTO unit_blocks VALUES(?,?,?,?)',
-                       (unit_id, row['id'], row['ordinal'], 'note' if block['kind'] == 'note' else 'body'))
-    return unit_id, [block for row in rows if (block := json.loads(row['data']))['text'].strip()
+                       (unit_id, block['id'], block['global_ordinal'], 'note' if block['kind'] == 'note' else 'body'))
+    return unit_id, [block for block in blocks if block['text'].strip()
                      and block['kind'] != 'pagebreak' and not block.get('is_boilerplate')]
 
 
