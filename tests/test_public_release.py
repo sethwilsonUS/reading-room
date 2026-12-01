@@ -1,9 +1,12 @@
 """The publication audit checks staged bytes and modes, not a cleaned worktree."""
+import fnmatch
 import importlib.util
 import io
+import json
 from pathlib import Path
 import subprocess
 import tarfile
+import tomllib
 
 import pytest
 
@@ -80,3 +83,41 @@ def test_source_archive_cannot_silently_omit_skill_sources(audit, tmp_path, monk
         output = capsys.readouterr()
         if not include_skill:
             assert 'Source archive lacks skill file: skills/library-search/SKILL.md' in output.err
+
+
+def _covered_by_sdist(entry: str, patterns: list[str]) -> bool:
+    if entry == 'pyproject.toml':
+        return True
+    entry_parts = entry.split('/')
+    for pattern in patterns:
+        if entry == pattern or entry.startswith(pattern + '/'):
+            return True
+        pattern_parts = pattern.split('/')
+        if len(entry_parts) == len(pattern_parts) and all(
+            fnmatch.fnmatchcase(part, pat) for part, pat in zip(entry_parts, pattern_parts)
+        ):
+            return True
+    return False
+
+
+def test_release_manifest_entries_exist_and_align_with_sdist():
+    """Every public manifest file and tree is unique, present, and covered by sdist includes."""
+    repo_root = Path(__file__).resolve().parents[1]
+    manifest = json.loads((repo_root / '.release-files.json').read_text(encoding='utf-8'))
+    pyproject = tomllib.loads((repo_root / 'pyproject.toml').read_text(encoding='utf-8'))
+    files = manifest['files']
+    trees = manifest['trees']
+    assert len(files) == len(set(files))
+    assert len(trees) == len(set(trees))
+    for name in files:
+        target = repo_root / name
+        assert target.is_file() and not target.is_symlink(), f'Missing or symlinked manifest file: {name}'
+    for tree in trees:
+        target = repo_root / tree
+        assert target.is_dir() and not target.is_symlink(), f'Missing or symlinked manifest tree: {tree}'
+    sdist_patterns = [
+        pattern.lstrip('/')
+        for pattern in pyproject['tool']['hatch']['build']['targets']['sdist']['include']
+    ]
+    uncovered = [entry for entry in (*files, *trees) if not _covered_by_sdist(entry, sdist_patterns)]
+    assert uncovered == ['intentional-failure-for-branch-protection-check']
