@@ -181,4 +181,33 @@ describe('source text and durable coordinates', () => {
     range.setEnd(sourceText.lastChild!, 5);
     expect(sourceRanges(range, root)).toEqual([{ block_id: 'b1', start: 11, end: 20 }]);
   });
+
+  it('activates passage structured tables even when the backend supplies both block text and table_rows', () => {
+    const { container } = render(
+      <MemoryRouter>
+        <SourceBlocks
+          blocks={[
+            {
+              id: 't1',
+              kind: 'table',
+              location: 'Page 8',
+              text: 'Term\tMeaning\nLogos\tWord',
+              table_rows: [
+                [
+                  { text: 'Term', is_header: true },
+                  { text: 'Meaning', is_header: true },
+                ],
+                [{ text: 'Logos' }, { text: 'Word' }],
+              ],
+            },
+          ]}
+          activeSentence={{ blockId: 't1', start: 0, end: 22 }}
+          activeBlockId="t1"
+        />
+      </MemoryRouter>,
+    );
+    const tableRegion = container.querySelector('.source-table-region')!;
+    expect(tableRegion).toHaveClass('read-aloud-sentence-table');
+    expect(tableRegion).toHaveAttribute('data-read-aloud-active', 'true');
+  });
 });

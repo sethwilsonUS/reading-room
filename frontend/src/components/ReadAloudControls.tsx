@@ -184,6 +184,7 @@ export function useReadAloud({
   const utteranceTokenRef = useRef<number>(0);
   const statusRef = useRef<ReadAloudStatus>(status);
   const activeIndexRef = useRef<number | null>(activeIndex);
+  const includeNotesOverrideRef = useRef<boolean>(includeNotesOverride);
   const pausedViaCancelRef = useRef<boolean>(false);
   const activeUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
   const queueRef = useRef<ReadAloudQueue>(queue);
@@ -201,6 +202,9 @@ export function useReadAloud({
   useEffect(() => {
     activeIndexRef.current = activeIndex;
   }, [activeIndex]);
+  useEffect(() => {
+    includeNotesOverrideRef.current = includeNotesOverride;
+  }, [includeNotesOverride]);
   useEffect(() => {
     queueRef.current = queue;
   }, [queue]);
@@ -276,6 +280,7 @@ export function useReadAloud({
     activeIndexRef.current = null;
     setStatus(nextStatus);
     setActiveIndex(null);
+    includeNotesOverrideRef.current = false;
     setIncludeNotesOverride(false);
     setAnnouncement('');
   }, [readingKey]);
@@ -290,16 +295,48 @@ export function useReadAloud({
     };
     const handleStorage = (event: StorageEvent) => {
       if (event.key !== null && event.key !== READ_ALOUD_STORAGE_KEY) return;
+      const previousVoiceURI = preferencesRef.current.voiceURI;
       const loaded = loadReadAloudPreferences();
       preferencesRef.current = loaded.preferences;
       setPreferences(loaded.preferences);
       setPreferencesSaved(loaded.saved);
-      const currentVoice = activeUtteranceRef.current?.voice;
+      if (loaded.preferences.includeNotes) {
+        includeNotesOverrideRef.current = false;
+        setIncludeNotesOverride(false);
+        queueRef.current = fullQueueRef.current;
+      } else if (!includeNotesOverrideRef.current) {
+        queueRef.current = bodyOnlyQueueRef.current;
+      }
+      const isPlayingOrPaused = statusRef.current === 'playing' || statusRef.current === 'paused';
+      const activeVoice = activeUtteranceRef.current?.voice;
+      const savedVoice = previousVoiceURI
+        ? readBrowserVoices().find((voice) => voice.voiceURI === previousVoiceURI)
+        : undefined;
+      const usingCloudVoice = Boolean(
+        (activeVoice && activeVoice.localService !== true) ||
+        (savedVoice && savedVoice.localService !== true),
+      );
+      if (!loaded.preferences.allowCloudVoices && isPlayingOrPaused && usingCloudVoice) {
+        utteranceTokenRef.current += 1;
+        cancelBrowserSpeech();
+        activeUtteranceRef.current = null;
+        pausedViaCancelRef.current = false;
+        statusRef.current = 'idle';
+        activeIndexRef.current = null;
+        setStatus('idle');
+        setActiveIndex(null);
+        setAnnouncement('');
+        return;
+      }
+      const currentSentence =
+        activeIndexRef.current !== null
+          ? fullQueueRef.current.sentences[activeIndexRef.current]
+          : null;
       if (
-        !loaded.preferences.allowCloudVoices &&
-        (statusRef.current === 'playing' || statusRef.current === 'paused') &&
-        currentVoice &&
-        currentVoice.localService !== true
+        !loaded.preferences.includeNotes &&
+        !includeNotesOverrideRef.current &&
+        isPlayingOrPaused &&
+        currentSentence?.blockRole === 'note'
       ) {
         utteranceTokenRef.current += 1;
         cancelBrowserSpeech();
@@ -310,7 +347,9 @@ export function useReadAloud({
         setStatus('idle');
         setActiveIndex(null);
         setAnnouncement('');
-      } else if (statusRef.current === 'idle') {
+        return;
+      }
+      if (statusRef.current === 'idle') {
         setAnnouncement('');
       }
     };
@@ -323,16 +362,23 @@ export function useReadAloud({
     };
   }, []);
 
-  // Scroll the active sentence near vertical centre, respecting prefers-reduced-motion live.
+  // Scroll the active sentence near vertical centre on explicit navigation/advancement (not on pause),
+  // respecting prefers-reduced-motion live.
   useEffect(() => {
-    if (activeIndex === null || (status !== 'playing' && status !== 'paused')) return;
+    if (scrollTick === 0) return;
+    if (
+      activeIndexRef.current === null ||
+      (statusRef.current !== 'playing' && statusRef.current !== 'paused')
+    ) {
+      return;
+    }
     const root = containerRef.current;
     if (!root) return;
     const target = root.querySelector<HTMLElement>('[data-read-aloud-active="true"]');
     if (!target || typeof target.scrollIntoView !== 'function') return;
     const behavior: ScrollBehavior = prefersReducedMotion() ? 'auto' : 'smooth';
     target.scrollIntoView({ block: 'center', inline: 'nearest', behavior });
-  }, [activeIndex, containerRef, scrollTick, status]);
+  }, [containerRef, scrollTick]);
 
   const speakIndex = useCallback(
     (
@@ -507,6 +553,7 @@ export function useReadAloud({
     const baseQueue = preferencesRef.current.includeNotes
       ? fullQueueRef.current
       : bodyOnlyQueueRef.current;
+    includeNotesOverrideRef.current = false;
     setIncludeNotesOverride(false);
     queueRef.current = baseQueue;
     if (!baseQueue.sentences.length) {
@@ -525,6 +572,7 @@ export function useReadAloud({
       if (!preferencesRef.current.includeNotes) {
         const bodyStart = bodyOnlyQueueRef.current.blockStartIndex.get(blockId);
         if (bodyStart !== undefined) {
+          includeNotesOverrideRef.current = false;
           setIncludeNotesOverride(false);
           queueRef.current = bodyOnlyQueueRef.current;
           const target = bodyOnlyQueueRef.current.sentences[bodyStart];
@@ -538,6 +586,7 @@ export function useReadAloud({
         // switches this playback session to the note-inclusive queue starting at that note.
         const noteStart = fullQueueRef.current.blockStartIndex.get(blockId);
         if (noteStart !== undefined) {
+          includeNotesOverrideRef.current = true;
           setIncludeNotesOverride(true);
           queueRef.current = fullQueueRef.current;
           const target = fullQueueRef.current.sentences[noteStart];
@@ -566,6 +615,8 @@ export function useReadAloud({
     if (!hasSpeechSynthesis()) return;
     const index = activeIndexRef.current;
     const total = queueRef.current.sentences.length;
+    // Update statusRef before calling pause() so any synchronous onend sees the paused state.
+    statusRef.current = 'paused';
     let pausedNatively = false;
     if (typeof window.speechSynthesis.pause === 'function') {
       try {
@@ -581,7 +632,6 @@ export function useReadAloud({
       activeUtteranceRef.current = null;
       pausedViaCancelRef.current = true;
     }
-    statusRef.current = 'paused';
     setStatus('paused');
     setAnnouncement(`Read-aloud paused at sentence ${index + 1} of ${total}.`);
   }, []);
@@ -596,13 +646,19 @@ export function useReadAloud({
       window.speechSynthesis.paused &&
       typeof window.speechSynthesis.resume === 'function'
     ) {
+      const tokenBeforeResume = utteranceTokenRef.current;
+      // Update statusRef before calling resume() so any synchronous onend advances cleanly.
+      statusRef.current = 'playing';
       try {
         window.speechSynthesis.resume();
-        statusRef.current = 'playing';
-        setStatus('playing');
-        setAnnouncement(`Read-aloud resumed at sentence ${index + 1} of ${total}.`);
+        if (utteranceTokenRef.current === tokenBeforeResume && statusRef.current === 'playing') {
+          setStatus('playing');
+          setScrollTick((tick) => tick + 1);
+          setAnnouncement(`Read-aloud resumed at sentence ${index + 1} of ${total}.`);
+        }
         return;
       } catch {
+        statusRef.current = 'paused';
         /* Fall through to re-speaking the active sentence cleanly. */
       }
     }
@@ -631,6 +687,7 @@ export function useReadAloud({
     cancelBrowserSpeech();
     activeUtteranceRef.current = null;
     pausedViaCancelRef.current = false;
+    includeNotesOverrideRef.current = false;
     setIncludeNotesOverride(false);
     const nextStatus: ReadAloudStatus = hasSpeechSynthesis() ? 'idle' : 'unsupported';
     statusRef.current = nextStatus;
@@ -820,6 +877,11 @@ export function useReadAloud({
       const currentVoice = preferencesRef.current.voiceURI
         ? list.find((voice) => voice.voiceURI === preferencesRef.current.voiceURI)
         : undefined;
+      const activeVoice = activeUtteranceRef.current?.voice;
+      const isCloudVoiceActive = Boolean(
+        (activeVoice && activeVoice.localService !== true) ||
+        (currentVoice && currentVoice.localService !== true),
+      );
       const resetVoiceURI =
         !allowed && currentVoice && currentVoice.localService !== true
           ? ''
@@ -836,19 +898,13 @@ export function useReadAloud({
         : `Cloud voices disabled. Using local system voices only.${suffix}`;
       if (
         !allowed &&
-        currentVoice &&
-        currentVoice.localService !== true &&
+        isCloudVoiceActive &&
         statusRef.current === 'playing' &&
         activeIndexRef.current !== null
       ) {
         speakIndex(activeIndexRef.current, { prefsOverride: next, customAnnouncement: message });
       } else {
-        if (
-          !allowed &&
-          currentVoice &&
-          currentVoice.localService !== true &&
-          statusRef.current === 'paused'
-        ) {
+        if (!allowed && isCloudVoiceActive && statusRef.current === 'paused') {
           utteranceTokenRef.current += 1;
           cancelBrowserSpeech();
           activeUtteranceRef.current = null;
@@ -864,6 +920,7 @@ export function useReadAloud({
     (include: boolean) => {
       const next: ReadAloudPreferences = { ...preferencesRef.current, includeNotes: include };
       const saved = commitPreferences(next);
+      includeNotesOverrideRef.current = false;
       setIncludeNotesOverride(false);
       queueRef.current = include ? fullQueueRef.current : bodyOnlyQueueRef.current;
       const suffix = saved ? '' : ' Applies to this session only.';
@@ -1055,7 +1112,7 @@ export function ReadAloudControls({ controller }: { controller: ReadAloudControl
             ref={primaryButtonRef}
             type="button"
             className="read-aloud-primary"
-            aria-pressed={isPlaying}
+            data-playing={isPlaying ? 'true' : undefined}
             aria-disabled={!speechSupported || !hasContent}
             onClick={togglePlayPause}
           >

@@ -232,8 +232,7 @@ function SourceBlock({
       </div>
     );
   const unitId = encode(unit?.id);
-  const isTableFallbackActive =
-    Boolean(activeSentence?.isTableFallback) && activeSentence?.blockId === blockKey;
+  const isTableActive = Boolean(activeSentence && activeSentence.blockId === blockKey);
   const canReadFromBlock = Boolean(onReadFromBlock && readTriggerLabel);
 
   return (
@@ -274,7 +273,7 @@ function SourceBlock({
         </div>
       )}
       {!unit && array(block.table_rows).length > 0 ? (
-        <SourceTable block={block} active={isTableFallbackActive} />
+        <SourceTable block={block} active={isTableActive} />
       ) : ['heading', 'title'].includes(kind) ? (
         heading
       ) : unit && kind === 'table' ? (

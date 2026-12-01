@@ -75,6 +75,28 @@ describe('sentence segmentation', () => {
     for (const span of spans) {
       expect(chars.slice(span.charStart, span.charEnd).join('')).toBe(span.text);
     }
+
+    // Even when a segmenter splits right before a combining mark, adjacent spans never overlap or duplicate it.
+    const OriginalSegmenter = Intl.Segmenter;
+    class SplitBeforeMarkSegmenter {
+      segment(input: string) {
+        const markIndex = input.indexOf('\u0301');
+        return [
+          { segment: input.slice(0, markIndex), index: 0, input },
+          { segment: input.slice(markIndex), index: markIndex, input },
+        ];
+      }
+    }
+    vi.stubGlobal('Intl', { ...Intl, Segmenter: SplitBeforeMarkSegmenter });
+    try {
+      const tricky = 'First.\u0301 Second.';
+      const result = segmentTextIntoSentences(tricky);
+      expect(result.map((s) => s.text)).toEqual(['First.\u0301', 'Second.']);
+      expect(result[1].utf16Start).toBeGreaterThanOrEqual(result[0].utf16End);
+      expect(result[1].charStart).toBeGreaterThanOrEqual(result[0].charEnd);
+    } finally {
+      vi.stubGlobal('Intl', { ...Intl, Segmenter: OriginalSegmenter });
+    }
   });
 
   it('handles fallback segmentation cleanly and ignores whitespace-only text', () => {

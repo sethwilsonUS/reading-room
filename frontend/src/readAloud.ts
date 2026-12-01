@@ -323,13 +323,16 @@ export function segmentTextIntoSentences(value: string, lang = 'en'): SentenceSp
   const cpMap = buildUtf16ToCodepointMap(value);
   const raw = rawSentenceBoundaries(value, lang);
   const spans: SentenceSpan[] = [];
+  let prevEnd = 0;
   for (const segment of raw) {
-    let start = segment.start;
-    let end = clampTrailingCombiningMarks(value, segment.end);
+    let start = Math.max(segment.start, prevEnd);
+    let end = clampTrailingCombiningMarks(value, Math.max(segment.end, start));
+    prevEnd = end;
     while (start < end && /\s/.test(value[start])) start += 1;
     while (end > start && /\s/.test(value[end - 1])) end -= 1;
     if (end <= start) continue;
     end = clampTrailingCombiningMarks(value, end);
+    prevEnd = Math.max(prevEnd, end);
     const slice = value.slice(start, end);
     if (!slice.trim()) continue;
     spans.push({

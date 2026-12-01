@@ -2494,7 +2494,7 @@
     }
     .primary-nav a[aria-current],
     button[aria-expanded='true'],
-    .read-aloud-controls button[aria-pressed='true'] {
+    .read-aloud-controls button[data-playing='true'] {
       border-bottom: 2px solid Highlight;
     }
     .read-aloud-controls button[aria-disabled='true'],

@@ -502,4 +502,185 @@ describe('ReadAloudControls and reading-page integration', () => {
       'End of reading unit: A gathering. Next reading unit available: Another chapter.',
     );
   });
+
+  it('highlights and scrolls passage tables that carry both text and table_rows, avoids aria-pressed on the dynamic play/pause button, and does not re-scroll on pause', async () => {
+    const user = userEvent.setup();
+    installMockSpeechSynthesis([LOCAL_SAMANTHA]);
+
+    const { container } = renderReadingPage(
+      '/read/p-table',
+      'read',
+      {
+        context: 1,
+        saved: false,
+        reading: {
+          passage: { id: 'p-table', work_id: 'w1', title: 'Table Source', location: 'Page 4' },
+          work: { id: 'w1', title: 'Table Source' },
+          blocks: [
+            {
+              id: 't1',
+              kind: 'table',
+              selected: true,
+              location: 'Page 4',
+              text: 'Term | Meaning. Logos | Word.',
+              table_rows: [
+                [
+                  { text: 'Term', is_header: true },
+                  { text: 'Meaning', is_header: true },
+                ],
+                [{ text: 'Logos' }, { text: 'Word' }],
+              ],
+            },
+          ],
+        },
+      },
+      <PassagePage />,
+    );
+
+    const playButton = screen.getByRole('button', { name: 'Read aloud' });
+    expect(playButton).not.toHaveAttribute('aria-pressed');
+    await user.click(playButton);
+
+    const pauseButton = screen.getByRole('button', { name: 'Pause' });
+    expect(pauseButton).not.toHaveAttribute('aria-pressed');
+    expect(pauseButton).toHaveAttribute('data-playing', 'true');
+    expect(container.querySelector('.source-table-region')).toHaveAttribute(
+      'data-read-aloud-active',
+      'true',
+    );
+    const scrollsAfterStart = vi.mocked(Element.prototype.scrollIntoView).mock.calls.length;
+    expect(scrollsAfterStart).toBeGreaterThanOrEqual(1);
+
+    // Pausing must NOT yank the viewport back down by calling scrollIntoView again.
+    await user.click(pauseButton);
+    expect(vi.mocked(Element.prototype.scrollIntoView).mock.calls.length).toBe(scrollsAfterStart);
+
+    // Resuming re-centres the active element cleanly.
+    await user.click(screen.getByRole('button', { name: 'Resume' }));
+    expect(vi.mocked(Element.prototype.scrollIntoView).mock.calls.length).toBe(
+      scrollsAfterStart + 1,
+    );
+  });
+
+  it('stops active or paused fallback cloud playback immediately when cloud voices are disabled', async () => {
+    const user = userEvent.setup();
+    const speech = installMockSpeechSynthesis([CLOUD_ARIA]);
+
+    renderReadingPage('/units/u1', 'unit', sampleUnitData(), <UnitPage />);
+    await user.click(screen.getByRole('button', { name: 'Read-aloud options' }));
+    const cloudCheckbox = screen.getByRole('checkbox', { name: /Allow cloud voices/i });
+    await user.click(cloudCheckbox);
+
+    // Keep voice selector on default (""): fallback picks Cloud Aria since zero local voices exist.
+    await user.click(screen.getByRole('button', { name: 'Read aloud' }));
+    expect(speech.spoken).toHaveLength(1);
+    expect(speech.spoken[0].voice?.localService).toBe(false);
+
+    // Unchecking "Allow cloud voices" while playing stops playback immediately (zero new cloud speaks).
+    const cancelsBefore = speech.synth.cancel.mock.calls.length;
+    await user.click(cloudCheckbox);
+    expect(speech.synth.cancel.mock.calls.length).toBeGreaterThan(cancelsBefore);
+    expect(speech.spoken).toHaveLength(1);
+    expect(screen.getByRole('button', { name: 'Read aloud' })).toBeVisible();
+
+    // Same runtime-truth guard when paused on a fallback cloud voice: unchecking cancels paused utterance
+    // so pressing Resume refuses instead of resuming the cloud utterance.
+    await user.click(cloudCheckbox);
+    await user.click(screen.getByRole('button', { name: 'Read aloud' }));
+    expect(speech.spoken).toHaveLength(2);
+    await user.click(screen.getByRole('button', { name: 'Pause' }));
+    await user.click(cloudCheckbox);
+    await user.click(screen.getByRole('button', { name: 'Resume' }));
+    expect(speech.synth.resume).not.toHaveBeenCalled();
+    expect(speech.spoken).toHaveLength(2);
+  });
+
+  it('handles synchronous onend during pause/resume and stops note playback on cross-tab includeNotes change', async () => {
+    const user = userEvent.setup();
+    const speech = installMockSpeechSynthesis([LOCAL_SAMANTHA]);
+
+    renderReadingPage('/units/u1', 'unit', sampleUnitData(), <UnitPage />);
+    const region = screen.getByRole('region', { name: 'Read aloud' });
+    const status = within(region).getByRole('status');
+
+    // Start on sentence 1, and simulate a browser firing onend synchronously inside pause().
+    await user.click(screen.getByRole('button', { name: 'Read aloud' }));
+    expect(speech.spoken).toHaveLength(1);
+    speech.synth.pause.mockImplementationOnce(() => {
+      speech.finishLast();
+    });
+    await user.click(screen.getByRole('button', { name: 'Pause' }));
+    expect(speech.spoken).toHaveLength(1);
+    expect(status).toHaveTextContent('Read-aloud paused at sentence 1 of 6.');
+
+    // Jump to the final sentence (note), pause, then simulate synchronous onend inside resume():
+    // must transition cleanly to unit-ended without being overwritten by "Read-aloud resumed".
+    await user.click(screen.getByRole('button', { name: 'Read from here — source note 1' }));
+    const noteCalls = speech.spoken.length;
+    await user.click(screen.getByRole('button', { name: 'Pause' }));
+    speech.synth.resume.mockImplementationOnce(() => {
+      speech.finishLast();
+    });
+    await user.click(screen.getByRole('button', { name: 'Resume' }));
+    expect(speech.spoken).toHaveLength(noteCalls);
+    expect(status).toHaveTextContent(
+      'End of reading unit: A gathering. Next reading unit available: Another chapter.',
+    );
+
+    // Cross-tab storage event excluding notes while playing inside a note stops playback cleanly.
+    await user.click(screen.getByRole('button', { name: 'Read from here — source note 1' }));
+    const cancelsBeforeStorage = speech.synth.cancel.mock.calls.length;
+    act(() => {
+      localStorage.setItem(
+        READ_ALOUD_STORAGE_KEY,
+        JSON.stringify({ rate: 1, voiceURI: '', allowCloudVoices: false, includeNotes: false }),
+      );
+      window.dispatchEvent(new StorageEvent('storage', { key: READ_ALOUD_STORAGE_KEY }));
+    });
+    expect(speech.synth.cancel.mock.calls.length).toBeGreaterThan(cancelsBeforeStorage);
+    expect(screen.getByRole('button', { name: 'Read aloud' })).toBeVisible();
+  });
+
+  it('fails closed when speechSynthesis.getVoices() is empty and recovers after voiceschanged supplies a local voice', async () => {
+    const user = userEvent.setup();
+    const speech = installMockSpeechSynthesis([]);
+
+    // Unrestricted source with empty voice list refuses speak().
+    const { unmount } = renderReadingPage('/units/u1', 'unit', sampleUnitData(), <UnitPage />);
+    const status = within(screen.getByRole('region', { name: 'Read aloud' })).getByRole('status');
+    await user.click(screen.getByRole('button', { name: 'Read aloud' }));
+    expect(speech.synth.speak).not.toHaveBeenCalled();
+    expect(status).toHaveTextContent('No speech voices are available in this browser yet.');
+    unmount();
+
+    // Local-only source with empty voice list refuses speak(), then recovers cleanly after voiceschanged.
+    renderReadingPage(
+      '/units/u1',
+      'unit',
+      sampleUnitData({
+        work: {
+          id: 'w1',
+          title: 'Licensed Library Resource',
+          ai_processing_permission: { permission: 'local_only', is_local_only: true },
+        },
+      }),
+      <UnitPage />,
+    );
+    const restrictedStatus = within(screen.getByRole('region', { name: 'Read aloud' })).getByRole(
+      'status',
+    );
+    await user.click(screen.getByRole('button', { name: 'Read aloud' }));
+    expect(speech.synth.speak).not.toHaveBeenCalled();
+    expect(restrictedStatus).toHaveTextContent(
+      'No local system voices are available on this device. Cloud voices are disabled for this local-only source.',
+    );
+
+    act(() => {
+      speech.setVoices([LOCAL_SAMANTHA]);
+    });
+    await user.click(screen.getByRole('button', { name: 'Read aloud' }));
+    expect(speech.synth.speak).toHaveBeenCalledTimes(1);
+    expect(speech.spoken[0].voice?.localService).toBe(true);
+    expect(speech.spoken[0].voice?.voiceURI).toBe(LOCAL_SAMANTHA.voiceURI);
+  });
 });
