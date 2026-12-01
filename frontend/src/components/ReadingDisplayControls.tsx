@@ -17,7 +17,8 @@ export function ReadingDisplayControls() {
   const {
     theme,
     display,
-    storageAvailable,
+    themeSaved,
+    displaySaved,
     revision,
     isDefaultDisplay,
     setTheme,
@@ -55,6 +56,14 @@ export function ReadingDisplayControls() {
   const maxScale = SCALE_OPTIONS[SCALE_OPTIONS.length - 1].value;
 
   const announcement = status.revision === revision ? status.message : '';
+  const storageNote =
+    themeSaved && displaySaved
+      ? 'Saved in this browser. Text reflows inside the window without horizontal scrolling.'
+      : !themeSaved && !displaySaved
+        ? 'Browser storage is unavailable; theme and text/layout changes apply only to this session. Text reflows inside the window without horizontal scrolling.'
+        : !themeSaved
+          ? 'Browser storage could not save your theme; theme changes apply only to this session while text and layout settings are saved in this browser. Text reflows inside the window without horizontal scrolling.'
+          : 'Browser storage could not save your text and layout settings; text and layout changes apply only to this session while your theme is saved in this browser. Text reflows inside the window without horizontal scrolling.';
 
   function announce(message: string, group: 'theme' | 'display') {
     const snapshot = getPreferencesState();
@@ -247,11 +256,7 @@ export function ReadingDisplayControls() {
           >
             Reset text and layout
           </button>
-          <p className="hint reader-controls-note">
-            {storageAvailable
-              ? 'Saved in this browser. Text reflows inside the window without horizontal scrolling.'
-              : 'Browser storage is unavailable; display changes apply only to this session. Text reflows inside the window without horizontal scrolling.'}
-          </p>
+          <p className="hint reader-controls-note">{storageNote}</p>
         </div>
       </div>
       <p className="reader-controls-status" role="status" aria-live="polite" aria-atomic="true">

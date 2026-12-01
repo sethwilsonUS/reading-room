@@ -111,7 +111,7 @@ describe('ReadingDisplayControls', () => {
     expect(toggle).toHaveFocus();
   });
 
-  it('reports session-only persistence honestly when browser storage fails and does not mask unsaved groups', async () => {
+  it('describes partial and full storage failures accurately per preference group', async () => {
     const user = userEvent.setup();
     render(<ReadingDisplayControls />);
 
@@ -119,7 +119,7 @@ describe('ReadingDisplayControls', () => {
     expect(screen.getByText(/Saved in this browser\./)).toBeVisible();
 
     const originalSetItem = Storage.prototype.setItem;
-    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
       this: Storage,
       key: string,
       value: string,
@@ -130,6 +130,7 @@ describe('ReadingDisplayControls', () => {
       return originalSetItem.call(this, key, value);
     });
 
+    // Case 1: theme write fails, display remains saved.
     await user.selectOptions(screen.getByLabelText('Theme'), 'dark');
     expect(document.documentElement.dataset.theme).toBe('dark');
     expect(screen.getByRole('status')).toHaveTextContent(
@@ -137,18 +138,56 @@ describe('ReadingDisplayControls', () => {
     );
     expect(
       screen.getByText(
-        /Browser storage is unavailable; display changes apply only to this session\./,
+        /Browser storage could not save your theme; theme changes apply only to this session while text and layout settings are saved in this browser\./,
       ),
     ).toBeVisible();
 
-    // A successful display write must not clear the unsaved-theme warning.
+    // A subsequent saved display write keeps the unsaved-theme warning without claiming display is unsaved.
     await user.selectOptions(screen.getByLabelText('Text size'), '200');
     expect(document.documentElement.dataset.readerScale).toBe('200');
+    expect(screen.getByRole('status')).toHaveTextContent(/^Text size set to 200%\.$/);
     expect(
       screen.getByText(
-        /Browser storage is unavailable; display changes apply only to this session\./,
+        /Browser storage could not save your theme; theme changes apply only to this session while text and layout settings are saved in this browser\./,
       ),
     ).toBeVisible();
+
+    // Case 2: both theme and display writes fail.
+    setItemSpy.mockImplementation(() => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError');
+    });
+    await user.selectOptions(screen.getByLabelText('Font'), 'atkinson');
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Font set to Atkinson Hyperlegible. Applies to this session only.',
+    );
+    expect(
+      screen.getByText(
+        /Browser storage is unavailable; theme and text\/layout changes apply only to this session\./,
+      ),
+    ).toBeVisible();
+
+    // Case 3: theme recovers while display stays unsaved.
+    setItemSpy.mockImplementation(function (this: Storage, key: string, value: string) {
+      if (key === READING_DISPLAY_STORAGE_KEY) {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      return originalSetItem.call(this, key, value);
+    });
+    await user.selectOptions(screen.getByLabelText('Theme'), 'paper');
+    expect(screen.getByRole('status')).toHaveTextContent(/^Theme set to Paper\.$/);
+    expect(
+      screen.getByText(
+        /Browser storage could not save your text and layout settings; text and layout changes apply only to this session while your theme is saved in this browser\./,
+      ),
+    ).toBeVisible();
+
+    // Case 4: display recovers too -> restores all-saved note.
+    setItemSpy.mockRestore();
+    await user.selectOptions(screen.getByLabelText('Line spacing'), 'spacious');
+    expect(screen.getByRole('status')).toHaveTextContent(
+      /^Line spacing set to Spacious \(2\.3\)\.$/,
+    );
+    expect(screen.getByText(/^Saved in this browser\./)).toBeVisible();
   });
 
   it('announces masthead Appearance persistence and session-only fallback honestly', async () => {
