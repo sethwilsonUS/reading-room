@@ -1363,9 +1363,9 @@ class Library:
         from .projects import get_series
         return get_series(self, series_id)
 
-    def create_series(self, *, title, description=''):
+    def create_series(self, *, title, description='', work_record_enabled=False):
         from .projects import create_series
-        return create_series(self, title=title, description=description)
+        return create_series(self, title=title, description=description, work_record_enabled=work_record_enabled)
 
     def update_series(self, series_id, **kwargs):
         from .projects import update_series
@@ -1391,9 +1391,20 @@ class Library:
         from .projects import get_project
         return get_project(self, project_id)
 
-    def create_project(self, *, title, course_id=None, series_id=None, description='', ai_policy=''):
+    def create_project(self, *, title, course_id=None, series_id=None, description='', ai_policy='', work_record_enabled=None):
         from .projects import create_project
-        return create_project(self, title=title, course_id=course_id, series_id=series_id, description=description, ai_policy=ai_policy)
+        from .work_records import initialize_project_work_record
+        created = create_project(
+            self,
+            title=title,
+            course_id=course_id,
+            series_id=series_id,
+            description=description,
+            ai_policy=ai_policy,
+            work_record_enabled=work_record_enabled,
+        )
+        initialize_project_work_record(self, created)
+        return created
 
     def update_project(self, project_id, **kwargs):
         from .projects import update_project
@@ -1410,6 +1421,54 @@ class Library:
     def unarchive_project(self, project_id):
         from .projects import unarchive_project
         return unarchive_project(self, project_id)
+
+    def work_record_store(self):
+        from .work_records import work_record_store
+        return work_record_store(self)
+
+    def project_work_record(self, project_id):
+        from .work_records import get_project_work_record
+        return get_project_work_record(self, project_id)
+
+    def set_project_work_record(self, project_id, *, enabled, producer='reading_room'):
+        from .work_records import set_project_work_record
+        return set_project_work_record(self, project_id, enabled=enabled, producer=producer)
+
+    def record_work_entry(self, project_id, *, actor, entry_type, summary, category=None, details=None, producer='reading_room', attestation='system_recorded', timestamp=None):
+        from .work_records import record_project_entry
+        return record_project_entry(
+            self,
+            project_id,
+            actor=actor,
+            entry_type=entry_type,
+            summary=summary,
+            category=category,
+            details=details,
+            producer=producer,
+            attestation=attestation,
+            timestamp=timestamp,
+        )
+
+    def add_manual_ai_entry(self, project_id, *, event_date, tool, description, actor=None, producer='reading_room', timestamp=None):
+        from .work_records import add_manual_ai_entry
+        return add_manual_ai_entry(
+            self,
+            project_id,
+            event_date=event_date,
+            tool=tool,
+            description=description,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+
+    def verify_work_record(self, project_id):
+        from .work_records import verify_project_work_record
+        return verify_project_work_record(self, project_id)
+
+    def export_work_record(self, project_id, *, fmt='html'):
+        from .work_records import export_project_work_record
+        return export_project_work_record(self, project_id, fmt=fmt)
 
     def usage(self, limit=50, *, project_id=None):
         from .projects import enrich_usage_event, load_store

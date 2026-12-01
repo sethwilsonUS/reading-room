@@ -36,6 +36,7 @@ The library opens in its own window; closing the window stops the server it star
 - An agent-friendly CLI: `library search QUERY --with-context --json` returns the interface's results with surrounding source text and citation drafts.
 - Editable metadata, research focuses, classifications, and separate research-use history.
 - Private Courses (term, pasted syllabus Project AI policy, and required/recommended reading list), Series (recurring work without a syllabus), and Projects referenced by stable identity from research-use history.
+- Tamper-evident, append-only Project work records (on by default for Course projects, toggleable for any Project or Series), with Manual AI entries, hash-chain verification, and screen-reader-friendly HTML and Markdown timeline exports that present the author's own work first.
 - Durable source selections and corrections that survive index rebuilds.
 - Local storage reporting and cache compaction without rebuilding indexes or making paid requests.
 

@@ -28,6 +28,7 @@ library focus show FOCUS_ID --json
 library course list --json
 library series list --json
 library project list --json
+library work-record show PROJECT_ID --json
 library usage --json
 library serve
 ```
@@ -233,6 +234,23 @@ library project list --course COURSE_ID --json
 library project rename PROJECT_ID --title 'Final Ethics Essay' --json
 library project archive PROJECT_ID --json
 ```
+
+## Project work records
+
+Project work records live under private `.library/work-records/` state, are on by default for Course projects, and can be enabled for any Project or Series (`--work-record` / `--no-work-record` on `series` and `project`, or `work-record enable|disable|default`). Entries are append-only, SHA-256 hash-chained, and never deleted automatically.
+
+```sh
+library work-record show PROJECT_ID --json
+library work-record enable PROJECT_ID --json
+library work-record disable PROJECT_ID --json
+library work-record add-manual PROJECT_ID --date 2026-12-01 --tool 'Web assistant' --description 'Reviewed draft structure.' --json
+library work-record add-entry PROJECT_ID --type author_note --category author_work --summary 'Reviewed primary chapter notes.' --json
+library work-record verify PROJECT_ID --json
+library work-record export PROJECT_ID --format html --output /tmp/work-record.html --json
+library work-record export PROJECT_ID --format markdown --json
+```
+
+`verify` exits non-zero and reports exact issues if any entry was altered, removed, inserted, or reordered. Manual AI entries are labelled as attested by the author, not verified by the library. Exports place the process summary of the author's own work before AI assistance, followed by the complete timeline appendix.
 
 ## Usage history
 

@@ -8,11 +8,12 @@ from .local_server import DEFAULT_PORT, server_address
 def parser():
     p=argparse.ArgumentParser(prog='library',description='Local book research: exact sources, explicit connections.')
     p.add_argument('--root',type=Path); sub=p.add_subparsers(dest='command',required=True)
-    from . import correction_cli, onboarding, paid_cli, project_cli
+    from . import correction_cli, onboarding, paid_cli, project_cli, work_record_cli
     onboarding.add_parsers(sub)
     paid_cli.add_parsers(sub)
     correction_cli.add_parser(sub)
     project_cli.add_parsers(sub)
+    work_record_cli.add_parsers(sub)
     sync=sub.add_parser('sync'); sync.add_argument('--path'); sync.add_argument('--rebuild',action='store_true'); sync.add_argument('--exact',action='store_true',help='Update exact index only; leave semantic work pending')
     intake=sub.add_parser('intake',help='Prepare a book using your saved optional AI choices')
     intake.add_argument('action',nargs='?',choices=['add','status','pause','resume','undo','review'],default='add')
@@ -95,6 +96,9 @@ def run(args):
     if args.command in {'course','series','project'}:
         from . import project_cli
         return project_cli.run(lib,args)
+    if args.command=='work-record':
+        from . import work_record_cli
+        return work_record_cli.run(lib,args)
     match args.command:
         case 'sync': return lib.sync(args.path,args.rebuild,semantic=not args.exact)
         case 'intake':
@@ -172,15 +176,18 @@ def run(args):
 
 
 def main():
+    from .work_record import WorkRecordIntegrityError
     args=parser().parse_args()
     from .disk_guard import InsufficientDiskSpace
     try: result=run(args)
     except InsufficientDiskSpace as exc:
         print(json.dumps({'error':str(exc),'code':'insufficient_disk_space','disk':exc.details},ensure_ascii=False) if args.json else 'Error: '+str(exc),file=sys.stderr); return 1
-    except (ValueError,OSError,KeyError) as exc:
+    except (ValueError,OSError,KeyError,WorkRecordIntegrityError) as exc:
         print(json.dumps({'error':str(exc)}) if args.json else 'Error: '+str(exc),file=sys.stderr); return 1
     if result is None: return 0
     if args.json: print(json.dumps(result,ensure_ascii=False,indent=2))
+    elif args.command=='work-record' and args.action=='export' and 'content' in result:
+        sys.stdout.write(result['content'])
     elif args.command=='cite':
         keys={'note':'full_note','short':'short_note','bibliography':'bibliography'}
         if args.format in keys:print(result[keys[args.format]])
@@ -201,6 +208,8 @@ def main():
                 print()
         print('\n'.join(result['warnings']))
     else: print(json.dumps(result,ensure_ascii=False,indent=2))
+    if args.command=='work-record' and args.action=='verify' and not result.get('valid',False):
+        return 1
     return 0
 
 if __name__=='__main__': raise SystemExit(main())

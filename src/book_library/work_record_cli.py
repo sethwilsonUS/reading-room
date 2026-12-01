@@ -1,0 +1,164 @@
+"""CLI commands for Project work records (`library work-record`)."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import tempfile
+from typing import Any
+
+from .work_record import ACTOR_KINDS, Actor, CATEGORIES
+
+MAX_TEXT_FILE_BYTES = 200_000
+
+
+def _read_text_file(path: Path, *, label: str) -> str:
+    if not path.is_file():
+        raise ValueError(f'{label} must be an existing readable file.')
+    if path.stat().st_size > MAX_TEXT_FILE_BYTES:
+        raise ValueError(f'{label} must be at most {MAX_TEXT_FILE_BYTES:,} bytes.')
+    try:
+        return path.read_text(encoding='utf-8')
+    except UnicodeDecodeError:
+        raise ValueError(f'{label} must be UTF-8 text.') from None
+
+
+def _write_export_file(path: Path, content: str) -> int:
+    resolved = path.expanduser()
+    if resolved.exists() and (resolved.is_dir() or resolved.is_symlink()):
+        raise ValueError('Export --output must point to an ordinary file path, not a directory or link.')
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    raw = content.encode('utf-8')
+    fd, temp_name = tempfile.mkstemp(prefix='.' + resolved.name + '.', dir=resolved.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, resolved)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+    return len(raw)
+
+
+def add_parsers(subparsers):
+    wr = subparsers.add_parser(
+        'work-record',
+        help='Inspect, enable, record into, verify, or export a Project work record',
+    )
+    wr.add_argument(
+        'action',
+        choices=['show', 'enable', 'disable', 'default', 'add-manual', 'add-entry', 'verify', 'export'],
+        help='Work-record action to run',
+    )
+    wr.add_argument('project_id', help='Project ID')
+    wr.add_argument('--date', dest='event_date', default=None, help='Date of AI use in YYYY-MM-DD format (add-manual)')
+    wr.add_argument('--tool', default=None, help='AI tool or platform name (add-manual)')
+    wr.add_argument('--description', default=None, help='Description of AI assistance (add-manual)')
+    wr.add_argument('--description-file', type=Path, default=None, help='UTF-8 text file describing AI assistance (add-manual)')
+    wr.add_argument('--type', dest='entry_type', default=None, help='Entry type identifier (add-entry)')
+    wr.add_argument('--summary', default=None, help='Concise entry summary (add-entry)')
+    wr.add_argument('--category', choices=list(CATEGORIES), default=None, help='Entry section category (add-entry)')
+    wr.add_argument('--actor-kind', choices=list(ACTOR_KINDS), default='user', help='Actor attribution kind (add-entry)')
+    wr.add_argument('--actor-name', default=None, help='Actor display name; required when --actor-kind agent')
+    wr.add_argument('--actor-id', default=None, help='Optional stable actor identifier (add-entry)')
+    wr.add_argument('--producer', default='reading_room_cli', help='Producer identifier (add-entry / add-manual)')
+    wr.add_argument('--details', default=None, help='Optional JSON object of structured entry details (add-entry)')
+    wr.add_argument('--details-file', type=Path, default=None, help='Optional JSON file of structured entry details (add-entry)')
+    wr.add_argument('--format', dest='export_format', choices=['html', 'markdown', 'md'], default='html', help='Export format (export)')
+    wr.add_argument('--output', type=Path, default=None, help='Write exported HTML or Markdown to this file path (export)')
+    return wr
+
+
+def run(lib, args) -> dict[str, Any]:
+    action = args.action
+    project_id = args.project_id
+
+    if action == 'show':
+        return lib.project_work_record(project_id)
+    if action == 'enable':
+        return lib.set_project_work_record(project_id, enabled=True, producer=args.producer)
+    if action == 'disable':
+        return lib.set_project_work_record(project_id, enabled=False, producer=args.producer)
+    if action == 'default':
+        return lib.set_project_work_record(project_id, enabled=None, producer=args.producer)
+    if action == 'verify':
+        return lib.verify_work_record(project_id)
+
+    if action == 'add-manual':
+        if args.description is not None and args.description_file is not None:
+            raise ValueError('Use either --description or --description-file, not both.')
+        if args.event_date is None:
+            raise ValueError('Provide --date YYYY-MM-DD for a Manual AI entry.')
+        if args.tool is None:
+            raise ValueError('Provide --tool for a Manual AI entry.')
+        description = (
+            _read_text_file(args.description_file, label='Description file')
+            if args.description_file is not None
+            else args.description
+        )
+        if description is None:
+            raise ValueError('Provide --description or --description-file for a Manual AI entry.')
+        return lib.add_manual_ai_entry(
+            project_id,
+            event_date=args.event_date,
+            tool=args.tool,
+            description=description,
+            producer=args.producer,
+        )
+
+    if action == 'add-entry':
+        if args.details is not None and args.details_file is not None:
+            raise ValueError('Use either --details or --details-file, not both.')
+        if not args.entry_type:
+            raise ValueError('Provide --type when recording a work-record entry.')
+        if not args.summary:
+            raise ValueError('Provide --summary when recording a work-record entry.')
+        if args.actor_kind == 'agent':
+            if not args.actor_name:
+                raise ValueError('Provide --actor-name when recording an agent-attributed entry.')
+            actor = Actor.agent(args.actor_name, actor_id=args.actor_id)
+        else:
+            actor = Actor.user(
+                name=args.actor_name or 'Author',
+                actor_id=args.actor_id or 'author',
+            )
+        details: dict[str, Any] | None = None
+        if args.details_file is not None:
+            raw_details = _read_text_file(args.details_file, label='Details file')
+            try:
+                details = json.loads(raw_details)
+            except ValueError:
+                raise ValueError('Details file must contain valid JSON.') from None
+        elif args.details is not None:
+            try:
+                details = json.loads(args.details)
+            except ValueError:
+                raise ValueError('--details must be a valid JSON object.') from None
+        return lib.record_work_entry(
+            project_id,
+            actor=actor,
+            entry_type=args.entry_type,
+            summary=args.summary,
+            category=args.category,
+            details=details,
+            producer=args.producer,
+        )
+
+    if action == 'export':
+        exported = lib.export_work_record(project_id, fmt=args.export_format)
+        if args.output is not None:
+            written_bytes = _write_export_file(args.output, exported['content'])
+            return {
+                'project_id': exported['project_id'],
+                'project_title': exported['project_title'],
+                'format': exported['format'],
+                'filename': exported['filename'],
+                'output_path': str(args.output),
+                'bytes_written': written_bytes,
+                'verification': exported['verification'],
+            }
+        return exported
+
+    raise ValueError('Unknown work-record action.')
