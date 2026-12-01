@@ -264,6 +264,10 @@ export const router = createBrowserRouter([
       { path: '/projects/:projectId', lazy: projectsPages('ProjectDetailPage') },
       { path: '/history', lazy: admin('HistoryPage') },
       { path: '/status', lazy: admin('StatusPage') },
+      {
+        path: '/evaluation',
+        lazy: async () => ({ Component: (await import('./pages/EvaluationPage')).EvaluationPage }),
+      },
       { path: '/metadata/:targetId', lazy: admin('MetadataPage') },
       { path: '/bibliography/:targetId', lazy: admin('BibliographyPage') },
       { path: '*', element: <NotFound /> },

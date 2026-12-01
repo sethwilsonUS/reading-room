@@ -195,3 +195,13 @@ edition, and scope have been checked.
 **Verification**: A person's explicit confirmation that identified evidence
 supports a particular value, role, edition, and correction scope. Accepting a
 suggestion does not by itself verify it or other fields.
+
+**Golden query set**: A private collection of real research questions and
+checked relevance judgments used to measure retrieval engines consistently. It
+stays inside local library state and never enters public repositories or test
+fixtures.
+
+**Relevance judgment**: A person's explicit decision on whether an indexed
+passage answers a golden-set question, or whether the library has no supporting
+holding. Candidate passages pooled by search engines remain provisional until
+reviewed and approved.

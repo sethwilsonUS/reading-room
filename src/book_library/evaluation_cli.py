@@ -1,0 +1,385 @@
+"""`library eval`: private golden query set, candidate extraction, pilot baseline reference, and retrieval evaluation."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+from typing import Any, Callable
+
+from . import evaluation as ev
+
+ACTIONS = ('status', 'extract', 'list', 'show', 'add', 'judge', 'review', 'baseline', 'run', 'report')
+
+
+def add_parser(subparsers):
+    command = subparsers.add_parser(
+        'eval',
+        help='Manage private golden evaluation queries, judgments, pilot baseline, and retrieval metrics',
+    )
+    command.add_argument('action', choices=ACTIONS, nargs='?', default='status')
+    command.add_argument('target', nargs='?', help='Query ID (show/judge), query text (add), or report ID (report)')
+    command.add_argument('--source', action='append', default=[], type=Path, help='extract: local JSON/JSONL/text file of candidate queries (repeatable)')
+    command.add_argument('--include-pilot', action='store_true', help='extract: include frozen pilot queries read-only as review candidates')
+    command.add_argument('--cached-only-candidates', action='store_true', help='extract: keep only queries with an existing cached semantic vector')
+    command.add_argument('--limit', type=int, default=100, help='extract/list: maximum queries to select or list (default 100)')
+    command.add_argument('--offset', type=int, default=0, help='list: pagination offset')
+    command.add_argument('--candidates', type=int, default=5, help='extract/add/show: local candidate passages per query (default 5)')
+    command.add_argument('--no-populate', action='store_true', help='extract/add: do not populate local candidate passages')
+    command.add_argument('--refresh-candidates', action='store_true', help='show: refresh local candidate passages before displaying')
+    command.add_argument('--status', default=None, choices=['all', *ev.QUERY_STATUSES], help='Filter or set review status')
+    command.add_argument('--query-type', action='append', default=[], choices=list(ev.QUERY_TYPES), help='Filter or set query type')
+    command.add_argument('--relevant', action='append', default=[], help='judge/add: mark passage ID relevant (repeatable)')
+    command.add_argument('--not-relevant', action='append', default=[], help='judge: mark passage ID not relevant (repeatable)')
+    command.add_argument('--clear-relevant', action='append', default=[], help='judge: remove passage ID from relevant set (repeatable)')
+    command.add_argument('--clear-not-relevant', action='append', default=[], help='judge: remove passage ID from not-relevant set (repeatable)')
+    command.add_argument('--relevant-section', action='append', default=[], help='judge/add: mark section ID relevant (repeatable)')
+    command.add_argument('--notes', default=None, help='judge/add: reviewer note (up to 4,000 characters)')
+    command.add_argument('--version', type=int, default=None, help='judge/add: optimistic-lock golden-set version')
+    command.add_argument('--import', dest='import_baseline', action='store_true', help='baseline: import frozen pilot results read-only')
+    command.add_argument('--from-file', type=Path, default=None, help='baseline: explicit path to a pilot evaluation.json file')
+    command.add_argument('--engine', action='append', default=[], help='run: registered engine name to evaluate (repeatable; default exact)')
+    command.add_argument('--k', default='1,3,5,10', help='run: comma-separated top-k cutoffs (default 1,3,5,10)')
+    command.add_argument('--resamples', type=int, default=ev.DEFAULT_BOOTSTRAP_RESAMPLES, help='run/baseline: bootstrap resamples (default 2000)')
+    command.add_argument('--confidence', type=float, default=ev.DEFAULT_CONFIDENCE_LEVEL, help='run/baseline: confidence level (default 0.95)')
+    command.add_argument('--seed', type=int, default=ev.DEFAULT_SEED, help='extract/run/baseline: deterministic random seed')
+    command.add_argument('--allow-paid', action='store_true', help='run: permit paid provider queries when uncached (default: cached-only)')
+    command.add_argument('--strict', action='store_true', help='run: fail immediately if any query is uncached or errors')
+    command.add_argument('--no-save', action='store_true', help='run: return report without writing under .library/evaluation/reports')
+    command.add_argument('--list', dest='list_reports', action='store_true', help='report: list saved private evaluation reports')
+    return command
+
+
+def _parse_ks(raw: str) -> tuple[int, ...]:
+    parts = [part.strip() for part in str(raw).split(',') if part.strip()]
+    if not parts:
+        raise ValueError('Provide at least one positive integer cutoff for --k.')
+    try:
+        values = tuple(int(part) for part in parts)
+    except ValueError:
+        raise ValueError('Top-k cutoffs (--k) must be comma-separated integers, e.g. 1,3,5,10.') from None
+    return values
+
+
+def _parse_indices(spec: str, maximum: int) -> list[int]:
+    indices: list[int] = []
+    for token in spec.replace(',', ' ').split():
+        try:
+            num = int(token)
+        except ValueError:
+            raise ValueError(f'Expected candidate numbers between 1 and {maximum}, got "{token}".') from None
+        if not 1 <= num <= maximum:
+            raise ValueError(f'Candidate number {num} is out of range (1..{maximum}).')
+        if num - 1 not in indices:
+            indices.append(num - 1)
+    return indices
+
+
+def interactive_review(
+    lib,
+    *,
+    status: str = 'pending',
+    query_type: str = '',
+    input_fn: Callable[[str], str] = input,
+    output_fn: Callable[[str], None] = print,
+) -> dict[str, Any]:
+    """Accessible, keyboard-only terminal review flow for spot-checking golden-set judgments.
+
+    Never makes paid provider calls. Saves every decision immediately to the
+    shared `.library/evaluation/golden-set.json` so CLI and web review stay in sync.
+    """
+    listing = ev.list_queries(lib, status=status, query_type=query_type, limit=500)
+    queue_ids = [item['id'] for item in listing['queries']]
+    if not queue_ids:
+        output_fn('No golden-set questions match that filter.')
+        return {'reviewed': 0, 'approved': 0, 'skipped': 0, 'remaining': 0}
+
+    reviewed = approved = skipped = 0
+    pos = 0
+    while 0 <= pos < len(queue_ids):
+        qid = queue_ids[pos]
+        record = ev.get_query(lib, qid)
+        item = record['query']
+        version = record['version']
+        candidates = item['candidates']
+        output_fn('')
+        output_fn(f'Question {pos + 1} of {len(queue_ids)} ({item["id"]})')
+        output_fn(f'Query: {item["query"]}')
+        output_fn(f'Type: {item["query_type"]} | Status: {item["status"]} | Cached embedding: {"yes" if item["has_cached_embedding"] else "no"}')
+        if item['notes']:
+            output_fn(f'Notes: {item["notes"]}')
+        if candidates:
+            output_fn('Candidate passages:')
+            for idx, cand in enumerate(candidates, start=1):
+                pid = cand['passage_id']
+                mark = 'RELEVANT' if pid in item['relevant_passage_ids'] else ('NOT RELEVANT' if pid in item['not_relevant_passage_ids'] else 'UNJUDGED')
+                output_fn(f'  {idx}. [{mark}] {cand["title"]} — {cand["attribution"]} ({cand["heading"]}) [{pid}]')
+                excerpt = ' '.join(cand['excerpt'].split())[:260]
+                if excerpt:
+                    output_fn(f'     {excerpt}')
+        else:
+            output_fn('Candidate passages: none pooled yet. Enter "f" to search locally.')
+        output_fn('Commands: r <nums> (relevant), n <nums> (not relevant), p <passage_id> (add relevant ID), t <type>, m <note>, f (refresh local candidates), a (approve & next), s (skip & next), next, prev, q (quit)')
+
+        while True:
+            try:
+                raw_cmd = input_fn('review> ').strip()
+            except EOFError:
+                raw_cmd = 'q'
+            if not raw_cmd:
+                continue
+            parts = raw_cmd.split(None, 1)
+            verb = parts[0].lower()
+            arg = parts[1].strip() if len(parts) > 1 else ''
+            try:
+                if verb == 'q':
+                    return {'reviewed': reviewed, 'approved': approved, 'skipped': skipped, 'remaining': len(queue_ids) - pos}
+                if verb in ('next', 'j'):
+                    pos += 1
+                    break
+                if verb in ('prev', 'b', 'k'):
+                    pos = max(0, pos - 1)
+                    break
+                if verb == 'f':
+                    refreshed = ev.refresh_query_candidates(lib, qid, expected_version=version)
+                    version = refreshed['version']
+                    output_fn(f'Refreshed {len(refreshed["query"]["candidates"])} local candidate passages.')
+                    break
+                if verb == 'r':
+                    idxs = _parse_indices(arg, len(candidates))
+                    pids = [candidates[i]['passage_id'] for i in idxs]
+                    res = ev.update_judgment(lib, qid, add_relevant=pids, expected_version=version)
+                    version = res['version']
+                    output_fn(f'Marked relevant: {", ".join(pids)}')
+                    break
+                if verb == 'n':
+                    idxs = _parse_indices(arg, len(candidates))
+                    pids = [candidates[i]['passage_id'] for i in idxs]
+                    res = ev.update_judgment(lib, qid, add_not_relevant=pids, expected_version=version)
+                    version = res['version']
+                    output_fn(f'Marked not relevant: {", ".join(pids)}')
+                    break
+                if verb == 'p':
+                    if not arg:
+                        raise ValueError('Provide a passage ID after "p".')
+                    res = ev.update_judgment(lib, qid, add_relevant=[arg], expected_version=version)
+                    version = res['version']
+                    output_fn(f'Added relevant passage: {arg}')
+                    break
+                if verb == 't':
+                    if arg not in ev.QUERY_TYPES:
+                        raise ValueError(f'Choose one of: {", ".join(ev.QUERY_TYPES)}.')
+                    res = ev.update_judgment(lib, qid, query_type=arg, expected_version=version)
+                    version = res['version']
+                    output_fn(f'Query type set to: {arg}')
+                    break
+                if verb == 'm':
+                    res = ev.update_judgment(lib, qid, notes=arg, expected_version=version)
+                    version = res['version']
+                    output_fn('Note saved.')
+                    break
+                if verb == 'a':
+                    ev.update_judgment(lib, qid, status='approved', expected_version=version)
+                    reviewed += 1
+                    approved += 1
+                    output_fn('Approved.')
+                    pos += 1
+                    break
+                if verb == 's':
+                    ev.update_judgment(lib, qid, status='skipped', expected_version=version)
+                    reviewed += 1
+                    skipped += 1
+                    output_fn('Skipped.')
+                    pos += 1
+                    break
+                output_fn('Unknown command. Use r, n, p, t, m, f, a, s, next, prev, or q.')
+            except ValueError as exc:
+                output_fn(f'Error: {exc}')
+
+    return {'reviewed': reviewed, 'approved': approved, 'skipped': skipped, 'remaining': 0}
+
+
+def format_report_text(report: dict[str, Any]) -> str:
+    """Plain-text summary of an evaluation report friendly to terminal reading and screen readers."""
+    lines = [
+        f'Evaluation report {report.get("report_id", "")}',
+        f'Queries: {report.get("query_count", 0)} total ({report.get("answerable_query_count", 0)} answerable, {report.get("no_support_query_count", 0)} no_support)',
+        f'Paid requests made: {report.get("paid_requests_made", 0)}',
+    ]
+    ks = report.get('config', {}).get('ks', list(ev.DEFAULT_KS))
+    for name, engine in report.get('engines', {}).items():
+        overall = engine['overall']
+        mrr = overall['mrr']
+        mrr_str = f"{mrr['mean']:.3f} [{mrr['ci_low']:.3f}, {mrr['ci_high']:.3f}]" if mrr['mean'] is not None else 'n/a'
+        hits = []
+        for k in ks:
+            h = overall['hit_at'].get(str(k), {})
+            if h.get('mean') is not None:
+                hits.append(f"Hit@{k}={h['mean']:.3f} [{h['ci_low']:.3f}, {h['ci_high']:.3f}]")
+        lat = overall.get('latency_ms', {})
+        lat_str = f"median {lat['median']:.1f} ms, p95 {lat['p95']:.1f} ms" if lat.get('median') is not None else 'n/a'
+        lines.append(f'- Engine {name} (evaluated {overall["evaluated_queries"]}/{overall["answerable_queries"]}): MRR={mrr_str}; ' + ', '.join(hits) + f'; latency {lat_str}')
+        for qtype, qmetrics in engine.get('by_query_type', {}).items():
+            qmrr = qmetrics['mrr']
+            qmrr_str = f"{qmrr['mean']:.3f} [{qmrr['ci_low']:.3f}, {qmrr['ci_high']:.3f}]" if qmrr['mean'] is not None else 'n/a'
+            lines.append(f'    {qtype} (n={qmetrics["evaluated_queries"]}): MRR={qmrr_str}')
+    if report.get('comparisons'):
+        lines.append('Paired comparisons:')
+        for comp in report['comparisons']:
+            delta = comp['mrr_delta']
+            delta_str = f"{delta['mean']:+.3f} [{delta['ci_low']:+.3f}, {delta['ci_high']:+.3f}]" if delta['mean'] is not None else 'n/a'
+            lines.append(
+                f'- {comp["candidate_engine"]} vs {comp["reference_engine"]} '
+                f'(n={comp["shared_queries"]}): MRR delta={delta_str} '
+                f'(wins={comp["mrr_wins"]}, losses={comp["mrr_losses"]}, ties={comp["mrr_ties"]})'
+            )
+    baseline = report.get('baseline_reference')
+    if isinstance(baseline, dict) and baseline.get('engines'):
+        lines.append('Frozen pilot baseline reference (12 books, historical reference only):')
+        for name, item in baseline['engines'].items():
+            rep = item.get('reported_metrics', {})
+            mrr_val = rep.get('mrr_at_10')
+            hit5_val = rep.get('known_anchor_hit_at_5')
+            lines.append(
+                f'- pilot {name}: MRR@10={mrr_val:.3f}' if isinstance(mrr_val, (int, float)) else f'- pilot {name}: MRR@10=n/a'
+            )
+            if isinstance(hit5_val, (int, float)):
+                lines[-1] += f', Hit@5={hit5_val:.3f}'
+    for warning in report.get('warnings', []):
+        lines.append(f'Warning: {warning}')
+    return '\n'.join(lines)
+
+
+def run(lib, args) -> Any:
+    action = args.action
+    if action == 'status':
+        return ev.evaluation_status(lib)
+    if action == 'extract':
+        return ev.extract_candidates(
+            lib,
+            sources=args.source or None,
+            include_pilot=args.include_pilot,
+            limit=args.limit,
+            seed=args.seed,
+            populate_candidates=not args.no_populate,
+            candidates_per_query=args.candidates,
+            cached_only_candidates=args.cached_only_candidates,
+        )
+    if action == 'list':
+        qtype = args.query_type[0] if args.query_type else ''
+        if len(args.query_type) > 1:
+            raise ValueError('Pass at most one --query-type when listing queries.')
+        return ev.list_queries(
+            lib,
+            status=args.status or 'all',
+            query_type=qtype,
+            limit=args.limit,
+            offset=args.offset,
+        )
+    if action == 'show':
+        if not args.target:
+            raise ValueError('Provide a query ID from `library eval list`.')
+        if args.refresh_candidates:
+            return ev.refresh_query_candidates(lib, args.target, limit=args.candidates)
+        return ev.get_query(lib, args.target)
+    if action == 'add':
+        if not args.target:
+            raise ValueError('Provide the question text to add to the golden set.')
+        if len(args.query_type) > 1:
+            raise ValueError('Pass at most one --query-type when adding a question.')
+        if args.status == 'all':
+            raise ValueError('Choose pending, approved, or skipped for --status.')
+        return ev.add_query(
+            lib,
+            args.target,
+            query_type=args.query_type[0] if args.query_type else None,
+            relevant_passage_ids=args.relevant or None,
+            relevant_section_ids=args.relevant_section or None,
+            notes=args.notes or '',
+            status=args.status or 'pending',
+            populate_candidates=not args.no_populate,
+            candidates_per_query=args.candidates,
+            expected_version=args.version,
+        )
+    if action == 'judge':
+        if not args.target:
+            raise ValueError('Provide a query ID to judge.')
+        if len(args.query_type) > 1:
+            raise ValueError('Pass at most one --query-type when judging a question.')
+        if args.status == 'all':
+            raise ValueError('Choose pending, approved, or skipped for --status.')
+        return ev.update_judgment(
+            lib,
+            args.target,
+            query_type=args.query_type[0] if args.query_type else None,
+            status=args.status,
+            add_relevant=args.relevant or None,
+            remove_relevant=args.clear_relevant or None,
+            add_not_relevant=args.not_relevant or None,
+            remove_not_relevant=args.clear_not_relevant or None,
+            relevant_section_ids=args.relevant_section if args.relevant_section else None,
+            notes=args.notes,
+            expected_version=args.version,
+        )
+    if action == 'review':
+        if len(args.query_type) > 1:
+            raise ValueError('Pass at most one --query-type when reviewing.')
+        if args.json:
+            raise ValueError('Interactive review does not support --json; use `eval show` and `eval judge --json` for scripted review.')
+        return interactive_review(
+            lib,
+            status=args.status or 'pending',
+            query_type=args.query_type[0] if args.query_type else '',
+        )
+    if action == 'baseline':
+        if args.import_baseline or args.from_file is not None:
+            return ev.import_pilot_baseline(
+                lib,
+                source_path=args.from_file,
+                save=True,
+                ks=_parse_ks(args.k),
+                resamples=args.resamples,
+                confidence_level=args.confidence,
+                seed=args.seed,
+            )
+        baseline = ev.load_pilot_baseline(lib)
+        cache = ev.inspect_query_cache(lib)
+        return {
+            'imported': baseline is not None,
+            'pilot_baseline_available': cache['pilot_baseline_available'],
+            'baseline': baseline,
+        }
+    if action == 'run':
+        if args.status == 'all':
+            statuses = ev.QUERY_STATUSES
+        elif args.status is not None:
+            statuses = (args.status,)
+        else:
+            statuses = ('approved',)
+        report = ev.evaluate_golden_set(
+            lib,
+            engines=args.engine or None,
+            statuses=statuses,
+            query_types=tuple(args.query_type) if args.query_type else None,
+            ks=_parse_ks(args.k),
+            resamples=args.resamples,
+            confidence_level=args.confidence,
+            seed=args.seed,
+            allow_paid=args.allow_paid,
+            strict=args.strict,
+            save=not args.no_save,
+        )
+        if not args.json:
+            print(format_report_text(report), file=sys.stdout)
+            return None
+        return report
+    if action == 'report':
+        if args.list_reports:
+            return {'reports': ev.list_reports(lib, limit=args.limit)}
+        report = ev.load_report(lib, args.target)
+        if report is None:
+            return {'report': None, 'message': 'No private evaluation report has been saved yet.'}
+        if not args.json:
+            print(format_report_text(report), file=sys.stdout)
+            return None
+        return report
+    raise ValueError(f'Unknown eval action: {action}')

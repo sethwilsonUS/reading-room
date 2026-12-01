@@ -1,0 +1,619 @@
+"""Synthetic tests for private golden sets, candidate extraction, pilot baseline reference, and evaluation harness.
+
+All tests use invented sources in tmp_path and fake/local providers only.
+No real library files or paid API calls are ever used.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from book_library import evaluation as ev
+from book_library import evaluation_cli
+from book_library import semantic as provider
+from book_library import semantic_library as sem
+from book_library.cli import main as cli_main, parser, run as cli_run
+from book_library.storage import atomic_json, read_json
+from test_semantic import fake_openai
+from test_semantic_library import REV, Tokenizer, approve
+from test_service import docx, seed
+
+
+@pytest.fixture
+def synthetic_library(tmp_path, monkeypatch):
+    root = tmp_path / 'synthetic-books'
+    book_a = docx(root / 'RiverBook' / 'RiverBook.docx', [
+        ('Heading1', 'Water and memory'),
+        'Copper birds gather beside the river and carry communal memory across seasons.',
+        ('Heading1', 'Matthew 5:3-12'),
+        'In Matthew 5:3-12 the Beatitudes open a quiet horizon of mercy and humility.',
+    ])
+    book_b = docx(root / 'WorkshopBook' / 'WorkshopBook.docx', [
+        ('Heading1', 'Liturgy and attention'),
+        'How does liturgy shape communal memory? Repeated rhythms train quiet attention and shared hope.',
+        ('Heading1', 'Julian of Norwich'),
+        'Julian of Norwich writes that hazelnut creation endures because it is loved and kept.',
+    ])
+    lib = seed(root, [
+        {'title': 'River Voices', 'author': 'A. Example', 'paths': [book_a]},
+        {'title': 'Quiet Rhythms', 'author': 'B. Example', 'paths': [book_b]},
+    ])
+    tokenizer = Tokenizer()
+    model = type('Model', (), {'tokenizer': tokenizer})()
+    monkeypatch.setattr(provider, 'local_model', lambda: model)
+    monkeypatch.setattr(provider, 'local_revision', lambda: REV)
+
+    def embed_local(texts, kind='passage'):
+        vectors = np.zeros((len(texts), 384), dtype=np.float32)
+        for i, text in enumerate(texts):
+            lower = text.lower()
+            if 'copper' in lower or 'river' in lower:
+                vectors[i, 0] = 1.0
+            elif 'matthew' in lower or 'beatitudes' in lower:
+                vectors[i, 1] = 1.0
+            elif 'liturgy' in lower or 'rhythms' in lower:
+                vectors[i, 2] = 1.0
+            elif 'julian' in lower or 'hazelnut' in lower:
+                vectors[i, 3] = 1.0
+            else:
+                vectors[i, 4] = 1.0
+        return vectors
+
+    monkeypatch.setattr(provider, 'embed_local', embed_local)
+    passages = {}
+    with lib._db() as db:
+        for row in db.execute('SELECT id, work_id, section_id, heading, text FROM passages WHERE boilerplate=0'):
+            passages[row['heading']] = dict(row)
+    return lib, passages
+
+
+def _snapshot_tree(folder: Path) -> dict[str, tuple[int, str]]:
+    return {
+        str(p.relative_to(folder)): (p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).hexdigest())
+        for p in sorted(folder.rglob('*'))
+        if p.is_file() and not p.is_symlink()
+    }
+
+
+def _write_synthetic_pilot(lib) -> Path:
+    pilot_dir = lib.state / 'pilot'
+    pilot_dir.mkdir(parents=True, exist_ok=True)
+    queries = [
+        {'id': f'pq_{i}', 'query': f'synthetic pilot question {i}', 'kind': 'direct' if i < 12 else 'connection',
+         'expected_passage_ids': [f'passage_pilot_{i}'], 'expected_section_ids': [f'section_pilot_{i}'], 'work_id': f'work_{i % 12}'}
+        for i in range(22)
+    ] + [
+        {'id': 'pq_ns_1', 'query': 'synthetic unanswerable pilot one', 'kind': 'no_support', 'expected_passage_ids': [], 'expected_section_ids': [], 'work_id': None},
+        {'id': 'pq_ns_2', 'query': 'synthetic unanswerable pilot two', 'kind': 'no_support', 'expected_passage_ids': [], 'expected_section_ids': [], 'work_id': None},
+    ]
+    manifest = {
+        'schema_version': 1,
+        'frozen': True,
+        'created_at': '2026-10-30T12:00:00+00:00',
+        'generation': 'gen_synthetic_pilot',
+        'work_ids': [f'work_{i}' for i in range(12)],
+        'query_count': 24,
+        'judgment_policy': 'Source-grounded known anchors fixed before evaluation.',
+    }
+    details = []
+    # Exact: rank 1 for 14, rank 2 for 4, miss for 4 -> MRR = (14 + 2)/22 = 0.7273 (~0.73)
+    # Local: rank 1 for 10, rank 4 for 5, miss for 7 -> MRR = (10 + 1.25)/22 = 0.5114 (~0.51)
+    # OpenAI: rank 1 for 13, rank 2 for 5, miss for 4 -> MRR = (13 + 2.5)/22 = 0.7045 (~0.70)
+    rank_plans = {
+        'exact': [1] * 14 + [2] * 4 + [None] * 4,
+        'local': [1] * 10 + [4] * 5 + [None] * 7,
+        'openai': [1] * 13 + [2] * 5 + [None] * 4,
+    }
+    for engine, ranks in rank_plans.items():
+        for idx, q in enumerate(queries):
+            if q['kind'] == 'no_support':
+                details.append({'engine': engine, 'query_id': q['id'], 'query': q['query'], 'kind': 'no_support', 'latency_ms': 4.0, 'known_anchor_rank': None, 'results': []})
+            else:
+                details.append({'engine': engine, 'query_id': q['id'], 'query': q['query'], 'kind': q['kind'], 'latency_ms': 5.0 + idx * 0.1, 'known_anchor_rank': ranks[idx], 'results': []})
+    evaluation = {
+        'frozen_manifest_sha256': 'a' * 64,
+        'generation': 'gen_synthetic_pilot',
+        'evaluated_at': '2026-10-30T13:00:00+00:00',
+        'limitations': manifest['judgment_policy'],
+        'metrics': {
+            'exact': {'known_anchor_hit_at_5': 18 / 22, 'known_section_hit_at_5': 19 / 22, 'mrr_at_10': 0.73, 'answerable_queries': 22, 'no_support_queries': 2, 'query_latency_ms_median': 6.0, 'query_latency_ms_p95': 9.0},
+            'local': {'known_anchor_hit_at_5': 15 / 22, 'known_section_hit_at_5': 16 / 22, 'mrr_at_10': 0.51, 'answerable_queries': 22, 'no_support_queries': 2, 'query_latency_ms_median': 18.0, 'query_latency_ms_p95': 25.0},
+            'openai': {'known_anchor_hit_at_5': 18 / 22, 'known_section_hit_at_5': 19 / 22, 'mrr_at_10': 0.70, 'answerable_queries': 22, 'no_support_queries': 2, 'query_latency_ms_median': 42.0, 'query_latency_ms_p95': 88.0},
+        },
+        'details': details,
+    }
+    atomic_json(pilot_dir / 'queries.json', queries)
+    atomic_json(pilot_dir / 'manifest.json', manifest)
+    atomic_json(pilot_dir / 'evaluation.json', evaluation)
+    return pilot_dir
+
+
+def test_query_cache_records_metadata_and_enforces_cached_only(synthetic_library, monkeypatch):
+    lib, _ = synthetic_library
+    calls = fake_openai(monkeypatch, lib.state)
+    approve(lib, 'openai')
+    sem.build_index(lib)
+    before = len(calls)
+
+    # First OpenAI query caches vector + metadata sidecar.
+    first = sem.search(lib, 'copper birds beside the river')
+    assert first
+    assert len(calls) == before + 1
+    info = ev.inspect_query_cache(lib)
+    assert info['cached_vector_files'] == 1
+    assert info['indexed_query_records'] == 1
+    assert info['unindexed_cached_vectors'] == 0
+
+    # Cached-only search succeeds for the cached query with zero API calls.
+    monkeypatch.setattr(provider, 'embed_openai', lambda *a, **kw: pytest.fail('Paid OpenAI API called during cached-only search'))
+    cached_hits = sem.search(lib, 'copper birds beside the river', cached_only=True)
+    assert cached_hits == first
+
+    # Cached-only search raises CachedQueryMissing for an uncached query without calling OpenAI.
+    with pytest.raises(sem.CachedQueryMissing, match='cached-only'):
+        sem.search(lib, 'brand new uncached query', cached_only=True)
+
+    # Context manager also blocks Library.search from issuing paid calls.
+    with sem.cached_only_queries(True):
+        result = lib.search('brand new uncached query')
+    assert any('unavailable' in w.lower() or 'cached-only' in w.lower() for w in result['warnings'])
+
+
+def test_candidate_extraction_deduplicates_tracks_unindexed_and_preserves_judgments(synthetic_library, tmp_path, monkeypatch):
+    lib, passages = synthetic_library
+    approve(lib, 'local')
+    sem.build_index(lib)
+    sem.search(lib, 'copper birds beside the river')
+    sem.search(lib, 'Matthew 5:3-12')
+
+    # Add a synthetic pre-existing hash-only .npy vector without metadata sidecar.
+    queries_root = lib.state / 'semantic' / 'queries'
+    config_dir = next(p for p in queries_root.iterdir() if p.is_dir())
+    orphan_vec = config_dir / ('0' * 64 + '.npy')
+    provider._save_vectors(orphan_vec, np.ones((1, 384), dtype=np.float32))
+
+    # Add an external local text/jsonl source with duplicates and new questions.
+    txt_file = tmp_path / 'more_queries.txt'
+    txt_file.write_text('# comment\n  Copper   Birds beside the river \nHow does liturgy shape communal memory?\nJulian of Norwich\n', encoding='utf-8')
+
+    # Prove candidate extraction makes zero paid OpenAI calls.
+    monkeypatch.setattr(provider, 'embed_openai', lambda *a, **kw: pytest.fail('Candidate extraction made paid API call'))
+
+    summary = ev.extract_candidates(lib, sources=[txt_file], limit=100, seed=42)
+    assert summary['added'] == 4
+    assert summary['candidates_discovered'] == 4
+    assert summary['cache_inspection']['unindexed_cached_vectors'] == 1
+    assert summary['cache_inspection']['indexed_query_records'] == 2
+
+    listing = ev.list_queries(lib, status='all')
+    by_text = {q['query']: q for q in listing['queries']}
+    assert by_text['Matthew 5:3-12']['query_type'] == 'scripture'
+    assert by_text['How does liturgy shape communal memory?']['query_type'] == 'conceptual'
+    assert by_text['Julian of Norwich']['query_type'] == 'entity'
+    assert by_text['copper birds beside the river']['has_cached_embedding'] is True
+    assert by_text['copper birds beside the river']['candidates']
+
+    # Approve one judgment, then re-run extract_candidates(merge=True) and confirm nothing is overwritten.
+    target = by_text['copper birds beside the river']
+    ev.update_judgment(
+        lib,
+        target['id'],
+        add_relevant=[passages['Water and memory']['id']],
+        status='approved',
+        notes='Spot-checked by reviewer.',
+    )
+    second = ev.extract_candidates(lib, sources=[txt_file], limit=100, seed=42, merge=True)
+    assert second['added'] == 0
+    assert second['skipped_existing'] == 4
+    reloaded = ev.get_query(lib, target['id'])['query']
+    assert reloaded['status'] == 'approved'
+    assert reloaded['notes'] == 'Spot-checked by reviewer.'
+    assert reloaded['relevant_passage_ids'] == [passages['Water and memory']['id']]
+
+
+def test_judgment_validation_mutual_exclusion_and_optimistic_concurrency(synthetic_library):
+    lib, passages = synthetic_library
+    water_id = passages['Water and memory']['id']
+    liturgy_id = passages['Liturgy and attention']['id']
+
+    added = ev.add_query(lib, 'copper birds beside the river')
+    qid = added['query']['id']
+    v1 = added['version']
+
+    # Cannot approve answerable query with zero relevant passages.
+    with pytest.raises(ValueError, match='relevant passage'):
+        ev.update_judgment(lib, qid, status='approved', expected_version=v1)
+
+    # Mark water relevant, liturgy not relevant; then flip water to not_relevant -> mutual exclusion.
+    step2 = ev.update_judgment(lib, qid, add_relevant=[water_id], add_not_relevant=[liturgy_id], expected_version=v1)
+    assert step2['query']['relevant_passage_ids'] == [water_id]
+    assert step2['query']['not_relevant_passage_ids'] == [liturgy_id]
+    assert step2['query']['relevant_section_ids'] == [passages['Water and memory']['section_id']]
+
+    # Stale version raises EvaluationConflictError.
+    with pytest.raises(ev.EvaluationConflictError):
+        ev.update_judgment(lib, qid, notes='Stale edit', expected_version=v1)
+
+    step3 = ev.update_judgment(lib, qid, add_not_relevant=[water_id], expected_version=step2['version'])
+    assert step3['query']['relevant_passage_ids'] == []
+    assert water_id in step3['query']['not_relevant_passage_ids']
+
+    # Approving a no_support question requires empty relevant_passage_ids.
+    ns = ev.add_query(lib, 'quantum horticulture in medieval Spain', query_type='no_support')
+    with pytest.raises(ValueError, match='no_support'):
+        ev.update_judgment(lib, ns['query']['id'], add_relevant=[water_id])
+    approved_ns = ev.update_judgment(lib, ns['query']['id'], status='approved', expected_version=ns['version'])
+    assert approved_ns['query']['status'] == 'approved'
+    assert approved_ns['query']['relevant_passage_ids'] == []
+
+
+def test_pilot_baseline_import_is_strictly_readonly_and_omits_private_queries(synthetic_library):
+    lib, _ = synthetic_library
+    pilot_dir = _write_synthetic_pilot(lib)
+    before = _snapshot_tree(pilot_dir)
+
+    baseline = ev.import_pilot_baseline(lib, save=True, resamples=200, seed=7)
+    assert _snapshot_tree(pilot_dir) == before
+    assert baseline['frozen_pilot_untouched'] is True
+    assert baseline['engines']['exact']['reported_metrics']['mrr_at_10'] == pytest.approx(0.73)
+    assert baseline['engines']['local']['reported_metrics']['mrr_at_10'] == pytest.approx(0.51)
+    assert baseline['engines']['openai']['reported_metrics']['mrr_at_10'] == pytest.approx(0.70)
+    assert baseline['engines']['exact']['derived_overall']['mrr']['mean'] == pytest.approx((14 + 2) / 22, abs=1e-5)
+    assert set(baseline['engines']['exact']['by_query_type']) == {'direct', 'connection'}
+
+    saved_text = (lib.state / 'evaluation' / 'baseline-pilot.json').read_text(encoding='utf-8')
+    assert 'synthetic pilot question' not in saved_text
+    assert ev.load_pilot_baseline(lib)['source_sha256'] == baseline['source_sha256']
+
+    # Extracting with include_pilot=True also leaves pilot_dir completely untouched.
+    ev.extract_candidates(lib, include_pilot=True, limit=50, populate_candidates=False)
+    assert _snapshot_tree(pilot_dir) == before
+
+
+def test_harness_metrics_bootstrap_cis_per_type_and_paired_comparisons(synthetic_library):
+    lib, passages = synthetic_library
+    p_water = passages['Water and memory']['id']
+    p_matt = passages['Matthew 5:3-12']['id']
+    p_lit = passages['Liturgy and attention']['id']
+    p_jul = passages['Julian of Norwich']['id']
+
+    for text_q, qtype, rel in [
+        ('copper birds beside the river', 'direct', [p_water]),
+        ('Matthew 5:3-12 beatitudes', 'scripture', [p_matt]),
+        ('how does liturgy shape communal memory', 'conceptual', [p_lit]),
+        ('Julian of Norwich hazelnut', 'entity', [p_jul]),
+        ('unanswerable topic absent from books', 'no_support', []),
+    ]:
+        ev.add_query(lib, text_q, query_type=qtype, relevant_passage_ids=rel, status='approved', populate_candidates=False)
+
+    # Engine A: hits direct@1, scripture@2, conceptual@5, entity=miss, no_support=1 direct hit
+    # -> Answerable MRR = (1 + 0.5 + 0.2 + 0) / 4 = 0.425
+    # -> Hit@1 = 0.25, Hit@3 = 0.50, Hit@5 = 0.75, Hit@10 = 0.75
+    def engine_a(_lib, query, top_k, _opts):
+        if 'copper' in query:
+            return ev.RetrievalResponse(hits=[ev.RetrievalHit(p_water), ev.RetrievalHit(p_lit)], direct_count=2)
+        if 'Matthew' in query:
+            return ev.RetrievalResponse(hits=[ev.RetrievalHit(p_water), ev.RetrievalHit(p_matt)], direct_count=2)
+        if 'liturgy' in query:
+            return ev.RetrievalResponse(hits=[ev.RetrievalHit(p_water), ev.RetrievalHit(p_matt), ev.RetrievalHit(p_jul), ev.RetrievalHit('other_1'), ev.RetrievalHit(p_lit)], direct_count=5)
+        if 'Julian' in query:
+            return ev.RetrievalResponse(hits=[ev.RetrievalHit(p_water)], direct_count=1)
+        return ev.RetrievalResponse(hits=[ev.RetrievalHit(p_water)], direct_count=1)
+
+    # Engine B (simulating hybrid fusion + rerank): hits all 4 at rank 1, abstains on no_support!
+    def engine_b(_lib, query, top_k, _opts):
+        if 'copper' in query:
+            return ev.RetrievalResponse(hits=[ev.RetrievalHit(p_water)], direct_count=1)
+        if 'Matthew' in query:
+            return ev.RetrievalResponse(hits=[ev.RetrievalHit(p_matt)], direct_count=1)
+        if 'liturgy' in query:
+            return ev.RetrievalResponse(hits=[ev.RetrievalHit(p_lit)], direct_count=1)
+        if 'Julian' in query:
+            return ev.RetrievalResponse(hits=[ev.RetrievalHit(p_jul)], direct_count=1)
+        return ev.RetrievalResponse(hits=[], direct_count=0)
+
+    _write_synthetic_pilot(lib)
+    ev.import_pilot_baseline(lib, save=True, resamples=100, seed=11)
+
+    custom = {
+        'baseline_a': ev.EngineSpec('baseline_a', 'Synthetic baseline A', engine_a, local_only=True),
+        'candidate_b': ev.EngineSpec('candidate_b', 'Synthetic hybrid reranker B', engine_b, local_only=True, metadata={'reranker': 'synthetic-v1'}),
+    }
+    report1 = ev.evaluate_golden_set(lib, engines=['baseline_a', 'candidate_b'], custom_engines=custom, resamples=500, seed=12345)
+    report2 = ev.evaluate_golden_set(lib, engines=['baseline_a', 'candidate_b'], custom_engines=custom, resamples=500, seed=12345)
+
+    a_overall = report1['engines']['baseline_a']['overall']
+    assert a_overall['answerable_queries'] == 4
+    assert a_overall['evaluated_queries'] == 4
+    assert a_overall['mrr']['mean'] == pytest.approx(0.425)
+    assert a_overall['hit_at']['1']['mean'] == pytest.approx(0.25)
+    assert a_overall['hit_at']['3']['mean'] == pytest.approx(0.50)
+    assert a_overall['hit_at']['5']['mean'] == pytest.approx(0.75)
+    assert a_overall['hit_at']['10']['mean'] == pytest.approx(0.75)
+    assert 0.0 <= a_overall['mrr']['ci_low'] <= a_overall['mrr']['mean'] <= a_overall['mrr']['ci_high'] <= 1.0
+    assert report1['engines']['baseline_a']['no_support']['abstain_rate']['mean'] == pytest.approx(0.0)
+    assert report1['engines']['candidate_b']['overall']['mrr']['mean'] == pytest.approx(1.0)
+    assert report1['engines']['candidate_b']['no_support']['abstain_rate']['mean'] == pytest.approx(1.0)
+
+    # Deterministic seed gives identical CIs across runs.
+    assert report1['engines']['baseline_a']['overall']['mrr'] == report2['engines']['baseline_a']['overall']['mrr']
+    assert report1['comparisons'][0]['mrr_delta'] == report2['comparisons'][0]['mrr_delta']
+    assert report1['comparisons'][0]['mrr_delta']['mean'] == pytest.approx(0.575)
+    assert report1['comparisons'][0]['mrr_wins'] == 3
+    assert report1['comparisons'][0]['mrr_ties'] == 1
+    assert report1['comparisons'][0]['mrr_losses'] == 0
+
+    # Per-query-type breakdowns present for every answerable query type.
+    assert set(report1['engines']['baseline_a']['by_query_type']) == {'direct', 'scripture', 'conceptual', 'entity'}
+    assert report1['baseline_reference']['engines']['exact']['reported_metrics']['mrr_at_10'] == pytest.approx(0.73)
+    assert report1['paid_requests_made'] == 0
+
+    # Private report storage and path-traversal rejection.
+    assert Path(report1['report_path']).parent == lib.state / 'evaluation' / 'reports'
+    assert ev.load_report(lib)['report_id'] == report2['report_id']
+    assert ev.load_report(lib, report1['report_id'])['report_id'] == report1['report_id']
+    assert len(ev.list_reports(lib)) == 2
+    with pytest.raises(ValueError, match='Invalid evaluation report ID'):
+        ev.load_report(lib, '../golden-set')
+
+
+def test_harness_never_makes_paid_openai_calls_by_default(synthetic_library, monkeypatch):
+    lib, passages = synthetic_library
+    fake_openai(monkeypatch, lib.state)
+    approve(lib, 'openai')
+    sem.build_index(lib)
+    # Cache only ONE of two queries.
+    sem.search(lib, 'copper birds beside the river')
+
+    ev.add_query(lib, 'copper birds beside the river', query_type='direct', relevant_passage_ids=[passages['Water and memory']['id']], status='approved', populate_candidates=False)
+    ev.add_query(lib, 'uncached evaluation query', query_type='direct', relevant_passage_ids=[passages['Julian of Norwich']['id']], status='approved', populate_candidates=False)
+
+    monkeypatch.setattr(provider, 'embed_openai', lambda *a, **kw: pytest.fail('Evaluation harness made an unexpected paid OpenAI call'))
+    report = ev.evaluate_golden_set(lib, engines=['exact', 'semantic', 'combined'], resamples=100, seed=9)
+    assert report['paid_requests_made'] == 0
+    assert report['engines']['exact']['overall']['evaluated_queries'] == 2
+    assert report['engines']['semantic']['overall']['evaluated_queries'] == 1
+    assert report['engines']['semantic']['overall']['uncached_queries'] == 1
+    assert report['engines']['combined']['overall']['evaluated_queries'] == 1
+    assert report['engines']['combined']['overall']['uncached_queries'] == 1
+    assert any('uncached' in w.lower() for w in report['warnings'])
+
+    with pytest.raises(sem.CachedQueryMissing):
+        ev.evaluate_golden_set(lib, engines=['semantic'], strict=True, save=False)
+
+
+def test_bootstrap_ci_edge_cases():
+    empty = ev.bootstrap_ci([])
+    assert empty['mean'] is None and empty['ci_low'] is None and empty['n'] == 0
+    single = ev.bootstrap_ci([0.5])
+    assert single['mean'] == 0.5 and single['ci_low'] == 0.5 and single['ci_high'] == 0.5 and single['n'] == 1
+    assert ev.bootstrap_ci([0.0, 1.0, 0.5, 1.0], resamples=500, seed=99) == ev.bootstrap_ci([0.0, 1.0, 0.5, 1.0], resamples=500, seed=99)
+    with pytest.raises(ValueError):
+        ev.bootstrap_ci([0.5, 1.0], resamples=True)
+    with pytest.raises(ValueError):
+        ev._dedupe_ids([None], 'relevant passage ID')  # type: ignore[list-item]
+    with pytest.raises(ValueError):
+        ev._dedupe_ids([True], 'relevant passage ID')  # type: ignore[list-item]
+
+
+def test_cli_eval_commands_and_interactive_review(synthetic_library, capsys):
+    lib, passages = synthetic_library
+    _write_synthetic_pilot(lib)
+
+    def run_cmd(*args):
+        return cli_run(parser().parse_args(['--root', str(lib.root), 'eval', *args, '--json']))
+
+    st = run_cmd('status')
+    assert st['total_queries'] == 0
+    assert st['cache']['pilot_baseline_available'] is True
+
+    imported = run_cmd('baseline', '--import', '--resamples', '100')
+    assert imported['engines']['openai']['reported_metrics']['mrr_at_10'] == pytest.approx(0.70)
+
+    added = run_cmd('add', 'copper birds beside the river', '--query-type', 'direct')
+    qid = added['query']['id']
+    shown = run_cmd('show', qid)
+    assert shown['query']['candidates']
+
+    # Exercise accessible keyboard interactive review loop.
+    answers = iter(['r 1', 'm Verified in CLI review', 'a'])
+    transcript: list[str] = []
+    review_result = evaluation_cli.interactive_review(
+        lib,
+        status='pending',
+        input_fn=lambda _prompt: next(answers),
+        output_fn=transcript.append,
+    )
+    assert review_result['approved'] == 1
+    assert any('Copper birds' in line or 'River Voices' in line for line in transcript)
+
+    report = run_cmd('run', '--engine', 'exact', '--resamples', '100')
+    assert report['engines']['exact']['overall']['evaluated_queries'] == 1
+    assert report['engines']['exact']['overall']['hit_at']['1']['mean'] == pytest.approx(1.0)
+    assert report['paid_requests_made'] == 0
+
+    listed_reports = run_cmd('report', '--list')
+    assert len(listed_reports['reports']) == 1
+
+    # Human-readable plain-text report works cleanly via CLI main without --json.
+    import sys
+    old_argv = sys.argv
+    try:
+        sys.argv = ['library', '--root', str(lib.root), 'eval', 'report']
+        assert cli_main() == 0
+    finally:
+        sys.argv = old_argv
+    out = capsys.readouterr().out
+    assert 'Evaluation report' in out
+    assert 'Engine exact' in out
+    assert 'Frozen pilot baseline reference' in out
+
+
+def test_explicit_sections_preserved_and_approval_validated_on_final_judgments(synthetic_library):
+    lib, passages = synthetic_library
+    p_water = passages['Water and memory']['id']
+    s_water = passages['Water and memory']['section_id']
+    s_explicit = passages['Julian of Norwich']['section_id']
+
+    # Explicit section judgment S1 survives adding a relevant passage in section S2.
+    added = ev.add_query(lib, 'explicit section test', relevant_section_ids=[s_explicit], status='approved', populate_candidates=False)
+    qid = added['query']['id']
+    updated = ev.update_judgment(lib, qid, add_relevant=[p_water], expected_version=added['version'])
+    assert s_explicit in updated['query']['explicit_relevant_section_ids']
+    assert set(updated['query']['relevant_section_ids']) == {s_explicit, s_water}
+
+    # Removing the passage leaves the explicit section valid for approval.
+    kept_section = ev.update_judgment(lib, qid, remove_relevant=[p_water], expected_version=updated['version'])
+    assert kept_section['query']['status'] == 'approved'
+    assert kept_section['query']['relevant_section_ids'] == [s_explicit]
+
+    # Removing the ONLY relevant passage (no explicit section) from an approved question must fail.
+    passage_only = ev.add_query(lib, 'passage only approval', relevant_passage_ids=[p_water], status='approved', populate_candidates=False)
+    with pytest.raises(ValueError, match='relevant passage or section'):
+        ev.update_judgment(lib, passage_only['query']['id'], remove_relevant=[p_water], expected_version=passage_only['version'])
+    assert ev.get_query(lib, passage_only['query']['id'])['query']['relevant_passage_ids'] == [p_water]
+
+
+def test_non_finite_pilot_metrics_rejected_preserving_existing_baseline(synthetic_library, tmp_path):
+    lib, _ = synthetic_library
+    _write_synthetic_pilot(lib)
+    first = ev.import_pilot_baseline(lib, save=True, resamples=50, seed=1)
+    bad_path = tmp_path / 'bad-pilot.json'
+    bad_path.write_text('{"metrics": {"exact": {"mrr_at_10": NaN, "answerable_queries": 22}}}', encoding='utf-8')
+    with pytest.raises(ValueError, match='finite'):
+        ev.import_pilot_baseline(lib, source_path=bad_path, save=True)
+    assert ev.load_pilot_baseline(lib)['source_sha256'] == first['source_sha256']
+
+
+def test_cutoff_exceeding_engine_limit_non_merge_version_and_section_rank_alignment(synthetic_library, tmp_path):
+    lib, passages = synthetic_library
+    p_water = passages['Water and memory']['id']
+    s_julian = passages['Julian of Norwich']['section_id']
+
+    src = tmp_path / 'qs.txt'
+    src.write_text('copper birds beside the river\n', encoding='utf-8')
+    first = ev.extract_candidates(lib, sources=[src], populate_candidates=False)
+    assert first['version'] == 1
+    replaced = ev.extract_candidates(lib, sources=[src], populate_candidates=False, merge=False)
+    assert replaced['version'] == 2
+    qid = ev.list_queries(lib, status='all')['queries'][0]['id']
+    with pytest.raises(ev.EvaluationConflictError):
+        ev.update_judgment(lib, qid, notes='stale', expected_version=1)
+
+    ev.update_judgment(lib, qid, relevant_section_ids=[s_julian], status='approved', expected_version=replaced['version'])
+    # Cutoff k=50 exceeds exact engine's supported limit (30).
+    with pytest.raises(ValueError, match='supported limit'):
+        ev.evaluate_golden_set(lib, engines=['exact'], ks=(1, 50), save=False)
+
+    # First hit has no section_id, second hit has gold section -> rank MUST be 2 (Hit@1=0, MRR=0.5).
+    def sparse_sections(_lib, _query, _top_k, _opts):
+        return ev.RetrievalResponse(hits=[
+            ev.RetrievalHit(passage_id=p_water, section_id=None),
+            ev.RetrievalHit(passage_id='passage_rank2', section_id=s_julian),
+        ])
+
+    report = ev.evaluate_golden_set(
+        lib,
+        engines=['sparse'],
+        custom_engines={'sparse': ev.EngineSpec('sparse', 'Sparse sections', sparse_sections, local_only=True)},
+        resamples=100,
+        save=False,
+    )
+    overall = report['engines']['sparse']['overall']
+    assert overall['hit_at']['1']['mean'] == pytest.approx(0.0)
+    assert overall['hit_at']['3']['mean'] == pytest.approx(1.0)
+    assert overall['mrr']['mean'] == pytest.approx(0.5)
+
+
+def test_sidecar_oserror_does_not_break_semantic_search_and_exact_spacing_preserved(synthetic_library, monkeypatch):
+    lib, passages = synthetic_library
+    approve(lib, 'local')
+    sem.build_index(lib)
+
+    # Sidecar OSError must not fail retrieval or drop the saved .npy vector.
+    orig_atomic = sem.atomic_json
+
+    def fail_sidecar(path, data):
+        if Path(path).suffix == '.json' and 'queries' in Path(path).parts:
+            raise OSError('Simulated read-only sidecar')
+        return orig_atomic(path, data)
+
+    monkeypatch.setattr(sem, 'atomic_json', fail_sidecar)
+    hits = sem.search(lib, 'copper  birds')
+    assert hits
+
+    # Restore atomic_json so sidecar records exact double-spaced query string.
+    monkeypatch.setattr(sem, 'atomic_json', orig_atomic)
+    assert sem.search(lib, 'copper  birds') == hits
+    extracted = ev.extract_candidates(lib, cached_only_candidates=True, populate_candidates=False)
+    assert extracted['added'] == 1
+    saved_q = ev.list_queries(lib, status='all')['queries'][0]
+    assert saved_q['query'] == 'copper  birds'
+    assert saved_q['has_cached_embedding'] is True
+
+
+def test_combined_fallback_engine_switch_concurrent_budget_and_generation_change(synthetic_library, monkeypatch):
+    import threading
+    from book_library.budget import Budget
+    from book_library.public_config import accept_budget
+
+    lib, passages = synthetic_library
+    p_water = passages['Water and memory']['id']
+    ev.add_query(lib, 'copper birds beside the river', query_type='direct', relevant_passage_ids=[p_water], status='approved', populate_candidates=False)
+
+    # Concurrent budget reservation on another thread must NOT inflate exact evaluation's paid_requests_made.
+    accept_budget(lib, initial_usd='10', monthly_usd='10', timezone='America/Chicago', approval_evidence='Test')
+
+    def exact_with_concurrent_ledger(library, query, top_k, options):
+        t = threading.Thread(target=lambda: Budget(library.state).reserve(100, 'monthly'))
+        t.start()
+        t.join()
+        return ev._run_exact_engine(library, query, top_k, options)
+
+    rep_concurrent = ev.evaluate_golden_set(
+        lib,
+        engines=['concurrent'],
+        custom_engines={'concurrent': ev.EngineSpec('concurrent', 'Concurrent ledger check', exact_with_concurrent_ledger, local_only=True)},
+        resamples=50,
+        save=False,
+    )
+    assert rep_concurrent['paid_requests_made'] == 0
+
+    # Mid-run index rebuild must record multiple observed generations and warn instead of misattributing.
+    def exact_with_rebuild(library, query, top_k, options):
+        res = ev._run_exact_engine(library, query, top_k, options)
+        library.sync(rebuild=True, semantic=False)
+        return res
+
+    rep_gen = ev.evaluate_golden_set(
+        lib,
+        engines=['gen_shift'],
+        custom_engines={'gen_shift': ev.EngineSpec('gen_shift', 'Generation shift', exact_with_rebuild, local_only=True)},
+        resamples=50,
+        save=False,
+    )
+    assert rep_gen['exact_generation'] is None
+    assert len(rep_gen['observed_exact_generations']) == 2
+    assert any('generation changed' in w.lower() for w in rep_gen['warnings'])
+
+    # Missing ANN file on approved semantic index must fail combined row (never score exact-only fallback as ok).
+    fake_openai(monkeypatch, lib.state)
+    approve(lib, 'openai')
+    info = sem.build_index(lib)
+    (lib.state / 'semantic' / info['index_file']).unlink()
+    monkeypatch.setattr(provider, 'embed_openai', lambda *a, **kw: pytest.fail('Paid OpenAI called'))
+    rep_broken = ev.evaluate_golden_set(lib, engines=['combined'], resamples=50, save=False)
+    assert rep_broken['engines']['combined']['overall']['evaluated_queries'] == 0
+    assert rep_broken['engines']['combined']['overall']['errored_queries'] == 1
+    assert rep_broken['paid_requests_made'] == 0
+
+    # Mid-run switch from local -> openai under semantic_reader still blocks uncached OpenAI when allow_paid=False.
+    sem.build_index(lib, force=True)
+    with sem.paid_queries_allowed(False):
+        with pytest.raises(sem.CachedQueryMissing):
+            sem.search(lib, 'brand new query after switch', allow_paid=True)
+

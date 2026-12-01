@@ -3027,7 +3027,6 @@
   .source-text {
     white-space: pre-wrap;
   }
-
   /* Courses, series, and projects */
   .projects-page {
     max-width: 60rem;
@@ -3068,7 +3067,9 @@
     background: var(--paper-light);
   }
   .project-card-list,
-  .reading-list {
+  .reading-list,
+  .eval-candidate-list,
+  .eval-queue-list {
     list-style: none;
     padding: 0;
     margin: 1rem 0;
@@ -3465,6 +3466,140 @@
     max-width: 100%;
     min-width: 0;
   }
+
+  /* Retrieval evaluation review */
+  .eval-page {
+    max-width: 48rem;
+    overflow-wrap: anywhere;
+  }
+  .eval-live {
+    min-height: 1.5rem;
+    color: var(--teal-dark);
+    font-weight: 600;
+    margin: 0.5rem 0 1rem;
+  }
+  .eval-summary,
+  .eval-workspace,
+  .eval-empty,
+  .eval-section {
+    margin: 1.5rem 0;
+    padding-top: 1rem;
+    border-top: 1px solid var(--line);
+  }
+  .eval-filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem;
+    margin: 1rem 0;
+  }
+  .eval-filters > div {
+    flex: 1 1 14rem;
+    min-width: 0;
+  }
+  .eval-nav-bar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.75rem 1.25rem;
+    margin-bottom: 1rem;
+  }
+  .eval-pager,
+  .eval-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem 1rem;
+    align-items: center;
+  }
+  .eval-actions {
+    margin-top: 1.25rem;
+  }
+  .eval-query-card {
+    background: var(--paper-light);
+    border: 1.5px solid var(--line);
+    border-left: 4px solid var(--teal);
+    padding: 1rem 1.25rem;
+    margin: 1rem 0 1.25rem;
+  }
+  .eval-query-text {
+    font-family: var(--serif);
+    font-size: 1.35rem;
+    line-height: 1.35;
+    margin: 0.25rem 0 0;
+  }
+  .eval-candidates-header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.75rem;
+    margin-top: 1.5rem;
+  }
+  .eval-candidate-item {
+    border: 1px solid var(--line);
+    background: var(--paper-light);
+    padding: 1rem 1.15rem;
+    margin: 0 0 1rem;
+  }
+  .eval-candidate h4 {
+    font-family: var(--serif);
+    font-size: 1.25rem;
+    font-weight: 500;
+    margin: 0.2rem 0 0.4rem;
+  }
+  .eval-judgment-group {
+    border: 1px solid var(--soft-line);
+    padding: 0.75rem 0.9rem;
+    margin: 0.75rem 0 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.65rem 1.25rem;
+  }
+  .eval-judgment-group legend {
+    font-weight: 600;
+    padding: 0 0.3rem;
+  }
+  .eval-radio-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    min-height: 2.75rem;
+    padding: 0.3rem 0.65rem;
+    border: 1.5px solid var(--control-border);
+    border-radius: 3px;
+    cursor: pointer;
+    margin: 0;
+  }
+  .eval-radio-label input[type='radio'] {
+    width: 1.3rem;
+    min-height: 1.3rem;
+    padding: 0;
+    accent-color: var(--teal);
+    flex: 0 0 auto;
+  }
+  .eval-radio-label:has(input:checked) {
+    background: var(--wash);
+    border-color: var(--teal);
+    font-weight: 600;
+  }
+  .eval-manual-ids,
+  .eval-add-form > div {
+    margin: 1rem 0;
+  }
+  .eval-table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 1rem 0;
+    display: block;
+    overflow-x: auto;
+  }
+  .eval-table th,
+  .eval-table td {
+    border-bottom: 1px solid var(--line);
+    padding: 0.55rem 0.7rem;
+    text-align: left;
+    vertical-align: top;
+  }
   @media screen {
     :root[data-theme='high-contrast'] .projects-create-panel,
     :root[data-theme='high-contrast'] .projects-subform,
@@ -3476,7 +3611,9 @@
     :root[data-theme='high-contrast'] .project-activity-bar,
     :root[data-theme='high-contrast'] .work-record-redaction-card,
     :root[data-theme='high-contrast'] .work-record-preview-box,
-    :root[data-theme='high-contrast'] .work-record-dialog {
+    :root[data-theme='high-contrast'] .work-record-dialog,
+    :root[data-theme='high-contrast'] .eval-query-card,
+    :root[data-theme='high-contrast'] .eval-candidate-item {
       border: 2px solid var(--control-border);
       box-shadow: none;
     }
@@ -3497,6 +3634,9 @@
     .work-record-dialog,
     button.danger-button {
       border: 1px solid CanvasText;
+    }
+    .eval-radio-label:has(input:checked) {
+      border: 2px solid Highlight;
     }
   }
   @media print {
@@ -3519,7 +3659,11 @@
     .work-record-retention-panel,
     .work-record-dialog-backdrop,
     .danger-button,
-    .live-regions {
+    .live-regions,
+    .eval-filters,
+    .eval-pager,
+    .eval-actions,
+    .eval-add-form {
       display: none !important;
     }
     .work-record-summary,
@@ -3539,6 +3683,10 @@
       background: white;
       border: 1px solid #999;
       break-inside: avoid;
+    }
+    .eval-table {
+      display: table;
+      overflow: visible;
     }
   }
   .ai-permission-panel {

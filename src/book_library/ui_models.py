@@ -336,6 +336,25 @@ class StatusData(Record):
     error: str = ""
 
 
+class EvaluationData(Record):
+    status: dict[str, JsonValue]
+    filter_status: str
+    filter_query_type: str
+    query_types: list[dict[str, JsonValue]]
+    queue_total: int
+    queue_index: int
+    queue: list[dict[str, JsonValue]]
+    current_query: dict[str, JsonValue] | None
+    previous_url: str | None
+    next_url: str | None
+    version: int
+    baseline: dict[str, JsonValue] | None
+    latest_report: dict[str, JsonValue] | None
+    saved: bool
+    message: str
+    error: str
+
+
 class IllustrationData(Record):
     illustration: dict[str, JsonValue]
 
@@ -475,6 +494,11 @@ class StatusPage(Page):
     data: StatusData
 
 
+class EvaluationPage(Page):
+    page: Literal["evaluation"]
+    data: EvaluationData
+
+
 class IllustrationPage(Page):
     page: Literal["illustration"]
     data: IllustrationData
@@ -491,7 +515,7 @@ UiPage = Annotated[Union[
     IntakeListPage, IntakeDetailPage, TaxonomyPage, TaxonomyBooksPage,
     TaxonomyTermPage, FocusesPage, FocusPage, FocusBooksPage, MetadataPage,
     HistoryPage, ProjectsPage, CoursePage, SeriesPage, ProjectPage,
-    StatusPage, IllustrationPage, ErrorPage,
+    StatusPage, EvaluationPage, IllustrationPage, ErrorPage,
 ], Field(discriminator="page")]
 PAGE_ADAPTER = TypeAdapter(UiPage)
 

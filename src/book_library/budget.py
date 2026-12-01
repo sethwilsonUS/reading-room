@@ -1,10 +1,31 @@
 """Library-only cost reservations. Unknown outcomes remain charged conservatively."""
 from __future__ import annotations
+import contextlib
+import contextvars
 from decimal import Decimal
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from .storage import writer, jsonl, append_jsonl, now, uid
 from .public_config import budget_settings, require_budget
+
+_PAID_REQUEST_COUNTER: contextvars.ContextVar[dict[str, int] | None] = contextvars.ContextVar('budget_paid_request_counter', default=None)
+
+
+@contextlib.contextmanager
+def track_requests():
+    """Count paid reservations initiated within this execution context only."""
+    counter = {'requests': 0}
+    token = _PAID_REQUEST_COUNTER.set(counter)
+    try:
+        yield counter
+    finally:
+        _PAID_REQUEST_COUNTER.reset(token)
+
+
+def _record_context_request():
+    counter = _PAID_REQUEST_COUNTER.get()
+    if counter is not None:
+        counter['requests'] += 1
 
 RATE_PER_MILLION=Decimal('0.13')  # text-embedding-3-large; verified 2026-10-30
 CAPS={'pilot':Decimal('10'),'initial':Decimal('50'),'monthly':Decimal('25')}
@@ -72,6 +93,7 @@ class Budget:
             spent=self._spent(scope,period)
             if spent+estimate>self._caps()[scope]: raise BudgetExceeded(f'{scope} ceiling would be exceeded; exact search remains available.')
             rid=uid('request'); append_jsonl(self.path,{'kind':'reserve','request_id':rid,'scope':scope,'period':period,'tokens':int(tokens),'dollars':str(estimate),'model':'text-embedding-3-large','created_at':now()})
+            _record_context_request()
         return {'id':rid,'scope':scope,'period':period,'reserved_tokens':int(tokens)}
     def settle(self,reservation,actual_tokens):
         if not isinstance(actual_tokens,int) or actual_tokens<0: raise ValueError('Actual tokens must be a nonnegative integer.')
@@ -104,6 +126,7 @@ class Budget:
             append_jsonl(self.path, {'kind': 'reserve', 'request_id': rid, 'scope': 'monthly', 'period': period,
                 'dollars': str(reserve), 'model': REVIEW_MODEL, 'rate_version': REVIEW_RATE_VERSION,
                 'purpose': 'correction_review', 'stage_holds': {key: str(value) for key, value in holds.items()}, 'created_at': now()})
+            _record_context_request()
         return {'id': rid, 'scope': 'monthly', 'period': period, 'reserved_dollars': str(reserve)}
 
     def begin_review_stage(self, reservation, stage, *, before_start=None):
