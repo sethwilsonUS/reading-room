@@ -1,6 +1,7 @@
 """Adapt the shared web operations to JSON and serve the built React shell."""
 from __future__ import annotations
 
+from copy import deepcopy
 from functools import wraps
 import inspect
 from pathlib import Path
@@ -8,16 +9,27 @@ import re
 import secrets
 from typing import Any, get_type_hints
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import ResponseValidationError
+from fastapi.openapi.utils import get_openapi
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
+from pydantic import TypeAdapter, ValidationError
 
 from .ui_models import PAGE_ADAPTER, UiAction, UiBootstrap, UiError, UiResponse
 
 COOKIE = "book_library_csrf"
 NONCE_PLACEHOLDER = "__READING_ROOM_NONCE__"
+_UI_ACTION_SCHEMA = UiAction.model_json_schema()
+_UI_RESPONSE_ADAPTER = TypeAdapter(UiResponse)
+_UI_ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {"model": UiError},
+    403: {"model": UiError},
+    404: {"model": UiError},
+    409: {"model": UiResponse | UiError},
+}
 
 
 def page_response(template: str, context: dict, status_code: int = 200) -> JSONResponse:
@@ -33,12 +45,18 @@ def page_response(template: str, context: dict, status_code: int = 200) -> JSONR
     return JSONResponse(page.model_dump(mode="json"), status_code=status_code)
 
 
-def _api_endpoint(endpoint):
+def _api_endpoint(endpoint, *, validate_response: bool = False):
     @wraps(endpoint)
     async def dispatch(*args, **kwargs):
         response = await endpoint(*args, **kwargs)
         if isinstance(response, RedirectResponse):
             return JSONResponse({"redirect": response.headers["location"]})
+        if validate_response and not isinstance(response, Response):
+            try:
+                validated = _UI_RESPONSE_ADAPTER.validate_python(response)
+            except ValidationError as exc:
+                raise ResponseValidationError(errors=exc.errors(), body=response) from exc
+            return JSONResponse(validated.model_dump(mode="json"))
         return response
 
     # Wrapped closures belong to several modules, and may use postponed
@@ -84,23 +102,35 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
                             secure=request.url.scheme == "https", path="/")
         return response
 
+    schema_specs: dict[int, tuple[Any, str, Any, set[str], Any, type[Response], str, str, bool]] = {}
     for route in ui_routes:
         path = "/api/ui" + route.path
         binary = route.name in {"source_image", "work_cover", "export_citation", "export_verified_citation"}
         status_only = route.path.endswith("/state")
-        extra = None
-        if route.methods.intersection({"POST", "PUT", "PATCH", "DELETE"}):
-            extra = {
-                "requestBody": {"required": True, "content": {"application/json": {"schema": UiAction.model_json_schema()}}},
-                "parameters": [{"in": "header", "name": "X-CSRF-Token", "required": True, "schema": {"type": "string"}}],
-            }
+        response_model = None if binary or status_only else UiResponse
+        response_class = Response if binary else JSONResponse
+        endpoint = _api_endpoint(route.endpoint, validate_response=response_model is not None)
+        name = "ui_" + route.name
+        operation_id = "ui_" + route.name + "_" + next(iter(sorted(route.methods))).lower() + "_" + re.sub(r"\W+", "_", route.path).strip("_")
+        # Defer OpenAPI response_model/responses TypeAdapter compilation until
+        # app.openapi() is requested; _api_endpoint still validates non-Response returns.
         app.add_api_route(
-            path, _api_endpoint(route.endpoint), methods=route.methods,
-            response_model=None if binary or status_only else UiResponse,
-            response_class=Response if binary else JSONResponse,
-            name="ui_" + route.name, operation_id="ui_" + route.name + "_" + next(iter(sorted(route.methods))).lower() + "_" + re.sub(r"\W+", "_", route.path).strip("_"),
-            responses={400: {"model": UiError}, 403: {"model": UiError}, 404: {"model": UiError}, 409: {"model": UiResponse | UiError}},
-            openapi_extra=extra,
+            path, endpoint, methods=route.methods,
+            response_model=None,
+            response_class=response_class,
+            name=name, operation_id=operation_id,
+        )
+        registered_route = app.router.routes[-1]
+        schema_specs[id(registered_route)] = (
+            registered_route,
+            path,
+            endpoint,
+            set(route.methods),
+            response_model,
+            response_class,
+            name,
+            operation_id,
+            bool(route.methods.intersection({"POST", "PUT", "PATCH", "DELETE"})),
         )
 
     # Register static resources before the explicit shell routes. Assets never
@@ -143,15 +173,64 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
     for route in public_pages:
         app.add_api_route(route.path, shell, methods=["GET"], name="frontend_" + route.name, include_in_schema=False)
 
-    original_openapi = app.openapi
+    cached_routes: tuple[Any, ...] | None = None
 
     def openapi():
-        schema = original_openapi()
+        nonlocal cached_routes
+        current_routes = tuple(app.routes)
+        if (
+            app.openapi_schema is not None
+            and cached_routes is not None
+            and len(cached_routes) == len(current_routes)
+            and all(previous is current for previous, current in zip(cached_routes, current_routes))
+        ):
+            return app.openapi_schema
+        schema_router = APIRouter()
+        schema_routes = []
+        for route in current_routes:
+            spec = schema_specs.get(id(route))
+            if spec is None or spec[0] is not route:
+                schema_routes.append(route)
+                continue
+            _, path, endpoint, methods, response_model, response_class, name, operation_id, is_mutation = spec
+            extra = None
+            if is_mutation:
+                extra = {
+                    "requestBody": {"required": True, "content": {"application/json": {"schema": deepcopy(_UI_ACTION_SCHEMA)}}},
+                    "parameters": [{"in": "header", "name": "X-CSRF-Token", "required": True, "schema": {"type": "string"}}],
+                }
+            schema_router.add_api_route(
+                path, endpoint, methods=methods,
+                response_model=response_model,
+                response_class=response_class,
+                name=name, operation_id=operation_id,
+                responses={status: dict(entry) for status, entry in _UI_ERROR_RESPONSES.items()},
+                openapi_extra=extra,
+            )
+            schema_routes.append(schema_router.routes[-1])
+        schema = get_openapi(
+            title=app.title,
+            version=app.version,
+            openapi_version=app.openapi_version,
+            summary=app.summary,
+            description=app.description,
+            terms_of_service=app.terms_of_service,
+            contact=app.contact,
+            license_info=app.license_info,
+            routes=schema_routes,
+            webhooks=app.webhooks.routes,
+            tags=app.openapi_tags,
+            servers=app.servers,
+            separate_input_output_schemas=app.separate_input_output_schemas,
+            external_docs=app.openapi_external_docs,
+        )
         components = schema.setdefault("components", {}).setdefault("schemas", {})
         page_schema = PAGE_ADAPTER.json_schema(ref_template="#/components/schemas/{model}")
         components.update(page_schema.pop("$defs", {}))
         components["UiPage"] = page_schema
-        components["UiAction"] = UiAction.model_json_schema()
+        components["UiAction"] = deepcopy(_UI_ACTION_SCHEMA)
+        app.openapi_schema = schema
+        cached_routes = current_routes
         return schema
 
     app.openapi = openapi

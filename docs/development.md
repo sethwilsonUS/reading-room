@@ -54,7 +54,7 @@ Keep the old environment until diagnostics, tests, and a local reading check pas
 ## Run checks
 
 ```sh
-.venv/bin/python -m pytest -q
+.venv/bin/python -m pytest -n auto -q
 npm --prefix frontend run types
 npm --prefix frontend run typecheck
 npm --prefix frontend run lint
@@ -66,7 +66,7 @@ npm --prefix frontend run test:browser
 .venv/bin/python scripts/check_public_release.py --candidates
 ```
 
-Python tests construct temporary synthetic EPUB/DOCX sources and mock providers. Pytest treats `ResourceWarning` as an error: open SQLite through `book_library.storage.open_sqlite` (or `connect` for read-only index generations) inside a `with` block, which closes the connection. The standard `sqlite3.connect` context manager only commits. Browser tests run a disposable server on port 18767 with paid work and the production intake worker disabled. They must not use real books or keys. Automated accessibility checks supplement, rather than replace, keyboard and screen-reader review.
+Python tests construct temporary synthetic EPUB/DOCX sources and mock providers. Use `-n auto` (`pytest-xdist`, included in `requirements-dev.lock.txt`) for parallel full-suite runs, or omit `-n auto` when running a single file or using `--pdb`/`-s`. Pytest treats `ResourceWarning` as an error: open SQLite through `book_library.storage.open_sqlite` (or `connect` for read-only index generations) inside a `with` block, which closes the connection. The standard `sqlite3.connect` context manager only commits. Browser tests run a disposable server on port 18767 with paid work and the production intake worker disabled. They must not use real books or keys. Automated accessibility checks supplement, rather than replace, keyboard and screen-reader review.
 
 `library app` (`src/book_library/desktop.py`) wraps the same server in a pywebview window; see [ADR 0008](adr/0008-native-desktop-window.md). `Reading Room.app` is generated from `macos/` by `scripts/build_mac_app.py` during setup and is not committed. Rebuild it with `--force` after editing those sources if setup has not run.
 
@@ -74,7 +74,7 @@ API type generation is offline: it exports the FastAPI schema without opening a 
 
 ### Continuous integration
 
-The Verify workflow runs the complete Python test suite on Python 3.12 and 3.15, the oldest and newest supported interpreters. The Python 3.12 source-release job also runs source setup, frontend and browser checks, the installed-source smoke test, and package/privacy checks. The Python 3.15 compatibility job installs the Python dependencies and runs the same Python suite without repeating that shared release work. Pip downloads are cached by interpreter and lockfiles, and npm downloads by the frontend lockfile; installed environments are recreated for every job. New pushes cancel superseded runs for the same branch or pull request.
+The Verify workflow exercises Python 3.12 and 3.15, the oldest and newest supported interpreters, running the Python test suite in parallel (`pytest -n auto`). On pull requests, `macOS source release (Python 3.12)` runs on `macos-latest` with source setup (including `npm run types` and `npm run build` with typecheck), public boundary and documentation checks, the full Python suite, frontend lint/unit/OpenAPI-drift checks, headless Playwright browser checks (`--only-shell`), the installed-source smoke test, and sdist/wheel archive checks; `Linux Python compatibility (Python 3.15)` runs on `ubuntu-latest` with the Python suite (skipping only the macOS applet tests in `tests/test_mac_app.py`, which run on macOS 3.12) without repeating the shared release work. Pushes to `main` and manual workflow runs also run `macOS Python compatibility (Python 3.15)` on `macos-latest` so `main` retains full macOS 3.15 coverage while pull requests need only one macOS runner. Pip downloads and built wheels are cached per OS, architecture, interpreter, and lockfiles (with prefix fallback so dev-only lock updates keep compiled runtime wheels), npm downloads by the frontend lockfile, and Playwright's headless shell by Playwright version; installed environments are recreated for every job. New pushes cancel superseded runs for the same branch or pull request.
 
 ## Run the development servers
 

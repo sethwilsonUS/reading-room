@@ -206,11 +206,58 @@ def test_missing_routes_never_serve_spa_html(client, path):
 
 def test_schema_export_is_offline_and_contains_discriminated_page_types():
     app = create_app(object(), enable_intake_worker=False)
+    routes_before = list(app.routes)
     schema = app.openapi()
+    assert list(app.routes) == routes_before
+    assert app.openapi() is schema
     assert schema['components']['schemas']['UiPage']['discriminator']['propertyName'] == 'page'
     assert 'ReviewData' in schema['components']['schemas']
+    assert 'UiAction' in schema['components']['schemas']
+    assert 'UiError' in schema['components']['schemas']
     assert '/api/ui/search' in schema['paths']
-    assert 'application/json' in schema['paths']['/api/ui/search']['post']['requestBody']['content']
+    search_post = schema['paths']['/api/ui/search']['post']
+    assert 'application/json' in search_post['requestBody']['content']
+    assert {'200', '400', '403', '404', '409'}.issubset(search_post['responses'])
+
+    # Adding a route invalidates the cached OpenAPI schema.
+    @app.get('/api/extra-check')
+    async def extra_check():
+        return {'ok': True}
+
+    updated = app.openapi()
+    assert updated is not schema
+    assert '/api/extra-check' in updated['paths']
+
+
+def test_ui_endpoint_wrapper_still_validates_non_response_returns():
+    import asyncio
+    from fastapi.exceptions import ResponseValidationError
+    from book_library.ui_routes import _api_endpoint
+
+    async def valid_redirect():
+        return {'redirect': '/books'}
+
+    async def invalid_payload():
+        return {'unexpected': 'shape'}
+
+    wrapped_valid = _api_endpoint(valid_redirect, validate_response=True)
+    response = asyncio.run(wrapped_valid())
+    assert response.status_code == 200
+    assert json.loads(response.body) == {'redirect': '/books'}
+
+    wrapped_invalid = _api_endpoint(invalid_payload, validate_response=True)
+    with pytest.raises(ResponseValidationError) as exc_info:
+        asyncio.run(wrapped_invalid())
+    assert not isinstance(exc_info.value, ValueError)
+
+    # Through the real app exception handlers, a server response-contract bug
+    # must produce HTTP 500 (unexpected_error), not HTTP 400 (value_error).
+    app = create_app(FakeLibrary(), enable_intake_worker=False)
+    app.add_api_route('/api/ui/_invalid-contract-test', wrapped_invalid, methods=['GET'])
+    with TestClient(app, base_url=ORIGIN, raise_server_exceptions=False) as client:
+        bad = client.get('/api/ui/_invalid-contract-test')
+        assert bad.status_code == 500
+        assert 'could not finish' in bad.json()['error']
 
 
 def test_built_shell_has_fresh_matching_nonce_without_loading_library(tmp_path):
