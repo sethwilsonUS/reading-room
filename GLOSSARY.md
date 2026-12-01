@@ -58,7 +58,8 @@ page is not a printed page.
 
 **Standard reference**: An edition-independent division used to cite classic
 and ancient texts, such as a book, chapter, and section number. It locates the
-same text across editions and translations without implying a printed page.
+same text across editions and translations that share its numbering convention,
+or across conventions where a mapping exists, without implying a printed page.
 _Avoid_: Canonical citation, classical reference.
 
 **Page witness**: Another identified copy of the same edition, consulted to

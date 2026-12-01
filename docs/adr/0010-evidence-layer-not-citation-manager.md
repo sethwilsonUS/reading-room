@@ -6,9 +6,10 @@ The Reading Room is the authority on what a library source says and exactly wher
 verified quotations, locators, edition and format evidence, and scoped contributor
 roles. A dedicated citation manager (Zotero) remains the bibliography of record for
 style formatting, word-processor integration, and sources outside the library. The
-Reading Room therefore exports verified records to the citation manager instead of
-growing its own multi-style formatter, and its citation work concentrates on proving
-quotations and locators against the source copy actually used.
+Reading Room will therefore export verified records to the citation manager instead of
+growing its own multi-style formatter, and its citation work will concentrate on proving
+quotations and locators against the source copy actually used (planned; not yet
+implemented in this release).
 
 ## Considered options
 

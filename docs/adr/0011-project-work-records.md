@@ -6,24 +6,30 @@ SMU's required syllabus statement directs students to keep timestamped records o
 AI chats and agentic AI work and warns that credit may be lost if they cannot be
 produced. SMU's honor-code guidance treats deleting AI histories to conceal use as
 impeding an investigation. A record of AI assistance alone, however, documents what
-the author did not do while leaving the author's own work implicit. The project work
-record therefore gives the author's work and the AI assistance equal standing, and
-presents the author's work first.
+the author did not do while leaving the author's own work implicit. The planned
+project work record (not yet implemented in this release) will therefore give the
+author's work and the AI assistance equal standing, and present the author's work
+first.
 
 The same evidence is valuable outside coursework, for example when a church asks how
 a lesson was prepared or when a published article discloses AI assistance. The work
-record is therefore a reusable component with its own interface rather than a
-course-only feature. It is on by default for course projects and can be enabled for
-any other project or series. Google Docs is the writing surface throughout. The
-Reading Room is the component's first producer, not its only one.
+record will therefore be built as a reusable component with its own interface rather
+than a course-only feature. It will be on by default for course projects and can be
+enabled for any other project or series. Google Docs is the intended writing surface
+throughout. The Reading Room will be the component's first producer, not its only
+one.
 
 ## Decision
 
 The author's work:
 
-- Archive the document's version history at each pre-submission check (revision
-  times, authors, and revision text where export is available) and derive a drafting
-  timeline: sessions, dates, and growth of the draft.
+- Archive the document's available version history at each pre-submission check
+  (revision times, authors, and revision text where export is available) and derive a
+  drafting timeline: sessions, dates, and growth of the draft. Because the Google
+  Drive API can omit or merge older revisions on frequently edited documents, and
+  deleting the Google Doc before archiving makes its history unavailable, mark the
+  archived history and derived timeline as potentially incomplete rather than
+  complete authorship evidence.
 - Measure the origin of the final text by distinguishing the author's revisions from
   accepted proofreader suggestions, labelled as a measure of textual origin, not of
   ideas or argument.
@@ -77,11 +83,14 @@ Integrity, retention, and export:
 
 ## Consequences
 
-Records consume storage and contain private material, including the author's reading
-activity for recorded projects, so they stay in private state, are included in
-backups, and never enter public reports. Reading activity is recorded only within
-projects that have the record enabled. Agents must declare the active project for
-automatic capture; unlinked work must be linked afterwards, and the linking is visible
-in the record. Projects that have not enabled the record keep the lighter
-research-use history. The record evidences process; it cannot prove the origin of
-ideas, and its textual-origin measure is presented with that limit.
+Once implemented, records will consume storage and contain private material, including
+the author's reading activity for recorded projects, so they will stay in private
+state, be included in backups, and never enter public reports. Reading activity will
+be recorded only within projects that have the record enabled. Agents will have to
+declare the active project for automatic capture; unlinked work will need to be
+linked afterwards, and the linking will be visible in the record. Projects that have
+not enabled the record will keep the lighter research-use history. The record
+evidences process rather than complete authorship: Drive revision lists can omit or
+merge older revisions (and deleting a Google Doc before archiving removes its
+history), the record cannot prove the origin of ideas, and its drafting timeline and
+textual-origin measure will be presented with those limits.
