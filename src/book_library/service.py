@@ -1097,8 +1097,10 @@ class Library:
                 warnings.append(message);hit['limitations'].append(message)
             if offset or end<len(p['text']):warnings.append('This is a bounded fragment of the matched passage. Use continuation offsets to read the rest.')
             if omitted_context:warnings.append('Surrounding context reached the display limit; adjacent passages remain available.')
-            public_work={k:w[k] for k in ('id','edition_id','volume_id','title','author','contributors','profile') if k in w}
+            public_work={k:w[k] for k in ('id','edition_id','volume_id','title','author','contributors','profile','ai_processing_permission','local_only') if k in w}
             public_work['metadata']={k:w.get('metadata',{}).get(k) for k in ('edition','publication_year','publisher','isbn','source_url') if w.get('metadata',{}).get(k) is not None}
+        if callable(getattr(self, 'ai_permission', None)):
+            public_work['ai_processing_permission']=self.ai_permission(w['id'])
         return {'passage':hit,'blocks':blocks,'work':public_work,'section':section,'previous':prev[0] if prev else None,'next':nxt[0] if nxt else None,'context_limit':context,'truncated':end<len(p['text']) or offset>0 or omitted_context,'warnings':warnings,'offset':offset,'next_offset':end if end<len(p['text']) else None,'previous_offset':max(0,offset-max_chars) if offset else None,'passage_chars':len(p['text']),'max_chars':max_chars}
 
     def cite(self,passage_id,locator=None,segment_id=None):

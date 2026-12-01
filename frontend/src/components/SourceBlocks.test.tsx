@@ -1,6 +1,7 @@
 import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { SourceBlocks, codepointOffset, sourceRanges } from './SourceBlocks';
 
 describe('source text and durable coordinates', () => {
@@ -125,5 +126,59 @@ describe('source text and durable coordinates', () => {
       '/units/unit%3A1?anchor=source%3A1#source%3A1',
     );
     expect(screen.getByText(/table exceeds the display limit/)).toBeVisible();
+  });
+
+  it('highlights the active spoken sentence alongside marks without changing source text nodes when idle', async () => {
+    const user = userEvent.setup();
+    const onReadFromBlock = vi.fn();
+    const labels = new Map([['b1', 'Read from here — paragraph 1']]);
+
+    const { container, rerender } = render(
+      <MemoryRouter>
+        <article>
+          <SourceBlocks
+            unit={{ id: 'u1' }}
+            blocks={[{ id: 'b1', text: 'A😀BC. Next sentence.', source_char_start: 10 }]}
+            onReadFromBlock={onReadFromBlock}
+            blockTriggerLabels={labels}
+          />
+        </article>
+      </MemoryRouter>,
+    );
+
+    // Idle state keeps a direct Text node inside [data-source-text] and places the trigger outside it.
+    const sourceText = container.querySelector('#b1 [data-source-text]')!;
+    expect(sourceText.firstChild?.nodeType).toBe(Node.TEXT_NODE);
+    expect(sourceText.textContent).toBe('A😀BC. Next sentence.');
+    const trigger = screen.getByRole('button', { name: 'Read from here — paragraph 1' });
+    expect(sourceText.contains(trigger)).toBe(false);
+    await user.click(trigger);
+    expect(onReadFromBlock).toHaveBeenCalledWith('b1');
+
+    // Active sentence wraps the spoken code-point slice cleanly with overlapping <mark> ranges.
+    rerender(
+      <MemoryRouter>
+        <article>
+          <SourceBlocks
+            unit={{ id: 'u1' }}
+            blocks={[{ id: 'b1', text: 'A😀BC. Next sentence.', source_char_start: 10 }]}
+            ranges={[{ block_id: 'b1', start: 11, end: 13 }]}
+            activeSentence={{ blockId: 'b1', start: 0, end: 5 }}
+            activeBlockId="b1"
+            onReadFromBlock={onReadFromBlock}
+            blockTriggerLabels={labels}
+          />
+        </article>
+      </MemoryRouter>,
+    );
+
+    const activeSpan = container.querySelector('[data-read-aloud-active="true"]')!;
+    expect(activeSpan).toHaveTextContent('A😀BC.');
+    expect(activeSpan.querySelector('mark')).toHaveTextContent('😀B');
+    const root = container.querySelector('article')!;
+    const range = document.createRange();
+    range.setStart(activeSpan.querySelector('mark')!.firstChild!, 0);
+    range.setEnd(sourceText.lastChild!, 5);
+    expect(sourceRanges(range, root)).toEqual([{ block_id: 'b1', start: 11, end: 20 }]);
   });
 });

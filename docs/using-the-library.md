@@ -46,6 +46,14 @@ For long units, follow the returned continuation information. Source structure, 
 
 Use the **Appearance** control in the header or **Display options** inside a reading view to choose between **System** (follows macOS light or dark appearance by default), **Paper**, **Dark**, and **High contrast** themes. Reading views also provide in-app controls for text size (90%–270%), font family (Book serif, Clean sans, or locally bundled Atkinson Hyperlegible under SIL OFL 1.1), line spacing, and line length. Preferences are stored locally in the browser or desktop window and reflow reading text inside the window without horizontal panning; automated contrast and reflow checks supplement, rather than replace, manual zoom and screen-reader listening checks.
 
+### Read aloud
+
+Reading units and passage views include **Read aloud** controls and a **Read from here** button above every readable heading, paragraph, table, and source note. As speech plays, the current sentence is highlighted with theme-matched contrast and scrolled toward the vertical centre of the window (using instant scroll without animation when **Reduce motion** is enabled).
+
+- **Keyboard controls:** Every action is tabbable in the **Read aloud** bar (`Read aloud` / `Pause` / `Resume`, `Stop`, `Previous sentence`, `Next sentence`, `Previous paragraph`, `Next paragraph`, and `Read-aloud options`). Modifier-key shortcuts (`Alt+Shift+P` / `Option+Shift+P` to start, pause, or resume; `Alt+Shift+S` to stop; `Alt+Shift+Left/Right` for sentences; `Alt+Shift+Up/Down` for paragraphs) work outside text inputs and form fields, and status changes announce through a permanently mounted live region.
+- **Local voices by default:** Read-aloud uses local on-device system voices (`localService`) by default so source text does not leave your machine. Any non-local (cloud) voice option stays off by default and is disabled and refused for sources marked local-only.
+- **Reading order and unit boundaries:** Headings and body paragraphs are read in document order, followed by source notes after the main text (controlled by **Include source notes** in **Read-aloud options**; starting directly from a note reads from that note). Reaching the end of a reading unit or continuation page stops cleanly without silently looping or moving focus, announces the boundary, and offers explicit links to continue the unit, open the next reading unit, or read again from the start. Navigating away stops playback immediately. Automated browser checks supplement, rather than replace, manual listening checks at your zoom level.
+
 ## Create citation drafts
 
 Choose **Cite this passage** or a reading unit's citation action for Chicago notes-and-bibliography drafts. The app provides a full note, shortened note, and bibliography entry. Copy or export plain text, Markdown, or JSON.

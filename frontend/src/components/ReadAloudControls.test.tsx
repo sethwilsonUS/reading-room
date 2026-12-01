@@ -1,0 +1,505 @@
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { MemoryRouter } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pageKey } from '../api';
+import { PassagePage, UnitPage } from '../pages/ReadingPages';
+import { READ_ALOUD_STORAGE_KEY } from '../readAloud';
+
+interface MockUtterance {
+  text: string;
+  voice: SpeechSynthesisVoice | null;
+  lang: string;
+  rate: number;
+  onstart: ((event: Event) => void) | null;
+  onend: ((event: Event) => void) | null;
+  onerror: ((event: { error: string }) => void) | null;
+  onpause: ((event: Event) => void) | null;
+  onresume: ((event: Event) => void) | null;
+}
+
+function makeVoice(
+  voiceURI: string,
+  name: string,
+  lang: string,
+  localService: boolean,
+  isDefault = false,
+): SpeechSynthesisVoice {
+  return {
+    voiceURI,
+    name,
+    lang,
+    localService,
+    default: isDefault,
+  } as SpeechSynthesisVoice;
+}
+
+function installMockSpeechSynthesis(initialVoices: SpeechSynthesisVoice[]) {
+  let voices = [...initialVoices];
+  const spoken: MockUtterance[] = [];
+  const listeners = new Set<() => void>();
+  let speaking = false;
+  let paused = false;
+
+  class FakeUtterance implements MockUtterance {
+    text: string;
+    voice: SpeechSynthesisVoice | null = null;
+    lang = 'en-US';
+    rate = 1;
+    onstart: ((event: Event) => void) | null = null;
+    onend: ((event: Event) => void) | null = null;
+    onerror: ((event: { error: string }) => void) | null = null;
+    onpause: ((event: Event) => void) | null = null;
+    onresume: ((event: Event) => void) | null = null;
+
+    constructor(text: string) {
+      this.text = text;
+    }
+  }
+
+  const synth = {
+    get speaking() {
+      return speaking;
+    },
+    get paused() {
+      return paused;
+    },
+    pending: false,
+    getVoices: vi.fn(() => voices),
+    speak: vi.fn((utterance: MockUtterance) => {
+      speaking = true;
+      paused = false;
+      spoken.push(utterance);
+      utterance.onstart?.(new Event('start'));
+    }),
+    pause: vi.fn(() => {
+      if (speaking) paused = true;
+    }),
+    resume: vi.fn(() => {
+      if (paused) paused = false;
+    }),
+    cancel: vi.fn(() => {
+      speaking = false;
+      paused = false;
+    }),
+    addEventListener: vi.fn((type: string, fn: () => void) => {
+      if (type === 'voiceschanged') listeners.add(fn);
+    }),
+    removeEventListener: vi.fn((type: string, fn: () => void) => {
+      if (type === 'voiceschanged') listeners.delete(fn);
+    }),
+  };
+
+  Object.defineProperty(window, 'speechSynthesis', {
+    configurable: true,
+    writable: true,
+    value: synth,
+  });
+  vi.stubGlobal('SpeechSynthesisUtterance', FakeUtterance);
+
+  return {
+    synth,
+    spoken,
+    setVoices(next: SpeechSynthesisVoice[]) {
+      voices = [...next];
+      for (const listener of listeners) listener();
+    },
+    finishLast() {
+      const last = spoken.at(-1);
+      expect(last).toBeDefined();
+      speaking = false;
+      paused = false;
+      last!.onend?.(new Event('end'));
+    },
+  };
+}
+
+function renderReadingPage(
+  path: string,
+  page: 'unit' | 'read',
+  data: Record<string, unknown>,
+  component: React.ReactNode,
+) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity }, mutations: { retry: false } },
+  });
+  client.setQueryData(pageKey(path), { page, title: 'Synthetic Reading', nav: 'books', data });
+  return render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={[path]}>{component}</MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+const LOCAL_SAMANTHA = makeVoice('local.samantha', 'Samantha', 'en-US', true, true);
+const LOCAL_DANIEL = makeVoice('local.daniel', 'Daniel', 'en-GB', true, false);
+const CLOUD_ARIA = makeVoice('cloud.aria', 'Cloud Aria', 'en-US', false, true);
+
+const sampleUnitData = (overrides?: Record<string, unknown>) => ({
+  reading: {
+    unit: { id: 'u1', title: 'A gathering', attribution: 'Jane Doe' },
+    work: { id: 'w1', title: 'The River and the Thread' },
+    next: { id: 'u2', title: 'Another chapter' },
+    blocks: [
+      { id: 'h1', kind: 'heading', role: 'body', text: 'A gathering' },
+      {
+        id: 'p1',
+        kind: 'paragraph',
+        role: 'body',
+        text: 'Copper birds gather beside the river. A thread connects their stories.',
+      },
+      { id: 'p2', kind: 'paragraph', role: 'body', text: 'A second line continues quietly.' },
+      { id: 'n1', kind: 'note', role: 'note', text: 'A source note clarifies the river.' },
+    ],
+    ...overrides,
+  },
+  saved: false,
+});
+
+beforeEach(() => {
+  localStorage.clear();
+  sessionStorage.clear();
+  vi.mocked(Element.prototype.scrollIntoView).mockClear();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe('ReadAloudControls and reading-page integration', () => {
+  it('mounts a permanent live region, starts from any paragraph, supports pause/resume/skip/stop by keyboard, and ignores shortcuts in form inputs', async () => {
+    const user = userEvent.setup();
+    const speech = installMockSpeechSynthesis([CLOUD_ARIA, LOCAL_SAMANTHA, LOCAL_DANIEL]);
+
+    const { container } = renderReadingPage('/units/u1', 'unit', sampleUnitData(), <UnitPage />);
+    const readAloudRegion = screen.getByRole('region', { name: 'Read aloud' });
+    const status = within(readAloudRegion).getByRole('status');
+    expect(status).toBeInTheDocument();
+    expect(status).toHaveTextContent('');
+
+    // Start directly from paragraph 1 using its accessible per-paragraph trigger.
+    await user.click(screen.getByRole('button', { name: 'Read from here — paragraph 1' }));
+    expect(speech.spoken).toHaveLength(1);
+    expect(speech.spoken[0].text).toBe('Copper birds gather beside the river.');
+    expect(speech.spoken[0].voice?.localService).toBe(true);
+    expect(speech.spoken[0].voice?.name).toBe('Samantha');
+    expect(status).toHaveTextContent('Reading aloud from paragraph 1, sentence 2 of 6.');
+    expect(container.querySelector('[data-read-aloud-active="true"]')).toHaveTextContent(
+      'Copper birds gather beside the river.',
+    );
+    expect(Element.prototype.scrollIntoView).toHaveBeenLastCalledWith({
+      block: 'center',
+      inline: 'nearest',
+      behavior: 'smooth',
+    });
+
+    // Next sentence via Alt+Shift+ArrowRight highlights the second sentence of paragraph 1.
+    fireEvent.keyDown(window, {
+      altKey: true,
+      shiftKey: true,
+      code: 'ArrowRight',
+      key: 'ArrowRight',
+    });
+    expect(speech.spoken).toHaveLength(2);
+    expect(speech.spoken[1].text).toBe('A thread connects their stories.');
+    expect(container.querySelector('[data-read-aloud-active="true"]')).toHaveTextContent(
+      'A thread connects their stories.',
+    );
+    expect(status).toHaveTextContent('Skipped to paragraph 1, sentence 3 of 6.');
+
+    // Next paragraph via Alt+Shift+ArrowDown jumps to paragraph 2.
+    fireEvent.keyDown(window, {
+      altKey: true,
+      shiftKey: true,
+      code: 'ArrowDown',
+      key: 'ArrowDown',
+    });
+    expect(speech.spoken.at(-1)?.text).toBe('A second line continues quietly.');
+    expect(status).toHaveTextContent('Skipped to paragraph 2.');
+
+    // Previous paragraph via button jumps back to paragraph 1.
+    await user.click(screen.getByRole('button', { name: 'Previous paragraph' }));
+    expect(speech.spoken.at(-1)?.text).toBe('Copper birds gather beside the river.');
+
+    // Pause and resume via macOS Option+Shift+P dead-key event (`code: 'KeyP'`).
+    fireEvent.keyDown(window, { altKey: true, shiftKey: true, code: 'KeyP', key: '∏' });
+    expect(speech.synth.pause).toHaveBeenCalledTimes(1);
+    expect(status).toHaveTextContent('Read-aloud paused at sentence 2 of 6.');
+
+    // Shortcuts must NEVER hijack editable form inputs (e.g. Research note textarea).
+    const notesTextarea = screen.getByLabelText(/Your note/i);
+    notesTextarea.focus();
+    fireEvent.keyDown(notesTextarea, { altKey: true, shiftKey: true, code: 'KeyP', key: 'P' });
+    expect(speech.synth.resume).not.toHaveBeenCalled();
+    expect(status).toHaveTextContent('Read-aloud paused at sentence 2 of 6.');
+
+    // Blur back out and resume via keyboard shortcut.
+    (document.activeElement as HTMLElement).blur();
+    fireEvent.keyDown(window, { altKey: true, shiftKey: true, code: 'KeyP', key: 'P' });
+    expect(speech.synth.resume).toHaveBeenCalledTimes(1);
+    expect(status).toHaveTextContent('Read-aloud resumed at sentence 2 of 6.');
+
+    // Stop via Stop button keeps focus on the aria-disabled button instead of dropping to body.
+    const stopButton = screen.getByRole('button', { name: 'Stop' });
+    stopButton.focus();
+    await user.keyboard('{Enter}');
+    expect(speech.synth.cancel).toHaveBeenCalled();
+    expect(stopButton).toHaveAttribute('aria-disabled', 'true');
+    expect(stopButton).toHaveFocus();
+    expect(status).toHaveTextContent('Read-aloud stopped.');
+    expect(container.querySelector('[data-read-aloud-active="true"]')).toBeNull();
+  });
+
+  it('respects prefers-reduced-motion by scrolling with behavior auto instead of smooth', async () => {
+    const user = userEvent.setup();
+    installMockSpeechSynthesis([LOCAL_SAMANTHA]);
+    vi.mocked(window.matchMedia).mockImplementation(
+      (query: string) =>
+        ({
+          matches: query === '(prefers-reduced-motion: reduce)',
+          media: query,
+          onchange: null,
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+          dispatchEvent: vi.fn(),
+        }) as unknown as MediaQueryList,
+    );
+
+    renderReadingPage('/units/u1', 'unit', sampleUnitData(), <UnitPage />);
+    await user.click(screen.getByRole('button', { name: 'Read aloud' }));
+    expect(Element.prototype.scrollIntoView).toHaveBeenLastCalledWith({
+      block: 'center',
+      inline: 'nearest',
+      behavior: 'auto',
+    });
+  });
+
+  it('disables and refuses cloud voices for local-only sources even if previously saved in storage', async () => {
+    const user = userEvent.setup();
+    localStorage.setItem(
+      READ_ALOUD_STORAGE_KEY,
+      JSON.stringify({
+        rate: 1.25,
+        voiceURI: CLOUD_ARIA.voiceURI,
+        allowCloudVoices: true,
+        includeNotes: true,
+      }),
+    );
+    const speech = installMockSpeechSynthesis([CLOUD_ARIA, LOCAL_SAMANTHA]);
+
+    renderReadingPage(
+      '/units/u1',
+      'unit',
+      sampleUnitData({
+        work: {
+          id: 'w1',
+          title: 'Licensed Library Resource',
+          ai_processing_permission: {
+            permission: 'local_only',
+            is_local_only: true,
+            reason: 'Institutional library license prohibits external processing.',
+          },
+        },
+      }),
+      <UnitPage />,
+    );
+
+    expect(screen.getByText('Local voices only')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Read-aloud options' }));
+
+    const cloudCheckbox = screen.getByRole('checkbox', { name: /Allow cloud voices/i });
+    expect(cloudCheckbox).toBeDisabled();
+    expect(cloudCheckbox).not.toBeChecked();
+
+    const voiceSelect = screen.getByLabelText('Voice');
+    const cloudOption = within(voiceSelect).getByRole('option', { name: /Cloud Aria/i });
+    expect(cloudOption).toBeDisabled();
+
+    // Starting read-aloud falls back to the local system voice and never sends text to Cloud Aria.
+    await user.click(screen.getByRole('button', { name: 'Read aloud' }));
+    expect(speech.spoken).toHaveLength(1);
+    expect(speech.spoken[0].voice?.localService).toBe(true);
+    expect(speech.spoken[0].voice?.voiceURI).toBe(LOCAL_SAMANTHA.voiceURI);
+    expect(speech.spoken[0].rate).toBe(1.25);
+
+    // If zero local voices exist on a local-only source, speechSynthesis.speak is refused completely.
+    act(() => {
+      speech.setVoices([CLOUD_ARIA]);
+    });
+    await user.click(screen.getByRole('button', { name: 'Stop' }));
+    const callsBefore = speech.synth.speak.mock.calls.length;
+    await user.click(screen.getByRole('button', { name: 'Read aloud' }));
+    expect(speech.synth.speak.mock.calls.length).toBe(callsBefore);
+    const status = within(screen.getByRole('region', { name: 'Read aloud' })).getByRole('status');
+    expect(status).toHaveTextContent(/Cloud voices are disabled for this local-only source/i);
+  });
+
+  it('reads headings, body paragraphs, and source notes in order and handles reading-unit boundaries cleanly', async () => {
+    const user = userEvent.setup();
+    const speech = installMockSpeechSynthesis([LOCAL_SAMANTHA]);
+
+    const { container } = renderReadingPage('/units/u1', 'unit', sampleUnitData(), <UnitPage />);
+    await user.click(screen.getByRole('button', { name: 'Read aloud' }));
+
+    const expectedOrder = [
+      'A gathering',
+      'Copper birds gather beside the river.',
+      'A thread connects their stories.',
+      'A second line continues quietly.',
+      'Source notes',
+      'A source note clarifies the river.',
+    ];
+
+    for (const [i, expected] of expectedOrder.entries()) {
+      expect(speech.spoken[i].text).toBe(expected);
+      if (expected === 'Source notes') {
+        expect(container.querySelector('#source-notes-heading')).toHaveAttribute(
+          'data-read-aloud-active',
+          'true',
+        );
+      }
+      act(() => {
+        speech.finishLast();
+      });
+    }
+
+    // End of unit: highlight cleared, boundary region shown with next unit link and restart button.
+    expect(container.querySelector('[data-read-aloud-active="true"]')).toBeNull();
+    const status = within(screen.getByRole('region', { name: 'Read aloud' })).getByRole('status');
+    expect(status).toHaveTextContent(
+      'End of reading unit: A gathering. Next reading unit available: Another chapter.',
+    );
+    expect(screen.getByRole('link', { name: 'Open next unit: Another chapter' })).toHaveAttribute(
+      'href',
+      '/units/u2',
+    );
+
+    // Activating "Read again from start" removes the boundary button and moves focus safely to Pause.
+    const restart = screen.getByRole('button', { name: 'Read again from start' });
+    restart.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: 'Pause' })).toHaveFocus();
+    expect(speech.spoken.at(-1)?.text).toBe('A gathering');
+  });
+
+  it('works on passage views, cancels audio on unmount and pagehide, and ignores stale speech callbacks', async () => {
+    const user = userEvent.setup();
+    const speech = installMockSpeechSynthesis([LOCAL_SAMANTHA]);
+
+    const { unmount } = renderReadingPage(
+      '/read/p1',
+      'read',
+      {
+        context: 3,
+        saved: false,
+        reading: {
+          passage: {
+            id: 'p1',
+            work_id: 'w1',
+            title: 'The River and the Thread',
+            attribution: 'Jane Doe',
+            location: 'Page 12',
+          },
+          work: { id: 'w1', title: 'The River and the Thread' },
+          next: 'p2',
+          blocks: [
+            { id: 'b1', kind: 'paragraph', selected: true, text: 'First passage sentence.' },
+            { id: 'n1', kind: 'note', selected: false, text: 'Passage footnote.' },
+            { id: 'b2', kind: 'paragraph', selected: false, text: 'Following body paragraph.' },
+          ],
+        },
+      },
+      <PassagePage />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Read aloud' }));
+    const firstUtterance = speech.spoken[0];
+    expect(firstUtterance.text).toBe('First passage sentence.');
+
+    // Body precedes passage note even when note appeared between paragraphs.
+    act(() => {
+      speech.finishLast();
+    });
+    expect(speech.spoken[1].text).toBe('Following body paragraph.');
+    const secondUtterance = speech.spoken[1];
+
+    // Stale callback from first utterance is ignored cleanly.
+    act(() => {
+      firstUtterance.onend?.(new Event('end'));
+      firstUtterance.onerror?.({ error: 'synthesis-failed' });
+    });
+    expect(speech.spoken).toHaveLength(2);
+
+    // pagehide and unmount cancel browser speech so ghost audio cannot leak.
+    const cancelsBefore = speech.synth.cancel.mock.calls.length;
+    fireEvent(window, new Event('pagehide'));
+    expect(speech.synth.cancel.mock.calls.length).toBeGreaterThan(cancelsBefore);
+
+    const cancelsBeforeUnmount = speech.synth.cancel.mock.calls.length;
+    unmount();
+    expect(speech.synth.cancel.mock.calls.length).toBeGreaterThan(cancelsBeforeUnmount);
+
+    // Late callback after unmount does not trigger new speech.
+    const speaksAfterUnmount = speech.synth.speak.mock.calls.length;
+    secondUtterance.onend?.(new Event('end'));
+    expect(speech.synth.speak.mock.calls.length).toBe(speaksAfterUnmount);
+  });
+
+  it('closes Read-aloud options on Escape and returns focus to the options toggle button', async () => {
+    const user = userEvent.setup();
+    installMockSpeechSynthesis([LOCAL_SAMANTHA]);
+
+    renderReadingPage('/units/u1', 'unit', sampleUnitData(), <UnitPage />);
+    const toggle = screen.getByRole('button', { name: 'Read-aloud options' });
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    const rateSelect = screen.getByLabelText('Reading speed');
+    rateSelect.focus();
+    await user.keyboard('{Escape}');
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(toggle).toHaveFocus();
+  });
+
+  it('clears active sentence on synthesis error so disabled skip buttons do not resume playback, and resets note override when returning to body paragraphs', async () => {
+    const user = userEvent.setup();
+    const speech = installMockSpeechSynthesis([LOCAL_SAMANTHA]);
+
+    renderReadingPage('/units/u1', 'unit', sampleUnitData(), <UnitPage />);
+    const region = screen.getByRole('region', { name: 'Read aloud' });
+    const status = within(region).getByRole('status');
+
+    // Synthesis error clears active state so clicking aria-disabled Next sentence does not start playback.
+    await user.click(screen.getByRole('button', { name: 'Read aloud' }));
+    const failingUtterance = speech.spoken[0];
+    act(() => {
+      failingUtterance.onerror?.({ error: 'synthesis-failed' });
+    });
+    expect(status).toHaveTextContent(/speech service reported an error/i);
+    const nextButton = screen.getByRole('button', { name: 'Next sentence' });
+    expect(nextButton).toHaveAttribute('aria-disabled', 'true');
+    const callsBeforeSkip = speech.spoken.length;
+    await user.click(nextButton);
+    expect(speech.spoken.length).toBe(callsBeforeSkip);
+    expect(status).toHaveTextContent('Start read-aloud first to skip between sentences.');
+
+    // Uncheck "Include source notes", start directly from source note 1, then start from body paragraph 2:
+    // returning to body paragraph 2 must finish at the body end without reading notes again.
+    await user.click(screen.getByRole('button', { name: 'Read-aloud options' }));
+    await user.click(screen.getByRole('checkbox', { name: /Include source notes/i }));
+    await user.click(screen.getByRole('button', { name: 'Read from here — source note 1' }));
+    expect(speech.spoken.at(-1)?.text).toBe('A source note clarifies the river.');
+
+    await user.click(screen.getByRole('button', { name: 'Read from here — paragraph 2' }));
+    expect(speech.spoken.at(-1)?.text).toBe('A second line continues quietly.');
+    act(() => {
+      speech.finishLast();
+    });
+    expect(status).toHaveTextContent(
+      'End of reading unit: A gathering. Next reading unit available: Another chapter.',
+    );
+  });
+});

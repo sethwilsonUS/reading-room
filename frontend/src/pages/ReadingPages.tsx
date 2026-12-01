@@ -30,8 +30,10 @@ import {
   type DataRecord,
   type SourceRange,
 } from '../components/SourceBlocks';
+import { ReadAloudControls, useReadAloud } from '../components/ReadAloudControls';
 import { ReadingDisplayControls } from '../components/ReadingDisplayControls';
 import { SuggestionInput } from '../components/SuggestionInput';
+import { SOURCE_NOTES_HEADING_ID, isLocalOnlySource, sourceLocalOnlyReason } from '../readAloud';
 
 const labels = [
   ['full_note', 'Full footnote or endnote'],
@@ -652,10 +654,31 @@ export function ContentsPage() {
 
 function PassageContent({ data }: { data: DataRecord }) {
   const navigate = useNavigate();
+  const passageRoot = useRef<HTMLElement>(null);
   const reading = record(data.reading);
   const passage = record(reading.passage);
   const context = number(data.context, 3);
   const id = encode(passage.id);
+  const readAloud = useReadAloud({
+    readingKey: `passage:${text(passage.id)}:${context}:${number(reading.offset)}`,
+    blocks: reading.blocks,
+    mode: 'passage',
+    isLocalOnly: isLocalOnlySource(reading),
+    localOnlyReason: sourceLocalOnlyReason(reading),
+    boundary: {
+      mode: 'passage',
+      currentTitle: text(passage.title, 'Passage'),
+      continueHref:
+        reading.next_offset != null
+          ? `/read/${id}?context=${context}&offset=${number(reading.next_offset)}`
+          : undefined,
+      continueLabel: reading.next_offset != null ? 'Continue this passage →' : undefined,
+      nextHref: reading.next ? `/read/${encode(reading.next)}?context=${context}` : undefined,
+      nextLabel: reading.next ? 'Next passage' : undefined,
+      bookHref: passage.work_id ? `/books/${encode(passage.work_id)}` : undefined,
+    },
+    containerRef: passageRoot,
+  });
   function updateContext(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const values = new URLSearchParams();
@@ -727,8 +750,17 @@ function PassageContent({ data }: { data: DataRecord }) {
         </form>
       </div>
       <ReadingDisplayControls />
-      <section className="reading-text" aria-label="Source passages">
-        <SourceBlocks blocks={reading.blocks} attribution={text(passage.attribution)} />
+      <ReadAloudControls controller={readAloud} />
+      <section ref={passageRoot} className="reading-text" aria-label="Source passages">
+        <SourceBlocks
+          blocks={reading.blocks}
+          attribution={text(passage.attribution)}
+          activeSentence={readAloud.activeHighlight}
+          activeBlockId={readAloud.activeBlockId}
+          onReadFromBlock={readAloud.startFromBlock}
+          blockTriggerLabels={readAloud.blockTriggerLabels}
+          blockKeyPrefix="passage"
+        />
       </section>
       <nav className="page-nav" aria-label="Continue this long passage">
         {reading.previous_offset != null && (
@@ -823,6 +855,28 @@ function UnitContent({ data }: { data: DataRecord }) {
   }, [reading.anchor, unit.id]);
   const blocks = array(reading.blocks);
   const notes = blocks.filter((v) => record(v).role === 'note');
+  const nextUnit = reading.next ? record(reading.next) : null;
+  const nextUnitTitle = nextUnit ? text(nextUnit.contextual_title) || text(nextUnit.title) : '';
+  const readAloud = useReadAloud({
+    readingKey: `unit:${text(unit.id)}:${number(reading.cursor)}`,
+    blocks: reading.blocks,
+    mode: 'unit',
+    isLocalOnly: isLocalOnlySource(reading),
+    localOnlyReason: sourceLocalOnlyReason(reading),
+    boundary: {
+      mode: 'unit',
+      currentTitle: text(unit.contextual_title) || text(unit.title) || 'Reading unit',
+      continueHref:
+        reading.next_cursor != null
+          ? `/units/${encode(unit.id)}?cursor=${number(reading.next_cursor)}`
+          : undefined,
+      continueLabel: reading.next_cursor != null ? 'Continue this unit →' : undefined,
+      nextHref: nextUnit?.id ? `/units/${encode(nextUnit.id)}` : undefined,
+      nextLabel: nextUnitTitle || undefined,
+      bookHref: returnUrl,
+    },
+    containerRef: root,
+  });
   return (
     <>
       <nav className="breadcrumb" aria-label="Location in the book">
@@ -890,6 +944,7 @@ function UnitContent({ data }: { data: DataRecord }) {
         )}
       </div>
       <ReadingDisplayControls />
+      <ReadAloudControls controller={readAloud} />
       <LocalForm className="selection-toolbar" action="/selections">
         <input type="hidden" name="unit_id" value={text(unit.id)} />
         <input type="hidden" name="source_ranges" value={JSON.stringify(ranges)} />
@@ -925,11 +980,37 @@ function UnitContent({ data }: { data: DataRecord }) {
           blocks={blocks.filter((v) => record(v).role !== 'note')}
           unit={unit}
           ranges={matchRanges}
+          activeSentence={readAloud.activeHighlight}
+          activeBlockId={readAloud.activeBlockId}
+          onReadFromBlock={readAloud.startFromBlock}
+          blockTriggerLabels={readAloud.blockTriggerLabels}
+          blockKeyPrefix="body"
         />
         {notes.length > 0 && (
           <section className="unit-source-notes" aria-labelledby="source-notes-heading">
-            <h2 id="source-notes-heading">Source notes</h2>
-            <SourceBlocks blocks={notes} unit={unit} ranges={matchRanges} />
+            <h2
+              id="source-notes-heading"
+              className={
+                readAloud.activeBlockId === SOURCE_NOTES_HEADING_ID
+                  ? 'read-aloud-sentence read-aloud-active-heading'
+                  : undefined
+              }
+              data-read-aloud-active={
+                readAloud.activeBlockId === SOURCE_NOTES_HEADING_ID ? 'true' : undefined
+              }
+            >
+              Source notes
+            </h2>
+            <SourceBlocks
+              blocks={notes}
+              unit={unit}
+              ranges={matchRanges}
+              activeSentence={readAloud.activeHighlight}
+              activeBlockId={readAloud.activeBlockId}
+              onReadFromBlock={readAloud.startFromBlock}
+              blockTriggerLabels={readAloud.blockTriggerLabels}
+              blockKeyPrefix="note"
+            />
           </section>
         )}
       </article>

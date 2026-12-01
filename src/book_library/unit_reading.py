@@ -197,6 +197,8 @@ def read_unit(lib, unit_id, anchor=None, cursor=0, max_chars=200000, match=None,
             anchor = source_ranges[0]['block_id']
             anchor_offset = source_ranges[0]['start']
     root_depth = nodes.get(unit['node_id'], {}).get('depth', 1)
+    if callable(getattr(lib, 'ai_permission', None)):
+        work['ai_processing_permission'] = lib.ai_permission(unit['work_id'])
     unit['contextual_title'] = unit['title'] + (' · ' + ancestors[-1]['title'] if ancestors else '')
     _note_links(raw)
     total = sum(max(1, len(b['text'])) for b in raw)

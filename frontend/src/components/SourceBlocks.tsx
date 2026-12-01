@@ -3,6 +3,13 @@ import { Link } from 'react-router-dom';
 
 export type DataRecord = Record<string, unknown>;
 export type SourceRange = { block_id: string; start: number; end: number };
+export type SentenceHighlightRange = {
+  blockId: string;
+  start: number;
+  end: number;
+  isTableFallback?: boolean;
+};
+
 export const record = (value: unknown): DataRecord =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as DataRecord) : {};
 export const array = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
@@ -57,7 +64,41 @@ export function sourceRanges(range: Range, root: HTMLElement): SourceRange[] {
     .filter((item) => item.end > item.start);
 }
 
-export function markedText(value: string, block: DataRecord, ranges: SourceRange[]): ReactNode {
+function renderSliceWithMarks(
+  chars: string[],
+  lo: number,
+  hi: number,
+  marks: { start: number; end: number }[],
+  keyPrefix: string,
+): ReactNode[] {
+  if (hi <= lo) return [];
+  const result: ReactNode[] = [];
+  let cursor = lo;
+  for (const [index, span] of marks.entries()) {
+    const markStart = Math.max(lo, span.start);
+    const markEnd = Math.min(hi, span.end);
+    if (markEnd <= markStart) continue;
+    if (markStart > cursor) {
+      result.push(chars.slice(cursor, markStart).join(''));
+    }
+    result.push(
+      <mark key={`${keyPrefix}-${index}`}>{chars.slice(markStart, markEnd).join('')}</mark>,
+    );
+    cursor = markEnd;
+  }
+  if (cursor < hi) {
+    result.push(chars.slice(cursor, hi).join(''));
+  }
+  return result;
+}
+
+export function markedText(
+  value: string,
+  block: DataRecord,
+  ranges: SourceRange[],
+  activeSentence?: SentenceHighlightRange | null,
+  blockKey?: string,
+): ReactNode {
   const chars = Array.from(value);
   const base = number(block.source_char_start);
   const spans = ranges
@@ -68,32 +109,59 @@ export function markedText(value: string, block: DataRecord, ranges: SourceRange
     }))
     .filter((range) => range.end > range.start)
     .sort((a, b) => a.start - b.start);
-  if (!spans.length) return value;
   const merged: { start: number; end: number }[] = [];
   for (const span of spans) {
     const previous = merged.at(-1);
     if (previous && span.start <= previous.end) previous.end = Math.max(previous.end, span.end);
     else merged.push({ ...span });
   }
-  const result: ReactNode[] = [];
-  let cursor = 0;
-  for (const [index, span] of merged.entries()) {
-    result.push(chars.slice(cursor, span.start).join(''));
-    result.push(<mark key={index}>{chars.slice(span.start, span.end).join('')}</mark>);
-    cursor = span.end;
+
+  const effectiveBlockKey = blockKey ?? text(block.id);
+  const sentenceMatchesBlock =
+    Boolean(activeSentence) &&
+    !activeSentence?.isTableFallback &&
+    Boolean(effectiveBlockKey) &&
+    activeSentence?.blockId === effectiveBlockKey;
+  const sentenceStart = sentenceMatchesBlock
+    ? Math.max(0, Math.min(chars.length, activeSentence!.start))
+    : 0;
+  const sentenceEnd = sentenceMatchesBlock
+    ? Math.max(sentenceStart, Math.min(chars.length, activeSentence!.end))
+    : 0;
+  const hasActiveSentence = sentenceMatchesBlock && sentenceEnd > sentenceStart;
+
+  if (!merged.length && !hasActiveSentence) return value;
+
+  if (!hasActiveSentence) {
+    const result: ReactNode[] = [];
+    let cursor = 0;
+    for (const [index, span] of merged.entries()) {
+      result.push(chars.slice(cursor, span.start).join(''));
+      result.push(<mark key={index}>{chars.slice(span.start, span.end).join('')}</mark>);
+      cursor = span.end;
+    }
+    result.push(chars.slice(cursor).join(''));
+    return result;
   }
-  result.push(chars.slice(cursor).join(''));
-  return result;
+
+  return [
+    ...renderSliceWithMarks(chars, 0, sentenceStart, merged, 'pre'),
+    <span key="read-aloud-active" className="read-aloud-sentence" data-read-aloud-active="true">
+      {renderSliceWithMarks(chars, sentenceStart, sentenceEnd, merged, 'active')}
+    </span>,
+    ...renderSliceWithMarks(chars, sentenceEnd, chars.length, merged, 'post'),
+  ];
 }
 
-function SourceTable({ block }: { block: DataRecord }) {
+function SourceTable({ block, active }: { block: DataRecord; active?: boolean }) {
   return (
     <>
       <div
-        className="source-table-region"
+        className={`source-table-region${active ? ' read-aloud-sentence-table' : ''}`}
         role="region"
         aria-label={`Source table at ${text(block.location)}`}
         tabIndex={0}
+        data-read-aloud-active={active ? 'true' : undefined}
       >
         <table className="source-table">
           <caption>Source table · {text(block.location)}</caption>
@@ -129,20 +197,30 @@ function SourceTable({ block }: { block: DataRecord }) {
 
 function SourceBlock({
   block,
+  blockKey,
   unit,
   ranges,
   showLocation,
   showAttribution,
   showSegment,
+  activeSentence,
+  isActiveBlock,
+  onReadFromBlock,
+  readTriggerLabel,
 }: {
   block: DataRecord;
+  blockKey: string;
   unit?: DataRecord;
   ranges: SourceRange[];
   showLocation: boolean;
   showAttribution: boolean;
   showSegment: boolean;
+  activeSentence?: SentenceHighlightRange | null;
+  isActiveBlock: boolean;
+  onReadFromBlock?: (blockId: string) => void;
+  readTriggerLabel?: string;
 }) {
-  const content = markedText(text(block.text), block, ranges);
+  const content = markedText(text(block.text), block, ranges, activeSentence, blockKey);
   const kind = text(block.kind);
   const depth = Math.max(2, number(block.heading_depth, 2));
   const heading =
@@ -154,10 +232,14 @@ function SourceBlock({
       </div>
     );
   const unitId = encode(unit?.id);
+  const isTableFallbackActive =
+    Boolean(activeSentence?.isTableFallback) && activeSentence?.blockId === blockKey;
+  const canReadFromBlock = Boolean(onReadFromBlock && readTriggerLabel);
+
   return (
     <div
       id={text(block.id) || undefined}
-      className={`passage-block${unit ? ' unit-block' : ''}${block.selected ? ' selected-passage' : ''}`}
+      className={`passage-block${unit ? ' unit-block' : ''}${block.selected ? ' selected-passage' : ''}${isActiveBlock ? ' read-aloud-active-block' : ''}`}
       tabIndex={unit ? -1 : undefined}
       data-source-block={unit ? text(block.id) : undefined}
       data-source-start={unit ? number(block.source_char_start) : undefined}
@@ -179,8 +261,20 @@ function SourceBlock({
       {showLocation && <p className="block-location">{text(block.location)}</p>}
       {showAttribution && <p className="attribution">{text(block.attribution)}</p>}
       {!unit && kind === 'note' && <p className="passage-marker">Source note</p>}
+      {canReadFromBlock && (
+        <div className="block-read-bar">
+          <button
+            type="button"
+            className={`secondary block-read-trigger${isActiveBlock ? ' is-active' : ''}`}
+            aria-label={readTriggerLabel}
+            onClick={() => onReadFromBlock?.(blockKey)}
+          >
+            Read from here
+          </button>
+        </div>
+      )}
       {!unit && array(block.table_rows).length > 0 ? (
-        <SourceTable block={block} />
+        <SourceTable block={block} active={isTableFallbackActive} />
       ) : ['heading', 'title'].includes(kind) ? (
         heading
       ) : unit && kind === 'table' ? (
@@ -274,11 +368,21 @@ export function SourceBlocks({
   unit,
   attribution = '',
   ranges = [],
+  activeSentence = null,
+  activeBlockId = null,
+  onReadFromBlock,
+  blockTriggerLabels,
+  blockKeyPrefix = 'body',
 }: {
   blocks: unknown;
   unit?: DataRecord;
   attribution?: string;
   ranges?: SourceRange[];
+  activeSentence?: SentenceHighlightRange | null;
+  activeBlockId?: string | null;
+  onReadFromBlock?: (blockId: string) => void;
+  blockTriggerLabels?: Map<string, string>;
+  blockKeyPrefix?: string;
 }) {
   let previousLocation = '';
   let previousAttribution = attribution || text(unit?.attribution);
@@ -288,15 +392,21 @@ export function SourceBlocks({
   for (const [index, value] of array(blocks).entries()) {
     const block = record(value);
     const selected = Boolean(block.selected);
+    const blockKey = text(block.id) || `${blockKeyPrefix}-${index}`;
     const content = (
       <SourceBlock
-        key={text(block.id, String(index))}
+        key={blockKey}
         block={block}
+        blockKey={blockKey}
         unit={unit}
         ranges={ranges}
         showLocation={Boolean(block.location && block.location !== previousLocation)}
         showAttribution={Boolean(block.attribution && block.attribution !== previousAttribution)}
         showSegment={!unit && Boolean(block.segment_id && block.segment_id !== previousSegment)}
+        activeSentence={activeSentence}
+        isActiveBlock={Boolean(activeBlockId && activeBlockId === blockKey)}
+        onReadFromBlock={onReadFromBlock}
+        readTriggerLabel={blockTriggerLabels?.get(blockKey)}
       />
     );
     previousLocation = text(block.location);

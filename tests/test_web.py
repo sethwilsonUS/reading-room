@@ -482,3 +482,46 @@ def test_preferred_book_search_and_pagination_are_bounded(client, library):
     assert len(data['books']) == 50
     assert library.calls[-1] == ('books', {'query': 'poetry', 'limit': 50, 'offset': 500})
     assert 'offset=550' in data['next_url'] and 'offset=450' in data['previous_url']
+
+
+def test_reading_endpoints_forward_source_ai_processing_permission(tmp_path):
+    from book_library.service import Library
+    from test_service import docx
+
+    source = docx(
+        tmp_path / 'LocalOnlyBook' / 'Source.docx',
+        [('Heading1', 'Chapter One'), 'First sentence. Second sentence.'],
+    )
+    (tmp_path / '.catalog').mkdir()
+    (tmp_path / '.catalog' / 'library.json').write_text(
+        json.dumps(
+            {
+                'books': [
+                    {
+                        'title': 'Licensed Text',
+                        'author': 'Synthetic Author',
+                        'folder': str(source.parent),
+                        'files': [{'path': str(source), 'name': source.name, 'format': 'docx'}],
+                    }
+                ]
+            }
+        )
+    )
+    lib = Library(tmp_path)
+    lib.sync(semantic=False)
+    work = lib.books()[0]
+    permission = {
+        'permission': 'local_only',
+        'is_local_only': True,
+        'reason': 'Synthetic institutional license restriction.',
+    }
+    lib.ai_permission = lambda work_id: permission if work_id == work['id'] else None  # type: ignore[attr-defined]
+
+    outline = lib.contents(work['id'])
+    unit_id = outline['nodes'][0]['unit_id']
+    unit_reading = lib.read_unit(unit_id)
+    assert unit_reading['work']['ai_processing_permission'] == permission
+
+    hit = lib.search('First sentence', engine='exact')['direct'][0]
+    passage_reading = lib.read(hit['id'])
+    assert passage_reading['work']['ai_processing_permission'] == permission
