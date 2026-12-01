@@ -51,8 +51,9 @@ def _stamp(path):
 
 def _signature(lib):
     active = lib._active()
-    database = lib.state / 'generations' / active.get('database', 'missing')
-    return (active.get('generation'), active.get('database'), _stamp(database),
+    pointer = active.get('manifest') or active.get('database', 'missing')
+    database = lib.state / 'generations' / pointer
+    return (active.get('generation'), pointer, _stamp(database),
             *(_stamp(lib.state / filename) for filename in
               ('taxonomy.json', 'curation.jsonl', 'usage.jsonl')))
 
@@ -111,24 +112,53 @@ def _build(lib):
     facets = []
     try:
         with lib._db() as db:
-            for row in db.execute("SELECT id,title,author,data FROM works WHERE coalesce(json_extract(data,'$.available'),1) != 0"):
-                work = json.loads(row['data'])
-                work.update(id=row['id'], title=row['title'], author=row['author'])
-                works[row['id']] = work
-                target_works[row['id']] = row['id']
-            facets = db.execute("SELECT DISTINCT f.facet,f.value FROM facets f JOIN works w ON w.id=f.work_id WHERE coalesce(json_extract(w.data,'$.available'),1) != 0 ORDER BY f.facet,f.value COLLATE NOCASE,f.value").fetchall()
-            # Read only contributor metadata, not entire extracted passage bodies.
-            for row in db.execute("SELECT s.id,s.work_id,json_extract(s.data,'$.source_bibliography') AS bibliography FROM sections s JOIN works w ON w.id=s.work_id WHERE coalesce(json_extract(w.data,'$.available'),1) != 0 AND json_extract(s.data,'$.source_bibliography') IS NOT NULL"):
-                section_sources.append((row['id'], row['work_id'], json.loads(row['bibliography'])))
-                target_works[row['id']] = row['work_id']
-            wanted = sorted({target for target, field in edits if field in ('bibliography', 'attribution', 'segments', 'profile')} - target_works.keys())
-            for offset in range(0, len(wanted), 500):
-                batch = wanted[offset:offset + 500]
-                placeholders = ','.join('?' * len(batch))
-                for table in ('sections', 'passages'):
-                    for row in db.execute(f'SELECT id,work_id FROM {table} WHERE id IN ({placeholders})', batch):
-                        if row['work_id'] in works:
-                            target_works[row['id']] = row['work_id']
+            if getattr(db, 'is_sharded', False):
+                seen_facets = set()
+                for wid, shard_db in db.iter_work_shards():
+                    wmeta = db.manifest['works'][wid]
+                    if not wmeta.get('available', True):
+                        continue
+                    for row in shard_db.execute("SELECT id,title,author,data FROM works WHERE coalesce(json_extract(data,'$.available'),1) != 0"):
+                        work = json.loads(row['data'])
+                        work.update(id=row['id'], title=row['title'], author=row['author'])
+                        works[row['id']] = work
+                        target_works[row['id']] = row['id']
+                    if wid not in works:
+                        continue
+                    if wmeta.get('has_facets', True):
+                        for row in shard_db.execute('SELECT DISTINCT facet,value FROM facets'):
+                            key = (row['facet'], row['value'])
+                            if key not in seen_facets:
+                                seen_facets.add(key)
+                                facets.append({'facet': row['facet'], 'value': row['value']})
+                    for row in shard_db.execute("SELECT id,work_id,json_extract(data,'$.source_bibliography') AS bibliography FROM sections WHERE json_extract(data,'$.source_bibliography') IS NOT NULL"):
+                        section_sources.append((row['id'], row['work_id'], json.loads(row['bibliography'])))
+                        target_works[row['id']] = row['work_id']
+                facets.sort(key=lambda item: (item['facet'], item['value'].casefold(), item['value']))
+                wanted = sorted({target for target, field in edits if field in ('bibliography', 'attribution', 'segments', 'profile')} - target_works.keys())
+                for target in wanted:
+                    owner = db.find_owner('section', target) if target.startswith('section_') else db.find_owner('passage', target) if target.startswith('passage_') else (db.find_owner('section', target) or db.find_owner('passage', target))
+                    if owner in works:
+                        target_works[target] = owner
+            else:
+                for row in db.execute("SELECT id,title,author,data FROM works WHERE coalesce(json_extract(data,'$.available'),1) != 0"):
+                    work = json.loads(row['data'])
+                    work.update(id=row['id'], title=row['title'], author=row['author'])
+                    works[row['id']] = work
+                    target_works[row['id']] = row['id']
+                facets = db.execute("SELECT DISTINCT f.facet,f.value FROM facets f JOIN works w ON w.id=f.work_id WHERE coalesce(json_extract(w.data,'$.available'),1) != 0 ORDER BY f.facet,f.value COLLATE NOCASE,f.value").fetchall()
+                # Read only contributor metadata, not entire extracted passage bodies.
+                for row in db.execute("SELECT s.id,s.work_id,json_extract(s.data,'$.source_bibliography') AS bibliography FROM sections s JOIN works w ON w.id=s.work_id WHERE coalesce(json_extract(w.data,'$.available'),1) != 0 AND json_extract(s.data,'$.source_bibliography') IS NOT NULL"):
+                    section_sources.append((row['id'], row['work_id'], json.loads(row['bibliography'])))
+                    target_works[row['id']] = row['work_id']
+                wanted = sorted({target for target, field in edits if field in ('bibliography', 'attribution', 'segments', 'profile')} - target_works.keys())
+                for offset in range(0, len(wanted), 500):
+                    batch = wanted[offset:offset + 500]
+                    placeholders = ','.join('?' * len(batch))
+                    for table in ('sections', 'passages'):
+                        for row in db.execute(f'SELECT id,work_id FROM {table} WHERE id IN ({placeholders})', batch):
+                            if row['work_id'] in works:
+                                target_works[row['id']] = row['work_id']
     except (ValueError, sqlite3.OperationalError):
         # The durable vocabulary and usage history are still useful before sync.
         pass

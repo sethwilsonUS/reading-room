@@ -13,18 +13,39 @@ def _hash(text):
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 
-def snapshot(lib):
+def snapshot(lib, *, work_ids=None, old_db=None):
     if not lib._active():
         return
+    if work_ids is not None and not work_ids:
+        return
     path = lib.state / 'passage-history.sqlite3'
-    with open_sqlite(path) as history, lib._db() as old:
+    from contextlib import nullcontext
+    with open_sqlite(path) as history, (nullcontext(old_db) if old_db is not None else lib._db()) as old:
         history.execute('CREATE TABLE IF NOT EXISTS extents(id TEXT PRIMARY KEY,work_id TEXT,data TEXT)')
         known = {r[0] for r in history.execute('SELECT id FROM extents')}
-        sections = {r['id']: dict(r) for r in old.execute('SELECT * FROM sections')}
+        sections = {}
         files = {}
-        for r in old.execute('SELECT id,data FROM works'):
-            files[r['id']] = {f['id']: f.get('sha256') for f in json.loads(r['data']).get('files', [])}
-        rows = block_records.passage_boundary_rows(old)
+        if getattr(old, 'is_sharded', False):
+            targets = None if work_ids is None else [wid for wid in old.work_order if wid in work_ids]
+            for _wid, shard_db in old.iter_work_shards(targets):
+                for r in shard_db.execute('SELECT * FROM sections'):
+                    sections[r['id']] = dict(r)
+                for r in shard_db.execute('SELECT id,data FROM works'):
+                    files[r['id']] = {f['id']: f.get('sha256') for f in json.loads(r['data']).get('files', [])}
+        elif work_ids is not None:
+            ordered = sorted(work_ids)
+            for offset in range(0, len(ordered), 500):
+                batch = ordered[offset:offset + 500]
+                placeholders = ','.join('?' for _ in batch)
+                for r in old.execute(f'SELECT * FROM sections WHERE work_id IN ({placeholders})', batch):
+                    sections[r['id']] = dict(r)
+                for r in old.execute(f'SELECT id,data FROM works WHERE id IN ({placeholders})', batch):
+                    files[r['id']] = {f['id']: f.get('sha256') for f in json.loads(r['data']).get('files', [])}
+        else:
+            sections = {r['id']: dict(r) for r in old.execute('SELECT * FROM sections')}
+            for r in old.execute('SELECT id,data FROM works'):
+                files[r['id']] = {f['id']: f.get('sha256') for f in json.loads(r['data']).get('files', [])}
+        rows = block_records.passage_boundary_rows(old, work_ids=work_ids)
         for row in rows:
             if row['id'] in known:
                 continue
@@ -95,17 +116,22 @@ class HistoricalLibrary:
         return getattr(self.library, name)
 
     def _db(self):
-        db = self.library._db()
+        from .exact_index import open_work_shard_connection
         p = {**self.record['passage'], 'ordinal': -1}; s = self.record['section']
-        db.execute('CREATE TEMP TABLE historical_passage AS SELECT * FROM main.passages WHERE 0')
-        columns = list(p)
-        db.execute('INSERT INTO historical_passage ('+','.join(columns)+') VALUES ('+','.join('?' for _ in columns)+')', [p[k] for k in columns])
-        db.execute('CREATE TEMP VIEW passages AS SELECT * FROM main.passages UNION ALL SELECT * FROM historical_passage')
-        db.execute('CREATE TEMP TABLE historical_section AS SELECT * FROM main.sections WHERE 0')
-        if not db.execute('SELECT 1 FROM main.sections WHERE id=?', (s['id'],)).fetchone():
-            columns = list(s)
-            db.execute('INSERT INTO historical_section ('+','.join(columns)+') VALUES ('+','.join('?' for _ in columns)+')', [s[k] for k in columns])
-        db.execute('CREATE TEMP VIEW sections AS SELECT * FROM main.sections UNION ALL SELECT * FROM historical_section')
+        db = open_work_shard_connection(self.library, p['work_id'])
+        try:
+            db.execute('CREATE TEMP TABLE historical_passage AS SELECT * FROM main.passages WHERE 0')
+            columns = list(p)
+            db.execute('INSERT INTO historical_passage ('+','.join(columns)+') VALUES ('+','.join('?' for _ in columns)+')', [p[k] for k in columns])
+            db.execute('CREATE TEMP VIEW passages AS SELECT * FROM main.passages UNION ALL SELECT * FROM historical_passage')
+            db.execute('CREATE TEMP TABLE historical_section AS SELECT * FROM main.sections WHERE 0')
+            if not db.execute('SELECT 1 FROM main.sections WHERE id=?', (s['id'],)).fetchone():
+                columns = list(s)
+                db.execute('INSERT INTO historical_section ('+','.join(columns)+') VALUES ('+','.join('?' for _ in columns)+')', [s[k] for k in columns])
+            db.execute('CREATE TEMP VIEW sections AS SELECT * FROM main.sections UNION ALL SELECT * FROM historical_section')
+        except BaseException:
+            db.close()
+            raise
         return db
 
 

@@ -45,7 +45,8 @@ def test_source_byline_bibliography_respects_field_corrections_and_name_uncertai
     event = {'origin': 'source_byline', 'status': 'confirmed', 'evidence': 'Closing byline matches this volume’s contributor roster.',
              'value': {'type': 'chapter', 'title': 'Learning in Community', 'authors': [{'literal': 'Ronald J. Allen'}],
                        'locator': {'type': 'section', 'value': 'Learning in Community', 'verified': True, 'evidence': 'Source heading'}}}
-    with open_sqlite(lib.state/'generations'/lib._active()['database']) as db:
+    from book_library.exact_index import work_shard_path
+    with open_sqlite(work_shard_path(lib, hit['work_id'])) as db:
         data = json.loads(db.execute('SELECT data FROM sections WHERE id=?', (hit['section_id'],)).fetchone()[0])
         data['source_bibliography'] = event
         db.execute('UPDATE sections SET data=? WHERE id=?', (json.dumps(data), hit['section_id']))

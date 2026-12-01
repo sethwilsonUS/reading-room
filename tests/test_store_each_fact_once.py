@@ -4,11 +4,12 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 
 import pytest
 
-from book_library import block_records
+from book_library import block_records, exact_index
 from book_library.cli import parser, run
 from book_library.service import INDEX_VERSION, Library, compact
 from book_library.storage import atomic_json, open_sqlite
@@ -42,8 +43,13 @@ CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT);
 '''
 
 
-def _materialize_legacy_v6_generation(src_db_path: Path, dst_db_path: Path) -> None:
-    """Create an authentic pre-05 (INDEX_VERSION='6') generation DB from a normalized DB.
+def _materialize_legacy_v6_generation(
+    lib: Library,
+    dst_db_path: Path,
+    *,
+    legacy_gen_id: str | None = None,
+) -> None:
+    """Create an authentic pre-05 (INDEX_VERSION='6') generation DB from a library's active index.
 
     Mirrors the pre-05 schema (4 KB pages, no block_* lookup tables, no block_format
     metadata) and legacy row layout (full duplicated block JSON including text,
@@ -52,8 +58,7 @@ def _materialize_legacy_v6_generation(src_db_path: Path, dst_db_path: Path) -> N
     """
     from book_library.structure import STRUCTURE_SCHEMA
 
-    with open_sqlite(f'file:{src_db_path}?mode=ro', uri=True) as src, open_sqlite(dst_db_path) as dst:
-        src.row_factory = sqlite3.Row
+    with lib._db() as src, open_sqlite(dst_db_path) as dst:
         dst.executescript(_LEGACY_SCHEMA)
         dst.executescript(STRUCTURE_SCHEMA)
 
@@ -64,7 +69,9 @@ def _materialize_legacy_v6_generation(src_db_path: Path, dst_db_path: Path) -> N
                 dst.executemany(f'INSERT INTO "{table}" VALUES({placeholders})', [tuple(r) for r in rows])
 
         for key, value in src.execute('SELECT key, value FROM metadata'):
-            if key != 'block_format':
+            if key == 'generation':
+                dst.execute('INSERT INTO metadata VALUES(?,?)', ('generation', legacy_gen_id or value))
+            elif key not in ('block_format', 'format', 'index_version', 'structure_version'):
                 dst.execute('INSERT INTO metadata VALUES(?,?)', (key, value))
 
         work_ids = [row[0] for row in src.execute('SELECT id FROM works')]
@@ -287,16 +294,27 @@ def test_legacy_pre_05_generation_remains_readable_and_rebuilds_cleanly(tmp_path
     # Replace the active generation with an authentic legacy pre-05 (INDEX_VERSION='6') DB
     # containing the exact same logical rows in legacy duplicated format.
     active = lib._active()
-    norm_db_path = lib.state / 'generations' / active['database']
     legacy_gen_id = 'gen_' + 'a' * 20
     legacy_db_name = legacy_gen_id + '.sqlite3'
     legacy_db_path = lib.state / 'generations' / legacy_db_name
-    _materialize_legacy_v6_generation(norm_db_path, legacy_db_path)
-    norm_db_path.unlink()
-    for other in (lib.state / 'generations').glob('*.sqlite3'):
-        if other != legacy_db_path:
-            other.unlink()
-    legacy_active = {**active, 'generation': legacy_gen_id, 'database': legacy_db_name, 'index_version': '6'}
+    _materialize_legacy_v6_generation(lib, legacy_db_path, legacy_gen_id=legacy_gen_id)
+    for item in list((lib.state / 'generations').iterdir()):
+        if item == legacy_db_path:
+            continue
+        if item.is_dir():
+            shutil.rmtree(item)
+        else:
+            item.unlink()
+    legacy_active = {
+        'generation': legacy_gen_id,
+        'database': legacy_db_name,
+        'built_at': active['built_at'],
+        'curation_hash': active['curation_hash'],
+        'source_signature': active['source_signature'],
+        'extract_version': active['extract_version'],
+        'index_version': '6',
+        'structure_version': active['structure_version'],
+    }
     atomic_json(lib.state / 'current.json', legacy_active)
 
     # Confirm the legacy DB genuinely has no block_* lookup tables and duplicates text in blocks.data.
@@ -354,8 +372,9 @@ def test_legacy_pre_05_generation_remains_readable_and_rebuilds_cleanly(tmp_path
     assert lib.status()['index_pending'] is False
 
     # ADR 0009 retention: previous legacy generation stays on disk as the rollback copy.
-    gen_files = sorted((lib.state / 'generations').glob('*.sqlite3'))
-    assert len(gen_files) == 2 and legacy_db_path in gen_files
+    assert legacy_db_path.exists()
+    assert (lib.state / 'generations' / upgraded['generation'] / 'generation.json').exists()
+    assert storage(lib)['exact']['retained_generations'] == sorted([legacy_gen_id, upgraded['generation']])
 
     # A repeat sync is a clean no-op.
     assert lib.sync(semantic=False)['changed'] is False
@@ -398,16 +417,20 @@ def test_synthetic_multi_book_generation_is_substantially_smaller_and_storage_re
     root = tmp_path / 'books'
     lib = _build_multi_book_synthetic_fixture(root)
 
-    normalized_db_path = lib.state / 'generations' / lib._active()['database']
     legacy_db_path = tmp_path / 'legacy-v6.sqlite3'
-    _materialize_legacy_v6_generation(normalized_db_path, legacy_db_path)
+    legacy_gen_id = 'gen_' + 'b' * 20
+    _materialize_legacy_v6_generation(lib, legacy_db_path, legacy_gen_id=legacy_gen_id)
 
+    manifest = exact_index.load_active_manifest(lib)
+    manifest_file = lib.state / 'generations' / manifest['generation'] / 'generation.json'
+    shard_paths = [
+        lib.state / 'generations' / entry['shard_file'] for entry in manifest['works'].values()
+    ]
+    exact_files = [manifest_file, *shard_paths]
     legacy_bytes = legacy_db_path.stat().st_size
-    normalized_bytes = normalized_db_path.stat().st_size
+    normalized_bytes = sum(p.lstat().st_size for p in exact_files)
 
-    with open_sqlite(f'file:{legacy_db_path}?mode=ro', uri=True) as old_db, open_sqlite(
-        f'file:{normalized_db_path}?mode=ro', uri=True
-    ) as new_db:
+    with open_sqlite(f'file:{legacy_db_path}?mode=ro', uri=True) as old_db, lib._db() as new_db:
         old_data_bytes = old_db.execute('SELECT sum(length(CAST(data AS BLOB))) FROM blocks').fetchone()[0]
         new_data_bytes = new_db.execute('SELECT sum(length(CAST(data AS BLOB))) FROM blocks').fetchone()[0]
         old_block_count = old_db.execute('SELECT count(*) FROM blocks').fetchone()[0]
@@ -420,27 +443,30 @@ def test_synthetic_multi_book_generation_is_substantially_smaller_and_storage_re
     # Verify `storage` (both API and CLI --json) reports the exact new generation sizes.
     report = storage(lib)
     cli_report = run(parser().parse_args(['--root', str(root), 'storage', '--json']))
-    stat_info = normalized_db_path.lstat()
+    all_gen_files = [p for p in (lib.state / 'generations').rglob('*') if p.is_file() and not p.is_symlink()]
+    expected_initial_logical = sum(p.lstat().st_size for p in all_gen_files)
+    expected_initial_allocated = sum(p.lstat().st_blocks * 512 for p in all_gen_files)
     for output in (report, cli_report):
         gen_usage = output['components']['generations']
-        assert gen_usage['files'] == 1
-        assert gen_usage['logical_bytes'] == normalized_bytes
-        assert gen_usage['allocated_bytes'] == stat_info.st_blocks * 512
+        assert gen_usage['files'] == len(all_gen_files)
+        assert gen_usage['logical_bytes'] == expected_initial_logical
+        assert gen_usage['allocated_bytes'] == expected_initial_allocated
+        assert output['exact']['unique_bytes'] == normalized_bytes
+        assert output['exact']['shared_bytes'] == 0
 
     # Simulate retiring a larger older legacy generation across a rebuild and confirm storage reflects the drop.
-    retained_legacy = lib.state / 'generations' / ('gen_' + 'b' * 20 + '.sqlite3')
+    retained_legacy = lib.state / 'generations' / f'{legacy_gen_id}.sqlite3'
     retained_legacy.write_bytes(legacy_db_path.read_bytes())
-    older_mtime = normalized_db_path.stat().st_mtime - 60.0
+    older_mtime = manifest_file.stat().st_mtime - 60.0
     os.utime(retained_legacy, (older_mtime, older_mtime))
     with_legacy_report = storage(lib)
-    assert with_legacy_report['components']['generations']['files'] == 2
-    assert with_legacy_report['components']['generations']['logical_bytes'] == normalized_bytes + legacy_bytes
+    assert with_legacy_report['components']['generations']['logical_bytes'] == expected_initial_logical + legacy_bytes
 
     lib.sync(rebuild=True, semantic=False)
     after_retire_report = storage(lib)
-    retained_files = list((lib.state / 'generations').glob('*.sqlite3'))
-    assert len(retained_files) == 2
+    assert len(after_retire_report['exact']['retained_generations']) == 2
     assert not retained_legacy.exists()
+    retained_files = [p for p in (lib.state / 'generations').rglob('*') if p.is_file() and not p.is_symlink()]
     expected_logical = sum(p.lstat().st_size for p in retained_files)
     expected_allocated = sum(p.lstat().st_blocks * 512 for p in retained_files)
     assert after_retire_report['components']['generations']['logical_bytes'] == expected_logical

@@ -66,7 +66,23 @@ def list_taxonomy(lib, query='', offset=0, limit=100):
     facets = []; warning = None
     try:
         with lib._db() as db:
-            rows = db.execute("SELECT f.facet,f.value,count(DISTINCT f.work_id) AS work_count FROM facets f JOIN works w ON w.id=f.work_id WHERE coalesce(json_extract(w.data,'$.available'),1) != 0 GROUP BY f.facet,f.value ORDER BY f.facet,f.value COLLATE NOCASE").fetchall()
+            if getattr(db, 'is_sharded', False):
+                counts = {}
+                for wid, shard_db in db.iter_work_shards():
+                    wmeta = db.manifest['works'][wid]
+                    if not wmeta.get('available', True) or not wmeta.get('has_facets', True):
+                        continue
+                    for row in shard_db.execute("SELECT DISTINCT f.facet,f.value FROM facets f JOIN works w ON w.id=f.work_id WHERE coalesce(json_extract(w.data,'$.available'),1) != 0"):
+                        counts.setdefault((row['facet'], row['value']), set()).add(wid)
+                rows = [
+                    {'facet': facet, 'value': value, 'work_count': len(wids)}
+                    for (facet, value), wids in sorted(
+                        counts.items(),
+                        key=lambda item: (item[0][0], item[0][1].lower(), item[0][1]),
+                    )
+                ]
+            else:
+                rows = db.execute("SELECT f.facet,f.value,count(DISTINCT f.work_id) AS work_count FROM facets f JOIN works w ON w.id=f.work_id WHERE coalesce(json_extract(w.data,'$.available'),1) != 0 GROUP BY f.facet,f.value ORDER BY f.facet,f.value COLLATE NOCASE").fetchall()
             for row in rows:
                 term = lookup.get(_key(row['value']))
                 item = {'facet': row['facet'], 'value': row['value'], 'label': term.get('label', row['value']) if term else row['value'], 'work_count': row['work_count'], 'term_id': term['id'] if term else None}
@@ -173,7 +189,15 @@ def facet_books(lib, facet, value, offset=0, limit=50, sort='title'):
     import json
     with lib._db() as db:
         clause = "FROM works w WHERE coalesce(json_extract(w.data,'$.available'),1) != 0 AND EXISTS (SELECT 1 FROM facets f WHERE f.work_id=w.id AND f.facet=? AND f.value=? COLLATE NOCASE)"
-        rows = db.execute('SELECT w.data ' + clause, (facet, value)).fetchall()
+        if getattr(db, 'is_sharded', False):
+            rows = []
+            for wid, shard_db in db.iter_work_shards():
+                wmeta = db.manifest['works'][wid]
+                if not wmeta.get('available', True) or not wmeta.get('has_facets', True):
+                    continue
+                rows.extend(shard_db.execute('SELECT w.data ' + clause, (facet, value)).fetchall())
+        else:
+            rows = db.execute('SELECT w.data ' + clause, (facet, value)).fetchall()
     books = [json.loads(row['data']) for row in rows]
     result = page(books, sort=sort, offset=offset, limit=limit)
     for book in result['books']:

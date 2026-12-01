@@ -1,0 +1,797 @@
+"""Comprehensive verification for Ticket 06: per-book incremental exact shards.
+
+All tests use invented synthetic prose, synthetic EPUB/DOCX packages, and fake
+providers. Never reads or modifies any real library.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from book_library import exact_index
+from book_library.cli import parser, run
+from book_library.service import INDEX_VERSION, Library
+from book_library.storage import SCHEMA, atomic_json, open_sqlite
+from book_library.storage_maintenance import storage
+from book_library.structure import STRUCTURE_SCHEMA
+from test_block_records_characterization import _synthetic_docx
+from test_semantic import fake_openai
+from test_semantic_library import approve
+from test_service import annotate, docx, seed
+from test_store_each_fact_once import _build_multi_book_synthetic_fixture
+
+
+def _add_synthetic_book(root: Path, title: str, slug: str, paragraphs: list[str | tuple[str, str]]) -> Path:
+    book_path = _synthetic_docx(root / slug / f'{slug}.docx', paragraphs)
+    catalog_path = root / '.catalog' / 'library.json'
+    if catalog_path.exists():
+        catalog = json.loads(catalog_path.read_text(encoding='utf-8'))
+        catalog.setdefault('books', []).append({
+            'title': title,
+            'author': 'Nadia Lindholm',
+            'folder': str(book_path.parent),
+            'files': [{'path': str(book_path), 'name': book_path.name, 'format': 'docx'}],
+        })
+        catalog_path.write_text(json.dumps(catalog), encoding='utf-8')
+    return book_path
+
+
+def _shard_snapshot(lib: Library) -> dict[str, tuple[int, int, int, str]]:
+    """Capture (ino, size, mtime_ns, sha256) for every shard in the active generation."""
+    manifest = exact_index.load_active_manifest(lib)
+    snap: dict[str, tuple[int, int, int, str]] = {}
+    for wid, entry in manifest['works'].items():
+        path = lib.state / 'generations' / entry['shard_file']
+        st = path.lstat()
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        snap[wid] = (st.st_ino, st.st_size, st.st_mtime_ns, digest)
+    return snap
+
+
+def test_adding_one_book_updates_only_that_book_and_shares_unchanged_shards(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    lib = _build_multi_book_synthetic_fixture(root)
+    gen1_active = lib._active()
+    gen1_manifest = exact_index.load_active_manifest(lib)
+    assert gen1_active['format'] == exact_index.GENERATION_FORMAT
+    assert gen1_active['index_version'] == INDEX_VERSION
+    assert len(gen1_manifest['works']) == 5
+
+    before_shards = _shard_snapshot(lib)
+    before_shard_ids = {wid: entry['shard_id'] for wid, entry in gen1_manifest['works'].items()}
+
+    # Add 1 synthetic book and spy on _index_work to prove ONLY the new book is indexed.
+    added_path = _add_synthetic_book(
+        root,
+        'Synthetic Observatory Almanac',
+        'Synthetic Observatory Almanac',
+        [
+            ('Heading1', 'Winter Meridian Notes'),
+            'The synthetic astrolabe recorded cobalt starlight over the northern pier.',
+            'Careful meridian bearings calibrated every lantern gauge in the harbor.',
+        ],
+    )
+    indexed_work_ids: list[str] = []
+    original_index_work = lib._index_work
+
+    def spy_index_work(db, w, files, edits):
+        indexed_work_ids.append(w['id'])
+        return original_index_work(db, w, files, edits)
+
+    monkeypatch.setattr(lib, '_index_work', spy_index_work)
+    result = lib.sync(semantic=False)
+
+    assert result['changed'] is True
+    assert result['rebuilt_works'] == 1
+    assert result['reused_works'] == 5
+    assert len(indexed_work_ids) == 1
+    new_work_id = indexed_work_ids[0]
+    assert new_work_id not in before_shard_ids
+
+    gen2_manifest = exact_index.load_active_manifest(lib)
+    assert gen2_manifest['previous_generation'] == gen1_active['generation']
+    assert len(gen2_manifest['works']) == 6
+
+    # Unchanged books keep exact same shard_id, inode, size, mtime_ns, and bytes.
+    after_shards = _shard_snapshot(lib)
+    for wid, before_info in before_shards.items():
+        assert gen2_manifest['works'][wid]['shard_id'] == before_shard_ids[wid]
+        assert after_shards[wid] == before_info
+
+    # New book is searchable and readable alongside unchanged books.
+    hit = lib.search('cobalt starlight', engine='exact')['direct'][0]
+    assert hit['work_id'] == new_work_id
+    assert hit['source_paths'] == [str(added_path)]
+    assert lib.search('harbor beacon', engine='exact')['direct']
+
+    # Storage report accurately distinguishes shared vs unique bytes without double-counting.
+    report = storage(lib)
+    exact_report = report['exact']
+    assert exact_report['retained_generations'] == sorted([gen1_active['generation'], result['generation']])
+    assert set(exact_report['shared_shard_ids']) == set(before_shard_ids.values())
+    assert exact_report['unique_shard_ids'] == [gen2_manifest['works'][new_work_id]['shard_id']]
+
+    expected_shared = sum(
+        (lib.state / 'generations' / f'shards/{sid}.sqlite3').lstat().st_size
+        for sid in exact_report['shared_shard_ids']
+    )
+    new_shard_path = lib.state / 'generations' / gen2_manifest['works'][new_work_id]['shard_file']
+    gen1_manifest_path = lib.state / 'generations' / gen1_active['generation'] / 'generation.json'
+    gen2_manifest_path = lib.state / 'generations' / result['generation'] / 'generation.json'
+    expected_unique = (
+        new_shard_path.lstat().st_size
+        + gen1_manifest_path.lstat().st_size
+        + gen2_manifest_path.lstat().st_size
+    )
+    assert exact_report['shared_bytes'] == expected_shared
+    assert exact_report['unique_bytes'] == expected_unique
+    # Total generations usage never double-counts shared shards.
+    gen_files = [p for p in (lib.state / 'generations').rglob('*') if p.is_file() and not p.is_symlink()]
+    assert report['components']['generations']['logical_bytes'] == sum(p.lstat().st_size for p in gen_files)
+    # Adding 1 book wrote only 1 shard + tiny manifest (well under half the unchanged books' total).
+    written_exact_bytes = new_shard_path.lstat().st_size + gen2_manifest_path.lstat().st_size
+    assert written_exact_bytes < expected_shared * 0.25
+
+    # Repeat sync is a clean no-op.
+    assert lib.sync(semantic=False)['changed'] is False
+
+
+def test_editing_book_or_curation_updates_only_affected_book(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    first = docx(root / 'Alpha' / 'Alpha.docx', [('Heading1', 'Tide'), 'Alpha brass tidewater ledger.'])
+    second = docx(root / 'Beta' / 'Beta.docx', [('Heading1', 'Beacon'), 'Beta amber lighthouse journal.'])
+    third = docx(root / 'Gamma' / 'Gamma.docx', [('Heading1', 'Anchor'), 'Gamma cedar pier notebook.'])
+    lib = seed(root, [
+        {'title': 'Alpha Volume', 'paths': [first]},
+        {'title': 'Beta Volume', 'paths': [second]},
+        {'title': 'Gamma Volume', 'paths': [third]},
+    ])
+    books = {b['title']: b['id'] for b in lib.books()}
+    alpha_id, beta_id, gamma_id = books['Alpha Volume'], books['Beta Volume'], books['Gamma Volume']
+
+    # 1. Edit only Beta's source file.
+    snap1 = _shard_snapshot(lib)
+    m1 = exact_index.load_active_manifest(lib)
+    docx(second, [('Heading1', 'Beacon'), 'Beta revised obsidian lighthouse chronicle.'])
+    r1 = lib.sync(semantic=False)
+    assert r1['rebuilt_works'] == 1 and r1['reused_works'] == 2
+    snap2 = _shard_snapshot(lib)
+    m2 = exact_index.load_active_manifest(lib)
+    assert snap2[alpha_id] == snap1[alpha_id]
+    assert snap2[gamma_id] == snap1[gamma_id]
+    assert m2['works'][beta_id]['shard_id'] != m1['works'][beta_id]['shard_id']
+    # Old Beta shard stays on disk because Gen 1 (rollback) still references it!
+    old_beta_shard = lib.state / 'generations' / m1['works'][beta_id]['shard_file']
+    assert old_beta_shard.is_file()
+    assert lib.search('obsidian lighthouse', engine='exact')['direct']
+    assert not lib.search('"amber lighthouse"', engine='exact')['direct']
+    assert not lib.search('amber', engine='exact')['direct']
+
+    # 2. Annotate a passage in Alpha -> ONLY Alpha rebuilds.
+    alpha_hit = lib.search('brass tidewater', engine='exact')['direct'][0]
+    annotate(lib, alpha_hit['id'], 'Verified Coastal Archivist', field='attribution')
+    r2 = lib.sync(semantic=False)
+    assert r2['rebuilt_works'] == 1 and r2['reused_works'] == 2
+    snap3 = _shard_snapshot(lib)
+    assert snap3[beta_id] == snap2[beta_id]
+    assert snap3[gamma_id] == snap2[gamma_id]
+    assert snap3[alpha_id] != snap2[alpha_id]
+    assert lib.search('brass tidewater', engine='exact')['direct'][0]['attribution'] == 'Verified Coastal Archivist'
+    # Gen 1 is now 3rd-oldest and retired, so old_beta_shard (referenced ONLY by Gen 1) is cleaned up!
+    assert not old_beta_shard.exists()
+
+    # 3. Annotate a section in Gamma -> ONLY Gamma rebuilds.
+    gamma_hit = lib.search('cedar pier', engine='exact')['direct'][0]
+    annotate(lib, gamma_hit['section_id'], {'subjects': ['maritime-history']}, field='profile')
+    r3 = lib.sync(semantic=False)
+    assert r3['rebuilt_works'] == 1 and r3['reused_works'] == 2
+    snap4 = _shard_snapshot(lib)
+    assert snap4[alpha_id] == snap3[alpha_id]
+    assert snap4[beta_id] == snap3[beta_id]
+    assert snap4[gamma_id] != snap3[gamma_id]
+    assert lib.search('cedar pier', filters={'subject': 'maritime-history'}, engine='exact')['direct']
+
+    # 4. Removing Gamma's curation edit rebuilds ONLY Gamma and clears the facet.
+    curation_path = lib.state / 'curation.jsonl'
+    kept_lines = [
+        line for line in curation_path.read_text(encoding='utf-8').splitlines()
+        if gamma_hit['section_id'] not in line
+    ]
+    curation_path.write_text('\n'.join(kept_lines) + '\n', encoding='utf-8')
+    r4 = lib.sync(semantic=False)
+    assert r4['rebuilt_works'] == 1 and r4['reused_works'] == 2
+    snap5 = _shard_snapshot(lib)
+    assert snap5[alpha_id] == snap4[alpha_id]
+    assert snap5[beta_id] == snap4[beta_id]
+    assert snap5[gamma_id] != snap4[gamma_id]
+    assert not lib.search('cedar pier', filters={'subject': 'maritime-history'}, engine='exact')['direct']
+
+
+def test_interruption_after_first_new_shard_cleans_all_uncommitted_shards(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    base = docx(root / 'Base' / 'Base.docx', [('Heading1', 'Base'), 'Base steady harbor prose.'])
+    lib = seed(root, [{'title': 'Base', 'paths': [base]}])
+    gen1 = lib._active()['generation']
+    base_snap = _shard_snapshot(lib)
+    shards_before = set((lib.state / 'generations' / 'shards').iterdir())
+
+    _add_synthetic_book(root, 'Added One', 'Added One', [('Heading1', 'One'), 'Added one prose.'])
+    _add_synthetic_book(root, 'Added Two', 'Added Two', [('Heading1', 'Two'), 'Added two prose.'])
+    original_index = lib._index_work
+    calls = {'n': 0}
+
+    def fail_on_second(db, w, files, edits):
+        calls['n'] += 1
+        if calls['n'] == 2:
+            raise OSError('Simulated disk error on second new shard')
+        return original_index(db, w, files, edits)
+
+    monkeypatch.setattr(lib, '_index_work', fail_on_second)
+    with pytest.raises(OSError, match='second new shard'):
+        lib.sync(semantic=False)
+    monkeypatch.setattr(lib, '_index_work', original_index)
+
+    assert lib._active()['generation'] == gen1
+    assert _shard_snapshot(lib) == base_snap
+    assert set((lib.state / 'generations' / 'shards').iterdir()) == shards_before
+    assert not list((lib.state / 'generations' / 'operations').iterdir())
+    # Recovery succeeds cleanly on next sync.
+    recovered = lib.sync(semantic=False)
+    assert recovered['rebuilt_works'] == 2 and recovered['reused_works'] == 1
+    assert len(lib.books()) == 3
+
+
+def test_removal_and_rename_preserve_tombstones_previous_paths_and_unchanged_shards(tmp_path):
+    root = tmp_path / 'books'
+    first = docx(root / 'Alpha' / 'Original.docx', [('Heading1', 'Memory'), 'Alpha quartz shoreline witness.'])
+    second = docx(root / 'Beta' / 'Stable.docx', [('Heading1', 'Harbor'), 'Beta stable granite harbor witness.'])
+    lib = seed(root, [
+        {'title': 'Alpha Study', 'paths': [first]},
+        {'title': 'Beta Study', 'paths': [second]},
+    ])
+    books = {b['title']: b['id'] for b in lib.books()}
+    alpha_id, beta_id = books['Alpha Study'], books['Beta Study']
+    alpha_hit = lib.search('quartz shoreline', engine='exact')['direct'][0]
+    annotate(lib, alpha_id, {'themes': ['coastal-memory']})
+    annotate(lib, alpha_hit['section_id'], 'Archive Editor', field='attribution')
+    lib.sync(semantic=False)
+
+    # Save a durable selection in Alpha before rename.
+    alpha_unit = lib.contents(alpha_id)['nodes'][0]['unit_id']
+    unit_blocks = lib.read_unit(alpha_unit)['blocks']
+    target_block = next(b for b in unit_blocks if 'quartz shoreline' in b['text'])
+    saved_sel = lib.create_selection(
+        alpha_unit,
+        [{'block_id': target_block['id'], 'start': 0, 'end': len(target_block['text'])}],
+    )
+    sel_bytes_before = (lib.state / 'selections.jsonl').read_bytes()
+
+    beta_snap_before = _shard_snapshot(lib)[beta_id]
+    beta_shard_id = exact_index.load_active_manifest(lib)['works'][beta_id]['shard_id']
+
+    # Rename Alpha file into a new filename (same folder).
+    renamed = first.with_name('Renamed-Shoreline.docx')
+    first.rename(renamed)
+    assert lib.search('quartz shoreline', engine='exact')['direct'] == []  # stale path withheld
+    rename_res = lib.sync(semantic=False)
+    assert rename_res['rebuilt_works'] == 1 and rename_res['reused_works'] == 1
+    assert _shard_snapshot(lib)[beta_id] == beta_snap_before
+    assert exact_index.load_active_manifest(lib)['works'][beta_id]['shard_id'] == beta_shard_id
+
+    # Verify Alpha identity, previous_paths, section ID, attribution, and selection survived rename.
+    after_hit = lib.search('quartz shoreline', engine='exact')['direct'][0]
+    assert after_hit['work_id'] == alpha_id
+    assert after_hit['id'] == alpha_hit['id']
+    assert after_hit['section_id'] == alpha_hit['section_id']
+    assert after_hit['attribution'] == 'Archive Editor'
+    assert after_hit['source_paths'] == [str(renamed)]
+    alpha_book = lib.book(alpha_id)
+    assert str(first) in alpha_book['files'][0]['previous_paths']
+    assert alpha_book['profile']['themes'] == ['coastal-memory']
+    assert lib.selection(saved_sel['id'])['available'] is True
+    assert (lib.state / 'selections.jsonl').read_bytes() == sel_bytes_before
+
+    # Remove Alpha file -> tombstone recorded, Beta shard still completely untouched.
+    renamed.unlink()
+    assert lib.search('quartz shoreline', engine='exact')['direct'] == []
+    remove_res = lib.sync(semantic=False)
+    assert remove_res['rebuilt_works'] == 1 and remove_res['reused_works'] == 1
+    assert _shard_snapshot(lib)[beta_id] == beta_snap_before
+    assert exact_index.load_active_manifest(lib)['works'][beta_id]['shard_id'] == beta_shard_id
+    assert lib.status()['missing_files'] == [str(renamed)]
+    tombstoned = lib.book(alpha_id)
+    assert tombstoned['available'] is False
+    assert tombstoned['files'][0]['state'] == 'missing'
+    assert str(first) in tombstoned['files'][0]['previous_paths']
+    assert tombstoned['profile']['themes'] == ['coastal-memory']
+    assert lib.search('granite harbor', engine='exact')['direct']
+
+
+def test_rollback_works_after_normal_update_and_after_interrupted_update(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    first = docx(root / 'One' / 'One.docx', [('Heading1', 'Opening'), 'First harbor lantern record.'])
+    second = docx(root / 'Two' / 'Two.docx', [('Heading1', 'Second'), 'Second granite breakwater chronicle.'])
+    lib = seed(root, [
+        {'title': 'Book One', 'paths': [first]},
+        {'title': 'Book Two', 'paths': [second]},
+    ])
+    gen1 = lib._active()['generation']
+    m1 = exact_index.load_active_manifest(lib)
+
+    # Gen 2: add Book Three.
+    third = _add_synthetic_book(
+        root, 'Book Three', 'Three',
+        [('Heading1', 'Third'), 'Third emerald compass observation.'],
+    )
+    res2 = lib.sync(semantic=False)
+    gen2 = res2['generation']
+    assert res2['rebuilt_works'] == 1 and res2['reused_works'] == 2
+    assert lib.search('emerald compass', engine='exact')['direct']
+
+    # Interrupted Gen 3 (in-process exception mid-build after adding Book Four).
+    fourth = _add_synthetic_book(
+        root, 'Book Four', 'Four',
+        [('Heading1', 'Fourth'), 'Fourth silver estuary journal.'],
+    )
+    original_index = lib._index_work
+
+    def interrupt(db, w, files, edits):
+        raise KeyboardInterrupt('Simulated mid-write crash')
+
+    monkeypatch.setattr(lib, '_index_work', interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        lib.sync(semantic=False)
+    monkeypatch.setattr(lib, '_index_work', original_index)
+
+    # Gen 2 is still active and clean; no leaked journals or partial shards remain.
+    assert lib._active()['generation'] == gen2
+    assert not list((lib.state / 'generations' / 'operations').iterdir())
+    assert lib.search('emerald compass', engine='exact')['direct']
+    assert not lib.search('silver estuary', engine='exact')['direct']
+
+    # Roll back from Gen 2 to Gen 1 even after Gen 3 was interrupted!
+    rolled = exact_index.rollback_exact_generation(lib)
+    assert rolled['generation'] == gen1
+    assert lib._active()['generation'] == gen1
+    assert len(lib.books()) == 2
+    assert lib.search('harbor lantern', engine='exact')['direct']
+    assert lib.search('granite breakwater', engine='exact')['direct']
+    assert not lib.search('emerald compass', engine='exact')['direct']
+    hit1 = lib.search('harbor lantern', engine='exact')['direct'][0]
+    assert 'First harbor lantern' in lib.read(hit1['id'], context=0)['passage']['text']
+    cited1 = lib.cite(hit1['id'])
+    assert cited1['source_identity']['generation'] == gen1
+    assert cited1['full_note']
+
+    # Gen 1's original shard files are intact and storage compact right after rollback does not break Gen 1 or Gen 2.
+    compact_after_rollback = storage(lib, compact=True)
+    assert gen1 in compact_after_rollback['exact']['retained_generations']
+    assert gen2 in compact_after_rollback['exact']['retained_generations']
+    assert all((lib.state / 'generations' / e['shard_file']).is_file() for e in m1['works'].values())
+
+    # Subsequent sync resumes cleanly and indexes Books Three and Four.
+    res_resume = lib.sync(semantic=False)
+    assert res_resume['changed'] is True
+    assert lib.search('emerald compass', engine='exact')['direct']
+    assert lib.search('silver estuary', engine='exact')['direct']
+    assert len(lib.books()) == 4
+    assert third.exists() and fourth.exists()
+
+
+def test_hard_crash_recovery_and_interrupted_deletion_via_adr0009_journals(tmp_path):
+    root = tmp_path / 'books'
+    first = docx(root / 'One' / 'One.docx', [('Heading1', 'One'), 'Harbor sounding ledger one.'])
+    second = docx(root / 'Two' / 'Two.docx', [('Heading1', 'Two'), 'Harbor sounding ledger two.'])
+    lib = seed(root, [
+        {'title': 'Ledger One', 'paths': [first]},
+        {'title': 'Ledger Two', 'paths': [second]},
+    ])
+    gen1 = lib._active()['generation']
+    m1 = exact_index.load_active_manifest(lib)
+    retained_shards = {e['shard_id'] for e in m1['works'].values()}
+
+    gen_root = lib.state / 'generations'
+    # Simulate a hard power-loss crash mid-build (no Python finally/except ran):
+    # - uncommitted gen dir with partial temp file + build journal
+    # - uncommitted pending shard + completed uncommitted shard + build journals
+    crashed_gen = 'gen_' + '9' * 20
+    crashed_pending_shard = 'shard_' + '8' * 20
+    crashed_final_shard = 'shard_' + '7' * 20
+    exact_index.begin_operation(gen_root, 'generation', crashed_gen, action='build')
+    (gen_root / crashed_gen).mkdir(parents=True)
+    (gen_root / crashed_gen / '.generation.json.tmp').write_text('partial', encoding='utf-8')
+    exact_index.begin_operation(gen_root, 'shard', crashed_pending_shard, action='build')
+    (gen_root / 'shards' / f'{crashed_pending_shard}.pending.sqlite3').write_bytes(b'partial sqlite')
+    exact_index.begin_operation(gen_root, 'shard', crashed_final_shard, action='build')
+    (gen_root / 'shards' / f'{crashed_final_shard}.sqlite3').write_bytes(b'uncommitted shard')
+
+    # Simulate an interrupted deletion of a retired obsolete shard.
+    interrupted_del_shard = 'shard_' + '6' * 20
+    exact_index.begin_operation(gen_root, 'shard', interrupted_del_shard, action='delete')
+    (gen_root / 'shards' / f'{interrupted_del_shard}.sqlite3').write_bytes(b'obsolete shard')
+
+    # Active generation still serves reads cleanly despite crash leftovers.
+    assert lib._active()['generation'] == gen1
+    assert lib.search('sounding ledger one', engine='exact')['direct']
+
+    # Read-only storage report detects all crashed/interrupted artifacts without mutating disk.
+    plan = storage(lib)
+    assert plan['mode'] == 'report'
+    assert plan['exact']['reclaimable_bytes'] > 0
+    assert (gen_root / crashed_gen).exists()
+    assert (gen_root / 'shards' / f'{crashed_pending_shard}.pending.sqlite3').exists()
+
+    # storage compact cleans up ONLY the journaled crashed/obsolete artifacts and keeps Gen 1 intact.
+    compacted = storage(lib, compact=True)
+    assert compacted['exact']['applied'] is True
+    assert not (gen_root / crashed_gen).exists()
+    assert not (gen_root / 'shards' / f'{crashed_pending_shard}.pending.sqlite3').exists()
+    assert not (gen_root / 'shards' / f'{crashed_final_shard}.sqlite3').exists()
+    assert not (gen_root / 'shards' / f'{interrupted_del_shard}.sqlite3').exists()
+    assert not list((gen_root / 'operations').iterdir())
+    for sid in retained_shards:
+        assert (gen_root / 'shards' / f'{sid}.sqlite3').is_file()
+    assert lib.search('sounding ledger two', engine='exact')['direct']
+
+
+def test_adr0009_retention_protects_shared_shards_defers_for_readers_and_unknown_files(tmp_path):
+    root = tmp_path / 'books'
+    a = docx(root / 'A' / 'A.docx', [('Heading1', 'A'), 'Alpha coastal survey notes.'])
+    b = docx(root / 'B' / 'B.docx', [('Heading1', 'B'), 'Beta coastal survey notes.'])
+    lib = seed(root, [{'title': 'A', 'paths': [a]}, {'title': 'B', 'paths': [b]}])
+    gen1 = lib._active()['generation']
+    m1 = exact_index.load_active_manifest(lib)
+    books = {bk['title']: bk['id'] for bk in lib.books()}
+    a_shard_1 = m1['works'][books['A']]['shard_id']
+    b_shard_1 = m1['works'][books['B']]['shard_id']
+
+    # Gen 2: edit B only (A is shared with Gen 1, B gets b_shard_2).
+    docx(b, [('Heading1', 'B'), 'Beta coastal survey revision two.'])
+    gen2 = lib.sync(semantic=False)['generation']
+    m2 = exact_index.load_active_manifest(lib)
+    b_shard_2 = m2['works'][books['B']]['shard_id']
+    assert m2['works'][books['A']]['shard_id'] == a_shard_1
+    assert b_shard_2 != b_shard_1
+
+    # While an exact reader is open on Gen 2, Gen 3 defers pruning Gen 1 and b_shard_1!
+    with lib._db() as active_reader:
+        docx(b, [('Heading1', 'B'), 'Beta coastal survey revision three.'])
+        res3 = lib.sync(semantic=False)
+        gen3 = res3['generation']
+        assert res3['exact_retention']['applied'] is False
+        assert 'readers' in res3['exact_retention']['deferred'].lower()
+        assert (lib.state / 'generations' / gen1).is_dir()
+        assert (lib.state / 'generations' / 'shards' / f'{b_shard_1}.sqlite3').is_file()
+        # Reader on Gen 2 keeps reading cleanly!
+        assert active_reader.execute('SELECT count(*) FROM passages').fetchone()[0] > 0
+
+    # After reader closes, compact prunes Gen 1 + b_shard_1 ONLY; keeps Gen 2, Gen 3, a_shard_1 (shared!), b_shard_2, b_shard_3!
+    m3 = exact_index.load_active_manifest(lib)
+    b_shard_3 = m3['works'][books['B']]['shard_id']
+    compacted = storage(lib, compact=True)
+    assert compacted['exact']['applied'] is True
+    assert compacted['exact']['retained_generations'] == sorted([gen2, gen3])
+    assert set(compacted['exact']['shared_shard_ids']) == {a_shard_1}
+    assert set(compacted['exact']['unique_shard_ids']) == {b_shard_2, b_shard_3}
+    assert not (lib.state / 'generations' / gen1).exists()
+    assert not (lib.state / 'generations' / 'shards' / f'{b_shard_1}.sqlite3').exists()
+    assert (lib.state / 'generations' / 'shards' / f'{a_shard_1}.sqlite3').is_file()
+    assert (lib.state / 'generations' / 'shards' / f'{b_shard_2}.sqlite3').is_file()
+    assert (lib.state / 'generations' / 'shards' / f'{b_shard_3}.sqlite3').is_file()
+
+    # Unknown file/dir in generations/ sets uncertain_generation and defers ALL shard deletion + preserves unknown file.
+    unknown_gen = lib.state / 'generations' / 'unrecognized-backup'
+    unknown_gen.mkdir()
+    (unknown_gen / 'note.txt').write_text('keep me', encoding='utf-8')
+    orphan_shard = lib.state / 'generations' / 'shards' / ('shard_' + 'e' * 20 + '.sqlite3')
+    orphan_shard.write_bytes(b'do not delete while uncertain')
+    unknown_shard = lib.state / 'generations' / 'shards' / 'random-file.bin'
+    unknown_shard.write_bytes(b'unknown shard file')
+    external = tmp_path / 'external-target.txt'
+    external.write_text('outside target', encoding='utf-8')
+    symlink_shard = lib.state / 'generations' / 'shards' / ('shard_' + 'f' * 20 + '.sqlite3')
+    symlink_shard.symlink_to(external)
+
+    cautious = storage(lib, compact=True)
+    assert str(unknown_gen) in cautious['exact']['skipped_paths']
+    assert str(unknown_shard) in cautious['exact']['skipped_paths']
+    assert str(symlink_shard) in cautious['exact']['skipped_paths']
+    assert orphan_shard.read_bytes() == b'do not delete while uncertain'
+    assert unknown_shard.read_bytes() == b'unknown shard file'
+    assert external.read_text(encoding='utf-8') == 'outside target'
+    assert symlink_shard.is_symlink()
+    assert cautious['structure']['deferred']
+
+
+def test_storage_deduplicates_hardlinked_shared_files_and_is_read_only(tmp_path):
+    root = tmp_path / 'books'
+    first = docx(root / 'One' / 'One.docx', [('Heading1', 'One'), 'Harbor limestone survey.'])
+    lib = seed(root, [{'title': 'One', 'paths': [first]}])
+    second = _add_synthetic_book(root, 'Two', 'Two', [('Heading1', 'Two'), 'Estuary granite survey.'])
+    lib.sync(semantic=False)
+
+    # Hardlink one shared shard into an extra path inside .library/generations to prove zero double-counting.
+    m = exact_index.load_active_manifest(lib)
+    first_wid = next(b['id'] for b in lib.books() if b['title'] == 'One')
+    shared_path = lib.state / 'generations' / m['works'][first_wid]['shard_file']
+    before_report = storage(lib)
+    before_bytes = before_report['components']['generations']['logical_bytes']
+    hardlink = lib.state / 'generations' / 'hardlink-alias.bin'
+    hardlink.hardlink_to(shared_path)
+
+    # Snapshot all files before read-only report.
+    snap_before = {
+        str(p.relative_to(root)): (p.lstat().st_mtime_ns, p.lstat().st_size)
+        for p in root.rglob('*')
+        if p.is_file() and not p.is_symlink()
+    }
+    cli_report = run(parser().parse_args(['--root', str(root), 'storage', '--json']))
+    snap_after = {
+        str(p.relative_to(root)): (p.lstat().st_mtime_ns, p.lstat().st_size)
+        for p in root.rglob('*')
+        if p.is_file() and not p.is_symlink()
+    }
+    assert snap_after == snap_before
+    # Hardlinked inode is counted ONCE, not twice.
+    assert cli_report['components']['generations']['logical_bytes'] == before_bytes
+    assert second.exists()
+
+
+def test_sharded_corpus_wide_bm25_matches_monolithic_single_db_ranking(tmp_path):
+    root = tmp_path / 'books'
+    lib = _build_multi_book_synthetic_fixture(root)
+    # Add diverse vocabulary density across books and facets to exercise multi-term BM25 + filters.
+    _add_synthetic_book(
+        root,
+        'Focused Beacon Monograph',
+        'Focused Beacon Monograph',
+        [
+            ('Heading1', 'Beacon Resonance'),
+            'Beacon resonance beacon resonance lantern harbor acoustic signal.',
+            ('Heading1', 'Granite Breakwater'),
+            'Granite breakwater measures winter tidewater along the estuary.',
+        ],
+    )
+    lib.sync(semantic=False)
+    books = {b['title']: b['id'] for b in lib.books()}
+    annotate(lib, books['Focused Beacon Monograph'], {'subjects': ['acoustics'], 'forms': ['monograph']})
+    lib.sync(semantic=False)
+
+    # Materialize a monolithic single-DB copy containing the exact same rows from all shards.
+    mono_root = tmp_path / 'mono'
+    mono_root.mkdir()
+    mono_lib = Library(mono_root)
+    (mono_lib.state / 'generations').mkdir(parents=True)
+    # Copy catalog and taxonomy so metadata/filtering matches.
+    for fname in ('catalog.json', 'taxonomy.json', 'curation.jsonl', 'usage.jsonl'):
+        src = lib.state / fname
+        if src.exists():
+            (mono_lib.state / fname).write_bytes(src.read_bytes())
+    (mono_lib.state / 'focuses').mkdir(exist_ok=True)
+    for f in (lib.state / 'focuses').glob('*.json'):
+        (mono_lib.state / 'focuses' / f.name).write_bytes(f.read_bytes())
+
+    mono_gen = 'gen_' + 'c' * 20
+    mono_db_path = mono_lib.state / 'generations' / f'{mono_gen}.sqlite3'
+    with lib._db() as src_db, open_sqlite(mono_db_path) as dst:
+        dst.executescript(SCHEMA)
+        dst.executescript(STRUCTURE_SCHEMA)
+        for table in (
+            'works', 'sections', 'blocks', 'block_files', 'block_sections',
+            'block_heading_paths', 'block_members', 'passages', 'facets',
+            'outline_nodes', 'reading_units', 'unit_blocks',
+        ):
+            for _wid, sdb in src_db.iter_work_shards():
+                rows = sdb.execute(f'SELECT * FROM "{table}"').fetchall()
+                if rows:
+                    ph = ','.join('?' for _ in rows[0])
+                    dst.executemany(f'INSERT INTO "{table}" VALUES({ph})', [tuple(r) for r in rows])
+        dst.execute("INSERT INTO passage_fts(passage_fts) VALUES('rebuild')")
+        dst.execute('INSERT INTO metadata VALUES(?,?)', ('generation', mono_gen))
+        dst.execute('INSERT INTO metadata VALUES(?,?)', ('block_format', 'normalized_v1'))
+        dst.commit()
+    atomic_json(mono_lib.state / 'current.json', {'generation': mono_gen, 'database': f'{mono_gen}.sqlite3'})
+
+    queries = [
+        ('beacon', None),
+        ('beacon resonance lantern', None),
+        ('"beacon resonance"', None),
+        ('harbor granite winter tidewater', None),
+        ('beacon resonance', {'subject': 'acoustics'}),
+        ('beacon resonance', {'form': 'monograph'}),
+        ('beacon', {'book': books['Focused Beacon Monograph']}),
+    ]
+    for q, flt in queries:
+        sharded_res = lib.search(q, filters=flt, engine='exact')
+        mono_res = mono_lib.search(q, filters=flt, engine='exact')
+        assert [(h['id'], h['score']) for h in sharded_res['direct']] == [
+            (h['id'], h['score']) for h in mono_res['direct']
+        ], f'Ranking mismatch for query={q!r}, filters={flt!r}'
+        assert [(h['id'], h['score']) for h in sharded_res['connections']] == [
+            (h['id'], h['score']) for h in mono_res['connections']
+        ], f'Connection ranking mismatch for query={q!r}, filters={flt!r}'
+
+
+def test_legacy_v7_monolithic_generation_reads_upgrades_and_rolls_back_cleanly(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    first = docx(root / 'One' / 'One.docx', [('Heading1', 'Harbor'), 'Synthetic v7 legacy harbor prose.'])
+    lib = seed(root, [{'title': 'Legacy V7 Book', 'paths': [first]}])
+
+    # Build a legacy v7 monolithic single-DB generation from the sharded generation.
+    legacy_gen = 'gen_' + 'd' * 20
+    legacy_path = lib.state / 'generations' / f'{legacy_gen}.sqlite3'
+    with lib._db() as src, open_sqlite(legacy_path) as dst:
+        dst.executescript(SCHEMA)
+        dst.executescript(STRUCTURE_SCHEMA)
+        for table in (
+            'works', 'sections', 'blocks', 'block_files', 'block_sections',
+            'block_heading_paths', 'block_members', 'passages', 'facets',
+            'outline_nodes', 'reading_units', 'unit_blocks',
+        ):
+            rows = src.execute(f'SELECT * FROM "{table}"').fetchall()
+            if rows:
+                ph = ','.join('?' for _ in rows[0])
+                dst.executemany(f'INSERT INTO "{table}" VALUES({ph})', [tuple(r) for r in rows])
+        dst.execute("INSERT INTO passage_fts(passage_fts) VALUES('rebuild')")
+        dst.execute('INSERT INTO metadata VALUES(?,?)', ('generation', legacy_gen))
+        dst.execute('INSERT INTO metadata VALUES(?,?)', ('block_format', 'normalized_v1'))
+        dst.commit()
+
+    # Remove sharded generation so only legacy v7 exists.
+    import shutil
+    active = lib._active()
+    for item in list((lib.state / 'generations').iterdir()):
+        if item == legacy_path:
+            continue
+        if item.is_dir():
+            shutil.rmtree(item)
+        else:
+            item.unlink()
+    atomic_json(lib.state / 'current.json', {
+        'generation': legacy_gen,
+        'database': legacy_path.name,
+        'built_at': active['built_at'],
+        'curation_hash': active['curation_hash'],
+        'source_signature': active['source_signature'],
+        'extract_version': active['extract_version'],
+        'index_version': '7',
+        'structure_version': active['structure_version'],
+    })
+
+    # Readable on v7 and flagged index_pending=True.
+    assert lib.status()['index_pending'] is True
+    v7_hit = lib.search('legacy harbor', engine='exact')['direct'][0]
+
+    # Zero paid requests during normal upgrade sync.
+    monkeypatch.setattr(
+        'book_library.semantic.embed_openai',
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError('No paid calls during exact upgrade')),
+    )
+    upgraded = lib.sync(semantic=False)
+    assert upgraded['changed'] is True
+    assert lib._active()['format'] == exact_index.GENERATION_FORMAT
+    assert lib._active()['previous_generation'] == legacy_gen
+    assert legacy_path.is_file()
+    assert lib.search('legacy harbor', engine='exact')['direct'][0]['id'] == v7_hit['id']
+
+    # Rollback to the retained legacy v7 monolithic DB works cleanly!
+    rolled = exact_index.rollback_exact_generation(lib)
+    assert rolled['generation'] == legacy_gen
+    assert rolled['database'] == legacy_path.name
+    assert lib.search('legacy harbor', engine='exact')['direct'][0]['id'] == v7_hit['id']
+
+
+def test_empty_library_and_manifest_boundary_validation(tmp_path):
+    # 0-book empty library works across sync, status, books, search, storage report/compact.
+    root = tmp_path / 'empty'
+    root.mkdir()
+    lib = Library(root)
+    res = lib.sync(semantic=False)
+    assert res['changed'] is True
+    assert res['rebuilt_works'] == 0 and res['reused_works'] == 0
+    assert lib.books() == []
+    assert lib.status()['passages'] == 0
+    assert lib.search('harbor', engine='exact')['direct'] == []
+    assert storage(lib)['exact']['retained_shard_ids'] == []
+    assert storage(lib, compact=True)['exact']['applied'] is True
+
+    # Negative boundary validation: valid outer manifest with one invalid/missing field must fail closed.
+    valid = exact_index.load_active_manifest(lib)
+    bad_cases = [
+        {**valid, 'version': 2},
+        {**valid, 'format': 'legacy'},
+        {**valid, 'generation': 'bad_id'},
+        {**valid, 'previous_generation': '../escape'},
+        {**valid, 'built_at': '2026-12-01T12:00:00'},  # missing timezone
+        {**valid, 'totals': {**valid['totals'], 'works': True}},  # bool instead of strict int
+        {**valid, 'totals': {**valid['totals'], 'passages': -1}},
+        {**valid, 'work_order': ['work_missing']},
+        {
+            **valid,
+            'totals': {**valid['totals'], 'works': 1},
+            'work_order': ['work_1'],
+            'works': {
+                'work_1': {
+                    'shard_id': 'shard_' + 'a' * 20,
+                    'shard_file': '../escape.sqlite3',
+                    'work_signature': 'a' * 64,
+                    'structure_signature': None,
+                    'title': 'T',
+                    'author': 'A',
+                    'available': True,
+                    'passages': 0,
+                    'nonboilerplate_passages': 0,
+                    'sections': 0,
+                    'fts_total_tokens': 0,
+                }
+            },
+        },
+    ]
+    for payload in bad_cases:
+        with pytest.raises(ValueError):
+            exact_index.validate_manifest(payload)
+
+
+def test_incremental_add_makes_zero_paid_calls_when_semantic_cache_exists(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    first = docx(root / 'One' / 'One.docx', [('Heading1', 'One'), 'Alpha harbor signal notes.'])
+    lib = seed(root, [{'title': 'One', 'paths': [first]}])
+    calls = fake_openai(monkeypatch, lib.state)
+    approve(lib, 'openai')
+    lib.sync(semantic=True)
+    initial_calls = len(calls)
+    assert initial_calls > 0
+
+    # Adding a book with semantic=False makes ZERO paid requests and preserves costs.jsonl byte-for-byte.
+    costs_before = (lib.state / 'costs.jsonl').read_bytes()
+    _add_synthetic_book(root, 'Two', 'Two', [('Heading1', 'Two'), 'Beta coastal compass notes.'])
+    res = lib.sync(semantic=False)
+    assert res['rebuilt_works'] == 1 and res['reused_works'] == 1
+    assert len(calls) == initial_calls
+    assert (lib.state / 'costs.jsonl').read_bytes() == costs_before
+
+
+def test_adversarial_edge_cases_duplicate_shard_distinct_count_and_journaled_rollback(tmp_path):
+    root = tmp_path / 'books'
+    one = docx(root / 'One' / 'One.docx', [('Heading1', 'Ch1'), 'First shared author prose.'])
+    two = docx(root / 'Two' / 'Two.docx', [('Heading1', 'Ch2'), 'Second shared author prose.'])
+    lib = seed(root, [
+        {'title': 'Book One', 'author': 'Shared Synthetic Author', 'paths': [one]},
+        {'title': 'Book Two', 'author': 'Shared Synthetic Author', 'paths': [two]},
+    ])
+
+    # COUNT(DISTINCT attribution) across 2 shards with the same author must return 1, not 2.
+    with lib._db() as db:
+        distinct_authors = db.execute('SELECT COUNT(DISTINCT attribution) FROM passages').fetchone()[0]
+        total_passages = db.execute('SELECT COUNT(*) FROM passages').fetchone()[0]
+    assert distinct_authors == 1
+    assert total_passages == 2
+
+    # Duplicate shard_id inside a single manifest must fail validation.
+    m = exact_index.load_active_manifest(lib)
+    wids = list(m['works'])
+    dup_manifest = {
+        **m,
+        'works': {
+            wids[0]: m['works'][wids[0]],
+            wids[1]: {**m['works'][wids[1]], 'shard_id': m['works'][wids[0]]['shard_id'], 'shard_file': m['works'][wids[0]]['shard_file']},
+        },
+    }
+    with pytest.raises(ValueError, match='Duplicate shard'):
+        exact_index.validate_manifest(dup_manifest)
+
+    # Rollback refuses a generation that carries an active operation journal.
+    crashed_gen = 'gen_' + 'a' * 20
+    gen_root = lib.state / 'generations'
+    exact_index.begin_operation(gen_root, 'generation', crashed_gen, action='build')
+    (gen_root / crashed_gen).mkdir()
+    atomic_json(gen_root / crashed_gen / 'generation.json', {**m, 'generation': crashed_gen})
+    with pytest.raises(ValueError, match='incomplete operation journal'):
+        exact_index.rollback_exact_generation(lib, target_generation=crashed_gen)
+    # Fallback rollback also ignores the journaled generation instead of rolling back to it.
+    with pytest.raises(ValueError, match='No retained rollback'):
+        exact_index.rollback_exact_generation(lib)
+
