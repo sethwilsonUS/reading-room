@@ -38,10 +38,11 @@ def supported_node(value):
             (version[0] == 24 and version >= (24, 15, 0)) or version >= (26, 0, 0))
 
 
-def prerequisites(run=subprocess.run):
+def prerequisites(run=None, *, allow_experimental_platform=False):
+    run = subprocess.run if run is None else run
     if not DEFAULTS.supported_python(sys.version_info):
         raise ValueError(f'Use Python {DEFAULTS.python_range()} to run setup.')
-    if sys.platform != 'darwin':
+    if sys.platform != 'darwin' and not allow_experimental_platform:
         raise ValueError('This technical preview supports macOS. Other platforms are experimental.')
     if not shutil.which('node') or not shutil.which('npm'):
         raise ValueError(f'Install {NODE_REQUIREMENT}, including npm, from https://nodejs.org/, then retry.')
@@ -73,9 +74,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, help='Directory containing your books; private state stays inside its .library folder')
     parser.add_argument('--non-interactive', action='store_true', help='Use supplied or saved root without prompting; never opt in to paid features')
+    parser.add_argument('--allow-experimental-platform', action='store_true',
+                        help='Allow running source setup on non-macOS platforms (skips Reading Room.app)')
     args = parser.parse_args()
     try:
-        prerequisites()
+        prerequisites(allow_experimental_platform=args.allow_experimental_platform)
         # Check all discovery destinations before installing dependencies or
         # initializing a library; customized project skills are never replaced.
         skill_manager = CHECKOUT / 'scripts' / 'manage_skills.py'
@@ -108,8 +111,11 @@ def main():
         subprocess.run([str(python), '-m', 'pip', 'install', '--no-deps', '-e', str(CHECKOUT)], cwd=CHECKOUT, check=True)
         for operation in (['ci'], ['run', 'types'], ['run', 'build']):
             subprocess.run(['npm', '--prefix', str(CHECKOUT / 'frontend'), *operation], cwd=CHECKOUT, check=True)
-        # Double-clickable launcher at the checkout root (generated, ignored by Git).
-        subprocess.run([str(python), str(CHECKOUT / 'scripts' / 'build_mac_app.py')], cwd=CHECKOUT, check=True)
+        if sys.platform == 'darwin':
+            # Double-clickable launcher at the checkout root (generated, ignored by Git).
+            subprocess.run([str(python), str(CHECKOUT / 'scripts' / 'build_mac_app.py')], cwd=CHECKOUT, check=True)
+        else:
+            print('Skipping Reading Room.app launcher (macOS only).', flush=True)
         subprocess.run([str(python), str(skill_manager), 'install', '--project'], check=True)
         subprocess.run([str(CHECKOUT / 'bin' / 'library'), '--root', str(root), 'init', '--json'], cwd=CHECKOUT, check=True)
         save_binding(CHECKOUT, root)
@@ -117,7 +123,13 @@ def main():
         print(result.stdout, end='')
         if not json.loads(result.stdout).get('ok'):
             raise ValueError('Setup finished, but diagnostics need attention. Fix the reported issue and rerun bin/library doctor --json.')
-        print('\nReady. Project skills are linked for Codex discovery; restart Codex if needed.\nOpen your library by double-clicking Reading Room.app in this folder (or run bin/library app).\nTry bin/library demo first if you like; bin/library serve still serves the browser interface.\nAI remains disabled for new libraries. Existing library permissions are preserved.')
+        launcher_hint = (
+            'Open your library by double-clicking Reading Room.app in this folder (or run bin/library app).\n'
+            'Try bin/library demo first if you like; bin/library serve still serves the browser interface.'
+            if sys.platform == 'darwin' else
+            'Start the browser interface with bin/library serve (or try bin/library demo first).'
+        )
+        print(f'\nReady. Project skills are linked for Codex discovery; restart Codex if needed.\n{launcher_hint}\nAI remains disabled for new libraries. Existing library permissions are preserved.')
         return 0
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f'Setup stopped: {exc}', file=sys.stderr)

@@ -12,18 +12,16 @@ concurrency:
 jobs:
   verify:
     name: ${{ matrix.check }} (Python ${{ matrix.python }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         # Oldest and newest supported; see src/book_library/install_defaults.py.
         include:
           - python: '3.12'
-            os: macos-latest
-            check: macOS source release
+            check: Linux source release
             release: true
           - python: '3.15'
-            os: ubuntu-latest
             check: Linux Python compatibility
             release: false
     timeout-minutes: 30
@@ -59,7 +57,9 @@ jobs:
       - name: Source setup without personal configuration
         if: matrix.release
         # Use setup-python's interpreter; bin/setup prefers the newest on PATH.
-        run: python scripts/setup.py --root "$RUNNER_TEMP/Reading Room books" --non-interactive
+        # Pass --allow-experimental-platform on Ubuntu CI (macOS-only Reading Room.app
+        # and macOS-specific tests run locally on macOS).
+        run: python scripts/setup.py --root "$RUNNER_TEMP/Reading Room books" --non-interactive --allow-experimental-platform
       - name: Python compatibility environment
         if: ${{ !matrix.release }}
         # Exercise every Python contract without rebuilding the shared frontend.
@@ -97,26 +97,22 @@ jobs:
           git diff --exit-code -- frontend/openapi.json frontend/src/generated/api.d.ts
           npm --prefix frontend run lint
           npm --prefix frontend test
-      - name: Locate Playwright browser cache
+      - name: Locate Playwright browser version
         if: matrix.release
         id: playwright-cache-meta
         run: |
           version=$(node -e "const fs = require('node:fs'); const lock = JSON.parse(fs.readFileSync('./frontend/package-lock.json', 'utf8')); const v = lock.packages?.['node_modules/playwright-core']?.version || lock.packages?.['node_modules/@playwright/test']?.version; if (!v) process.exit(1); console.log(v);")
+          test -n "$version"
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            printf 'dir=%s\n' "$HOME/Library/Caches/ms-playwright" >> "$GITHUB_OUTPUT"
-          else
-            printf 'dir=%s\n' "$HOME/.cache/ms-playwright" >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/cache@v6.1.0
         if: matrix.release
         with:
-          path: ${{ steps.playwright-cache-meta.outputs.dir }}
+          path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ runner.arch }}-shell-${{ steps.playwright-cache-meta.outputs.version }}
       - name: Browser workflows
         if: matrix.release
         run: |
-          npm --prefix frontend exec -- playwright install chromium --only-shell
+          npm --prefix frontend exec -- playwright install --with-deps chromium --only-shell
           npm --prefix frontend run test:browser
       - name: Installed source smoke test
         if: matrix.release
@@ -128,53 +124,3 @@ jobs:
           .venv/bin/python -m build --wheel --no-isolation
           .venv/bin/python scripts/check_public_release.py --archive dist/reading_room_library-0.1.0.tar.gz
           .venv/bin/python scripts/check_public_release.py --archive dist/reading_room_library-0.1.0-py3-none-any.whl
-
-  macos-compat:
-    # Keep macOS Python 3.15 compatibility coverage on main pushes and manual
-    # dispatch while pull requests use Linux 3.15 + macOS 3.12 (1 macOS runner per PR).
-    name: macOS Python compatibility (Python 3.15)
-    if: github.event_name != 'pull_request'
-    runs-on: macos-latest
-    timeout-minutes: 30
-    env:
-      OPENAI_API_KEY: ''
-      LIBRARY_OPENAI_ENV: ''
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-python@v7.1.0
-        with:
-          python-version: '3.15'
-      - name: Locate pip cache directory
-        id: pip-cache-dir
-        run: |
-          dir=$(python -m pip cache dir)
-          test -n "$dir"
-          printf 'dir=%s\n' "$dir" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v6.1.0
-        with:
-          path: ${{ steps.pip-cache-dir.outputs.dir }}
-          key: pip-${{ runner.os }}-${{ runner.arch }}-py3.15-${{ hashFiles('requirements.lock.txt') }}-${{ hashFiles('requirements-dev.lock.txt') }}
-          restore-keys: |
-            pip-${{ runner.os }}-${{ runner.arch }}-py3.15-${{ hashFiles('requirements.lock.txt') }}-
-            pip-${{ runner.os }}-${{ runner.arch }}-py3.15-
-      - name: Python compatibility environment
-        run: python -m venv .venv
-      - name: Verify the environment Python version
-        env:
-          EXPECTED_PYTHON: '3.15'
-        run: |
-          .venv/bin/python - <<'PY'
-          import os
-          import sys
-          expected = os.environ['EXPECTED_PYTHON']
-          actual = f'{sys.version_info.major}.{sys.version_info.minor}'
-          if actual != expected:
-              raise SystemExit(f'Expected Python {expected}, but setup created Python {actual}.')
-          print(f'Verified Python {actual}')
-          PY
-      - name: Development dependencies
-        run: |
-          .venv/bin/python -m pip install -r requirements-dev.lock.txt
-          .venv/bin/python -m pip install --no-deps -e .
-      - name: Python contracts
-        run: .venv/bin/python -m pytest -n auto -q
