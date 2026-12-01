@@ -113,6 +113,50 @@ def test_setup_rejects_unsupported_node_versions(version):
     assert not script('setup').supported_node(version)
 
 
+def test_setup_prerequisites_require_macos_unless_explicitly_opted_in(monkeypatch):
+    setup = script('setup')
+    monkeypatch.setattr(setup.sys, 'platform', 'linux')
+    monkeypatch.setattr(setup.shutil, 'which', lambda name: f'/usr/bin/{name}')
+    ok_node = lambda *args, **kwargs: SimpleNamespace(stdout='v24.15.0\n')
+    bad_node = lambda *args, **kwargs: SimpleNamespace(stdout='v20.19.0\n')
+    with pytest.raises(ValueError, match='macOS'):
+        setup.prerequisites(run=ok_node)
+    setup.prerequisites(run=ok_node, allow_experimental_platform=True)
+    with pytest.raises(ValueError, match='locked frontend dependencies'):
+        setup.prerequisites(run=bad_node, allow_experimental_platform=True)
+
+
+def test_setup_main_skips_mac_app_on_experimental_linux(tmp_path, monkeypatch, capsys):
+    setup = script('setup')
+    checkout = tmp_path / 'checkout'
+    (checkout / '.venv' / 'bin').mkdir(parents=True)
+    (checkout / '.venv' / 'bin' / 'python').touch()
+    books = tmp_path / 'books'
+    monkeypatch.setattr(setup, 'CHECKOUT', checkout)
+    monkeypatch.setattr(setup.sys, 'platform', 'linux')
+    monkeypatch.setattr(setup.sys, 'argv', ['setup.py', '--root', str(books), '--non-interactive', '--allow-experimental-platform'])
+    monkeypatch.setattr(setup.shutil, 'which', lambda name: f'/usr/bin/{name}')
+    commands = []
+
+    def fake_run(cmd, **kwargs):
+        commands.append(cmd)
+        if cmd == ['node', '--version']:
+            return SimpleNamespace(returncode=0, stdout='v24.15.0\n')
+        if len(cmd) >= 3 and cmd[1] == '-c' and 'sys.version_info' in cmd[2]:
+            return SimpleNamespace(returncode=0, stdout='3.12\n')
+        if cmd[-2:] == ['doctor', '--json']:
+            return SimpleNamespace(returncode=0, stdout='{"ok": true}\n')
+        return SimpleNamespace(returncode=0, stdout='')
+
+    monkeypatch.setattr(setup.subprocess, 'run', fake_run)
+    assert setup.main() == 0
+    assert not any('build_mac_app.py' in str(arg) for cmd in commands for arg in cmd)
+    out = capsys.readouterr().out
+    assert 'Skipping Reading Room.app launcher (macOS only).' in out
+    assert 'bin/library serve' in out
+    assert 'double-clicking Reading Room.app' not in out
+
+
 @pytest.mark.parametrize(('version', 'expected'), [((3, 11, 9), False), ((3, 12, 0), True), ((3, 15, 2), True), ((3, 16, 0), False)])
 def test_supported_python_range(version, expected):
     from book_library.install_defaults import supported_python

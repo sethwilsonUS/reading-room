@@ -10,33 +10,44 @@ concurrency:
   group: verify-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  macos:
+  verify:
     name: ${{ matrix.check }} (Python ${{ matrix.python }})
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         # Oldest and newest supported; see src/book_library/install_defaults.py.
         include:
           - python: '3.12'
-            check: macOS source release
+            check: Linux source release
             release: true
           - python: '3.15'
-            check: macOS Python compatibility
+            check: Linux Python compatibility
             release: false
     timeout-minutes: 30
     env:
       OPENAI_API_KEY: ''
       LIBRARY_OPENAI_ENV: ''
+      NPM_CONFIG_AUDIT: 'false'
+      NPM_CONFIG_FUND: 'false'
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: ${{ matrix.python }}
-          cache: pip
-          cache-dependency-path: |
-            requirements.lock.txt
-            requirements-dev.lock.txt
+      - name: Locate pip cache directory
+        id: pip-cache-dir
+        run: |
+          dir=$(python -m pip cache dir)
+          test -n "$dir"
+          printf 'dir=%s\n' "$dir" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6.1.0
+        with:
+          path: ${{ steps.pip-cache-dir.outputs.dir }}
+          key: pip-${{ runner.os }}-${{ runner.arch }}-py${{ matrix.python }}-${{ hashFiles('requirements.lock.txt') }}-${{ hashFiles('requirements-dev.lock.txt') }}
+          restore-keys: |
+            pip-${{ runner.os }}-${{ runner.arch }}-py${{ matrix.python }}-${{ hashFiles('requirements.lock.txt') }}-
+            pip-${{ runner.os }}-${{ runner.arch }}-py${{ matrix.python }}-
       - uses: actions/setup-node@v7.1.0
         if: matrix.release
         with:
@@ -46,7 +57,9 @@ jobs:
       - name: Source setup without personal configuration
         if: matrix.release
         # Use setup-python's interpreter; bin/setup prefers the newest on PATH.
-        run: python scripts/setup.py --root "$RUNNER_TEMP/Reading Room books" --non-interactive
+        # Pass --allow-experimental-platform on Ubuntu CI (macOS-only Reading Room.app
+        # and macOS-specific tests run locally on macOS).
+        run: python scripts/setup.py --root "$RUNNER_TEMP/Reading Room books" --non-interactive --allow-experimental-platform
       - name: Python compatibility environment
         if: ${{ !matrix.release }}
         # Exercise every Python contract without rebuilding the shared frontend.
@@ -67,26 +80,39 @@ jobs:
       - name: Development dependencies
         run: |
           .venv/bin/python -m pip install -r requirements-dev.lock.txt
-          .venv/bin/python -m pip install --no-deps -e .
+          if [ "${{ matrix.release }}" != "true" ]; then
+            .venv/bin/python -m pip install --no-deps -e .
+          fi
       - name: Public boundary and documentation
         if: matrix.release
         run: |
           .venv/bin/python scripts/check_public_release.py
           .venv/bin/python scripts/check_docs.py
       - name: Python contracts
-        run: .venv/bin/python -m pytest -q
+        run: .venv/bin/python -m pytest -n auto -q
       - name: Frontend contracts
         if: matrix.release
+        # Source setup already ran `npm run types` and `npm run build` (which runs `npm run typecheck`).
         run: |
-          npm --prefix frontend run typecheck
+          git diff --exit-code -- frontend/openapi.json frontend/src/generated/api.d.ts
           npm --prefix frontend run lint
           npm --prefix frontend test
-          npm --prefix frontend run types
-          git diff --exit-code -- frontend/openapi.json frontend/src/generated/api.d.ts
+      - name: Locate Playwright browser version
+        if: matrix.release
+        id: playwright-cache-meta
+        run: |
+          version=$(node -e "const fs = require('node:fs'); const lock = JSON.parse(fs.readFileSync('./frontend/package-lock.json', 'utf8')); const v = lock.packages?.['node_modules/playwright-core']?.version || lock.packages?.['node_modules/@playwright/test']?.version; if (!v) process.exit(1); console.log(v);")
+          test -n "$version"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6.1.0
+        if: matrix.release
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-shell-${{ steps.playwright-cache-meta.outputs.version }}
       - name: Browser workflows
         if: matrix.release
         run: |
-          npm --prefix frontend exec -- playwright install chromium
+          npm --prefix frontend exec -- playwright install --with-deps chromium --only-shell
           npm --prefix frontend run test:browser
       - name: Installed source smoke test
         if: matrix.release
