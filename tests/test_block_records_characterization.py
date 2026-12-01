@@ -22,12 +22,12 @@ from book_library.service import Library
 
 # Per-surface (utf8_byte_length, sha256) captured on unmodified origin/main
 # before routing block readers through block_records. Every single byte of all
-# 31 surfaces (319,787 canonical JSON bytes total) must remain unchanged.
+# 31 surfaces (320,049 canonical JSON bytes total) must remain unchanged.
 EXPECTED_SURFACE_DIGESTS: dict[str, tuple[int, str]] = {
     'cite_epub_passage': (5401, 'be42678e4f3c511ecb54cee87e3e07269462acc9ee7c8b9143bb6d43726af6ed'),
-    'cite_psalm_commentary': (7047, '22e4b624fdc4459676767d85810eff0ea1ab40a087168a3b8253a1cc03af524e'),
-    'cite_psalm_mixed': (15355, '1591779b2e55875c7c6064ecc08f5b55e262bd62e01c87c8f9479f6b11481680'),
-    'cite_psalm_scripture': (4621, '0f3dc863e6319eb95efe39a889c1cdd252cfa3dad50210c97782e98614187830'),
+    'cite_psalm_commentary': (7047, 'f03a422a392b937910612cd257b453c838e3d29c97e5d85164f3682fb13fc68e'),
+    'cite_psalm_mixed': (15335, '9f75ed195a37c508193cbc0fb6f2551b2e23fed0753496b60b984e0d60b2aeac'),
+    'cite_psalm_scripture': (4574, 'dcaac37bcd9de2d2699e18ace66569a39ac96db416b964a81873eb4fda117a6e'),
     'cite_selection_narrow': (5937, '28782e28d936a2e7e7ef9d30b6a6f43ba88334ab66994db9633c20188564fc48'),
     'cite_selection_span': (7515, '8847fe129d16d8fa28e817f8854acef86fabf7d395b8176b0935c75befc55046'),
     'cite_unit_ch1': (5767, '97a5a881b5c6c86c496df72258e2f4ad4e390afb221ddb183f093b52c900e705'),
@@ -38,20 +38,20 @@ EXPECTED_SURFACE_DIGESTS: dict[str, tuple[int, str]] = {
     'pilot_mapped': (1934, '8794107fa22502dc55f831acb1e45eac6ffbabd355837d518fd30ea50db6f0b1'),
     'read_epub_context': (4940, 'f6acb5389e340f998aee4aac183e612dc1db3fb2328cf7dad7c72bc3c985e541'),
     'read_epub_fragment': (2972, '5ebad654e07500fa50f67b34c6aca4db3c4d604eac57f50d371d96fb257af9ff'),
-    'read_psalm_segmented': (5680, 'eb156c24e7b5bc953d1eef33515e6f7f2e8b16d3d471d9cfe80b9091d93d386a'),
-    'read_split_continuation': (7452, '63837c0728a9d4a85b8c40ed7f49ccb644a7ce5e0e383f7019fe507c175f6545'),
+    'read_psalm_segmented': (5774, '309b06b6308b921ce9cce3fae9a3b73142f00c0668dbbdeafe22628486f0ce52'),
+    'read_split_continuation': (7499, '996b088183f6e39e79ab68909e37583510d124107eafb3d8ac29070c3f770610'),
     'read_table': (5192, '73b700155b84518d0db0886c86d926a184126f3362e3b8f210bf23997f2e69d9'),
     'read_unit_full': (15329, 'aa0f88cd01fac58a6d40bc13b4ea22fd11ad54fc4fc345efab378436a1d7226f'),
     'read_unit_match': (15379, 'bed8058b97f905f8bf2bbe12dd8505d4d628644d875a5b19f607abac839328e7'),
     'read_unit_pagebreak': (15337, '3573e1ca1d1483d408453501c7ccf5568753b5231ee538eefb96f699c042add2'),
     'read_unit_paged': (13044, '0b18c3fe5112d6cb542d17ef86e33e816893dbd650a7470e72881648b8c81a9c'),
-    'review_docx_work': (34078, '7520c1d05651fe0754e289285af41c988fc1861837c82c2c940ccf210e7b933f'),
-    'review_passage': (23952, '26ca84356f8e8a4a18790f35eb7a758cf9fd81324f61f247c7e58fd840765409'),
+    'review_docx_work': (34132, '2f1736708fc9eda7fad9b62c8001dd3fb0ddf8c736d12587167bd88e8aa1fe92'),
+    'review_passage': (24036, '0a8be8272a288f22bf6e96e37d6407444b0cc2eb706a66a52c7d0aed7cd0ccce'),
     'review_section': (39944, '06078d29e386c3b0d77c74d6ca89b278d2902a353f628f3f3199f130ec586b8b'),
     'review_work': (36755, 'c6de47469a058226a828eb4a3bc1a572d243902cff2047a363ca59c4911b522f'),
     'search_harbor': (4666, '2171b8ca63b11fae9e2c716ab70ad0fd7e72ec003e9bdfaaf6902ccfa90a18a7'),
     'search_lantern': (3380, '119ef3c7061399cd31d938a8442a9d19a89f0c7fa6d78c61faddfa3f544b8ffd'),
-    'search_scripture': (1834, '296ca5c205b20f4fcf7c695af28511e97fc22a8c6ade49bff97e40f76fd713fe'),
+    'search_scripture': (1884, '633ba4dd4035b260d5a6dd093a26edbbb01fe0c3ba9e8dae7bca3ffdb10ffeb9'),
     'search_split': (3077, '171e95da5007d9f2b689ead4666d3cd6826207d069b139c3ba6c56f12c949dba'),
     'search_table': (3807, 'e897f6fde3a848c672b6491b868d55019a90f89787a3e79b9b47bd9595184564'),
     'selection_span': (2971, '76e9422884b07ec3666f52eff02bd40540378f2ece96c68f44a57ff7b34077de'),
@@ -232,7 +232,7 @@ def build_synthetic_library(root: Path) -> tuple[Library, dict[str, Path]]:
         [
             'Collected Studies in Maritime Memory. Edited by Tomas Rivera. Copyright © 2023 Harbor Press.',
             ('Heading1', 'Psalm 107:23–30'),
-            'Some went down to the sea in ships, doing business on the mighty waters.',
+            'Synthetic scripture fixture verse: mariners launched timber vessels across deep tidewater currents.',
             '   ',
             'The maritime psalm frames storm and calm as an occasion for communal gratitude.',
             ('Heading1', 'Reflections on Memory'),
@@ -334,10 +334,10 @@ def build_synthetic_library(root: Path) -> tuple[Library, dict[str, Path]]:
         },
     )
 
-    psalm_hit = lib.search('mighty waters', engine='exact')['direct'][0]
+    psalm_hit = lib.search('timber vessels', engine='exact')['direct'][0]
     psalm_read = lib.read(psalm_hit['id'], context=0)
     nonblank_blocks = [b for b in psalm_read['blocks'] if b['text'].strip()]
-    scripture_block = next(b for b in nonblank_blocks if 'mighty waters' in b['text'])
+    scripture_block = next(b for b in nonblank_blocks if 'timber vessels' in b['text'])
     commentary_block = next(b for b in nonblank_blocks if 'communal gratitude' in b['text'])
     heading_block = nonblank_blocks[0]
     lib.annotate(
@@ -349,12 +349,12 @@ def build_synthetic_library(root: Path) -> tuple[Library, dict[str, Path]]:
                     'first_block_id': heading_block['id'],
                     'last_block_id': scripture_block['id'],
                     'text_type': 'scripture',
-                    'attribution': 'NRSVue (Synthetic Fixture)',
+                    'attribution': 'Synthetic Standard Version (Fixture)',
                     'bibliography': {
                         'type': 'scripture',
                         'scripture_scope': 'text_only',
-                        'bible_translation': 'New Revised Standard Version Updated Edition',
-                        'bible_translation_short': 'NRSVue',
+                        'bible_translation': 'Synthetic Standard Version',
+                        'bible_translation_short': 'SSV',
                         'locator': {
                             'type': 'verse',
                             'value': 'Psalm 107:23–30',
@@ -396,7 +396,7 @@ def collect_characterization_payload(root: Path, monkeypatch=None) -> dict:
     # 1. Search (exact, multi-file, filtered by segment text_type, reading-unit targets).
     search_harbor = lib.search('harbor bell measurements', engine='exact')
     search_lantern = lib.search('lantern signals', engine='exact')
-    search_scripture = lib.search('mighty waters', filters={'text_type': 'scripture'}, engine='exact')
+    search_scripture = lib.search('timber vessels', filters={'text_type': 'scripture'}, engine='exact')
     search_split = lib.search('split-part notebooks', engine='exact')
     search_table = lib.search('coastal guiding light', engine='exact')
 
@@ -660,7 +660,7 @@ def test_block_record_consumers_are_byte_identical(tmp_path, monkeypatch):
     assert canonical['pilot_mapped'][0]['expected_caption_passage_ids']
     assert canonical['review_work']['target']['preview'].startswith('Harbor Acoustics and Signals')
     assert canonical['review_section']['target']['preview'].startswith('Coastal bells carried')
-    assert canonical['review_passage']['target']['preview'].startswith('Some went down to the sea')
+    assert canonical['review_passage']['target']['preview'].startswith('Synthetic scripture fixture verse:')
     assert canonical['historical_read']['passage']['text']
     assert len(canonical['migrated_registry']) == 9
 

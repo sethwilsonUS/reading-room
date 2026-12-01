@@ -87,8 +87,10 @@ def test_queries_work_with_default_tuple_row_factory():
     with _make_db(row_factory=None) as db:
         _insert_block(db, bid='b1', global_ordinal=1, file_id='f1', text='First block')
         _insert_block(db, bid='b2', global_ordinal=2, file_id='f2', text='Second block')
-        db.execute('INSERT INTO unit_blocks VALUES(?,?,?,?)', ('u1', 'b2', 2, 'note'))
-        db.execute('INSERT INTO unit_blocks VALUES(?,?,?,?)', ('u1', 'b1', 1, 'body'))
+        # Place the note at a lower unit ordinal than the body block so the test
+        # verifies the CASE notes-last clause rather than ordinal ordering alone.
+        db.execute('INSERT INTO unit_blocks VALUES(?,?,?,?)', ('u1', 'b2', 1, 'note'))
+        db.execute('INSERT INTO unit_blocks VALUES(?,?,?,?)', ('u1', 'b1', 2, 'body'))
         assert [b['id'] for b in block_records.blocks_for_work(db, 'work_1')] == ['b1', 'b2']
         assert [b['id'] for b in block_records.blocks_for_section(db, 'sec_1', limit=1)] == ['b1']
         assert [b['id'] for b in block_records.blocks_for_file(db, 'f2')] == ['b2']
@@ -162,6 +164,43 @@ def test_decode_block_row_handles_already_decoded_and_rejects_bad_inputs():
     copy_out = block_records.decode_block_row(decoded)
     assert copy_out == decoded
     assert copy_out is not decoded
+
+    with _make_db() as db:
+        _insert_block(
+            db,
+            bid='block_row_1',
+            work_id='work_1',
+            section_id='sec_2',
+            global_ordinal=7,
+            file_id='file_3',
+            text='Column text wins',
+            data={'ordinal': 0, 'kind': 'paragraph', 'text': 'JSON fallback text'},
+        )
+        row_with_null_role = db.execute(
+            'SELECT id, work_id, section_id, ordinal, file_id, text, data, NULL AS unit_role '
+            'FROM blocks WHERE id=?',
+            ('block_row_1',),
+        ).fetchone()
+        from_row = block_records.decode_block_row(row_with_null_role)
+        assert from_row['id'] == 'block_row_1'
+        assert from_row['work_id'] == 'work_1'
+        assert from_row['section_id'] == 'sec_2'
+        assert from_row['file_id'] == 'file_3'
+        assert from_row['global_ordinal'] == 7
+        assert from_row['ordinal'] == 0
+        assert from_row['text'] == 'Column text wins'
+        assert 'unit_role' not in from_row
+
+        row_with_null_text = db.execute(
+            "SELECT id, work_id, section_id, ordinal, file_id, NULL AS text, data, 'body' AS unit_role "
+            'FROM blocks WHERE id=?',
+            ('block_row_1',),
+        ).fetchone()
+        fallback_row = block_records.decode_block_row(row_with_null_text)
+        assert fallback_row['text'] == 'JSON fallback text'
+        assert fallback_row['unit_role'] == 'body'
+        assert fallback_row['global_ordinal'] == 7
+        assert fallback_row['ordinal'] == 0
 
     with pytest.raises(TypeError, match='database row or mapping'):
         block_records.decode_block_row(['not', 'a', 'mapping'])  # type: ignore[arg-type]
