@@ -30,6 +30,7 @@ import {
   type DataRecord,
   type SourceRange,
 } from '../components/SourceBlocks';
+import { ReadingDisplayControls } from '../components/ReadingDisplayControls';
 import { SuggestionInput } from '../components/SuggestionInput';
 
 const labels = [
@@ -725,6 +726,7 @@ function PassageContent({ data }: { data: DataRecord }) {
           </button>
         </form>
       </div>
+      <ReadingDisplayControls />
       <section className="reading-text" aria-label="Source passages">
         <SourceBlocks blocks={reading.blocks} attribution={text(passage.attribution)} />
       </section>
@@ -887,6 +889,7 @@ function UnitContent({ data }: { data: DataRecord }) {
           <a href={`#${encode(reading.anchor)}`}>Jump to the matched text</a>
         )}
       </div>
+      <ReadingDisplayControls />
       <LocalForm className="selection-toolbar" action="/selections">
         <input type="hidden" name="unit_id" value={text(unit.id)} />
         <input type="hidden" name="source_ranges" value={JSON.stringify(ranges)} />
