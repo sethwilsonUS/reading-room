@@ -1,5 +1,4 @@
 """The publication audit checks staged bytes and modes, not a cleaned worktree."""
-import fnmatch
 import importlib.util
 import io
 import json
@@ -8,6 +7,7 @@ import subprocess
 import tarfile
 import tomllib
 
+import pathspec
 import pytest
 
 
@@ -85,42 +85,10 @@ def test_source_archive_cannot_silently_omit_skill_sources(audit, tmp_path, monk
             assert 'Source archive lacks skill file: skills/library-search/SKILL.md' in output.err
 
 
-def _match_segments(entry_parts: tuple[str, ...], pattern_parts: tuple[str, ...]) -> bool:
-    """Match POSIX path segments where '**' matches zero or more segments."""
-    states = {0}
-    for pat in pattern_parts:
-        if pat == '**':
-            states = set(range(min(states), len(entry_parts) + 1))
-        else:
-            states = {
-                idx + 1
-                for idx in states
-                if idx < len(entry_parts) and fnmatch.fnmatchcase(entry_parts[idx], pat)
-            }
-            if not states:
-                return False
-    return len(entry_parts) in states
-
-
-def _covered_by_sdist(entry: str, patterns: list[str]) -> bool:
-    if entry == 'pyproject.toml':
+def _covered_by_sdist(entry: str, spec: pathspec.GitIgnoreSpec, *, is_dir: bool = False) -> bool:
+    if not is_dir and entry == 'pyproject.toml':
         return True
-    entry_parts = tuple(entry.split('/'))
-    for raw_pattern in patterns:
-        anchored = '/' in raw_pattern.rstrip('/')
-        pattern = raw_pattern.strip('/')
-        if not pattern:
-            continue
-        if anchored and (entry == pattern or entry.startswith(pattern + '/')):
-            return True
-        pattern_parts = tuple(pattern.split('/'))
-        if not anchored:
-            pattern_parts = ('**', *pattern_parts)
-        if _match_segments(entry_parts, pattern_parts) or (
-            not anchored and _match_segments(entry_parts, (*pattern_parts, '**'))
-        ):
-            return True
-    return False
+    return spec.match_file(f'{entry}/' if is_dir else entry)
 
 
 def test_release_manifest_entries_exist_and_align_with_sdist():
@@ -138,23 +106,37 @@ def test_release_manifest_entries_exist_and_align_with_sdist():
     for tree in trees:
         target = repo_root / tree
         assert target.is_dir() and not target.is_symlink(), f'Missing or symlinked manifest tree: {tree}'
-    sdist_patterns = pyproject['tool']['hatch']['build']['targets']['sdist']['include']
-    uncovered = [entry for entry in (*files, *trees) if not _covered_by_sdist(entry, sdist_patterns)]
+    sdist_spec = pathspec.GitIgnoreSpec.from_lines(
+        pyproject['tool']['hatch']['build']['targets']['sdist']['include']
+    )
+    uncovered = [
+        *[name for name in files if not _covered_by_sdist(name, sdist_spec, is_dir=False)],
+        *[tree for tree in trees if not _covered_by_sdist(tree, sdist_spec, is_dir=True)],
+    ]
     assert uncovered == []
 
 
-def test_sdist_matcher_handles_recursive_and_single_level_globs():
-    """Single-level globs stay shallow while '**' matches zero or more directories."""
-    assert _covered_by_sdist('frontend/.prettierrc.json', ['/frontend/*.json'])
-    assert not _covered_by_sdist('frontend/sub/config.json', ['/frontend/*.json'])
-    assert _covered_by_sdist('frontend/.prettierrc.json', ['/frontend/**/*.json'])
-    assert _covered_by_sdist('frontend/a/b/config.json', ['/frontend/**/*.json'])
-    assert not _covered_by_sdist('docs/config.json', ['/frontend/**/*.json'])
-    assert _covered_by_sdist('README.md', ['**/*.md'])
-    assert _covered_by_sdist('docs/development.md', ['**/*.md'])
-    assert _covered_by_sdist('README.md', ['/README.md'])
-    assert not _covered_by_sdist('skills/README.md', ['/README.md'])
-    assert _covered_by_sdist('skills/README.md', ['README.md'])
-    assert _covered_by_sdist('src/book_library/cli.py', ['/src/book_library/'])
-    assert not _covered_by_sdist('src/book_library_extra/cli.py', ['/src/book_library'])
-    assert _covered_by_sdist('pyproject.toml', [])
+def test_sdist_matcher_handles_gitignore_include_rules():
+    """Matcher follows Hatchling's GitIgnoreSpec rules for globs, dirs, wildcards, and negations."""
+    spec = pathspec.GitIgnoreSpec.from_lines
+    assert _covered_by_sdist('frontend/.prettierrc.json', spec(['/frontend/*.json']))
+    assert not _covered_by_sdist('frontend/sub/config.json', spec(['/frontend/*.json']))
+    assert _covered_by_sdist('frontend/.prettierrc.json', spec(['/frontend/**/*.json']))
+    assert _covered_by_sdist('frontend/a/b/config.json', spec(['/frontend/**/*.json']))
+    assert not _covered_by_sdist('docs/config.json', spec(['/frontend/**/*.json']))
+    assert not _covered_by_sdist('frontend/.prettierrc.json', spec(['/frontend/*.json/']))
+    assert not _covered_by_sdist(
+        'frontend/.prettierrc.json',
+        spec(['/frontend/**/*.json', '!/frontend/.prettierrc.json']),
+    )
+    assert _covered_by_sdist('scripts/setup.py', spec(['/scr*']))
+    assert _covered_by_sdist('README.md', spec(['**/*.md']))
+    assert _covered_by_sdist('docs/development.md', spec(['**/*.md']))
+    assert _covered_by_sdist('README.md', spec(['/README.md']))
+    assert not _covered_by_sdist('skills/README.md', spec(['/README.md']))
+    assert _covered_by_sdist('skills/README.md', spec(['README.md']))
+    assert _covered_by_sdist('src/book_library', spec(['/src/book_library/']), is_dir=True)
+    assert _covered_by_sdist('src/book_library/cli.py', spec(['/src/book_library/']))
+    assert not _covered_by_sdist('src/book_library_extra/cli.py', spec(['/src/book_library']))
+    assert _covered_by_sdist('pyproject.toml', spec([]))
+    assert not _covered_by_sdist('pyproject.toml', spec([]), is_dir=True)
