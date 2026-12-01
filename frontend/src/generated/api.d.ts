@@ -2373,6 +2373,11 @@ export interface components {
             };
             /** Synced */
             synced: boolean;
+            /**
+             * Error
+             * @default
+             */
+            error: string;
         } & {
             [key: string]: components["schemas"]["JsonValue"];
         };
@@ -5468,6 +5473,15 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
+            /** @description Insufficient Storage */
+            507: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": (components["schemas"]["SearchPage"] | components["schemas"]["BooksPage"] | components["schemas"]["BookPage"] | components["schemas"]["ReadPage"] | components["schemas"]["UnitPage"] | components["schemas"]["SelectionPage"] | components["schemas"]["CitationPage"] | components["schemas"]["UnitCitationPage"] | components["schemas"]["BibliographyPage"] | components["schemas"]["ReviewPage"] | components["schemas"]["IntakeListPage"] | components["schemas"]["IntakeDetailPage"] | components["schemas"]["TaxonomyPage"] | components["schemas"]["TaxonomyBooksPage"] | components["schemas"]["TaxonomyTermPage"] | components["schemas"]["FocusesPage"] | components["schemas"]["FocusPage"] | components["schemas"]["FocusBooksPage"] | components["schemas"]["MetadataPage"] | components["schemas"]["HistoryPage"] | components["schemas"]["StatusPage"] | components["schemas"]["IllustrationPage"] | components["schemas"]["ErrorPage"]) | components["schemas"]["UiRedirect"] | components["schemas"]["UiError"];
+                };
+            };
         };
     };
     ui_history_page_get_history: {
@@ -5729,6 +5743,15 @@ export interface operations {
             };
             /** @description Conflict */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": (components["schemas"]["SearchPage"] | components["schemas"]["BooksPage"] | components["schemas"]["BookPage"] | components["schemas"]["ReadPage"] | components["schemas"]["UnitPage"] | components["schemas"]["SelectionPage"] | components["schemas"]["CitationPage"] | components["schemas"]["UnitCitationPage"] | components["schemas"]["BibliographyPage"] | components["schemas"]["ReviewPage"] | components["schemas"]["IntakeListPage"] | components["schemas"]["IntakeDetailPage"] | components["schemas"]["TaxonomyPage"] | components["schemas"]["TaxonomyBooksPage"] | components["schemas"]["TaxonomyTermPage"] | components["schemas"]["FocusesPage"] | components["schemas"]["FocusPage"] | components["schemas"]["FocusBooksPage"] | components["schemas"]["MetadataPage"] | components["schemas"]["HistoryPage"] | components["schemas"]["StatusPage"] | components["schemas"]["IllustrationPage"] | components["schemas"]["ErrorPage"]) | components["schemas"]["UiRedirect"] | components["schemas"]["UiError"];
+                };
+            };
+            /** @description Insufficient Storage */
+            507: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7885,6 +7908,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Insufficient Storage */
+            507: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": (components["schemas"]["SearchPage"] | components["schemas"]["BooksPage"] | components["schemas"]["BookPage"] | components["schemas"]["ReadPage"] | components["schemas"]["UnitPage"] | components["schemas"]["SelectionPage"] | components["schemas"]["CitationPage"] | components["schemas"]["UnitCitationPage"] | components["schemas"]["BibliographyPage"] | components["schemas"]["ReviewPage"] | components["schemas"]["IntakeListPage"] | components["schemas"]["IntakeDetailPage"] | components["schemas"]["TaxonomyPage"] | components["schemas"]["TaxonomyBooksPage"] | components["schemas"]["TaxonomyTermPage"] | components["schemas"]["FocusesPage"] | components["schemas"]["FocusPage"] | components["schemas"]["FocusBooksPage"] | components["schemas"]["MetadataPage"] | components["schemas"]["HistoryPage"] | components["schemas"]["StatusPage"] | components["schemas"]["IllustrationPage"] | components["schemas"]["ErrorPage"]) | components["schemas"]["UiRedirect"] | components["schemas"]["UiError"];
                 };
             };
         };

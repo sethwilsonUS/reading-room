@@ -8653,6 +8653,125 @@
             },
             "description": "Conflict"
           },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/SearchPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/BooksPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/BookPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ReadPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/UnitPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/SelectionPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/CitationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/UnitCitationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/BibliographyPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ReviewPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/IntakeListPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/IntakeDetailPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TaxonomyPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TaxonomyBooksPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TaxonomyTermPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/FocusesPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/FocusPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/FocusBooksPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/MetadataPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/HistoryPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/StatusPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/IllustrationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ErrorPage"
+                        }
+                      ],
+                      "discriminator": {
+                        "propertyName": "page",
+                        "mapping": {
+                          "search": "#/components/schemas/SearchPage",
+                          "books": "#/components/schemas/BooksPage",
+                          "book": "#/components/schemas/BookPage",
+                          "read": "#/components/schemas/ReadPage",
+                          "unit": "#/components/schemas/UnitPage",
+                          "selection": "#/components/schemas/SelectionPage",
+                          "citation": "#/components/schemas/CitationPage",
+                          "unit_citation": "#/components/schemas/UnitCitationPage",
+                          "bibliography": "#/components/schemas/BibliographyPage",
+                          "review": "#/components/schemas/ReviewPage",
+                          "intake_list": "#/components/schemas/IntakeListPage",
+                          "intake_detail": "#/components/schemas/IntakeDetailPage",
+                          "taxonomy": "#/components/schemas/TaxonomyPage",
+                          "taxonomy_books": "#/components/schemas/TaxonomyBooksPage",
+                          "taxonomy_term": "#/components/schemas/TaxonomyTermPage",
+                          "focuses": "#/components/schemas/FocusesPage",
+                          "focus": "#/components/schemas/FocusPage",
+                          "focus-books": "#/components/schemas/FocusBooksPage",
+                          "metadata": "#/components/schemas/MetadataPage",
+                          "history": "#/components/schemas/HistoryPage",
+                          "status": "#/components/schemas/StatusPage",
+                          "illustration": "#/components/schemas/IllustrationPage",
+                          "error": "#/components/schemas/ErrorPage"
+                        }
+                      }
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiRedirect"
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiError"
+                    }
+                  ],
+                  "title": "Response 507 Ui Annotate Post Metadata Target Id"
+                }
+              }
+            },
+            "description": "Insufficient Storage"
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -9874,6 +9993,125 @@
               }
             },
             "description": "Conflict"
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/SearchPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/BooksPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/BookPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ReadPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/UnitPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/SelectionPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/CitationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/UnitCitationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/BibliographyPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ReviewPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/IntakeListPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/IntakeDetailPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TaxonomyPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TaxonomyBooksPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TaxonomyTermPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/FocusesPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/FocusPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/FocusBooksPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/MetadataPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/HistoryPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/StatusPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/IllustrationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ErrorPage"
+                        }
+                      ],
+                      "discriminator": {
+                        "propertyName": "page",
+                        "mapping": {
+                          "search": "#/components/schemas/SearchPage",
+                          "books": "#/components/schemas/BooksPage",
+                          "book": "#/components/schemas/BookPage",
+                          "read": "#/components/schemas/ReadPage",
+                          "unit": "#/components/schemas/UnitPage",
+                          "selection": "#/components/schemas/SelectionPage",
+                          "citation": "#/components/schemas/CitationPage",
+                          "unit_citation": "#/components/schemas/UnitCitationPage",
+                          "bibliography": "#/components/schemas/BibliographyPage",
+                          "review": "#/components/schemas/ReviewPage",
+                          "intake_list": "#/components/schemas/IntakeListPage",
+                          "intake_detail": "#/components/schemas/IntakeDetailPage",
+                          "taxonomy": "#/components/schemas/TaxonomyPage",
+                          "taxonomy_books": "#/components/schemas/TaxonomyBooksPage",
+                          "taxonomy_term": "#/components/schemas/TaxonomyTermPage",
+                          "focuses": "#/components/schemas/FocusesPage",
+                          "focus": "#/components/schemas/FocusPage",
+                          "focus-books": "#/components/schemas/FocusBooksPage",
+                          "metadata": "#/components/schemas/MetadataPage",
+                          "history": "#/components/schemas/HistoryPage",
+                          "status": "#/components/schemas/StatusPage",
+                          "illustration": "#/components/schemas/IllustrationPage",
+                          "error": "#/components/schemas/ErrorPage"
+                        }
+                      }
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiRedirect"
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiError"
+                    }
+                  ],
+                  "title": "Response 507 Ui Sync Post Sync"
+                }
+              }
+            },
+            "description": "Insufficient Storage"
           }
         },
         "requestBody": {
@@ -19128,6 +19366,125 @@
             },
             "description": "Conflict"
           },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/SearchPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/BooksPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/BookPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ReadPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/UnitPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/SelectionPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/CitationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/UnitCitationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/BibliographyPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ReviewPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/IntakeListPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/IntakeDetailPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TaxonomyPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TaxonomyBooksPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TaxonomyTermPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/FocusesPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/FocusPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/FocusBooksPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/MetadataPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/HistoryPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/StatusPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/IllustrationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ErrorPage"
+                        }
+                      ],
+                      "discriminator": {
+                        "propertyName": "page",
+                        "mapping": {
+                          "search": "#/components/schemas/SearchPage",
+                          "books": "#/components/schemas/BooksPage",
+                          "book": "#/components/schemas/BookPage",
+                          "read": "#/components/schemas/ReadPage",
+                          "unit": "#/components/schemas/UnitPage",
+                          "selection": "#/components/schemas/SelectionPage",
+                          "citation": "#/components/schemas/CitationPage",
+                          "unit_citation": "#/components/schemas/UnitCitationPage",
+                          "bibliography": "#/components/schemas/BibliographyPage",
+                          "review": "#/components/schemas/ReviewPage",
+                          "intake_list": "#/components/schemas/IntakeListPage",
+                          "intake_detail": "#/components/schemas/IntakeDetailPage",
+                          "taxonomy": "#/components/schemas/TaxonomyPage",
+                          "taxonomy_books": "#/components/schemas/TaxonomyBooksPage",
+                          "taxonomy_term": "#/components/schemas/TaxonomyTermPage",
+                          "focuses": "#/components/schemas/FocusesPage",
+                          "focus": "#/components/schemas/FocusPage",
+                          "focus-books": "#/components/schemas/FocusBooksPage",
+                          "metadata": "#/components/schemas/MetadataPage",
+                          "history": "#/components/schemas/HistoryPage",
+                          "status": "#/components/schemas/StatusPage",
+                          "illustration": "#/components/schemas/IllustrationPage",
+                          "error": "#/components/schemas/ErrorPage"
+                        }
+                      }
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiRedirect"
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiError"
+                    }
+                  ],
+                  "title": "Response 507 Ui Intake Action Post Intake Intake Id Action"
+                }
+              }
+            },
+            "description": "Insufficient Storage"
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -20884,6 +21241,11 @@
           "synced": {
             "title": "Synced",
             "type": "boolean"
+          },
+          "error": {
+            "default": "",
+            "title": "Error",
+            "type": "string"
           }
         },
         "required": [

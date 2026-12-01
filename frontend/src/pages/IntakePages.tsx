@@ -1,7 +1,6 @@
 import { Link } from 'react-router-dom';
 import {
   DefinitionList,
-  Message,
   PageLoading,
   PageMessages,
   Pagination,
@@ -192,7 +191,13 @@ export function IntakeDetailPage() {
         <h2 id="progress-heading" tabIndex={-1}>
           {text(job.status_label)}
         </h2>
-        <Message>{text(job.reason)}</Message>
+        <div className="live-region" role="status" aria-label="Intake progress" aria-atomic="true">
+          {text(job.reason) && (
+            <div className={job.reason_code === 'disk_space' ? 'notice review-error' : 'notice'}>
+              {text(job.reason)}
+            </div>
+          )}
+        </div>
         <QueuePause job={job} />
         <Readiness job={job} />
         <p>

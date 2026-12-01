@@ -579,7 +579,10 @@ def register_review_routes(app, library, page, form, call, identifier):
             if result.get('saved'):
                 message = 'Selected corrections saved to the library.'
                 if result.get('refresh_pending'):
-                    message += ' Search refresh is pending; your corrections are saved. Retry the refresh from Library status.'
+                    if result.get('disk_guard') and result.get('refresh_error'):
+                        message = result['refresh_error']
+                    else:
+                        message += ' Search refresh is pending; your corrections are saved. Retry the refresh from Library status.'
             return await render(request, target_id, nav=nav, message=message, saved_fields=result.get('fields', []))
         except ValueError as exc:
             # Keep submitted evidence visible, but do not overwrite a newer persisted draft.

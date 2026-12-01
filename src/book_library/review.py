@@ -1003,10 +1003,15 @@ def apply_review(lib, target_id, selected_fields, *, revision, expected_version,
             proposal['stale'] = True
         atomic_json(_path(lib, target_id), draft)
     if receipt['refresh_required']:
+        from .disk_guard import InsufficientDiskSpace
         try:
             refresh = lib.sync()
             receipt['refresh'] = refresh
             receipt['refresh_pending'] = refresh.get('semantic', {}).get('state') in ('pending', 'error', 'failed')
+        except InsufficientDiskSpace as exc:
+            receipt['refresh_pending'] = True
+            receipt['refresh_error'] = 'The correction was saved, but refreshing library views could not start. ' + str(exc)
+            receipt['disk_guard'] = exc.details
         except Exception:
             # The correction is durable even if rebuilding a derived view fails.
             receipt['refresh_pending'] = True

@@ -22,6 +22,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from .disk_guard import InsufficientDiskSpace
 from .ui_models import UiAction
 from .ui_routes import install_ui_routes, page_response
 from starlette.concurrency import run_in_threadpool
@@ -181,6 +182,15 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
     @app.exception_handler(LookupError)
     async def missing_error(request: Request, exc: LookupError) -> Any:
         return await known_error(request, HTTPException(404, "That item is not in the current library. It may have moved or been removed."))
+
+    @app.exception_handler(InsufficientDiskSpace)
+    async def disk_space_error(request: Request, exc: InsufficientDiskSpace) -> Any:
+        if request.url.path.startswith("/api/"):
+            return secure_response(JSONResponse(
+                {"error": str(exc), "code": "insufficient_disk_space", "disk": exc.details},
+                status_code=507,
+            ))
+        return secure_response(error_response(request, 507, str(exc), "Not enough free disk space"))
 
     @app.exception_handler(ValueError)
     async def value_error(request: Request, exc: ValueError) -> Any:
@@ -469,7 +479,10 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
             value = {field: value}
             field = "profile"
         await call("annotate", target_id, {"field": field, "value": value, "evidence": evidence, "status": "confirmed", "origin": "user"})
-        await call("sync")
+        try:
+            await call("sync")
+        except InsufficientDiskSpace as exc:
+            raise HTTPException(507, "Your correction was saved, but refreshing the search index could not start. " + str(exc)) from None
         return RedirectResponse("/metadata/" + quote(target_id, safe="") + "?" + urlencode({"work": work_id, "section_offset": section_offset, "saved": "true"}), status_code=303)
 
     @app.get("/history", response_class=HTMLResponse)
@@ -496,12 +509,24 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
 
     @app.get("/status", response_class=HTMLResponse)
     async def status_page(request: Request, synced: bool = False) -> HTMLResponse:
-        return page(request, "status.html", title="Library status", nav="status", status=await call("status"), synced=synced)
+        return page(request, "status.html", title="Library status", nav="status", status=await call("status"), synced=synced, error="")
 
     @app.post("/sync")
-    async def sync(request: Request) -> RedirectResponse:
+    async def sync(request: Request) -> Response:
         await form(request)
-        await call("sync")
+        try:
+            await call("sync")
+        except InsufficientDiskSpace as exc:
+            return page(
+                request,
+                "status.html",
+                status_code=507,
+                title="Library status",
+                nav="status",
+                status=await call("status"),
+                synced=False,
+                error=str(exc),
+            )
         return RedirectResponse("/status?synced=true", status_code=303)
 
     @app.get("/api/status")

@@ -225,5 +225,10 @@ def register_intake_routes(app, library, page, form, call, identifier):
                 notice = ('paused' if action == 'pause' else 'semantic_retry' if current.get('status') == 'complete' and
                           (current.get('readiness') or {}).get('semantic') == 'pending' else 'resumed')
             return RedirectResponse(_url(intake_id, notice=notice, undone=undone, protected=protected) + '#intake-feedback', status_code=303)
-        except ValueError as exc:
-            return await render(request, intake_id, error=str(exc), status_code=409)
+        except Exception as exc:
+            from .disk_guard import InsufficientDiskSpace
+            if isinstance(exc, InsufficientDiskSpace):
+                return await render(request, intake_id, error=str(exc), status_code=507)
+            if isinstance(exc, ValueError):
+                return await render(request, intake_id, error=str(exc), status_code=409)
+            raise

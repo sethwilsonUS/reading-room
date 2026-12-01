@@ -80,6 +80,9 @@ export function useAdminPage() {
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const [error, setError] = useState('');
+  useEffect(() => {
+    setError('');
+  }, [location.key]);
   const mutation = useMutation({
     mutationFn: ({ path, fields }: { path: string; fields: Fields }) => apiAction(path, fields),
     retry: false,
@@ -89,6 +92,11 @@ export function useAdminPage() {
     busyRef.current = true;
     setBusy(true);
     setError('');
+    client.setQueryData<UiPage | undefined>(pageKey(address), (previous) => {
+      if (!previous || !previous.data || !('error' in previous.data) || !previous.data.error)
+        return previous;
+      return { ...previous, data: { ...previous.data, error: '' } } as UiPage;
+    });
     const origin = location.key;
     const stillHere = () => mounted.current && currentLocation.current === origin;
     try {
@@ -128,15 +136,24 @@ export function useAdminPage() {
     submit,
     busy,
     error: error || query.error?.message || '',
+    actionError: error,
+    queryError: query.error?.message || '',
+    clearError: () => setError(''),
     address,
   };
 }
 
 export function PageMessages({ data, error }: { data: JsonObject; error?: string }) {
+  const alertText = error || text(data.error);
+  const statusText = text(data.message);
   return (
     <>
-      <Message error>{error || text(data.error)}</Message>
-      <Message>{text(data.message)}</Message>
+      <div className="live-region" role="alert" aria-atomic="true">
+        {alertText && <div className="notice review-error">{alertText}</div>}
+      </div>
+      <div className="live-region" role="status" aria-atomic="true">
+        {statusText && <div className="notice">{statusText}</div>}
+      </div>
     </>
   );
 }

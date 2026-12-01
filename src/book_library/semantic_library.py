@@ -569,7 +569,10 @@ def estimate_index(lib, *, engine=None):
         raise ValueError('Choose local or openai semantic search.')
     if not lib._active():
         raise ValueError('Create the local text index first with library sync --exact; estimation never grants paid permission.')
+    from .disk_guard import check_build_space
+    check_build_space(lib, 'semantic_snapshot', engine=engine)
     with writer(_root(lib)):
+        check_build_space(lib, 'semantic_snapshot', engine=engine)
         config = _build_config(engine, lib)
         cache = _cache(_root(lib), config)
         try:
@@ -611,8 +614,14 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
         raise ValueError('The initial allowance is reserved for an explicit full-library build.')
     started = time.perf_counter()
     engine, settings = _approved(lib)
+    if not lib._active().get('generation'):
+        raise ValueError('Build the exact-text index before semantic indexing.')
     batch_size = min(256, max(1, int(batch_size or (256 if engine == 'openai' else 128))))
     root = _root(lib)
+    from .disk_guard import check_build_space, semantic_build_needed
+    scope_kind = 'intake' if allowed_file_ids is not None else 'whole_library'
+    if semantic_build_needed(lib, force=force, allowed_file_ids=allowed_file_ids, source_bindings=source_bindings):
+        check_build_space(lib, 'semantic', engine=engine, scope=scope_kind)
     with writer(root):
         current = _current(lib)
         allowed_file_ids, source_bindings = _merge_intake_scope(lib, allowed_file_ids, current, engine, source_bindings)
@@ -629,6 +638,7 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                         if refresh_acquisition_statuses(lib, cat, published=current):
                             atomic_json(lib.state / 'catalog.json', cat)
                         return {**current, 'changed': False, 'retention': _retain_generations(lib)}
+        check_build_space(lib, 'semantic', engine=engine, scope=scope_kind)
         config = _build_config(engine, lib)
         cache = _cache(root, config)
         before = Budget(lib.state).report()

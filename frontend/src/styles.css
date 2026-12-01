@@ -867,6 +867,9 @@
   .review-error {
     border-left: 4px solid var(--focus);
   }
+  .live-region > .notice {
+    margin-top: 1rem;
+  }
   #review-page input,
   #review-page select,
   #review-page textarea {
