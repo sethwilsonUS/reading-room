@@ -626,3 +626,96 @@ def test_corrupt_pointers_symlink_traversal_and_engine_scaling(tmp_path):
     assert safe_report['estimates']['basis']['current_semantic_index_bytes'] == 0
     assert safe_report['estimates']['basis']['current_semantic_snapshot_bytes'] == 0
 
+
+def test_initial_semantic_peak_includes_pending_sources_and_blocks_combined_sync(tmp_path):
+    root = tmp_path / 'books'
+    make_book(root / 'Alpha' / 'Alpha.docx', chapters=1, repeats=1)
+    space = [50_000_000_000]
+    lib = Library(root, free_space=lambda _p: space[0])
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+
+    before_pending = disk_space_report(lib)['estimates']
+    assert before_pending['basis']['current_semantic_index_bytes'] == 0
+
+    # Add a much larger unindexed book before any semantic index exists.
+    make_book(root / 'Large' / 'Large.docx', chapters=18, repeats=25)
+    after_pending = disk_space_report(lib)['estimates']
+    assert after_pending['basis']['pending_source_bytes'] > 0
+    assert after_pending['semantic_peak_bytes'] > before_pending['semantic_peak_bytes'] * 2
+
+    # Combined sync refuses before writing anything when space only fits the old small estimate.
+    space[0] = DEFAULT_SAFETY_MARGIN_BYTES + after_pending['combined_peak_bytes'] - 1
+    before_files = tree_snapshot(root)
+    with pytest.raises(InsufficientDiskSpace, match='exact and semantic index build'):
+        lib.sync(semantic=True)
+    assert tree_snapshot(root) == before_files
+
+
+def test_engine_switch_does_not_reuse_smaller_engine_artifacts(tmp_path):
+    root = tmp_path / 'books'
+    make_book(root / 'Alpha' / 'Alpha.docx', chapters=6, repeats=10)
+    lib = Library(root, free_space=lambda _p: 50_000_000_000)
+    lib.sync(semantic=False)
+
+    baseline_openai = disk_space_report(lib, engine='openai')['estimates']['semantic_peak_bytes']
+
+    # Publish a tiny synthetic local semantic generation (384-dim).
+    sem_root = lib.state / 'semantic'
+    gen_dir = sem_root / 'generations' / 'sem_0123456789abcdef0123'
+    snap_dir = sem_root / 'snapshots'
+    cache_dir = sem_root / 'cache' / 'localhash'
+    gen_dir.mkdir(parents=True)
+    snap_dir.mkdir(parents=True)
+    cache_dir.mkdir(parents=True)
+    (gen_dir / 'index.usearch').write_bytes(b'x' * 10_000)
+    (snap_dir / ('a' * 64 + '.sqlite3')).write_bytes(b'y' * 5_000)
+    (cache_dir / 'content.sqlite3').write_bytes(b'z' * 10_000)
+    (sem_root / 'current.json').write_text(
+        json.dumps(
+            {
+                'generation': 'sem_0123456789abcdef0123',
+                'engine': 'local',
+                'index_file': 'generations/sem_0123456789abcdef0123/index.usearch',
+                'windows_file': 'snapshots/' + 'a' * 64 + '.sqlite3',
+                'coverage_books': 1,
+            }
+        )
+    )
+
+    # Requesting openai must NOT reuse the 10 KB local index or local cache.
+    switched_openai = disk_space_report(lib, engine='openai')['estimates']['semantic_peak_bytes']
+    assert switched_openai == baseline_openai
+    assert switched_openai > 100_000
+
+    # Requesting local still derives from the published local artifacts.
+    same_local = disk_space_report(lib, engine='local')['estimates']['semantic_peak_bytes']
+    assert 15_000 <= same_local < switched_openai
+
+
+def test_sync_with_invalid_semantic_engine_config_keeps_exact_working(tmp_path):
+    root = tmp_path / 'books'
+    make_book(root / 'Alpha' / 'Alpha.docx')
+    lib = Library(root, free_space=lambda _p: 50_000_000_000)
+    lib.sync(semantic=False)
+
+    cfg_path = lib.state / 'config.json'
+    cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
+    cfg['semantic'] = {'enabled': True, 'full_build_approved': True, 'engine': 'unsupported-engine'}
+    cfg_path.write_text(json.dumps(cfg))
+
+    # Up-to-date exact + invalid semantic engine must not crash sync().
+    unchanged = lib.sync(semantic=True)
+    assert unchanged['changed'] is False
+    assert unchanged['semantic']['state'] == 'pending'
+    assert unchanged['semantic']['exact_search_available'] is True
+
+    # New book + invalid semantic engine still completes exact indexing and reports semantic error.
+    make_book(root / 'Beta' / 'Beta.docx')
+    updated = lib.sync(semantic=True)
+    assert updated['changed'] is True
+    assert len(lib.books()) == 2
+    assert updated['semantic']['state'] == 'pending'
+    assert updated['semantic']['exact_search_available'] is True
+
+

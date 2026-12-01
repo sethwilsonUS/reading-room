@@ -238,8 +238,9 @@ class Library:
             if hint!=self.root and self.root not in hint.parents: raise ValueError('sync --path must be inside the library.')
         if not self.root.is_dir(): raise ValueError('Library root does not exist: '+str(self.root))
         from .disk_guard import InsufficientDiskSpace, check_sync_space
-        settings=read_json(self.state/'config.json',{}).get('semantic',{})
-        if semantic and settings.get('enabled') and settings.get('full_build_approved'):
+        cfg=read_json(self.state/'config.json',{})
+        settings=cfg.get('semantic',{}) if isinstance(cfg,dict) and isinstance(cfg.get('semantic'),dict) else {}
+        if semantic and settings.get('enabled') and settings.get('full_build_approved') and settings.get('engine') in ('local','openai'):
             check_sync_space(self,rebuild=rebuild,semantic=True)
         result=self._sync_exact(path,rebuild)
         settings=read_json(self.state/'config.json',{}).get('semantic',{})

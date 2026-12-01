@@ -683,8 +683,56 @@ describe('disk space reporting and refusal announcements', () => {
     expect(progressRegion).toHaveTextContent(refusal);
     const alertRegion = screen.getByRole('alert');
     expect(alertRegion).toHaveTextContent('');
-    fireEvent.click(screen.getByRole('button', { name: 'Resume this intake' }));
+    const resumeButton = screen.getByRole('button', { name: 'Resume this intake' });
+    resumeButton.focus();
+    expect(resumeButton).toHaveFocus();
+    fireEvent.click(resumeButton);
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(refusal));
     expect(screen.getByRole('alert')).toBe(alertRegion);
+    expect(resumeButton).toHaveFocus();
+
+    const refreshButton = screen.getByRole('button', { name: 'Refresh progress' });
+    refreshButton.focus();
+    fireEvent.click(refreshButton);
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(''));
+    expect(refreshButton).toHaveFocus();
+  });
+
+  it('preserves focus and announces HTTP 507 refresh refusal when saving a metadata correction', async () => {
+    const refusal =
+      'Your correction was saved, but refreshing the search index could not start. Not enough free disk space to start the exact index build.';
+    const page: UiPage = {
+      page: 'metadata',
+      title: 'Edit information',
+      nav: 'books',
+      data: {
+        target_id: 'book-1',
+        work: { id: 'book-1', title: 'Book', author: '' },
+        target: { title: 'Book' },
+        section_offset: 0,
+        saved: false,
+        fields: ['notes'],
+        suggestion_kinds: {},
+        text_types: [],
+      },
+    };
+    renderPage(<MetadataPage />, page, '/metadata/book-1?work=book-1', () =>
+      Response.json({ error: refusal }, { status: 507 }),
+    );
+    const alertRegion = screen.getByRole('alert');
+    expect(alertRegion).toHaveTextContent('');
+    fireEvent.change(screen.getByRole('textbox', { name: 'Correct value' }), {
+      target: { value: 'Verified editorial note.' },
+    });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Source or reason for the correction' }), {
+      target: { value: 'Opening page.' },
+    });
+    const saveButton = screen.getByRole('button', { name: 'Save correction' });
+    saveButton.focus();
+    expect(saveButton).toHaveFocus();
+    fireEvent.click(saveButton);
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(refusal));
+    expect(screen.getByRole('alert')).toBe(alertRegion);
+    expect(saveButton).toHaveFocus();
   });
 });

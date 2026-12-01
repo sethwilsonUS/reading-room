@@ -67,8 +67,12 @@ export function IntakeListPage() {
       <button
         type="button"
         className="secondary"
-        disabled={state.query.isFetching}
-        onClick={() => void state.query.refetch()}
+        aria-disabled={state.query.isFetching || undefined}
+        onClick={() => {
+          if (state.query.isFetching) return;
+          state.clearError();
+          void state.query.refetch();
+        }}
       >
         Refresh progress
       </button>
@@ -227,8 +231,12 @@ export function IntakeDetailPage() {
           <button
             type="button"
             className="secondary"
-            disabled={state.query.isFetching || state.busy}
-            onClick={() => void state.query.refetch()}
+            aria-disabled={state.query.isFetching || state.busy || undefined}
+            onClick={() => {
+              if (state.query.isFetching || state.busy) return;
+              state.clearError();
+              void state.query.refetch();
+            }}
           >
             Refresh progress
           </button>
@@ -236,9 +244,11 @@ export function IntakeDetailPage() {
             <button
               type="button"
               className="secondary"
-              disabled={state.busy}
+              aria-disabled={state.busy || undefined}
               aria-describedby="review-consent-description"
-              onClick={() => void state.action(`${base}/review`, fields)}
+              onClick={() => {
+                if (!state.busy) void state.action(`${base}/review`, fields);
+              }}
             >
               Request AI metadata review
             </button>
@@ -247,8 +257,10 @@ export function IntakeDetailPage() {
             <button
               type="button"
               className="secondary"
-              disabled={state.busy}
-              onClick={() => void state.action(`${base}/pause`, fields)}
+              aria-disabled={state.busy || undefined}
+              onClick={() => {
+                if (!state.busy) void state.action(`${base}/pause`, fields);
+              }}
             >
               Pause this intake
             </button>
@@ -256,8 +268,10 @@ export function IntakeDetailPage() {
           {Boolean(d.can_resume) && (
             <button
               type="button"
-              disabled={state.busy}
-              onClick={() => void state.action(`${base}/resume`, fields)}
+              aria-disabled={state.busy || undefined}
+              onClick={() => {
+                if (!state.busy) void state.action(`${base}/resume`, fields);
+              }}
             >
               {d.retry_semantic ? 'Retry semantic indexing' : 'Resume this intake'}
             </button>

@@ -1104,7 +1104,7 @@ export function MetadataPage() {
           location.
         </p>
         <div className="form-actions">
-          <button type="submit" disabled={s.busy}>
+          <button type="submit" aria-disabled={s.busy || undefined}>
             Save correction
           </button>
           <Link to={bookUrl}>Back to book</Link>

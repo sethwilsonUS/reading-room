@@ -233,7 +233,13 @@ def _current_semantic_artifact_bytes(lib) -> tuple[int, int, int, dict]:
         try:
             for folder in (sem_root / 'generations').iterdir():
                 if _plain_dir(folder):
-                    index_bytes = max(index_bytes, _plain_file_size(folder / 'index.usearch'))
+                    size = _plain_file_size(folder / 'index.usearch')
+                    if size > index_bytes:
+                        index_bytes = size
+                        if not current.get('engine'):
+                            gen_meta = _safe_json_dict(folder / 'generation.json')
+                            if gen_meta.get('engine'):
+                                current = {**current, 'engine': gen_meta['engine']}
         except OSError:
             pass
     if snapshot_bytes == 0 and _plain_dir(sem_root / 'snapshots'):
@@ -328,8 +334,10 @@ def _estimate_artifacts(lib, *, engine: str | None = None, scope: str = 'whole_l
     covered_raw = sem_current.get('coverage_books')
     covered_books = covered_raw if type(covered_raw) is int and covered_raw > 0 else 0
     incremental_exact_base = pending_source_bytes * EXACT_SOURCE_EXPANSION_FACTOR
+    published_engine = sem_current.get('engine')
+    engine_matches = published_engine in (None, resolved_engine)
 
-    if current_index_bytes > 0:
+    if current_index_bytes > 0 and engine_matches:
         scale = 1.0
         if scope != 'intake' and covered_books > 0 and len(ready_works) > covered_books:
             scale = len(ready_works) / covered_books
@@ -346,17 +354,19 @@ def _estimate_artifacts(lib, *, engine: str | None = None, scope: str = 'whole_l
             + expansion_cache
         )
     else:
-        exact_base = current_exact_bytes if current_exact_bytes > 0 else projected_exact_gen_bytes
-        projected_index_bytes = max(math.ceil(exact_base * ratios['index']), math.ceil(current_cache_bytes * 0.75))
-        projected_snapshot_bytes = max(math.ceil(exact_base * ratios['snapshot']), current_snapshot_bytes)
-        projected_cache_growth = max(0, math.ceil(exact_base * ratios['cache']) - current_cache_bytes)
+        exact_base = projected_exact_gen_bytes
+        usable_cache_bytes = current_cache_bytes if engine_matches else 0
+        usable_snapshot_bytes = current_snapshot_bytes if engine_matches else 0
+        projected_index_bytes = max(math.ceil(exact_base * ratios['index']), math.ceil(usable_cache_bytes * 0.75))
+        projected_snapshot_bytes = max(math.ceil(exact_base * ratios['snapshot']), usable_snapshot_bytes)
+        projected_cache_growth = max(0, math.ceil(exact_base * ratios['cache']) - usable_cache_bytes)
         semantic_snapshot_peak_bytes = math.ceil(projected_snapshot_bytes * SEMANTIC_SNAPSHOT_PEAK_MULTIPLIER)
         semantic_peak_bytes = (
             math.ceil(projected_index_bytes * SEMANTIC_INDEX_PEAK_MULTIPLIER)
             + semantic_snapshot_peak_bytes
             + projected_cache_growth
         )
-        if exact_base <= EMPTY_EXACT_SCHEMA_BYTES and current_snapshot_bytes == 0 and current_cache_bytes == 0:
+        if exact_base <= EMPTY_EXACT_SCHEMA_BYTES and usable_snapshot_bytes == 0 and usable_cache_bytes == 0:
             semantic_peak_bytes = max(semantic_peak_bytes, EMPTY_EXACT_SCHEMA_BYTES)
 
     return {
@@ -602,10 +612,22 @@ def check_sync_space(
     need_exact = exact_build_needed(lib, rebuild=rebuild)
     config = _safe_json_dict(lib.state / 'config.json')
     sem_cfg = config.get('semantic', {}) if isinstance(config.get('semantic'), dict) else {}
-    sem_enabled = bool(semantic and sem_cfg.get('enabled') and sem_cfg.get('full_build_approved'))
+    sem_engine = sem_cfg.get('engine')
+    sem_enabled = bool(
+        semantic
+        and sem_cfg.get('enabled')
+        and sem_cfg.get('full_build_approved')
+        and sem_engine in ('local', 'openai')
+    )
     need_semantic = False
     if sem_enabled:
-        need_semantic = need_exact or semantic_build_needed(lib)
+        if need_exact:
+            need_semantic = True
+        else:
+            try:
+                need_semantic = semantic_build_needed(lib)
+            except ValueError:
+                need_semantic = False
     if need_exact and need_semantic:
         return check_build_space(
             lib,
