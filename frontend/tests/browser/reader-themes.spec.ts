@@ -355,16 +355,47 @@ test('reduced motion and print media behave cleanly across themes and scaling', 
   request,
 }) => {
   const { unitId } = await resolveReadingUnit(request);
-  await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.goto(`/units/${unitId}`);
-  const reducedMotionApplied = await page.evaluate(
-    () => window.matchMedia('(prefers-reduced-motion: reduce)').matches,
-  );
-  expect(reducedMotionApplied).toBe(true);
 
+  // Verify our reduced-motion CSS disables animations and smooth scrolling rather than testing matchMedia alone.
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  const spinnerMotionDefault = await page.evaluate(() => {
+    const el = document.createElement('span');
+    el.className = 'search-spinner';
+    document.body.appendChild(el);
+    const animationName = getComputedStyle(el).animationName;
+    el.remove();
+    return animationName;
+  });
+  expect(spinnerMotionDefault).toBe('search-spin');
+
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  const reducedMotionStyles = await page.evaluate(() => {
+    const el = document.createElement('span');
+    el.className = 'search-spinner';
+    document.body.appendChild(el);
+    const style = getComputedStyle(el);
+    const result = {
+      scrollBehavior: getComputedStyle(document.documentElement).scrollBehavior,
+      animationName: style.animationName,
+      transitionDuration: style.transitionDuration,
+    };
+    el.remove();
+    return result;
+  });
+  expect(reducedMotionStyles.scrollBehavior).toBe('auto');
+  expect(reducedMotionStyles.animationName).toBe('none');
+  expect(reducedMotionStyles.transitionDuration).toBe('0s');
+
+  // Verify print media resets High-Contrast colors and 270% scaling back to clean print typography.
   await page.getByRole('button', { name: 'Display options' }).click();
   await page.getByLabel('Theme', { exact: true }).selectOption('high-contrast');
   await page.getByLabel('Text size', { exact: true }).selectOption('270');
+  const screenScaledFontPx = await page
+    .locator('.source-text')
+    .first()
+    .evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
+  expect(screenScaledFontPx).toBeGreaterThanOrEqual(45);
 
   await page.emulateMedia({ media: 'print' });
   await expect(page.locator('.reader-controls')).toBeHidden();
@@ -373,4 +404,42 @@ test('reduced motion and print media behave cleanly across themes and scaling', 
   await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(255, 255, 255)');
   await expect(page.locator('body')).toHaveCSS('color', 'rgb(0, 0, 0)');
   await expect(page.locator('.reading-text')).toBeVisible();
+  const printMetrics = await page.evaluate(() => {
+    const readingText = document.querySelector('.reading-text');
+    const sourceText = document.querySelector('.source-text');
+    const statusGrid = document.createElement('dl');
+    statusGrid.className = 'status-counts';
+    document.body.appendChild(statusGrid);
+    const statusDisplay = getComputedStyle(statusGrid).display;
+    statusGrid.remove();
+    return {
+      readingMaxWidth: readingText ? getComputedStyle(readingText).maxWidth : '',
+      sourceFontPx: sourceText ? parseFloat(getComputedStyle(sourceText).fontSize) : 0,
+      statusDisplay,
+    };
+  });
+  expect(printMetrics.readingMaxWidth).toBe('none');
+  expect(printMetrics.sourceFontPx).toBeLessThan(screenScaledFontPx / 2);
+  expect(printMetrics.sourceFontPx).toBeLessThanOrEqual(22);
+  expect(printMetrics.statusDisplay).toBe('block');
+
+  // Verify narrow-screen media cascade for .status-counts and heading overflow-wrap.
+  await page.emulateMedia({ media: 'screen' });
+  await page.setViewportSize({ width: 474, height: 900 });
+  const narrowCascade = await page.evaluate(() => {
+    const statusGrid = document.createElement('dl');
+    statusGrid.className = 'status-counts';
+    statusGrid.innerHTML =
+      '<div><dt>Books</dt><dd>1</dd></div><div><dt>Passages</dt><dd>2</dd></div>';
+    document.body.appendChild(statusGrid);
+    const cols = getComputedStyle(statusGrid).gridTemplateColumns.trim().split(/\s+/).length;
+    statusGrid.remove();
+    const heading = document.querySelector('main h1');
+    return {
+      cols,
+      headingOverflowWrap: heading ? getComputedStyle(heading).overflowWrap : '',
+    };
+  });
+  expect(narrowCascade.cols).toBe(1);
+  expect(narrowCascade.headingOverflowWrap).toBe('anywhere');
 });

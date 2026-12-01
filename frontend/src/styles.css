@@ -1723,7 +1723,25 @@
     font-size: 1.35rem;
   }
   .status-counts {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1rem 2rem;
     padding-top: 0.25rem;
+    margin-bottom: 1.5rem;
+  }
+  .status-counts > div {
+    border-top: 1px solid var(--line);
+    padding-top: 1rem;
+  }
+  .status-counts dt {
+    font-size: 0.9rem;
+    color: var(--muted);
+  }
+  .status-counts dd {
+    font-family: var(--reading-font);
+    font-size: 3rem;
+    margin: 0;
+    line-height: 1.2;
   }
   @media (max-width: 900px) {
     .masthead-tools {
@@ -2394,31 +2412,8 @@
   .pilot-search form {
     max-width: 42rem;
   }
-  .status-counts {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 1rem 2rem;
-    margin-bottom: 1.5rem;
-  }
-  .status-counts > div {
-    border-top: 1px solid var(--line);
-    padding-top: 1rem;
-  }
-  .status-counts dt {
-    font-size: 0.9rem;
-    color: var(--muted);
-  }
-  .status-counts dd {
-    font-family: var(--reading-font);
-    font-size: 3rem;
-    margin: 0;
-    line-height: 1.2;
-  }
-  h1,
-  h2,
-  h3,
   .checkbox-label {
-    overflow-wrap: break-word;
+    overflow-wrap: anywhere;
   }
 
   .source-table-region {
@@ -2707,6 +2702,9 @@
     }
   }
   @media print {
+    .intake-readiness {
+      display: block;
+    }
     .combobox-popup,
     .combobox-toggle,
     .combobox-helper,

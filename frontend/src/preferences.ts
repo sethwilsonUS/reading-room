@@ -63,6 +63,7 @@ export interface ReaderPreferencesState {
   theme: ThemeChoice;
   display: ReadingDisplayPreferences;
   storageAvailable: boolean;
+  revision: number;
 }
 
 export const DEFAULT_DISPLAY_PREFERENCES: Readonly<ReadingDisplayPreferences> = Object.freeze({
@@ -194,6 +195,8 @@ export function applyPreferencesToDocument(state: ReaderPreferencesState): void 
   root.dataset.readerFont = state.display.font;
 }
 
+let nextRevision = 1;
+
 function readStateFromStorage(): ReaderPreferencesState {
   let storageAvailable = true;
   let theme: ThemeChoice;
@@ -223,7 +226,7 @@ function readStateFromStorage(): ReaderPreferencesState {
       };
     }
   }
-  return { theme, display, storageAvailable };
+  return { theme, display, storageAvailable, revision: nextRevision };
 }
 
 function sameState(a: ReaderPreferencesState, b: ReaderPreferencesState): boolean {
@@ -246,7 +249,7 @@ function emit(): void {
 }
 
 function commitState(
-  next: Omit<ReaderPreferencesState, 'storageAvailable'>,
+  next: Omit<ReaderPreferencesState, 'storageAvailable' | 'revision'>,
   persist: { theme?: boolean; display?: boolean },
 ): void {
   let storageAvailable = currentState.storageAvailable;
@@ -266,7 +269,8 @@ function commitState(
       storageAvailable = false;
     }
   }
-  currentState = { ...next, storageAvailable };
+  nextRevision += 1;
+  currentState = { ...next, storageAvailable, revision: nextRevision };
   applyPreferencesToDocument(currentState);
   emit();
 }
@@ -279,23 +283,26 @@ function onStorageEvent(event: StorageEvent): void {
   ) {
     return;
   }
-  const next: ReaderPreferencesState =
+  const candidate: ReaderPreferencesState =
     event.key === APPEARANCE_STORAGE_KEY
       ? {
           theme: readStoredTheme(),
           display: currentState.display,
           storageAvailable: currentState.storageAvailable,
+          revision: currentState.revision,
         }
       : event.key === READING_DISPLAY_STORAGE_KEY
         ? {
             theme: currentState.theme,
             display: readStoredDisplay(),
             storageAvailable: currentState.storageAvailable,
+            revision: currentState.revision,
           }
         : readStateFromStorage();
-  if (!sameState(currentState, next)) {
-    currentState = next;
-    applyPreferencesToDocument(next);
+  if (!sameState(currentState, candidate)) {
+    nextRevision += 1;
+    currentState = { ...candidate, revision: nextRevision };
+    applyPreferencesToDocument(currentState);
     emit();
   }
 }
@@ -318,9 +325,14 @@ function getSnapshot(): ReaderPreferencesState {
   return currentState;
 }
 
+export function getPreferencesRevision(): number {
+  return currentState.revision;
+}
+
 export function syncPreferencesFromStorage(): ReaderPreferencesState {
   ensureStorageListener();
-  const next = readStateFromStorage();
+  nextRevision += 1;
+  const next = { ...readStateFromStorage(), revision: nextRevision };
   currentState = next;
   applyPreferencesToDocument(next);
   emit();
@@ -377,6 +389,7 @@ export function useReadingPreferences() {
     theme: state.theme,
     display: state.display,
     storageAvailable: state.storageAvailable,
+    revision: state.revision,
     isDefaultDisplay: isDefaultDisplayPreferences(state.display),
     setTheme,
     setScale,

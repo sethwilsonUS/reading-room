@@ -6,6 +6,7 @@ import {
   SCALE_OPTIONS,
   THEME_OPTIONS,
   fontLabel,
+  getPreferencesRevision,
   lineHeightLabel,
   measureLabel,
   themeLabel,
@@ -17,6 +18,7 @@ export function ReadingDisplayControls() {
     theme,
     display,
     storageAvailable,
+    revision,
     isDefaultDisplay,
     setTheme,
     setScale,
@@ -27,7 +29,10 @@ export function ReadingDisplayControls() {
     resetDisplay,
   } = useReadingPreferences();
   const [open, setOpen] = useState(false);
-  const [announcement, setAnnouncement] = useState('');
+  const [status, setStatus] = useState<{ message: string; revision: number }>({
+    message: '',
+    revision: 0,
+  });
   const toggleRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const decreaseRef = useRef<HTMLButtonElement>(null);
@@ -49,8 +54,10 @@ export function ReadingDisplayControls() {
   const minScale = SCALE_OPTIONS[0].value;
   const maxScale = SCALE_OPTIONS[SCALE_OPTIONS.length - 1].value;
 
+  const announcement = status.revision === revision ? status.message : '';
+
   function announce(message: string) {
-    setAnnouncement(message);
+    setStatus({ message, revision: getPreferencesRevision() });
   }
 
   return (

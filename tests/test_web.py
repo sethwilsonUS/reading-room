@@ -247,10 +247,15 @@ def test_theme_defaults_to_system_and_supports_explicit_overrides(theme_styles, 
     assert themes["paper"]["oak"] != themes["dark"]["oak"]
     assert themes["high-contrast"]["paper"] != themes["dark"]["paper"]
     assert themes["high-contrast"]["ink"] != themes["dark"]["ink"]
+    dark_media = re.search(
+        r"@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root:not\(\[data-theme\]\)\s*\{([^}]+)\}",
+        css,
+    ).group(1)
+    dark_media_colors = dict(re.findall(r"--([\w-]+):\s*(#[\da-fA-F]{6})", dark_media))
     explicit = re.search(r""":root\[data-theme=['"]dark['"]\]\s*\{([^}]+)\}""", css).group(1)
     explicit_colors = dict(re.findall(r"--([\w-]+):\s*(#[\da-fA-F]{6})", explicit))
     assert explicit_colors
-    assert all(themes["dark"][key] == value for key, value in explicit_colors.items())
+    assert explicit_colors == dark_media_colors
     # The header and skip link need their own focus color on the oak surface.
     for selector in (".masthead :focus-visible", ".skip-link:focus"):
         rule = re.search(re.escape(selector) + r"\s*\{([^}]+)\}", css).group(1)

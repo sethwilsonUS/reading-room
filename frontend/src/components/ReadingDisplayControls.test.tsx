@@ -1,9 +1,10 @@
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   APPEARANCE_STORAGE_KEY,
   READING_DISPLAY_STORAGE_KEY,
+  setThemePreference,
   syncPreferencesFromStorage,
 } from '../preferences';
 import { ReadingDisplayControls } from './ReadingDisplayControls';
@@ -127,5 +128,39 @@ describe('ReadingDisplayControls', () => {
         /Browser storage is unavailable; display changes apply only to this session\./,
       ),
     ).toBeVisible();
+  });
+
+  it('clears stale visible announcements when preferences change externally without resurrecting them', async () => {
+    const user = userEvent.setup();
+    render(<ReadingDisplayControls />);
+
+    await user.click(screen.getByRole('button', { name: 'Display options' }));
+    await user.selectOptions(screen.getByLabelText('Theme'), 'paper');
+    const status = screen.getByRole('status');
+    expect(status).toHaveTextContent('Theme set to Paper.');
+
+    // Switching theme via the masthead Appearance control immediately clears the prior panel message.
+    act(() => {
+      setThemePreference('dark');
+    });
+    expect(screen.getByLabelText('Theme')).toHaveValue('dark');
+    expect(status).toHaveTextContent('');
+
+    // Switching externally back to Paper does not resurrect the old announcement.
+    act(() => {
+      setThemePreference('paper');
+    });
+    expect(screen.getByLabelText('Theme')).toHaveValue('paper');
+    expect(status).toHaveTextContent('');
+
+    // Cross-tab storage events also clear any local display announcement.
+    await user.selectOptions(screen.getByLabelText('Text size'), '150');
+    expect(status).toHaveTextContent('Text size set to 150%.');
+    act(() => {
+      localStorage.setItem(APPEARANCE_STORAGE_KEY, 'high-contrast');
+      window.dispatchEvent(new StorageEvent('storage', { key: APPEARANCE_STORAGE_KEY }));
+    });
+    expect(screen.getByLabelText('Theme')).toHaveValue('high-contrast');
+    expect(status).toHaveTextContent('');
   });
 });
