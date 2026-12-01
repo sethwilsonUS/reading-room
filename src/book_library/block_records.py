@@ -37,6 +37,7 @@ _RESERVED_COMPACT_KEYS = frozenset({
     'no_hp',
     'no_sk',
     'no_sl',
+    'no_ew',
 })
 _OMITTED_HANDLED_KEYS = (
     _SQL_COLUMN_KEYS
@@ -202,8 +203,8 @@ class _LookupContext:
         self._db = db
         self._preload_work_id = preload_work_id
         self._preloaded_works: set[str] = set()
-        self._files: dict[str, _FileInfo] = {}
-        self._sections: dict[str, _SectionDefaults] = {}
+        self._files: dict[tuple[str, str], _FileInfo] = {}
+        self._sections: dict[tuple[str, str], _SectionDefaults] = {}
         self._heading_paths: dict[tuple[str, int], tuple[str, ...]] = {}
         self._members: dict[tuple[str, int], str] = {}
 
@@ -217,13 +218,13 @@ class _LookupContext:
             ):
                 if not isinstance(path, str):
                     raise ValueError('Normalized block file path must be a string.')
-                self._files[file_id] = _FileInfo(path, _parse_warnings_json(raw_warnings))
+                self._files[(work_id, file_id)] = _FileInfo(path, _parse_warnings_json(raw_warnings))
             for section_id, attribution, hp_id, member_id, text_type in self._db.execute(
                 'SELECT section_id, attribution, heading_path_id, member_id, text_type '
                 'FROM block_sections WHERE work_id=?',
                 (work_id,),
             ):
-                self._sections[section_id] = _validate_section_defaults(
+                self._sections[(work_id, section_id)] = _validate_section_defaults(
                     attribution, hp_id, member_id, text_type
                 )
             for path_id, raw_headings in self._db.execute(
@@ -249,7 +250,8 @@ class _LookupContext:
             self._preload_work(work_id)
 
     def file_info(self, work_id: str, file_id: str) -> _FileInfo:
-        cached = self._files.get(file_id)
+        key = (work_id, file_id)
+        cached = self._files.get(key)
         if cached is not None:
             return cached
         if work_id in self._preloaded_works:
@@ -267,11 +269,12 @@ class _LookupContext:
         if not isinstance(path, str):
             raise ValueError('Normalized block file path must be a string.')
         info = _FileInfo(path, _parse_warnings_json(raw_warnings))
-        self._files[file_id] = info
+        self._files[key] = info
         return info
 
     def section_defaults(self, work_id: str, section_id: str) -> _SectionDefaults:
-        cached = self._sections.get(section_id)
+        key = (work_id, section_id)
+        cached = self._sections.get(key)
         if cached is not None:
             return cached
         if work_id in self._preloaded_works:
@@ -287,7 +290,7 @@ class _LookupContext:
         if row is None:
             raise ValueError(f'Missing normalized block section record for {section_id!r}.')
         info = _validate_section_defaults(row[0], row[1], row[2], row[3])
-        self._sections[section_id] = info
+        self._sections[key] = info
         return info
 
     def heading_path(self, work_id: str, path_id: int) -> tuple[str, ...]:
@@ -465,7 +468,7 @@ def _decode_normalized(
         block['path'] = file_info.path
     elif not isinstance(block['path'], str):
         raise ValueError('Normalized block path must be a string.')
-    if 'extraction_warnings' not in block and file_info.warnings:
+    if not payload.get('no_ew') and 'extraction_warnings' not in block and file_info.warnings:
         block['extraction_warnings'] = list(file_info.warnings)
     if 'location' not in block:
         loc_value = block.get('locator')
@@ -725,7 +728,11 @@ class BlockWriter:
 
             if 'source_heading_path' not in rec:
                 slim['shp'] = -1
-            elif rec['source_heading_path'] != rec.get('heading_path'):
+            elif not (
+                'heading_path' in rec
+                and _is_str_list(rec['heading_path'])
+                and rec['source_heading_path'] == rec['heading_path']
+            ):
                 if _is_str_list(rec['source_heading_path']):
                     slim['shp'] = intern_hp(rec['source_heading_path'])
                 else:
@@ -757,6 +764,8 @@ class BlockWriter:
             if 'extraction_warnings' in rec:
                 if not file_warnings or rec['extraction_warnings'] != file_warnings:
                     slim['extraction_warnings'] = rec['extraction_warnings']
+            elif file_warnings:
+                slim['no_ew'] = 1
 
             if 'location' in rec:
                 expected_loc = format_block_location(
@@ -771,7 +780,7 @@ class BlockWriter:
             if 'attribution' not in rec:
                 if sec.attribution is not None:
                     slim['no_a'] = 1
-            elif rec['attribution'] != sec.attribution:
+            elif rec['attribution'] is None or rec['attribution'] != sec.attribution:
                 slim['a'] = rec['attribution']
 
             expected_tt = sec.text_type if text.strip() else None
@@ -858,6 +867,8 @@ class BlockTextView:
                     raw_kind = extra['kind']
                 elif 'k' in parsed:
                     raw_kind = parsed['k']
+                    if not isinstance(raw_kind, str):
+                        raise ValueError('Normalized block kind must be a string.')
                 else:
                     raw_kind = 'paragraph'
             else:

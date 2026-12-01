@@ -611,3 +611,119 @@ def test_mixed_normalized_and_legacy_rows_coexist_in_same_database():
             ('b1', 'Normalized paragraph.', 'book.epub · ch1.xhtml · page 10'),
             ('b2', 'Legacy row.', 'book.epub · ch1.xhtml · page 12'),
         ]
+
+
+def test_lookup_context_enforces_work_scope_on_warm_cache_and_tuple_rows():
+    with _make_db(row_factory=None) as db:
+        writer = block_records.BlockWriter('work_1')
+        writer.register_file('file_1', '/synthetic/book1.epub', ['Synthetic note'])
+        writer.add_block(
+            'b1',
+            'sec_1',
+            1,
+            'file_1',
+            'Normalized work one text.',
+            {
+                'ordinal': 0,
+                'kind': 'paragraph',
+                'heading_path': ['Chapter 1'],
+                'source_heading_path': ['Chapter 1'],
+                'source_kind': 'paragraph',
+                'source_level': None,
+                'locator': {'member': 'ch1.xhtml', 'page': '4'},
+                'path': '/synthetic/book1.epub',
+                'location': 'book1.epub · ch1.xhtml · page 4',
+                'attribution': 'Author One',
+                'text_type': 'unknown',
+                'is_boilerplate': False,
+                'note_refs': [],
+                'image_refs': [],
+                'extraction_warnings': ['Synthetic note'],
+            },
+        )
+        writer.flush(db)
+        db.execute('INSERT INTO unit_blocks VALUES(?,?,?,?)', ('u1', 'b1', 1, 'body'))
+
+        # All normalized query accessors must work with default tuple row_factory=None.
+        assert block_records.blocks_for_work(db, 'work_1')[0]['location'] == 'book1.epub · ch1.xhtml · page 4'
+        assert block_records.blocks_in_range(db, 'work_1', 1, 1)[0]['heading_path'] == ['Chapter 1']
+        assert block_records.blocks_for_section(db, 'sec_1')[0]['extraction_warnings'] == ['Synthetic note']
+        assert block_records.blocks_for_file(db, 'file_1')[0]['attribution'] == 'Author One'
+        assert block_records.blocks_for_unit(db, 'u1')[0]['role'] == 'body'
+        assert block_records.blocks_matching_text(db, 'work_1', ['work one'])[0]['id'] == 'b1'
+
+        # Warm cache for work_1 must NOT satisfy cross-work lookups for work_2.
+        ctx = block_records._LookupContext(db)
+        assert ctx.file_info('work_1', 'file_1').path == '/synthetic/book1.epub'
+        assert ctx.section_defaults('work_1', 'sec_1').attribution == 'Author One'
+        with pytest.raises(ValueError, match='Missing normalized block file record'):
+            ctx.file_info('work_2', 'file_1')
+        with pytest.raises(ValueError, match='Missing normalized block section record'):
+            ctx.section_defaults('work_2', 'sec_1')
+
+
+def test_normalized_round_trip_preserves_none_and_omitted_edge_keys_and_validates_view_kind():
+    with _make_db() as db:
+        writer = block_records.BlockWriter('work_1')
+        writer.register_file('file_1', '/synthetic/edge.epub', ['File-level warning'])
+        records = [
+            {
+                'id': 'b_none_attr_and_shp',
+                'ordinal': 0,
+                'global_ordinal': 1,
+                'file_id': 'file_1',
+                'kind': 'paragraph',
+                'source_kind': 'paragraph',
+                'source_level': None,
+                'text': 'Explicit None attribution and source_heading_path without heading_path.',
+                'source_heading_path': None,
+                'locator': {'member': 'edge.xhtml'},
+                'path': '/synthetic/edge.epub',
+                'location': 'edge.epub · edge.xhtml · block 1',
+                'attribution': None,
+                'text_type': 'unknown',
+                'is_boilerplate': False,
+                'note_refs': [],
+                'image_refs': [],
+                # Deliberately omit extraction_warnings despite file-level warnings.
+            },
+            {
+                'id': 'b_nonlist_hp',
+                'ordinal': 1,
+                'global_ordinal': 2,
+                'file_id': 'file_1',
+                'kind': 'paragraph',
+                'source_kind': 'paragraph',
+                'source_level': None,
+                'text': 'Equal non-list heading_path and source_heading_path.',
+                'heading_path': 'non-list-heading',
+                'source_heading_path': 'non-list-heading',
+                'locator': {'member': 'edge.xhtml'},
+                'path': '/synthetic/edge.epub',
+                'location': 'edge.epub · edge.xhtml · block 2',
+                'text_type': 'unknown',
+                'is_boilerplate': False,
+                'note_refs': [],
+                'image_refs': [],
+                'extraction_warnings': ['File-level warning'],
+            },
+        ]
+        for rec in records:
+            writer.add_block(rec['id'], 'sec_edge', rec['global_ordinal'], 'file_1', rec['text'], dict(rec))
+        writer.flush(db)
+
+        loaded = block_records.blocks_for_work(db, 'work_1')
+        assert len(loaded) == 2
+        for expected, actual in zip(records, loaded, strict=True):
+            assert actual == {**expected, 'work_id': 'work_1', 'section_id': 'sec_edge'}
+        assert 'attribution' in loaded[0] and loaded[0]['attribution'] is None
+        assert 'source_heading_path' in loaded[0] and loaded[0]['source_heading_path'] is None
+        assert 'heading_path' not in loaded[0]
+        assert 'extraction_warnings' not in loaded[0]
+        assert loaded[1]['source_heading_path'] == 'non-list-heading'
+        assert 'attribution' not in loaded[1]
+
+    # BlockTextView.kind must reject non-string compact 'k' just like _decode_normalized.
+    for bad_k in (42, True, None, ['paragraph']):
+        with pytest.raises(ValueError, match='Normalized block kind must be a string'):
+            _ = block_records.BlockTextView('bx', 'x', json.dumps({'_v': 1, 'k': bad_k})).kind
