@@ -254,6 +254,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
         notes = data.get('notes', '')
         relevant_ids = _split_ids(data.get('relevant_ids', '')) + _split_ids(data.get('manual_relevant_ids', ''))
         not_relevant_ids = _split_ids(data.get('not_relevant_ids', ''))
+        explicit_section_ids = _split_ids(data.get('explicit_section_ids', '')) if 'explicit_section_ids' in data else None
 
         # Compute next item before saving in case this item leaves the current filter.
         def _save_and_next():
@@ -267,6 +268,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
                 status=next_status,
                 relevant_passage_ids=relevant_ids,
                 not_relevant_passage_ids=not_relevant_ids,
+                relevant_section_ids=explicit_section_ids,
                 notes=notes,
                 expected_version=version,
             )
@@ -361,6 +363,9 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
         data = await form(request)
         filter_status = data.get('filter_status', 'pending') or 'pending'
         filter_query_type = data.get('filter_query_type', '') or ''
+        query_id = data.get('query_id', '').strip()
+        if query_id:
+            identifier(query_id)
         if filter_status != 'all' and filter_status not in ev.QUERY_STATUSES:
             filter_status = 'pending'
         if filter_query_type and filter_query_type not in ev.QUERY_TYPES:
@@ -384,6 +389,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
                 request,
                 status=filter_status,
                 query_type=filter_query_type,
+                query_id=query_id,
                 error=str(exc),
                 status_code=409,
             )
@@ -392,6 +398,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
                 request,
                 status=filter_status,
                 query_type=filter_query_type,
+                query_id=query_id,
                 error=str(exc),
                 status_code=400,
             )

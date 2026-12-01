@@ -267,17 +267,6 @@ def _normalize_query_record(raw: dict[str, Any]) -> dict[str, Any]:
         pid for pid in _dedupe_ids(raw.get('not_relevant_passage_ids') or [], 'not-relevant passage ID')
         if pid not in relevant
     ]
-    relevant_sections = _dedupe_ids(raw.get('relevant_section_ids') or [], 'relevant section ID')
-    if 'explicit_relevant_section_ids' in raw and raw.get('explicit_relevant_section_ids') is not None:
-        explicit_sections = _dedupe_ids(raw.get('explicit_relevant_section_ids'), 'explicit relevant section ID')
-    else:
-        explicit_sections = list(relevant_sections) if not relevant else []
-    relevant_sections = list(dict.fromkeys([*explicit_sections, *relevant_sections]))
-    relevant_works = _dedupe_ids(raw.get('relevant_work_ids') or [], 'relevant work ID')
-    cached_engines = [
-        str(e) for e in (raw.get('cached_embedding_engines') or [])
-        if isinstance(e, str) and e.strip()
-    ]
     candidates = []
     seen_candidates: set[str] = set()
     for item in raw.get('candidates') or []:
@@ -286,6 +275,26 @@ def _normalize_query_record(raw: dict[str, Any]) -> dict[str, Any]:
             if normalized['passage_id'] not in seen_candidates:
                 seen_candidates.add(normalized['passage_id'])
                 candidates.append(normalized)
+    relevant_sections = _dedupe_ids(raw.get('relevant_section_ids') or [], 'relevant section ID')
+    if 'explicit_relevant_section_ids' in raw and raw.get('explicit_relevant_section_ids') is not None:
+        explicit_sections = _dedupe_ids(raw.get('explicit_relevant_section_ids'), 'explicit relevant section ID')
+    else:
+        relevant_set = set(relevant)
+        derived_from_candidates = {
+            c['section_id']
+            for c in candidates
+            if c['passage_id'] in relevant_set and c.get('section_id')
+        }
+        explicit_sections = [
+            sid for sid in relevant_sections
+            if sid not in derived_from_candidates
+        ]
+    relevant_sections = list(dict.fromkeys([*explicit_sections, *relevant_sections]))
+    relevant_works = _dedupe_ids(raw.get('relevant_work_ids') or [], 'relevant work ID')
+    cached_engines = [
+        str(e) for e in (raw.get('cached_embedding_engines') or [])
+        if isinstance(e, str) and e.strip()
+    ]
     notes = str(raw.get('notes') or '')[:MAX_NOTES_LENGTH]
     return {
         'id': qid,
@@ -524,8 +533,11 @@ def _read_pilot_queries_readonly(lib) -> list[dict[str, Any]]:
 
 def _read_external_query_source(path: Path) -> list[dict[str, Any]]:
     """Load candidate queries from an explicit local JSON, JSONL, or plain-text file."""
-    source_path = Path(path).expanduser().resolve()
-    if not source_path.is_file() or source_path.is_symlink():
+    raw_path = Path(path).expanduser()
+    if raw_path.is_symlink():
+        raise ValueError(f'Candidate query source must be an ordinary file: {raw_path.name}')
+    source_path = raw_path.resolve()
+    if not source_path.is_file():
         raise ValueError(f'Candidate query source must be an ordinary file: {source_path.name}')
     if source_path.stat().st_size > MAX_SOURCE_FILE_BYTES:
         raise ValueError(f'Candidate query source exceeds {MAX_SOURCE_FILE_BYTES:,} bytes.')
@@ -799,7 +811,9 @@ def extract_candidates(
                 merged_engines = sorted({*prior['cached_embedding_engines'], *candidate['cached_embedding_engines']})
                 prior['cached_embedding_engines'] = merged_engines
                 prior['has_cached_embedding'] = bool(merged_engines)
-            if not prior['relevant_passage_ids'] and candidate['relevant_passage_ids']:
+            if not (prior['relevant_passage_ids'] or prior['relevant_section_ids']) and (
+                candidate['relevant_passage_ids'] or candidate['relevant_section_ids']
+            ):
                 prior['relevant_passage_ids'] = candidate['relevant_passage_ids']
                 prior['relevant_section_ids'] = candidate['relevant_section_ids']
                 prior['relevant_work_ids'] = candidate['relevant_work_ids']
@@ -1065,6 +1079,8 @@ def update_judgment(
     remove_relevant: list[str] | None = None,
     add_not_relevant: list[str] | None = None,
     remove_not_relevant: list[str] | None = None,
+    add_relevant_sections: list[str] | None = None,
+    remove_relevant_sections: list[str] | None = None,
     notes: str | None = None,
     expected_version: int | None = None,
 ) -> dict[str, Any]:
@@ -1098,6 +1114,12 @@ def update_judgment(
             if relevant_section_ids is not None
             else list(current.get('explicit_relevant_section_ids', []))
         )
+        if add_relevant_sections:
+            added_sec = _dedupe_ids(add_relevant_sections, 'relevant section ID')
+            explicit_sections = list(dict.fromkeys([*explicit_sections, *added_sec]))
+        if remove_relevant_sections:
+            removed_sec = set(_dedupe_ids(remove_relevant_sections, 'relevant section ID'))
+            explicit_sections = [sid for sid in explicit_sections if sid not in removed_sec]
 
         if add_relevant:
             added = _dedupe_ids(add_relevant, 'relevant passage ID')
@@ -1387,8 +1409,25 @@ def import_pilot_baseline(
     model dependencies (`sentence-transformers`, `torch`). Retains aggregate
     metrics and provenance hashes only, omitting private pilot query text.
     """
-    path = Path(source_path).expanduser().resolve() if source_path is not None else (Path(lib.state) / 'pilot' / 'evaluation.json')
-    if path.is_symlink() or not path.is_file():
+    if not ks or any(not _is_real_int(k) or k <= 0 or k > 200 for k in ks):
+        raise ValueError('Top-k cutoffs must be integers between 1 and 200.')
+    cleaned_ks = tuple(sorted({int(k) for k in ks}))
+    if not _is_finite_number(confidence_level) or not 0.5 <= float(confidence_level) < 1.0:
+        raise ValueError('Confidence level must be in [0.5, 1.0).')
+    if not _is_real_int(resamples) or resamples < 0 or resamples > 50_000:
+        raise ValueError('Bootstrap resamples must be between 0 and 50,000.')
+
+    if source_path is not None:
+        raw_path = Path(source_path).expanduser()
+        if raw_path.is_symlink():
+            raise ValueError('Frozen pilot evaluation report must be an ordinary file, not a symbolic link.')
+    else:
+        pilot_dir = Path(lib.state) / 'pilot'
+        raw_path = pilot_dir / 'evaluation.json'
+        if pilot_dir.is_symlink() or raw_path.is_symlink():
+            raise ValueError('Frozen pilot evaluation report must be an ordinary file, not a symbolic link.')
+    path = raw_path.resolve()
+    if not path.is_file():
         raise ValueError(
             'Frozen pilot evaluation report was not found. '
             'Provide an existing pilot evaluation.json or leave baseline reference unset.'
@@ -1399,9 +1438,9 @@ def import_pilot_baseline(
     if not isinstance(raw, dict) or not isinstance(raw.get('metrics'), dict) or not raw['metrics']:
         raise ValueError('Pilot evaluation file is missing its metrics object.')
 
-    manifest_path = path.parent / 'manifest.json'
+    manifest_path = raw_path.parent / 'manifest.json'
     manifest = {}
-    if manifest_path.is_file() and not manifest_path.is_symlink():
+    if not manifest_path.is_symlink() and manifest_path.is_file():
         try:
             loaded = read_json(manifest_path, {})
             if isinstance(loaded, dict):
@@ -1410,7 +1449,7 @@ def import_pilot_baseline(
             manifest = {}
 
     details = raw.get('details') if isinstance(raw.get('details'), list) else []
-    max_k = max(ks)
+    max_k = max(cleaned_ks)
     engines: dict[str, Any] = {}
     for engine_name, reported in raw['metrics'].items():
         if not isinstance(reported, dict):
@@ -1431,19 +1470,19 @@ def import_pilot_baseline(
                 synth_rows.append({
                     'query_type': qtype,
                     'status': 'ok',
-                    'hits_at': {str(k): 1.0 if (valid_rank is not None and valid_rank <= k) else 0.0 for k in ks},
+                    'hits_at': {str(k): 1.0 if (valid_rank is not None and valid_rank <= k) else 0.0 for k in cleaned_ks},
                     'reciprocal_rank': (1.0 / valid_rank) if (valid_rank is not None and valid_rank <= max_k) else 0.0,
                     'section_hits_at': None,
                     'latency_ms': float(d['latency_ms']) if _is_finite_number(d.get('latency_ms')) else None,
                 })
             derived_overall = _summarize_answerable_rows(
-                synth_rows, ks=ks, resamples=resamples, confidence_level=confidence_level,
+                synth_rows, ks=cleaned_ks, resamples=resamples, confidence_level=confidence_level,
                 seed=seed, scope_key=f'pilot:{engine_name}:overall',
             )
             for qtype in sorted({r['query_type'] for r in synth_rows}):
                 subset = [r for r in synth_rows if r['query_type'] == qtype]
                 by_query_type[qtype] = _summarize_answerable_rows(
-                    subset, ks=ks, resamples=resamples, confidence_level=confidence_level,
+                    subset, ks=cleaned_ks, resamples=resamples, confidence_level=confidence_level,
                     seed=seed, scope_key=f'pilot:{engine_name}:{qtype}',
                 )
         engines[str(engine_name)] = {
@@ -1463,6 +1502,8 @@ def import_pilot_baseline(
             'derived_overall': derived_overall,
             'by_query_type': by_query_type,
         }
+    if not engines:
+        raise ValueError('Pilot evaluation file contains no valid engine metric objects.')
 
     baseline = {
         'schema_version': BASELINE_SCHEMA_VERSION,
@@ -1492,7 +1533,7 @@ def import_pilot_baseline(
 def load_pilot_baseline(lib) -> dict[str, Any] | None:
     """Read the previously imported pilot baseline reference without mutating state."""
     path = _baseline_path(lib)
-    if not path.exists():
+    if path.is_symlink() or not path.is_file():
         return None
     data = read_json(path)
     return data if isinstance(data, dict) else None
@@ -1882,6 +1923,11 @@ def evaluate_golden_set(
                 gold_passages = set(q['relevant_passage_ids'])
                 gold_sections = set(q['relevant_section_ids'])
                 if q['query_type'] == 'no_support':
+                    abstained = (
+                        ((response.direct_count == 0) if (response and response.direct_count is not None) else (len(ranked_passages) == 0))
+                        if status_code == 'ok'
+                        else None
+                    )
                     row = {
                         'engine': spec.name,
                         'query_id': q['id'],
@@ -1889,10 +1935,10 @@ def evaluate_golden_set(
                         'status': status_code,
                         'error': error_msg,
                         'latency_ms': round(elapsed_ms, 3),
-                        'direct_count': response.direct_count if response else 0,
-                        'returned_count': len(ranked_passages),
-                        'abstained': (response.direct_count == 0) if (response and response.direct_count is not None) else (len(ranked_passages) == 0),
-                        'top_passage_ids': ranked_passages[:max_k],
+                        'direct_count': response.direct_count if (status_code == 'ok' and response) else 0,
+                        'returned_count': len(ranked_passages) if status_code == 'ok' else 0,
+                        'abstained': abstained,
+                        'top_passage_ids': ranked_passages[:max_k] if status_code == 'ok' else [],
                     }
                     no_support_rows.append(row)
                     all_details.append(row)
@@ -2109,15 +2155,18 @@ def load_report(lib, report_id: str | None = None) -> dict[str, Any] | None:
     """Load the latest private evaluation report or one specific report by ID (read-only)."""
     if report_id is None:
         path = _latest_report_path(lib)
-        if not path.exists():
+        if path.is_symlink() or not path.is_file():
             return None
         data = read_json(path)
         return data if isinstance(data, dict) else None
     if not isinstance(report_id, str) or not _REPORT_ID_RE.fullmatch(report_id):
         raise ValueError('Invalid evaluation report ID.')
     folder = _reports_dir(lib)
-    target = (folder / f'{report_id}.json').resolve()
-    if folder.resolve() not in target.parents or target.is_symlink() or not target.is_file():
+    raw_target = folder / f'{report_id}.json'
+    if raw_target.is_symlink() or not raw_target.is_file():
+        raise EvaluationNotFoundError('That evaluation report was not found.')
+    target = raw_target.resolve()
+    if folder.resolve() not in target.parents or not target.is_file():
         raise EvaluationNotFoundError('That evaluation report was not found.')
     data = read_json(target)
     if not isinstance(data, dict):

@@ -33,6 +33,7 @@ def add_parser(subparsers):
     command.add_argument('--clear-relevant', action='append', default=[], help='judge: remove passage ID from relevant set (repeatable)')
     command.add_argument('--clear-not-relevant', action='append', default=[], help='judge: remove passage ID from not-relevant set (repeatable)')
     command.add_argument('--relevant-section', action='append', default=[], help='judge/add: mark section ID relevant (repeatable)')
+    command.add_argument('--clear-relevant-section', action='append', default=[], help='judge: remove explicit section ID from relevant set (repeatable)')
     command.add_argument('--notes', default=None, help='judge/add: reviewer note (up to 4,000 characters)')
     command.add_argument('--version', type=int, default=None, help='judge/add: optimistic-lock golden-set version')
     command.add_argument('--import', dest='import_baseline', action='store_true', help='baseline: import frozen pilot results read-only')
@@ -107,6 +108,8 @@ def interactive_review(
         output_fn(f'Type: {item["query_type"]} | Status: {item["status"]} | Cached embedding: {"yes" if item["has_cached_embedding"] else "no"}')
         if item['notes']:
             output_fn(f'Notes: {item["notes"]}')
+        if item.get('explicit_relevant_section_ids'):
+            output_fn(f'Explicit relevant sections: {", ".join(item["explicit_relevant_section_ids"])}')
         if candidates:
             output_fn('Candidate passages:')
             for idx, cand in enumerate(candidates, start=1):
@@ -118,7 +121,7 @@ def interactive_review(
                     output_fn(f'     {excerpt}')
         else:
             output_fn('Candidate passages: none pooled yet. Enter "f" to search locally.')
-        output_fn('Commands: r <nums> (relevant), n <nums> (not relevant), p <passage_id> (add relevant ID), t <type>, m <note>, f (refresh local candidates), a (approve & next), s (skip & next), next, prev, q (quit)')
+        output_fn('Commands: r <nums> (relevant), n <nums> (not relevant), p <passage_id> (add relevant ID), cs [section_id] (clear explicit sections), t <type>, m <note>, f (refresh local candidates), a (approve & next), s (skip & next), next, prev, q (quit)')
 
         while True:
             try:
@@ -164,6 +167,15 @@ def interactive_review(
                     res = ev.update_judgment(lib, qid, add_relevant=[arg], expected_version=version)
                     version = res['version']
                     output_fn(f'Added relevant passage: {arg}')
+                    break
+                if verb == 'cs':
+                    if arg:
+                        res = ev.update_judgment(lib, qid, remove_relevant_sections=[arg], expected_version=version)
+                        output_fn(f'Removed explicit relevant section: {arg}')
+                    else:
+                        res = ev.update_judgment(lib, qid, relevant_section_ids=[], expected_version=version)
+                        output_fn('Cleared explicit relevant sections.')
+                    version = res['version']
                     break
                 if verb == 't':
                     if arg not in ev.QUERY_TYPES:
@@ -316,7 +328,8 @@ def run(lib, args) -> Any:
             remove_relevant=args.clear_relevant or None,
             add_not_relevant=args.not_relevant or None,
             remove_not_relevant=args.clear_not_relevant or None,
-            relevant_section_ids=args.relevant_section if args.relevant_section else None,
+            add_relevant_sections=args.relevant_section or None,
+            remove_relevant_sections=args.clear_relevant_section or None,
             notes=args.notes,
             expected_version=args.version,
         )

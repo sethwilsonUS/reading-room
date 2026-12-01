@@ -186,3 +186,87 @@ def test_evaluation_web_review_flow_validation_conflict_and_baseline_import(eval
     assert _snapshot_tree(pilot_dir) == pilot_before
     final_view = _page_data(client.get('/api/ui' + imp.json()['redirect']))
     assert final_view['baseline']['engines']['exact']['reported_metrics']['mrr_at_10'] == pytest.approx(0.73)
+
+
+def test_evaluation_web_add_conflict_preserves_query_id_and_clears_explicit_sections(eval_client):
+    client, lib = eval_client
+    p_first = lib.search('copper birds', engine='exact')['direct'][0]
+    sec_id = p_first['section_id']
+    q1 = ev.add_query(lib, 'copper birds beside the river', query_type='direct', populate_candidates=False)['query']
+    q2 = ev.add_query(
+        lib,
+        'section only question from pilot',
+        query_type='conceptual',
+        relevant_section_ids=[sec_id],
+        populate_candidates=False,
+    )['query']
+    current_version = ev.load_golden_set(lib)['version']
+
+    # Viewing Q2 and submitting Add Question with a stale version must return 409 anchored to Q2 (not Q1).
+    add_conflict = _post(client, '/evaluation/add', {
+        'query': 'a third question',
+        'query_type': 'direct',
+        'notes': '',
+        'query_id': q2['id'],
+        'version': str(current_version - 1),
+        'filter_status': 'pending',
+        'filter_query_type': '',
+    })
+    conflict_data = _page_data(add_conflict, status=409)
+    assert conflict_data['current_query']['id'] == q2['id']
+    assert conflict_data['version'] == current_version
+
+    # Validation error (empty query) on Add Question while viewing Q2 also keeps Q2 anchored.
+    add_invalid = _post(client, '/evaluation/add', {
+        'query': '   ',
+        'query_type': 'direct',
+        'notes': '',
+        'query_id': q2['id'],
+        'version': str(current_version),
+        'filter_status': 'pending',
+        'filter_query_type': '',
+    })
+    invalid_data = _page_data(add_invalid, status=400)
+    assert invalid_data['current_query']['id'] == q2['id']
+
+    # Switching Q2 to no_support fails while explicit_section_ids still contains sec_id...
+    still_has_sec = _post(client, '/evaluation/judge', {
+        'query_id': q2['id'],
+        'version': str(current_version),
+        'query_type': 'no_support',
+        'relevant_ids': '',
+        'not_relevant_ids': '',
+        'manual_relevant_ids': '',
+        'explicit_section_ids': sec_id,
+        'notes': '',
+        'action': 'approve_next',
+        'filter_status': 'pending',
+        'filter_query_type': '',
+    })
+    sec_err = _page_data(still_has_sec, status=400)
+    assert 'clear them first' in sec_err['error'].lower()
+
+    # ...and clearing explicit_section_ids lets the reviewer switch Q2 to no_support and approve it cleanly.
+    cleared = _post(client, '/evaluation/judge', {
+        'query_id': q2['id'],
+        'version': str(current_version),
+        'query_type': 'no_support',
+        'relevant_ids': '',
+        'not_relevant_ids': '',
+        'manual_relevant_ids': '',
+        'explicit_section_ids': '',
+        'notes': 'Confirmed unanswerable after clearing pilot section.',
+        'action': 'approve_next',
+        'filter_status': 'pending',
+        'filter_query_type': '',
+    })
+    assert cleared.status_code == 200
+    assert 'notice=approved' in cleared.json()['redirect']
+    saved_q2 = ev.get_query(lib, q2['id'])['query']
+    assert saved_q2['explicit_relevant_section_ids'] == []
+    assert saved_q2['relevant_section_ids'] == []
+    assert saved_q2['query_type'] == 'no_support'
+    assert saved_q2['status'] == 'approved'
+    # Q1 remains untouched.
+    assert ev.get_query(lib, q1['id'])['query']['status'] == 'pending'
+

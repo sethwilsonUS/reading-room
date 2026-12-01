@@ -336,4 +336,316 @@ describe('EvaluationPage', () => {
       screen.getByRole('heading', { name: 'No questions in this filter' }),
     ).toBeInTheDocument();
   });
+
+  it('keeps the role="status" live region permanently mounted across loading and question transitions', async () => {
+    const page1 = makeEvaluationPage();
+    const page2 = makeEvaluationPage({
+      queue_index: 2,
+      previous_url: '/evaluation?query_id=evalq_1',
+      next_url: null,
+      current_query: {
+        ...(page1.data.current_query as Record<string, unknown>),
+        id: 'evalq_2',
+        query: 'silver bells in the morning',
+      },
+    });
+    let resolveFirst!: (resp: Response) => void;
+    let resolveSecond!: (resp: Response) => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/ui/evaluation') {
+          return new Promise<Response>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        if (url === '/api/ui/evaluation?query_id=evalq_2') {
+          return new Promise<Response>((resolve) => {
+            resolveSecond = resolve;
+          });
+        }
+        return Promise.resolve(Response.json(page1));
+      }),
+    );
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { staleTime: Infinity, retry: false },
+        mutations: { retry: false },
+      },
+    });
+    const router = createMemoryRouter([{ path: '*', element: <EvaluationPage /> }], {
+      initialEntries: ['/evaluation'],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    const liveNode = screen.getByRole('status');
+    expect(liveNode).toHaveTextContent('Opening retrieval evaluation…');
+
+    resolveFirst(Response.json(page1));
+    await waitFor(() =>
+      expect(screen.getByRole('heading', { name: 'Question 1 of 2' })).toBeInTheDocument(),
+    );
+    expect(screen.getByRole('status')).toBe(liveNode);
+
+    fireEvent.click(screen.getByRole('link', { name: 'Next question' }));
+    await waitFor(() => expect(liveNode).toHaveTextContent('Opening retrieval evaluation…'));
+    expect(screen.getByRole('status')).toBe(liveNode);
+
+    resolveSecond(Response.json(page2));
+    await waitFor(() =>
+      expect(screen.getByRole('heading', { name: 'Question 2 of 2' })).toBeInTheDocument(),
+    );
+    expect(screen.getByRole('status')).toBe(liveNode);
+  });
+
+  it('updates live status off pending text on repeated same-URL saves and candidate refreshes', async () => {
+    const savedPath = '/evaluation?query_id=evalq_1&saved=true&notice=saved';
+    const savedPage = makeEvaluationPage({
+      saved: true,
+      message: 'Judgment saved privately.',
+    });
+    const { requests } = renderEvaluation(savedPage, savedPath, () =>
+      Response.json({ redirect: savedPath }),
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save without approving' }));
+    await waitFor(() => expect(requests).toHaveLength(1));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Judgment saved privately.'),
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save without approving' }));
+    await waitFor(() => expect(requests).toHaveLength(2));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Judgment saved privately.'),
+    );
+
+    // Repeat with same-URL candidate refresh.
+    const refreshPath = '/evaluation?query_id=evalq_1&notice=refreshed';
+    const refreshPage = makeEvaluationPage({
+      message: 'Refreshed local candidate passages without paid requests.',
+    });
+    const refreshView = renderEvaluation(refreshPage, refreshPath, () =>
+      Response.json({ redirect: refreshPath }),
+    );
+    const refreshButtons = refreshView.getAllByRole('button', { name: 'Refresh local candidates' });
+    const latestRefreshButton = refreshButtons[refreshButtons.length - 1];
+    fireEvent.click(latestRefreshButton);
+    await waitFor(() => expect(refreshView.requests).toHaveLength(1));
+    fireEvent.click(latestRefreshButton);
+    await waitFor(() => expect(refreshView.requests).toHaveLength(2));
+    const statuses = refreshView.getAllByRole('status');
+    await waitFor(() =>
+      expect(statuses[statuses.length - 1]).toHaveTextContent(
+        'Refreshed local candidate passages without paid requests.',
+      ),
+    );
+  });
+
+  it('moves focus cleanly on approve-next navigation and conflict dismissal', async () => {
+    const page1 = makeEvaluationPage();
+    const page2 = makeEvaluationPage({
+      queue_index: 2,
+      previous_url: '/evaluation?query_id=evalq_1',
+      next_url: null,
+      saved: true,
+      message: 'Judgment approved and saved privately.',
+      current_query: {
+        ...(page1.data.current_query as Record<string, unknown>),
+        id: 'evalq_2',
+        query: 'silver bells in the morning',
+      },
+    });
+    const fetchedUrls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/ui/bootstrap') return Response.json({ csrf: 'test-csrf' });
+        if (init?.method === 'POST') {
+          return Response.json({
+            redirect: '/evaluation?query_id=evalq_2&saved=true&notice=approved',
+          });
+        }
+        fetchedUrls.push(url);
+        return Response.json(page2);
+      }),
+    );
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { staleTime: Infinity, retry: false },
+        mutations: { retry: false },
+      },
+    });
+    client.setQueryData(pageKey('/evaluation'), page1);
+    const router = createMemoryRouter([{ path: '*', element: <EvaluationPage /> }], {
+      initialEntries: ['/evaluation'],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    const approveBtn = screen.getByRole('button', { name: 'Approve and go to next' });
+    approveBtn.focus();
+    fireEvent.click(approveBtn);
+
+    const nextHeading = await screen.findByRole('heading', { name: 'Question 2 of 2' });
+    await waitFor(() => expect(nextHeading).toHaveFocus());
+    expect(fetchedUrls).toEqual(['/api/ui/evaluation?query_id=evalq_2&saved=true&notice=approved']);
+  });
+
+  it('moves focus cleanly on conflict reload/reconcile and fixes Add Question 409 retry with query_id', async () => {
+    const q2Path = '/evaluation?query_id=evalq_2';
+    const q2Page = makeEvaluationPage({
+      queue_index: 2,
+      previous_url: '/evaluation?query_id=evalq_1',
+      next_url: null,
+      current_query: {
+        ...(makeEvaluationPage().data.current_query as Record<string, unknown>),
+        id: 'evalq_2',
+        query: 'silver bells in the morning',
+        notes: 'Initial Q2 note',
+      },
+    });
+    const q2Conflict = makeEvaluationPage({
+      version: 4,
+      queue_index: 2,
+      error: 'The golden query set changed in another session. Reload before saving.',
+      current_query: {
+        ...(q2Page.data.current_query as Record<string, unknown>),
+        notes: 'Server Q2 note at v4',
+      },
+    });
+    let addCalls = 0;
+    const { requests } = renderEvaluation(q2Page, q2Path, (url) => {
+      if (url === '/api/ui/evaluation/add') {
+        addCalls += 1;
+        if (addCalls === 1) return Response.json(q2Conflict, { status: 409 });
+        return Response.json({ redirect: '/evaluation?query_id=evalq_3&saved=true&notice=added' });
+      }
+      return Response.json(q2Conflict, { status: 409 });
+    });
+
+    // Trigger 409 from Add Question while viewing Q2.
+    fireEvent.change(screen.getByLabelText('Research question'), {
+      target: { value: 'autumn leaves in the courtyard' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Add question' }));
+
+    await waitFor(() =>
+      expect(
+        screen.getByRole('heading', { name: 'Newer saved version found' }),
+      ).toBeInTheDocument(),
+    );
+    expect(requests[0].fields.version).toBe('3');
+    expect(requests[0].fields.query_id).toBe('evalq_2');
+
+    // Reconcile draft to version 4: focus moves to current heading (not <body>) and retry uses version 4.
+    const keepBtn = screen.getByRole('button', { name: 'Keep my local edits for version 4' });
+    keepBtn.focus();
+    fireEvent.click(keepBtn);
+    await waitFor(() =>
+      expect(screen.getByRole('heading', { name: 'Question 2 of 2' })).toHaveFocus(),
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add question' }));
+    await waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[1].fields.version).toBe('4');
+    expect(requests[1].fields.query_id).toBe('evalq_2');
+
+    // Wait for the redirected page to finish loading, then verify Reload saved version restores focus and announcement.
+    const saveBtn = await screen.findByRole('button', { name: 'Save without approving' });
+    fireEvent.click(saveBtn);
+    await waitFor(() =>
+      expect(
+        screen.getByRole('heading', { name: 'Newer saved version found' }),
+      ).toBeInTheDocument(),
+    );
+    const reloadBtn = screen.getByRole('button', {
+      name: 'Reload saved version (discard my local edits)',
+    });
+    reloadBtn.focus();
+    fireEvent.click(reloadBtn);
+    await waitFor(() =>
+      expect(screen.getByRole('heading', { name: 'Question 2 of 2' })).toHaveFocus(),
+    );
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Loaded the newer saved version; previous unsaved edits were discarded.',
+    );
+  });
+
+  it('displays and submits cleared explicit relevant section IDs when switching to no_support', async () => {
+    const base = makeEvaluationPage();
+    const sectionPage = makeEvaluationPage({
+      current_query: {
+        ...(base.data.current_query as Record<string, unknown>),
+        query_type: 'conceptual',
+        explicit_relevant_section_ids: ['sec_pilot_1'],
+        relevant_section_ids: ['sec_pilot_1'],
+      },
+    });
+    const { requests } = renderEvaluation(sectionPage, '/evaluation', () =>
+      Response.json({ redirect: '/evaluation?query_id=evalq_2&saved=true&notice=approved' }),
+    );
+
+    const secInput = screen.getByLabelText(
+      'Explicit relevant section IDs (optional, one per line)',
+    );
+    expect(secInput).toHaveValue('sec_pilot_1');
+
+    fireEvent.change(secInput, { target: { value: '' } });
+    fireEvent.change(screen.getByLabelText('Query type'), { target: { value: 'no_support' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Approve and go to next' }));
+
+    await waitFor(() => expect(requests).toHaveLength(1));
+    expect(requests[0].fields).toMatchObject({
+      query_id: 'evalq_1',
+      query_type: 'no_support',
+      explicit_section_ids: '',
+      action: 'approve_next',
+    });
+  });
+
+  it('transfers focus to the loaded heading after a successful Try again retry', async () => {
+    const page1 = makeEvaluationPage();
+    let calls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        calls += 1;
+        if (calls === 1) {
+          return Response.json({ error: 'Temporary load failure.' }, { status: 500 });
+        }
+        return Response.json(page1);
+      }),
+    );
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { staleTime: Infinity, retry: false },
+        mutations: { retry: false },
+      },
+    });
+    const router = createMemoryRouter([{ path: '*', element: <EvaluationPage /> }], {
+      initialEntries: ['/evaluation'],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    const retryBtn = await screen.findByRole('button', { name: 'Try again' });
+    retryBtn.focus();
+    fireEvent.click(retryBtn);
+
+    const heading = await screen.findByRole('heading', { name: 'Question 1 of 2' });
+    await waitFor(() => expect(heading).toHaveFocus());
+  });
 });

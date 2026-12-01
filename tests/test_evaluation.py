@@ -617,3 +617,162 @@ def test_combined_fallback_engine_switch_concurrent_budget_and_generation_change
         with pytest.raises(sem.CachedQueryMissing):
             sem.search(lib, 'brand new query after switch', allow_paid=True)
 
+
+def test_explicit_sections_preserved_on_import_and_clearable_via_cli_and_review(synthetic_library, tmp_path):
+    lib, passages = synthetic_library
+    p_water = passages['Water and memory']['id']
+    s_water = passages['Water and memory']['section_id']
+    s_julian = passages['Julian of Norwich']['section_id']
+    s_liturgy = passages['Liturgy and attention']['section_id']
+
+    # Imported query with BOTH a relevant passage (in s_water) and an extra non-derived section (s_julian)
+    # must preserve s_julian in explicit_relevant_section_ids across normalization and subsequent edits.
+    ext = tmp_path / 'imported-mixed.json'
+    ext.write_text(json.dumps([
+        {
+            'query': 'mixed passage and section evidence',
+            'query_type': 'direct',
+            'relevant_passage_ids': [p_water],
+            'relevant_section_ids': [s_water, s_julian],
+        },
+        {
+            'query': 'section only imported question',
+            'query_type': 'conceptual',
+            'relevant_passage_ids': [],
+            'relevant_section_ids': [s_julian],
+        },
+    ]), encoding='utf-8')
+    ev.extract_candidates(lib, sources=[ext], populate_candidates=False)
+    queries = {q['query']: q for q in ev.list_queries(lib, status='all')['queries']}
+    mixed = queries['mixed passage and section evidence']
+    assert mixed['explicit_relevant_section_ids'] == [s_julian]
+    assert set(mixed['relevant_section_ids']) == {s_water, s_julian}
+
+    # First edit (notes only) must NOT drop s_julian, and removing p_water must keep s_julian while clearing s_water.
+    v = ev.load_golden_set(lib)['version']
+    after_note = ev.update_judgment(lib, mixed['id'], notes='Checked once', expected_version=v)
+    assert after_note['query']['explicit_relevant_section_ids'] == [s_julian]
+    after_rm_passage = ev.update_judgment(lib, mixed['id'], remove_relevant=[p_water], expected_version=after_note['version'])
+    assert after_rm_passage['query']['relevant_passage_ids'] == []
+    assert after_rm_passage['query']['explicit_relevant_section_ids'] == [s_julian]
+    assert after_rm_passage['query']['relevant_section_ids'] == [s_julian]
+
+    # CLI `eval judge --relevant-section` is additive, and `--clear-relevant-section` removes explicit sections.
+    args_add_sec = parser().parse_args([
+        '--root', str(lib.root), 'eval', 'judge', mixed['id'],
+        '--relevant-section', s_liturgy,
+        '--json',
+    ])
+    res_add_sec = cli_run(args_add_sec)
+    assert res_add_sec['query']['explicit_relevant_section_ids'] == [s_julian, s_liturgy]
+
+    args_clear_sec = parser().parse_args([
+        '--root', str(lib.root), 'eval', 'judge', mixed['id'],
+        '--clear-relevant-section', s_julian,
+        '--clear-relevant-section', s_liturgy,
+        '--query-type', 'no_support',
+        '--status', 'approved',
+        '--json',
+    ])
+    res_clear_sec = cli_run(args_clear_sec)
+    assert res_clear_sec['query']['explicit_relevant_section_ids'] == []
+    assert res_clear_sec['query']['relevant_section_ids'] == []
+    assert res_clear_sec['query']['query_type'] == 'no_support'
+    assert res_clear_sec['query']['status'] == 'approved'
+
+    # Interactive terminal review displays explicit sections and supports `cs` to clear them before `t no_support`.
+    sec_only = queries['section only imported question']
+    commands = iter(['cs', 't no_support', 'a'])
+    transcript: list[str] = []
+    summary = evaluation_cli.interactive_review(
+        lib,
+        status='pending',
+        input_fn=lambda _: next(commands),
+        output_fn=transcript.append,
+    )
+    assert summary['approved'] == 1
+    assert any(s_julian in line for line in transcript)
+    updated_sec = ev.get_query(lib, sec_only['id'])['query']
+    assert updated_sec['explicit_relevant_section_ids'] == []
+    assert updated_sec['query_type'] == 'no_support'
+    assert updated_sec['status'] == 'approved'
+
+
+def test_baseline_validation_symlink_rejection_and_no_support_error_rows(synthetic_library, tmp_path):
+    lib, passages = synthetic_library
+    pilot_dir = _write_synthetic_pilot(lib)
+
+    # Invalid ks, resamples, confidence_level must be rejected cleanly by import_pilot_baseline.
+    for bad_ks in ((), (0,), (-5,), (201,), (True,)):
+        with pytest.raises(ValueError, match='Top-k cutoffs'):
+            ev.import_pilot_baseline(lib, ks=bad_ks, save=False)
+    with pytest.raises(ValueError, match='Confidence level'):
+        ev.import_pilot_baseline(lib, confidence_level=1.0, save=False)
+    with pytest.raises(ValueError, match='Bootstrap resamples'):
+        ev.import_pilot_baseline(lib, resamples=-1, save=False)
+
+    # Metrics object whose values are all non-dicts must raise ValueError (never save empty engines).
+    bad_metrics = tmp_path / 'bad-metrics.json'
+    bad_metrics.write_text(json.dumps({'metrics': {'exact': 'invalid', 'openai': 123}}), encoding='utf-8')
+    with pytest.raises(ValueError, match='no valid engine metric'):
+        ev.import_pilot_baseline(lib, source_path=bad_metrics, save=False)
+
+    # Symlinks must be rejected BEFORE `.resolve()` across external source, pilot baseline, and report loader.
+    real_source = tmp_path / 'real-queries.txt'
+    real_source.write_text('copper birds beside the river\n', encoding='utf-8')
+    symlink_source = tmp_path / 'link-queries.txt'
+    symlink_source.symlink_to(real_source)
+    with pytest.raises(ValueError, match='ordinary file'):
+        ev.extract_candidates(lib, sources=[symlink_source], populate_candidates=False)
+
+    symlink_pilot = tmp_path / 'link-pilot.json'
+    symlink_pilot.symlink_to(pilot_dir / 'evaluation.json')
+    with pytest.raises(ValueError, match='symbolic link'):
+        ev.import_pilot_baseline(lib, source_path=symlink_pilot, save=False)
+
+    # Saved report loader must also reject a symlink inside `.library/evaluation/reports/`.
+    ev.add_query(
+        lib,
+        'copper birds beside the river',
+        query_type='direct',
+        relevant_passage_ids=[passages['Water and memory']['id']],
+        status='approved',
+        populate_candidates=False,
+    )
+    saved_report = ev.evaluate_golden_set(lib, engines=['exact'], resamples=20, save=True)
+    real_report_path = lib.state / 'evaluation' / 'reports' / f"{saved_report['report_id']}.json"
+    symlink_report_id = 'eval_0123456789abcdef0123'
+    (lib.state / 'evaluation' / 'reports' / f'{symlink_report_id}.json').symlink_to(real_report_path)
+    with pytest.raises(ev.EvaluationNotFoundError):
+        ev.load_report(lib, symlink_report_id)
+
+    # Uncached and errored `no_support` detail rows must set `'abstained': None` (never `True`).
+    ev.add_query(lib, 'completely absent topic', query_type='no_support', status='approved', populate_candidates=False)
+
+    def uncached_engine(library, query, top_k, options):
+        raise sem.CachedQueryMissing('Query vector not cached.')
+
+    def failing_engine(library, query, top_k, options):
+        raise RuntimeError('Simulated retrieval error.')
+
+    rep = ev.evaluate_golden_set(
+        lib,
+        engines=['uncached_eng', 'failing_eng'],
+        custom_engines={
+            'uncached_eng': ev.EngineSpec('uncached_eng', 'Uncached test', uncached_engine, local_only=False),
+            'failing_eng': ev.EngineSpec('failing_eng', 'Failing test', failing_engine, local_only=True),
+        },
+        query_types=('no_support',),
+        resamples=20,
+        save=False,
+    )
+    by_engine = {row['engine']: row for row in rep['details']}
+    assert by_engine['uncached_eng']['status'] == 'uncached'
+    assert by_engine['uncached_eng']['abstained'] is None
+    assert by_engine['failing_eng']['status'] == 'error'
+    assert by_engine['failing_eng']['abstained'] is None
+    assert rep['engines']['uncached_eng']['no_support']['evaluated_queries'] == 0
+    assert rep['engines']['uncached_eng']['no_support']['uncached_queries'] == 1
+    assert rep['engines']['failing_eng']['no_support']['errored_queries'] == 1
+
+

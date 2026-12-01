@@ -75,6 +75,7 @@ export function EvaluationPage() {
   const [queryType, setQueryType] = useState('direct');
   const [notes, setNotes] = useState('');
   const [manualIds, setManualIds] = useState('');
+  const [explicitSectionIds, setExplicitSectionIds] = useState('');
   const [judgments, setJudgments] = useState<Record<string, JudgmentValue>>({});
   const [draftBaseVersion, setDraftBaseVersion] = useState<number>(version);
   const [conflictPage, setConflictPage] = useState<UiPage | null>(null);
@@ -90,15 +91,53 @@ export function EvaluationPage() {
   const locationKeyRef = useRef(location.key);
   locationKeyRef.current = location.key;
   const workspaceRef = useRef<HTMLDivElement | null>(null);
-  const focusHeadingAfterNavRef = useRef(false);
+  const focusFrameRef = useRef<number | null>(null);
+  const focusTargetAddressRef = useRef<string | null>(null);
+  const pendingNavTargetRef = useRef<string | null>(null);
+  const lastSyncedLocationRef = useRef('');
   const syncedEntityRef = useRef('');
+
+  function scheduleFocusHeading() {
+    if (focusFrameRef.current !== null) {
+      cancelAnimationFrame(focusFrameRef.current);
+    }
+    const scheduledKey = locationKeyRef.current;
+    focusFrameRef.current = requestAnimationFrame(() => {
+      focusFrameRef.current = null;
+      if (!mountedRef.current || locationKeyRef.current !== scheduledKey) return;
+      const active = document.activeElement;
+      const insideWorkspace =
+        !active ||
+        active === document.body ||
+        active === document.documentElement ||
+        active === document.getElementById('main') ||
+        Boolean(workspaceRef.current?.contains(active));
+      if (!insideWorkspace) return;
+      const target =
+        document.getElementById('eval-current-heading') ??
+        document.getElementById('eval-empty-heading') ??
+        document.getElementById('eval-heading');
+      target?.focus({ preventScroll: true });
+    });
+  }
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (focusFrameRef.current !== null) {
+        cancelAnimationFrame(focusFrameRef.current);
+        focusFrameRef.current = null;
+      }
     };
   }, []);
+
+  useEffect(() => {
+    if (focusFrameRef.current !== null) {
+      cancelAnimationFrame(focusFrameRef.current);
+      focusFrameRef.current = null;
+    }
+  }, [location.key]);
 
   // Synchronize local judgment draft strictly when the active question or saved version changes.
   const entitySignature = `${currentQueryId}:${version}`;
@@ -112,6 +151,7 @@ export function EvaluationPage() {
       setQueryType(text(currentQuery.query_type, 'direct'));
       setNotes(text(currentQuery.notes, ''));
       setManualIds(strings(currentQuery.extra_relevant_ids).join('\n'));
+      setExplicitSectionIds(strings(currentQuery.explicit_relevant_section_ids).join('\n'));
       const nextJudgments: Record<string, JudgmentValue> = {};
       for (const cand of records(currentQuery.candidates)) {
         const pid = text(cand.passage_id);
@@ -123,6 +163,7 @@ export function EvaluationPage() {
       setQueryType('direct');
       setNotes('');
       setManualIds('');
+      setExplicitSectionIds('');
       setJudgments({});
     }
   }, [query.data, entitySignature, currentQuery, currentQueryId, version]);
@@ -134,28 +175,36 @@ export function EvaluationPage() {
 
   // Announce server-confirmed messages and clear stale status text on plain navigation.
   useEffect(() => {
-    const serverMsg = text(data.message);
-    setLiveMessage(serverMsg);
-  }, [data.message, location.key]);
+    if (query.error && !query.data) {
+      pendingNavTargetRef.current = null;
+      focusTargetAddressRef.current = null;
+      return;
+    }
+    if (lastSyncedLocationRef.current !== location.key) {
+      if (focusTargetAddressRef.current && focusTargetAddressRef.current !== address) {
+        focusTargetAddressRef.current = null;
+      }
+      if (!query.data) {
+        if (pendingNavTargetRef.current !== address) {
+          pendingNavTargetRef.current = null;
+          setLiveMessage('');
+        }
+        return;
+      }
+      lastSyncedLocationRef.current = location.key;
+      if (pendingNavTargetRef.current === address) {
+        pendingNavTargetRef.current = null;
+      }
+      setLiveMessage(text(data.message));
+    }
+  }, [query.data, query.error, data.message, location.key, address]);
 
   useEffect(() => {
-    if (!focusHeadingAfterNavRef.current || !query.data) return;
-    focusHeadingAfterNavRef.current = false;
-    const frame = requestAnimationFrame(() => {
-      const active = document.activeElement;
-      const insideWorkspace =
-        !active ||
-        active === document.body ||
-        active === document.getElementById('main') ||
-        Boolean(workspaceRef.current?.contains(active));
-      if (!insideWorkspace) return;
-      const target =
-        document.getElementById('eval-current-heading') ??
-        document.getElementById('eval-empty-heading');
-      target?.focus({ preventScroll: true });
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [query.data, location.key]);
+    if (!focusTargetAddressRef.current || focusTargetAddressRef.current !== address) return;
+    if (!query.data || query.isFetching) return;
+    focusTargetAddressRef.current = null;
+    scheduleFocusHeading();
+  }, [query.data, query.isFetching, address]);
 
   const mutation = useMutation({
     mutationFn: ({ path, fields }: { path: string; fields: Fields }) => apiAction(path, fields),
@@ -188,17 +237,36 @@ export function EvaluationPage() {
           rawRedirect.startsWith('/') && !rawRedirect.startsWith('//')
             ? rawRedirect
             : '/evaluation';
-        if (options?.focusAfter) focusHeadingAfterNavRef.current = true;
-        await client.invalidateQueries({ queryKey: ['page'] });
+        await client.invalidateQueries({ queryKey: ['page'], refetchType: 'none' });
         if (stillHere()) {
           if (target === address) {
-            await query.refetch();
+            const refreshed = await query.refetch();
+            if (stillHere()) {
+              if (refreshed.error) {
+                const errMsg =
+                  refreshed.error instanceof Error
+                    ? refreshed.error.message
+                    : 'Could not reload the updated evaluation state.';
+                setActionError(errMsg);
+                setLiveMessage(errMsg);
+              } else {
+                setLiveMessage(text(object(refreshed.data?.data).message));
+                if (options?.focusAfter) scheduleFocusHeading();
+              }
+            }
           } else {
+            client.removeQueries({ queryKey: pageKey(target), exact: true });
+            pendingNavTargetRef.current = target;
+            if (options?.focusAfter) focusTargetAddressRef.current = target;
             await navigate(target);
           }
         }
       } else {
         client.setQueryData<UiPage>(pageKey(address), response);
+        if (stillHere()) {
+          setLiveMessage(text(object(response.data).message));
+          if (options?.focusAfter) scheduleFocusHeading();
+        }
       }
     } catch (caught) {
       if (caught instanceof ApiError && caught.status === 409 && caught.page) {
@@ -228,6 +296,7 @@ export function EvaluationPage() {
     syncedEntityRef.current = '';
     client.setQueryData<UiPage>(pageKey(address), nextPage);
     setLiveMessage('Loaded the newer saved version; previous unsaved edits were discarded.');
+    scheduleFocusHeading();
   }
 
   function reconcileDraftToConflictVersion() {
@@ -239,6 +308,7 @@ export function EvaluationPage() {
     setLiveMessage(
       `Kept your local edits and switched base to version ${serverVersion}. Submit again when ready.`,
     );
+    scheduleFocusHeading();
   }
 
   function submitJudgment(
@@ -272,6 +342,7 @@ export function EvaluationPage() {
         relevant_ids: relevantIds.join('\n'),
         not_relevant_ids: notRelevantIds.join('\n'),
         manual_relevant_ids: manualIds,
+        explicit_section_ids: explicitSectionIds,
         action: actionKind,
         filter_status: filterStatus,
         filter_query_type: filterQueryType,
@@ -293,7 +364,8 @@ export function EvaluationPage() {
         query: newQueryText,
         query_type: newQueryType,
         notes: newQueryNotes,
-        version: String(version),
+        query_id: currentQueryId,
+        version: String(draftBaseVersion),
         filter_status: filterStatus,
         filter_query_type: filterQueryType,
       },
@@ -305,26 +377,11 @@ export function EvaluationPage() {
     );
   }
 
-  if (!query.data) {
-    return (
-      <section className="eval-page" aria-labelledby="eval-loading-heading">
-        <p className="eval-live" role="status" aria-live="polite" aria-atomic="true">
-          {query.error ? query.error.message : 'Opening retrieval evaluation…'}
-        </p>
-        {query.error ? (
-          <>
-            <h1 id="eval-loading-heading">We couldn’t open retrieval evaluation.</h1>
-            <ErrorMessage error={query.error} />
-            <button type="button" onClick={() => void query.refetch()}>
-              Try again
-            </button>
-          </>
-        ) : (
-          <h1 id="eval-loading-heading">Retrieval evaluation</h1>
-        )}
-      </section>
-    );
-  }
+  const statusAnnouncement = query.data
+    ? liveMessage
+    : query.error
+      ? query.error.message
+      : liveMessage || 'Opening retrieval evaluation…';
 
   const statusInfo = object(data.status);
   const statusCounts = object(statusInfo.status_counts);
@@ -344,577 +401,642 @@ export function EvaluationPage() {
       .split(/[\n,]+/)
       .map((s) => s.trim())
       .filter(Boolean).length;
+  const explicitSectionSelectedCount = explicitSectionIds
+    .split(/[\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean).length;
 
   return (
     <div className="eval-page" ref={workspaceRef}>
       <section className="page-intro" aria-labelledby="eval-heading">
         <p className="eyebrow">Private retrieval evaluation</p>
-        <h1 id="eval-heading">Golden query set and judgments.</h1>
-        <p className="lede">
-          Spot-check candidate questions drawn from local library history and mark which passages
-          genuinely answer each question. Judgments stay inside your private library state and never
-          trigger paid API requests.
-        </p>
-      </section>
-
-      <p className="eval-live" role="status" aria-live="polite" aria-atomic="true">
-        {liveMessage}
-      </p>
-      {shownError && <ErrorMessage error={shownError} />}
-      {conflictPage && (
-        <section className="notice eval-conflict" aria-labelledby="eval-conflict-heading">
-          <h2 id="eval-conflict-heading">Newer saved version found</h2>
-          {(() => {
-            const cData = object(conflictPage.data);
-            const cQuery = cData.current_query ? object(cData.current_query) : null;
-            const cVersion = number(cData.version);
-            return (
-              <>
-                <p>
-                  Another session saved version {cVersion} while you were editing version{' '}
-                  {draftBaseVersion}. Your unsaved edits are still intact below.
-                </p>
-                {cQuery && (
-                  <dl className="metadata-grid">
-                    <div>
-                      <dt>Saved status</dt>
-                      <dd>{humanize(text(cQuery.status, 'pending'))}</dd>
-                    </div>
-                    <div>
-                      <dt>Saved query type</dt>
-                      <dd>{humanize(text(cQuery.query_type, 'direct'))}</dd>
-                    </div>
-                    <div>
-                      <dt>Saved relevant passages</dt>
-                      <dd>{strings(cQuery.relevant_passage_ids).length}</dd>
-                    </div>
-                    <div>
-                      <dt>Saved notes</dt>
-                      <dd>{text(cQuery.notes, 'None')}</dd>
-                    </div>
-                  </dl>
-                )}
-                <div className="eval-actions">
-                  <button type="button" className="secondary" onClick={reloadFromConflict}>
-                    Reload saved version (discard my local edits)
-                  </button>
-                  <button type="button" onClick={reconcileDraftToConflictVersion}>
-                    Keep my local edits for version {cVersion}
-                  </button>
-                </div>
-              </>
-            );
-          })()}
-        </section>
-      )}
-
-      <section className="eval-summary" aria-labelledby="eval-queue-heading">
-        <h2 id="eval-queue-heading">Review queue</h2>
-        <dl className="metadata-grid">
-          <div>
-            <dt>Total questions</dt>
-            <dd>{number(statusInfo.total_queries)}</dd>
-          </div>
-          <div>
-            <dt>Pending review</dt>
-            <dd>{number(statusCounts.pending)}</dd>
-          </div>
-          <div>
-            <dt>Approved</dt>
-            <dd>{number(statusCounts.approved)}</dd>
-          </div>
-          <div>
-            <dt>Skipped</dt>
-            <dd>{number(statusCounts.skipped)}</dd>
-          </div>
-          <div>
-            <dt>Cached query vectors</dt>
-            <dd>{number(statusInfo.cached_embedding_queries)}</dd>
-          </div>
-        </dl>
-
-        <div className="eval-filters">
-          <div>
-            <label htmlFor="eval-filter-status">Show status</label>
-            <select
-              id="eval-filter-status"
-              value={filterStatus}
-              onChange={(event) => {
-                void navigate(buildFilterUrl(event.target.value, filterQueryType));
-              }}
-            >
-              <option value="pending">Pending review ({number(statusCounts.pending)})</option>
-              <option value="approved">Approved ({number(statusCounts.approved)})</option>
-              <option value="skipped">Skipped ({number(statusCounts.skipped)})</option>
-              <option value="all">All questions ({number(statusInfo.total_queries)})</option>
-            </select>
-          </div>
-          <div>
-            <label htmlFor="eval-filter-type">Filter by query type</label>
-            <select
-              id="eval-filter-type"
-              value={filterQueryType}
-              onChange={(event) => {
-                void navigate(buildFilterUrl(filterStatus, event.target.value));
-              }}
-            >
-              <option value="">All query types</option>
-              {queryTypes.map((item) => (
-                <option key={text(item.key)} value={text(item.key)}>
-                  {text(item.label)}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-
-        {queue.length > 1 && (
-          <details className="eval-queue-jump">
-            <summary>
-              Jump to another question in this filter (
-              {queue.length < queueTotal
-                ? `showing first ${queue.length} of ${queueTotal}`
-                : queueTotal}
-              )
-            </summary>
-            <ol className="eval-queue-list">
-              {queue.map((item) => {
-                const itemId = text(item.id);
-                const isCurrent = itemId === currentQueryId;
-                return (
-                  <li key={itemId}>
-                    <Link
-                      to={safeHref(item.url, '/evaluation')}
-                      aria-current={isCurrent ? 'page' : undefined}
-                    >
-                      {text(item.query)}
-                    </Link>{' '}
-                    <span className="hint">
-                      ({humanize(text(item.query_type))} · {humanize(text(item.status))} ·{' '}
-                      {number(item.relevant_count)} relevant)
-                    </span>
-                  </li>
-                );
-              })}
-            </ol>
-          </details>
+        <h1 id="eval-heading" tabIndex={-1}>
+          {query.error && !query.data
+            ? 'We couldn’t open retrieval evaluation.'
+            : 'Golden query set and judgments.'}
+        </h1>
+        {(!query.error || query.data) && (
+          <p className="lede">
+            Spot-check candidate questions drawn from local library history and mark which passages
+            genuinely answer each question. Judgments stay inside your private library state and
+            never trigger paid API requests.
+          </p>
         )}
       </section>
 
-      {currentQuery && currentQueryId ? (
-        <section className="eval-workspace" aria-labelledby="eval-current-heading">
-          <div className="eval-nav-bar">
-            <h2 id="eval-current-heading" tabIndex={-1}>
-              Question {queueIndex} of {queueTotal}
-            </h2>
-            <nav className="eval-pager" aria-label="Question navigation">
-              {data.previous_url ? (
-                <Link className="button secondary" to={safeHref(data.previous_url, '/evaluation')}>
-                  Previous question
-                </Link>
-              ) : (
-                <span className="hint">First in filter</span>
-              )}
-              {data.next_url ? (
-                <Link className="button secondary" to={safeHref(data.next_url, '/evaluation')}>
-                  Next question
-                </Link>
-              ) : (
-                <span className="hint">Last in filter</span>
-              )}
-            </nav>
-          </div>
+      <p className="eval-live" role="status" aria-live="polite" aria-atomic="true">
+        {statusAnnouncement}
+      </p>
 
-          <div className="eval-query-card">
-            <p className="eyebrow">
-              {humanize(text(currentQuery.status))} · Source: {humanize(text(currentQuery.source))}
-              {currentQuery.has_cached_embedding
-                ? ` · Cached embedding (${strings(currentQuery.cached_embedding_engines).join(', ')})`
-                : ' · No cached semantic vector yet'}
-            </p>
-            <p className="eval-query-text">{text(currentQuery.query)}</p>
-          </div>
+      {!query.data ? (
+        query.error ? (
+          <section aria-labelledby="eval-heading">
+            <ErrorMessage error={query.error} />
+            <button
+              type="button"
+              onClick={() => {
+                focusTargetAddressRef.current = address;
+                void query.refetch().then((res) => {
+                  if (res.error) focusTargetAddressRef.current = null;
+                });
+              }}
+            >
+              Try again
+            </button>
+          </section>
+        ) : null
+      ) : (
+        <>
+          {shownError && <ErrorMessage error={shownError} />}
+          {conflictPage && (
+            <section className="notice eval-conflict" aria-labelledby="eval-conflict-heading">
+              <h2 id="eval-conflict-heading">Newer saved version found</h2>
+              {(() => {
+                const cData = object(conflictPage.data);
+                const cQuery = cData.current_query ? object(cData.current_query) : null;
+                const cVersion = number(cData.version);
+                return (
+                  <>
+                    <p>
+                      Another session saved version {cVersion} while you were editing version{' '}
+                      {draftBaseVersion}. Your unsaved edits are still intact below.
+                    </p>
+                    {cQuery && (
+                      <dl className="metadata-grid">
+                        <div>
+                          <dt>Saved status</dt>
+                          <dd>{humanize(text(cQuery.status, 'pending'))}</dd>
+                        </div>
+                        <div>
+                          <dt>Saved query type</dt>
+                          <dd>{humanize(text(cQuery.query_type, 'direct'))}</dd>
+                        </div>
+                        <div>
+                          <dt>Saved relevant passages</dt>
+                          <dd>{strings(cQuery.relevant_passage_ids).length}</dd>
+                        </div>
+                        <div>
+                          <dt>Saved relevant sections</dt>
+                          <dd>{strings(cQuery.relevant_section_ids).length}</dd>
+                        </div>
+                        <div>
+                          <dt>Saved notes</dt>
+                          <dd>{text(cQuery.notes, 'None')}</dd>
+                        </div>
+                      </dl>
+                    )}
+                    <div className="eval-actions">
+                      <button type="button" className="secondary" onClick={reloadFromConflict}>
+                        Reload saved version (discard my local edits)
+                      </button>
+                      <button type="button" onClick={reconcileDraftToConflictVersion}>
+                        Keep my local edits for version {cVersion}
+                      </button>
+                    </div>
+                  </>
+                );
+              })()}
+            </section>
+          )}
 
-          <form onSubmit={handleJudgeFormSubmit} className="eval-form">
-            <div className="form-grid">
+          <section className="eval-summary" aria-labelledby="eval-queue-heading">
+            <h2 id="eval-queue-heading">Review queue</h2>
+            <dl className="metadata-grid">
               <div>
-                <label htmlFor="eval-query-type">Query type</label>
+                <dt>Total questions</dt>
+                <dd>{number(statusInfo.total_queries)}</dd>
+              </div>
+              <div>
+                <dt>Pending review</dt>
+                <dd>{number(statusCounts.pending)}</dd>
+              </div>
+              <div>
+                <dt>Approved</dt>
+                <dd>{number(statusCounts.approved)}</dd>
+              </div>
+              <div>
+                <dt>Skipped</dt>
+                <dd>{number(statusCounts.skipped)}</dd>
+              </div>
+              <div>
+                <dt>Cached query vectors</dt>
+                <dd>{number(statusInfo.cached_embedding_queries)}</dd>
+              </div>
+            </dl>
+
+            <div className="eval-filters">
+              <div>
+                <label htmlFor="eval-filter-status">Show status</label>
                 <select
-                  id="eval-query-type"
-                  name="query_type"
-                  value={queryType}
-                  onChange={(event) => setQueryType(event.target.value)}
+                  id="eval-filter-status"
+                  value={filterStatus}
+                  onChange={(event) => {
+                    void navigate(buildFilterUrl(event.target.value, filterQueryType));
+                  }}
                 >
+                  <option value="pending">Pending review ({number(statusCounts.pending)})</option>
+                  <option value="approved">Approved ({number(statusCounts.approved)})</option>
+                  <option value="skipped">Skipped ({number(statusCounts.skipped)})</option>
+                  <option value="all">All questions ({number(statusInfo.total_queries)})</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="eval-filter-type">Filter by query type</label>
+                <select
+                  id="eval-filter-type"
+                  value={filterQueryType}
+                  onChange={(event) => {
+                    void navigate(buildFilterUrl(filterStatus, event.target.value));
+                  }}
+                >
+                  <option value="">All query types</option>
                   {queryTypes.map((item) => (
                     <option key={text(item.key)} value={text(item.key)}>
                       {text(item.label)}
                     </option>
                   ))}
                 </select>
-                <p className="hint">
-                  Choose “No supporting holding” when the library does not contain an answer; leave
-                  relevant passages empty for that type.
-                </p>
               </div>
+            </div>
+
+            {queue.length > 1 && (
+              <details className="eval-queue-jump">
+                <summary>
+                  Jump to another question in this filter (
+                  {queue.length < queueTotal
+                    ? `showing first ${queue.length} of ${queueTotal}`
+                    : queueTotal}
+                  )
+                </summary>
+                <ol className="eval-queue-list">
+                  {queue.map((item) => {
+                    const itemId = text(item.id);
+                    const isCurrent = itemId === currentQueryId;
+                    return (
+                      <li key={itemId}>
+                        <Link
+                          to={safeHref(item.url, '/evaluation')}
+                          aria-current={isCurrent ? 'page' : undefined}
+                        >
+                          {text(item.query)}
+                        </Link>{' '}
+                        <span className="hint">
+                          ({humanize(text(item.query_type))} · {humanize(text(item.status))} ·{' '}
+                          {number(item.relevant_count)} relevant)
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ol>
+              </details>
+            )}
+          </section>
+
+          {currentQuery && currentQueryId ? (
+            <section className="eval-workspace" aria-labelledby="eval-current-heading">
+              <div className="eval-nav-bar">
+                <h2 id="eval-current-heading" tabIndex={-1}>
+                  Question {queueIndex} of {queueTotal}
+                </h2>
+                <nav className="eval-pager" aria-label="Question navigation">
+                  {data.previous_url ? (
+                    <Link
+                      className="button secondary"
+                      to={safeHref(data.previous_url, '/evaluation')}
+                    >
+                      Previous question
+                    </Link>
+                  ) : (
+                    <span className="hint">First in filter</span>
+                  )}
+                  {data.next_url ? (
+                    <Link className="button secondary" to={safeHref(data.next_url, '/evaluation')}>
+                      Next question
+                    </Link>
+                  ) : (
+                    <span className="hint">Last in filter</span>
+                  )}
+                </nav>
+              </div>
+
+              <div className="eval-query-card">
+                <p className="eyebrow">
+                  {humanize(text(currentQuery.status))} · Source:{' '}
+                  {humanize(text(currentQuery.source))}
+                  {currentQuery.has_cached_embedding
+                    ? ` · Cached embedding (${strings(currentQuery.cached_embedding_engines).join(', ')})`
+                    : ' · No cached semantic vector yet'}
+                </p>
+                <p className="eval-query-text">{text(currentQuery.query)}</p>
+              </div>
+
+              <form onSubmit={handleJudgeFormSubmit} className="eval-form">
+                <div className="form-grid">
+                  <div>
+                    <label htmlFor="eval-query-type">Query type</label>
+                    <select
+                      id="eval-query-type"
+                      name="query_type"
+                      value={queryType}
+                      onChange={(event) => setQueryType(event.target.value)}
+                    >
+                      {queryTypes.map((item) => (
+                        <option key={text(item.key)} value={text(item.key)}>
+                          {text(item.label)}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="hint">
+                      Choose “No supporting holding” when the library does not contain an answer;
+                      leave relevant passages and explicit sections empty for that type.
+                    </p>
+                  </div>
+                  <div>
+                    <label htmlFor="eval-notes">Reviewer notes (optional)</label>
+                    <textarea
+                      id="eval-notes"
+                      name="notes"
+                      rows={3}
+                      maxLength={4000}
+                      value={notes}
+                      onChange={(event) => setNotes(event.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <div className="eval-candidates-header">
+                  <h3>Candidate passages ({candidates.length})</h3>
+                  <button
+                    type="button"
+                    className="secondary"
+                    aria-disabled={busy}
+                    onClick={() =>
+                      void runAction(
+                        '/evaluation/refresh-candidates',
+                        {
+                          query_id: currentQueryId,
+                          version: String(draftBaseVersion),
+                          filter_status: filterStatus,
+                          filter_query_type: filterQueryType,
+                        },
+                        { pendingAnnouncement: 'Refreshing local candidate passages…' },
+                      )
+                    }
+                  >
+                    Refresh local candidates
+                  </button>
+                </div>
+                <p className="hint">
+                  Candidates are pooled locally from exact search and any already-cached semantic
+                  vectors. Refreshing never makes a paid API request.
+                </p>
+
+                {candidates.length > 0 ? (
+                  <ol className="eval-candidate-list">
+                    {candidates.map((cand, idx) => {
+                      const pid = text(cand.passage_id);
+                      const currentChoice = judgments[pid] ?? 'unjudged';
+                      const title = text(cand.title, 'Untitled work');
+                      const radioName = `judgment-${pid}`;
+                      return (
+                        <li key={pid} className="eval-candidate-item">
+                          <article className="eval-candidate">
+                            <p className="eyebrow">
+                              Candidate {idx + 1} ·{' '}
+                              {strings(cand.candidate_engines).join(', ') || 'local'}
+                            </p>
+                            <h4>{title}</h4>
+                            <p className="attribution">
+                              {text(cand.attribution, 'Attribution not recorded')}
+                              {text(cand.heading) && ` · ${text(cand.heading)}`}
+                              {text(cand.location) && (
+                                <span className="location">{text(cand.location)}</span>
+                              )}
+                            </p>
+                            <p className="excerpt">{text(cand.excerpt)}</p>
+                            <p>
+                              <Link className="text-link" to={safeHref(cand.read_url, '/')}>
+                                Read {title} in context <span aria-hidden="true">→</span>
+                              </Link>
+                            </p>
+                            <fieldset className="eval-judgment-group">
+                              <legend>
+                                Relevance judgment for candidate {idx + 1}: {title}
+                              </legend>
+                              {(
+                                [
+                                  ['unjudged', 'Unjudged'],
+                                  ['relevant', 'Relevant'],
+                                  ['not_relevant', 'Not relevant'],
+                                ] as const
+                              ).map(([choiceValue, choiceLabel]) => (
+                                <label key={choiceValue} className="eval-radio-label">
+                                  <input
+                                    type="radio"
+                                    name={radioName}
+                                    value={choiceValue}
+                                    checked={currentChoice === choiceValue}
+                                    onChange={() =>
+                                      setJudgments((prev) => ({ ...prev, [pid]: choiceValue }))
+                                    }
+                                  />
+                                  <span>{choiceLabel}</span>
+                                </label>
+                              ))}
+                            </fieldset>
+                          </article>
+                        </li>
+                      );
+                    })}
+                  </ol>
+                ) : (
+                  <p className="empty-state">
+                    No candidate passages are saved for this question yet. Use “Refresh local
+                    candidates” or enter a passage ID below.
+                  </p>
+                )}
+
+                <div className="eval-manual-ids">
+                  <div className="form-grid">
+                    <div>
+                      <label htmlFor="eval-manual-relevant">
+                        Additional relevant passage IDs (optional, one per line)
+                      </label>
+                      <textarea
+                        id="eval-manual-relevant"
+                        name="manual_relevant_ids"
+                        rows={2}
+                        value={manualIds}
+                        onChange={(event) => setManualIds(event.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="eval-explicit-sections">
+                        Explicit relevant section IDs (optional, one per line)
+                      </label>
+                      <textarea
+                        id="eval-explicit-sections"
+                        name="explicit_section_ids"
+                        rows={2}
+                        value={explicitSectionIds}
+                        onChange={(event) => setExplicitSectionIds(event.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <p className="hint">
+                    Currently marked relevant: {relevantSelectedCount}{' '}
+                    {relevantSelectedCount === 1 ? 'passage' : 'passages'}
+                    {explicitSectionSelectedCount > 0
+                      ? `, ${explicitSectionSelectedCount} explicit ${
+                          explicitSectionSelectedCount === 1 ? 'section' : 'sections'
+                        }`
+                      : ''}
+                    .
+                  </p>
+                </div>
+
+                <div className="eval-actions">
+                  <button
+                    type="button"
+                    aria-disabled={busy}
+                    onClick={() => submitJudgment('approve_next')}
+                  >
+                    {busy ? 'Saving…' : 'Approve and go to next'}
+                  </button>
+                  <button type="submit" className="secondary" aria-disabled={busy}>
+                    Save without approving
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    aria-disabled={busy}
+                    onClick={() => submitJudgment('skip_next')}
+                  >
+                    Skip for now
+                  </button>
+                  {text(currentQuery.status) !== 'pending' && (
+                    <button
+                      type="button"
+                      className="secondary"
+                      aria-disabled={busy}
+                      onClick={() => submitJudgment('save', 'pending')}
+                    >
+                      Move back to pending
+                    </button>
+                  )}
+                </div>
+              </form>
+            </section>
+          ) : (
+            <section className="eval-empty" aria-labelledby="eval-empty-heading">
+              <h2 id="eval-empty-heading" tabIndex={-1}>
+                No questions in this filter
+              </h2>
+              <p>
+                {number(statusInfo.total_queries) === 0
+                  ? 'No golden-set questions have been extracted yet. Run `library eval extract --json` from the terminal or add a question below.'
+                  : 'All questions in this filter have been handled. Switch the status filter above to review approved or skipped questions.'}
+              </p>
+            </section>
+          )}
+
+          <details className="eval-section">
+            <summary>Add a question to the private golden set</summary>
+            <form onSubmit={handleAddFormSubmit} className="eval-add-form">
               <div>
-                <label htmlFor="eval-notes">Reviewer notes (optional)</label>
-                <textarea
-                  id="eval-notes"
-                  name="notes"
-                  rows={3}
-                  maxLength={4000}
-                  value={notes}
-                  onChange={(event) => setNotes(event.target.value)}
+                <label htmlFor="eval-new-query">Research question</label>
+                <input
+                  id="eval-new-query"
+                  name="query"
+                  type="text"
+                  maxLength={1500}
+                  required
+                  value={newQueryText}
+                  onChange={(event) => setNewQueryText(event.target.value)}
                 />
               </div>
-            </div>
-
-            <div className="eval-candidates-header">
-              <h3>Candidate passages ({candidates.length})</h3>
-              <button
-                type="button"
-                className="secondary"
-                aria-disabled={busy}
-                onClick={() =>
-                  void runAction(
-                    '/evaluation/refresh-candidates',
-                    {
-                      query_id: currentQueryId,
-                      version: String(draftBaseVersion),
-                      filter_status: filterStatus,
-                      filter_query_type: filterQueryType,
-                    },
-                    { pendingAnnouncement: 'Refreshing local candidate passages…' },
-                  )
-                }
-              >
-                Refresh local candidates
-              </button>
-            </div>
-            <p className="hint">
-              Candidates are pooled locally from exact search and any already-cached semantic
-              vectors. Refreshing never makes a paid API request.
-            </p>
-
-            {candidates.length > 0 ? (
-              <ol className="eval-candidate-list">
-                {candidates.map((cand, idx) => {
-                  const pid = text(cand.passage_id);
-                  const currentChoice = judgments[pid] ?? 'unjudged';
-                  const title = text(cand.title, 'Untitled work');
-                  const radioName = `judgment-${pid}`;
-                  return (
-                    <li key={pid} className="eval-candidate-item">
-                      <article className="eval-candidate">
-                        <p className="eyebrow">
-                          Candidate {idx + 1} ·{' '}
-                          {strings(cand.candidate_engines).join(', ') || 'local'}
-                        </p>
-                        <h4>{title}</h4>
-                        <p className="attribution">
-                          {text(cand.attribution, 'Attribution not recorded')}
-                          {text(cand.heading) && ` · ${text(cand.heading)}`}
-                          {text(cand.location) && (
-                            <span className="location">{text(cand.location)}</span>
-                          )}
-                        </p>
-                        <p className="excerpt">{text(cand.excerpt)}</p>
-                        <p>
-                          <Link className="text-link" to={safeHref(cand.read_url, '/')}>
-                            Read {title} in context <span aria-hidden="true">→</span>
-                          </Link>
-                        </p>
-                        <fieldset className="eval-judgment-group">
-                          <legend>
-                            Relevance judgment for candidate {idx + 1}: {title}
-                          </legend>
-                          {(
-                            [
-                              ['unjudged', 'Unjudged'],
-                              ['relevant', 'Relevant'],
-                              ['not_relevant', 'Not relevant'],
-                            ] as const
-                          ).map(([choiceValue, choiceLabel]) => (
-                            <label key={choiceValue} className="eval-radio-label">
-                              <input
-                                type="radio"
-                                name={radioName}
-                                value={choiceValue}
-                                checked={currentChoice === choiceValue}
-                                onChange={() =>
-                                  setJudgments((prev) => ({ ...prev, [pid]: choiceValue }))
-                                }
-                              />
-                              <span>{choiceLabel}</span>
-                            </label>
-                          ))}
-                        </fieldset>
-                      </article>
-                    </li>
-                  );
-                })}
-              </ol>
-            ) : (
-              <p className="empty-state">
-                No candidate passages are saved for this question yet. Use “Refresh local
-                candidates” or enter a passage ID below.
-              </p>
-            )}
-
-            <div className="eval-manual-ids">
-              <label htmlFor="eval-manual-relevant">
-                Additional relevant passage IDs (optional, one per line)
-              </label>
-              <textarea
-                id="eval-manual-relevant"
-                name="manual_relevant_ids"
-                rows={2}
-                value={manualIds}
-                onChange={(event) => setManualIds(event.target.value)}
-              />
-              <p className="hint">
-                Currently marked relevant: {relevantSelectedCount}{' '}
-                {relevantSelectedCount === 1 ? 'passage' : 'passages'}.
-              </p>
-            </div>
-
-            <div className="eval-actions">
-              <button
-                type="button"
-                aria-disabled={busy}
-                onClick={() => submitJudgment('approve_next')}
-              >
-                {busy ? 'Saving…' : 'Approve and go to next'}
-              </button>
-              <button type="submit" className="secondary" aria-disabled={busy}>
-                Save without approving
-              </button>
-              <button
-                type="button"
-                className="secondary"
-                aria-disabled={busy}
-                onClick={() => submitJudgment('skip_next')}
-              >
-                Skip for now
-              </button>
-              {text(currentQuery.status) !== 'pending' && (
-                <button
-                  type="button"
-                  className="secondary"
-                  aria-disabled={busy}
-                  onClick={() => submitJudgment('save', 'pending')}
+              <div>
+                <label htmlFor="eval-new-type">Query type (optional)</label>
+                <select
+                  id="eval-new-type"
+                  name="query_type"
+                  value={newQueryType}
+                  onChange={(event) => setNewQueryType(event.target.value)}
                 >
-                  Move back to pending
-                </button>
-              )}
-            </div>
-          </form>
-        </section>
-      ) : (
-        <section className="eval-empty" aria-labelledby="eval-empty-heading">
-          <h2 id="eval-empty-heading" tabIndex={-1}>
-            No questions in this filter
-          </h2>
-          <p>
-            {number(statusInfo.total_queries) === 0
-              ? 'No golden-set questions have been extracted yet. Run `library eval extract --json` from the terminal or add a question below.'
-              : 'All questions in this filter have been handled. Switch the status filter above to review approved or skipped questions.'}
-          </p>
-        </section>
-      )}
-
-      <details className="eval-section">
-        <summary>Add a question to the private golden set</summary>
-        <form onSubmit={handleAddFormSubmit} className="eval-add-form">
-          <div>
-            <label htmlFor="eval-new-query">Research question</label>
-            <input
-              id="eval-new-query"
-              name="query"
-              type="text"
-              maxLength={1500}
-              required
-              value={newQueryText}
-              onChange={(event) => setNewQueryText(event.target.value)}
-            />
-          </div>
-          <div>
-            <label htmlFor="eval-new-type">Query type (optional)</label>
-            <select
-              id="eval-new-type"
-              name="query_type"
-              value={newQueryType}
-              onChange={(event) => setNewQueryType(event.target.value)}
-            >
-              <option value="">Classify automatically</option>
-              {queryTypes.map((item) => (
-                <option key={text(item.key)} value={text(item.key)}>
-                  {text(item.label)}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label htmlFor="eval-new-notes">Notes (optional)</label>
-            <textarea
-              id="eval-new-notes"
-              name="notes"
-              rows={2}
-              maxLength={4000}
-              value={newQueryNotes}
-              onChange={(event) => setNewQueryNotes(event.target.value)}
-            />
-          </div>
-          <button type="submit" aria-disabled={busy}>
-            Add question
-          </button>
-        </form>
-      </details>
-
-      <details className="eval-section" open={Boolean(baseline)}>
-        <summary>Frozen pilot baseline reference</summary>
-        {baseline ? (
-          <div className="eval-baseline">
-            <p className="hint">{text(baseline.comparability_note)}</p>
-            <table className="eval-table">
-              <thead>
-                <tr>
-                  <th scope="col">Pilot engine</th>
-                  <th scope="col">MRR@10</th>
-                  <th scope="col">Hit@5</th>
-                  <th scope="col">Answerable</th>
-                </tr>
-              </thead>
-              <tbody>
-                {Object.entries(object(baseline.engines)).map(([engineName, raw]) => {
-                  const info = object(raw);
-                  const rep = object(info.reported_metrics);
-                  const mrr = rep.mrr_at_10;
-                  const hit5 = rep.known_anchor_hit_at_5;
-                  return (
-                    <tr key={engineName}>
-                      <th scope="row">{text(info.label, engineName)}</th>
-                      <td>{typeof mrr === 'number' ? mrr.toFixed(3) : 'Not recorded'}</td>
-                      <td>
-                        {typeof hit5 === 'number' ? `${(hit5 * 100).toFixed(1)}%` : 'Not recorded'}
-                      </td>
-                      <td>{number(rep.answerable_queries)}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <div>
-            <p>
-              {cacheInfo.pilot_baseline_available
-                ? 'A frozen pilot evaluation report is available locally. Importing copies aggregate metrics read-only without modifying the frozen pilot.'
-                : 'No frozen pilot evaluation report is present in this library.'}
-            </p>
-            {Boolean(cacheInfo.pilot_baseline_available) && (
-              <button
-                type="button"
-                className="secondary"
-                aria-disabled={busy}
-                onClick={() =>
-                  void runAction(
-                    '/evaluation/baseline/import',
-                    {
-                      filter_status: filterStatus,
-                      filter_query_type: filterQueryType,
-                      query_id: currentQueryId,
-                    },
-                    { pendingAnnouncement: 'Importing frozen pilot baseline reference…' },
-                  )
-                }
-              >
-                Import frozen pilot baseline (read-only)
-              </button>
-            )}
-          </div>
-        )}
-      </details>
-
-      <details className="eval-section" open={Boolean(latestReport)}>
-        <summary>Latest private evaluation report</summary>
-        {latestReport ? (
-          <div className="eval-report">
-            <p>
-              Report <code>{text(latestReport.report_id)}</code> ·{' '}
-              {number(latestReport.answerable_query_count)} answerable,{' '}
-              {number(latestReport.no_support_query_count)} no-support · Paid requests made:{' '}
-              {number(latestReport.paid_requests_made)}.
-            </p>
-            {strings(latestReport.warnings).length > 0 && (
-              <ul className="notice">
-                {strings(latestReport.warnings).map((warning, i) => (
-                  <li key={i}>{warning}</li>
-                ))}
-              </ul>
-            )}
-            <table className="eval-table">
-              <thead>
-                <tr>
-                  <th scope="col">Engine</th>
-                  <th scope="col">Evaluated</th>
-                  <th scope="col">MRR (95% CI)</th>
-                  <th scope="col">Hit@1</th>
-                  <th scope="col">Hit@5</th>
-                  <th scope="col">Hit@10</th>
-                  <th scope="col">Median latency</th>
-                </tr>
-              </thead>
-              <tbody>
-                {Object.entries(object(latestReport.engines)).map(([engineName, raw]) => {
-                  const eng = object(raw);
-                  const overall = object(eng.overall);
-                  const hitAt = object(overall.hit_at);
-                  const latency = object(overall.latency_ms);
-                  return (
-                    <tr key={engineName}>
-                      <th scope="row">{engineName}</th>
-                      <td>
-                        {number(overall.evaluated_queries)} / {number(overall.answerable_queries)}
-                      </td>
-                      <td>{formatMrrCi(object(overall.mrr))}</td>
-                      <td>{formatMetricCi(object(hitAt['1']))}</td>
-                      <td>{formatMetricCi(object(hitAt['5']))}</td>
-                      <td>{formatMetricCi(object(hitAt['10']))}</td>
-                      <td>
-                        {typeof latency.median === 'number'
-                          ? `${latency.median.toFixed(1)} ms`
-                          : 'n/a'}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-            {records(latestReport.comparisons).length > 0 && (
-              <div className="eval-comparisons">
-                <h3>Paired engine comparisons</h3>
-                <ul>
-                  {records(latestReport.comparisons).map((comp, i) => (
-                    <li key={i}>
-                      <strong>{text(comp.candidate_engine)}</strong> vs{' '}
-                      <strong>{text(comp.reference_engine)}</strong> (n=
-                      {number(comp.shared_queries)}): MRR delta{' '}
-                      {formatDeltaCi(object(comp.mrr_delta))} (wins {number(comp.mrr_wins)}, losses{' '}
-                      {number(comp.mrr_losses)}, ties {number(comp.mrr_ties)})
-                    </li>
+                  <option value="">Classify automatically</option>
+                  {queryTypes.map((item) => (
+                    <option key={text(item.key)} value={text(item.key)}>
+                      {text(item.label)}
+                    </option>
                   ))}
-                </ul>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="eval-new-notes">Notes (optional)</label>
+                <textarea
+                  id="eval-new-notes"
+                  name="notes"
+                  rows={2}
+                  maxLength={4000}
+                  value={newQueryNotes}
+                  onChange={(event) => setNewQueryNotes(event.target.value)}
+                />
+              </div>
+              <button type="submit" aria-disabled={busy}>
+                Add question
+              </button>
+            </form>
+          </details>
+
+          <details className="eval-section" open={Boolean(baseline)}>
+            <summary>Frozen pilot baseline reference</summary>
+            {baseline ? (
+              <div className="eval-baseline">
+                <p className="hint">{text(baseline.comparability_note)}</p>
+                <table className="eval-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Pilot engine</th>
+                      <th scope="col">MRR@10</th>
+                      <th scope="col">Hit@5</th>
+                      <th scope="col">Answerable</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {Object.entries(object(baseline.engines)).map(([engineName, raw]) => {
+                      const info = object(raw);
+                      const rep = object(info.reported_metrics);
+                      const mrr = rep.mrr_at_10;
+                      const hit5 = rep.known_anchor_hit_at_5;
+                      return (
+                        <tr key={engineName}>
+                          <th scope="row">{text(info.label, engineName)}</th>
+                          <td>{typeof mrr === 'number' ? mrr.toFixed(3) : 'Not recorded'}</td>
+                          <td>
+                            {typeof hit5 === 'number'
+                              ? `${(hit5 * 100).toFixed(1)}%`
+                              : 'Not recorded'}
+                          </td>
+                          <td>{number(rep.answerable_queries)}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div>
+                <p>
+                  {cacheInfo.pilot_baseline_available
+                    ? 'A frozen pilot evaluation report is available locally. Importing copies aggregate metrics read-only without modifying the frozen pilot.'
+                    : 'No frozen pilot evaluation report is present in this library.'}
+                </p>
+                {Boolean(cacheInfo.pilot_baseline_available) && (
+                  <button
+                    type="button"
+                    className="secondary"
+                    aria-disabled={busy}
+                    onClick={() =>
+                      void runAction(
+                        '/evaluation/baseline/import',
+                        {
+                          filter_status: filterStatus,
+                          filter_query_type: filterQueryType,
+                          query_id: currentQueryId,
+                        },
+                        { pendingAnnouncement: 'Importing frozen pilot baseline reference…' },
+                      )
+                    }
+                  >
+                    Import frozen pilot baseline (read-only)
+                  </button>
+                )}
               </div>
             )}
-          </div>
-        ) : (
-          <p>
-            No private evaluation report has been generated yet. Once questions are approved, run{' '}
-            <code>library eval run</code> from the terminal.
-          </p>
-        )}
-      </details>
+          </details>
+
+          <details className="eval-section" open={Boolean(latestReport)}>
+            <summary>Latest private evaluation report</summary>
+            {latestReport ? (
+              <div className="eval-report">
+                <p>
+                  Report <code>{text(latestReport.report_id)}</code> ·{' '}
+                  {number(latestReport.answerable_query_count)} answerable,{' '}
+                  {number(latestReport.no_support_query_count)} no-support · Paid requests made:{' '}
+                  {number(latestReport.paid_requests_made)}.
+                </p>
+                {strings(latestReport.warnings).length > 0 && (
+                  <ul className="notice">
+                    {strings(latestReport.warnings).map((warning, i) => (
+                      <li key={i}>{warning}</li>
+                    ))}
+                  </ul>
+                )}
+                <table className="eval-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Engine</th>
+                      <th scope="col">Evaluated</th>
+                      <th scope="col">MRR (95% CI)</th>
+                      <th scope="col">Hit@1</th>
+                      <th scope="col">Hit@5</th>
+                      <th scope="col">Hit@10</th>
+                      <th scope="col">Median latency</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {Object.entries(object(latestReport.engines)).map(([engineName, raw]) => {
+                      const eng = object(raw);
+                      const overall = object(eng.overall);
+                      const hitAt = object(overall.hit_at);
+                      const latency = object(overall.latency_ms);
+                      return (
+                        <tr key={engineName}>
+                          <th scope="row">{engineName}</th>
+                          <td>
+                            {number(overall.evaluated_queries)} /{' '}
+                            {number(overall.answerable_queries)}
+                          </td>
+                          <td>{formatMrrCi(object(overall.mrr))}</td>
+                          <td>{formatMetricCi(object(hitAt['1']))}</td>
+                          <td>{formatMetricCi(object(hitAt['5']))}</td>
+                          <td>{formatMetricCi(object(hitAt['10']))}</td>
+                          <td>
+                            {typeof latency.median === 'number'
+                              ? `${latency.median.toFixed(1)} ms`
+                              : 'n/a'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+                {records(latestReport.comparisons).length > 0 && (
+                  <div className="eval-comparisons">
+                    <h3>Paired engine comparisons</h3>
+                    <ul>
+                      {records(latestReport.comparisons).map((comp, i) => (
+                        <li key={i}>
+                          <strong>{text(comp.candidate_engine)}</strong> vs{' '}
+                          <strong>{text(comp.reference_engine)}</strong> (n=
+                          {number(comp.shared_queries)}): MRR delta{' '}
+                          {formatDeltaCi(object(comp.mrr_delta))} (wins {number(comp.mrr_wins)},
+                          losses {number(comp.mrr_losses)}, ties {number(comp.mrr_ties)})
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <p>
+                No private evaluation report has been generated yet. Once questions are approved,
+                run <code>library eval run</code> from the terminal.
+              </p>
+            )}
+          </details>
+        </>
+      )}
     </div>
   );
 }
