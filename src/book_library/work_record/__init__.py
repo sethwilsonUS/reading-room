@@ -31,6 +31,7 @@ from .models import (
     WorkRecordEntry,
     WorkRecordIntegrityError,
     entry_type_label,
+    validate_producer,
 )
 from .store import HEAD_FILENAME, LOG_FILENAME, WorkRecordStore
 
@@ -69,5 +70,6 @@ __all__ = [
     'render_markdown',
     'safe_export_filename',
     'summarize_entries',
+    'validate_producer',
     'verify_chain',
 ]

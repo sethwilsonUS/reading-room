@@ -25,7 +25,7 @@ def _read_text_file(path: Path, *, label: str) -> str:
 
 def _write_export_file(path: Path, content: str) -> int:
     resolved = path.expanduser()
-    if resolved.exists() and (resolved.is_dir() or resolved.is_symlink()):
+    if resolved.is_symlink() or resolved.is_dir():
         raise ValueError('Export --output must point to an ordinary file path, not a directory or link.')
     resolved.parent.mkdir(parents=True, exist_ok=True)
     raw = content.encode('utf-8')
@@ -128,14 +128,20 @@ def run(lib, args) -> dict[str, Any]:
         if args.details_file is not None:
             raw_details = _read_text_file(args.details_file, label='Details file')
             try:
-                details = json.loads(raw_details)
+                parsed_details = json.loads(raw_details)
             except ValueError:
                 raise ValueError('Details file must contain valid JSON.') from None
+            if not isinstance(parsed_details, dict):
+                raise ValueError('Details file must contain a JSON object.')
+            details = parsed_details
         elif args.details is not None:
             try:
-                details = json.loads(args.details)
+                parsed_details = json.loads(args.details)
             except ValueError:
                 raise ValueError('--details must be a valid JSON object.') from None
+            if not isinstance(parsed_details, dict):
+                raise ValueError('--details must be a valid JSON object.')
+            details = parsed_details
         return lib.record_work_entry(
             project_id,
             actor=actor,

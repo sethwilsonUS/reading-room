@@ -335,14 +335,16 @@ def verify_chain(
     else:
         assert raw_head_bytes is not None
         head_obj: Any = None
+        head_parsed = False
         try:
             head_obj = parse_strict_json(raw_head_bytes.decode('utf-8'))
+            head_parsed = True
         except (UnicodeDecodeError, ValueError) as exc:
             issues.append(VerificationIssue(
                 code='invalid_checkpoint',
                 message=f'Work-record head checkpoint is not valid JSON ({exc}).',
             ))
-        if isinstance(head_obj, dict):
+        if head_parsed and isinstance(head_obj, dict):
             if set(head_obj.keys()) != EXPECTED_HEAD_KEYS:
                 issues.append(VerificationIssue(
                     code='invalid_checkpoint',
@@ -423,7 +425,7 @@ def verify_chain(
                                 code='head_hash_mismatch',
                                 message='Final log entry hash does not match the head checkpoint (tail altered, removed, or inserted).',
                             ))
-        elif head_obj is not None:
+        elif head_parsed:
             issues.append(VerificationIssue(
                 code='invalid_checkpoint',
                 message='Work-record head checkpoint must be a JSON object.',

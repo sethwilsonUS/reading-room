@@ -410,4 +410,51 @@ describe('Project work record UI controls', () => {
     );
     expect(seriesView.requests[0].fields.work_record_enabled).toBe('true');
   });
+
+  it('distinguishes non-manual user_attested entries and handles duplicate tampered entry IDs', () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const page = makeProjectPage({
+      work_record: {
+        entries: [
+          {
+            seq: 1,
+            entry_id: 'wre_dup',
+            timestamp: '2026-12-01T10:00:00+00:00',
+            actor: { kind: 'user', id: 'author', name: 'Author' },
+            producer: 'reading_room',
+            category: 'author_work',
+            entry_type: 'author_note',
+            attestation: 'user_attested',
+            summary: 'Attested author note.',
+            details: {},
+            prev_hash: '0'.repeat(64),
+            content_hash: 'a'.repeat(64),
+          },
+          {
+            seq: 1,
+            entry_id: 'wre_dup',
+            timestamp: '2026-12-01T10:00:00+00:00',
+            actor: { kind: 'user', id: 'author', name: 'Author' },
+            producer: 'reading_room',
+            category: 'author_work',
+            entry_type: 'author_note',
+            attestation: 'user_attested',
+            summary: 'Attested author note.',
+            details: {},
+            prev_hash: '0'.repeat(64),
+            content_hash: 'a'.repeat(64),
+          },
+        ],
+      },
+    });
+    renderWithMockFetch(<ProjectDetailPage />, page, '/projects/project_01', () =>
+      Response.json(page),
+    );
+    expect(screen.getAllByText('Attested by author')).toHaveLength(2);
+    expect(screen.queryByText('Manual AI entry — attested by author')).not.toBeInTheDocument();
+    expect(consoleError.mock.calls.some((args) => String(args[0]).includes('same key'))).toBe(
+      false,
+    );
+    consoleError.mockRestore();
+  });
 });

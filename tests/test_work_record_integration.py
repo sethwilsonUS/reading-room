@@ -103,6 +103,14 @@ def test_default_enablement_for_courses_series_and_standalone_projects(tmp_path)
     assert reset['project']['work_record_enabled'] is True
     assert reset['project']['work_record_source'] == 'course_default'
 
+    # Invalid producer must fail before mutating projects.json (no partial state update).
+    untouched = lib.create_project(title='Untouched Standalone')
+    assert untouched['work_record_enabled'] is False
+    with pytest.raises(ValueError, match='Producer'):
+        lib.set_project_work_record(untouched['id'], enabled=True, producer='invalid producer!')
+    assert lib.project(untouched['id'])['work_record_enabled'] is False
+    assert lib.project_work_record(untouched['id'])['verification']['entry_count'] == 0
+
 
 def test_cli_work_record_lifecycle_verify_exit_codes_and_exports(tmp_path, monkeypatch, capsys):
     root = tmp_path / 'books'
@@ -208,6 +216,27 @@ def test_cli_work_record_lifecycle_verify_exit_codes_and_exports(tmp_path, monke
     assert code_md == 0
     assert md_text.index("## Process summary: Author's work") < md_text.index('## AI assistance')
 
+    # CLI refuses dangling symlinks for --output and non-object JSON for --details.
+    dangling_target = tmp_path / 'never-created.html'
+    dangling_link = tmp_path / 'dangling-export.html'
+    dangling_link.symlink_to(dangling_target)
+    with pytest.raises(ValueError, match='ordinary file path'):
+        _run_cli(root, 'work-record', 'export', project['id'], '--output', str(dangling_link))
+    assert not dangling_target.exists()
+    with pytest.raises(ValueError, match='JSON object'):
+        _run_cli(
+            root,
+            'work-record',
+            'add-entry',
+            project['id'],
+            '--type',
+            'author_note',
+            '--summary',
+            'Null details test',
+            '--details',
+            'null',
+        )
+
     # Tamper with the log on disk and confirm CLI verify exits 1 with structured JSON.
     log_path = root / '.library' / WORK_RECORDS_DIRNAME / project['id'] / LOG_FILENAME
     lines = log_path.read_text(encoding='utf-8').splitlines()
@@ -231,6 +260,30 @@ def test_web_work_record_routes_csrf_export_and_tamper_response(tmp_path):
 
     with TestClient(app, base_url='http://localhost') as client:
         headers = _csrf_headers(client)
+
+        # Reject missing/bad CSRF token and cross-origin requests with 403 on all work-record POST routes.
+        post_cases = [
+            (f'/api/ui/projects/{project["id"]}/work-record/toggle', {'enabled': 'true'}),
+            (
+                f'/api/ui/projects/{project["id"]}/work-record/manual-ai',
+                {'event_date': '2026-12-01', 'tool': 'Web Chat', 'description': 'Test.'},
+            ),
+            (f'/api/ui/projects/{project["id"]}/work-record/verify', {}),
+            (f'/api/ui/projects/{project["id"]}/work-record/export', {'format': 'html'}),
+        ]
+        for path, fields in post_cases:
+            no_csrf = client.post(
+                path,
+                headers={'Origin': 'http://localhost', 'Content-Type': 'application/json'},
+                json={'fields': fields},
+            )
+            assert no_csrf.status_code == 403, f'Missing CSRF should return 403 on {path}'
+            bad_origin = client.post(
+                path,
+                headers={**headers, 'Origin': 'https://evil.example'},
+                json={'fields': fields},
+            )
+            assert bad_origin.status_code == 403, f'Cross-origin should return 403 on {path}'
 
         # Series update enables work record by default for its projects.
         upd = client.post(

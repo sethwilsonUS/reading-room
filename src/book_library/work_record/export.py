@@ -111,7 +111,14 @@ def _format_detail_value(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
-def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str]]:
+def _detail_str(details: dict[str, Any], key: str, fallback: str = '') -> str:
+    value = details.get(key)
+    if isinstance(value, str) and value.strip():
+        return value
+    return fallback
+
+
+def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str, str]]:
     if not entry.details:
         return []
     label_map = {
@@ -126,10 +133,10 @@ def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str]]:
         'retained': 'Existing entries retained',
     }
     ordered_keys = [k for k in label_map if k in entry.details] + [k for k in sorted(entry.details) if k not in label_map]
-    pairs: list[tuple[str, str]] = []
+    pairs: list[tuple[str, str, str]] = []
     for key in ordered_keys:
         label = label_map.get(key, key.replace('_', ' ').capitalize())
-        pairs.append((label, _format_detail_value(entry.details[key])))
+        pairs.append((key, label, _format_detail_value(entry.details[key])))
     return pairs
 
 
@@ -225,7 +232,7 @@ def render_markdown(
                 f'- **Producer:** {_md_code_span(entry.producer)}',
                 f'- **Summary:** {_md_inline(entry.summary)}',
             ])
-            for label, val in _detail_pairs(entry):
+            for _, label, val in _detail_pairs(entry):
                 if '\n' in val:
                     out.append(f'- **{label}:**')
                     out.append('')
@@ -259,9 +266,9 @@ def render_markdown(
     if manual_ai_entries:
         out.extend(['### Manual AI entries (attested by author)', ''])
         for entry in manual_ai_entries:
-            tool = str(entry.details.get('tool', ''))
-            event_date = str(entry.details.get('event_date', ''))
-            description = str(entry.details.get('description', entry.summary))
+            tool = _detail_str(entry.details, 'tool')
+            event_date = _detail_str(entry.details, 'event_date')
+            description = _detail_str(entry.details, 'description', entry.summary)
             out.extend([
                 f'#### Entry {entry.seq}: {_md_inline(tool or "Manual AI entry")} ({_md_inline(event_date or entry.timestamp[:10])})',
                 '',
@@ -287,7 +294,7 @@ def render_markdown(
                 f'- **Attestation:** {ATTESTATION_LABELS[entry.attestation]}',
                 f'- **Summary:** {_md_inline(entry.summary)}',
             ])
-            for label, val in _detail_pairs(entry):
+            for _, label, val in _detail_pairs(entry):
                 if '\n' in val:
                     out.append(f'- **{label}:**')
                     out.append('')
@@ -321,7 +328,7 @@ def render_markdown(
                 f'- **Producer:** {_md_code_span(entry.producer)}',
                 f'- **Summary:** {_md_inline(entry.summary)}',
             ])
-            for label, val in _detail_pairs(entry):
+            for _, label, val in _detail_pairs(entry):
                 if '\n' in val:
                     out.append(f'- **{label}:**')
                     out.append('')
@@ -518,6 +525,20 @@ footer {
   .badge, article.entry-card, .alert-banner, .policy-box { border: 1px solid CanvasText; }
 }
 @media print {
+  :root {
+    color-scheme: light;
+    --bg: #ffffff;
+    --surface: #ffffff;
+    --ink: #000000;
+    --muted: #333333;
+    --line: #666666;
+    --accent: #000000;
+    --warn-bg: #ffffff;
+    --warn-border: #000000;
+    --warn-ink: #000000;
+    --badge-bg: #f2f2f2;
+    --focus: #000000;
+  }
   .skip-link, nav { display: none !important; }
   body { background: #ffffff; color: #000000; }
   dl.meta-list { display: block; }
@@ -531,21 +552,33 @@ footer {
 """
 
 
+class _TrustedHtml:
+    """Explicit marker for internally escaped HTML fragments so untrusted text is always escaped."""
+
+    __slots__ = ('html',)
+
+    def __init__(self, html: str):
+        self.html = html
+
+
 def _esc(value: str) -> str:
     return escape(value, quote=True)
 
 
-def _html_time(value: str) -> str:
+def _html_time(value: str) -> _TrustedHtml:
     escaped = _esc(value)
-    return f'<time datetime="{escaped}">{escaped}</time>'
+    return _TrustedHtml(f'<time datetime="{escaped}">{escaped}</time>')
 
 
-def _html_dl(pairs: list[tuple[str, str]], *, raw_html_values: set[str] | None = None) -> str:
-    raw_keys = raw_html_values or set()
+def _html_code(value: str) -> _TrustedHtml:
+    return _TrustedHtml(f'<code>{_esc(value)}</code>')
+
+
+def _html_dl(pairs: list[tuple[str, str | _TrustedHtml]]) -> str:
     rows: list[str] = ['<dl class="meta-list">']
     for label, value in pairs:
-        if label in raw_keys:
-            rendered = value
+        if isinstance(value, _TrustedHtml):
+            rendered = value.html
         elif '\n' in value:
             rendered = f'<p class="multiline">{_esc(value)}</p>'
         else:
@@ -569,8 +602,8 @@ def _render_html_entry(
     li_attr = f' id="{_esc(anchor_id)}"' if anchor_id else ''
 
     if entry.entry_type == 'manual_ai_entry':
-        tool = str(entry.details.get('tool', 'Manual AI entry'))
-        event_date = str(entry.details.get('event_date', ''))
+        tool = _detail_str(entry.details, 'tool', 'Manual AI entry')
+        event_date = _detail_str(entry.details, 'event_date')
         heading_text = f'Entry {entry.seq}: {tool}' + (f' ({event_date})' if event_date else '')
     elif entry.actor.kind == 'agent':
         heading_text = f'Entry {entry.seq}: {entry_type_label(entry.entry_type)} — {entry.actor.name}'
@@ -581,38 +614,38 @@ def _render_html_entry(
         CATEGORY_LABELS[entry.category],
         _actor_display(entry),
     ]
-    if entry.attestation == 'user_attested':
+    if entry.entry_type == 'manual_ai_entry':
         badges.append('Manual AI entry — attested by author')
+    elif entry.attestation == 'user_attested':
+        badges.append('Attested by author')
 
-    pairs: list[tuple[str, str]] = [
+    pairs: list[tuple[str, str | _TrustedHtml]] = [
         ('Sequence', f'#{entry.seq}'),
         ('Recorded (UTC)', _html_time(entry.timestamp)),
         ('Actor', _actor_display(entry)),
         ('Attestation', ATTESTATION_LABELS[entry.attestation]),
-        ('Producer', f'<code>{_esc(entry.producer)}</code>'),
+        ('Producer', _html_code(entry.producer)),
         ('Summary', entry.summary),
     ]
-    raw_keys = {'Recorded (UTC)', 'Producer'}
 
-    for label, val in _detail_pairs(entry):
-        if label == 'Date of AI use' and val:
-            pairs.append((label, _html_time(val)))
-            raw_keys.add(label)
+    for key, label, val in _detail_pairs(entry):
+        raw_val = entry.details.get(key)
+        if key == 'event_date' and isinstance(raw_val, str) and raw_val.strip():
+            pairs.append((label, _html_time(raw_val.strip())))
         else:
             pairs.append((label, val))
 
     if include_hashes:
-        pairs.append(('Entry ID', f'<code>{_esc(entry.entry_id)}</code>'))
-        pairs.append(('Previous hash', f'<code>{_esc(entry.prev_hash)}</code>'))
-        pairs.append(('Content hash', f'<code>{_esc(entry.content_hash)}</code>'))
-        raw_keys.update({'Entry ID', 'Previous hash', 'Content hash'})
+        pairs.append(('Entry ID', _html_code(entry.entry_id)))
+        pairs.append(('Previous hash', _html_code(entry.prev_hash)))
+        pairs.append(('Content hash', _html_code(entry.content_hash)))
 
     badge_html = ''.join(f'<span class="badge">{_esc(b)}</span>' for b in badges)
     return (
         f'<li{li_attr}><article class="entry-card"{article_attr}>'
         f'<{tag}{heading_attr}>{_esc(heading_text)}</{tag}>'
         f'<div class="badge-row">{badge_html}</div>'
-        f'{_html_dl(pairs, raw_html_values=raw_keys)}'
+        f'{_html_dl(pairs)}'
         '</article></li>'
     )
 
@@ -633,16 +666,15 @@ def render_html(
     manual_ai_entries = [e for e in ai_entries if e.entry_type == 'manual_ai_entry']
     agent_entries = [e for e in ai_entries if e.entry_type != 'manual_ai_entry']
 
-    header_pairs: list[tuple[str, str]] = [
-        ('Project ID', f'<code>{_esc(ctx.project_id)}</code>'),
+    header_pairs: list[tuple[str, str | _TrustedHtml]] = [
+        ('Project ID', _html_code(ctx.project_id)),
     ]
-    header_raw = {'Project ID', 'Head SHA-256 hash', 'Exported (UTC)'}
     if ctx.parent_label.strip():
         header_pairs.append(('Scope', ctx.parent_label.strip()))
     header_pairs.extend([
         ('Integrity status', _verification_label(verification)),
         ('Recorded entries', str(stats['total_entries'])),
-        ('Head SHA-256 hash', f'<code>{_esc(verification.head_hash)}</code>'),
+        ('Head SHA-256 hash', _html_code(verification.head_hash)),
         ('Exported (UTC)', _html_time(generated_at)),
     ])
 
@@ -666,18 +698,17 @@ def render_html(
         )
 
     # Section 1: Author's work summary (FIRST).
-    author_meta: list[tuple[str, str]] = [
+    author_meta: list[tuple[str, str | _TrustedHtml]] = [
         ('Author-attributed entries', str(stats['author_work_count'])),
     ]
-    author_raw: set[str] = set()
     if stats['author_first_date']:
         if stats['author_first_date'] == stats['author_last_date']:
             author_meta.append(('Recorded author activity date', _html_time(stats['author_first_date'])))
-            author_raw.add('Recorded author activity date')
         else:
-            span = f'{_html_time(stats["author_first_date"])} to {_html_time(stats["author_last_date"])}'
+            span = _TrustedHtml(
+                f'{_html_time(stats["author_first_date"]).html} to {_html_time(stats["author_last_date"]).html}'
+            )
             author_meta.append(('Recorded author activity span', span))
-            author_raw.add('Recorded author activity span')
     if stats['author_type_counts']:
         breakdown = ', '.join(f'{entry_type_label(k)} ({v})' for k, v in stats['author_type_counts'].items())
         author_meta.append(('Activity breakdown', breakdown))
@@ -691,7 +722,7 @@ def render_html(
         author_items_html = '<p class="muted">No author-work entries have been recorded in this chain yet.</p>'
 
     # Section 2: AI assistance (SECOND).
-    ai_meta: list[tuple[str, str]] = [
+    ai_meta: list[tuple[str, str | _TrustedHtml]] = [
         ('Total AI-assistance entries', str(stats['ai_assistance_count'])),
         ('Manual AI entries (attested by author)', str(stats['manual_ai_count'])),
         ('Recorded agent actions', str(stats['agent_action_count'])),
@@ -737,11 +768,11 @@ def render_html(
         timeline_html = '<p class="muted">No entries have been recorded in this chain yet.</p>'
 
     # Section 4: Integrity and verification (FOURTH).
-    verify_pairs: list[tuple[str, str]] = [
+    verify_pairs: list[tuple[str, str | _TrustedHtml]] = [
         ('Status', _verification_label(verification)),
         ('Entry count', str(verification.entry_count)),
         ('Head sequence', f'#{verification.head_seq}'),
-        ('Head SHA-256 hash', f'<code>{_esc(verification.head_hash)}</code>'),
+        ('Head SHA-256 hash', _html_code(verification.head_hash)),
         ('Chain method', 'Append-only SHA-256 hash chain over canonical JSON with head checkpoint verification.'),
     ]
     issues_html = ''
@@ -773,7 +804,7 @@ def render_html(
 <a class="skip-link" href="#main-content">Skip to main content</a>
 <header>
 <h1>Project work record: {_esc(title)}</h1>
-{_html_dl(header_pairs, raw_html_values=header_raw)}
+{_html_dl(header_pairs)}
 {alert_html}
 {policy_html}
 </header>
@@ -789,7 +820,7 @@ def render_html(
 <section id="authors-work" aria-labelledby="authors-work-heading">
 <h2 id="authors-work-heading">Process summary: Author’s work</h2>
 <p class="scope-note">This section summarizes recorded process steps attributed to the author before listing AI assistance. A work record evidences recorded process steps rather than complete authorship or the origin of ideas.</p>
-{_html_dl(author_meta, raw_html_values=author_raw)}
+{_html_dl(author_meta)}
 {author_items_html}
 </section>
 <section id="ai-assistance" aria-labelledby="ai-assistance-heading">
@@ -805,7 +836,7 @@ def render_html(
 </section>
 <section id="chain-verification" aria-labelledby="chain-verification-heading">
 <h2 id="chain-verification-heading">Integrity and verification</h2>
-{_html_dl(verify_pairs, raw_html_values={'Head SHA-256 hash'})}
+{_html_dl(verify_pairs)}
 {issues_html}
 </section>
 </main>

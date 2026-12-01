@@ -385,17 +385,20 @@ export function WorkRecordSection({
               const timestamp = text(entry.timestamp);
               const contentHash = text(entry.content_hash);
               const isManual = text(entry.entry_type) === 'manual_ai_entry';
+              const eventDate = text(details.event_date);
               return (
-                <li key={text(entry.entry_id, String(idx))}>
+                <li key={`${text(entry.entry_id, 'entry')}-${idx}`}>
                   <article className="project-card work-record-entry">
                     <div className="project-card-header">
                       <h4>{entryHeading(entry)}</h4>
                       <span className="status-badge">
                         {CATEGORY_LABELS[category] ?? humanize(category)}
                       </span>
-                      {attestation === 'user_attested' && (
+                      {isManual ? (
                         <span className="status-badge">Manual AI entry — attested by author</span>
-                      )}
+                      ) : attestation === 'user_attested' ? (
+                        <span className="status-badge">Attested by author</span>
+                      ) : null}
                     </div>
                     <dl className="work-record-entry-meta">
                       <div>
@@ -424,14 +427,14 @@ export function WorkRecordSection({
                       </div>
                       {isManual ? (
                         <>
-                          <div>
-                            <dt>Date of AI use</dt>
-                            <dd>
-                              <time dateTime={text(details.event_date)}>
-                                {text(details.event_date)}
-                              </time>
-                            </dd>
-                          </div>
+                          {eventDate && (
+                            <div>
+                              <dt>Date of AI use</dt>
+                              <dd>
+                                <time dateTime={eventDate}>{eventDate}</time>
+                              </dd>
+                            </div>
+                          )}
                           <div>
                             <dt>AI tool or platform</dt>
                             <dd>{text(details.tool)}</dd>

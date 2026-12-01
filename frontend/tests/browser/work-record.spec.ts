@@ -60,8 +60,8 @@ test('project work record defaults, manual AI entry, verification, exports, and 
   );
   await expect(verifyBtn).toBeFocused();
 
-  // 4. Accessibility checks on Project detail page in both light and dark themes.
-  for (const theme of ['light', 'dark'] as const) {
+  // 4. Accessibility checks on Project detail page across all three themes.
+  for (const theme of ['paper', 'dark', 'high-contrast'] as const) {
     await page.getByLabel('Appearance').selectOption(theme);
     const axe = await new AxeBuilder({ page })
       .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
@@ -181,7 +181,7 @@ test('project work record defaults, manual AI entry, verification, exports, and 
   expect(outlineCheck).toEqual({ h1Count: 1, skipped: false, orderOk: true });
 
   for (const scheme of ['light', 'dark'] as const) {
-    await exportPage.emulateMedia({ colorScheme: scheme });
+    await exportPage.emulateMedia({ colorScheme: scheme, media: 'screen' });
     const exportAxe = await new AxeBuilder({ page: exportPage })
       .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
       .analyze();
@@ -190,6 +190,16 @@ test('project work record defaults, manual AI entry, verification, exports, and 
       `exported-html-${scheme}`,
     ).toEqual([]);
   }
+  // Dark-mode print resets custom properties to high-contrast light print tokens.
+  await exportPage.emulateMedia({ colorScheme: 'dark', media: 'print' });
+  const exportDarkPrintAxe = await new AxeBuilder({ page: exportPage })
+    .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+    .analyze();
+  expect(
+    exportDarkPrintAxe.violations.map((v) => `${v.id}: ${v.description}`),
+    'exported-html-dark-print',
+  ).toEqual([]);
+  await exportPage.emulateMedia({ colorScheme: 'light', media: 'screen' });
   await exportPage.setViewportSize({ width: 320, height: 800 });
   await exportPage.evaluate(() => {
     document.documentElement.style.fontSize = '200%';

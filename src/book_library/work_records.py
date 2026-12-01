@@ -14,6 +14,7 @@ from .work_record import (
     ExportContext,
     WorkRecordIntegrityError,
     WorkRecordStore,
+    validate_producer,
 )
 
 WORK_RECORDS_DIRNAME = 'work-records'
@@ -59,6 +60,7 @@ def initialize_project_work_record(
     producer: str = 'reading_room',
 ) -> dict[str, Any] | None:
     """Record the opening governance entry when a new project starts with work recording on."""
+    cleaned_producer = validate_producer(producer)
     if not project.get('work_record_enabled'):
         return None
     store = work_record_store(lib)
@@ -67,7 +69,7 @@ def initialize_project_work_record(
         actor=Actor.user(),
         entry_type='work_record_enabled',
         category='record_event',
-        producer=producer,
+        producer=cleaned_producer,
         summary='Enabled Project work record.',
         details={
             'enabled': True,
@@ -87,6 +89,7 @@ def set_project_work_record(
     """Enable, pause, or reset a project's work record without ever deleting entries."""
     if enabled is not None and not isinstance(enabled, bool):
         raise ValueError('Project work record setting must be true, false, or null (default).')
+    cleaned_producer = validate_producer(producer)
     before = get_project(lib, project_id)
     if before.get('archived'):
         raise ValueError('Restore this archived project before changing its Project work record setting.')
@@ -109,7 +112,7 @@ def set_project_work_record(
             actor=Actor.user(),
             entry_type='work_record_enabled',
             category='record_event',
-            producer=producer,
+            producer=cleaned_producer,
             summary='Enabled Project work record.',
             details={
                 'enabled': True,
@@ -122,7 +125,7 @@ def set_project_work_record(
             actor=Actor.user(),
             entry_type='work_record_disabled',
             category='record_event',
-            producer=producer,
+            producer=cleaned_producer,
             summary='Paused Project work record. Existing entries remain intact.',
             details={
                 'enabled': False,

@@ -372,6 +372,100 @@ def test_tamper_detection_checkpoint_tampered_or_missing_and_malformed_log(tmp_p
     assert any(i.code == 'invalid_encoding' for i in res_utf8.issues)
 
 
+@pytest.mark.parametrize('raw_head', ['null', '[]', '123', '"bad"', 'true'])
+def test_tamper_detection_null_and_non_object_checkpoint_blocks_truncation_bypass(tmp_path, raw_head):
+    """head.json containing JSON null or any non-object must fail verify and block append."""
+    store = WorkRecordStore(tmp_path / 'records')
+    _seed_three_entries(store)
+    rec_dir = tmp_path / 'records' / 'rec_chain'
+    log_path = rec_dir / LOG_FILENAME
+    head_path = rec_dir / HEAD_FILENAME
+
+    # Standalone non-object head.json is caught.
+    head_path.write_text(raw_head, encoding='utf-8')
+    res = store.verify('rec_chain')
+    assert res.valid is False
+    assert res.status == 'tampered'
+    assert any(i.code == 'invalid_checkpoint' for i in res.issues)
+
+    # Even combined with tail truncation (removing entry 3), verify fails and append refuses to overwrite.
+    lines = log_path.read_text(encoding='utf-8').splitlines()
+    log_path.write_text('\n'.join(lines[:2]) + '\n', encoding='utf-8')
+    res_trunc = store.verify('rec_chain')
+    assert res_trunc.valid is False
+    assert any(i.code == 'invalid_checkpoint' for i in res_trunc.issues)
+    with pytest.raises(WorkRecordIntegrityError):
+        store.append('rec_chain', actor=Actor.user(), entry_type='author_note', summary='Should fail.')
+    assert head_path.read_text(encoding='utf-8') == raw_head
+
+
+def test_export_escapes_colliding_detail_keys_and_guards_non_string_manual_fields(tmp_path):
+    """Untrusted details keys matching HTML metadata labels must never bypass escaping."""
+    store = WorkRecordStore(tmp_path / 'records')
+    store.append(
+        'rec_collide',
+        actor=Actor.agent('External Tool'),
+        entry_type='agent_action',
+        category='ai_assistance',
+        summary='Ran external check.',
+        details={
+            'producer': '<script>window.xss1=true;</script>',
+            'Producer': '<script>window.xss2=true;</script>',
+            'content_hash': '<script>window.xss3=true;</script>',
+            'Content hash': '<img src=x onerror=alert(1)>',
+            'previous_hash': '<img src=x onerror=alert(2)>',
+            'Previous hash': '<svg onload=alert(3)>',
+            'entry_id': '<script>window.xss4=true;</script>',
+            'Recorded (UTC)': '<script>window.xss5=true;</script>',
+            'Date of AI use': '<script>window.xss6=true;</script>',
+        },
+        timestamp='2026-12-01T10:00:00+00:00',
+    )
+    # Non-manual entry with user_attested must NOT be badged as "Manual AI entry".
+    store.append(
+        'rec_collide',
+        actor=Actor.user('J. Author'),
+        entry_type='author_note',
+        category='author_work',
+        attestation='user_attested',
+        summary='Confirmed archival notes by hand.',
+        timestamp='2026-12-01T10:30:00+00:00',
+    )
+    # Manual AI entry constructed via append with None values in details must never emit literal "None".
+    store.append(
+        'rec_collide',
+        actor=Actor.user('J. Author'),
+        entry_type='manual_ai_entry',
+        category='ai_assistance',
+        attestation='user_attested',
+        summary='Fallback manual summary.',
+        details={'tool': None, 'event_date': None, 'description': None},
+        timestamp='2026-12-01T11:00:00+00:00',
+    )
+
+    html_doc = store.export_html('rec_collide')
+    md_doc = store.export_markdown('rec_collide')
+
+    assert '<script>' not in html_doc
+    assert '<img ' not in html_doc
+    assert '<svg ' not in html_doc
+    assert '&lt;script&gt;window.xss1=true;&lt;/script&gt;' in html_doc
+    assert '&lt;img src=x onerror=alert(2)&gt;' in html_doc
+    assert 'datetime="None"' not in html_doc
+    assert 'Entry 3: None' not in html_doc
+    assert 'Entry 3: None' not in md_doc
+    assert 'Fallback manual summary.' in md_doc
+
+    # Non-manual user_attested entry gets "Attested by author", while manual_ai_entry gets "Manual AI entry — attested by author".
+    assert '<span class="badge">Attested by author</span>' in html_doc
+    assert '<span class="badge">Manual AI entry — attested by author</span>' in html_doc
+
+    # Print styles reset dark-mode custom properties so dark-mode printing stays high-contrast.
+    assert 'color-scheme: light;' in html_doc
+    assert '--warn-ink: #000000;' in html_doc
+    assert '--muted: #333333;' in html_doc
+
+
 def test_manual_ai_validation_and_boundary_guards(tmp_path):
     store = WorkRecordStore(tmp_path / 'records')
     with pytest.raises(ValueError, match='YYYY-MM-DD'):
