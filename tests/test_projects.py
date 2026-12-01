@@ -215,6 +215,69 @@ def test_validation_and_corrupt_store_guards(tmp_path):
     with pytest.raises(ValueError, match='valid reading objects'):
         lib.list_courses()
 
+    (lib.state / STORE_FILENAME).write_text(
+        json.dumps({
+            'projects': {
+                'project_bad_parent': {
+                    'id': 'project_bad_parent',
+                    'title': 'Corrupt Parent',
+                    'course_id': ['bad'],
+                },
+            },
+        }),
+        encoding='utf-8',
+    )
+    with pytest.raises(ValueError, match='must be text'):
+        lib.list_projects()
+
+    (lib.state / STORE_FILENAME).write_text(
+        json.dumps({
+            'projects': {
+                'project_dual_parent': {
+                    'id': 'project_dual_parent',
+                    'title': 'Dual Parent',
+                    'course_id': 'course_1',
+                    'series_id': 'series_1',
+                },
+            },
+        }),
+        encoding='utf-8',
+    )
+    with pytest.raises(ValueError, match='both a course and a series'):
+        lib.list_projects()
+
+    (lib.state / STORE_FILENAME).write_text(
+        json.dumps({
+            'courses': {
+                'course_bad_opt': {
+                    'id': 'course_bad_opt',
+                    'term': 'Spring 2027',
+                    'title': 'Bad Optional Field',
+                    'ai_policy': 123,
+                },
+            },
+        }),
+        encoding='utf-8',
+    )
+    with pytest.raises(ValueError, match='must be text'):
+        lib.list_courses()
+
+    (lib.state / STORE_FILENAME).write_text(
+        json.dumps({
+            'courses': {
+                'course_bad_reading_req': {
+                    'id': 'course_bad_reading_req',
+                    'term': 'Spring 2027',
+                    'title': 'Bad Requirement',
+                    'reading_list': [{'id': 'reading_1', 'title': 'Book', 'author': ['not-str']}],
+                },
+            },
+        }),
+        encoding='utf-8',
+    )
+    with pytest.raises(ValueError, match='must be text'):
+        lib.list_courses()
+
 
 def test_usage_events_link_project_identity_and_keep_legacy_labels_readable(tmp_path):
     lib, work_id, units = unit_book(tmp_path)
@@ -224,7 +287,7 @@ def test_usage_events_link_project_identity_and_keep_legacy_labels_readable(tmp_
     start = block['text'].index('naïve')
     saved_selection = create_selection(lib, unit_id, [{'block_id': block['id'], 'start': start, 'end': start + 10}])
 
-    # Seed a legacy free-text event directly in usage.jsonl (pre-Ticket-08 format).
+    # Seed a legacy free-text event directly in usage.jsonl (legacy free-text format).
     append_jsonl(lib.state / 'usage.jsonl', {
         'id': 'use_legacy_001',
         'kind': 'used',

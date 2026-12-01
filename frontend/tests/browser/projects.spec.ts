@@ -103,12 +103,15 @@ test('courses, series, projects lifecycle, reading list, project-linked usage, a
   await expect(page.getByRole('heading', { name: 'Midterm Essay', level: 1 })).toBeVisible();
   await expect(page.locator('main')).toContainText('No generative drafting.');
 
-  // Rename Project on its detail page and verify History updates live.
+  // Rename Project on its detail page and verify focus stays on the save button and History updates live.
   await page.getByLabel('Project title', { exact: true }).fill('Final Ethics Essay');
-  await page.getByRole('button', { name: 'Save project details', exact: true }).click();
+  const saveProjectButton = page.getByRole('button', { name: 'Save project details', exact: true });
+  await saveProjectButton.focus();
+  await saveProjectButton.click();
   await expect(page.getByRole('status').first()).toContainText(
     'Saved project “Final Ethics Essay”.',
   );
+  await expect(saveProjectButton).toBeFocused();
   await page.getByRole('link', { name: 'History', exact: true }).click();
   await expect(page.locator('main')).toContainText('Final Ethics Essay');
 
@@ -119,8 +122,18 @@ test('courses, series, projects lifecycle, reading list, project-linked usage, a
   await expect(page.getByRole('link', { name: 'Sunday Study', exact: true })).toHaveCount(0);
   await page.getByRole('link', { name: 'Show archived items', exact: true }).click();
   await expect(page.getByRole('link', { name: 'Sunday Study', exact: true })).toBeVisible();
-  await page.getByRole('button', { name: 'Restore Sunday Study', exact: true }).click();
+  const restoreButton = page.getByRole('button', { name: 'Restore Sunday Study', exact: true });
+  await restoreButton.click();
   await expect(page.getByRole('status').first()).toContainText('Restored series “Sunday Study”.');
+  await expect(
+    page.getByRole('button', { name: 'Archive Sunday Study', exact: true }),
+  ).toBeFocused();
+
+  // Print hides interactive create/action controls while keeping project cards visible.
+  await page.emulateMedia({ media: 'print' });
+  await expect(page.getByRole('button', { name: 'Create a course', exact: true })).toBeHidden();
+  await expect(page.locator('.project-card').first()).toBeVisible();
+  await page.emulateMedia({ media: 'screen' });
 
   // Reflow check at narrow viewport + 200% text size, plus dark-mode axe check on /projects.
   await page.setViewportSize({ width: 320, height: 800 });

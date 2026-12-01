@@ -230,7 +230,6 @@ function ResearchForm({
   projects: DataRecord[];
   saved?: boolean;
 }) {
-  const location = useLocation();
   const [saveTick, setSaveTick] = useState(0);
   const [announcedSaved, setAnnouncedSaved] = useState(false);
   useEffect(() => {
@@ -241,7 +240,7 @@ function ResearchForm({
     setAnnouncedSaved(false);
     const frame = requestAnimationFrame(() => setAnnouncedSaved(true));
     return () => cancelAnimationFrame(frame);
-  }, [saved, saveTick, location.key]);
+  }, [saved, saveTick]);
   return (
     <section className="research-record" id="research-record" aria-labelledby="record-heading">
       <h2 id="record-heading">Keep a research note</h2>

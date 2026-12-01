@@ -120,6 +120,16 @@ def _store_path(lib):
     return lib.state / STORE_FILENAME
 
 
+def _validate_optional_str(record: dict[str, Any], field: str, label: str, *, allow_none: bool = False) -> None:
+    if field not in record:
+        return
+    value = record[field]
+    if allow_none and value is None:
+        return
+    if not isinstance(value, str):
+        raise ValueError(f'{label} field {field!r} in private projects store must be text.')
+
+
 def _validate_mapping(container: Any, key: str) -> dict[str, dict[str, Any]]:
     section = container.get(key)
     if section is None:
@@ -132,8 +142,24 @@ def _validate_mapping(container: Any, key: str) -> dict[str, dict[str, Any]]:
             raise ValueError(f'Private projects store section {key!r} contains an invalid record.')
         if record.get('id') != item_id or not isinstance(record.get('title'), str):
             raise ValueError(f'Private projects store section {key!r} record {item_id!r} is missing required fields.')
-        if key == 'courses' and not isinstance(record.get('term'), str):
-            raise ValueError(f'Course {item_id!r} in private projects store is missing a valid term.')
+        if 'archived' in record and not isinstance(record['archived'], bool):
+            raise ValueError(f'Private projects store record {item_id!r} has a non-boolean archived flag.')
+        _validate_optional_str(record, 'archived_at', f'Record {item_id!r}', allow_none=True)
+        _validate_optional_str(record, 'created_at', f'Record {item_id!r}', allow_none=True)
+        _validate_optional_str(record, 'updated_at', f'Record {item_id!r}', allow_none=True)
+        if key == 'courses':
+            if not isinstance(record.get('term'), str):
+                raise ValueError(f'Course {item_id!r} in private projects store is missing a valid term.')
+            _validate_optional_str(record, 'ai_policy', f'Course {item_id!r}')
+        elif key == 'series':
+            _validate_optional_str(record, 'description', f'Series {item_id!r}')
+        elif key == 'projects':
+            _validate_optional_str(record, 'description', f'Project {item_id!r}')
+            _validate_optional_str(record, 'ai_policy', f'Project {item_id!r}')
+            _validate_optional_str(record, 'course_id', f'Project {item_id!r}', allow_none=True)
+            _validate_optional_str(record, 'series_id', f'Project {item_id!r}', allow_none=True)
+            if record.get('course_id') and record.get('series_id'):
+                raise ValueError(f'Project {item_id!r} in private projects store cannot reference both a course and a series.')
         result[item_id] = copy.deepcopy(record)
     return result
 
@@ -148,13 +174,20 @@ def load_store(lib) -> dict[str, Any]:
     courses = _validate_mapping(raw, 'courses')
     for course in courses.values():
         readings = course.get('reading_list', [])
-        if not isinstance(readings, list) or any(
-            not isinstance(entry, dict)
-            or not isinstance(entry.get('id'), str)
-            or not isinstance(entry.get('title'), str)
-            for entry in readings
-        ):
+        if not isinstance(readings, list):
             raise ValueError('Course reading_list in private projects store must contain valid reading objects.')
+        for entry in readings:
+            if (
+                not isinstance(entry, dict)
+                or not isinstance(entry.get('id'), str)
+                or not isinstance(entry.get('title'), str)
+            ):
+                raise ValueError('Course reading_list in private projects store must contain valid reading objects.')
+            for field in ('author', 'edition', 'isbn'):
+                _validate_optional_str(entry, field, f"Reading {entry['id']!r}")
+            if 'requirement' in entry:
+                if not isinstance(entry['requirement'], str) or entry['requirement'] not in REQUIREMENT_LEVELS:
+                    raise ValueError(f"Reading {entry['id']!r} in private projects store has an invalid requirement.")
     return {
         'schema_version': raw.get('schema_version', SCHEMA_VERSION),
         'courses': courses,

@@ -10,15 +10,7 @@ import {
   type JsonObject,
   type UiPage,
 } from '../api';
-import {
-  DefinitionList,
-  PageLoading,
-  humanize,
-  number,
-  object,
-  records,
-  text,
-} from './AdminShared';
+import { DefinitionList, humanize, number, object, records, text } from './AdminShared';
 
 function LiveRegions({ status, error }: { status: string; error: string }) {
   return (
@@ -29,6 +21,33 @@ function LiveRegions({ status, error }: { status: string; error: string }) {
       <div className="live-region" role="alert" aria-live="assertive" aria-atomic="true">
         {error ? <p className="notice review-error">{error}</p> : null}
       </div>
+    </div>
+  );
+}
+
+function ProjectsLoading({
+  query,
+  status,
+  error,
+}: {
+  query: ReturnType<typeof usePage>;
+  status: string;
+  error: string;
+}) {
+  const failed = Boolean(query.error && !query.data);
+  const loadStatus = query.isPending ? 'Opening the Reading Room…' : status;
+  const loadError = failed ? (query.error?.message ?? error) : error;
+  return (
+    <div className="projects-page">
+      {failed ? <h1>We couldn’t open that.</h1> : null}
+      <LiveRegions status={loadStatus} error={loadError} />
+      {failed ? (
+        <p>
+          <button type="button" onClick={() => void query.refetch()}>
+            Try again
+          </button>
+        </p>
+      ) : null}
     </div>
   );
 }
@@ -212,6 +231,7 @@ function InlineRename({
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (busy) return;
     const ok = await onSubmitRename(
       actionPath,
       { title: value, return_to: 'index', show_archived: String(showArchived) },
@@ -229,8 +249,9 @@ function InlineRename({
         className="secondary"
         aria-expanded={open}
         aria-controls={`rename-${entityKind}-${id}`}
-        disabled={busy}
+        aria-disabled={busy}
         onClick={() => {
+          if (busy) return;
           const next = !open;
           setValue(currentTitle);
           setOpen(next);
@@ -257,14 +278,15 @@ function InlineRename({
             onChange={(event) => setValue(event.target.value)}
           />
           <div className="inline-actions">
-            <button type="submit" disabled={busy}>
+            <button type="submit" aria-disabled={busy}>
               {busy ? 'Saving…' : 'Save name'}
             </button>
             <button
               type="button"
               className="secondary"
-              disabled={busy}
+              aria-disabled={busy}
               onClick={() => {
+                if (busy) return;
                 setOpen(false);
                 setValue(currentTitle);
                 scheduleFocus(() => buttonRef.current);
@@ -302,12 +324,7 @@ export function ProjectsIndexPage() {
   const projectsHeadingRef = useRef<HTMLHeadingElement>(null);
 
   if (!s.page) {
-    return (
-      <>
-        <LiveRegions status={s.statusMessage} error={s.errorMessage} />
-        <PageLoading query={s.query} />
-      </>
-    );
+    return <ProjectsLoading query={s.query} status={s.statusMessage} error={s.errorMessage} />;
   }
 
   const courses = records(s.data.courses);
@@ -316,6 +333,12 @@ export function ProjectsIndexPage() {
   const activeCourses = records(s.data.active_courses);
   const activeSeries = records(s.data.active_series);
   const showArchived = s.data.show_archived === true;
+  const validParents = new Set<string>([
+    'standalone',
+    ...activeCourses.map((course) => `course:${text(course.id)}`),
+    ...activeSeries.map((item) => `series:${text(item.id)}`),
+  ]);
+  const effectiveProjectParent = validParents.has(projectParent) ? projectParent : 'standalone';
 
   async function handleInlineRename(
     path: string,
@@ -442,7 +465,7 @@ export function ProjectsIndexPage() {
               readings after creating the Course.
             </p>
             <div className="form-actions">
-              <button type="submit" disabled={s.busy}>
+              <button type="submit" aria-disabled={s.busy}>
                 {s.busy ? 'Creating…' : 'Create course'}
               </button>
             </div>
@@ -485,7 +508,7 @@ export function ProjectsIndexPage() {
                       <button
                         type="button"
                         className="secondary"
-                        disabled={s.busy}
+                        aria-disabled={s.busy}
                         onClick={() =>
                           void s.runAction(
                             `/courses/${encodeURIComponent(id)}/${archived ? 'unarchive' : 'archive'}`,
@@ -578,7 +601,7 @@ export function ProjectsIndexPage() {
               onChange={(event) => setSeriesDescription(event.target.value)}
             />
             <div className="form-actions">
-              <button type="submit" disabled={s.busy}>
+              <button type="submit" aria-disabled={s.busy}>
                 {s.busy ? 'Creating…' : 'Create series'}
               </button>
             </div>
@@ -618,7 +641,7 @@ export function ProjectsIndexPage() {
                       <button
                         type="button"
                         className="secondary"
-                        disabled={s.busy}
+                        aria-disabled={s.busy}
                         onClick={() =>
                           void s.runAction(
                             `/series/${encodeURIComponent(id)}/${archived ? 'unarchive' : 'archive'}`,
@@ -674,7 +697,7 @@ export function ProjectsIndexPage() {
                 '/projects',
                 {
                   title: projectTitle,
-                  parent: projectParent,
+                  parent: effectiveProjectParent,
                   description: projectDescription,
                   ai_policy: projectPolicy,
                   show_archived: String(showArchived),
@@ -710,7 +733,7 @@ export function ProjectsIndexPage() {
                 <select
                   id="new-project-parent"
                   name="parent"
-                  value={projectParent}
+                  value={effectiveProjectParent}
                   onChange={(event) => setProjectParent(event.target.value)}
                 >
                   <option value="standalone">Standalone project</option>
@@ -758,7 +781,7 @@ export function ProjectsIndexPage() {
               onChange={(event) => setProjectPolicy(event.target.value)}
             />
             <div className="form-actions">
-              <button type="submit" disabled={s.busy}>
+              <button type="submit" aria-disabled={s.busy}>
                 {s.busy ? 'Creating…' : 'Create project'}
               </button>
             </div>
@@ -798,7 +821,7 @@ export function ProjectsIndexPage() {
                       <button
                         type="button"
                         className="secondary"
-                        disabled={s.busy}
+                        aria-disabled={s.busy}
                         onClick={() =>
                           void s.runAction(
                             `/projects/${encodeURIComponent(id)}/${archived ? 'unarchive' : 'archive'}`,
@@ -905,8 +928,9 @@ function ReadingEntryRow({
           className="secondary"
           aria-expanded={editing}
           aria-controls={`edit-reading-${courseId}-${readingId}`}
-          disabled={busy}
+          aria-disabled={busy}
           onClick={() => {
+            if (busy) return;
             const next = !editing;
             setEditing(next);
             if (next) scheduleFocus(() => titleInputRef.current);
@@ -917,8 +941,11 @@ function ReadingEntryRow({
         <button
           type="button"
           className="secondary"
-          disabled={busy}
-          onClick={() => onRemove(readingId)}
+          aria-disabled={busy}
+          onClick={() => {
+            if (busy) return;
+            onRemove(readingId);
+          }}
         >
           Remove {title}
         </button>
@@ -930,6 +957,7 @@ function ReadingEntryRow({
           className="inline-edit-form"
           onSubmit={(event) => {
             event.preventDefault();
+            if (busy) return;
             void onSave(
               readingId,
               {
@@ -1003,14 +1031,15 @@ function ReadingEntryRow({
             </div>
           </div>
           <div className="inline-actions">
-            <button type="submit" disabled={busy}>
+            <button type="submit" aria-disabled={busy}>
               {busy ? 'Saving…' : 'Save reading'}
             </button>
             <button
               type="button"
               className="secondary"
-              disabled={busy}
+              aria-disabled={busy}
               onClick={() => {
+                if (busy) return;
                 setEditing(false);
                 scheduleFocus(() => editButtonRef.current);
               }}
@@ -1124,13 +1153,13 @@ function CourseDetailContent({
             broaden, what a source’s AI processing permission allows.
           </p>
           <div className="form-actions">
-            <button type="submit" disabled={s.busy}>
+            <button type="submit" aria-disabled={s.busy}>
               {s.busy ? 'Saving…' : 'Save course details'}
             </button>
             <button
               type="button"
               className="secondary"
-              disabled={s.busy}
+              aria-disabled={s.busy}
               onClick={() =>
                 void s.runAction(
                   `/courses/${encodeURIComponent(courseId)}/${archived ? 'unarchive' : 'archive'}`,
@@ -1271,7 +1300,7 @@ function CourseDetailContent({
             </div>
           </div>
           <div className="form-actions">
-            <button type="submit" disabled={s.busy}>
+            <button type="submit" aria-disabled={s.busy}>
               {s.busy ? 'Adding…' : 'Add to reading list'}
             </button>
           </div>
@@ -1343,7 +1372,7 @@ function CourseDetailContent({
               onChange={(event) => setNewProjectDescription(event.target.value)}
             />
             <div className="form-actions">
-              <button type="submit" disabled={s.busy}>
+              <button type="submit" aria-disabled={s.busy}>
                 {s.busy ? 'Creating…' : 'Create project'}
               </button>
             </div>
@@ -1357,12 +1386,7 @@ function CourseDetailContent({
 export function CourseDetailPage() {
   const s = useProjectsPage();
   if (!s.page) {
-    return (
-      <>
-        <LiveRegions status={s.statusMessage} error={s.errorMessage} />
-        <PageLoading query={s.query} />
-      </>
-    );
+    return <ProjectsLoading query={s.query} status={s.statusMessage} error={s.errorMessage} />;
   }
   const course = object(s.data.course);
   return (
@@ -1444,13 +1468,13 @@ function SeriesDetailContent({
             onChange={(event) => setDescription(event.target.value)}
           />
           <div className="form-actions">
-            <button type="submit" disabled={s.busy}>
+            <button type="submit" aria-disabled={s.busy}>
               {s.busy ? 'Saving…' : 'Save series details'}
             </button>
             <button
               type="button"
               className="secondary"
-              disabled={s.busy}
+              aria-disabled={s.busy}
               onClick={() =>
                 void s.runAction(
                   `/series/${encodeURIComponent(seriesId)}/${archived ? 'unarchive' : 'archive'}`,
@@ -1529,7 +1553,7 @@ function SeriesDetailContent({
               onChange={(event) => setNewProjectDescription(event.target.value)}
             />
             <div className="form-actions">
-              <button type="submit" disabled={s.busy}>
+              <button type="submit" aria-disabled={s.busy}>
                 {s.busy ? 'Creating…' : 'Create project'}
               </button>
             </div>
@@ -1543,12 +1567,7 @@ function SeriesDetailContent({
 export function SeriesDetailPage() {
   const s = useProjectsPage();
   if (!s.page) {
-    return (
-      <>
-        <LiveRegions status={s.statusMessage} error={s.errorMessage} />
-        <PageLoading query={s.query} />
-      </>
-    );
+    return <ProjectsLoading query={s.query} status={s.statusMessage} error={s.errorMessage} />;
   }
   const series = object(s.data.series);
   return (
@@ -1689,13 +1708,13 @@ function ProjectDetailContent({
             onChange={(event) => setAiPolicy(event.target.value)}
           />
           <div className="form-actions">
-            <button type="submit" disabled={s.busy}>
+            <button type="submit" aria-disabled={s.busy}>
               {s.busy ? 'Saving…' : 'Save project details'}
             </button>
             <button
               type="button"
               className="secondary"
-              disabled={s.busy}
+              aria-disabled={s.busy}
               onClick={() =>
                 void s.runAction(
                   `/projects/${encodeURIComponent(projectId)}/${archived ? 'unarchive' : 'archive'}`,
@@ -1767,12 +1786,7 @@ function ProjectDetailContent({
 export function ProjectDetailPage() {
   const s = useProjectsPage();
   if (!s.page) {
-    return (
-      <>
-        <LiveRegions status={s.statusMessage} error={s.errorMessage} />
-        <PageLoading query={s.query} />
-      </>
-    );
+    return <ProjectsLoading query={s.query} status={s.statusMessage} error={s.errorMessage} />;
   }
   const project = object(s.data.project);
   return (

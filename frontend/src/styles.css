@@ -3139,6 +3139,8 @@
   }
   @media print {
     .projects-toolbar,
+    .projects-section-header button,
+    .projects-page .form-actions,
     .projects-create-panel,
     .projects-subform,
     .project-card-actions,

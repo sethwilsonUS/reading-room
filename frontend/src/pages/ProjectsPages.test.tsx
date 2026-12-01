@@ -127,6 +127,174 @@ describe('Courses, Series, and Projects pages', () => {
     expect(requests).toHaveLength(2);
   });
 
+  it('falls back from a stale archived parent option to standalone when creating a project', async () => {
+    const course = {
+      id: 'course_1',
+      term: 'Spring 2027',
+      title: 'Ethics',
+      ai_policy: '',
+      reading_count: 0,
+      project_count: 0,
+      archived: false,
+    };
+    const initial: UiPage = {
+      page: 'projects',
+      title: 'Courses, series, and projects',
+      nav: 'projects',
+      data: {
+        courses: [course],
+        series: [],
+        projects: [],
+        active_courses: [course],
+        active_series: [],
+        show_archived: false,
+        message: '',
+        error: '',
+      },
+    };
+    const { requests } = renderPage(<ProjectsIndexPage />, initial, '/projects', (path, fields) => {
+      if (path.endsWith('/archive')) {
+        return Response.json({
+          ...initial,
+          data: {
+            ...initial.data,
+            courses: [],
+            active_courses: [],
+            message: 'Archived course “Ethics”.',
+          },
+        });
+      }
+      return Response.json({
+        ...initial,
+        data: {
+          ...initial.data,
+          courses: [],
+          active_courses: [],
+          projects: [
+            {
+              id: 'project_new',
+              title: String(fields.title),
+              parent_type: null,
+              parent_id: null,
+              parent_title: '',
+              parent_term: '',
+              archived: false,
+            },
+          ],
+          message: `Created project “${String(fields.title)}”.`,
+        },
+      });
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Create a project' }));
+    const parentSelect = screen.getByLabelText('Course or Series (optional)');
+    fireEvent.change(parentSelect, { target: { value: 'course:course_1' } });
+    expect(parentSelect).toHaveValue('course:course_1');
+
+    // Archiving the selected course removes it from active_courses; select and submit fall back cleanly.
+    fireEvent.click(screen.getByRole('button', { name: 'Archive Ethics' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Archived course “Ethics”.'),
+    );
+    expect(parentSelect).toHaveValue('standalone');
+
+    fireEvent.change(screen.getByLabelText('Project title'), {
+      target: { value: 'Standalone Draft' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Create project' }));
+    await waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[1].fields.parent).toBe('standalone');
+  });
+
+  it('keeps keyboard focus on the submit button via aria-disabled during in-flight and failed detail saves', async () => {
+    const coursePage: UiPage = {
+      page: 'course',
+      title: 'Ethics (Spring 2027)',
+      nav: 'projects',
+      data: {
+        course: {
+          id: 'course_1',
+          term: 'Spring 2027',
+          title: 'Ethics',
+          ai_policy: '',
+          archived: false,
+          reading_list: [],
+        },
+        projects: [],
+        message: '',
+        error: '',
+      },
+    };
+    let resolvePost!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      resolvePost = resolve;
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === '/api/ui/bootstrap') return Response.json({ csrf: 'test-token' });
+        if (init?.method === 'POST') return pending;
+        return Response.json(coursePage);
+      }),
+    );
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { staleTime: Infinity, retry: false },
+        mutations: { retry: false },
+      },
+    });
+    client.setQueryData(pageKey('/courses/course_1'), coursePage);
+    const router = createMemoryRouter([{ path: '*', element: <CourseDetailPage /> }], {
+      initialEntries: ['/courses/course_1'],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    const saveButton = screen.getByRole('button', { name: 'Save course details' });
+    saveButton.focus();
+    fireEvent.click(saveButton);
+    await waitFor(() => expect(saveButton).toHaveAttribute('aria-disabled', 'true'));
+    expect(saveButton).not.toBeDisabled();
+    expect(saveButton).toHaveFocus();
+
+    resolvePost(Response.json({ error: 'Course term is required.' }, { status: 400 }));
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent('Course term is required.'),
+    );
+    expect(saveButton).toHaveAttribute('aria-disabled', 'false');
+    expect(saveButton).toHaveFocus();
+  });
+
+  it('renders a single alert region when loading a missing course fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({ error: 'That course is not in the current library.' }, { status: 404 }),
+      ),
+    );
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const router = createMemoryRouter([{ path: '*', element: <CourseDetailPage /> }], {
+      initialEntries: ['/courses/course_missing'],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText('That course is not in the current library.')).toBeInTheDocument(),
+    );
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    expect(screen.getAllByText('That course is not in the current library.')).toHaveLength(1);
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+  });
+
   it('supports inline rename and archiving with announced status and escaped content', async () => {
     const initial: UiPage = {
       page: 'projects',
@@ -421,6 +589,20 @@ describe('Courses, Series, and Projects pages', () => {
     await waitFor(() =>
       expect(screen.getByText('Your research note was saved.')).toBeInTheDocument(),
     );
+    const liveRegion = document.querySelector('#research-record .live-region[role="status"]');
+    expect(liveRegion).not.toBeNull();
+    const transitions: string[] = [];
+    const observer = new MutationObserver(() => {
+      transitions.push(liveRegion?.textContent?.trim() ?? '');
+    });
+    observer.observe(liveRegion!, { childList: true, subtree: true, characterData: true });
+
+    // In-page hash navigation on an already-saved page must not clear or re-announce.
+    await router.navigate('/read/p1?saved=true#selected-passage');
+    await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+    expect(transitions).toEqual([]);
+    expect(screen.getByText('Your research note was saved.')).toBeInTheDocument();
+
     fireEvent.click(screen.getByRole('button', { name: 'Save research note' }));
     // Confirmation clears while the repeat save is in flight so re-insertion fires a fresh live-region event.
     expect(screen.queryByText('Your research note was saved.')).not.toBeInTheDocument();
@@ -428,6 +610,10 @@ describe('Courses, Series, and Projects pages', () => {
     await waitFor(() =>
       expect(screen.getByText('Your research note was saved.')).toBeInTheDocument(),
     );
+    await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+    observer.disconnect();
+    // Exactly one clear + one re-announcement for the repeat save (zero double announcements).
+    expect(transitions).toEqual(['', 'Your research note was saved.']);
   });
 
   it('displays linked Projects and readable unmigrated legacy labels in HistoryPage', () => {
