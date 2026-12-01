@@ -621,7 +621,7 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
     from .disk_guard import check_build_space, semantic_build_needed
     scope_kind = 'intake' if allowed_file_ids is not None else 'whole_library'
     if semantic_build_needed(lib, force=force, allowed_file_ids=allowed_file_ids, source_bindings=source_bindings):
-        check_build_space(lib, 'semantic', engine=engine, scope=scope_kind)
+        check_build_space(lib, 'semantic', engine=engine, scope=scope_kind, allowed_file_ids=allowed_file_ids)
     with writer(root):
         current = _current(lib)
         allowed_file_ids, source_bindings = _merge_intake_scope(lib, allowed_file_ids, current, engine, source_bindings)
@@ -638,7 +638,7 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                         if refresh_acquisition_statuses(lib, cat, published=current):
                             atomic_json(lib.state / 'catalog.json', cat)
                         return {**current, 'changed': False, 'retention': _retain_generations(lib)}
-        check_build_space(lib, 'semantic', engine=engine, scope=scope_kind)
+        check_build_space(lib, 'semantic', engine=engine, scope=scope_kind, allowed_file_ids=allowed_file_ids)
         config = _build_config(engine, lib)
         cache = _cache(root, config)
         before = Budget(lib.state).report()

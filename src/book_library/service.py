@@ -248,7 +248,30 @@ class Library:
             try:
                 from .semantic_library import build_index
                 result['semantic']=build_index(self)
-            except InsufficientDiskSpace:
+            except InsufficientDiskSpace as exc:
+                if result.get('changed'):
+                    from .disk_guard import format_bytes
+                    msg=(
+                        'Text search indexing finished and its exact index remains available, '
+                        'but there is not enough free disk space to start the semantic index build. '
+                        f'Estimated peak space needed: {format_bytes(exc.estimated_peak_bytes)}. '
+                        f'Current free space: {format_bytes(exc.free_bytes)}, leaving '
+                        f'{format_bytes(exc.available_for_build_bytes)} available after the '
+                        f'{format_bytes(exc.safety_margin_bytes)} safety margin. '
+                        f'Free at least {format_bytes(exc.shortfall_bytes)} '
+                        '(or run library storage compact) and try again. '
+                        'No semantic files were written, and no paid requests were started.'
+                    )
+                    raise InsufficientDiskSpace(
+                        msg,
+                        build=exc.build,
+                        free_bytes=exc.free_bytes,
+                        safety_margin_bytes=exc.safety_margin_bytes,
+                        available_for_build_bytes=exc.available_for_build_bytes,
+                        estimated_peak_bytes=exc.estimated_peak_bytes,
+                        shortfall_bytes=exc.shortfall_bytes,
+                        details={**exc.details,'exact_published':True},
+                    ) from None
                 raise
             except Exception as exc:
                 result['semantic']={'state':'pending','error':str(exc) if isinstance(exc,(ValueError,RuntimeError)) else type(exc).__name__,'exact_search_available':True}
@@ -264,12 +287,17 @@ class Library:
         if exact_build_needed(self,rebuild=rebuild):
             check_build_space(self,'exact')
         with writer(self.state):
+            checked_exact=False
             if exact_build_needed(self,rebuild=rebuild):
                 check_build_space(self,'exact')
+                checked_exact=True
             self._initialize(); cat=self._catalog(); bootstrapped=self._bootstrap(cat)
             inventory=self._inventory()  # Complete scan must succeed before missing-file tombstones.
             bypath={f['path']:f for f in cat['files'].values()}
             missing=[f for f in cat['files'].values() if f['path'] not in inventory]
+            if not checked_exact and (bootstrapped or any(f.get('available') for f in missing)):
+                check_build_space(self,'exact')
+                checked_exact=True
             changed=bootstrapped; extracted=0; errors=[]
             from .extract import extract_file
             import zlib
@@ -278,8 +306,15 @@ class Library:
                 same_source=bool(f and f.get('size')==stat['size'] and f.get('mtime_ns')==stat['mtime_ns'] and f.get('sha256'))
                 cache_present=bool(f and f.get('cache') and (self.state/'extractions'/f['cache']).is_file())
                 if same_source and cache_present and f.get('state')=='ready' and f.get('extract_version')==EXTRACT_VERSION:
-                    if not f.get('available'): changed=True
+                    if not f.get('available'):
+                        if not checked_exact:
+                            check_build_space(self,'exact')
+                            checked_exact=True
+                        changed=True
                     f['available']=True; continue
+                if not checked_exact:
+                    check_build_space(self,'exact')
+                    checked_exact=True
                 sha=f['sha256'] if same_source else digest(source)
                 if not f:
                     matches=[m for m in missing if m.get('sha256')==sha]
@@ -324,7 +359,8 @@ class Library:
                 from .storage_maintenance import maintain_structure_caches
                 retention=maintain_structure_caches(self)
                 return {'changed':False,'extracted':0,'generation':current['generation'],'seconds':round(time.perf_counter()-start,3),'errors':errors,'structure_retention':retention}
-            check_build_space(self,'exact')
+            if not checked_exact:
+                check_build_space(self,'exact')
             cat['updated_at']=now(); atomic_json(self.state/'catalog.json',cat)
             # Extraction caches are disposable. Before publishing a new generation,
             # repair missing/corrupt derived data from its intact source. A damaged

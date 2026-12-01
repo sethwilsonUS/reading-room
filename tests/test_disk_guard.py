@@ -719,3 +719,199 @@ def test_sync_with_invalid_semantic_engine_config_keeps_exact_working(tmp_path):
     assert updated['semantic']['exact_search_available'] is True
 
 
+def make_distinct_book(path: Path, *, chapters: int = 16, words_per_para: int = 40, seed: str = 'river') -> Path:
+    paragraphs: list = []
+    for i in range(1, chapters + 1):
+        paragraphs.append(('Heading1', f'Chapter {i}: Synthetic {seed.title()} Study'))
+        for j in range(1, 5):
+            words = ' '.join(f'{seed}{i}_{j}_{k} copper heron willow timber stone' for k in range(words_per_para))
+            paragraphs.append(f'Chapter {i} section {j}. {words}.')
+    return docx(path, paragraphs)
+
+
+def test_semantic_estimate_tracks_changed_existing_book_after_exact_sync_and_preserves_reuse(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    alpha = make_book(root / 'Alpha' / 'Alpha.docx', chapters=1, repeats=1)
+    beta = make_book(root / 'Beta' / 'Beta.docx', chapters=1, repeats=1)
+    space = [50_000_000_000]
+    lib = Library(root, free_space=lambda _p: space[0])
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    openai_calls = fake_openai(monkeypatch, lib.state)
+    reserve_calls = []
+    original_reserve = Budget.reserve
+
+    def spy_reserve(self, *args, **kwargs):
+        reserve_calls.append((args, kwargs))
+        return original_reserve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Budget, 'reserve', spy_reserve)
+
+    first_sem = sem.build_index(lib)
+    assert first_sem['coverage_books'] == 2
+    covered_report = disk_space_report(lib)['estimates']
+    # Fully covered books reuse existing index/snapshot with zero cache growth.
+    idx_bytes = covered_report['basis']['current_semantic_index_bytes']
+    snap_bytes = covered_report['basis']['current_semantic_snapshot_bytes']
+    assert covered_report['semantic_peak_bytes'] <= int((idx_bytes + snap_bytes) * 1.2) + 16
+
+    # Replace Beta in place with substantially more text and run an exact-only sync.
+    # Now pending_source_bytes == 0 and ready_works == coverage_books == 2.
+    make_distinct_book(beta, chapters=18, words_per_para=35, seed='meadow')
+    lib.sync(semantic=False)
+    changed_report = disk_space_report(lib)['estimates']
+    assert changed_report['basis']['pending_source_bytes'] == 0
+    assert len(lib.books()) == 2
+    assert changed_report['semantic_peak_bytes'] > covered_report['semantic_peak_bytes'] * 5
+
+    # Leaving Alpha unchanged preserves reuse: growing Beta alone estimates strictly
+    # less than replacing both Alpha and Beta with equally large books.
+    peak_after_beta_growth = changed_report['semantic_peak_bytes']
+    before_refusal = tree_snapshot(lib.state)
+    reserves_before = len(reserve_calls)
+    calls_before = len(openai_calls)
+    space[0] = DEFAULT_SAFETY_MARGIN_BYTES + covered_report['semantic_peak_bytes'] + 50_000
+    assert space[0] - DEFAULT_SAFETY_MARGIN_BYTES < peak_after_beta_growth
+    with pytest.raises(InsufficientDiskSpace, match='semantic index build'):
+        sem.build_index(lib)
+    assert tree_snapshot(lib.state) == before_refusal
+    assert len(reserve_calls) == reserves_before
+    assert len(openai_calls) == calls_before
+
+    # Replacing Alpha too raises the estimate further since neither book is reusable now.
+    space[0] = 50_000_000_000
+    make_distinct_book(alpha, chapters=18, words_per_para=35, seed='harbor')
+    lib.sync(semantic=False)
+    both_changed_report = disk_space_report(lib)['estimates']
+    assert both_changed_report['semantic_peak_bytes'] > peak_after_beta_growth
+
+
+def test_intake_semantic_estimate_includes_newly_authorized_book_and_excludes_unrelated_books(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    make_book(root / 'Alpha' / 'Alpha.docx', chapters=1, repeats=1)
+    space = [50_000_000_000]
+    lib = Library(root, free_space=lambda _p: space[0])
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    openai_calls = fake_openai(monkeypatch, lib.state)
+    reserve_calls = []
+    original_reserve = Budget.reserve
+
+    def spy_reserve(self, *args, **kwargs):
+        reserve_calls.append((args, kwargs))
+        return original_reserve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Budget, 'reserve', spy_reserve)
+
+    # Publish a small semantic generation covering Alpha only.
+    sem.build_index(lib)
+    alpha_only_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+
+    # Add an unrelated large exact-only book AND a newly authorized intake book.
+    make_distinct_book(root / 'Unrelated' / 'Unrelated.docx', chapters=22, words_per_para=40, seed='quarry')
+    incoming = make_distinct_book(root / 'Incoming' / 'Incoming.docx', chapters=14, words_per_para=35, seed='orchard')
+    job = intake.enqueue_intake(lib, incoming.parent, {'provider': 'local', 'metadata': {'title': 'Incoming'}})
+
+    # Stage 1: exact indexing completes; pending_source_bytes is now 0.
+    assert intake.run_next(lib) is True
+    after_exact = intake.intake_status(lib, job['id'])
+    assert after_exact['stage'] == 'semantic'
+
+    incoming_fids = sem.intake_file_ids(lib, after_exact['files'])
+    intake_peak = disk_space_report(lib, engine='openai', scope='intake', allowed_file_ids=incoming_fids)['estimates']['semantic_peak_bytes']
+    whole_peak = disk_space_report(lib, engine='openai', scope='whole_library')['estimates']['semantic_peak_bytes']
+    assert intake_peak > alpha_only_peak * 4
+    assert intake_peak < whole_peak
+
+    # Free space above the old Alpha-only peak, but below the new intake peak -> refused!
+    space[0] = DEFAULT_SAFETY_MARGIN_BYTES + alpha_only_peak + 50_000
+    assert space[0] - DEFAULT_SAFETY_MARGIN_BYTES < intake_peak
+    reserves_before = len(reserve_calls)
+    calls_before = len(openai_calls)
+    assert intake.run_next(lib) is True
+    paused = intake.intake_status(lib, job['id'])
+    assert paused['status'] == 'paused'
+    assert paused['reason_code'] == 'disk_space'
+    assert 'semantic index build' in paused['reason']
+    assert len(reserve_calls) == reserves_before
+    assert len(openai_calls) == calls_before
+
+    # Resuming while space is still below intake_peak immediately refuses too.
+    with pytest.raises(InsufficientDiskSpace, match='semantic index build'):
+        intake.resume_intake(lib, job['id'], paused['version'])
+
+
+def test_exact_sync_at_exact_fit_does_not_abort_after_extraction_writes(tmp_path):
+    root = tmp_path / 'books'
+    make_book(root / 'Alpha' / 'Alpha.docx', chapters=2, repeats=4)
+    lib = Library(root, free_space=lambda _p: 50_000_000_000)
+    lib.sync(semantic=False)
+
+    # Add a new book and measure its pre-write exact peak.
+    make_distinct_book(root / 'Beta' / 'Beta.docx', chapters=8, words_per_para=20, seed='cedar')
+    peak = disk_space_report(lib)['estimates']['exact_peak_bytes']
+    baseline_state_bytes = sum(p.stat().st_size for p in lib.state.rglob('*') if p.is_file())
+    initial_free = DEFAULT_SAFETY_MARGIN_BYTES + peak
+
+    # Simulate a real filesystem whose free space drops as extraction writes files.
+    def shrinking_free_space(_path):
+        current_state_bytes = sum(p.stat().st_size for p in lib.state.rglob('*') if p.is_file())
+        consumed = max(0, current_state_bytes - baseline_state_bytes)
+        return max(0, initial_free - consumed)
+
+    tight_lib = Library(root, free_space=shrinking_free_space)
+    result = tight_lib.sync(semantic=False)
+    assert result['changed'] is True
+    assert len(tight_lib.books()) == 2
+
+
+def test_combined_sync_post_exact_semantic_refusal_reports_exact_published_truthfully(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    make_book(root / 'Alpha' / 'Alpha.docx', chapters=2, repeats=4)
+    space = [50_000_000_000]
+    lib = Library(root, free_space=lambda _p: space[0])
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    openai_calls = fake_openai(monkeypatch, lib.state)
+    reserve_calls = []
+    original_reserve = Budget.reserve
+
+    def spy_reserve(self, *args, **kwargs):
+        reserve_calls.append((args, kwargs))
+        return original_reserve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Budget, 'reserve', spy_reserve)
+
+    sem.build_index(lib)
+    first_exact_gen = lib._active()['generation']
+    make_book(root / 'Beta' / 'Beta.docx', chapters=3, repeats=5)
+
+    # Allow combined pre-check and exact publication, then drop free space once the
+    # new exact generation is published (simulating concurrent disk consumption).
+    def drop_after_exact_publish(_path):
+        current_gen = lib._active().get('generation')
+        if current_gen and current_gen != first_exact_gen:
+            return 500_000_000
+        return 50_000_000_000
+
+    dynamic_lib = Library(root, free_space=drop_after_exact_publish)
+    semantic_before = tree_snapshot(lib.state / 'semantic')
+    reserves_before = len(reserve_calls)
+    calls_before = len(openai_calls)
+    with pytest.raises(InsufficientDiskSpace) as exc_info:
+        dynamic_lib.sync(semantic=True)
+
+    exc = exc_info.value
+    message = str(exc)
+    assert 'exact index remains available' in message
+    assert 'Nothing was written' not in message
+    assert 'No semantic files were written, and no paid requests were started.' in message
+    assert exc.details.get('exact_published') is True
+    assert dynamic_lib._active()['generation'] != first_exact_gen
+    assert len(dynamic_lib.books()) == 2
+    assert tree_snapshot(lib.state / 'semantic') == semantic_before
+    assert len(reserve_calls) == reserves_before
+    assert len(openai_calls) == calls_before
+
+
+

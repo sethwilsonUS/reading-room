@@ -6,6 +6,8 @@ write lock files, open book archives, follow symlinks, or reserve paid funds.
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import math
 from pathlib import Path
 import shutil
@@ -253,25 +255,138 @@ def _current_semantic_artifact_bytes(lib) -> tuple[int, int, int, dict]:
     return index_bytes, snapshot_bytes, cache_bytes, current
 
 
-def _scan_source_bytes(lib, catalog: dict) -> tuple[int, int]:
-    """Return (total_source_bytes, pending_source_bytes) without opening books."""
+def _canonical_hash(value) -> str:
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def _published_semantic_cache_bytes(sem_root: Path, sem_current: dict) -> int:
+    config = sem_current.get('config')
+    if isinstance(config, dict) and config:
+        try:
+            cache_dir = _safe_child(sem_root / 'cache', _canonical_hash(config))
+        except (TypeError, ValueError):
+            cache_dir = None
+        if cache_dir is not None:
+            size = _dir_logical_bytes(cache_dir)
+            if size > 0:
+                return size
+    return 0
+
+
+def _published_exact_generation_bytes(lib, sem_current: dict) -> int:
+    exact_gen = sem_current.get('exact_generation')
+    if not isinstance(exact_gen, str) or not exact_gen or '/' in exact_gen or '\\' in exact_gen or exact_gen in ('.', '..'):
+        return 0
+    path = _safe_child(lib.state / 'generations', f'{exact_gen}.sqlite3')
+    return _plain_file_size(path) if path is not None else 0
+
+
+def _extraction_cache_bytes(extractions_dir: Path, record: dict | None, sha256: str | None = None) -> int:
+    from .service import EXTRACT_VERSION
+
+    if sha256 is None and isinstance(record, dict):
+        cache_name = record.get('cache')
+        if isinstance(cache_name, str) and cache_name:
+            path = _safe_child(extractions_dir, cache_name)
+            if path is not None:
+                size = _plain_file_size(path)
+                if size > 0:
+                    return size
+        sha256 = record.get('sha256')
+    if isinstance(sha256, str) and sha256 and '/' not in sha256 and '\\' not in sha256 and sha256 not in ('.', '..'):
+        path = _safe_child(extractions_dir, f'{sha256}-v{EXTRACT_VERSION}.json.gz')
+        if path is not None:
+            return _plain_file_size(path)
+    return 0
+
+
+def _source_size_for_sha(record: dict | None, sha256: str | None = None) -> int:
+    if not isinstance(record, dict):
+        return 0
+    if sha256 is None or record.get('sha256') == sha256:
+        raw = record.get('size')
+        if type(raw) is int and raw > 0:
+            return raw
+    versions = record.get('versions')
+    if isinstance(sha256, str) and isinstance(versions, list):
+        for entry in reversed(versions):
+            if isinstance(entry, dict) and entry.get('sha256') == sha256:
+                raw = entry.get('size')
+                if type(raw) is int and raw > 0:
+                    return raw
+    return 0
+
+
+def _consistent_file_weights(
+    ready_files: dict[str, dict],
+    catalog_files: dict[str, dict],
+    published_bindings: dict[str, dict] | None,
+    extractions_dir: Path,
+) -> tuple[dict[str, int], dict[str, int]]:
+    pub_items = (
+        {
+            fid: binding.get('sha256') if isinstance(binding, dict) else None
+            for fid, binding in published_bindings.items()
+        }
+        if isinstance(published_bindings, dict)
+        else {}
+    )
+    if ready_files:
+        ready_cache = {fid: _extraction_cache_bytes(extractions_dir, rec) for fid, rec in ready_files.items()}
+        pub_cache = {
+            fid: _extraction_cache_bytes(extractions_dir, catalog_files.get(fid), sha256=sha)
+            for fid, sha in pub_items.items()
+        }
+        if all(v > 0 for v in ready_cache.values()) and all(v > 0 for v in pub_cache.values()):
+            return ready_cache, pub_cache
+
+        ready_src = {fid: _source_size_for_sha(rec) for fid, rec in ready_files.items()}
+        pub_src = {
+            fid: _source_size_for_sha(catalog_files.get(fid), sha256=sha)
+            for fid, sha in pub_items.items()
+        }
+        if all(v > 0 for v in ready_src.values()) and all(v > 0 for v in pub_src.values()):
+            return ready_src, pub_src
+
+        if all(v > 0 for v in ready_cache.values()):
+            known = [v for v in pub_cache.values() if v > 0] or list(ready_cache.values())
+            mean = max(1, sum(known) // len(known))
+            return ready_cache, {fid: (val if val > 0 else mean) for fid, val in pub_cache.items()}
+        if all(v > 0 for v in ready_src.values()):
+            known = [v for v in pub_src.values() if v > 0] or list(ready_src.values())
+            mean = max(1, sum(known) // len(known))
+            return ready_src, {fid: (val if val > 0 else mean) for fid, val in pub_src.items()}
+
+    return {fid: 1 for fid in ready_files}, {fid: 1 for fid in pub_items}
+
+
+def _scan_sources(lib, catalog: dict) -> tuple[int, int, set[str], dict[str, int]]:
+    """Return (total_source_bytes, pending_source_bytes, stale_fids, pending_by_fid) without opening books."""
     from .service import EXTRACT_VERSION
 
     if not _plain_dir(lib.root):
-        return 0, 0
+        return 0, 0, set(), {}
     try:
         inventory = lib._inventory()
     except (OSError, ValueError):
-        return 0, 0
+        return 0, 0, set(), {}
     files = catalog.get('files', {}) if isinstance(catalog, dict) else {}
-    bypath = {f.get('path'): f for f in files.values() if isinstance(f, dict) and f.get('path')}
+    bypath = {
+        f.get('path'): (fid, f)
+        for fid, f in files.items()
+        if isinstance(f, dict) and f.get('path')
+    }
     total = 0
     pending = 0
+    stale_fids: set[str] = set()
+    pending_by_fid: dict[str, int] = {}
     extractions_dir = lib.state / 'extractions'
     for source, info in inventory.items():
         size = int(info.get('size', 0))
         total += size
-        record = bypath.get(source)
+        match = bypath.get(source)
+        fid = match[0] if match is not None else None
+        record = match[1] if match is not None else None
         same_source = bool(
             record
             and record.get('size') == info.get('size')
@@ -282,10 +397,25 @@ def _scan_source_bytes(lib, catalog: dict) -> tuple[int, int]:
         cache_ok = bool(cache_path is not None and _plain_file_size(cache_path) > 0)
         if not (same_source and cache_ok and record.get('state') == 'ready' and record.get('extract_version') == EXTRACT_VERSION):
             pending += size
+            if fid is not None:
+                stale_fids.add(fid)
+                pending_by_fid[fid] = size
+    return total, pending, stale_fids, pending_by_fid
+
+
+def _scan_source_bytes(lib, catalog: dict) -> tuple[int, int]:
+    """Return (total_source_bytes, pending_source_bytes) without opening books."""
+    total, pending, _, _ = _scan_sources(lib, catalog)
     return total, pending
 
 
-def _estimate_artifacts(lib, *, engine: str | None = None, scope: str = 'whole_library') -> dict:
+def _estimate_artifacts(
+    lib,
+    *,
+    engine: str | None = None,
+    scope: str = 'whole_library',
+    allowed_file_ids=None,
+) -> dict:
     config = _safe_json_dict(lib.state / 'config.json')
     semantic_cfg = config.get('semantic', {}) if isinstance(config.get('semantic'), dict) else {}
     semantic_enabled = bool(semantic_cfg.get('enabled') and semantic_cfg.get('full_build_approved'))
@@ -293,7 +423,7 @@ def _estimate_artifacts(lib, *, engine: str | None = None, scope: str = 'whole_l
 
     current_exact_bytes, _exact_current = _current_exact_generation_bytes(lib)
     current_index_bytes, current_snapshot_bytes, current_cache_bytes, sem_current = _current_semantic_artifact_bytes(lib)
-    total_source_bytes, pending_source_bytes = _scan_source_bytes(lib, catalog)
+    total_source_bytes, pending_source_bytes, stale_fids, pending_by_fid = _scan_sources(lib, catalog)
 
     resolved_engine = engine or semantic_cfg.get('engine') or sem_current.get('engine') or 'openai'
     if resolved_engine not in _INITIAL_SEMANTIC_RATIOS:
@@ -326,35 +456,149 @@ def _estimate_artifacts(lib, *, engine: str | None = None, scope: str = 'whole_l
         basis_method = 'empty_library_schema'
 
     ratios = _INITIAL_SEMANTIC_RATIOS[resolved_engine]
-    ready_works = {
-        f.get('work_id')
-        for f in (catalog.get('files', {}) if isinstance(catalog.get('files'), dict) else {}).values()
-        if isinstance(f, dict) and f.get('available') and f.get('state') == 'ready' and f.get('work_id')
+    catalog_files = catalog.get('files', {}) if isinstance(catalog.get('files'), dict) else {}
+    ready_files = {
+        fid: rec
+        for fid, rec in catalog_files.items()
+        if isinstance(rec, dict) and rec.get('available') and rec.get('state') == 'ready'
     }
     covered_raw = sem_current.get('coverage_books')
     covered_books = covered_raw if type(covered_raw) is int and covered_raw > 0 else 0
-    incremental_exact_base = pending_source_bytes * EXACT_SOURCE_EXPANSION_FACTOR
     published_engine = sem_current.get('engine')
     engine_matches = published_engine in (None, resolved_engine)
 
+    raw_bindings = sem_current.get('authorized_files')
+    if not isinstance(raw_bindings, dict):
+        raw_bindings = sem_current.get('files')
+    published_bindings = raw_bindings if isinstance(raw_bindings, dict) else None
+
+    if allowed_file_ids is not None:
+        target_fids = {fid for fid in allowed_file_ids if isinstance(fid, str) and fid in ready_files}
+        if engine_matches and published_bindings is not None:
+            for fid, binding in published_bindings.items():
+                rec = ready_files.get(fid)
+                if rec is not None and isinstance(binding, dict) and rec.get('sha256') == binding.get('sha256'):
+                    target_fids.add(fid)
+        effective_pending_bytes = sum(pending_by_fid.get(fid, 0) for fid in target_fids)
+    else:
+        target_fids = set(ready_files.keys())
+        effective_pending_bytes = pending_source_bytes
+
+    target_works = {ready_files[fid].get('work_id') for fid in target_fids if ready_files[fid].get('work_id')}
+    incremental_exact_base = effective_pending_bytes * EXACT_SOURCE_EXPANSION_FACTOR
+    extractions_dir = lib.state / 'extractions'
+    ready_w, pub_w = _consistent_file_weights(ready_files, catalog_files, published_bindings, extractions_dir)
+    total_ready_weight = sum(ready_w.values())
+    published_exact_bytes = _published_exact_generation_bytes(lib, sem_current) if engine_matches else 0
+
     if current_index_bytes > 0 and engine_matches:
-        scale = 1.0
-        if scope != 'intake' and covered_books > 0 and len(ready_works) > covered_books:
-            scale = len(ready_works) / covered_books
-        incremental_index = math.ceil(incremental_exact_base * ratios['index'])
-        incremental_snapshot = math.ceil(incremental_exact_base * ratios['snapshot'])
-        projected_index_bytes = math.ceil(current_index_bytes * scale) + incremental_index
         base_snapshot = current_snapshot_bytes if current_snapshot_bytes > 0 else math.ceil(current_index_bytes * 0.3)
-        projected_snapshot_bytes = math.ceil(base_snapshot * scale) + incremental_snapshot
-        expansion_cache = math.ceil(current_index_bytes * max(0.0, scale - 1.0)) + math.ceil(incremental_exact_base * ratios['cache'])
+        published_cache = _published_semantic_cache_bytes(lib.state / 'semantic', sem_current) or current_index_bytes
+
+        if published_bindings is not None:
+            covered_fids = {
+                fid
+                for fid in target_fids
+                if fid not in stale_fids
+                and isinstance(published_bindings.get(fid), dict)
+                and ready_files[fid].get('sha256') == published_bindings[fid].get('sha256')
+            }
+            uncovered_fids = {fid for fid in target_fids if fid not in covered_fids and fid not in stale_fids}
+
+            total_pub_weight = sum(pub_w[fid] for fid in published_bindings if fid in pub_w)
+            covered_pub_weight = sum(pub_w[fid] for fid in covered_fids if fid in pub_w)
+            reused_fraction = (covered_pub_weight / total_pub_weight) if total_pub_weight > 0 else 0.0
+            reused_index = math.ceil(current_index_bytes * reused_fraction)
+            reused_snapshot = math.ceil(base_snapshot * reused_fraction)
+
+            if uncovered_fids:
+                uncovered_weight = sum(ready_w[fid] for fid in uncovered_fids)
+                if current_exact_bytes > 0 and total_ready_weight > 0:
+                    uncovered_exact_bytes = math.ceil(current_exact_bytes * (uncovered_weight / total_ready_weight))
+                else:
+                    uncovered_exact_bytes = (
+                        sum(_source_size_for_sha(ready_files[fid]) for fid in uncovered_fids)
+                        * EXACT_SOURCE_EXPANSION_FACTOR
+                    )
+                all_uncovered_ready = {
+                    fid
+                    for fid in ready_files
+                    if fid not in stale_fids
+                    and not (
+                        isinstance(published_bindings.get(fid), dict)
+                        and ready_files[fid].get('sha256') == published_bindings[fid].get('sha256')
+                    )
+                }
+                if (
+                    published_exact_bytes > 0
+                    and current_exact_bytes > published_exact_bytes
+                    and all_uncovered_ready.issubset(uncovered_fids)
+                ):
+                    uncovered_exact_bytes = max(uncovered_exact_bytes, current_exact_bytes - published_exact_bytes)
+
+                uncovered_index = math.ceil(uncovered_exact_bytes * ratios['index'])
+                uncovered_snapshot = math.ceil(uncovered_exact_bytes * ratios['snapshot'])
+                uncovered_cache = math.ceil(uncovered_exact_bytes * ratios['cache'])
+                if total_pub_weight > 0:
+                    pub_ratio = uncovered_weight / total_pub_weight
+                    uncovered_index = max(uncovered_index, math.ceil(current_index_bytes * pub_ratio))
+                    uncovered_snapshot = max(uncovered_snapshot, math.ceil(base_snapshot * pub_ratio))
+                    uncovered_cache = max(uncovered_cache, math.ceil(published_cache * pub_ratio))
+            else:
+                uncovered_index = uncovered_snapshot = uncovered_cache = 0
+
+            pending_index = math.ceil(incremental_exact_base * ratios['index'])
+            pending_snapshot = math.ceil(incremental_exact_base * ratios['snapshot'])
+            pending_cache = math.ceil(incremental_exact_base * ratios['cache'])
+            if effective_pending_bytes > 0:
+                pub_source_bytes = sum(
+                    _source_size_for_sha(
+                        catalog_files.get(fid),
+                        sha256=binding.get('sha256') if isinstance(binding, dict) else None,
+                    )
+                    for fid, binding in published_bindings.items()
+                )
+                if pub_source_bytes > 0:
+                    pending_ratio = effective_pending_bytes / pub_source_bytes
+                    pending_index = max(pending_index, math.ceil(current_index_bytes * pending_ratio))
+                    pending_snapshot = max(pending_snapshot, math.ceil(base_snapshot * pending_ratio))
+                    pending_cache = max(pending_cache, math.ceil(published_cache * pending_ratio))
+
+            projected_index_bytes = reused_index + uncovered_index + pending_index
+            projected_snapshot_bytes = reused_snapshot + uncovered_snapshot + pending_snapshot
+            expansion_cache = uncovered_cache + pending_cache
+        else:
+            scale = 1.0
+            if covered_books > 0 and len(target_works) > covered_books:
+                scale = len(target_works) / covered_books
+            if published_exact_bytes > 0 and current_exact_bytes > published_exact_bytes:
+                scale = max(scale, current_exact_bytes / published_exact_bytes)
+            incremental_index = math.ceil(incremental_exact_base * ratios['index'])
+            incremental_snapshot = math.ceil(incremental_exact_base * ratios['snapshot'])
+            projected_index_bytes = math.ceil(current_index_bytes * scale) + incremental_index
+            projected_snapshot_bytes = math.ceil(base_snapshot * scale) + incremental_snapshot
+            expansion_cache = (
+                math.ceil(published_cache * max(0.0, scale - 1.0))
+                + math.ceil(incremental_exact_base * ratios['cache'])
+            )
+
         semantic_snapshot_peak_bytes = math.ceil(projected_snapshot_bytes * SEMANTIC_SNAPSHOT_PEAK_MULTIPLIER)
         semantic_peak_bytes = (
             math.ceil(projected_index_bytes * SEMANTIC_INDEX_PEAK_MULTIPLIER)
             + semantic_snapshot_peak_bytes
             + expansion_cache
         )
+        if projected_index_bytes == 0 and projected_snapshot_bytes == 0 and expansion_cache == 0:
+            semantic_peak_bytes = max(semantic_peak_bytes, EMPTY_EXACT_SCHEMA_BYTES)
     else:
-        exact_base = projected_exact_gen_bytes
+        if allowed_file_ids is not None:
+            target_weight = sum(ready_w[fid] for fid in target_fids if fid in ready_w)
+            if current_exact_bytes > 0 and total_ready_weight > 0 and target_weight > 0:
+                exact_base = math.ceil(current_exact_bytes * (target_weight / total_ready_weight)) + incremental_exact_base
+            else:
+                exact_base = incremental_exact_base
+        else:
+            exact_base = projected_exact_gen_bytes
         usable_cache_bytes = current_cache_bytes if engine_matches else 0
         usable_snapshot_bytes = current_snapshot_bytes if engine_matches else 0
         projected_index_bytes = max(math.ceil(exact_base * ratios['index']), math.ceil(usable_cache_bytes * 0.75))
@@ -402,12 +646,13 @@ def disk_space_report(
     *,
     engine: str | None = None,
     scope: str = 'whole_library',
+    allowed_file_ids=None,
     margin_bytes: int | None = None,
     free_space=None,
 ) -> dict:
     """Read-only report of current free space, safety margin, and build peaks."""
     margin = _validate_margin(margin_bytes)
-    estimates = _estimate_artifacts(lib, engine=engine, scope=scope)
+    estimates = _estimate_artifacts(lib, engine=engine, scope=scope, allowed_file_ids=allowed_file_ids)
     probe_error = None
     try:
         free = free_space_bytes(lib, free_space=free_space)
@@ -530,6 +775,7 @@ def check_build_space(
     *,
     engine: str | None = None,
     scope: str = 'whole_library',
+    allowed_file_ids=None,
     margin_bytes: int | None = None,
     free_space=None,
 ) -> dict:
@@ -542,7 +788,7 @@ def check_build_space(
     margin = _validate_margin(margin_bytes)
     target = (lib.state / 'semantic') if build in {'semantic', 'semantic_snapshot'} else lib.state
     free = free_space_bytes(lib, target=target, free_space=free_space)
-    estimates = _estimate_artifacts(lib, engine=engine, scope=scope)
+    estimates = _estimate_artifacts(lib, engine=engine, scope=scope, allowed_file_ids=allowed_file_ids)
     peak_key = {
         'exact': 'exact_peak_bytes',
         'semantic': 'semantic_peak_bytes',

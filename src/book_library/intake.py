@@ -252,7 +252,19 @@ def resume_intake(lib, intake_id, expected_version=None):
         elif job.get('stage') == 'semantic':
             sem_cfg = read_json(lib.state / 'config.json', {}).get('semantic', {})
             if _semantic_authorized(job) and sem_cfg.get('enabled') and sem_cfg.get('full_build_approved'):
-                check_build_space(lib, 'semantic', engine=sem_cfg.get('engine'), scope='intake')
+                from .semantic_library import intake_file_ids
+                try:
+                    file_ids = intake_file_ids(lib, job['files'])
+                except ValueError:
+                    file_ids = None
+                if file_ids is not None:
+                    check_build_space(
+                        lib,
+                        'semantic',
+                        engine=sem_cfg.get('engine'),
+                        scope='intake',
+                        allowed_file_ids=file_ids,
+                    )
         job.pop('semantic_retry_required', None)
         job.pop('refresh_error', None)
         job.pop('disk_guard', None)

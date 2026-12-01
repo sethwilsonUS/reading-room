@@ -93,14 +93,17 @@ view; concurrent indexing may change them. `reclaimable_bytes` counts known
 disposable files, while `compressible_bytes` is the input size of eligible
 legacy caches, not a promise of compression savings.
 
-Before any exact or semantic build writes derived files or reserves paid
-requests, the library checks whether the projected peak fits inside current
+Before an exact or semantic build stage writes its derived files or reserves
+paid requests, the library checks whether the projected peak fits inside current
 free space minus the safety margin. When space is insufficient, the CLI, the
-Reading Room interface, and intake jobs refuse to start the build and report
-the free space, safety margin, available space, estimated peak, and shortfall.
-No index files are written and no paid funds are reserved. Free disk space or
-run `library storage compact` (or run `library sync --exact` if only text
-indexing fits), then retry or resume.
+Reading Room interface, and intake jobs refuse to start that build stage and
+report the free space, safety margin, available space, estimated peak, and
+shortfall. The refused stage writes no index files and reserves no paid funds;
+if `library sync` already published the exact index earlier in the same run and
+only the semantic stage is refused, that exact index remains available while the
+refused semantic stage writes nothing and reserves no paid funds. Free disk
+space or run `library storage compact` (or run `library sync --exact` if only
+text indexing fits), then retry or resume.
 
 `storage compact` takes the publication locks and replans before changing
 anything. It compresses recognized legacy structure caches losslessly and
@@ -163,7 +166,7 @@ The exact rebuild preserves original books and durable editorial history. Do not
 | Text works but semantic results are absent | Check `semantic status`, coverage, authorization, credential readiness, and accepted budget. Enablement alone does not build the index. |
 | Review did not run | Check the intake's saved permission, not only the current future-import default. Use `intake review INTAKE_ID` for a deliberate later review. |
 | Budget/provider pause persists | Inspect the reason and remaining allowance; fix the cause and explicitly resume. A new month does not automatically resume a paused job. |
-| Sync or intake refused for low disk space | Check `library storage --json` or **Library status** for current free space, the safety margin, and the projected build peak. Free disk space or run `library storage compact`, then retry or resume. Nothing was written and no paid funds were reserved. |
+| Sync or intake refused for low disk space | Check `library storage --json` or **Library status** for current free space, the safety margin, and the projected build peak. Free disk space or run `library storage compact`, then retry or resume. The refused build stage writes no index files and reserves no paid funds; if `library sync` already published the exact index before the semantic stage was refused, that exact index remains available. |
 | API key works in terminal but not at login | Configure `openai_env_file`; `launchd` does not inherit interactive shell exports. |
 | A citation has missing metadata | Read the source and correct/verify the appropriate scope. Reindexing does not establish an unknown author or page number. |
 | A skill installer reports a conflict | Preserve the existing skill; inspect its source and choose deliberately. Installation never merges or replaces customized skills. |
