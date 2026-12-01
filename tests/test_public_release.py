@@ -1,10 +1,13 @@
 """The publication audit checks staged bytes and modes, not a cleaned worktree."""
 import importlib.util
 import io
+import json
 from pathlib import Path
 import subprocess
 import tarfile
+import tomllib
 
+import pathspec
 import pytest
 
 
@@ -80,3 +83,60 @@ def test_source_archive_cannot_silently_omit_skill_sources(audit, tmp_path, monk
         output = capsys.readouterr()
         if not include_skill:
             assert 'Source archive lacks skill file: skills/library-search/SKILL.md' in output.err
+
+
+def _covered_by_sdist(entry: str, spec: pathspec.GitIgnoreSpec, *, is_dir: bool = False) -> bool:
+    if not is_dir and entry == 'pyproject.toml':
+        return True
+    return spec.match_file(f'{entry}/' if is_dir else entry)
+
+
+def test_release_manifest_entries_exist_and_align_with_sdist():
+    """Every public manifest file and tree is unique, present, and covered by sdist includes."""
+    repo_root = Path(__file__).resolve().parents[1]
+    manifest = json.loads((repo_root / '.release-files.json').read_text(encoding='utf-8'))
+    pyproject = tomllib.loads((repo_root / 'pyproject.toml').read_text(encoding='utf-8'))
+    files = manifest['files']
+    trees = manifest['trees']
+    assert len(files) == len(set(files))
+    assert len(trees) == len(set(trees))
+    for name in files:
+        target = repo_root / name
+        assert target.is_file() and not target.is_symlink(), f'Missing or symlinked manifest file: {name}'
+    for tree in trees:
+        target = repo_root / tree
+        assert target.is_dir() and not target.is_symlink(), f'Missing or symlinked manifest tree: {tree}'
+    sdist_spec = pathspec.GitIgnoreSpec.from_lines(
+        pyproject['tool']['hatch']['build']['targets']['sdist']['include']
+    )
+    uncovered = [
+        *[name for name in files if not _covered_by_sdist(name, sdist_spec, is_dir=False)],
+        *[tree for tree in trees if not _covered_by_sdist(tree, sdist_spec, is_dir=True)],
+    ]
+    assert uncovered == []
+
+
+def test_sdist_matcher_handles_gitignore_include_rules():
+    """Matcher follows Hatchling's GitIgnoreSpec rules for globs, dirs, wildcards, and negations."""
+    spec = pathspec.GitIgnoreSpec.from_lines
+    assert _covered_by_sdist('frontend/.prettierrc.json', spec(['/frontend/*.json']))
+    assert not _covered_by_sdist('frontend/sub/config.json', spec(['/frontend/*.json']))
+    assert _covered_by_sdist('frontend/.prettierrc.json', spec(['/frontend/**/*.json']))
+    assert _covered_by_sdist('frontend/a/b/config.json', spec(['/frontend/**/*.json']))
+    assert not _covered_by_sdist('docs/config.json', spec(['/frontend/**/*.json']))
+    assert not _covered_by_sdist('frontend/.prettierrc.json', spec(['/frontend/*.json/']))
+    assert not _covered_by_sdist(
+        'frontend/.prettierrc.json',
+        spec(['/frontend/**/*.json', '!/frontend/.prettierrc.json']),
+    )
+    assert _covered_by_sdist('scripts/setup.py', spec(['/scr*']))
+    assert _covered_by_sdist('README.md', spec(['**/*.md']))
+    assert _covered_by_sdist('docs/development.md', spec(['**/*.md']))
+    assert _covered_by_sdist('README.md', spec(['/README.md']))
+    assert not _covered_by_sdist('skills/README.md', spec(['/README.md']))
+    assert _covered_by_sdist('skills/README.md', spec(['README.md']))
+    assert _covered_by_sdist('src/book_library', spec(['/src/book_library/']), is_dir=True)
+    assert _covered_by_sdist('src/book_library/cli.py', spec(['/src/book_library/']))
+    assert not _covered_by_sdist('src/book_library_extra/cli.py', spec(['/src/book_library']))
+    assert _covered_by_sdist('pyproject.toml', spec([]))
+    assert not _covered_by_sdist('pyproject.toml', spec([]), is_dir=True)
