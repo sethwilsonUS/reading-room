@@ -29,6 +29,7 @@ import json
 import re
 from pathlib import Path
 from urllib.parse import urlparse
+from . import block_records
 from .local_server import local_base_url
 
 STYLE = 'chicago-18-notes-bibliography'
@@ -216,7 +217,7 @@ def _locator(lib, row, block_rows, section, override, warnings):
         return result
     pages = []
     for raw in block_rows:
-        block = json.loads(raw['data'])
+        block = block_records.decode_block_row(raw)
         # A terminal marker announces the next page but is not content on it.
         # Following text/image blocks inherit its label and count normally.
         if block.get('kind') == 'pagebreak':
@@ -394,7 +395,7 @@ def cite_passage(lib, passage_id, locator=None, segment_id=None):
     lib.read(passage_id, context=0, max_chars=500)
     with lib._db() as db:
         row = db.execute('SELECT * FROM passages WHERE id=?', (passage_id,)).fetchone()
-        blocks = db.execute('SELECT data FROM blocks WHERE work_id=? AND ordinal BETWEEN ? AND ? ORDER BY ordinal', (row['work_id'], row['first_ordinal'], row['last_ordinal'])).fetchall()
+        blocks = block_records.blocks_in_range(db, row['work_id'], row['first_ordinal'], row['last_ordinal'])
     segments = segments_for_passage(passage_id, edits, blocks)
     if not segments:
         warning = segment_conflict(passage_id, edits) or 'Source components are unavailable; recheck their recorded boundaries.'
@@ -458,7 +459,9 @@ def _cite_passage(lib, passage_id, locator=None, _segment=None):
     with lib._db() as db:
         row = db.execute('SELECT * FROM passages WHERE id=?', (passage_id,)).fetchone()
         section_row = db.execute('SELECT data FROM sections WHERE id=?', (row['section_id'],)).fetchone()
-        block_rows = db.execute('SELECT data FROM blocks WHERE work_id=? AND ordinal BETWEEN ? AND ? ORDER BY ordinal LIMIT 2001', (row['work_id'], row['first_ordinal'], row['last_ordinal'])).fetchall()
+        block_rows = [] if _segment else block_records.blocks_in_range(
+            db, row['work_id'], row['first_ordinal'], row['last_ordinal'], limit=2001
+        )
     section = json.loads(section_row['data']); warnings = list(passage.get('limitations', []))[:20]
     work_event, wb = _annotation(edits, work['id']); section_event, sb = _annotation(edits, section['id'], section.get('source_bibliography'))
     passage_bibliography=edits.get((passage_id,'bibliography'))
@@ -476,7 +479,7 @@ def _cite_passage(lib, passage_id, locator=None, _segment=None):
         section_event = {key:value for key,value in _segment['event'].items() if key not in ('value','field_events')}
         section_event['value'] = sb
         section['attribution'] = _segment['attribution']
-        block_rows = [{'data':json.dumps(block,ensure_ascii=False)} for block in _segment['blocks']]
+        block_rows = list(_segment['blocks'])
         warnings = [warning for warning in warnings if not warning.startswith((
             'This passage contains separately credited portions.',
             'A described portion still has unresolved text type or attribution;',

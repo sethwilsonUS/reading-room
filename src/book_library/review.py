@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 from urllib.parse import quote
 
+from . import block_records
 from .citations import _annotation, _display, _name_candidates, validate_bibliography
 from .passage_segments import TEXT_TYPES, validate_text_type
 from .review_education import TEXT_TYPE_GUIDE, field_education
@@ -120,6 +121,13 @@ def _field(key, label, value, *, group=GROUPS[0], kind='text', help='', example=
             **field_education(key, label, help, example)}
 
 
+_PUBLICATION_MARKERS = (
+    'ISBN', '©', 'Copyright', 'edition', 'published by',
+    'edited by', 'compiled by', 'translated by',
+    'Cataloging-in-Publication',
+)
+
+
 def _publication_evidence(db, work_id):
     """Find bounded publication candidates beyond export notices and covers.
 
@@ -127,34 +135,33 @@ def _publication_evidence(db, work_id):
     split credit labels and names together; book context never becomes a section
     byline merely because it is supplied to the same review.
     """
-    candidates = db.execute("""SELECT id,ordinal,file_id,text,data FROM blocks WHERE work_id=? AND
-        (text LIKE '%ISBN%' OR text LIKE '%©%' OR text LIKE '%Copyright%' OR
-         text LIKE '%edition%' OR text LIKE '%published by%' OR text LIKE '%edited by%' OR
-         text LIKE '%compiled by%' OR text LIKE '%translated by%' OR
-         text LIKE '%Cataloging-in-Publication%') ORDER BY ordinal LIMIT 96""", (work_id,)).fetchall()
-    candidates = [r for r in candidates if not json.loads(r['data']).get('is_boilerplate')]
-    def rank(row):
-        text = row['text'].casefold()
+    candidates = [
+        block for block in block_records.blocks_matching_text(
+            db, work_id, _PUBLICATION_MARKERS, limit=96
+        )
+        if not block.get('is_boilerplate')
+    ]
+    def rank(block):
+        text = block['text'].casefold()
         return (0 if re.search(r'\bisbn(?:-1[03])?\s*[: ]*\d', text) else
                 1 if re.search(r'\b(?:edited|compiled|translated|published) by\b|©|cataloging-in-publication', text) else 2,
-                row['ordinal'])
+                block['global_ordinal'])
     selected = {}
-    for row in sorted(candidates, key=rank)[:12]:
-        for neighbor in db.execute('SELECT id,ordinal,file_id,text,data FROM blocks WHERE work_id=? AND ordinal BETWEEN ? AND ? ORDER BY ordinal',
-                                   (work_id, row['ordinal'] - 2, row['ordinal'] + 2)):
-            data = json.loads(neighbor['data'])
-            if neighbor['text'].strip() and data.get('kind') != 'pagebreak' and not data.get('is_boilerplate'):
+    for block in sorted(candidates, key=rank)[:12]:
+        for neighbor in block_records.iter_blocks_in_range(
+            db, work_id, block['global_ordinal'] - 2, block['global_ordinal'] + 2
+        ):
+            if neighbor['text'].strip() and neighbor.get('kind') != 'pagebreak' and not neighbor.get('is_boilerplate'):
                 selected.setdefault(neighbor['id'], neighbor)
     # A title can be split across several paragraphs without an explicit label.
-    for row in db.execute('SELECT id,ordinal,file_id,text,data FROM blocks WHERE work_id=? ORDER BY ordinal LIMIT 160', (work_id,)):
-        data = json.loads(row['data'])
-        if row['text'].strip() and data.get('kind') != 'pagebreak' and not data.get('is_boilerplate'):
-            selected.setdefault(row['id'], row)
-            if sum(1 for value in selected.values() if value['ordinal'] <= row['ordinal']) >= 8:
+    for block in block_records.iter_blocks_for_work(db, work_id, limit=160):
+        if block['text'].strip() and block.get('kind') != 'pagebreak' and not block.get('is_boilerplate'):
+            selected.setdefault(block['id'], block)
+            if sum(1 for value in selected.values() if value['global_ordinal'] <= block['global_ordinal']) >= 8:
                 break
     # ISBN and credit anchors were inserted first, so the bound cannot displace
     # them with a long unrelated opening chapter.
-    return sorted(list(selected.values())[:48], key=lambda row: row['ordinal'])
+    return sorted(list(selected.values())[:48], key=lambda block: block['global_ordinal'])
 
 
 def review_context(lib, target_id):
@@ -164,18 +171,17 @@ def review_context(lib, target_id):
     works, edits = lib._effective(catalog)
     scope = 'work' if target_id in works else None
     section_id = None
+    passage_bounds = None
     with lib._db() as db:
         if scope == 'work':
             work_id = target_id
             target_data = copy.deepcopy(works[target_id])
-            selector, params = 'work_id=?', (work_id,)
             passage_rows = db.execute('SELECT id,section_id,first_ordinal,last_ordinal FROM passages WHERE work_id=? AND boilerplate=0 ORDER BY ordinal', (work_id,)).fetchall()
         else:
             row = db.execute('SELECT * FROM sections WHERE id=?', (target_id,)).fetchone()
             if row:
                 scope, work_id, section_id = 'section', row['work_id'], target_id
                 target_data = json.loads(row['data'])
-                selector, params = 'section_id=?', (target_id,)
                 passage_rows = db.execute('SELECT id,section_id,first_ordinal,last_ordinal FROM passages WHERE section_id=? AND boilerplate=0 ORDER BY ordinal', (target_id,)).fetchall()
             else:
                 row = db.execute('SELECT * FROM passages WHERE id=?', (target_id,)).fetchone()
@@ -184,57 +190,62 @@ def review_context(lib, target_id):
                 scope, work_id, section_id = 'passage', row['work_id'], row['section_id']
                 target_data = json.loads(db.execute('SELECT data FROM sections WHERE id=?', (section_id,)).fetchone()[0])
                 target_data.update(attribution=row['attribution'], **{k: v for k, v in json.loads(row['data']).items() if k in ('text_type', 'notes')})
-                selector, params = 'work_id=? AND ordinal BETWEEN ? AND ?', (work_id, row['first_ordinal'], row['last_ordinal'])
+                passage_bounds = (row['first_ordinal'], row['last_ordinal'])
                 passage_rows = [row]
         if work_id not in works:
             raise ValueError('The containing book is unavailable.')
         work = works[work_id]
         source_section = json.loads(db.execute('SELECT data FROM sections WHERE id=?', (section_id,)).fetchone()[0]) if section_id else {}
-        # SQL is assembled only from the fixed selectors above, never user text.
-        rows = db.execute('SELECT id,ordinal,file_id,text,data FROM blocks WHERE ' + selector + ' ORDER BY ordinal', params).fetchall()
-        content_rows = [r for r in rows if r['text'].strip() and json.loads(r['data']).get('kind') != 'pagebreak'
-                        and not json.loads(r['data']).get('is_boilerplate')]
+        if scope == 'work':
+            rows = block_records.blocks_for_work(db, work_id)
+        elif scope == 'section':
+            rows = block_records.blocks_for_section(db, target_id)
+        else:
+            rows = block_records.blocks_in_range(db, work_id, passage_bounds[0], passage_bounds[1])
+        content_rows = [
+            block for block in rows
+            if block['text'].strip() and block.get('kind') != 'pagebreak' and not block.get('is_boilerplate')
+        ]
         chosen = content_rows if len(content_rows) <= 64 else content_rows[:40] + content_rows[-24:]
         # Source-supported bylines and publication matter can be outside a small target.
         supporting = _publication_evidence(db, work_id)
-        publication_candidates = {row['id'] for row in supporting}
+        publication_candidates = {block['id'] for block in supporting}
         all_rows = list(chosen)
-        seen = {r['id'] for r in all_rows}
-        for row in supporting:
-            if row['id'] not in seen:
-                all_rows.append(row); seen.add(row['id'])
-        membership = [[r['id'], r['file_id'], hashlib.sha256(r['text'].encode()).hexdigest()] for r in rows]
+        seen = {block['id'] for block in all_rows}
+        for block in supporting:
+            if block['id'] not in seen:
+                all_rows.append(block); seen.add(block['id'])
+        membership = [[block['id'], block['file_id'], hashlib.sha256(block['text'].encode()).hexdigest()] for block in rows]
         units = {}
-        for row in all_rows:
-            unit = db.execute('SELECT unit_id FROM unit_blocks WHERE block_id=? ORDER BY unit_id LIMIT 1', (row['id'],)).fetchone()
+        for block in all_rows:
+            unit = db.execute('SELECT unit_id FROM unit_blocks WHERE block_id=? ORDER BY unit_id LIMIT 1', (block['id'],)).fetchone()
             if unit:
-                units[row['id']] = unit[0]
+                units[block['id']] = unit[0]
     files = [f for f in catalog['files'].values() if f['work_id'] == work_id]
     source_current, source_signature = _source_current(files)
     file_map = {f['id']: f for f in files}
-    target_blocks = {r['id'] for r in rows}
+    target_blocks = {block['id'] for block in rows}
     evidence = []
     remaining = 60000
     target_truncated = False
-    for row in all_rows:
-        data = json.loads(row['data'])
-        if not row['text'].strip() or data.get('kind') == 'pagebreak':
+    for block in all_rows:
+        if not block['text'].strip() or block.get('kind') == 'pagebreak':
             continue
         limit = min(4000, remaining)
         if limit <= 0:
             break
-        text = row['text'][:limit]
-        target_truncated = target_truncated or (row['id'] in target_blocks and text != row['text'])
+        text = block['text'][:limit]
+        target_truncated = target_truncated or (block['id'] in target_blocks and text != block['text'])
         remaining -= len(text)
-        link = '/units/' + quote(units[row['id']], safe='') + '?anchor=' + quote(row['id'], safe='') + '#' + quote(row['id'], safe='') if row['id'] in units else '/read/' + quote(passage_rows[0]['id'], safe='') if passage_rows else '/books/' + quote(work_id, safe='')
-        evidence.append({'id': row['id'], 'text': text, 'locator': data.get('locator', {}),
-                         'content_hash': hashlib.sha256(row['text'].encode()).hexdigest(),
-                         'location': data.get('location', Path(file_map.get(row['file_id'], {}).get('path', '')).name),
-                         'read_url': link, 'file_id': row['file_id'], 'kind': data.get('kind', 'paragraph'),
-                         'ordinal': row['ordinal'],
-                         'scope': 'target' if row['id'] in target_blocks else 'book',
-                         'role': 'target_text' if scope != 'work' and row['id'] in target_blocks else 'publication_candidate' if row['id'] in publication_candidates else 'target_text' if row['id'] in target_blocks else 'book_context',
-                         'in_target': row['id'] in target_blocks, 'fragment': text != row['text']})
+        link = '/units/' + quote(units[block['id']], safe='') + '?anchor=' + quote(block['id'], safe='') + '#' + quote(block['id'], safe='') if block['id'] in units else '/read/' + quote(passage_rows[0]['id'], safe='') if passage_rows else '/books/' + quote(work_id, safe='')
+        evidence.append({'id': block['id'], 'text': text, 'locator': block.get('locator', {}),
+                         'content_hash': hashlib.sha256(block['text'].encode()).hexdigest(),
+                         'location': block.get('location', Path(file_map.get(block['file_id'], {}).get('path', '')).name),
+                         'read_url': link, 'file_id': block['file_id'], 'kind': block.get('kind', 'paragraph'),
+                         'ordinal': block['global_ordinal'],
+                         'scope': 'target' if block['id'] in target_blocks else 'book',
+                         'role': 'target_text' if scope != 'work' and block['id'] in target_blocks else 'publication_candidate' if block['id'] in publication_candidates else 'target_text' if block['id'] in target_blocks else 'book_context',
+                         'in_target': block['id'] in target_blocks, 'fragment': text != block['text']})
     if not source_current:
         # Old text is not presented as fresh evidence after the original changes.
         evidence = []
@@ -356,11 +367,10 @@ def review_context(lib, target_id):
                                 example=example))
     coverage_complete = source_current and bool(content_rows) and len(ordered_target) == len(content_rows) and not target_truncated
     headings = [e['text'] for e in evidence if e['in_target'] and e['kind'] == 'heading']
-    block_details = [json.loads(r['data']) for r in rows]
-    known_types = {b.get('text_type') for b in block_details if b.get('text_type') not in (None, '', 'unknown')}
+    known_types = {b.get('text_type') for b in rows if b.get('text_type') not in (None, '', 'unknown')}
     boundary_risk = scope != 'work' and (not coverage_complete or len(headings) > 1 or target_data.get('text_type') == 'mixed'
                                          or len(known_types) > 1 or 'mixed' in known_types
-                                         or any(b.get('attribution_scope') == 'segment' for b in block_details))
+                                         or any(b.get('attribution_scope') == 'segment' for b in rows))
     warnings = []
     if scope != 'work':
         warnings.append('Changes apply to this entire ' + ('indexed passage' if scope == 'passage' else 'indexed section') + '. A heading does not prove that all included material has the same author.')

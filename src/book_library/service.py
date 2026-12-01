@@ -1,6 +1,7 @@
 from __future__ import annotations
 import collections, copy, gzip, hashlib, json, os, re, sqlite3, time, unicodedata
 from pathlib import Path
+from . import block_records
 from .storage import now, uid, stable, digest, read_json, atomic_json, writer, append_jsonl, jsonl, SCHEMA, connect
 from .defaults import FOCUSES, TAXONOMY
 from .install_defaults import default_library_root
@@ -379,9 +380,7 @@ class Library:
         if not records and self._active():
             with self._db() as old:
                 for section in old.execute('SELECT id,work_id,title FROM sections'):
-                    blocks=old.execute('SELECT data FROM blocks WHERE section_id=? ORDER BY ordinal LIMIT 8',(section['id'],)).fetchall()
-                    blocks=[json.loads(b['data']) for b in blocks]
-                    blocks=[b for b in blocks if not b.get('is_boilerplate')]
+                    blocks=[b for b in block_records.blocks_for_section(old,section['id'],limit=8) if not b.get('is_boilerplate')]
                     first=blocks[0] if blocks else None
                     if section['title']=='Front matter':
                         native='front:'+section['work_id'];signature=native
@@ -700,7 +699,7 @@ class Library:
             from .passage_segments import validate_segments
             with self._db() as db:
                 p=db.execute('SELECT * FROM passages WHERE id=?',(target_id,)).fetchone()
-                rows=db.execute('SELECT data FROM blocks WHERE work_id=? AND ordinal BETWEEN ? AND ? ORDER BY ordinal',(p['work_id'],p['first_ordinal'],p['last_ordinal'])).fetchall()
+                rows=block_records.blocks_in_range(db,p['work_id'],p['first_ordinal'],p['last_ordinal'])
             validate_segments(value,rows)
         rec={**data,'id':uid('edit'),'target_id':target_id,'origin':data.get('origin','user'),'status':data.get('status','provisional'),'created_at':now()}
         return rec
@@ -1045,12 +1044,10 @@ class Library:
             allowed_files={fid for r in nearby for fid in json.loads(r['data'])['file_ids']}
             first=min(r['first_ordinal'] for r in nearby);last=max(r['last_ordinal'] for r in nearby)
             raw=[]
-            for row in db.execute('SELECT * FROM blocks WHERE work_id=? AND ordinal BETWEEN ? AND ? ORDER BY ordinal',(p['work_id'],first-1,last+1)):
-                if row['file_id'] not in allowed_files:continue
-                b=json.loads(row['data'])
+            for b in block_records.iter_blocks_in_range(db,p['work_id'],first-1,last+1,allowed_file_ids=allowed_files):
                 if b.get('is_boilerplate'):continue
-                if not first<=row['ordinal']<=last and not (b.get('image_refs') and not b['text'].strip()):continue
-                b['selected']=p['first_ordinal']<=row['ordinal']<=p['last_ordinal'];raw.append(b)
+                if not first<=b['global_ordinal']<=last and not (b.get('image_refs') and not b['text'].strip()):continue
+                b['selected']=p['first_ordinal']<=b['global_ordinal']<=p['last_ordinal'];raw.append(b)
             selected=[b for b in raw if b['selected'] and b['text'].strip()]
             cursor=0;end=min(len(p['text']),offset+max_chars);chosen=[]
             for b in selected:

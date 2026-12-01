@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from urllib.parse import urlencode
 
+from . import block_records
+
 
 def section(lib, section_id, work_id=None):
     with lib._db() as db:
@@ -111,15 +113,18 @@ def _note_links(blocks):
 def _passage_ranges(db, passage, start, end):
     if not 0 <= start < end <= len(passage['text']):
         raise ValueError('Search excerpt coordinates are outside the source passage.')
-    rows = db.execute('SELECT id,text,data FROM blocks WHERE work_id=? AND ordinal BETWEEN ? AND ? ORDER BY ordinal', (passage['work_id'], passage['first_ordinal'], passage['last_ordinal'])).fetchall()
     ranges = []; position = 0
-    for b in rows:
-        if not b['text'].strip():
+    for b in block_records.iter_block_text_views_in_range(
+        db, passage['work_id'], passage['first_ordinal'], passage['last_ordinal']
+    ):
+        if not b.text.strip():
             continue
-        lo, hi = max(0, start-position), min(len(b['text']), end-position)
-        if lo < hi and json.loads(b['data']).get('kind') != 'pagebreak':
-            ranges.append({'block_id': b['id'], 'start': lo, 'end': hi})
-        position += len(b['text'])+2
+        lo, hi = max(0, start-position), min(len(b.text), end-position)
+        if lo < hi and b.kind != 'pagebreak':
+            ranges.append({'block_id': b.id, 'start': lo, 'end': hi})
+        position += len(b.text)+2
+        if position >= end:
+            break
     return ranges
 
 
@@ -136,8 +141,7 @@ def read_unit(lib, unit_id, anchor=None, cursor=0, max_chars=200000, match=None,
             raise ValueError('Reading unit unavailable; synchronize or consult source history.')
         unit = {**json.loads(row['data']), **{k: row[k] for k in ('id', 'work_id', 'title', 'node_id', 'ordinal')}}
         work = json.loads(db.execute('SELECT data FROM works WHERE id=?', (unit['work_id'],)).fetchone()[0])
-        rows = db.execute("SELECT b.*,ub.role FROM unit_blocks ub JOIN blocks b ON b.id=ub.block_id WHERE ub.unit_id=? ORDER BY CASE ub.role WHEN 'note' THEN 1 ELSE 0 END,ub.ordinal,b.id", (unit_id,)).fetchall()
-        members = [{**json.loads(r['data']), 'section_id': r['section_id'], 'role': r['role']} for r in rows]
+        members = block_records.blocks_for_unit(db, unit_id)
         raw = [b for b in members if not b.get('is_boilerplate') and b.get('kind') != 'pagebreak' and (b['text'].strip() or b.get('image_refs'))]
         # Outline links can start at a genuine source page marker. Markers are
         # members of the unit but intentionally have no rendered text block.
