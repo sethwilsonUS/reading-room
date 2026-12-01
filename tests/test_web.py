@@ -216,9 +216,16 @@ def theme_styles(client):
     css = (Path(__file__).parents[1] / "frontend/src/styles.css").read_text()
     light = re.search(r":root\s*\{([^}]+)\}", css).group(1)
     dark = re.search(r"@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root:not\(\[data-theme\]\)\s*\{([^}]+)\}", css).group(1)
+    high_contrast = re.search(r""":root\[data-theme=['"]high-contrast['"]\]\s*\{([^}]+)\}""", css).group(1)
     def colors(block):
         return dict(re.findall(r"--([\w-]+):\s*(#[\da-fA-F]{6})", block))
-    return css, {"light": colors(light), "dark": colors(light) | colors(dark)}
+    paper_colors = colors(light)
+    return css, {
+        "light": paper_colors,
+        "paper": paper_colors,
+        "dark": paper_colors | colors(dark),
+        "high-contrast": paper_colors | colors(high_contrast),
+    }
 
 
 def contrast_ratio(foreground, background):
@@ -231,21 +238,34 @@ def contrast_ratio(foreground, background):
 
 
 def test_theme_defaults_to_system_and_supports_explicit_overrides(theme_styles, client):
+    from pathlib import Path
     css, themes = theme_styles
     assert re.search(r"color-scheme:\s*light dark", css)
-    assert themes["light"]["paper"] != themes["dark"]["paper"]
-    assert themes["light"]["ink"] != themes["dark"]["ink"]
+    assert re.search(r""":root\[data-theme=['"]paper['"]\]""", css)
+    assert themes["paper"]["paper"] != themes["dark"]["paper"]
+    assert themes["paper"]["ink"] != themes["dark"]["ink"]
+    assert themes["paper"]["oak"] != themes["dark"]["oak"]
+    assert themes["high-contrast"]["paper"] != themes["dark"]["paper"]
+    assert themes["high-contrast"]["ink"] != themes["dark"]["ink"]
     explicit = re.search(r""":root\[data-theme=['"]dark['"]\]\s*\{([^}]+)\}""", css).group(1)
     explicit_colors = dict(re.findall(r"--([\w-]+):\s*(#[\da-fA-F]{6})", explicit))
+    assert explicit_colors
     assert all(themes["dark"][key] == value for key, value in explicit_colors.items())
     # The header and skip link need their own focus color on the oak surface.
     for selector in (".masthead :focus-visible", ".skip-link:focus"):
         rule = re.search(re.escape(selector) + r"\s*\{([^}]+)\}", css).group(1)
         assert re.search(r"outline-color:\s*var\(--brass\)", rule)
+    # Pre-paint script remains wholly local and supports paper, dark, high-contrast, and display settings.
+    init_js = (Path(__file__).parents[1] / "frontend/public/theme-init.js").read_text()
+    assert "high-contrast" in init_js and "paper" in init_js and "reading-room-reading-display" in init_js
+    assert "http://" not in init_js and "https://" not in init_js
 
 
-@pytest.mark.parametrize("theme", ["light", "dark"])
-def test_reading_theme_text_controls_and_focus_meet_aa(theme_styles, theme):
+@pytest.mark.parametrize(
+    ("theme", "text_minimum", "ui_minimum"),
+    [("paper", 4.5, 3.0), ("dark", 4.5, 3.0), ("high-contrast", 7.0, 7.0)],
+)
+def test_reading_theme_text_controls_and_focus_meet_aa(theme_styles, theme, text_minimum, ui_minimum):
     _, themes = theme_styles
     colors = themes[theme]
     # Check the actual palette, allowing changes in hue without weakening contrast.
@@ -254,18 +274,34 @@ def test_reading_theme_text_controls_and_focus_meet_aa(theme_styles, theme):
                   for surface in ("paper", "paper-light", "wash")]
     text_pairs += [("lede", "paper"), ("placeholder", "paper-light"),
                    ("button-ink", "teal"), ("button-ink", "teal-dark"),
-                   ("paper", "ink")]
+                   ("paper", "ink"), ("mark-ink", "mark-bg")]
     text_pairs += [(foreground, surface)
                    for foreground in ("masthead-ink", "masthead-muted", "brass")
                    for surface in ("oak", "oak-raised")]
     ui_pairs = [(foreground, surface)
-                for foreground in ("control-border", "focus")
+                for foreground in ("control-border", "focus", "line", "teal")
                 for surface in ("paper", "paper-light", "wash")]
     ui_pairs += [("brass", surface) for surface in ("oak", "oak-raised")]
-    for pairs, minimum in ((text_pairs, 4.5), (ui_pairs, 3)):
+    for pairs, minimum in ((text_pairs, text_minimum), (ui_pairs, ui_minimum)):
         for foreground, background in pairs:
             ratio = contrast_ratio(colors[foreground], colors[background])
             assert ratio >= minimum, f"{theme}: {foreground} on {background} is {ratio:.2f}:1"
+
+
+def test_bundled_frontend_fonts_are_local_and_csp_safe():
+    from pathlib import Path
+    dist_assets = Path(__file__).parents[1] / "src/book_library/frontend_dist/assets"
+    if not dist_assets.is_dir():
+        pytest.skip("Frontend bundle not built in this environment")
+    woff2_files = list(dist_assets.glob("*atkinson-hyperlegible*.woff2"))
+    assert woff2_files, "Built frontend_dist/assets must bundle local Atkinson Hyperlegible .woff2 fonts"
+    css_files = list(dist_assets.glob("*.css"))
+    assert css_files
+    combined_css = "\n".join(path.read_text(encoding="utf-8") for path in css_files)
+    assert "Atkinson Hyperlegible" in combined_css
+    assert not re.search(r"url\(\s*['\"]?\s*(?:https?:|//)", combined_css, re.IGNORECASE)
+    assert not re.search(r"@import\s+(?:url\(\s*)?['\"]?\s*(?:https?:|//)", combined_css, re.IGNORECASE)
+    assert not re.search(r"url\(\s*['\"]?\s*data:(?:font/|application/(?:font|x-font))", combined_css, re.IGNORECASE)
 
 
 

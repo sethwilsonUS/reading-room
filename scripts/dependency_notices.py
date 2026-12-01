@@ -58,7 +58,7 @@ def generate():
     (ROOT / 'frontend/public/third-party-notices.txt').write_text(notice_text('Browser runtime dependency notices\n' + '\n'.join(node_text)))
     (ROOT / 'NOTICE.md').write_text('''# Attribution and third-party notices
 
-The Reading Room's original code, agent skills, documentation, SVG mark, and synthetic demonstration text are distributed under the MIT license. Copyright © 2026 Seth Wilson. The geometric SVG mark uses no external imagery; the UI uses system fonts.
+The Reading Room's original code, agent skills, documentation, SVG mark, and synthetic demonstration text are distributed under the MIT license. Copyright © 2026 Seth Wilson. The geometric SVG mark uses no external imagery; the UI uses system fonts plus the locally bundled Atkinson Hyperlegible font (SIL Open Font License 1.1).
 
 Books, acquired source files, and personal research are not included and are not licensed by this project. Synthetic tests may use real publication or contributor names to exercise attribution conventions; their test prose is invented.
 

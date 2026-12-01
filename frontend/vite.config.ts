@@ -5,7 +5,12 @@ import tailwindcss from '@tailwindcss/vite';
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   html: { cspNonce: '__READING_ROOM_NONCE__' },
-  build: { outDir: '../src/book_library/frontend_dist', emptyOutDir: true },
+  build: {
+    outDir: '../src/book_library/frontend_dist',
+    emptyOutDir: true,
+    // Keep font assets emitted under /assets/ so strict `font-src 'self'` CSP never encounters data: URIs.
+    assetsInlineLimit: 0,
+  },
   server: {
     host: '127.0.0.1',
     port: 18765,

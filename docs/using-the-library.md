@@ -42,6 +42,10 @@ The CLI exposes the same source context. Replace the uppercase identifiers with 
 
 For long units, follow the returned continuation information. Source structure, text availability, semantic coverage, and verified bibliography are separate measurements. An exported heading does not prove authorship, and a source mention does not necessarily mean sustained coverage of a subject.
 
+### Reading themes and display scaling
+
+Use the **Appearance** control in the header or **Display options** inside a reading view to choose between **System** (follows macOS light or dark appearance by default), **Paper**, **Dark**, and **High contrast** themes. Reading views also provide in-app controls for text size (90%–270%), font family (Book serif, Clean sans, or locally bundled Atkinson Hyperlegible under SIL OFL 1.1), line spacing, and line length. Preferences are stored locally in the browser or desktop window and reflow reading text inside the window without horizontal panning; automated contrast and reflow checks supplement, rather than replace, manual zoom and screen-reader listening checks.
+
 ## Create citation drafts
 
 Choose **Cite this passage** or a reading unit's citation action for Chicago notes-and-bibliography drafts. The app provides a full note, shortened note, and bibliography entry. Copy or export plain text, Markdown, or JSON.

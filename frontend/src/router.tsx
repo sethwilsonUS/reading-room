@@ -8,6 +8,7 @@ import {
   useRouteError,
 } from 'react-router-dom';
 import { useEffect, useState } from 'react';
+import { THEME_OPTIONS, themeLabel, useReadingPreferences } from './preferences';
 import { ErrorMessage, FragmentLink } from './ui';
 
 const navigation = [
@@ -21,41 +22,28 @@ const navigation = [
 ] as const;
 
 function Appearance() {
-  const [choice, setChoice] = useState(() => document.documentElement.dataset.theme ?? 'system');
-  useEffect(() => {
-    function changed(event: StorageEvent) {
-      if (event.key !== null && event.key !== 'reading-room-appearance') return;
-      const value =
-        event.newValue === 'light' || event.newValue === 'dark' ? event.newValue : 'system';
-      setChoice(value);
-      if (value === 'system') delete document.documentElement.dataset.theme;
-      else document.documentElement.dataset.theme = value;
-    }
-    window.addEventListener('storage', changed);
-    return () => window.removeEventListener('storage', changed);
-  }, []);
+  const { theme, setTheme } = useReadingPreferences();
+  const [announcement, setAnnouncement] = useState('');
   return (
     <div className="appearance-control">
       <label htmlFor="appearance">Appearance</label>
       <select
         id="appearance"
-        value={choice}
+        value={theme}
         onChange={(event) => {
-          const value = event.target.value;
-          setChoice(value);
-          if (value === 'system') delete document.documentElement.dataset.theme;
-          else document.documentElement.dataset.theme = value;
-          try {
-            localStorage.setItem('reading-room-appearance', value);
-          } catch {
-            /* A session-only choice is still useful. */
-          }
+          const next = setTheme(event.target.value);
+          setAnnouncement(`Appearance set to ${themeLabel(next)}.`);
         }}
       >
-        <option value="system">System</option>
-        <option value="light">Light</option>
-        <option value="dark">Dark</option>
+        {THEME_OPTIONS.map((option) => (
+          <option key={option.value} value={option.value}>
+            {option.label}
+          </option>
+        ))}
       </select>
+      <span className="visually-hidden" aria-live="polite" aria-atomic="true">
+        {announcement}
+      </span>
     </div>
   );
 }
