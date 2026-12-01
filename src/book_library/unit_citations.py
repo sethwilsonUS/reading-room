@@ -13,7 +13,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-from . import citations
+from . import block_records, citations
 from .local_server import local_base_url
 from .storage import append_jsonl, digest, jsonl, now, stable, writer
 
@@ -33,15 +33,11 @@ def _load_unit(lib, unit_id):
         unit = {**json.loads(row['data']), **{k: row[k] for k in ('id', 'work_id', 'node_id', 'title', 'ordinal')}}
         work_row = db.execute('SELECT data FROM works WHERE id=?', (unit['work_id'],)).fetchone()
         work = json.loads(work_row['data'])
-        rows = db.execute('''SELECT b.*, ub.role AS unit_role FROM unit_blocks ub
-            JOIN blocks b ON b.id=ub.block_id WHERE ub.unit_id=?
-            ORDER BY CASE ub.role WHEN 'note' THEN 1 ELSE 0 END, ub.ordinal, b.id''', (unit_id,)).fetchall()
         blocks = []
-        for row in rows:
-            block = json.loads(row['data'])
+        for block in block_records.blocks_for_unit(db, unit_id):
             if block.get('is_boilerplate') or block.get('kind') == 'pagebreak' or not block.get('text', '').strip():
                 continue
-            block.update(id=row['id'], section_id=row['section_id'], global_ordinal=row['ordinal'], unit_role=row['unit_role'])
+            block['unit_role'] = block['role']
             blocks.append(block)
         sections = {r['id']: json.loads(r['data']) for r in db.execute('SELECT id,data FROM sections WHERE work_id=?', (unit['work_id'],))}
     if not blocks:
@@ -184,13 +180,12 @@ class _CitationContext:
         self.db = sqlite3.connect(':memory:')
         self.db.row_factory = sqlite3.Row
         self.db.executescript('''CREATE TABLE passages(id,work_id,section_id,first_ordinal,last_ordinal,data);
-            CREATE TABLE sections(id,data); CREATE TABLE blocks(work_id,ordinal,data);''')
+            CREATE TABLE sections(id,data);''')
         files = list(dict.fromkeys(b['file_id'] for b in blocks))
         self.db.execute('INSERT INTO passages VALUES(?,?,?,?,?,?)',
                         (passage_id, work['id'], section['id'], 0, len(blocks)-1, json.dumps({'file_ids': files})))
         self.db.execute('INSERT INTO sections VALUES(?,?)', (section['id'], json.dumps(section, ensure_ascii=False)))
-        self.db.executemany('INSERT INTO blocks VALUES(?,?,?)',
-                            ((work['id'], i, json.dumps(b, ensure_ascii=False)) for i, b in enumerate(blocks)))
+        block_records.create_memory_blocks(self.db, work['id'], section['id'], blocks)
         self.passage = {'id': passage_id, 'work_id': work['id'], 'attribution': attribution or section.get('attribution', ''), 'limitations': []}
 
     def __getattr__(self, name):
@@ -219,7 +214,7 @@ def _render_extent(lib, work, section, blocks, edits, *, passage_id=None, compon
         bibliography = component['bibliography']
     resolved = None
     if locator is None and bibliography.get('type') != 'scripture':
-        candidate = citations._locator(lib, {}, [{'data': json.dumps(b)} for b in blocks], section, None, [])
+        candidate = citations._locator(lib, {}, blocks, section, None, [])
         if candidate['origin'] == 'source_page_markers':
             # Verified endnotes may be far from the body. Express disjoint
             # printed pages as disjoint ranges, never a misleading envelope.
@@ -296,8 +291,9 @@ def _credit_groups(lib, unit, blocks, sections, edits):
                 conflicts[passage['id']] = conflict
             if not edits.get((passage['id'], 'segments')) or conflict:
                 continue
-            rows = db.execute('SELECT data FROM blocks WHERE work_id=? AND ordinal BETWEEN ? AND ? ORDER BY ordinal',
-                              (unit['work_id'], passage['first_ordinal'], passage['last_ordinal'])).fetchall()
+            rows = block_records.blocks_in_range(
+                db, unit['work_id'], passage['first_ordinal'], passage['last_ordinal']
+            )
             for segment in segments_for_passage(passage['id'], edits, rows):
                 for block in segment['blocks']:
                     components[block['id']] = segment

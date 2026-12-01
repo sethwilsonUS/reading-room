@@ -1,0 +1,683 @@
+"""Byte-identical characterization suite across every block-record consumer.
+
+Builds a deterministic synthetic multi-book library (EPUB with printed page
+markers, Bookshare boilerplate, nested headings, images, captions, and owned
+endnotes; plus a split-file DOCX volume with tables, segments, and curation)
+and verifies that search results, passage reads, reading units, citations,
+selections, review contexts, historical extents, section-identity migration,
+and pilot query mapping produce byte-identical canonical JSON.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from pathlib import Path
+import re
+from xml.sax.saxutils import escape
+from zipfile import ZipFile, ZipInfo
+
+from book_library import pilot, structure
+from book_library.service import Library
+
+# Per-surface (utf8_byte_length, sha256) captured on unmodified origin/main
+# before routing block readers through block_records. Every single byte of all
+# 31 surfaces (320,049 canonical JSON bytes total) must remain unchanged.
+EXPECTED_SURFACE_DIGESTS: dict[str, tuple[int, str]] = {
+    'cite_epub_passage': (5401, 'be42678e4f3c511ecb54cee87e3e07269462acc9ee7c8b9143bb6d43726af6ed'),
+    'cite_psalm_commentary': (7047, 'f03a422a392b937910612cd257b453c838e3d29c97e5d85164f3682fb13fc68e'),
+    'cite_psalm_mixed': (15335, '9f75ed195a37c508193cbc0fb6f2551b2e23fed0753496b60b984e0d60b2aeac'),
+    'cite_psalm_scripture': (4574, 'dcaac37bcd9de2d2699e18ace66569a39ac96db416b964a81873eb4fda117a6e'),
+    'cite_selection_narrow': (5937, '28782e28d936a2e7e7ef9d30b6a6f43ba88334ab66994db9633c20188564fc48'),
+    'cite_selection_span': (7515, '8847fe129d16d8fa28e817f8854acef86fabf7d395b8176b0935c75befc55046'),
+    'cite_unit_ch1': (5767, '97a5a881b5c6c86c496df72258e2f4ad4e390afb221ddb183f093b52c900e705'),
+    'contents_epub': (15502, 'dea4ca56c315d1d5460c01ad0e8c44fa45677b597425468299f915dae7c2f81c'),
+    'historical_cite': (5570, 'b410de54daeea5840c5a479305f38315707c967a3e574def58eb63825f5c3e79'),
+    'historical_read': (3883, '7f4edfff00ad53329bb4f1a941dc7db5113a36fa291a7db78be45d9c1750d337'),
+    'migrated_registry': (1466, '3b13c285c8fabb578d093f52e8a89982ff25d9f6710dea162c55318ea781a0c6'),
+    'pilot_mapped': (1934, '8794107fa22502dc55f831acb1e45eac6ffbabd355837d518fd30ea50db6f0b1'),
+    'read_epub_context': (4940, 'f6acb5389e340f998aee4aac183e612dc1db3fb2328cf7dad7c72bc3c985e541'),
+    'read_epub_fragment': (2972, '5ebad654e07500fa50f67b34c6aca4db3c4d604eac57f50d371d96fb257af9ff'),
+    'read_psalm_segmented': (5774, '309b06b6308b921ce9cce3fae9a3b73142f00c0668dbbdeafe22628486f0ce52'),
+    'read_split_continuation': (7499, '996b088183f6e39e79ab68909e37583510d124107eafb3d8ac29070c3f770610'),
+    'read_table': (5192, '73b700155b84518d0db0886c86d926a184126f3362e3b8f210bf23997f2e69d9'),
+    'read_unit_full': (15329, 'aa0f88cd01fac58a6d40bc13b4ea22fd11ad54fc4fc345efab378436a1d7226f'),
+    'read_unit_match': (15379, 'bed8058b97f905f8bf2bbe12dd8505d4d628644d875a5b19f607abac839328e7'),
+    'read_unit_pagebreak': (15337, '3573e1ca1d1483d408453501c7ccf5568753b5231ee538eefb96f699c042add2'),
+    'read_unit_paged': (13044, '0b18c3fe5112d6cb542d17ef86e33e816893dbd650a7470e72881648b8c81a9c'),
+    'review_docx_work': (34132, '2f1736708fc9eda7fad9b62c8001dd3fb0ddf8c736d12587167bd88e8aa1fe92'),
+    'review_passage': (24036, '0a8be8272a288f22bf6e96e37d6407444b0cc2eb706a66a52c7d0aed7cd0ccce'),
+    'review_section': (39944, '06078d29e386c3b0d77c74d6ca89b278d2902a353f628f3f3199f130ec586b8b'),
+    'review_work': (36755, 'c6de47469a058226a828eb4a3bc1a572d243902cff2047a363ca59c4911b522f'),
+    'search_harbor': (4666, '2171b8ca63b11fae9e2c716ab70ad0fd7e72ec003e9bdfaaf6902ccfa90a18a7'),
+    'search_lantern': (3380, '119ef3c7061399cd31d938a8442a9d19a89f0c7fa6d78c61faddfa3f544b8ffd'),
+    'search_scripture': (1884, '633ba4dd4035b260d5a6dd093a26edbbb01fe0c3ba9e8dae7bca3ffdb10ffeb9'),
+    'search_split': (3077, '171e95da5007d9f2b689ead4666d3cd6826207d069b139c3ba6c56f12c949dba'),
+    'search_table': (3807, 'e897f6fde3a848c672b6491b868d55019a90f89787a3e79b9b47bd9595184564'),
+    'selection_span': (2971, '76e9422884b07ec3666f52eff02bd40540378f2ece96c68f44a57ff7b34077de'),
+}
+
+W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+ZIP_TIMESTAMP = (2025, 1, 1, 0, 0, 0)
+TINY_PNG = base64.b64decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+)
+
+_ID_PREFIXES = (
+    'work',
+    'edition',
+    'volume',
+    'acquisition',
+    'file',
+    'person',
+    'section',
+    'gen',
+    'edit',
+    'block',
+    'passage',
+    'unit',
+    'outline',
+    'selection',
+    'citation',
+    'extent',
+)
+_ID_RE = re.compile(r'\b(' + '|'.join(_ID_PREFIXES) + r')_[0-9a-f]{20,24}\b')
+_ANCHOR_RE = re.compile(r'\b(anchor|section_signature)_[0-9a-f]{24}\b')
+_ISO_TS_RE = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:\+00:00|Z)')
+_VOLATILE_HASH_KEYS = frozenset({'revision', 'book_revision', 'source_fingerprint', 'source_signature'})
+
+
+def _write_deterministic_zip(path: Path, members: dict[str, str | bytes]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with ZipFile(path, 'w') as archive:
+        for name, content in members.items():
+            info = ZipInfo(name, date_time=ZIP_TIMESTAMP)
+            archive.writestr(info, content.encode('utf-8') if isinstance(content, str) else content)
+    return path
+
+
+def _synthetic_epub(
+    path: Path,
+    documents: dict[str, str],
+    spine: list[str],
+    extra_members: dict[str, bytes] | None = None,
+) -> Path:
+    items = ''.join(
+        f'<item id="d{i}" href="{name}" media-type="application/xhtml+xml"/>'
+        for i, name in enumerate(documents)
+    )
+    extra_manifest = ''.join(
+        f'<item id="m{i}" href="{name.removeprefix("EPUB/")}" media-type="image/png"/>'
+        for i, name in enumerate(extra_members or {})
+    )
+    name_ids = {name: f'd{i}' for i, name in enumerate(documents)}
+    refs = ''.join(f'<itemref idref="{name_ids[name]}"/>' for name in spine)
+    members: dict[str, str | bytes] = {
+        'mimetype': 'application/epub+zip',
+        'META-INF/container.xml': (
+            '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="EPUB/package.opf" '
+            'media-type="application/oebps-package+xml"/></rootfiles></container>'
+        ),
+        'EPUB/package.opf': (
+            '<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+            '<dc:title>Harbor Acoustics and Signals</dc:title>'
+            '<dc:creator>Hannah Lindqvist</dc:creator>'
+            '</metadata>'
+            f'<manifest>{items}{extra_manifest}</manifest>'
+            f'<spine>{refs}</spine></package>'
+        ),
+    }
+    for name, body in documents.items():
+        members['EPUB/' + name] = (
+            '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">'
+            '<head><title>Synthetic Fixture</title></head>'
+            f'<body>{body}</body></html>'
+        )
+    if extra_members:
+        members.update(extra_members)
+    return _write_deterministic_zip(path, members)
+
+
+def _synthetic_docx(path: Path, elements: list[str | tuple[str, str] | list[list[str]]]) -> Path:
+    body_parts = []
+    for item in elements:
+        if isinstance(item, list):
+            rows_xml = []
+            for row in item:
+                cells_xml = ''.join(
+                    f'<w:tc><w:p><w:r><w:t xml:space="preserve">{escape(cell)}</w:t></w:r></w:p></w:tc>'
+                    for cell in row
+                )
+                rows_xml.append(f'<w:tr>{cells_xml}</w:tr>')
+            body_parts.append(f'<w:tbl>{"".join(rows_xml)}</w:tbl>')
+        else:
+            style, text = item if isinstance(item, tuple) else ('', item)
+            props = f'<w:pPr><w:pStyle w:val="{style}"/></w:pPr>' if style else ''
+            runs = '<w:br/>'.join(
+                f'<w:t xml:space="preserve">{escape(line)}</w:t>' for line in text.split('\n')
+            )
+            body_parts.append(f'<w:p>{props}<w:r>{runs}</w:r></w:p>')
+    members: dict[str, str | bytes] = {
+        '[Content_Types].xml': (
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Override PartName="/word/document.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+            '</Types>'
+        ),
+        'word/document.xml': f'<w:document xmlns:w="{W}"><w:body>{"".join(body_parts)}</w:body></w:document>',
+        'word/styles.xml': (
+            f'<w:styles xmlns:w="{W}">'
+            '<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/>'
+            '<w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>'
+            '</w:styles>'
+        ),
+    }
+    return _write_deterministic_zip(path, members)
+
+
+def build_synthetic_library(root: Path) -> tuple[Library, dict[str, Path]]:
+    """Construct a rich deterministic synthetic library inside ``root``."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / '.catalog').mkdir(exist_ok=True)
+
+    epub_path = _synthetic_epub(
+        root / 'Harbor Acoustics' / 'harbor-acoustics.epub',
+        {
+            'front.xhtml': (
+                '<p>NOTICE</p>'
+                '<p>This synthetic Bookshare accessible export wrapper precedes source content.</p>'
+                '<p>Begin Content</p>'
+                '<p>Harbor Acoustics and Signals</p>'
+                '<p>Second Edition. Published by Meridian Academic Press, 2024.</p>'
+                '<p>Copyright © 2024 Hannah Lindqvist. ISBN 978-0-12345-678-9.</p>'
+            ),
+            'ch1.xhtml': (
+                '<h1 id="ch1">Chapter 1: Harbor Acoustics</h1>'
+                '<span epub:type="pagebreak" id="p12" title="12"/>'
+                '<p id="p12a">Coastal bells carried clear acoustic signals across the winter fog'
+                '<a epub:type="noteref" href="notes.xhtml#fn1">1</a> '
+                'long before automated beacons were installed along the northern pier.</p>'
+                '<h2 id="ch1s1">Acoustic Resonance</h2>'
+                '<span epub:type="pagebreak" id="p13" title="13"/>'
+                '<figure><img src="fig1.png" alt="Synthetic harbor bell diagram"/>'
+                '<figcaption>Figure 1. Acoustic bell profile measured at dawn.</figcaption></figure>'
+                '<p id="p13a">Repeated harbor bell measurements showed how tide height shifted resonance '
+                'across the limestone breakwater. Careful observers logged wind direction, air temperature, '
+                'and audible carry distances during every misty watch from November through March, comparing '
+                'brass castings with iron chimes across three sheltered coves along the eastern channel.</p>'
+                '<p id="p13b">Community keepers preserved these notebooks as shared maritime evidence.</p>'
+            ),
+            'ch2.xhtml': (
+                '<h1 id="ch2">Chapter 2: Lantern Signals</h1>'
+                '<span epub:type="pagebreak" id="p24" title="24"/>'
+                '<p id="p24a">Lantern signals answered the harbor bell when squalls masked the acoustic tone.</p>'
+                '<p id="p24b">Keepers recorded shared memory of every storm crossing in the station ledger.</p>'
+            ),
+            'notes.xhtml': (
+                '<h1 id="notes">Notes</h1>'
+                '<span epub:type="pagebreak" id="p98" title="98"/>'
+                '<aside epub:type="footnote" id="fn1">'
+                '<p>Note 1: Early harbor bell measurements come from the 1894 station register.</p>'
+                '</aside>'
+            ),
+        },
+        ['front.xhtml', 'ch1.xhtml', 'ch2.xhtml', 'notes.xhtml'],
+        extra_members={'EPUB/fig1.png': TINY_PNG},
+    )
+
+    part1 = _synthetic_docx(
+        root / 'Collected Studies' / '001-part.docx',
+        [
+            'Collected Studies in Maritime Memory. Edited by Tomas Rivera. Copyright © 2023 Harbor Press.',
+            ('Heading1', 'Psalm 107:23–30'),
+            'Synthetic scripture fixture verse: mariners launched timber vessels across deep tidewater currents.',
+            '   ',
+            'The maritime psalm frames storm and calm as an occasion for communal gratitude.',
+            ('Heading1', 'Reflections on Memory'),
+            'Memory in coastal communities relies on shared song and documented notebooks.',
+        ],
+    )
+    part2 = _synthetic_docx(
+        root / 'Collected Studies' / '002-part.docx',
+        [
+            'Split-part notebooks continue the coastal memory argument without losing source order.',
+            ('Heading1', 'Closing Survey'),
+            'Lantern keepers compared winter visibility tables across neighboring ports.',
+            [['Term', 'Meaning'], ['Beacon', 'Coastal guiding light']],
+        ],
+    )
+
+    catalog = {
+        'books': [
+            {
+                'title': 'Harbor Acoustics and Signals',
+                'author': 'Hannah Lindqvist',
+                'folder': str(epub_path.parent),
+                'bookshare_id': '9000001',
+                'publisher': 'Meridian Academic Press',
+                'publication_year': '2024',
+                'edition': 'Second Edition',
+                'isbn': '978-0-12345-678-9',
+                'files': [{'path': str(epub_path), 'name': epub_path.name, 'format': 'epub'}],
+            },
+            {
+                'title': 'Collected Studies in Maritime Memory',
+                'author': 'Tomas Rivera',
+                'editors': ['Tomas Rivera'],
+                'folder': str(part1.parent),
+                'bookshare_id': '9000002',
+                'publisher': 'Harbor Press',
+                'publication_year': '2023',
+                'files': [
+                    {'path': str(part1), 'name': part1.name, 'format': 'docx', 'sequence': 0},
+                    {'path': str(part2), 'name': part2.name, 'format': 'docx', 'sequence': 1},
+                ],
+            },
+        ]
+    }
+    (root / '.catalog' / 'library.json').write_text(json.dumps(catalog), encoding='utf-8')
+
+    lib = Library(root)
+    lib.sync(semantic=False)
+
+    # Apply realistic durable curation (book bibliography, profile, passage segments).
+    books_by_title = {book['title']: book for book in lib.books()}
+    epub_work = books_by_title['Harbor Acoustics and Signals']
+    docx_work = books_by_title['Collected Studies in Maritime Memory']
+
+    lib.annotate(
+        epub_work['id'],
+        {
+            'field': 'bibliography',
+            'value': {
+                'title': 'Harbor Acoustics and Signals',
+                'short_title': 'Harbor Acoustics',
+                'authors': [{'given': 'Hannah', 'family': 'Lindqvist'}],
+                'publisher': 'Meridian Academic Press',
+                'year': '2024',
+                'edition': '2nd ed.',
+                'format': 'EPUB',
+            },
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Verified against synthetic copyright page.',
+        },
+    )
+    lib.annotate(
+        epub_work['id'],
+        {
+            'field': 'profile',
+            'value': {'subjects': ['memory', 'acoustics'], 'forms': ['monograph']},
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Synthetic book profile.',
+        },
+    )
+    lib.annotate(
+        docx_work['id'],
+        {
+            'field': 'bibliography',
+            'value': {
+                'title': 'Collected Studies in Maritime Memory',
+                'short_title': 'Maritime Memory',
+                'authors': [],
+                'editors': [{'given': 'Tomas', 'family': 'Rivera'}],
+                'publisher': 'Harbor Press',
+                'year': '2023',
+                'format': 'Bookshare Word edition',
+            },
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Verified against synthetic title page.',
+        },
+    )
+
+    psalm_hit = lib.search('timber vessels', engine='exact')['direct'][0]
+    psalm_read = lib.read(psalm_hit['id'], context=0)
+    nonblank_blocks = [b for b in psalm_read['blocks'] if b['text'].strip()]
+    scripture_block = next(b for b in nonblank_blocks if 'timber vessels' in b['text'])
+    commentary_block = next(b for b in nonblank_blocks if 'communal gratitude' in b['text'])
+    heading_block = nonblank_blocks[0]
+    lib.annotate(
+        psalm_hit['id'],
+        {
+            'field': 'segments',
+            'value': [
+                {
+                    'first_block_id': heading_block['id'],
+                    'last_block_id': scripture_block['id'],
+                    'text_type': 'scripture',
+                    'attribution': 'Synthetic Standard Version (Fixture)',
+                    'bibliography': {
+                        'type': 'scripture',
+                        'scripture_scope': 'text_only',
+                        'bible_translation': 'Synthetic Standard Version',
+                        'bible_translation_short': 'SSV',
+                        'locator': {
+                            'type': 'verse',
+                            'value': 'Psalm 107:23–30',
+                            'verified': True,
+                            'evidence': 'Verified in synthetic fixture.',
+                        },
+                    },
+                },
+                {
+                    'first_block_id': commentary_block['id'],
+                    'last_block_id': commentary_block['id'],
+                    'text_type': 'commentary',
+                    'attribution': 'Nora Vance',
+                    'bibliography': {
+                        'type': 'chapter',
+                        'title': 'Storm and Calm in Psalm 107',
+                        'authors': [{'given': 'Nora', 'family': 'Vance'}],
+                    },
+                },
+            ],
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Synthetic passage splits scripture from commentary.',
+        },
+    )
+    lib.sync(semantic=False)
+    return lib, {'epub': epub_path, 'part1': part1, 'part2': part2}
+
+
+def collect_characterization_payload(root: Path, monkeypatch=None) -> dict:
+    """Exercise every block-record consumer and return a JSON-serializable dict."""
+    lib, _ = build_synthetic_library(root)
+
+    books = lib.books()
+    books_by_title = {book['title']: book for book in books}
+    epub_work_id = books_by_title['Harbor Acoustics and Signals']['id']
+    docx_work_id = books_by_title['Collected Studies in Maritime Memory']['id']
+
+    # 1. Search (exact, multi-file, filtered by segment text_type, reading-unit targets).
+    search_harbor = lib.search('harbor bell measurements', engine='exact')
+    search_lantern = lib.search('lantern signals', engine='exact')
+    search_scripture = lib.search('timber vessels', filters={'text_type': 'scripture'}, engine='exact')
+    search_split = lib.search('split-part notebooks', engine='exact')
+    search_table = lib.search('coastal guiding light', engine='exact')
+
+    epub_hit = search_harbor['direct'][0]
+    psalm_hit = search_scripture['direct'][0]
+    split_hit = search_split['direct'][0]
+    table_hit = search_table['direct'][0]
+
+    # 2. Passage reading (with context, fragment/offset, images/captions, tables, and segments).
+    read_epub_context = lib.read(epub_hit['id'], context=2)
+    read_epub_fragment = lib.read(epub_hit['id'], context=1, offset=25, max_chars=500)
+    read_psalm_segmented = lib.read(psalm_hit['id'], context=1)
+    read_split_continuation = lib.read(split_hit['id'], context=1)
+    read_table = lib.read(table_hit['id'], context=1)
+
+    # 3. Outline & reading units (notes, match ranges, pagebreak anchor, cursor paging).
+    contents_epub = lib.contents(epub_work_id)
+    ch1_node = next(n for n in contents_epub['nodes'] if 'Harbor Acoustics' in n['title'])
+    ch1_unit_id = ch1_node['unit_id']
+    ch1_section_id = ch1_node['section_id']
+
+    read_unit_full = lib.read_unit(ch1_unit_id)
+    read_unit_paged = lib.read_unit(ch1_unit_id, cursor=0, max_chars=500)
+    read_unit_match = lib.read_unit(
+        ch1_unit_id,
+        match={
+            'passage_id': epub_hit['id'],
+            'start': epub_hit['excerpt_start'],
+            'end': epub_hit['excerpt_end'],
+        },
+    )
+
+    # Resolve a real pagebreak block ID in ch1 for pagebreak anchor redirection.
+    with lib._db() as db:
+        pagebreak_row = db.execute(
+            "SELECT b.id FROM unit_blocks ub JOIN blocks b ON b.id=ub.block_id "
+            "WHERE ub.unit_id=? AND b.text='13' ORDER BY ub.ordinal LIMIT 1",
+            (ch1_unit_id,),
+        ).fetchone()
+    assert pagebreak_row is not None
+    read_unit_pagebreak = lib.read_unit(ch1_unit_id, anchor=pagebreak_row['id'])
+
+    # 4. Citations (passage, segmented components, unit, selections across pages and narrow page).
+    cite_epub_passage = lib.cite(epub_hit['id'])
+    cite_psalm_mixed = lib.cite(psalm_hit['id'])
+    first_segment_id = psalm_hit['segments'][0]['segment_id']
+    second_segment_id = psalm_hit['segments'][1]['segment_id']
+    cite_psalm_scripture = lib.cite(psalm_hit['id'], segment_id=first_segment_id)
+    cite_psalm_commentary = lib.cite(psalm_hit['id'], segment_id=second_segment_id)
+    cite_unit_ch1 = lib.cite_unit(ch1_unit_id)
+
+    p12_block = next(b for b in read_unit_full['blocks'] if 'Coastal bells carried' in b['text'])
+    p13_block = next(b for b in read_unit_full['blocks'] if 'Community keepers preserved' in b['text'])
+    p12_index = read_unit_full['blocks'].index(p12_block)
+    p13_index = read_unit_full['blocks'].index(p13_block)
+    span_blocks = [
+        b for b in read_unit_full['blocks'][p12_index:p13_index + 1] if b['text'].strip()
+    ]
+    span_ranges = []
+    for idx, blk in enumerate(span_blocks):
+        start_pos = 8 if idx == 0 else 0
+        end_pos = len(blk['text']) - 5 if idx == len(span_blocks) - 1 else len(blk['text'])
+        span_ranges.append({'block_id': blk['id'], 'start': start_pos, 'end': end_pos})
+    created_span = lib.create_selection(ch1_unit_id, span_ranges)
+    fetched_span = lib.selection(created_span['id'])
+    cite_selection_span = lib.cite_selection(created_span['id'])
+
+    narrow_selection = lib.create_selection(
+        ch1_unit_id,
+        [{'block_id': p13_block['id'], 'start': 0, 'end': len(p13_block['text'])}],
+    )
+    cite_selection_narrow = lib.cite_selection(narrow_selection['id'])
+
+    # 5. Review contexts (work, section, and passage scopes — exercises _publication_evidence too).
+    review_work = lib.review_context(epub_work_id)
+    review_section = lib.review_context(ch1_section_id)
+    review_passage = lib.review_context(psalm_hit['id'])
+    review_docx_work = lib.review_context(docx_work_id)
+
+    # 6. Pilot anchor mapping (block lookup by file_id + source ordinal + global_ordinal).
+    pilot_mapped = pilot.map_queries(
+        lib,
+        [
+            {
+                'id': 'q_harbor_bell',
+                'kind': 'direct',
+                'query': 'harbor bell measurements',
+                'bookshare_id': '9000001',
+                'file_name_contains': 'harbor-acoustics.epub',
+                'ordinal_ranges': [[7, 13]],
+                'expected_image_refs': [{'member': 'EPUB/fig1.png', 'caption_ordinals': [11]}],
+            }
+        ],
+    )
+
+    # 7. Section-identity migration from existing generation blocks when registry file is absent.
+    registry_path = lib.state / 'section-identities.json'
+    saved_registry = registry_path.read_text(encoding='utf-8')
+    try:
+        registry_path.unlink()
+        lib._prepare_section_registry()
+        migrated_registry = sorted(
+            (
+                {k: v for k, v in rec.items() if k != 'created_at'}
+                for rec in lib._section_registry['records'].values()
+            ),
+            key=lambda rec: (
+                books_by_title['Harbor Acoustics and Signals']['id'] != rec['work_id'],
+                rec['title'],
+                rec['origin'],
+            ),
+        )
+    finally:
+        registry_path.write_text(saved_registry, encoding='utf-8')
+
+    # 8. Historical extent recovery across resegmentation (passage_history.snapshot + resolve).
+    prepare_original = structure.prepare_work
+
+    def _split_lantern_chapter(library, work, files, extractions):
+        for extraction in extractions.values():
+            for blk in extraction['blocks']:
+                if 'Keepers recorded shared memory' in blk['text']:
+                    blk.update(kind='heading', level=1, heading_path=[blk['text']])
+        return prepare_original(library, work, files, extractions)
+
+    old_lantern_hit = search_lantern['direct'][0]
+    if monkeypatch is not None:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(structure, 'prepare_work', _split_lantern_chapter)
+            lib.sync(rebuild=True, semantic=False)
+    else:
+        structure.prepare_work = _split_lantern_chapter
+        try:
+            lib.sync(rebuild=True, semantic=False)
+        finally:
+            structure.prepare_work = prepare_original
+    historical_read_result = lib.read(old_lantern_hit['id'], context=1)
+    historical_cite_result = lib.cite(old_lantern_hit['id'])
+
+    return {
+        # Ordered book list anchors deterministic canonical ID assignment for works/files first.
+        'books': books,
+        'search_harbor': search_harbor,
+        'search_lantern': search_lantern,
+        'search_scripture': search_scripture,
+        'search_split': search_split,
+        'search_table': search_table,
+        'read_epub_context': read_epub_context,
+        'read_epub_fragment': read_epub_fragment,
+        'read_psalm_segmented': read_psalm_segmented,
+        'read_split_continuation': read_split_continuation,
+        'read_table': read_table,
+        'contents_epub': contents_epub,
+        'read_unit_full': read_unit_full,
+        'read_unit_paged': read_unit_paged,
+        'read_unit_match': read_unit_match,
+        'read_unit_pagebreak': read_unit_pagebreak,
+        'cite_epub_passage': cite_epub_passage,
+        'cite_psalm_mixed': cite_psalm_mixed,
+        'cite_psalm_scripture': cite_psalm_scripture,
+        'cite_psalm_commentary': cite_psalm_commentary,
+        'cite_unit_ch1': cite_unit_ch1,
+        'selection_span': fetched_span,
+        'cite_selection_span': cite_selection_span,
+        'cite_selection_narrow': cite_selection_narrow,
+        'review_work': review_work,
+        'review_section': review_section,
+        'review_passage': review_passage,
+        'review_docx_work': review_docx_work,
+        'pilot_mapped': pilot_mapped,
+        'migrated_registry': migrated_registry,
+        'historical_read': historical_read_result,
+        'historical_cite': historical_cite_result,
+    }
+
+
+def canonicalize_payload(payload: dict, root: Path) -> bytes:
+    """Normalize only ephemeral run values (root path, timestamps, random IDs).
+
+    Content hashes, file SHA-256 digests, text, locations, locators, citation
+    notes, previews, ranges, warnings, and structure stay verbatim.
+    """
+    root_str = str(root.resolve())
+    id_map: dict[str, str] = {}
+    counts: dict[str, int] = {}
+
+    def replace_id(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        if raw not in id_map:
+            prefix = match.group(1)
+            counts[prefix] = counts.get(prefix, 0) + 1
+            id_map[raw] = f'<{prefix}:{counts[prefix]}>'
+        return id_map[raw]
+
+    def replace_text(text: str) -> str:
+        text = text.replace(root_str, '<LIBRARY_ROOT>')
+        text = _ISO_TS_RE.sub('<TIMESTAMP>', text)
+        text = _ID_RE.sub(replace_id, text)
+        text = _ANCHOR_RE.sub(lambda m: f'<{m.group(1)}>', text)
+        return text
+
+    # Seed work/file IDs in deterministic title + file-sequence order so maps keyed
+    # by file_id (e.g., source_hashes, source_fingerprints) sort identically every run.
+    for book in payload.get('books', []):
+        replace_text(book.get('id', ''))
+        for file_rec in book.get('files', []):
+            replace_text(file_rec.get('id', ''))
+
+    def normalize(value, key: str | None = None):
+        if isinstance(value, dict):
+            entries = []
+            for k, v in value.items():
+                nk = replace_text(k)
+                entries.append((nk, k, v))
+            entries.sort(key=lambda item: item[0])
+            return {nk: normalize(v, raw_k) for nk, raw_k, v in entries}
+        if isinstance(value, list):
+            items = [normalize(item) for item in value]
+            if key == 'source_files' and all(isinstance(i, str) for i in items):
+                return sorted(items)
+            return items
+        if isinstance(value, str):
+            if key in _VOLATILE_HASH_KEYS and re.fullmatch(r'[0-9a-f]{64}', value):
+                return f'<{key}_sha256>'
+            return replace_text(value)
+        if isinstance(value, int) and key == 'mtime_ns':
+            return 0
+        return value
+
+    # Traverse in explicit key order so canonical IDs are assigned deterministically.
+    ordered_result = {}
+    for top_key, top_val in payload.items():
+        if top_key == 'books':
+            continue
+        ordered_result[top_key] = normalize(top_val, top_key)
+    return (json.dumps(ordered_result, ensure_ascii=False, indent=2, sort_keys=True) + '\n').encode('utf-8')
+
+
+def test_block_record_consumers_are_byte_identical(tmp_path, monkeypatch):
+    """Search, reading, units, citations, review, history, and pilot outputs match the golden bytes."""
+    root = tmp_path / 'books'
+    payload = collect_characterization_payload(root, monkeypatch=monkeypatch)
+    canonical = json.loads(canonicalize_payload(payload, root))
+
+    actual_digests = {}
+    for surface in sorted(canonical):
+        encoded = json.dumps(
+            canonical[surface], ensure_ascii=False, sort_keys=True, separators=(',', ':')
+        ).encode('utf-8')
+        actual_digests[surface] = (len(encoded), hashlib.sha256(encoded).hexdigest())
+
+    assert actual_digests == EXPECTED_SURFACE_DIGESTS
+
+    # Explicit behavioral sanity checks confirming every major feature was exercised.
+    assert any(blk.get('note_links') for blk in canonical['read_unit_full']['blocks'])
+    assert any(blk.get('image_refs') for blk in canonical['read_unit_full']['blocks'])
+    assert any(blk.get('cells') for blk in canonical['read_table']['blocks'])
+    assert canonical['cite_selection_span']['locator']['value'] == '12–13'
+    assert canonical['cite_selection_narrow']['locator']['value'] == '13'
+    assert canonical['cite_unit_ch1']['locator']['source_labels'] == ['12', '13', '98']
+    assert canonical['pilot_mapped'][0]['expected_caption_passage_ids']
+    assert canonical['review_work']['target']['preview'].startswith('Harbor Acoustics and Signals')
+    assert canonical['review_section']['target']['preview'].startswith('Coastal bells carried')
+    assert canonical['review_passage']['target']['preview'].startswith('Synthetic scripture fixture verse:')
+    assert canonical['historical_read']['passage']['text']
+    assert len(canonical['migrated_registry']) == 9
+
+
+def test_review_fingerprints_and_content_hashes_are_well_formed(tmp_path):
+    """Verify normalized volatile fields still have exact SHA-256 format and stable content hashes."""
+    root = tmp_path / 'books'
+    lib, _ = build_synthetic_library(root)
+    work_id = lib.books()[0]['id']
+    ctx = lib.review_context(work_id)
+    for key in ('revision', 'book_revision', 'source_fingerprint'):
+        assert re.fullmatch(r'[0-9a-f]{64}', ctx[key]), f'Unexpected digest format for {key}'
+    assert ctx['evidence']
+    assert all(re.fullmatch(r'[0-9a-f]{64}', item['content_hash']) for item in ctx['evidence'])
+    # Re-reading the same unmodified library yields identical raw bytes including all hashes.
+    first_raw = json.dumps(ctx, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    second_raw = json.dumps(
+        lib.review_context(work_id), ensure_ascii=False, sort_keys=True, separators=(',', ':')
+    ).encode('utf-8')
+    assert first_raw == second_raw

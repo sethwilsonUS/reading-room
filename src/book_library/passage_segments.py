@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 
+from . import block_records
+
 TEXT_TYPES = ('scripture', 'commentary', 'poetry', 'quotation', 'caption',
               'translation_note', 'editorial', 'index', 'reference', 'prose',
               'mixed', 'unknown')
@@ -20,7 +22,7 @@ def validate_text_type(value):
 
 
 def _blocks(rows):
-    return [json.loads(row['data']) if 'data' in row.keys() else dict(row) for row in rows]
+    return [block_records.decode_block_row(row) for row in rows]
 
 
 def validate_segments(value, rows):

@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 
+from . import block_records
 from .source_structure import apply_reviewed_structure
 from .storage import stable
 
@@ -801,22 +802,21 @@ def index_work_structure(db, work, files, report):
     """Project normalized headings and explicit unit membership after indexing."""
     db.row_factory = __import__('sqlite3').Row
     sections = [dict(r) for r in db.execute('SELECT * FROM sections WHERE work_id=? ORDER BY ordinal', (work['id'],))]
-    blocks = [dict(r) for r in db.execute('SELECT * FROM blocks WHERE work_id=? ORDER BY ordinal', (work['id'],))]
+    blocks = block_records.blocks_for_work(db, work['id'])
     by_section = defaultdict(list)
     by_key, file_map = {}, {f['id']: f for f in files}
-    for row in blocks:
-        row['source'] = json.loads(row['data'])
-        by_section[row['section_id']].append(row)
-        by_key[f"{row['file_id']}:{row['source']['ordinal']}"] = row
+    for block in blocks:
+        by_section[block['section_id']].append(block)
+        by_key[f"{block['file_id']}:{block['ordinal']}"] = block
     nodes, section_nodes, key_nodes = [], {}, {}
     for section in sections:
         info = json.loads(section['data'])
         owned = by_section[section['id']]
-        visible = [b for b in owned if _readable(b['source'])]
+        visible = [b for b in owned if _readable(b)]
         if not visible:
             continue
-        h = next((b for b in visible if _heading(b['source'])), None)
-        source = h['source'] if h else {}
+        h = next((b for b in visible if _heading(b)), None)
+        source = h if h else {}
         key = f"{h['file_id']}:{source['ordinal']}" if h else None
         if source.get('structure_label_target'):
             continue
@@ -875,7 +875,7 @@ def index_work_structure(db, work, files, report):
     for section in sections:
         if section['id'] in section_nodes:
             continue
-        heading = next((b['source'] for b in by_section[section['id']] if _heading(b['source'])), {})
+        heading = next((b for b in by_section[section['id']] if _heading(b)), {})
         target = key_nodes.get(heading.get('structure_label_target'))
         if target:
             section_nodes[section['id']] = node_map[target]
@@ -885,10 +885,10 @@ def index_work_structure(db, work, files, report):
     for node in nodes:
         kind = node['data']['kind']
         own_sections = node['data'].get('section_ids', [])
-        own_blocks = [r for sid in own_sections for r in by_section[sid] if _readable(r['source'])]
-        substantive = any(r['source']['kind'] not in {'heading', 'pagebreak'} and not r['source'].get('structure_heading_fragment')
-                          and r['source']['text'].strip() != '[blank page]'
-                          for r in own_blocks)
+        own_blocks = [b for sid in own_sections for b in by_section[sid] if _readable(b)]
+        substantive = any(b['kind'] not in {'heading', 'pagebreak'} and not b.get('structure_heading_fragment')
+                          and b['text'].strip() != '[blank page]'
+                          for b in own_blocks)
         parent_unit = unit_roots.get(node['parent_id'])
         parent_kind = node_map[node['parent_id']]['data']['kind'] if node['parent_id'] else None
         # A heading-only subsection is still part of the complete chapter.
@@ -916,10 +916,9 @@ def index_work_structure(db, work, files, report):
         if not root:
             continue
         unit_sections[root].append(sid)
-        for row in by_section[sid]:
-            b = row['source']
+        for b in by_section[sid]:
             if not b.get('is_boilerplate') and not b.get('is_navigation') and (b.get('text', '').strip() or b.get('image_refs')):
-                members[root].append(row)
+                members[root].append(b)
     count = 0
     for root, rows in members.items():
         node = node_map[root]
@@ -935,9 +934,9 @@ def index_work_structure(db, work, files, report):
                 'attribution_verified': node['data']['attribution_verified'],
                 'structure_status': 'needs_review' if node['data']['kind'] in {'front_matter', 'unassigned_notes'} else 'supported',
                 'evidence': node['data']['evidence'], 'body_blocks': 0, 'note_blocks': 0,
-                'source_files': sorted({r['file_id'] for r in rows}),
-                'source_fingerprints': {fid: file_map[fid]['sha256'] for fid in {r['file_id'] for r in rows}}}
-        source_keys = {(r['file_id'], r['source']['ordinal']) for r in rows}
+                'source_files': sorted({b['file_id'] for b in rows}),
+                'source_fingerprints': {fid: file_map[fid]['sha256'] for fid in {b['file_id'] for b in rows}}}
+        source_keys = {(b['file_id'], b['ordinal']) for b in rows}
         ancestor = node
         while ancestor:
             ev = ancestor['data'].get('evidence', {})
@@ -958,10 +957,10 @@ def index_work_structure(db, work, files, report):
         if issues:
             info['structure_status'] = 'needs_review'
             info['structure_issues'] = issues
-        for row in sorted(rows, key=lambda r: r['ordinal']):
-            role = 'note' if row['source'].get('kind') == 'note' else 'body'
+        for block in sorted(rows, key=lambda b: b['global_ordinal']):
+            role = 'note' if block.get('kind') == 'note' else 'body'
             info[role + '_blocks'] += 1
-            db.execute('INSERT INTO unit_blocks VALUES(?,?,?,?)', (uid, row['id'], row['ordinal'], role))
+            db.execute('INSERT INTO unit_blocks VALUES(?,?,?,?)', (uid, block['id'], block['global_ordinal'], role))
         db.execute('INSERT INTO reading_units VALUES(?,?,?,?,?,?)',
                    (uid, work['id'], root, node['title'], node['ordinal'], json.dumps(info, ensure_ascii=False)))
         count += 1
@@ -974,13 +973,13 @@ def index_work_structure(db, work, files, report):
         db.execute('INSERT INTO outline_nodes VALUES(?,?,?,?,?,?,?,?)',
                    (node['id'], work['id'], node['parent_id'], node['ordinal'], node['depth'],
                     node['title'], node['unit_id'], json.dumps(node['data'], ensure_ascii=False)))
-    unassigned_notes = [r for r in blocks if r['source'].get('note_ownership', {}).get('origin') == 'native_note_reference'
-                        and r['source'].get('note_ownership', {}).get('status') == 'unresolved']
+    unassigned_notes = [b for b in blocks if b.get('note_ownership', {}).get('origin') == 'native_note_reference'
+                        and b.get('note_ownership', {}).get('status') == 'unresolved']
     if unassigned_notes:
         report = deepcopy(report)
         report['issues'].append({'code': 'unassigned_source_notes', 'count': len(unassigned_notes),
                                  'message': 'Source notes with unresolved reference relationships remain explicitly separate.',
-                                 'examples': [r['source']['note_ownership'] for r in unassigned_notes[:3]]})
+                                 'examples': [b['note_ownership'] for b in unassigned_notes[:3]]})
         report['state'] = 'needs_review'
     work['structure'] = {**report, 'outline_nodes': len(nodes), 'reading_units': count}
     return work['structure']

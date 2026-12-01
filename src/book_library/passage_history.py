@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from . import block_records
 from .storage import digest, open_sqlite
 
 
@@ -23,7 +24,7 @@ def snapshot(lib):
         files = {}
         for r in old.execute('SELECT id,data FROM works'):
             files[r['id']] = {f['id']: f.get('sha256') for f in json.loads(r['data']).get('files', [])}
-        rows = old.execute('SELECT p.*,a.id first_block_id,z.id last_block_id FROM passages p JOIN blocks a ON a.work_id=p.work_id AND a.ordinal=p.first_ordinal JOIN blocks z ON z.work_id=p.work_id AND z.ordinal=p.last_ordinal')
+        rows = block_records.passage_boundary_rows(old)
         for row in rows:
             if row['id'] in known:
                 continue
@@ -49,9 +50,9 @@ def resolve(lib, passage_id, db=None, *, verify_bytes=False):
     connection = db or lib._db()
     try:
         p = record['passage']
-        first = connection.execute('SELECT ordinal FROM blocks WHERE id=? AND work_id=?', (record['first_block_id'], p['work_id'])).fetchone()
-        last = connection.execute('SELECT ordinal FROM blocks WHERE id=? AND work_id=?', (record['last_block_id'], p['work_id'])).fetchone()
-        if not first or not last or first[0] > last[0]:
+        first = block_records.block_ordinal(connection, p['work_id'], record['first_block_id'])
+        last = block_records.block_ordinal(connection, p['work_id'], record['last_block_id'])
+        if first is None or last is None or first > last:
             return None
         work_row = connection.execute('SELECT data FROM works WHERE id=?', (p['work_id'],)).fetchone()
         if not work_row:
@@ -68,12 +69,11 @@ def resolve(lib, passage_id, db=None, *, verify_bytes=False):
                     return None
             except OSError:
                 return None
-        rows = connection.execute('SELECT data FROM blocks WHERE work_id=? AND ordinal BETWEEN ? AND ? ORDER BY ordinal', (p['work_id'], first[0], last[0])).fetchall()
-        blocks = [json.loads(r[0]) for r in rows]
+        blocks = block_records.blocks_in_range(connection, p['work_id'], first, last)
         text = '\n\n'.join(b['text'] for b in blocks if b['text'].strip())
         if _hash(text) != record['text_sha256']:
             return None
-        p.update(text=text, first_ordinal=first[0], last_ordinal=last[0])
+        p.update(text=text, first_ordinal=first, last_ordinal=last)
         # A compatibility view retains the exact old extent. It does not turn a
         # historical excerpt correction into a correction of a new contribution.
         info = json.loads(p['data'])

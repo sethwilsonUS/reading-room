@@ -2,6 +2,7 @@
 from __future__ import annotations
 import hashlib,json,re,time,resource
 from pathlib import Path
+from . import block_records
 from .storage import read_json,atomic_json,digest,writer,now,stable
 from .service import Library,terms
 from .semantic import local_model,local_revision
@@ -53,21 +54,20 @@ def map_queries(lib,anchors):
             ords=set(a.get('ordinals',[]))
             for lo,hi in a.get('ordinal_ranges',a.get('ranges',[])): ords.update(range(lo,hi+1))
             gold_blocks=[]
-            for b in db.execute('SELECT * FROM blocks WHERE file_id=?',(f['id'],)):
-                data=json.loads(b['data'])
-                if data['ordinal'] in ords:
+            for b in block_records.blocks_for_file(db,f['id']):
+                if b['ordinal'] in ords:
                     gold_blocks.append(b)
-                    for p in db.execute('SELECT id,section_id FROM passages WHERE work_id=? AND first_ordinal<=? AND last_ordinal>=?',(wid,b['ordinal'],b['ordinal'])):
+                    for p in db.execute('SELECT id,section_id FROM passages WHERE work_id=? AND first_ordinal<=? AND last_ordinal>=?',(wid,b['global_ordinal'],b['global_ordinal'])):
                         q['expected_passage_ids'].append(p['id']);q['expected_section_ids'].append(p['section_id'])
             q['expected_passage_ids']=list(dict.fromkeys(q['expected_passage_ids']));q['expected_section_ids']=list(dict.fromkeys(q['expected_section_ids']))
             if not q['expected_passage_ids']: raise ValueError('No gold source passages mapped for '+a['id'])
             caption_ordinals={n for image in a.get('expected_image_refs',[]) for n in image.get('caption_ordinals',[])}
             q['expected_caption_passage_ids']=[]
             for b in gold_blocks:
-                if json.loads(b['data'])['ordinal'] in caption_ordinals:
-                    q['expected_caption_passage_ids'].extend(r[0] for r in db.execute('SELECT id FROM passages WHERE work_id=? AND first_ordinal<=? AND last_ordinal>=?',(wid,b['ordinal'],b['ordinal'])))
+                if b['ordinal'] in caption_ordinals:
+                    q['expected_caption_passage_ids'].extend(r[0] for r in db.execute('SELECT id FROM passages WHERE work_id=? AND first_ordinal<=? AND last_ordinal>=?',(wid,b['global_ordinal'],b['global_ordinal'])))
             q['expected_caption_passage_ids']=list(dict.fromkeys(q['expected_caption_passage_ids']))
-            q['source_evidence']=[{'locator':json.loads(b['data'])['locator'],'text':b['text'],'block_id':b['id']} for b in gold_blocks]
+            q['source_evidence']=[{'locator':b['locator'],'text':b['text'],'block_id':b['id']} for b in gold_blocks]
             result.append(q)
     return result
 
