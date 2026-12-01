@@ -120,4 +120,4 @@ def test_release_manifest_entries_exist_and_align_with_sdist():
         for pattern in pyproject['tool']['hatch']['build']['targets']['sdist']['include']
     ]
     uncovered = [entry for entry in (*files, *trees) if not _covered_by_sdist(entry, sdist_patterns)]
-    assert uncovered == ['intentional-failure-for-branch-protection-check']
+    assert uncovered == []
