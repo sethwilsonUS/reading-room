@@ -3,6 +3,7 @@ import {
   APPEARANCE_STORAGE_KEY,
   DEFAULT_DISPLAY_PREFERENCES,
   READING_DISPLAY_STORAGE_KEY,
+  getPreferencesState,
   parseReadingDisplayPreferences,
   parseThemeChoice,
   resetDisplayPreferences,
@@ -116,14 +117,54 @@ describe('reading preferences validation and persistence', () => {
     expect(stepReaderScale(-1)).toBe('90');
   });
 
-  it('continues working in-session when localStorage throws', () => {
-    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
-      throw new DOMException('Quota exceeded', 'QuotaExceededError');
+  it('continues working in-session when localStorage throws and tracks persistence per group', () => {
+    const originalSetItem = Storage.prototype.setItem;
+    // Fail only theme writes: subsequent display write must not mask the failed theme write.
+    const spy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      if (key === APPEARANCE_STORAGE_KEY) {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      return originalSetItem.call(this, key, value);
     });
     expect(setThemePreference('dark')).toBe('dark');
     expect(document.documentElement.dataset.theme).toBe('dark');
+    expect(getPreferencesState().themeSaved).toBe(false);
+    expect(getPreferencesState().storageAvailable).toBe(false);
+
     expect(updateDisplayPreference('scale', '200').scale).toBe('200');
     expect(document.documentElement.dataset.readerScale).toBe('200');
+    expect(getPreferencesState().displaySaved).toBe(true);
+    expect(getPreferencesState().themeSaved).toBe(false);
+    expect(getPreferencesState().storageAvailable).toBe(false);
+
+    // Reverse order: fail only display writes, then succeed on theme write.
+    spy.mockImplementation(function (this: Storage, key: string, value: string) {
+      if (key === READING_DISPLAY_STORAGE_KEY) {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      return originalSetItem.call(this, key, value);
+    });
+    setThemePreference('paper');
+    expect(getPreferencesState().themeSaved).toBe(true);
+    updateDisplayPreference('font', 'atkinson');
+    expect(getPreferencesState().displaySaved).toBe(false);
+    expect(getPreferencesState().storageAvailable).toBe(false);
+
+    setThemePreference('high-contrast');
+    expect(getPreferencesState().themeSaved).toBe(true);
+    expect(getPreferencesState().displaySaved).toBe(false);
+    expect(getPreferencesState().storageAvailable).toBe(false);
+
+    // Once display persists cleanly again, overall persistence recovers.
+    spy.mockRestore();
+    updateDisplayPreference('font', 'atkinson');
+    expect(getPreferencesState().themeSaved).toBe(true);
+    expect(getPreferencesState().displaySaved).toBe(true);
+    expect(getPreferencesState().storageAvailable).toBe(true);
   });
 
   it('syncs cross-tab storage events per preference group without discarding unrelated session-only changes', () => {

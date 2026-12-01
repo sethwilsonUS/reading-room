@@ -7,6 +7,7 @@ import {
   setThemePreference,
   syncPreferencesFromStorage,
 } from '../preferences';
+import { Appearance } from '../router';
 import { ReadingDisplayControls } from './ReadingDisplayControls';
 
 beforeEach(() => {
@@ -110,17 +111,37 @@ describe('ReadingDisplayControls', () => {
     expect(toggle).toHaveFocus();
   });
 
-  it('reports session-only persistence honestly when browser storage fails', async () => {
+  it('reports session-only persistence honestly when browser storage fails and does not mask unsaved groups', async () => {
     const user = userEvent.setup();
     render(<ReadingDisplayControls />);
 
     await user.click(screen.getByRole('button', { name: 'Display options' }));
     expect(screen.getByText(/Saved in this browser\./)).toBeVisible();
 
-    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
-      throw new DOMException('Quota exceeded', 'QuotaExceededError');
+    const originalSetItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      if (key === APPEARANCE_STORAGE_KEY) {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      return originalSetItem.call(this, key, value);
     });
 
+    await user.selectOptions(screen.getByLabelText('Theme'), 'dark');
+    expect(document.documentElement.dataset.theme).toBe('dark');
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Theme set to Dark. Applies to this session only.',
+    );
+    expect(
+      screen.getByText(
+        /Browser storage is unavailable; display changes apply only to this session\./,
+      ),
+    ).toBeVisible();
+
+    // A successful display write must not clear the unsaved-theme warning.
     await user.selectOptions(screen.getByLabelText('Text size'), '200');
     expect(document.documentElement.dataset.readerScale).toBe('200');
     expect(
@@ -128,6 +149,29 @@ describe('ReadingDisplayControls', () => {
         /Browser storage is unavailable; display changes apply only to this session\./,
       ),
     ).toBeVisible();
+  });
+
+  it('announces masthead Appearance persistence and session-only fallback honestly', async () => {
+    const user = userEvent.setup();
+    const { container } = render(<Appearance />);
+
+    const select = screen.getByLabelText('Appearance');
+    const liveRegion = container.querySelector('[aria-live="polite"]')!;
+    expect(liveRegion).toBeInTheDocument();
+
+    await user.selectOptions(select, 'dark');
+    expect(document.documentElement.dataset.theme).toBe('dark');
+    expect(liveRegion).toHaveTextContent('Appearance set to Dark.');
+
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError');
+    });
+
+    await user.selectOptions(select, 'high-contrast');
+    expect(document.documentElement.dataset.theme).toBe('high-contrast');
+    expect(liveRegion).toHaveTextContent(
+      'Appearance set to High contrast for this session only because browser storage is unavailable.',
+    );
   });
 
   it('clears stale visible announcements when preferences change externally without resurrecting them', async () => {

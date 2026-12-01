@@ -62,6 +62,8 @@ export interface ReadingDisplayPreferences {
 export interface ReaderPreferencesState {
   theme: ThemeChoice;
   display: ReadingDisplayPreferences;
+  themeSaved: boolean;
+  displaySaved: boolean;
   storageAvailable: boolean;
   revision: number;
 }
@@ -162,25 +164,38 @@ export function measureLabel(measure: ReaderMeasure): string {
   return 'Standard (~62 characters)';
 }
 
-function readStoredTheme(): ThemeChoice {
+function readStoredThemeWithStatus(): { theme: ThemeChoice; saved: boolean } {
   try {
-    return parseThemeChoice(window.localStorage.getItem(APPEARANCE_STORAGE_KEY));
+    return {
+      theme: parseThemeChoice(window.localStorage.getItem(APPEARANCE_STORAGE_KEY)),
+      saved: true,
+    };
   } catch {
-    return parseThemeChoice(document.documentElement.dataset.theme);
+    return {
+      theme: parseThemeChoice(document.documentElement.dataset.theme),
+      saved: false,
+    };
   }
 }
 
-function readStoredDisplay(): ReadingDisplayPreferences {
+function readStoredDisplayWithStatus(): { display: ReadingDisplayPreferences; saved: boolean } {
   try {
     const raw = window.localStorage.getItem(READING_DISPLAY_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_DISPLAY_PREFERENCES };
-    return parseReadingDisplayPreferences(JSON.parse(raw));
+    if (!raw) return { display: { ...DEFAULT_DISPLAY_PREFERENCES }, saved: true };
+    try {
+      return { display: parseReadingDisplayPreferences(JSON.parse(raw)), saved: true };
+    } catch {
+      return { display: { ...DEFAULT_DISPLAY_PREFERENCES }, saved: true };
+    }
   } catch {
     return {
-      scale: parseScale(document.documentElement.dataset.readerScale),
-      lineHeight: parseLineHeight(document.documentElement.dataset.readerLineHeight),
-      measure: parseMeasure(document.documentElement.dataset.readerMeasure),
-      font: parseFont(document.documentElement.dataset.readerFont),
+      display: {
+        scale: parseScale(document.documentElement.dataset.readerScale),
+        lineHeight: parseLineHeight(document.documentElement.dataset.readerLineHeight),
+        measure: parseMeasure(document.documentElement.dataset.readerMeasure),
+        font: parseFont(document.documentElement.dataset.readerFont),
+      },
+      saved: false,
     };
   }
 }
@@ -198,35 +213,16 @@ export function applyPreferencesToDocument(state: ReaderPreferencesState): void 
 let nextRevision = 1;
 
 function readStateFromStorage(): ReaderPreferencesState {
-  let storageAvailable = true;
-  let theme: ThemeChoice;
-  let display: ReadingDisplayPreferences;
-  try {
-    theme = parseThemeChoice(window.localStorage.getItem(APPEARANCE_STORAGE_KEY));
-  } catch {
-    storageAvailable = false;
-    theme = parseThemeChoice(document.documentElement.dataset.theme);
-  }
-  try {
-    const raw = window.localStorage.getItem(READING_DISPLAY_STORAGE_KEY);
-    display = raw
-      ? parseReadingDisplayPreferences(JSON.parse(raw))
-      : { ...DEFAULT_DISPLAY_PREFERENCES };
-  } catch {
-    try {
-      window.localStorage.getItem(READING_DISPLAY_STORAGE_KEY);
-      display = { ...DEFAULT_DISPLAY_PREFERENCES };
-    } catch {
-      storageAvailable = false;
-      display = {
-        scale: parseScale(document.documentElement.dataset.readerScale),
-        lineHeight: parseLineHeight(document.documentElement.dataset.readerLineHeight),
-        measure: parseMeasure(document.documentElement.dataset.readerMeasure),
-        font: parseFont(document.documentElement.dataset.readerFont),
-      };
-    }
-  }
-  return { theme, display, storageAvailable, revision: nextRevision };
+  const { theme, saved: themeSaved } = readStoredThemeWithStatus();
+  const { display, saved: displaySaved } = readStoredDisplayWithStatus();
+  return {
+    theme,
+    display,
+    themeSaved,
+    displaySaved,
+    storageAvailable: themeSaved && displaySaved,
+    revision: nextRevision,
+  };
 }
 
 function sameState(a: ReaderPreferencesState, b: ReaderPreferencesState): boolean {
@@ -236,7 +232,8 @@ function sameState(a: ReaderPreferencesState, b: ReaderPreferencesState): boolea
     a.display.lineHeight === b.display.lineHeight &&
     a.display.measure === b.display.measure &&
     a.display.font === b.display.font &&
-    a.storageAvailable === b.storageAvailable
+    a.themeSaved === b.themeSaved &&
+    a.displaySaved === b.displaySaved
   );
 }
 
@@ -249,28 +246,35 @@ function emit(): void {
 }
 
 function commitState(
-  next: Omit<ReaderPreferencesState, 'storageAvailable' | 'revision'>,
+  next: { theme: ThemeChoice; display: ReadingDisplayPreferences },
   persist: { theme?: boolean; display?: boolean },
 ): void {
-  let storageAvailable = currentState.storageAvailable;
+  let themeSaved = currentState.themeSaved;
+  let displaySaved = currentState.displaySaved;
   if (persist.theme) {
     try {
       window.localStorage.setItem(APPEARANCE_STORAGE_KEY, next.theme);
-      storageAvailable = true;
+      themeSaved = true;
     } catch {
-      storageAvailable = false;
+      themeSaved = false;
     }
   }
   if (persist.display) {
     try {
       window.localStorage.setItem(READING_DISPLAY_STORAGE_KEY, JSON.stringify(next.display));
-      if (!persist.theme) storageAvailable = true;
+      displaySaved = true;
     } catch {
-      storageAvailable = false;
+      displaySaved = false;
     }
   }
   nextRevision += 1;
-  currentState = { ...next, storageAvailable, revision: nextRevision };
+  currentState = {
+    ...next,
+    themeSaved,
+    displaySaved,
+    storageAvailable: themeSaved && displaySaved,
+    revision: nextRevision,
+  };
   applyPreferencesToDocument(currentState);
   emit();
 }
@@ -283,22 +287,30 @@ function onStorageEvent(event: StorageEvent): void {
   ) {
     return;
   }
-  const candidate: ReaderPreferencesState =
-    event.key === APPEARANCE_STORAGE_KEY
-      ? {
-          theme: readStoredTheme(),
-          display: currentState.display,
-          storageAvailable: currentState.storageAvailable,
-          revision: currentState.revision,
-        }
-      : event.key === READING_DISPLAY_STORAGE_KEY
-        ? {
-            theme: currentState.theme,
-            display: readStoredDisplay(),
-            storageAvailable: currentState.storageAvailable,
-            revision: currentState.revision,
-          }
-        : readStateFromStorage();
+  let candidate: ReaderPreferencesState;
+  if (event.key === APPEARANCE_STORAGE_KEY) {
+    const { theme, saved: themeSaved } = readStoredThemeWithStatus();
+    candidate = {
+      theme,
+      display: currentState.display,
+      themeSaved,
+      displaySaved: currentState.displaySaved,
+      storageAvailable: themeSaved && currentState.displaySaved,
+      revision: currentState.revision,
+    };
+  } else if (event.key === READING_DISPLAY_STORAGE_KEY) {
+    const { display, saved: displaySaved } = readStoredDisplayWithStatus();
+    candidate = {
+      theme: currentState.theme,
+      display,
+      themeSaved: currentState.themeSaved,
+      displaySaved,
+      storageAvailable: currentState.themeSaved && displaySaved,
+      revision: currentState.revision,
+    };
+  } else {
+    candidate = readStateFromStorage();
+  }
   if (!sameState(currentState, candidate)) {
     nextRevision += 1;
     currentState = { ...candidate, revision: nextRevision };
@@ -322,6 +334,10 @@ function subscribe(listener: () => void): () => void {
 }
 
 function getSnapshot(): ReaderPreferencesState {
+  return currentState;
+}
+
+export function getPreferencesState(): ReaderPreferencesState {
   return currentState;
 }
 
@@ -388,6 +404,8 @@ export function useReadingPreferences() {
   return {
     theme: state.theme,
     display: state.display,
+    themeSaved: state.themeSaved,
+    displaySaved: state.displaySaved,
     storageAvailable: state.storageAvailable,
     revision: state.revision,
     isDefaultDisplay: isDefaultDisplayPreferences(state.display),

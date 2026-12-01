@@ -6,7 +6,7 @@ import {
   SCALE_OPTIONS,
   THEME_OPTIONS,
   fontLabel,
-  getPreferencesRevision,
+  getPreferencesState,
   lineHeightLabel,
   measureLabel,
   themeLabel,
@@ -56,8 +56,13 @@ export function ReadingDisplayControls() {
 
   const announcement = status.revision === revision ? status.message : '';
 
-  function announce(message: string) {
-    setStatus({ message, revision: getPreferencesRevision() });
+  function announce(message: string, group: 'theme' | 'display') {
+    const snapshot = getPreferencesState();
+    const saved = group === 'theme' ? snapshot.themeSaved : snapshot.displaySaved;
+    setStatus({
+      message: saved ? message : `${message} Applies to this session only.`,
+      revision: snapshot.revision,
+    });
   }
 
   return (
@@ -80,7 +85,7 @@ export function ReadingDisplayControls() {
                 if (wasFocused && next === minScale) {
                   increaseRef.current?.focus();
                 }
-                announce(`Text size set to ${next}%.`);
+                announce(`Text size set to ${next}%.`, 'display');
               }}
             >
               A−
@@ -100,7 +105,7 @@ export function ReadingDisplayControls() {
                 if (wasFocused && next === maxScale) {
                   decreaseRef.current?.focus();
                 }
-                announce(`Text size set to ${next}%.`);
+                announce(`Text size set to ${next}%.`, 'display');
               }}
             >
               A+
@@ -142,7 +147,7 @@ export function ReadingDisplayControls() {
               value={theme}
               onChange={(event) => {
                 const next = setTheme(event.target.value);
-                announce(`Theme set to ${themeLabel(next)}.`);
+                announce(`Theme set to ${themeLabel(next)}.`, 'theme');
               }}
             >
               {THEME_OPTIONS.map((option) => (
@@ -160,7 +165,7 @@ export function ReadingDisplayControls() {
               value={display.scale}
               onChange={(event) => {
                 const next = setScale(event.target.value);
-                announce(`Text size set to ${next.scale}%.`);
+                announce(`Text size set to ${next.scale}%.`, 'display');
               }}
             >
               {SCALE_OPTIONS.map((option) => (
@@ -177,7 +182,7 @@ export function ReadingDisplayControls() {
               value={display.font}
               onChange={(event) => {
                 const next = setFont(event.target.value);
-                announce(`Font set to ${fontLabel(next.font)}.`);
+                announce(`Font set to ${fontLabel(next.font)}.`, 'display');
               }}
             >
               {FONT_OPTIONS.map((option) => (
@@ -194,7 +199,7 @@ export function ReadingDisplayControls() {
               value={display.lineHeight}
               onChange={(event) => {
                 const next = setLineHeight(event.target.value);
-                announce(`Line spacing set to ${lineHeightLabel(next.lineHeight)}.`);
+                announce(`Line spacing set to ${lineHeightLabel(next.lineHeight)}.`, 'display');
               }}
             >
               {LINE_HEIGHT_OPTIONS.map((option) => (
@@ -211,7 +216,7 @@ export function ReadingDisplayControls() {
               value={display.measure}
               onChange={(event) => {
                 const next = setMeasure(event.target.value);
-                announce(`Line length set to ${measureLabel(next.measure)}.`);
+                announce(`Line length set to ${measureLabel(next.measure)}.`, 'display');
               }}
             >
               {MEASURE_OPTIONS.map((option) => (
@@ -234,7 +239,10 @@ export function ReadingDisplayControls() {
               if (wasFocused) {
                 scaleSelectRef.current?.focus();
               }
-              announce('Text size, font, line spacing, and line length reset to defaults.');
+              announce(
+                'Text size, font, line spacing, and line length reset to defaults.',
+                'display',
+              );
             }}
           >
             Reset text and layout

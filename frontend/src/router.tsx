@@ -8,7 +8,12 @@ import {
   useRouteError,
 } from 'react-router-dom';
 import { useEffect, useState } from 'react';
-import { THEME_OPTIONS, themeLabel, useReadingPreferences } from './preferences';
+import {
+  THEME_OPTIONS,
+  getPreferencesState,
+  themeLabel,
+  useReadingPreferences,
+} from './preferences';
 import { ErrorMessage, FragmentLink } from './ui';
 
 const navigation = [
@@ -21,9 +26,13 @@ const navigation = [
   ['/status', 'Library status'],
 ] as const;
 
-function Appearance() {
-  const { theme, setTheme } = useReadingPreferences();
-  const [announcement, setAnnouncement] = useState('');
+export function Appearance() {
+  const { theme, revision, setTheme } = useReadingPreferences();
+  const [status, setStatus] = useState<{ message: string; revision: number }>({
+    message: '',
+    revision: 0,
+  });
+  const announcement = status.revision === revision ? status.message : '';
   return (
     <div className="appearance-control">
       <label htmlFor="appearance">Appearance</label>
@@ -32,7 +41,13 @@ function Appearance() {
         value={theme}
         onChange={(event) => {
           const next = setTheme(event.target.value);
-          setAnnouncement(`Appearance set to ${themeLabel(next)}.`);
+          const snapshot = getPreferencesState();
+          setStatus({
+            message: snapshot.themeSaved
+              ? `Appearance set to ${themeLabel(next)}.`
+              : `Appearance set to ${themeLabel(next)} for this session only because browser storage is unavailable.`,
+            revision: snapshot.revision,
+          });
         }}
       >
         {THEME_OPTIONS.map((option) => (
