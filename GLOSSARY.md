@@ -47,9 +47,91 @@ _Avoid_: Passage when the distinction from an indexed passage matters.
 correspond to a chapter, contribution, or other meaningful source division.
 _Avoid_: Chapter, contribution, reading unit.
 
+**Citation locator**: The reader-facing position a citation gives for cited text.
+In order of preference: printed page, standard reference, then chapter or
+section. Extraction ordinals and reflowed screen positions are never locators.
+_Avoid_: Location, position, page (unless it is a printed page).
+
+**Printed page**: A page label that the source copy itself attributes to its
+print pagination, such as an EPUB page list. A layout break or reflowed screen
+page is not a printed page.
+
+**Standard reference**: An edition-independent division used to cite classic
+and ancient texts, such as a book, chapter, and section number. It locates the
+same text across editions and translations without implying a printed page.
+_Avoid_: Canonical citation, classical reference.
+
+**Page witness**: Another identified copy of the same edition, consulted to
+establish a printed page for text in a copy that lacks page labels. A witness of
+a different edition or format pagination does not establish the page.
+
 **Selection**: An exact range of source text chosen for citation or recording
 research use. Its wording and source location remain distinct from the scope
 and provenance of its bibliographic credit.
+
+**Commonplace book**: A person's collection of favorite passages kept for
+enjoyment and reflection. An entry is not a selection: it carries no citation
+obligations, is not evidence for a claim, and becomes a selection only by an
+explicit action.
+_Avoid_: Highlights (ambiguous with selections), favorites list.
+
+**Quotation receipt**: A reference from a quotation in notes or a draft to the
+selection it reproduces. A quotation without a receipt is unverified, however
+plausible its wording.
+
+**Quotation check**: A comparison of a draft's quotations and citation locators
+against the source copies they cite, reported per quotation. Acknowledging a
+reported discrepancy closes it without verifying it.
+
+**Embedded quotation**: Text that a source itself quotes from another person or
+work. Citing it credits both the original speaker and the source in which it was
+found, unless the original was consulted directly.
+_Avoid_: Attributing embedded wording to the surrounding book's author.
+
+**AI processing permission**: Whether text from a particular source may be sent
+to an external AI provider, as determined by that source's license or terms. It
+follows the source into every project.
+
+**Project AI policy**: The rules governing AI assistance within a project, such as
+a course syllabus statement or an approved accommodation. It can narrow, but never
+broaden, what a source's AI processing permission allows.
+
+**Project work record**: The complete, timestamped account of how a project was
+produced. It covers the author's own work (drafting history, reading, verifications,
+and editorial decisions) and the AI assistance (agent actions, linked conversations
+in full, AI revisions, and manual entries), each attributed to its actor. Visible
+redaction for export does not remove the original from the record.
+_Avoid_: AI log, AI record (both omit the author's work), chat history.
+
+**Submission seal**: The fingerprint of the file actually submitted, together with
+the state of the project work record at that moment. It shows what was turned in and
+the record behind it, not that the submission was received or graded.
+
+**Manual AI entry**: A person's own account of AI use on a platform that left no
+importable record. It is attested by the person, not verified by the library.
+
+**AI revision**: An AI-proposed change to a person's own draft, recorded with the
+text before and after and whether the person accepted it. Accepting a revision
+does not make its wording the AI's authored work, nor the person's unassisted work.
+
+**Draft snapshot**: A dated copy of a person's draft taken before an AI pass. It
+establishes what the draft contained, not that every word was unassisted.
+
+**Pre-submission check**: The combined review of a draft before it is submitted:
+its quotation check, AI revisions, project work record, and disclosure draft.
+
+**Course**: A term-bound class with its own reading list. Its required and
+recommended readings are expectations to satisfy, not evidence that the library
+holds or has inspected them.
+
+**Series**: A recurring body of related projects without a syllabus, such as a
+lesson series or a study group's weekly sessions.
+_Avoid_: Using a course for recurring non-course work.
+
+**Project**: A single piece of work being produced, such as a paper, sermon, or
+lesson. It may belong to a course or series, or stand alone, and is the scope of
+its drafts, quotation checks, and research-use history.
+_Avoid_: Free-text project labels that vary by path or spelling.
 
 **Structural review**: A check of supported boundaries and relationships in a
 book. Readable text, complete semantic coverage, and verified bibliography do
