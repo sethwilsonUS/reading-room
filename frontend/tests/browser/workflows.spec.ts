@@ -120,6 +120,7 @@ test('search, read, and return without replaying a submitted search', async ({ p
 test('all navigation areas load and controls remain named', async ({ page }) => {
   for (const [url, heading] of [
     ['/books', 'The shelves.'],
+    ['/projects', 'Courses, series, and projects.'],
     ['/intake', 'Book intake'],
     ['/taxonomy', 'Subjects & connections'],
     ['/focus', 'Research focuses'],

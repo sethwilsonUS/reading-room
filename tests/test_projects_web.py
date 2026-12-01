@@ -1,0 +1,254 @@
+"""Web and typed UI API contracts for Courses, Series, Projects, and project-linked usage."""
+from __future__ import annotations
+
+import json
+
+from fastapi.testclient import TestClient
+import pytest
+
+from book_library.storage import append_jsonl
+from book_library.ui_models import PAGE_ADAPTER
+from book_library.web import create_app
+from test_service import docx, seed
+from test_unit_reading import unit_book
+
+ORIGIN = 'http://127.0.0.1:18765'
+
+
+def action(client, path, fields):
+    csrf = client.get('/api/ui/bootstrap').json()['csrf']
+    return client.post(
+        '/api/ui' + path,
+        json={'fields': fields},
+        headers={'Origin': ORIGIN, 'X-CSRF-Token': csrf},
+    )
+
+
+def page_data(response, expected_page, status=200):
+    assert response.status_code == status, response.text
+    payload = response.json()
+    PAGE_ADAPTER.validate_python(payload)
+    assert payload['page'] == expected_page
+    return payload['data']
+
+
+@pytest.fixture
+def project_client(tmp_path):
+    lib, work_id, units = unit_book(tmp_path)
+    unit_id = next(u['id'] for u in units if u['title'] == 'Chapter 1')
+    hit = lib.search('goldfinch', engine='exact')['direct'][0]
+    with TestClient(create_app(lib, enable_intake_worker=False), base_url=ORIGIN) as client:
+        yield client, lib, work_id, unit_id, hit
+
+
+def test_courses_series_projects_web_ui_lifecycle_and_csrf(project_client):
+    client, lib, _, _, _ = project_client
+
+    # Initial read-only index returns empty lists without writing private state.
+    index = page_data(client.get('/api/ui/projects'), 'projects')
+    assert index['courses'] == [] and index['series'] == [] and index['projects'] == []
+
+    # Missing CSRF token is rejected with 403.
+    unauth = client.post('/api/ui/courses', json={'fields': {'term': 'Spring 2027', 'title': 'No Token'}}, headers={'Origin': ORIGIN})
+    assert unauth.status_code == 403
+
+    # Create Course with pasted syllabus AI policy.
+    created_index = page_data(
+        action(client, '/courses', {
+            'term': 'Spring 2027',
+            'title': 'Theology & <script>safe</script>',
+            'ai_policy': 'Keep a full project work record.\nDisclose all AI proofreading.',
+        }),
+        'projects',
+    )
+    assert 'Created course' in created_index['message']
+    course = created_index['courses'][0]
+    course_id = course['id']
+    assert course['title'] == 'Theology & <script>safe</script>'
+
+    # Open Course page, add/edit/remove reading list entry, rename, update AI policy.
+    course_view = page_data(client.get(f'/api/ui/courses/{course_id}'), 'course')
+    assert course_view['course']['ai_policy'].startswith('Keep a full project work record.')
+
+    after_add = page_data(
+        action(client, f'/courses/{course_id}/readings', {
+            'title': 'Reading One',
+            'author': 'A. Scholar',
+            'edition': '2nd ed.',
+            'isbn': '978-0-00-000200-0',
+            'requirement': 'required',
+        }),
+        'course',
+    )
+    assert 'Added “Reading One”' in after_add['message']
+    reading_id = after_add['course']['reading_list'][0]['id']
+
+    after_edit = page_data(
+        action(client, f'/courses/{course_id}/readings/{reading_id}/update', {
+            'title': 'Reading One (Revised)',
+            'author': 'A. Scholar',
+            'edition': '3rd ed.',
+            'isbn': '978-0-00-000200-0',
+            'requirement': 'recommended',
+        }),
+        'course',
+    )
+    assert after_edit['course']['reading_list'][0]['requirement'] == 'recommended'
+    assert after_edit['course']['reading_list'][0]['edition'] == '3rd ed.'
+
+    # Create Series and Projects (course, series, standalone).
+    series_index = page_data(
+        action(client, '/series', {'title': 'Weekly Study', 'description': 'No syllabus here'}),
+        'projects',
+    )
+    series_id = series_index['series'][0]['id']
+    series_view = page_data(client.get(f'/api/ui/series/{series_id}'), 'series')
+    assert series_view['series']['title'] == 'Weekly Study'
+
+    proj_index = page_data(
+        action(client, '/projects', {'title': 'Midterm Essay', 'parent': f'course:{course_id}'}),
+        'projects',
+    )
+    course_project = next(p for p in proj_index['projects'] if p['title'] == 'Midterm Essay')
+    assert course_project['parent_type'] == 'course' and course_project['parent_id'] == course_id
+
+    page_data(action(client, '/projects', {'title': 'Week 1 Lesson', 'parent': f'series:{series_id}'}), 'projects')
+    page_data(action(client, '/projects', {'title': 'Standalone Draft', 'parent': 'standalone'}), 'projects')
+
+    # Inline rename from index returns projects page with announcement.
+    renamed_index = page_data(
+        action(client, f'/courses/{course_id}/update', {'title': 'Systematic Theology', 'return_to': 'index'}),
+        'projects',
+    )
+    assert 'Renamed course' in renamed_index['message']
+    assert renamed_index['courses'][0]['title'] == 'Systematic Theology'
+
+    # Invalid return_to target is rejected (no open redirect / arbitrary page).
+    bad_return = action(client, f'/courses/{course_id}/archive', {'return_to': 'https://evil.example'})
+    assert bad_return.status_code == 400
+
+    # Archive and restore from index and detail pages.
+    archived_index = page_data(
+        action(client, f'/series/{series_id}/archive', {'return_to': 'index', 'show_archived': 'false'}),
+        'projects',
+    )
+    assert 'Archived series' in archived_index['message']
+    assert archived_index['series'] == []
+    with_archived = page_data(client.get('/api/ui/projects?archived=true'), 'projects')
+    assert len(with_archived['series']) == 1 and with_archived['series'][0]['archived'] is True
+
+    restored_series = page_data(action(client, f'/series/{series_id}/unarchive', {}), 'series')
+    assert restored_series['series']['archived'] is False
+
+    # Remove reading entry.
+    after_remove = page_data(action(client, f'/courses/{course_id}/readings/{reading_id}/remove', {}), 'course')
+    assert after_remove['course']['reading_list'] == []
+
+    # Read-only JSON APIs match.
+    assert client.get('/api/courses').json()[0]['title'] == 'Systematic Theology'
+    assert client.get(f'/api/courses/{course_id}').json()['projects'][0]['id'] == course_project['id']
+    assert client.get('/api/series').json()[0]['id'] == series_id
+    assert len(client.get('/api/projects').json()) == 3
+    assert client.get('/api/courses/course_missing').status_code == 404
+
+
+def test_usage_routes_record_project_identity_and_preserve_legacy_history(project_client):
+    client, lib, work_id, unit_id, hit = project_client
+    course = lib.create_course(term='Spring 2027', title='Ethics')
+    project = lib.create_project(title='Final Paper', course_id=course['id'])
+    archived_project = lib.create_project(title='Old Paper')
+    lib.archive_project(archived_project['id'])
+
+    # Seed legacy free-text event.
+    append_jsonl(lib.state / 'usage.jsonl', {
+        'id': 'use_legacy_web',
+        'kind': 'inspected',
+        'work_id': work_id,
+        'title': 'Legacy Book',
+        'destination': 'Legacy destination label',
+        'evidence': 'Historical note',
+        'created_at': '2026-09-01T00:00:00+00:00',
+    })
+
+    # Reading routes include only active projects for selection.
+    read_view = page_data(client.get(f"/api/ui/read/{hit['id']}"), 'read')
+    assert [p['id'] for p in read_view['projects']] == [project['id']]
+    unit_view = page_data(client.get(f'/api/ui/units/{unit_id}'), 'unit')
+    assert [p['id'] for p in unit_view['projects']] == [project['id']]
+
+    # Passage usage with project_id succeeds.
+    resp = action(client, '/usage', {
+        'passage_id': hit['id'],
+        'purpose': 'class-prep',
+        'kind': 'selected',
+        'project_id': project['id'],
+        'notes': 'Useful paragraph.',
+    })
+    assert resp.status_code == 200
+    assert resp.json()['redirect'].startswith(f"/read/{hit['id']}?saved=true")
+
+    # Unit usage with project_id succeeds.
+    resp_unit = action(client, '/usage/target', {
+        'scope': 'unit',
+        'target_id': unit_id,
+        'purpose': 'research',
+        'kind': 'used',
+        'project_id': project['id'],
+        'notes': 'Used whole chapter.',
+    })
+    assert resp_unit.status_code == 200
+    assert resp_unit.json()['redirect'].startswith(f'/units/{unit_id}?saved=true')
+
+    # Archived or unknown project_id fails with clear 400.
+    bad_archived = action(client, '/usage', {
+        'passage_id': hit['id'],
+        'purpose': 'research',
+        'kind': 'inspected',
+        'project_id': archived_project['id'],
+        'notes': 'Should fail.',
+    })
+    assert bad_archived.status_code == 400
+    assert 'archived project' in bad_archived.json()['error'].lower()
+
+    bad_unknown = action(client, '/usage/target', {
+        'scope': 'unit',
+        'target_id': unit_id,
+        'purpose': 'research',
+        'kind': 'inspected',
+        'project_id': 'project_unknown',
+    })
+    assert bad_unknown.status_code == 400
+    assert 'unknown project' in bad_unknown.json()['error'].lower()
+
+    # History page shows both project-linked and legacy entries; project page filters cleanly.
+    history = page_data(client.get('/api/ui/history'), 'history')
+    assert len(history['entries']) == 3
+    linked = [e for e in history['entries'] if e.get('project_id') == project['id']]
+    assert len(linked) == 2
+    assert all(e['project_summary']['title'] == 'Final Paper' for e in linked)
+    legacy = next(e for e in history['entries'] if e['id'] == 'use_legacy_web')
+    assert legacy['legacy_project_label'] == 'Legacy destination label'
+
+    project_view = page_data(client.get(f"/api/ui/projects/{project['id']}"), 'project')
+    assert len(project_view['usage_entries']) == 2
+    assert len(client.get(f"/api/history?project_id={project['id']}").json()) == 2
+
+
+def test_direct_browser_loads_of_project_routes_serve_spa_shell(tmp_path):
+    from book_library.service import Library
+
+    bundle = tmp_path / 'dist'
+    (bundle / 'assets').mkdir(parents=True)
+    (bundle / 'index.html').write_text(
+        '<!doctype html><html lang="en"><head><script type="module" src="/assets/app.js" nonce="__READING_ROOM_NONCE__"></script></head><body><div id="root"></div></body></html>',
+        encoding='utf-8',
+    )
+    (bundle / 'assets' / 'app.js').write_text('export const ok = true;', encoding='utf-8')
+    lib = Library(tmp_path / 'books')
+    with TestClient(create_app(lib, enable_intake_worker=False, frontend_dir=bundle), base_url=ORIGIN) as client:
+        for path in ['/projects', '/courses/course_1', '/series/series_1', '/projects/project_1']:
+            response = client.get(path)
+            assert response.status_code == 200, path
+            assert '<div id="root"></div>' in response.text
+            assert '__READING_ROOM_NONCE__' not in response.text
+            assert "'nonce-" in response.headers['content-security-policy']

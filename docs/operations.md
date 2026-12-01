@@ -141,7 +141,7 @@ whole `.library` directory to reclaim space.
 
 Stop the server before taking a consistent backup. Back up the **whole books directory, including hidden `.library` state**, plus retained downloads/provenance stored elsewhere. Preserve your credential file separately in appropriate private storage. The source checkout alone is not a library backup.
 
-Important durable records include catalog and acquisition identities, intake permissions/results/receipts, curation, saved selections, passage history, research-use events, focuses, taxonomy, review drafts, configuration, and the cost ledger. Paid embedding caches should also be retained: they avoid unnecessary repeat charges.
+Important durable records include catalog and acquisition identities, intake permissions/results/receipts, curation, saved selections, passage history, courses, series, and projects, research-use events, focuses, taxonomy, review drafts, configuration, and the cost ledger. Paid embedding caches should also be retained: they avoid unnecessary repeat charges.
 
 To restore:
 

@@ -8,10 +8,11 @@ from .local_server import DEFAULT_PORT, server_address
 def parser():
     p=argparse.ArgumentParser(prog='library',description='Local book research: exact sources, explicit connections.')
     p.add_argument('--root',type=Path); sub=p.add_subparsers(dest='command',required=True)
-    from . import correction_cli, onboarding, paid_cli
+    from . import correction_cli, onboarding, paid_cli, project_cli
     onboarding.add_parsers(sub)
     paid_cli.add_parsers(sub)
     correction_cli.add_parser(sub)
+    project_cli.add_parsers(sub)
     sync=sub.add_parser('sync'); sync.add_argument('--path'); sync.add_argument('--rebuild',action='store_true'); sync.add_argument('--exact',action='store_true',help='Update exact index only; leave semantic work pending')
     intake=sub.add_parser('intake',help='Prepare a book using your saved optional AI choices')
     intake.add_argument('action',nargs='?',choices=['add','status','pause','resume','undo','review'],default='add')
@@ -48,7 +49,7 @@ def parser():
     book=sub.add_parser('book'); book.add_argument('id'); book.add_argument('--section-offset',type=int,default=0); book.add_argument('--section-limit',type=int,default=100)
     focus=sub.add_parser('focus'); focus.add_argument('action',choices=['list','show','set']); focus.add_argument('id',nargs='?'); focus.add_argument('--value'); focus.add_argument('--file',type=Path)
     annotate=sub.add_parser('annotate'); annotate.add_argument('target'); annotate.add_argument('--field',required=True); annotate.add_argument('--value',required=True); annotate.add_argument('--evidence',required=True); annotate.add_argument('--origin',choices=['user','codex','import'],default='user'); annotate.add_argument('--status',choices=['provisional','confirmed','disputed'],default='confirmed')
-    usage=sub.add_parser('usage'); usage.add_argument('action',choices=['list','record','import'],default='list',nargs='?'); usage.add_argument('path',type=Path,nargs='?'); usage.add_argument('--event'); usage.add_argument('--limit',type=int,default=50)
+    usage=sub.add_parser('usage',help='List, record, or import research-use events'); usage.add_argument('action',choices=['list','record','import'],default='list',nargs='?'); usage.add_argument('path',type=Path,nargs='?'); usage.add_argument('--event'); usage.add_argument('--project',dest='project_id',help='Project ID to attach when recording or filter when listing'); usage.add_argument('--limit',type=int,default=50)
     taxonomy=sub.add_parser('taxonomy'); taxonomy.add_argument('action',choices=['list','set']); taxonomy.add_argument('id',nargs='?'); taxonomy.add_argument('--value'); taxonomy.add_argument('--file',type=Path); taxonomy.add_argument('--query',default=''); taxonomy.add_argument('--offset',type=int,default=0)
     serve=sub.add_parser('serve'); serve.add_argument('--port',type=int,default=None,help=f'Override the configured local port (default {DEFAULT_PORT})')
     app=sub.add_parser('app',help='Open the Reading Room in its own window; reuses a running server for this library'); app.add_argument('--port',type=int,default=None,help=f'Override the configured local port (default {DEFAULT_PORT})')
@@ -91,6 +92,9 @@ def run(args):
     if args.command in {'semantic','review','budget'}:
         from . import paid_cli
         return paid_cli.run(lib,args)
+    if args.command in {'course','series','project'}:
+        from . import project_cli
+        return project_cli.run(lib,args)
     match args.command:
         case 'sync': return lib.sync(args.path,args.rebuild,semantic=not args.exact)
         case 'intake':
@@ -139,13 +143,18 @@ def run(args):
         case 'usage':
             if args.action=='record':
                 event=json.loads(args.event or '{}')
+                if not isinstance(event,dict): raise ValueError('Usage --event must be a JSON object.')
+                if args.project_id:
+                    if event.get('project_id') and event['project_id']!=args.project_id:
+                        raise ValueError('Conflicting project_id values between --project and --event.')
+                    event['project_id']=args.project_id
                 if event.get('target_scope') in ('unit','selection'):
                     return lib.record_target_usage(event['target_scope'],event.get('target_id',''),event)
                 return lib.record_usage(event)
             if args.action=='import':
                 from .usage_import import import_usage
                 return import_usage(lib,args.path)
-            return lib.usage(args.limit)
+            return lib.usage(args.limit,project_id=args.project_id)
         case 'taxonomy':
             from .taxonomy import list_taxonomy,save_term
             if args.action=='list': return list_taxonomy(lib,query=args.query,offset=args.offset)

@@ -105,14 +105,36 @@ The initial focuses are general-purpose. Optional theology/teaching examples liv
 
 You can edit focuses and classifications in the interface. Existing user edits are retained; missing deleted focuses are not repeatedly reinstated as defaults. The **Subjects & connections** view also browses classified books and sections. A classification is a discovery aid, not a new factual claim about a source.
 
+## Organize Courses, Series, and Projects
+
+Use **Courses & projects** in the interface (or `library course`, `library series`, and `library project`) to keep private work structures separate from source books:
+
+- A **Course** is a term-bound class with its pasted syllabus **Project AI policy** text and a reading list (`title`, `author`, `edition`, `isbn`, and `required` or `recommended`). Required and recommended readings are expectations for the Course, not evidence that the library holds or has inspected those copies.
+- A **Series** is a recurring body of related projects without a syllabus, such as a weekly study or lesson series.
+- A **Project** is a single piece of work—optionally inside a Course or Series, or standing alone—referenced by a stable `project_id` in research-use events.
+
+```sh
+./bin/library course create --term 'Spring 2027' --title 'Ethics Seminar' --ai-policy 'Disclose proofreading.' --json
+./bin/library course reading-add COURSE_ID --title 'Moral Foundations' --author 'A. Scholar' --edition '2nd ed.' --isbn '978-0-00-000500-1' --requirement required --json
+./bin/library series create --title 'Weekly Study' --json
+./bin/library project create --title 'Midterm Essay' --course COURSE_ID --json
+./bin/library project rename PROJECT_ID --title 'Final Ethics Essay' --json
+./bin/library project archive PROJECT_ID --json
+```
+
+All Course, Series, and Project records stay in your library's private `.library` state and are included in backups. Archiving hides an item from active lists without deleting its projects or research history.
+
 ## Record research use deliberately
 
 Reading or highlighting a passage does not record that you taught, quoted, or published it. Use the app's record-use action when meaningful use occurs. The states `inspected`, `offered`, `recommended`, `selected`, and `used` have different meanings.
 
-A CLI example for an inspected work:
+Associate new research-use events with a stable **Project** identity rather than a free-text label. Existing historical events with legacy free-text labels remain readable in history and CLI output.
+
+A CLI example for an inspected work linked to a Project:
 
 ```sh
-./bin/library usage record --event '{"kind":"inspected","work_id":"WORK_ID","project":"my-research","evidence":"Checked chapter 2 for the workshop"}' --json
+./bin/library usage record --project PROJECT_ID --event '{"kind":"inspected","work_id":"WORK_ID","evidence":"Checked chapter 2 for the workshop"}' --json
+./bin/library usage list --project PROJECT_ID --json
 ```
 
 Keep this history separate from book content and metadata. It is private research information, included in your library backup and excluded from public bug reports.

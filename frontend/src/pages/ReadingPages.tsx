@@ -32,7 +32,6 @@ import {
 } from '../components/SourceBlocks';
 import { ReadAloudControls, useReadAloud } from '../components/ReadAloudControls';
 import { ReadingDisplayControls } from '../components/ReadingDisplayControls';
-import { SuggestionInput } from '../components/SuggestionInput';
 import { SOURCE_NOTES_HEADING_ID, isLocalOnlySource, sourceLocalOnlyReason } from '../readAloud';
 
 const labels = [
@@ -165,12 +164,14 @@ function LocalForm({
   action,
   children,
   className,
+  onStart,
   onSaved,
 }: {
   action: string;
   children: ReactNode;
   className?: string;
-  onSaved?: (page: UiPage) => void;
+  onStart?: () => void;
+  onSaved?: (page?: UiPage) => void;
 }) {
   const navigate = useNavigate();
   const location = useLocation();
@@ -189,6 +190,7 @@ function LocalForm({
         const target = new URL(result.redirect, window.location.origin);
         await navigate(target.pathname + target.search + target.hash);
         await client.invalidateQueries({ queryKey: pageKey(target.pathname + target.search) });
+        onSaved?.();
       } else {
         client.setQueryData(pageKey(location.pathname + location.search), result);
         onSaved?.(result);
@@ -199,6 +201,7 @@ function LocalForm({
     event.preventDefault();
     if (pending.current) return;
     pending.current = true;
+    onStart?.();
     mutation.mutate(formFields(event.currentTarget, (event.nativeEvent as SubmitEvent).submitter));
   }
   return (
@@ -219,13 +222,32 @@ function LocalForm({
 function ResearchForm({
   scope,
   target,
+  projects,
+  saved,
 }: {
   scope: 'passage' | 'unit' | 'selection';
   target: string;
+  projects: DataRecord[];
+  saved?: boolean;
 }) {
+  const location = useLocation();
+  const [saveTick, setSaveTick] = useState(0);
+  const [announcedSaved, setAnnouncedSaved] = useState(false);
+  useEffect(() => {
+    if (saved !== true && saveTick === 0) {
+      setAnnouncedSaved(false);
+      return;
+    }
+    setAnnouncedSaved(false);
+    const frame = requestAnimationFrame(() => setAnnouncedSaved(true));
+    return () => cancelAnimationFrame(frame);
+  }, [saved, saveTick, location.key]);
   return (
     <section className="research-record" id="research-record" aria-labelledby="record-heading">
       <h2 id="record-heading">Keep a research note</h2>
+      <div className="live-region" role="status" aria-live="polite" aria-atomic="true">
+        {announcedSaved ? <p className="notice">Your research note was saved.</p> : null}
+      </div>
       <p>
         This records use of{' '}
         {scope === 'selection'
@@ -235,7 +257,11 @@ function ResearchForm({
             : 'this passage'}
         . Opening it does not add a research-use event.
       </p>
-      <LocalForm action={scope === 'passage' ? '/usage' : '/usage/target'}>
+      <LocalForm
+        action={scope === 'passage' ? '/usage' : '/usage/target'}
+        onStart={() => setAnnouncedSaved(false)}
+        onSaved={() => setSaveTick((count) => count + 1)}
+      >
         {scope === 'passage' ? (
           <input type="hidden" name="passage_id" value={target} />
         ) : (
@@ -255,13 +281,47 @@ function ResearchForm({
             </select>
           </div>
           <div>
-            <SuggestionInput
-              id="destination"
-              name="destination"
-              kind="destinations"
-              label="Lesson, article, or project (optional)"
-              maxLength={1000}
-            />
+            <label htmlFor="project-id">
+              Project <span className="optional">(optional)</span>
+            </label>
+            <select
+              id="project-id"
+              name="project_id"
+              defaultValue=""
+              aria-describedby="project-id-help"
+            >
+              <option value="">No project selected</option>
+              {projects.map((project) => {
+                const parentType = text(project.parent_type);
+                const parentTitle = text(project.parent_title);
+                const parentTerm = text(project.parent_term);
+                const context =
+                  parentType === 'course'
+                    ? `Course: ${parentTitle}${parentTerm ? ` (${parentTerm})` : ''}`
+                    : parentType === 'series'
+                      ? `Series: ${parentTitle}`
+                      : 'Standalone project';
+                return (
+                  <option key={text(project.id)} value={text(project.id)}>
+                    {text(project.title)} — {context}
+                  </option>
+                );
+              })}
+            </select>
+            <p id="project-id-help" className="hint">
+              {projects.length > 0 ? (
+                <>
+                  Link this note to a Project identity.{' '}
+                  <Link to="/projects">Manage courses, series, and projects</Link>.
+                </>
+              ) : (
+                <>
+                  No active projects yet.{' '}
+                  <Link to="/projects">Create a course, series, or project</Link> to link research
+                  use by project identity.
+                </>
+              )}
+            </p>
           </div>
         </div>
         <label htmlFor="kind">How did you engage with this source?</label>
@@ -784,12 +844,12 @@ function PassageContent({ data }: { data: DataRecord }) {
           <Link to={`/read/${encode(reading.next)}?context=${context}`}>Next passage →</Link>
         )}
       </nav>
-      {data.saved === true && (
-        <p className="notice" role="status">
-          Your research note was saved.
-        </p>
-      )}
-      <ResearchForm scope="passage" target={text(passage.id)} />
+      <ResearchForm
+        scope="passage"
+        target={text(passage.id)}
+        projects={array(data.projects).map(record)}
+        saved={data.saved === true}
+      />
     </>
   );
 }
@@ -914,11 +974,6 @@ function UnitContent({ data }: { data: DataRecord }) {
           recorded for this section.
         </p>
       )}
-      {data.saved === true && (
-        <p className="notice" role="status">
-          Your research note was saved.
-        </p>
-      )}
       {(reading.next_cursor != null || reading.previous_cursor != null) && (
         <p className="notice">
           This long reading unit continues across pages. The controls below stay within the same
@@ -1040,7 +1095,12 @@ function UnitContent({ data }: { data: DataRecord }) {
           </Link>
         )}
       </nav>
-      <ResearchForm scope="unit" target={text(unit.id)} />
+      <ResearchForm
+        scope="unit"
+        target={text(unit.id)}
+        projects={array(data.projects).map(record)}
+        saved={data.saved === true}
+      />
     </>
   );
 }
@@ -1071,11 +1131,6 @@ export function SelectionPage() {
               <h1>Review selected text.</h1>
               <p className="lede">{text(selection.title) || 'Source quotation'}</p>
             </section>
-            {data.saved === true && (
-              <p className="notice" role="status">
-                Your research note was saved.
-              </p>
-            )}
             <p>
               Check the words and boundaries below. This selection retains its original source
               location; it does not create or verify printed page numbers.
@@ -1091,7 +1146,12 @@ export function SelectionPage() {
                 Its saved quotation remains here; it has not been transferred to different text.
               </p>
             ) : data.action === 'record' ? (
-              <ResearchForm scope="selection" target={text(selection.id)} />
+              <ResearchForm
+                scope="selection"
+                target={text(selection.id)}
+                projects={array(data.projects).map(record)}
+                saved={data.saved === true}
+              />
             ) : (
               <>
                 <p>

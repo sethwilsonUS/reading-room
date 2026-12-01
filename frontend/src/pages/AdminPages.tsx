@@ -607,13 +607,23 @@ export function FocusBooksPage() {
 export function HistoryPage() {
   const s = useAdminPage();
   if (!s.page) return <PageLoading query={s.query} />;
+  const filteredProject = s.data.project ? object(s.data.project) : null;
   return (
     <>
       <Intro eyebrow="Where the reading went" title="Research history.">
         <p className="lede">
-          Your saved uses and notes, across classes, articles, and other projects.
+          Your saved uses and notes, linked to Projects or preserved from earlier labels.
         </p>
       </Intro>
+      {filteredProject && Boolean(text(filteredProject.id)) && (
+        <p className="notice">
+          Showing research history for Project{' '}
+          <Link to={`/projects/${encodeURIComponent(text(filteredProject.id))}`}>
+            {text(filteredProject.title)}
+          </Link>
+          . <Link to="/history">Show all research history</Link>.
+        </p>
+      )}
       {records(s.data.entries).length ? (
         <ol className="history-list">
           {records(s.data.entries).map((entry, i) => {
@@ -624,6 +634,11 @@ export function HistoryPage() {
                 : entry.passage_id
                   ? `/read/${encodeURIComponent(text(entry.passage_id))}`
                   : '';
+            const projectId = text(entry.project_id);
+            const summary = projectId ? object(entry.project_summary) : null;
+            const legacyLabel = text(
+              entry.legacy_project_label || entry.project || entry.destination,
+            );
             return (
               <li key={text(entry.id, String(i))}>
                 <article>
@@ -634,19 +649,49 @@ export function HistoryPage() {
                       text(entry.title, 'Research note')
                     )}
                   </h2>
+                  {projectId && (
+                    <p className="history-project">
+                      <strong>Project:</strong>{' '}
+                      <Link to={`/projects/${encodeURIComponent(projectId)}`}>
+                        {text(summary?.title) || projectId}
+                      </Link>
+                      {summary?.archived === true && ' (Archived)'}
+                      {summary?.parent_type === 'course' && Boolean(text(summary.parent_id)) && (
+                        <>
+                          {' · Course: '}
+                          <Link to={`/courses/${encodeURIComponent(text(summary.parent_id))}`}>
+                            {text(summary.parent_title)}
+                            {text(summary.parent_term) ? ` (${text(summary.parent_term)})` : ''}
+                          </Link>
+                        </>
+                      )}
+                      {summary?.parent_type === 'series' && Boolean(text(summary.parent_id)) && (
+                        <>
+                          {' · Series: '}
+                          <Link to={`/series/${encodeURIComponent(text(summary.parent_id))}`}>
+                            {text(summary.parent_title)}
+                          </Link>
+                        </>
+                      )}
+                    </p>
+                  )}
                   <DefinitionList
                     data={{
                       ...entry,
                       kind: humanize(text(entry.kind)),
                       purpose: humanize(text(entry.purpose)),
                       target_scope: humanize(text(entry.target_scope)),
+                      legacy_label: legacyLabel,
                     }}
                     labels={[
                       ['target_scope', 'Source scope'],
                       ['created_at', 'Recorded'],
                       ['kind', 'Activity'],
                       ['purpose', 'Purpose'],
-                      ['destination', 'Lesson, article, or project'],
+                      [
+                        'legacy_label',
+                        projectId ? 'Original label' : 'Legacy project label (unmigrated)',
+                      ],
                       ['attribution', 'Attribution'],
                       ['location', 'Source location'],
                       ['notes', 'Your note'],

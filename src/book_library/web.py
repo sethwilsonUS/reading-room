@@ -328,7 +328,8 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
             raise HTTPException(404, "That passage is not in the current library.")
         if callable(getattr(library, "_ensure_http_ai_permission", None)):
             reading = library._ensure_http_ai_permission(reading)
-        return page(request, "read.html", title=reading["passage"].get("title", "Read a passage"), nav="books", reading=_reading_tables(reading), context=context, saved=saved)
+        projects = await call("list_projects") if hasattr(library, "list_projects") else []
+        return page(request, "read.html", title=reading["passage"].get("title", "Read a passage"), nav="books", reading=_reading_tables(reading), context=context, saved=saved, projects=projects)
 
     @app.get("/illustration/{file_id}", response_class=HTMLResponse)
     async def illustration_page(request: Request, file_id: str, member: str = Query(..., max_length=2048)) -> HTMLResponse:
@@ -493,8 +494,20 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
         return RedirectResponse("/metadata/" + quote(target_id, safe="") + "?" + urlencode({"work": work_id, "section_offset": section_offset, "saved": "true"}), status_code=303)
 
     @app.get("/history", response_class=HTMLResponse)
-    async def history_page(request: Request, limit: int = Query(50, ge=1, le=100)) -> HTMLResponse:
-        return page(request, "history.html", title="Research history", nav="history", entries=await call("usage", limit=limit))
+    async def history_page(request: Request, limit: int = Query(50, ge=1, le=100), project_id: str = Query("", max_length=160)) -> HTMLResponse:
+        project_item = None
+        if project_id:
+            _identifier(project_id)
+            if hasattr(library, "project"):
+                from .projects import ProjectNotFoundError
+                try:
+                    project_item = await call("project", project_id)
+                except ProjectNotFoundError as exc:
+                    raise HTTPException(404, str(exc)) from None
+            entries = await call("usage", limit=limit, project_id=project_id)
+        else:
+            entries = await call("usage", limit=limit)
+        return page(request, "history.html", title="Research history", nav="history", entries=entries, project_id=project_id, project=project_item)
 
     @app.post("/usage")
     async def record_usage(request: Request) -> RedirectResponse:
@@ -509,9 +522,31 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
         kind = data.get("kind", "inspected")
         if kind not in {"inspected", "offered", "recommended", "selected", "used"}:
             raise HTTPException(400, "Choose a valid research activity.")
+        project_id = check_text(data.get("project_id", ""), 160)
+        if project_id:
+            _identifier(project_id)
+        destination = check_text(data.get("destination", ""), 1000)
         passage = reading["passage"]
         notes = check_text(data.get("notes", ""))
-        await call("record_usage", {"passage_id": passage_id, "work_id": passage.get("work_id"), "title": passage.get("title"), "purpose": purpose, "kind": kind, "location": passage.get("location"), "attribution": passage.get("attribution"), "notes": notes, "evidence": notes or f"User explicitly recorded this passage as {kind} in the Reading Room.", "destination": check_text(data.get("destination", ""), 1000)})
+        event: dict[str, Any] = {
+            "passage_id": passage_id,
+            "work_id": passage.get("work_id"),
+            "title": passage.get("title"),
+            "purpose": purpose,
+            "kind": kind,
+            "location": passage.get("location"),
+            "attribution": passage.get("attribution"),
+            "notes": notes,
+            "evidence": notes or f"User explicitly recorded this passage as {kind} in the Reading Room.",
+        }
+        if project_id:
+            event["project_id"] = project_id
+        if destination:
+            event["destination"] = destination
+        try:
+            await call("record_usage", event)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
         return RedirectResponse(f"/read/{quote(passage_id, safe='')}?saved=true#research-record", status_code=303)
 
     @app.get("/status", response_class=HTMLResponse)
@@ -569,7 +604,10 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
         return await call("focuses")
 
     @app.get("/api/history")
-    async def api_history(limit: int = Query(50, ge=1, le=100)) -> Any:
+    async def api_history(limit: int = Query(50, ge=1, le=100), project_id: str = Query("", max_length=160)) -> Any:
+        if project_id:
+            _identifier(project_id)
+            return await call("usage", limit=limit, project_id=project_id)
         return await call("usage", limit=limit)
 
     from .unit_web import register_unit_routes
@@ -580,5 +618,7 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
     register_review_routes(app, library, page, form, call, _identifier)
     from .intake_web import register_intake_routes
     register_intake_routes(app, library, page, form, call, _identifier)
+    from .project_web import register_project_routes
+    register_project_routes(app, library, page, form, call, _identifier)
     install_ui_routes(app, frontend_dir or HERE / "frontend_dist")
     return app

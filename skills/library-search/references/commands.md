@@ -25,6 +25,9 @@ library browse --classification themes=water --json
 library correction show TARGET_ID --json
 library focus list --json
 library focus show FOCUS_ID --json
+library course list --json
+library series list --json
+library project list --json
 library usage --json
 library serve
 ```
@@ -206,17 +209,39 @@ Mixed credits return component citations or warnings; exact anchoring does
 not verify a printed page. Whole-unit citations resolve their own scope.
 
 ```sh
-library usage record --event '{"kind":"used","target_scope":"selection","target_id":"SELECTION_ID","project":"research-project","evidence":"/absolute/path/to/research-note.md"}' --json
-library usage record --event '{"kind":"inspected","target_scope":"unit","target_id":"UNIT_ID","project":"research-project","evidence":"/absolute/path/to/research-note.md"}' --json
+library usage record --project PROJECT_ID --event '{"kind":"used","target_scope":"selection","target_id":"SELECTION_ID","evidence":"/absolute/path/to/research-note.md"}' --json
+library usage record --project PROJECT_ID --event '{"kind":"inspected","target_scope":"unit","target_id":"UNIT_ID","evidence":"/absolute/path/to/research-note.md"}' --json
+```
+
+## Courses, Series, and Projects
+
+Courses, Series, and Projects live in the library's private `.library` state. A Course holds a term, title, pasted syllabus Project AI policy text, and a required/recommended reading list (expectations, not holdings evidence). A Series holds recurring work without a syllabus. A Project is a single piece of work—optionally inside a Course or Series—that research-use events reference by stable `project_id`.
+
+```sh
+library course create --term 'Spring 2027' --title 'Ethics Seminar' --ai-policy 'Keep work records.' --json
+library course show COURSE_ID --json
+library course rename COURSE_ID --title 'Christian Ethics Seminar' --json
+library course reading-add COURSE_ID --title 'Moral Foundations' --author 'A. Scholar' --edition '2nd ed.' --isbn '978-0-00-000500-1' --requirement required --json
+library course reading-update COURSE_ID --reading-id READING_ID --requirement recommended --json
+library course reading-remove COURSE_ID --reading-id READING_ID --json
+library course archive COURSE_ID --json
+library series create --title 'Weekly Study' --json
+library series rename SERIES_ID --title 'Sunday Study' --json
+library series archive SERIES_ID --json
+library project create --title 'Midterm Essay' --course COURSE_ID --json
+library project list --course COURSE_ID --json
+library project rename PROJECT_ID --title 'Final Ethics Essay' --json
+library project archive PROJECT_ID --json
 ```
 
 ## Usage history
 
 ```sh
-library usage record --event '{"kind":"inspected","work_id":"WORK_ID","passage_id":"PASSAGE_ID","project":"research-project","evidence":"/absolute/path/to/research-note.md"}' --json
+library usage record --project PROJECT_ID --event '{"kind":"inspected","work_id":"WORK_ID","passage_id":"PASSAGE_ID","evidence":"/absolute/path/to/research-note.md"}' --json
+library usage list --project PROJECT_ID --json
 ```
 
-Only record events that actually occurred. Prefer stable source IDs and exact
+Prefer stable `project_id` references (via `--project PROJECT_ID` or `"project_id"` inside `--event`) for new research-use events rather than free-text `project` labels. Legacy free-text labels remain readable until migrated. Only record events that actually occurred. Prefer stable source IDs and exact
 evidence links. Historical imports use `library usage import PATH --json` with
 the supported lesson or supplement source, preserving ambiguous matches and
 deduplicating repeated imports. Do not import entire personal-writing text

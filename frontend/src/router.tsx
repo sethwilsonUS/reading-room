@@ -19,6 +19,7 @@ import { ErrorMessage, FragmentLink } from './ui';
 const navigation = [
   ['/', 'Search'],
   ['/books', 'The shelves'],
+  ['/projects', 'Courses & projects'],
   ['/intake', 'Book intake'],
   ['/taxonomy', 'Subjects & connections'],
   ['/focus', 'Research focuses'],
@@ -206,6 +207,9 @@ const admin =
       | 'BibliographyPage',
   ) =>
   async () => ({ Component: (await import('./pages/AdminPages'))[name] });
+const projectsPages =
+  (name: 'ProjectsIndexPage' | 'CourseDetailPage' | 'SeriesDetailPage' | 'ProjectDetailPage') =>
+  async () => ({ Component: (await import('./pages/ProjectsPages'))[name] });
 export const router = createBrowserRouter([
   {
     element: <Layout />,
@@ -254,6 +258,10 @@ export const router = createBrowserRouter([
       { path: '/focus', lazy: admin('FocusesPage') },
       { path: '/focus/:focusId', lazy: admin('FocusPage') },
       { path: '/focus/:focusId/books', lazy: admin('FocusBooksPage') },
+      { path: '/projects', lazy: projectsPages('ProjectsIndexPage') },
+      { path: '/courses/:courseId', lazy: projectsPages('CourseDetailPage') },
+      { path: '/series/:seriesId', lazy: projectsPages('SeriesDetailPage') },
+      { path: '/projects/:projectId', lazy: projectsPages('ProjectDetailPage') },
       { path: '/history', lazy: admin('HistoryPage') },
       { path: '/status', lazy: admin('StatusPage') },
       { path: '/metadata/:targetId', lazy: admin('MetadataPage') },

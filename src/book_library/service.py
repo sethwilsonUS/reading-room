@@ -1315,15 +1315,131 @@ class Library:
             _,record=_annotation(edits,target_id,base_event)
         return {'id':target_id,'title':target['title'],'work_id':work_id,'work_title':work['title'],'is_section':target_id!=work_id,'is_passage':is_passage,'scope':'passage' if is_passage else 'section' if section_id else 'work','section_id':section_id,'record':record,'catalog_hints':{key:work.get('metadata',{}).get(key) for key in ('publisher','publication_year','edition','isbn','source_url')},'catalog_author':work.get('author','')}
 
-    def usage(self,limit=50): return list(reversed(jsonl(self.state/'usage.jsonl')))[:max(1,min(int(limit),1000))]
+    def list_courses(self, *, include_archived=False):
+        from .projects import list_courses
+        return list_courses(self, include_archived=include_archived)
 
-    def record_usage(self,data):
-        if data.get('kind') not in ('inspected','offered','recommended','selected','used'): raise ValueError('Unknown usage event kind.')
-        if not data.get('evidence'): raise ValueError('Usage events need an evidence link or explicit action.')
-        if data.get('passage_id') and not data.get('target_scope'):
-            data={**data,'target_scope':'passage','target_id':data['passage_id']}
-        rec={**data,'id':data.get('id') or uid('use'),'created_at':data.get('created_at') or now()}
+    def course(self, course_id):
+        from .projects import get_course
+        return get_course(self, course_id)
+
+    def create_course(self, *, term, title, ai_policy='', reading_list=None):
+        from .projects import create_course
+        return create_course(self, term=term, title=title, ai_policy=ai_policy, reading_list=reading_list)
+
+    def update_course(self, course_id, **kwargs):
+        from .projects import update_course
+        return update_course(self, course_id, **kwargs)
+
+    def rename_course(self, course_id, title):
+        from .projects import rename_course
+        return rename_course(self, course_id, title)
+
+    def archive_course(self, course_id):
+        from .projects import archive_course
+        return archive_course(self, course_id)
+
+    def unarchive_course(self, course_id):
+        from .projects import unarchive_course
+        return unarchive_course(self, course_id)
+
+    def add_course_reading(self, course_id, *, title, author='', edition='', isbn='', requirement='required'):
+        from .projects import add_course_reading
+        return add_course_reading(self, course_id, title=title, author=author, edition=edition, isbn=isbn, requirement=requirement)
+
+    def update_course_reading(self, course_id, reading_id, **kwargs):
+        from .projects import update_course_reading
+        return update_course_reading(self, course_id, reading_id, **kwargs)
+
+    def remove_course_reading(self, course_id, reading_id):
+        from .projects import remove_course_reading
+        return remove_course_reading(self, course_id, reading_id)
+
+    def list_series(self, *, include_archived=False):
+        from .projects import list_series
+        return list_series(self, include_archived=include_archived)
+
+    def series(self, series_id):
+        from .projects import get_series
+        return get_series(self, series_id)
+
+    def create_series(self, *, title, description=''):
+        from .projects import create_series
+        return create_series(self, title=title, description=description)
+
+    def update_series(self, series_id, **kwargs):
+        from .projects import update_series
+        return update_series(self, series_id, **kwargs)
+
+    def rename_series(self, series_id, title):
+        from .projects import rename_series
+        return rename_series(self, series_id, title)
+
+    def archive_series(self, series_id):
+        from .projects import archive_series
+        return archive_series(self, series_id)
+
+    def unarchive_series(self, series_id):
+        from .projects import unarchive_series
+        return unarchive_series(self, series_id)
+
+    def list_projects(self, *, include_archived=False, course_id=None, series_id=None, standalone=False):
+        from .projects import list_projects
+        return list_projects(self, include_archived=include_archived, course_id=course_id, series_id=series_id, standalone=standalone)
+
+    def project(self, project_id):
+        from .projects import get_project
+        return get_project(self, project_id)
+
+    def create_project(self, *, title, course_id=None, series_id=None, description='', ai_policy=''):
+        from .projects import create_project
+        return create_project(self, title=title, course_id=course_id, series_id=series_id, description=description, ai_policy=ai_policy)
+
+    def update_project(self, project_id, **kwargs):
+        from .projects import update_project
+        return update_project(self, project_id, **kwargs)
+
+    def rename_project(self, project_id, title):
+        from .projects import rename_project
+        return rename_project(self, project_id, title)
+
+    def archive_project(self, project_id):
+        from .projects import archive_project
+        return archive_project(self, project_id)
+
+    def unarchive_project(self, project_id):
+        from .projects import unarchive_project
+        return unarchive_project(self, project_id)
+
+    def usage(self, limit=50, *, project_id=None):
+        from .projects import enrich_usage_event, load_store
+        events = list(reversed(jsonl(self.state / 'usage.jsonl')))
+        if project_id is not None:
+            events = [e for e in events if e.get('project_id') == project_id]
+        bounded = events[:max(1, min(int(limit), 1000))]
+        store = load_store(self)
+        return [enrich_usage_event(store, event) for event in bounded]
+
+    def record_usage(self, data):
+        from .projects import enrich_usage_event, load_store, validate_usage_project
+        if not isinstance(data, dict):
+            raise ValueError('Usage event must be a JSON object.')
+        if data.get('kind') not in ('inspected', 'offered', 'recommended', 'selected', 'used'):
+            raise ValueError('Unknown usage event kind.')
+        if not data.get('evidence'):
+            raise ValueError('Usage events need an evidence link or explicit action.')
+        payload = {k: v for k, v in data.items() if k not in ('project_summary', 'legacy_project_label')}
+        if 'project_id' in payload and payload['project_id'] is None:
+            del payload['project_id']
+        if payload.get('passage_id') and not payload.get('target_scope'):
+            payload = {**payload, 'target_scope': 'passage', 'target_id': payload['passage_id']}
+        rec = {**payload, 'id': payload.get('id') or uid('use'), 'created_at': payload.get('created_at') or now()}
         with writer(self.state):
-            if any(e['id']==rec['id'] for e in jsonl(self.state/'usage.jsonl')): return {'duplicate':True,**rec}
-            append_jsonl(self.state/'usage.jsonl',rec)
-        return rec
+            store = load_store(self)
+            existing = next((e for e in jsonl(self.state / 'usage.jsonl') if e.get('id') == rec['id']), None)
+            if existing is not None:
+                return {'duplicate': True, **enrich_usage_event(store, existing)}
+            if 'project_id' in rec:
+                validate_usage_project(store, rec['project_id'])
+            append_jsonl(self.state / 'usage.jsonl', rec)
+            return enrich_usage_event(store, rec)

@@ -1,0 +1,776 @@
+"""Private Course, Series, and Project records stored inside `.library`.
+
+These durable research-organization records live in `<library_root>/.library/projects.json`,
+separate from source books, derived indexes, and the public repository. They survive index
+rebuilds and storage compaction, and are backed up as part of `.library`.
+
+Glossary alignment:
+- Course: a term-bound class with its own Project AI policy text and reading list
+  (required/recommended expectations, not holdings claims).
+- Series: a recurring body of related projects without a syllabus.
+- Project: a single piece of work, optionally belonging to a Course or Series,
+  referenced by stable `project_id` from research-use events.
+"""
+from __future__ import annotations
+
+import copy
+import re
+from typing import Any
+
+from .storage import atomic_json, now, read_json, uid, writer
+
+SCHEMA_VERSION = 1
+STORE_FILENAME = 'projects.json'
+REQUIREMENT_LEVELS = ('required', 'recommended')
+
+MAX_TERM = 120
+MAX_TITLE = 240
+MAX_DESCRIPTION = 4_000
+MAX_AI_POLICY = 16_000
+MAX_READING_TITLE = 400
+MAX_READING_AUTHOR = 400
+MAX_READING_EDITION = 200
+MAX_READING_ISBN = 40
+MAX_READINGS_PER_COURSE = 500
+
+_ID_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,160}$')
+_UNSET: Any = object()
+
+
+class ProjectNotFoundError(KeyError):
+    """Lookup error with a clean user-facing message for CLI and HTTP 404 handling."""
+
+    def __str__(self) -> str:
+        return str(self.args[0]) if self.args else 'Item not found.'
+
+
+def _clean_id(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not _ID_RE.fullmatch(value):
+        raise ValueError(f'Invalid {label} identifier.')
+    return value
+
+
+def _clean_line(value: Any, label: str, *, maximum: int, required: bool = False) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f'{label} must be text.')
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f'{label} cannot contain control characters or line breaks.')
+    cleaned = value.strip()
+    if required and not cleaned:
+        raise ValueError(f'{label} is required.')
+    if len(cleaned) > maximum:
+        raise ValueError(f'{label} must be at most {maximum:,} characters.')
+    return cleaned
+
+
+def _clean_multiline(value: Any, label: str, *, maximum: int) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f'{label} must be text.')
+    normalized = value.replace('\r\n', '\n').replace('\r', '\n')
+    if any((ord(ch) < 32 and ch not in ('\n', '\t')) or ord(ch) == 127 for ch in normalized):
+        raise ValueError(f'{label} cannot contain control characters.')
+    cleaned = normalized.strip()
+    if len(cleaned) > maximum:
+        raise ValueError(f'{label} must be at most {maximum:,} characters.')
+    return cleaned
+
+
+def _clean_requirement(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Reading requirement must be 'required' or 'recommended'.")
+    cleaned = value.strip().lower()
+    if cleaned not in REQUIREMENT_LEVELS:
+        raise ValueError("Reading requirement must be 'required' or 'recommended'.")
+    return cleaned
+
+
+def _validate_reading_entry(
+    raw: Any,
+    *,
+    existing_id: str | None = None,
+    created_at: str | None = None,
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError('Each reading list entry must be an object.')
+    stamp = timestamp or now()
+    return {
+        'id': existing_id or uid('reading'),
+        'title': _clean_line(raw.get('title', ''), 'Reading title', maximum=MAX_READING_TITLE, required=True),
+        'author': _clean_line(raw.get('author', ''), 'Reading author', maximum=MAX_READING_AUTHOR),
+        'edition': _clean_line(raw.get('edition', ''), 'Reading edition', maximum=MAX_READING_EDITION),
+        'isbn': _clean_line(raw.get('isbn', ''), 'Reading ISBN', maximum=MAX_READING_ISBN),
+        'requirement': _clean_requirement(raw.get('requirement', 'required')),
+        'created_at': created_at or stamp,
+        'updated_at': stamp,
+    }
+
+
+def _empty_store() -> dict[str, Any]:
+    return {
+        'schema_version': SCHEMA_VERSION,
+        'courses': {},
+        'series': {},
+        'projects': {},
+        'updated_at': None,
+    }
+
+
+def _store_path(lib):
+    return lib.state / STORE_FILENAME
+
+
+def _validate_mapping(container: Any, key: str) -> dict[str, dict[str, Any]]:
+    section = container.get(key)
+    if section is None:
+        return {}
+    if not isinstance(section, dict):
+        raise ValueError(f'Private projects store section {key!r} must be a JSON object.')
+    result: dict[str, dict[str, Any]] = {}
+    for item_id, record in section.items():
+        if not isinstance(item_id, str) or not isinstance(record, dict):
+            raise ValueError(f'Private projects store section {key!r} contains an invalid record.')
+        if record.get('id') != item_id or not isinstance(record.get('title'), str):
+            raise ValueError(f'Private projects store section {key!r} record {item_id!r} is missing required fields.')
+        if key == 'courses' and not isinstance(record.get('term'), str):
+            raise ValueError(f'Course {item_id!r} in private projects store is missing a valid term.')
+        result[item_id] = copy.deepcopy(record)
+    return result
+
+
+def load_store(lib) -> dict[str, Any]:
+    """Read and validate the private projects store without creating files on disk."""
+    raw = read_json(_store_path(lib), None)
+    if raw is None:
+        return _empty_store()
+    if not isinstance(raw, dict):
+        raise ValueError('The private projects store must be a JSON object.')
+    courses = _validate_mapping(raw, 'courses')
+    for course in courses.values():
+        readings = course.get('reading_list', [])
+        if not isinstance(readings, list) or any(
+            not isinstance(entry, dict)
+            or not isinstance(entry.get('id'), str)
+            or not isinstance(entry.get('title'), str)
+            for entry in readings
+        ):
+            raise ValueError('Course reading_list in private projects store must contain valid reading objects.')
+    return {
+        'schema_version': raw.get('schema_version', SCHEMA_VERSION),
+        'courses': courses,
+        'series': _validate_mapping(raw, 'series'),
+        'projects': _validate_mapping(raw, 'projects'),
+        'updated_at': raw.get('updated_at'),
+    }
+
+
+def _save_store(lib, store: dict[str, Any]) -> None:
+    store['schema_version'] = SCHEMA_VERSION
+    store['updated_at'] = now()
+    atomic_json(_store_path(lib), store)
+
+
+def _project_counts(store: dict[str, Any], field: str, parent_id: str) -> tuple[int, int]:
+    active = 0
+    archived = 0
+    for project in store['projects'].values():
+        if project.get(field) == parent_id:
+            if project.get('archived'):
+                archived += 1
+            else:
+                active += 1
+    return active, archived
+
+
+def _decorate_course(store: dict[str, Any], course: dict[str, Any]) -> dict[str, Any]:
+    item = copy.deepcopy(course)
+    item.setdefault('ai_policy', '')
+    item.setdefault('reading_list', [])
+    item['archived'] = bool(item.get('archived', False))
+    active_count, archived_count = _project_counts(store, 'course_id', item['id'])
+    item['reading_count'] = len(item['reading_list'])
+    item['project_count'] = active_count
+    item['archived_project_count'] = archived_count
+    return item
+
+
+def _decorate_series(store: dict[str, Any], series: dict[str, Any]) -> dict[str, Any]:
+    item = copy.deepcopy(series)
+    item.setdefault('description', '')
+    item['archived'] = bool(item.get('archived', False))
+    active_count, archived_count = _project_counts(store, 'series_id', item['id'])
+    item['project_count'] = active_count
+    item['archived_project_count'] = archived_count
+    return item
+
+
+def _decorate_project(store: dict[str, Any], project: dict[str, Any]) -> dict[str, Any]:
+    item = copy.deepcopy(project)
+    item.setdefault('description', '')
+    item.setdefault('ai_policy', '')
+    item['archived'] = bool(item.get('archived', False))
+    course_id = item.get('course_id')
+    series_id = item.get('series_id')
+    if course_id:
+        course = store['courses'].get(course_id)
+        item['parent_type'] = 'course'
+        item['parent_id'] = course_id
+        item['parent_title'] = course.get('title', '') if course else ''
+        item['parent_term'] = course.get('term', '') if course else ''
+        item['parent_archived'] = bool(course.get('archived', False)) if course else False
+        item['course_ai_policy'] = course.get('ai_policy', '') if course else ''
+    elif series_id:
+        series = store['series'].get(series_id)
+        item['parent_type'] = 'series'
+        item['parent_id'] = series_id
+        item['parent_title'] = series.get('title', '') if series else ''
+        item['parent_term'] = ''
+        item['parent_archived'] = bool(series.get('archived', False)) if series else False
+        item['course_ai_policy'] = ''
+    else:
+        item['parent_type'] = None
+        item['parent_id'] = None
+        item['parent_title'] = ''
+        item['parent_term'] = ''
+        item['parent_archived'] = False
+        item['course_ai_policy'] = ''
+    return item
+
+
+def _project_summary(store: dict[str, Any], project_id: str) -> dict[str, Any]:
+    raw = store['projects'].get(project_id)
+    if raw is None:
+        return {'id': project_id, 'title': '', 'archived': False, 'missing': True,
+                'parent_type': None, 'parent_id': None, 'parent_title': '', 'parent_term': '', 'parent_archived': False}
+    decorated = _decorate_project(store, raw)
+    return {
+        'id': decorated['id'],
+        'title': decorated['title'],
+        'archived': decorated['archived'],
+        'missing': False,
+        'parent_type': decorated['parent_type'],
+        'parent_id': decorated['parent_id'],
+        'parent_title': decorated['parent_title'],
+        'parent_term': decorated['parent_term'],
+        'parent_archived': decorated['parent_archived'],
+    }
+
+
+def _require_course(store: dict[str, Any], course_id: str) -> dict[str, Any]:
+    cleaned = _clean_id(course_id, 'course')
+    course = store['courses'].get(cleaned)
+    if course is None:
+        raise ProjectNotFoundError('That course is not in the current library.')
+    return course
+
+
+def _require_series(store: dict[str, Any], series_id: str) -> dict[str, Any]:
+    cleaned = _clean_id(series_id, 'series')
+    series = store['series'].get(cleaned)
+    if series is None:
+        raise ProjectNotFoundError('That series is not in the current library.')
+    return series
+
+
+def _require_project(store: dict[str, Any], project_id: str) -> dict[str, Any]:
+    cleaned = _clean_id(project_id, 'project')
+    project = store['projects'].get(cleaned)
+    if project is None:
+        raise ProjectNotFoundError('That project is not in the current library.')
+    return project
+
+
+# ---------------------------------------------------------------------------
+# Courses
+# ---------------------------------------------------------------------------
+
+def list_courses(lib, *, include_archived: bool = False) -> list[dict[str, Any]]:
+    store = load_store(lib)
+    items = [
+        _decorate_course(store, course)
+        for course in store['courses'].values()
+        if include_archived or not course.get('archived', False)
+    ]
+    items.sort(key=lambda c: (bool(c['archived']), c.get('term', '').casefold(), c.get('title', '').casefold(), c['id']))
+    return items
+
+
+def get_course(lib, course_id: str) -> dict[str, Any]:
+    store = load_store(lib)
+    return _decorate_course(store, _require_course(store, course_id))
+
+
+def create_course(
+    lib,
+    *,
+    term: str,
+    title: str,
+    ai_policy: str = '',
+    reading_list: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    cleaned_term = _clean_line(term, 'Course term', maximum=MAX_TERM, required=True)
+    cleaned_title = _clean_line(title, 'Course title', maximum=MAX_TITLE, required=True)
+    cleaned_policy = _clean_multiline(ai_policy, 'Course AI policy', maximum=MAX_AI_POLICY)
+    stamp = now()
+    readings: list[dict[str, Any]] = []
+    if reading_list is not None:
+        if not isinstance(reading_list, list):
+            raise ValueError('Course reading list must be a list of reading entries.')
+        if len(reading_list) > MAX_READINGS_PER_COURSE:
+            raise ValueError(f'A course reading list may contain at most {MAX_READINGS_PER_COURSE} entries.')
+        readings = [_validate_reading_entry(entry, timestamp=stamp) for entry in reading_list]
+    course_id = uid('course')
+    record = {
+        'id': course_id,
+        'term': cleaned_term,
+        'title': cleaned_title,
+        'ai_policy': cleaned_policy,
+        'reading_list': readings,
+        'archived': False,
+        'archived_at': None,
+        'created_at': stamp,
+        'updated_at': stamp,
+    }
+    with writer(lib.state):
+        store = load_store(lib)
+        store['courses'][course_id] = record
+        _save_store(lib, store)
+        return _decorate_course(store, record)
+
+
+def update_course(
+    lib,
+    course_id: str,
+    *,
+    title: Any = _UNSET,
+    term: Any = _UNSET,
+    ai_policy: Any = _UNSET,
+) -> dict[str, Any]:
+    cleaned_id = _clean_id(course_id, 'course')
+    cleaned_title = _clean_line(title, 'Course title', maximum=MAX_TITLE, required=True) if title is not _UNSET else _UNSET
+    cleaned_term = _clean_line(term, 'Course term', maximum=MAX_TERM, required=True) if term is not _UNSET else _UNSET
+    cleaned_policy = _clean_multiline(ai_policy, 'Course AI policy', maximum=MAX_AI_POLICY) if ai_policy is not _UNSET else _UNSET
+    with writer(lib.state):
+        store = load_store(lib)
+        course = _require_course(store, cleaned_id)
+        if cleaned_title is not _UNSET:
+            course['title'] = cleaned_title
+        if cleaned_term is not _UNSET:
+            course['term'] = cleaned_term
+        if cleaned_policy is not _UNSET:
+            course['ai_policy'] = cleaned_policy
+        course['updated_at'] = now()
+        _save_store(lib, store)
+        return _decorate_course(store, course)
+
+
+def rename_course(lib, course_id: str, title: str) -> dict[str, Any]:
+    return update_course(lib, course_id, title=title)
+
+
+def archive_course(lib, course_id: str) -> dict[str, Any]:
+    cleaned_id = _clean_id(course_id, 'course')
+    with writer(lib.state):
+        store = load_store(lib)
+        course = _require_course(store, cleaned_id)
+        if not course.get('archived'):
+            stamp = now()
+            course['archived'] = True
+            course['archived_at'] = stamp
+            course['updated_at'] = stamp
+            _save_store(lib, store)
+        return _decorate_course(store, course)
+
+
+def unarchive_course(lib, course_id: str) -> dict[str, Any]:
+    cleaned_id = _clean_id(course_id, 'course')
+    with writer(lib.state):
+        store = load_store(lib)
+        course = _require_course(store, cleaned_id)
+        if course.get('archived'):
+            course['archived'] = False
+            course['archived_at'] = None
+            course['updated_at'] = now()
+            _save_store(lib, store)
+        return _decorate_course(store, course)
+
+
+def add_course_reading(
+    lib,
+    course_id: str,
+    *,
+    title: str,
+    author: str = '',
+    edition: str = '',
+    isbn: str = '',
+    requirement: str = 'required',
+) -> dict[str, Any]:
+    cleaned_id = _clean_id(course_id, 'course')
+    entry = _validate_reading_entry({
+        'title': title,
+        'author': author,
+        'edition': edition,
+        'isbn': isbn,
+        'requirement': requirement,
+    })
+    with writer(lib.state):
+        store = load_store(lib)
+        course = _require_course(store, cleaned_id)
+        readings = course.setdefault('reading_list', [])
+        if len(readings) >= MAX_READINGS_PER_COURSE:
+            raise ValueError(f'A course reading list may contain at most {MAX_READINGS_PER_COURSE} entries.')
+        readings.append(entry)
+        course['updated_at'] = entry['updated_at']
+        _save_store(lib, store)
+        return {'course': _decorate_course(store, course), 'reading': copy.deepcopy(entry)}
+
+
+def update_course_reading(
+    lib,
+    course_id: str,
+    reading_id: str,
+    *,
+    title: Any = _UNSET,
+    author: Any = _UNSET,
+    edition: Any = _UNSET,
+    isbn: Any = _UNSET,
+    requirement: Any = _UNSET,
+) -> dict[str, Any]:
+    cleaned_course_id = _clean_id(course_id, 'course')
+    cleaned_reading_id = _clean_id(reading_id, 'reading list entry')
+    with writer(lib.state):
+        store = load_store(lib)
+        course = _require_course(store, cleaned_course_id)
+        readings = course.setdefault('reading_list', [])
+        index = next((i for i, item in enumerate(readings) if item.get('id') == cleaned_reading_id), None)
+        if index is None:
+            raise ProjectNotFoundError('That reading list entry is not in this course.')
+        current = readings[index]
+        merged = {
+            'title': current.get('title', '') if title is _UNSET else title,
+            'author': current.get('author', '') if author is _UNSET else author,
+            'edition': current.get('edition', '') if edition is _UNSET else edition,
+            'isbn': current.get('isbn', '') if isbn is _UNSET else isbn,
+            'requirement': current.get('requirement', 'required') if requirement is _UNSET else requirement,
+        }
+        updated = _validate_reading_entry(
+            merged,
+            existing_id=cleaned_reading_id,
+            created_at=current.get('created_at'),
+        )
+        readings[index] = updated
+        course['updated_at'] = updated['updated_at']
+        _save_store(lib, store)
+        return {'course': _decorate_course(store, course), 'reading': copy.deepcopy(updated)}
+
+
+def remove_course_reading(lib, course_id: str, reading_id: str) -> dict[str, Any]:
+    cleaned_course_id = _clean_id(course_id, 'course')
+    cleaned_reading_id = _clean_id(reading_id, 'reading list entry')
+    with writer(lib.state):
+        store = load_store(lib)
+        course = _require_course(store, cleaned_course_id)
+        readings = course.setdefault('reading_list', [])
+        index = next((i for i, item in enumerate(readings) if item.get('id') == cleaned_reading_id), None)
+        if index is None:
+            raise ProjectNotFoundError('That reading list entry is not in this course.')
+        removed = readings.pop(index)
+        course['updated_at'] = now()
+        _save_store(lib, store)
+        return {'course': _decorate_course(store, course), 'removed_reading': copy.deepcopy(removed)}
+
+
+# ---------------------------------------------------------------------------
+# Series
+# ---------------------------------------------------------------------------
+
+def list_series(lib, *, include_archived: bool = False) -> list[dict[str, Any]]:
+    store = load_store(lib)
+    items = [
+        _decorate_series(store, series)
+        for series in store['series'].values()
+        if include_archived or not series.get('archived', False)
+    ]
+    items.sort(key=lambda s: (bool(s['archived']), s.get('title', '').casefold(), s['id']))
+    return items
+
+
+def get_series(lib, series_id: str) -> dict[str, Any]:
+    store = load_store(lib)
+    return _decorate_series(store, _require_series(store, series_id))
+
+
+def create_series(lib, *, title: str, description: str = '') -> dict[str, Any]:
+    cleaned_title = _clean_line(title, 'Series title', maximum=MAX_TITLE, required=True)
+    cleaned_description = _clean_multiline(description, 'Series description', maximum=MAX_DESCRIPTION)
+    stamp = now()
+    series_id = uid('series')
+    record = {
+        'id': series_id,
+        'title': cleaned_title,
+        'description': cleaned_description,
+        'archived': False,
+        'archived_at': None,
+        'created_at': stamp,
+        'updated_at': stamp,
+    }
+    with writer(lib.state):
+        store = load_store(lib)
+        store['series'][series_id] = record
+        _save_store(lib, store)
+        return _decorate_series(store, record)
+
+
+def update_series(
+    lib,
+    series_id: str,
+    *,
+    title: Any = _UNSET,
+    description: Any = _UNSET,
+) -> dict[str, Any]:
+    cleaned_id = _clean_id(series_id, 'series')
+    cleaned_title = _clean_line(title, 'Series title', maximum=MAX_TITLE, required=True) if title is not _UNSET else _UNSET
+    cleaned_description = _clean_multiline(description, 'Series description', maximum=MAX_DESCRIPTION) if description is not _UNSET else _UNSET
+    with writer(lib.state):
+        store = load_store(lib)
+        series = _require_series(store, cleaned_id)
+        if cleaned_title is not _UNSET:
+            series['title'] = cleaned_title
+        if cleaned_description is not _UNSET:
+            series['description'] = cleaned_description
+        series['updated_at'] = now()
+        _save_store(lib, store)
+        return _decorate_series(store, series)
+
+
+def rename_series(lib, series_id: str, title: str) -> dict[str, Any]:
+    return update_series(lib, series_id, title=title)
+
+
+def archive_series(lib, series_id: str) -> dict[str, Any]:
+    cleaned_id = _clean_id(series_id, 'series')
+    with writer(lib.state):
+        store = load_store(lib)
+        series = _require_series(store, cleaned_id)
+        if not series.get('archived'):
+            stamp = now()
+            series['archived'] = True
+            series['archived_at'] = stamp
+            series['updated_at'] = stamp
+            _save_store(lib, store)
+        return _decorate_series(store, series)
+
+
+def unarchive_series(lib, series_id: str) -> dict[str, Any]:
+    cleaned_id = _clean_id(series_id, 'series')
+    with writer(lib.state):
+        store = load_store(lib)
+        series = _require_series(store, cleaned_id)
+        if series.get('archived'):
+            series['archived'] = False
+            series['archived_at'] = None
+            series['updated_at'] = now()
+            _save_store(lib, store)
+        return _decorate_series(store, series)
+
+
+# ---------------------------------------------------------------------------
+# Projects
+# ---------------------------------------------------------------------------
+
+def list_projects(
+    lib,
+    *,
+    include_archived: bool = False,
+    course_id: str | None = None,
+    series_id: str | None = None,
+    standalone: bool = False,
+) -> list[dict[str, Any]]:
+    if sum(bool(x) for x in (course_id, series_id, standalone)) > 1:
+        raise ValueError('Filter projects by at most one of course, series, or standalone.')
+    if course_id is not None:
+        course_id = _clean_id(course_id, 'course')
+    if series_id is not None:
+        series_id = _clean_id(series_id, 'series')
+    store = load_store(lib)
+    items: list[dict[str, Any]] = []
+    for project in store['projects'].values():
+        if not include_archived and project.get('archived', False):
+            continue
+        if course_id is not None and project.get('course_id') != course_id:
+            continue
+        if series_id is not None and project.get('series_id') != series_id:
+            continue
+        if standalone and (project.get('course_id') or project.get('series_id')):
+            continue
+        items.append(_decorate_project(store, project))
+    items.sort(key=lambda p: (bool(p['archived']), p.get('title', '').casefold(), p['id']))
+    return items
+
+
+def get_project(lib, project_id: str) -> dict[str, Any]:
+    store = load_store(lib)
+    return _decorate_project(store, _require_project(store, project_id))
+
+
+def _resolve_parent(
+    store: dict[str, Any],
+    *,
+    course_id: str | None,
+    series_id: str | None,
+    current_course_id: str | None = None,
+    current_series_id: str | None = None,
+) -> tuple[str | None, str | None]:
+    if course_id and series_id:
+        raise ValueError('A project may belong to a course or a series, not both.')
+    if course_id:
+        cleaned = _clean_id(course_id, 'course')
+        course = store['courses'].get(cleaned)
+        if course is None:
+            raise ValueError('Choose an existing course for this project.')
+        if course.get('archived') and cleaned != current_course_id:
+            raise ValueError('Cannot attach a project to an archived course. Restore the course first.')
+        return cleaned, None
+    if series_id:
+        cleaned = _clean_id(series_id, 'series')
+        series = store['series'].get(cleaned)
+        if series is None:
+            raise ValueError('Choose an existing series for this project.')
+        if series.get('archived') and cleaned != current_series_id:
+            raise ValueError('Cannot attach a project to an archived series. Restore the series first.')
+        return None, cleaned
+    return None, None
+
+
+def create_project(
+    lib,
+    *,
+    title: str,
+    course_id: str | None = None,
+    series_id: str | None = None,
+    description: str = '',
+    ai_policy: str = '',
+) -> dict[str, Any]:
+    cleaned_title = _clean_line(title, 'Project title', maximum=MAX_TITLE, required=True)
+    cleaned_description = _clean_multiline(description, 'Project description', maximum=MAX_DESCRIPTION)
+    cleaned_policy = _clean_multiline(ai_policy, 'Project AI policy', maximum=MAX_AI_POLICY)
+    stamp = now()
+    project_id = uid('project')
+    with writer(lib.state):
+        store = load_store(lib)
+        resolved_course, resolved_series = _resolve_parent(store, course_id=course_id, series_id=series_id)
+        record = {
+            'id': project_id,
+            'title': cleaned_title,
+            'description': cleaned_description,
+            'course_id': resolved_course,
+            'series_id': resolved_series,
+            'ai_policy': cleaned_policy,
+            'archived': False,
+            'archived_at': None,
+            'created_at': stamp,
+            'updated_at': stamp,
+        }
+        store['projects'][project_id] = record
+        _save_store(lib, store)
+        return _decorate_project(store, record)
+
+
+def update_project(
+    lib,
+    project_id: str,
+    *,
+    title: Any = _UNSET,
+    description: Any = _UNSET,
+    ai_policy: Any = _UNSET,
+    course_id: Any = _UNSET,
+    series_id: Any = _UNSET,
+) -> dict[str, Any]:
+    cleaned_id = _clean_id(project_id, 'project')
+    cleaned_title = _clean_line(title, 'Project title', maximum=MAX_TITLE, required=True) if title is not _UNSET else _UNSET
+    cleaned_description = _clean_multiline(description, 'Project description', maximum=MAX_DESCRIPTION) if description is not _UNSET else _UNSET
+    cleaned_policy = _clean_multiline(ai_policy, 'Project AI policy', maximum=MAX_AI_POLICY) if ai_policy is not _UNSET else _UNSET
+    with writer(lib.state):
+        store = load_store(lib)
+        project = _require_project(store, cleaned_id)
+        if course_id is not _UNSET or series_id is not _UNSET:
+            target_course = None if course_id is _UNSET else (course_id or None)
+            target_series = None if series_id is _UNSET else (series_id or None)
+            resolved_course, resolved_series = _resolve_parent(
+                store,
+                course_id=target_course,
+                series_id=target_series,
+                current_course_id=project.get('course_id'),
+                current_series_id=project.get('series_id'),
+            )
+            project['course_id'] = resolved_course
+            project['series_id'] = resolved_series
+        if cleaned_title is not _UNSET:
+            project['title'] = cleaned_title
+        if cleaned_description is not _UNSET:
+            project['description'] = cleaned_description
+        if cleaned_policy is not _UNSET:
+            project['ai_policy'] = cleaned_policy
+        project['updated_at'] = now()
+        _save_store(lib, store)
+        return _decorate_project(store, project)
+
+
+def rename_project(lib, project_id: str, title: str) -> dict[str, Any]:
+    return update_project(lib, project_id, title=title)
+
+
+def archive_project(lib, project_id: str) -> dict[str, Any]:
+    cleaned_id = _clean_id(project_id, 'project')
+    with writer(lib.state):
+        store = load_store(lib)
+        project = _require_project(store, cleaned_id)
+        if not project.get('archived'):
+            stamp = now()
+            project['archived'] = True
+            project['archived_at'] = stamp
+            project['updated_at'] = stamp
+            _save_store(lib, store)
+        return _decorate_project(store, project)
+
+
+def unarchive_project(lib, project_id: str) -> dict[str, Any]:
+    cleaned_id = _clean_id(project_id, 'project')
+    with writer(lib.state):
+        store = load_store(lib)
+        project = _require_project(store, cleaned_id)
+        if project.get('archived'):
+            project['archived'] = False
+            project['archived_at'] = None
+            project['updated_at'] = now()
+            _save_store(lib, store)
+        return _decorate_project(store, project)
+
+
+# ---------------------------------------------------------------------------
+# Research-use integration helpers
+# ---------------------------------------------------------------------------
+
+def validate_usage_project(store: dict[str, Any], project_id: Any, *, allow_archived: bool = False) -> dict[str, Any]:
+    """Verify a research-use event's `project_id` references a real project in `.library`."""
+    cleaned = _clean_id(project_id, 'project')
+    project = store['projects'].get(cleaned)
+    if project is None:
+        raise ValueError('Unknown project identifier. Create the project first or pick an existing project.')
+    if project.get('archived') and not allow_archived:
+        raise ValueError('Cannot record new research use for an archived project. Restore the project first.')
+    return _project_summary(store, cleaned)
+
+
+def enrich_usage_event(store: dict[str, Any], event: dict[str, Any]) -> dict[str, Any]:
+    """Attach live Project details while keeping legacy free-text labels readable."""
+    item = dict(event)
+    project_id = item.get('project_id')
+    if isinstance(project_id, str) and project_id:
+        item['project_summary'] = _project_summary(store, project_id)
+    for field in ('project', 'destination'):
+        legacy = item.get(field)
+        if isinstance(legacy, str) and legacy.strip():
+            item['legacy_project_label'] = legacy.strip()
+            break
+    return item

@@ -35,6 +35,7 @@ The library opens in its own window; closing the window stops the server it star
 - Chicago notes-and-bibliography citation drafts, with missing or uncertain information marked for review.
 - An agent-friendly CLI: `library search QUERY --with-context --json` returns the interface's results with surrounding source text and citation drafts.
 - Editable metadata, research focuses, classifications, and separate research-use history.
+- Private Courses (term, pasted syllabus Project AI policy, and required/recommended reading list), Series (recurring work without a syllabus), and Projects referenced by stable identity from research-use history.
 - Durable source selections and corrections that survive index rebuilds.
 - Local storage reporting and cache compaction without rebuilding indexes or making paid requests.
 
