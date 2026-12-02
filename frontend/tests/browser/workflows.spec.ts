@@ -207,3 +207,68 @@ test('review draft autosaves locally and survives reopening without applying', a
     initial.curation_count,
   );
 });
+
+test('status page shows disk space estimates and announces low-disk sync refusal cleanly', async ({
+  page,
+}) => {
+  await page.goto('/status');
+  await expect(page.getByRole('heading', { name: 'Disk space', exact: true })).toBeVisible();
+  await expect(page.locator('main')).toContainText('Current free space');
+  await expect(page.locator('main')).toContainText('Safety margin');
+  await expect(page.locator('main')).toContainText('Estimated exact build peak');
+
+  const syncAlert = page.getByRole('alert', { name: 'Library sync' });
+  await expect(syncAlert).toBeAttached();
+  await expect(syncAlert).toHaveText('');
+
+  const refusal =
+    'Not enough free disk space to start the exact index build. Estimated peak space needed: 2.5 MB. Current free space: 500 MB, leaving 0 bytes available after the 1 GB safety margin.';
+  await page.route('**/api/ui/sync', async (route) => {
+    const statusResponse = await route.fetch({
+      url: 'http://127.0.0.1:18767/api/ui/status',
+      method: 'GET',
+    });
+    const statusJson = (await statusResponse.json()) as {
+      page: string;
+      title: string;
+      nav: string;
+      data: Record<string, unknown>;
+    };
+    await route.fulfill({
+      status: 507,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ...statusJson,
+        data: { ...statusJson.data, synced: false, error: refusal },
+      }),
+    });
+  });
+
+  const syncButton = page.getByRole('button', { name: 'Sync library', exact: true });
+  await syncButton.focus();
+  await syncButton.press('Enter');
+  await expect(syncAlert).toContainText(refusal);
+  await expect(syncButton).toBeFocused();
+
+  const appearance = page.getByLabel('Appearance');
+  const themes = await appearance
+    .locator('option')
+    .evaluateAll((options) =>
+      options.map((opt) => (opt as HTMLOptionElement).value).filter((value) => value !== 'system'),
+    );
+  expect(themes.length).toBeGreaterThanOrEqual(2);
+  for (const theme of themes) {
+    await appearance.selectOption(theme);
+    const accessibility = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+      .analyze();
+    expect(
+      accessibility.violations.map((v) => `${v.id}: ${v.description}`),
+      `status-refusal-${theme}`,
+    ).toEqual([]);
+  }
+  await page.setViewportSize({ width: 320, height: 800 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
+    true,
+  );
+});

@@ -8,6 +8,7 @@ import {
   BibliographyPage,
   FocusBooksPage,
   MetadataPage,
+  StatusPage,
   TaxonomyPage,
   TaxonomyTermPage,
 } from './AdminPages';
@@ -245,7 +246,9 @@ describe('vocabulary and catalog controls', () => {
       target: { value: 'Keep this editorial reason.' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Save vocabulary term' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent('Create the vocabulary term');
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent('Create the vocabulary term'),
+    );
     expect(screen.getByRole('textbox', { name: 'Name' })).toHaveValue('<script>bad()</script>');
     expect(screen.getByRole('textbox', { name: 'Related ideas' })).toHaveValue('Unknown term');
     expect(screen.getByRole('textbox', { name: 'Evidence or editorial reason' })).toHaveValue(
@@ -527,4 +530,209 @@ it('keeps intake progress manual and submits the job version with an undo', asyn
     fields: { version: '4', event_id: 'event-1' },
   });
   expect(container.querySelector('script')).toBeNull();
+});
+
+describe('disk space reporting and refusal announcements', () => {
+  function statusPage(overrides?: {
+    free?: string;
+    available?: string;
+    exactFits?: boolean;
+    semanticEnabled?: boolean;
+    error?: string;
+  }): UiPage {
+    const free = overrides?.free ?? '20 GB';
+    const available = overrides?.available ?? '19 GB';
+    const exactFits = overrides?.exactFits ?? true;
+    const semanticEnabled = overrides?.semanticEnabled ?? false;
+    return {
+      page: 'status',
+      title: 'Library status',
+      nav: 'status',
+      data: {
+        synced: false,
+        error: overrides?.error ?? '',
+        status: {
+          books: 2,
+          ready_files: 2,
+          sections: 6,
+          passages: 24,
+          freshness: { fresh: true },
+          semantic: {
+            state: semanticEnabled ? 'ready' : 'awaiting_engine_selection',
+            coverage_books: semanticEnabled ? 2 : 0,
+          },
+          disk: {
+            free_bytes: exactFits ? 20_000_000_000 : 500_000_000,
+            safety_margin_bytes: 1_000_000_000,
+            available_for_build_bytes: exactFits ? 19_000_000_000 : 0,
+            estimates: {
+              exact_peak_bytes: 2_500_000,
+              semantic_peak_bytes: 4_200_000,
+              combined_peak_bytes: 6_700_000,
+              exact_fits: exactFits,
+              semantic_fits: exactFits,
+              combined_fits: exactFits,
+              semantic_engine: 'openai',
+              semantic_enabled: semanticEnabled,
+            },
+            readable: {
+              free,
+              safety_margin: '1 GB',
+              available_for_build: available,
+              exact_peak: '2.5 MB',
+              semantic_peak: '4.2 MB',
+              combined_peak: '6.7 MB',
+            },
+          },
+        },
+      },
+    };
+  }
+
+  it('displays disk space numbers, permanently mounts live regions, announces 507 sync refusal, and preserves focus', async () => {
+    const refusalMessage =
+      'Not enough free disk space to start the exact index build. Estimated peak space needed: 2.5 MB. Current free space: 500 MB, leaving 0 bytes available after the 1 GB safety margin.';
+    const refusedPage = statusPage({
+      free: '500 MB',
+      available: '0 bytes',
+      exactFits: false,
+      error: refusalMessage,
+    });
+    renderPage(<StatusPage />, statusPage({ semanticEnabled: true }), '/status', () =>
+      Response.json(refusedPage, { status: 507 }),
+    );
+
+    const diskSection = within(screen.getByRole('region', { name: 'Disk space' }));
+    expect(diskSection.getByText('20 GB')).toBeInTheDocument();
+    expect(diskSection.getByText('1 GB')).toBeInTheDocument();
+    expect(diskSection.getByText('19 GB')).toBeInTheDocument();
+    expect(diskSection.getByText('2.5 MB')).toBeInTheDocument();
+    expect(diskSection.getByText('4.2 MB')).toBeInTheDocument();
+    expect(diskSection.getByText('6.7 MB')).toBeInTheDocument();
+    expect(diskSection.getByText('Estimated semantic build peak (OpenAI)')).toBeInTheDocument();
+
+    // Live regions must already be mounted in the DOM before the first announcement.
+    const syncAlert = screen.getByRole('alert', { name: 'Library sync' });
+    const statusRegion = screen.getByRole('status');
+    expect(syncAlert).toHaveTextContent('');
+    expect(statusRegion).toHaveTextContent('');
+
+    const syncButton = screen.getByRole('button', { name: 'Sync library' });
+    syncButton.focus();
+    expect(syncButton).toHaveFocus();
+    fireEvent.click(syncButton);
+
+    await waitFor(() =>
+      expect(screen.getByRole('alert', { name: 'Library sync' })).toHaveTextContent(refusalMessage),
+    );
+    // Same permanently mounted live-region node received the announcement, and focus stayed intact.
+    expect(screen.getByRole('alert', { name: 'Library sync' })).toBe(syncAlert);
+    expect(syncButton).toHaveFocus();
+    expect(diskSection.getByText('500 MB')).toBeInTheDocument();
+
+    // Refreshing status clears the old refusal once the fresh status page loads.
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
+    await waitFor(() =>
+      expect(screen.getByRole('alert', { name: 'Library sync' })).toHaveTextContent(''),
+    );
+  });
+
+  it('announces disk-space refusal in a permanently mounted live region on intake resume', async () => {
+    const refusal =
+      'Not enough free disk space to start the semantic index build. Estimated peak space needed: 4.2 MB. Current free space: 500 MB, leaving 0 bytes available after the 1 GB safety margin.';
+    const page = {
+      page: 'intake_detail',
+      title: 'Book intake',
+      nav: 'intake',
+      data: {
+        job: {
+          id: 'intake-disk',
+          display_title: 'Synthetic Volume',
+          version: 2,
+          status: 'paused',
+          status_label: 'Paused',
+          reason_code: 'disk_space',
+          reason: refusal,
+          text_label: 'Ready',
+          semantic_label: 'Waiting to start',
+        },
+        counts: { reviewed: 0, total: 1, needs_attention: 0, incomplete: 0 },
+        change_page: { total: 0, items: [] },
+        target_page: { total: 0, items: [] },
+        can_undo: false,
+        can_pause: false,
+        can_request_review: false,
+        can_resume: true,
+        retry_semantic: false,
+        work: '',
+        work_targets: [],
+        skipped: [],
+        duplicate_links: [],
+        discrepancies: [],
+        view: 'all',
+        refresh_url: '/intake/intake-disk',
+        message: '',
+        error: '',
+      },
+    } as UiPage;
+    const refused = { ...page, data: { ...page.data, error: refusal } } as UiPage;
+    renderPage(<IntakeDetailPage />, page, '/intake/intake-disk', () =>
+      Response.json(refused, { status: 507 }),
+    );
+    const progressRegion = screen.getByRole('status', { name: 'Intake progress' });
+    expect(progressRegion).toHaveTextContent(refusal);
+    const alertRegion = screen.getByRole('alert');
+    expect(alertRegion).toHaveTextContent('');
+    const resumeButton = screen.getByRole('button', { name: 'Resume this intake' });
+    resumeButton.focus();
+    expect(resumeButton).toHaveFocus();
+    fireEvent.click(resumeButton);
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(refusal));
+    expect(screen.getByRole('alert')).toBe(alertRegion);
+    expect(resumeButton).toHaveFocus();
+
+    const refreshButton = screen.getByRole('button', { name: 'Refresh progress' });
+    refreshButton.focus();
+    fireEvent.click(refreshButton);
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(''));
+    expect(refreshButton).toHaveFocus();
+  });
+
+  it('preserves focus and announces HTTP 507 refresh refusal when saving a metadata correction', async () => {
+    const refusal =
+      'Your correction was saved, but refreshing the search index could not start. Not enough free disk space to start the exact index build.';
+    const page: UiPage = {
+      page: 'metadata',
+      title: 'Edit information',
+      nav: 'books',
+      data: {
+        target_id: 'book-1',
+        work: { id: 'book-1', title: 'Book', author: '' },
+        target: { title: 'Book' },
+        section_offset: 0,
+        saved: false,
+        fields: ['notes'],
+        suggestion_kinds: {},
+        text_types: [],
+      },
+    };
+    renderPage(<MetadataPage />, page, '/metadata/book-1?work=book-1', () =>
+      Response.json({ error: refusal }, { status: 507 }),
+    );
+    const alertRegion = screen.getByRole('alert');
+    expect(alertRegion).toHaveTextContent('');
+    fireEvent.change(screen.getByRole('textbox', { name: 'Correct value' }), {
+      target: { value: 'Verified editorial note.' },
+    });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Source or reason for the correction' }), {
+      target: { value: 'Opening page.' },
+    });
+    const saveButton = screen.getByRole('button', { name: 'Save correction' });
+    saveButton.focus();
+    expect(saveButton).toHaveFocus();
+    fireEvent.click(saveButton);
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(refusal));
+    expect(screen.getByRole('alert')).toBe(alertRegion);
+    expect(saveButton).toHaveFocus();
+  });
 });

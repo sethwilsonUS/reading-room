@@ -164,7 +164,10 @@ def run(args):
 
 def main():
     args=parser().parse_args()
+    from .disk_guard import InsufficientDiskSpace
     try: result=run(args)
+    except InsufficientDiskSpace as exc:
+        print(json.dumps({'error':str(exc),'code':'insufficient_disk_space','disk':exc.details},ensure_ascii=False) if args.json else 'Error: '+str(exc),file=sys.stderr); return 1
     except (ValueError,OSError,KeyError) as exc:
         print(json.dumps({'error':str(exc)}) if args.json else 'Error: '+str(exc),file=sys.stderr); return 1
     if result is None: return 0

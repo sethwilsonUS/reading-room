@@ -245,8 +245,36 @@ def resume_intake(lib, intake_id, expected_version=None):
             job['stage'] = 'semantic'
         if job.get('semantic_refresh_pending') and job['stage'] not in ('registered', 'indexing'):
             job['stage'] = 'semantic'
+        from .disk_guard import check_build_space, exact_build_needed, semantic_build_needed
+        if job.get('stage') in ('registered', 'indexing') or job.get('refresh_pending'):
+            if exact_build_needed(lib):
+                check_build_space(lib, 'exact')
+        elif job.get('stage') == 'semantic':
+            sem_cfg = read_json(lib.state / 'config.json', {}).get('semantic', {})
+            if _semantic_authorized(job) and sem_cfg.get('enabled') and sem_cfg.get('full_build_approved'):
+                from .semantic_library import intake_source_bindings
+                try:
+                    bindings = intake_source_bindings(lib, job['files'])
+                    file_ids = sorted(bindings)
+                    need_sem = semantic_build_needed(
+                        lib,
+                        allowed_file_ids=file_ids,
+                        source_bindings=bindings,
+                    )
+                except ValueError:
+                    file_ids = None
+                    need_sem = False
+                if need_sem and file_ids is not None:
+                    check_build_space(
+                        lib,
+                        'semantic',
+                        engine=sem_cfg.get('engine'),
+                        scope='intake',
+                        allowed_file_ids=file_ids,
+                    )
         job.pop('semantic_retry_required', None)
         job.pop('refresh_error', None)
+        job.pop('disk_guard', None)
         job.update(status='queued', reason='', reason_code=None, active_operation=None)
         _save(lib, job)
     return _summary(job, detail=True)
@@ -420,8 +448,18 @@ def _refresh(lib, intake_id):
             return
         job['active_operation'] = {'kind': 'refresh', 'pid': os.getpid()}
         _save(lib, job)
+    from .disk_guard import InsufficientDiskSpace
     try:
         lib.sync(semantic=False)
+    except InsufficientDiskSpace as exc:
+        with writer(lib.state):
+            job = _load(lib, intake_id)
+            job['refresh_error'] = str(exc)
+            job['disk_guard'] = exc.details
+            job['active_operation'] = None
+            _pause(job, 'disk_space', 'Saved changes are retained, but refreshing the search index could not start. ' + str(exc))
+            _save(lib, job)
+        return
     except Exception:
         with writer(lib.state):
             job = _load(lib, intake_id)
@@ -433,6 +471,7 @@ def _refresh(lib, intake_id):
         job = _load(lib, intake_id)
         job.update(refresh_pending=False, reviewed_since_refresh=0, active_operation=None)
         job.pop('refresh_error', None)
+        job.pop('disk_guard', None)
         settings = read_json(lib.state / 'config.json', {}).get('semantic', {})
         if _semantic_authorized(job) and settings.get('enabled') and settings.get('full_build_approved'):
             job['readiness']['semantic'] = 'pending'
@@ -453,6 +492,7 @@ def _index(lib, intake_id):
             return
         job.update(stage='indexing', status='running', active_operation={'kind': 'indexing', 'pid': os.getpid()})
         _save(lib, job)
+    from .disk_guard import InsufficientDiskSpace
     failure_stage = 'exact_sync'
     try:
         lib.sync(job['path'], semantic=False)
@@ -461,7 +501,17 @@ def _index(lib, intake_id):
             job = _load(lib, intake_id)
             _targets(lib, job)
             job.pop('indexing_error', None)
+            job.pop('disk_guard', None)
             job.update(stage='semantic', active_operation=None)
+            _save(lib, job)
+    except InsufficientDiskSpace as exc:
+        with writer(lib.state):
+            job = _load(lib, intake_id)
+            job['indexing_error'] = {'stage': failure_stage, 'error_type': type(exc).__name__[:120],
+                                     'occurred_at': now()}
+            job['disk_guard'] = exc.details
+            _pause(job, 'disk_space', str(exc))
+            job.update(stage='registered', active_operation=None)
             _save(lib, job)
     except Exception as exc:
         with writer(lib.state):
@@ -490,14 +540,26 @@ def _semantic(lib, intake_id):
         job.update(stage='semantic_running', active_operation={'kind': 'semantic', 'pid': os.getpid()})
         job['status'] = 'running'
         _save(lib, job)
+    from .disk_guard import InsufficientDiskSpace
     try:
         from .semantic_library import build_index, intake_source_bindings
         bindings = intake_source_bindings(lib, job['files'])
         build_index(lib, should_continue=lambda: _may_continue(lib, intake_id), budget_scope='monthly',
                     allowed_file_ids=sorted(bindings), source_bindings=bindings)
+    except InsufficientDiskSpace as exc:
+        with writer(lib.state):
+            job = _load(lib, intake_id)
+            job['readiness']['semantic'] = 'pending'
+            job.update(stage='semantic', active_operation=None)
+            job['semantic_retry_required'] = True
+            job['semantic_reason'] = str(exc)
+            job['disk_guard'] = exc.details
+            _pause(job, 'disk_space', str(exc))
+            _save(lib, job)
+        return
     except Exception as exc:
         from .budget import BudgetExceeded
-        from .semantic_library import SemanticPaused
+        from .semantic_library import ExactGenerationChanged, SemanticPaused
         with writer(lib.state):
             job = _load(lib, intake_id)
             job['readiness']['semantic'] = 'pending'
@@ -505,6 +567,12 @@ def _semantic(lib, intake_id):
             if isinstance(exc, SemanticPaused):
                 if job['status'] != 'paused':
                     _pause(job, 'user', 'Semantic indexing paused. Completed indexing work is retained.')
+                _save(lib, job)
+                return
+            if isinstance(exc, ExactGenerationChanged):
+                job['semantic_retry_required'] = True
+                job['semantic_reason'] = str(exc)
+                _pause(job, 'exact_index_changed', 'The exact text index changed before semantic indexing started. Existing text remains available and no paid requests were started; resume to check disk space and continue.')
                 _save(lib, job)
                 return
             job['semantic_retry_required'] = True
@@ -519,6 +587,7 @@ def _semantic(lib, intake_id):
         job['semantic_refresh_pending'] = False
         job.pop('semantic_retry_required', None)
         job.pop('semantic_reason', None)
+        job.pop('disk_guard', None)
         job.update(stage='reviewing', active_operation=None)
         _save(lib, job)
 
@@ -748,7 +817,7 @@ def run_next(lib):
             if job['status'] == 'paused' and job.get('reason_code') in {'budget', 'provider', 'credentials', 'uncertain'}:
                 blocker = job
             if job['status'] in {'paused', 'complete'}:
-                if job.get('refresh_pending') and not job.get('refresh_error') and job.get('reason_code') not in {'source_changed', 'scope_changed'}:
+                if job.get('refresh_pending') and not job.get('refresh_error') and job.get('reason_code') not in {'source_changed', 'scope_changed', 'disk_space'}:
                     _refresh(lib, job['id'])
                     return True
                 continue
@@ -804,5 +873,5 @@ def flush_pending_refreshes(lib):
         for path in (lib.state / 'intakes').glob('*.json'):
             job = read_json(path)
             if (job and job.get('authorization', {}).get('kind') == 'explicit_intake'
-                    and job.get('refresh_pending') and job.get('reason_code') not in {'source_changed', 'scope_changed'}):
+                    and job.get('refresh_pending') and job.get('reason_code') not in {'source_changed', 'scope_changed', 'disk_space'}):
                 _refresh(lib, job['id'])

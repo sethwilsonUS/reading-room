@@ -267,6 +267,7 @@ class HistoryData(Record):
 class StatusData(Record):
     status: dict[str, JsonValue]
     synced: bool
+    error: str = ""
 
 
 class IllustrationData(Record):

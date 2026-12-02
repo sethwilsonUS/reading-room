@@ -30,6 +30,7 @@ _UI_ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
     404: {"model": UiError},
     409: {"model": UiResponse | UiError},
 }
+_UI_DISK_GUARD_ROUTES = {"ui_sync", "ui_annotate", "ui_intake_action"}
 
 
 def page_response(template: str, context: dict, status_code: int = 200) -> JSONResponse:
@@ -199,12 +200,15 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
                     "requestBody": {"required": True, "content": {"application/json": {"schema": deepcopy(_UI_ACTION_SCHEMA)}}},
                     "parameters": [{"in": "header", "name": "X-CSRF-Token", "required": True, "schema": {"type": "string"}}],
                 }
+            responses = {status: dict(entry) for status, entry in _UI_ERROR_RESPONSES.items()}
+            if name in _UI_DISK_GUARD_ROUTES:
+                responses[507] = {"model": UiResponse | UiError}
             schema_router.add_api_route(
                 path, endpoint, methods=methods,
                 response_model=response_model,
                 response_class=response_class,
                 name=name, operation_id=operation_id,
-                responses={status: dict(entry) for status, entry in _UI_ERROR_RESPONSES.items()},
+                responses=responses,
                 openapi_extra=extra,
             )
             schema_routes.append(schema_router.routes[-1])

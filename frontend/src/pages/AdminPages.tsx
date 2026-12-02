@@ -679,7 +679,18 @@ export function StatusPage() {
     freshness = object(status.freshness),
     structure = object(status.structure),
     citations = object(status.citations),
-    budget = object(status.budget);
+    budget = object(status.budget),
+    disk = object(status.disk),
+    diskReadable = object(disk.readable),
+    diskEstimates = object(disk.estimates);
+  const semanticEngineLabel =
+    text(diskEstimates.semantic_engine, 'openai') === 'openai'
+      ? 'OpenAI'
+      : humanize(text(diskEstimates.semantic_engine, 'local'));
+  const syncError = s.actionError || text(s.data.error);
+  const statusAnnouncement = s.data.synced
+    ? 'The library sync finished. Review the current coverage and any limitations below.'
+    : text(s.data.message);
   return (
     <>
       <Intro eyebrow="A changing library" title="Library status.">
@@ -688,17 +699,21 @@ export function StatusPage() {
       <button
         className="secondary"
         type="button"
-        disabled={s.query.isFetching || s.busy}
-        onClick={() => void s.query.refetch()}
+        aria-disabled={s.query.isFetching || s.busy || undefined}
+        onClick={() => {
+          if (s.query.isFetching || s.busy) return;
+          s.clearError();
+          void s.query.refetch();
+        }}
       >
         Refresh status
       </button>
-      <PageMessages data={s.data} error={s.error} />
-      {Boolean(s.data.synced) && (
-        <Message>
-          The library sync finished. Review the current coverage and any limitations below.
-        </Message>
-      )}
+      <div className="live-region" role="alert" aria-label="Library status" aria-atomic="true">
+        {s.queryError && <div className="notice review-error">{s.queryError}</div>}
+      </div>
+      <div className="live-region" role="status" aria-atomic="true">
+        {statusAnnouncement && <div className="notice">{statusAnnouncement}</div>}
+      </div>
       <section className="status-panel" aria-labelledby="coverage-heading">
         <h2 id="coverage-heading">Current coverage</h2>
         <DefinitionList
@@ -812,6 +827,63 @@ export function StatusPage() {
           )}
         </section>
       )}
+      {Object.keys(disk).length > 0 && (
+        <section className="status-panel" aria-labelledby="disk-space-heading">
+          <h2 id="disk-space-heading">Disk space</h2>
+          {text(disk.error) ? (
+            <p className="notice review-error">{text(disk.error)}</p>
+          ) : (
+            <>
+              <p>
+                Exact and semantic builds stop before writing anything or reserving paid requests if
+                their estimated peak exceeds free space minus the safety margin.
+              </p>
+              <DefinitionList
+                data={{
+                  free: text(diskReadable.free),
+                  safety_margin: text(diskReadable.safety_margin),
+                  available_for_build: text(diskReadable.available_for_build),
+                  exact_peak: text(diskReadable.exact_peak),
+                  semantic_peak: text(diskReadable.semantic_peak),
+                  ...(diskEstimates.semantic_enabled
+                    ? { combined_peak: text(diskReadable.combined_peak) }
+                    : {}),
+                }}
+                labels={[
+                  ['free', 'Current free space'],
+                  ['safety_margin', 'Safety margin'],
+                  ['available_for_build', 'Available for builds'],
+                  ['exact_peak', 'Estimated exact build peak'],
+                  [
+                    'semantic_peak',
+                    diskEstimates.semantic_enabled
+                      ? `Estimated semantic build peak (${semanticEngineLabel})`
+                      : `Estimated semantic build peak (${semanticEngineLabel}, currently off)`,
+                  ],
+                  ['combined_peak', 'Estimated combined sync peak'],
+                ]}
+              />
+              {(diskEstimates.exact_fits === false ||
+                (Boolean(diskEstimates.semantic_enabled) &&
+                  diskEstimates.combined_fits === false)) && (
+                <p className="notice review-error">
+                  Free space after the {text(diskReadable.safety_margin)} safety margin (
+                  {text(diskReadable.available_for_build)}) cannot hold the next{' '}
+                  {diskEstimates.exact_fits === false
+                    ? `exact build (${text(diskReadable.exact_peak)})`
+                    : `combined sync (${text(diskReadable.combined_peak)})`}
+                  . Free disk space or run <code>library storage compact</code> before rebuilding.
+                </p>
+              )}
+              <p className="hint">
+                Estimates are derived from the current exact generation and semantic artifacts on
+                disk. Paid caches, original books, and durable records stay intact during
+                compaction.
+              </p>
+            </>
+          )}
+        </section>
+      )}
       <section className="sync-panel" aria-labelledby="sync-heading">
         <h2 id="sync-heading">Changed something on the shelves?</h2>
         <p>
@@ -819,9 +891,18 @@ export function StatusPage() {
           text index and adds new or changed passages to the approved OpenAI semantic index within
           the library’s spending limits. Unchanged passages reuse cached embeddings.
         </p>
-        <button type="button" disabled={s.busy} onClick={() => void s.action('/sync')}>
+        <button
+          type="button"
+          aria-disabled={s.busy || undefined}
+          onClick={() => {
+            if (!s.busy) void s.action('/sync');
+          }}
+        >
           {s.busy ? 'Syncing…' : 'Sync library'}
         </button>
+        <div className="live-region" role="alert" aria-label="Library sync" aria-atomic="true">
+          {syncError && <div className="notice review-error">{syncError}</div>}
+        </div>
         <p className="hint">
           Large changes may take a little time. Leave this page open while the sync completes.
         </p>
@@ -1023,7 +1104,7 @@ export function MetadataPage() {
           location.
         </p>
         <div className="form-actions">
-          <button type="submit" disabled={s.busy}>
+          <button type="submit" aria-disabled={s.busy || undefined}>
             Save correction
           </button>
           <Link to={bookUrl}>Back to book</Link>

@@ -62,9 +62,10 @@ def location(block, file):
 
 
 class Library:
-    def __init__(self,root=None):
+    def __init__(self,root=None,*,free_space=None):
         self.root=Path(root or os.environ.get('LIBRARY_ROOT') or default_library_root()).expanduser().resolve()
         self.state=self.root/'.library'
+        self._free_space=free_space
 
     def _catalog(self): return read_json(self.state/'catalog.json',{'schema_version':1,'works':{},'files':{},'acquisitions':{},'updated_at':None})
     def _curation(self): return jsonl(self.state/'curation.jsonl')
@@ -230,12 +231,54 @@ class Library:
         return result,edits
 
     def sync(self,path=None,rebuild=False,*,semantic=True):
+        if path:
+            hint=Path(path).expanduser().resolve()
+            if hint!=self.root and self.root not in hint.parents: raise ValueError('sync --path must be inside the library.')
+        if not self.root.is_dir(): raise ValueError('Library root does not exist: '+str(self.root))
+        from .disk_guard import InsufficientDiskSpace, check_sync_space
+        cfg=read_json(self.state/'config.json',{})
+        settings=cfg.get('semantic',{}) if isinstance(cfg,dict) and isinstance(cfg.get('semantic'),dict) else {}
+        if semantic and settings.get('enabled') and settings.get('full_build_approved') and settings.get('engine') in ('local','openai'):
+            check_sync_space(self,rebuild=rebuild,semantic=True)
         result=self._sync_exact(path,rebuild)
         settings=read_json(self.state/'config.json',{}).get('semantic',{})
         if semantic and settings.get('enabled') and settings.get('full_build_approved'):
             try:
                 from .semantic_library import build_index
                 result['semantic']=build_index(self)
+            except InsufficientDiskSpace as exc:
+                if result.get('changed'):
+                    from .disk_guard import reword_refusal
+                    base_prefix=(
+                        'Text search indexing finished and its exact index remains available, '
+                        'but there is not enough free disk space to start the semantic index build'
+                    )
+                    if exc.details.get('preparation_artifacts_retained'):
+                        prefix=base_prefix+' after the exact index changed.'
+                        reassurance=(
+                            exc.reassurance
+                            or 'Preparation files from an interrupted attempt remain, '
+                            'but no semantic snapshot, index, or paid requests were started.'
+                        )
+                    elif exc.details.get('lock_created'):
+                        prefix=base_prefix+'.'
+                        reassurance=(
+                            exc.reassurance
+                            or 'No semantic snapshot, index, cache preparation, or paid requests were started.'
+                        )
+                    elif exc.reassurance and not exc.reassurance.startswith('Nothing was written'):
+                        prefix=base_prefix+'.'
+                        reassurance=exc.reassurance
+                    else:
+                        prefix=base_prefix+'.'
+                        reassurance='No semantic files were written, and no paid requests were started.'
+                    raise reword_refusal(
+                        exc,
+                        prefix=prefix,
+                        reassurance=reassurance,
+                        exact_published=True,
+                    ) from None
+                raise
             except Exception as exc:
                 result['semantic']={'state':'pending','error':str(exc) if isinstance(exc,(ValueError,RuntimeError)) else type(exc).__name__,'exact_search_available':True}
         return result
@@ -245,11 +288,35 @@ class Library:
         if path:
             hint=Path(path).expanduser().resolve()
             if hint!=self.root and self.root not in hint.parents: raise ValueError('sync --path must be inside the library.')
+        if not self.root.is_dir(): raise ValueError('Library root does not exist: '+str(self.root))
+        from .disk_guard import InsufficientDiskSpace, check_build_space, exact_build_needed, reword_refusal
+        if exact_build_needed(self,rebuild=rebuild):
+            check_build_space(self,'exact')
+        lock_created=not (self.state/'writer.lock').exists()
         with writer(self.state):
+            checked_exact=False
+            def _check_exact_space(*,post_init=False):
+                try:
+                    check_build_space(self,'exact')
+                except InsufficientDiskSpace as exc:
+                    if lock_created or post_init:
+                        extra={'lock_created':True} if lock_created else {}
+                        raise reword_refusal(
+                            exc,
+                            reassurance='No index files were written; your existing index and source books were not changed.',
+                            **extra,
+                        ) from None
+                    raise
+            if exact_build_needed(self,rebuild=rebuild):
+                _check_exact_space()
+                checked_exact=True
             self._initialize(); cat=self._catalog(); bootstrapped=self._bootstrap(cat)
             inventory=self._inventory()  # Complete scan must succeed before missing-file tombstones.
             bypath={f['path']:f for f in cat['files'].values()}
             missing=[f for f in cat['files'].values() if f['path'] not in inventory]
+            if not checked_exact and (bootstrapped or any(f.get('available') for f in missing)):
+                _check_exact_space(post_init=True)
+                checked_exact=True
             changed=bootstrapped; extracted=0; errors=[]
             from .extract import extract_file
             import zlib
@@ -258,8 +325,15 @@ class Library:
                 same_source=bool(f and f.get('size')==stat['size'] and f.get('mtime_ns')==stat['mtime_ns'] and f.get('sha256'))
                 cache_present=bool(f and f.get('cache') and (self.state/'extractions'/f['cache']).is_file())
                 if same_source and cache_present and f.get('state')=='ready' and f.get('extract_version')==EXTRACT_VERSION:
-                    if not f.get('available'): changed=True
+                    if not f.get('available'):
+                        if not checked_exact:
+                            _check_exact_space(post_init=True)
+                            checked_exact=True
+                        changed=True
                     f['available']=True; continue
+                if not checked_exact:
+                    _check_exact_space(post_init=True)
+                    checked_exact=True
                 sha=f['sha256'] if same_source else digest(source)
                 if not f:
                     matches=[m for m in missing if m.get('sha256')==sha]
@@ -293,7 +367,6 @@ class Library:
                 parents={str(Path(f['path']).parent) for f in cat['files'].values() if f['work_id']==w['id'] and f.get('available')}
                 if len(parents)==1 and w.get('folder') not in parents:
                     new_folder=parents.pop();w.setdefault('previous_folders',[]).append(w.get('folder'));w['folder']=new_folder
-            cat['updated_at']=now(); atomic_json(self.state/'catalog.json',cat)
             current=self._active()
             from .structure import ANALYZER_VERSION
             curation_hash=digest(self.state/'curation.jsonl') if (self.state/'curation.jsonl').exists() else ''
@@ -305,6 +378,9 @@ class Library:
                 from .storage_maintenance import maintain_structure_caches
                 retention=maintain_structure_caches(self)
                 return {'changed':False,'extracted':0,'generation':current['generation'],'seconds':round(time.perf_counter()-start,3),'errors':errors,'structure_retention':retention}
+            if not checked_exact:
+                _check_exact_space(post_init=True)
+            cat['updated_at']=now(); atomic_json(self.state/'catalog.json',cat)
             # Extraction caches are disposable. Before publishing a new generation,
             # repair missing/corrupt derived data from its intact source. A damaged
             # cache must not disable healthy books or require another download.
@@ -625,6 +701,8 @@ class Library:
         result['settings']=settings_status(self)
         from .semantic_library import status as semantic_status
         result['semantic']=semantic_status(self)
+        from .disk_guard import disk_space_report
+        result['disk']=disk_space_report(self)
         from .citation_status import metadata_coverage
         result['citations']=metadata_coverage(works,edits)
         source_signature=catalog_signature(cat)

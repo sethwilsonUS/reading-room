@@ -99,11 +99,13 @@ def storage(lib, *, compact=False):
             structure = {'applied': False, 'deferred': f'Structure cache inspection could not safely complete ({type(exc).__name__}).'}
         semantic_result = _semantic_plan(lib)
 
+    from .disk_guard import disk_space_report
     parts = ('generations', 'structure-analysis', 'extractions', 'semantic/generations',
              'semantic/snapshots', 'semantic/cache', 'semantic/queries', 'pilot')
     return {'root': str(lib.root), 'state': str(lib.state),
             'mode': 'compact' if compact else 'report',
             'usage': _usage(lib.state),
+            'disk': disk_space_report(lib),
             'components': {name: _usage(lib.state / name) for name in parts},
             'structure': structure, 'semantic': semantic_result,
             'note': 'Usage is a point-in-time measurement. Paid caches, original books, and durable records are preserved. No indexing or paid requests are performed.'}
