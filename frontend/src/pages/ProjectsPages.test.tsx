@@ -649,6 +649,15 @@ describe('Courses, Series, and Projects pages', () => {
             project: 'legacy-series:2026-10-01',
             legacy_project_label: 'legacy-series:2026-10-01',
           },
+          {
+            id: 'use_unassigned',
+            title: 'Reviewed Scratch Note',
+            kind: 'inspected',
+            purpose: 'research',
+            project: 'scratch-draft',
+            legacy_project_label: 'scratch-draft',
+            project_migration: { status: 'unassigned', reason: 'Left unassigned' },
+          },
         ],
         project_id: '',
         project: null,
@@ -665,6 +674,9 @@ describe('Courses, Series, and Projects pages', () => {
     );
     expect(screen.getByText('Legacy project label (unmigrated)')).toBeInTheDocument();
     expect(screen.getByText('legacy-series:2026-10-01')).toBeInTheDocument();
+    expect(screen.getByText('Unassigned (reviewed)')).toBeInTheDocument();
+    expect(screen.getByText('Original label (unassigned)')).toBeInTheDocument();
+    expect(screen.getByText('scratch-draft')).toBeInTheDocument();
   });
 
   it('shows an explicit project-choices error without pretending choices are empty and preserves a selected Project on submit', async () => {
