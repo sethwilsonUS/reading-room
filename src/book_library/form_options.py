@@ -69,7 +69,8 @@ def _person_name(value):
     return name
 
 
-def _build(lib):
+def _build_with_status(lib):
+    """Collect suggestions and report whether every active shard was read cleanly."""
     pools = {kind: {} for kind in KINDS}
 
     def add(kind, value, label=None, detail='', aliases=()):
@@ -110,6 +111,7 @@ def _build(lib):
     _, edits = lib._effective({'works': {}})
     works = {}; section_sources = []; target_works = {}
     facets = []
+    partial = False
     try:
         with lib._db() as db:
             if getattr(db, 'is_sharded', False):
@@ -129,45 +131,66 @@ def _build(lib):
                     wid for wid in db.work_order
                     if db.manifest['works'][wid].get('available', True)
                 ]
-                for wid, shard_db in db.iter_work_shards(available_wids):
+                for wid in available_wids:
                     wmeta = db.manifest['works'][wid]
-                    for row in shard_db.execute("SELECT id,title,author,data FROM works WHERE coalesce(json_extract(data,'$.available'),1) != 0"):
-                        work = json.loads(row['data'])
-                        work.update(id=row['id'], title=row['title'], author=row['author'])
-                        works[row['id']] = work
-                        target_works[row['id']] = row['id']
-                        unresolved_other.discard(row['id'])
-                    if wid not in works:
+                    try:
+                        shard_db = db.shard_for_work(wid)
+                        shard_works = {}
+                        for row in shard_db.execute("SELECT id,title,author,data FROM works WHERE coalesce(json_extract(data,'$.available'),1) != 0"):
+                            work = json.loads(row['data'])
+                            work.update(id=row['id'], title=row['title'], author=row['author'])
+                            shard_works[row['id']] = work
+                        if wid not in shard_works:
+                            continue
+                        shard_facets = []
+                        if wmeta.get('has_facets', True):
+                            for row in shard_db.execute('SELECT DISTINCT facet,value FROM facets'):
+                                shard_facets.append((row['facet'], row['value']))
+                        shard_section_sources = []
+                        for row in shard_db.execute("SELECT id,work_id,json_extract(data,'$.source_bibliography') AS bibliography FROM sections WHERE json_extract(data,'$.source_bibliography') IS NOT NULL"):
+                            shard_section_sources.append((row['id'], row['work_id'], json.loads(row['bibliography'])))
+                        sec_found = []
+                        sec_pending = sorted(unresolved_sections | unresolved_other)
+                        for offset in range(0, len(sec_pending), 500):
+                            batch = sec_pending[offset:offset + 500]
+                            placeholders = ','.join('?' * len(batch))
+                            for row in shard_db.execute(f'SELECT id,work_id FROM sections WHERE id IN ({placeholders})', batch):
+                                sec_found.append((row['id'], row['work_id']))
+                        pas_found = []
+                        pas_pending = sorted(unresolved_passages | unresolved_other)
+                        for offset in range(0, len(pas_pending), 500):
+                            batch = pas_pending[offset:offset + 500]
+                            placeholders = ','.join('?' * len(batch))
+                            for row in shard_db.execute(f'SELECT id,work_id FROM passages WHERE id IN ({placeholders})', batch):
+                                pas_found.append((row['id'], row['work_id']))
+                    except (ValueError, OSError, sqlite3.Error):
+                        partial = True
                         continue
-                    if wmeta.get('has_facets', True):
-                        for row in shard_db.execute('SELECT DISTINCT facet,value FROM facets'):
-                            key = (row['facet'], row['value'])
-                            if key not in seen_facets:
-                                seen_facets.add(key)
-                                facets.append({'facet': row['facet'], 'value': row['value']})
-                    for row in shard_db.execute("SELECT id,work_id,json_extract(data,'$.source_bibliography') AS bibliography FROM sections WHERE json_extract(data,'$.source_bibliography') IS NOT NULL"):
-                        section_sources.append((row['id'], row['work_id'], json.loads(row['bibliography'])))
-                        target_works[row['id']] = row['work_id']
-                        unresolved_sections.discard(row['id'])
-                        unresolved_other.discard(row['id'])
-                    sec_pending = sorted(unresolved_sections | unresolved_other)
-                    for offset in range(0, len(sec_pending), 500):
-                        batch = sec_pending[offset:offset + 500]
-                        placeholders = ','.join('?' * len(batch))
-                        for row in shard_db.execute(f'SELECT id,work_id FROM sections WHERE id IN ({placeholders})', batch):
-                            if row['work_id'] in works:
-                                target_works[row['id']] = row['work_id']
-                            unresolved_sections.discard(row['id'])
-                            unresolved_other.discard(row['id'])
-                    pas_pending = sorted(unresolved_passages | unresolved_other)
-                    for offset in range(0, len(pas_pending), 500):
-                        batch = pas_pending[offset:offset + 500]
-                        placeholders = ','.join('?' * len(batch))
-                        for row in shard_db.execute(f'SELECT id,work_id FROM passages WHERE id IN ({placeholders})', batch):
-                            if row['work_id'] in works:
-                                target_works[row['id']] = row['work_id']
-                            unresolved_passages.discard(row['id'])
-                            unresolved_other.discard(row['id'])
+
+                    for row_id, work in shard_works.items():
+                        works[row_id] = work
+                        target_works[row_id] = row_id
+                        unresolved_other.discard(row_id)
+                    for facet_name, facet_val in shard_facets:
+                        key = (facet_name, facet_val)
+                        if key not in seen_facets:
+                            seen_facets.add(key)
+                            facets.append({'facet': facet_name, 'value': facet_val})
+                    for sid, swid, bib in shard_section_sources:
+                        section_sources.append((sid, swid, bib))
+                        target_works[sid] = swid
+                        unresolved_sections.discard(sid)
+                        unresolved_other.discard(sid)
+                    for sid, swid in sec_found:
+                        if swid in works:
+                            target_works[sid] = swid
+                        unresolved_sections.discard(sid)
+                        unresolved_other.discard(sid)
+                    for pid, pwid in pas_found:
+                        if pwid in works:
+                            target_works[pid] = pwid
+                        unresolved_passages.discard(pid)
+                        unresolved_other.discard(pid)
                 facets.sort(key=lambda item: (item['facet'], item['value'].casefold(), item['value']))
             else:
                 for row in db.execute("SELECT id,title,author,data FROM works WHERE coalesce(json_extract(data,'$.available'),1) != 0"):
@@ -188,9 +211,9 @@ def _build(lib):
                         for row in db.execute(f'SELECT id,work_id FROM {table} WHERE id IN ({placeholders})', batch):
                             if row['work_id'] in works:
                                 target_works[row['id']] = row['work_id']
-    except (ValueError, sqlite3.OperationalError):
+    except (ValueError, OSError, sqlite3.Error):
         # The durable vocabulary and usage history are still useful before sync.
-        pass
+        partial = True
 
     for row in facets:
         if row['facet'] not in FACETS:
@@ -283,8 +306,13 @@ def _build(lib):
         for field in ('destination', 'project'):
             add('destinations', event.get(field), detail='Previous research destination')
 
-    return {kind: tuple(sorted(options.values(), key=lambda item: (_key(item['label']), item['label'], item['value'])))
-            for kind, options in pools.items()}
+    result = {kind: tuple(sorted(options.values(), key=lambda item: (_key(item['label']), item['label'], item['value'])))
+              for kind, options in pools.items()}
+    return result, not partial
+
+
+def _build(lib):
+    return _build_with_status(lib)[0]
 
 
 def _snapshot(lib):
@@ -295,9 +323,9 @@ def _snapshot(lib):
         if cached and cached[0] == signature:
             _CACHE.move_to_end(key)
             return cached[1]
-        result = _build(lib)
-        # Do not retain a snapshot assembled while a new generation was published.
-        if _signature(lib) == signature:
+        result, complete = _build_with_status(lib)
+        # Do not retain a partial snapshot or one assembled while a new generation published.
+        if complete and _signature(lib) == signature:
             _CACHE[key] = (signature, result)
             _CACHE.move_to_end(key)
             while len(_CACHE) > 8:

@@ -448,10 +448,15 @@ class Library:
 
                 affected_old_work_ids=(set(to_build) & old_work_ids) | (old_work_ids - set(works))
                 if old_conn is not None and getattr(old_conn,'is_sharded',False):
-                    affected_old_work_ids={
-                        wid for wid in affected_old_work_ids
-                        if old_conn.shard_path(wid).is_file() and not old_conn.shard_path(wid).is_symlink()
-                    }
+                    readable_old_work_ids=set()
+                    for wid in affected_old_work_ids:
+                        sp=old_conn.shard_path(wid)
+                        try:
+                            if not sp.is_symlink() and sp.is_file() and sp.lstat().st_size>0:
+                                readable_old_work_ids.add(wid)
+                        except OSError:
+                            continue
+                    affected_old_work_ids=readable_old_work_ids
                 if old_conn is not None and affected_old_work_ids:
                     from .passage_history import snapshot
                     snapshot(self,work_ids=affected_old_work_ids,old_db=old_conn)

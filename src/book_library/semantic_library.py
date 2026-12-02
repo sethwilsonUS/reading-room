@@ -427,7 +427,7 @@ def _snapshot(lib, config, cache, *, allowed_file_ids=None, source_bindings=None
                         yield from shard_db.execute(
                             'SELECT p.*, w.title FROM passages p JOIN works w ON w.id=p.work_id '
                             'WHERE p.boilerplate=0 ORDER BY p.ordinal'
-                        ).fetchall()
+                        )
                 passage_iter = _iter_passages()
             else:
                 passage_iter = source.execute('SELECT p.*, w.title FROM passages p JOIN works w ON w.id=p.work_id WHERE p.boilerplate=0 ORDER BY p.work_id,p.ordinal')

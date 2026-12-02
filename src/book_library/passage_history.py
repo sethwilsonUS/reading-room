@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 
 from . import block_records
 from .storage import digest, open_sqlite
@@ -26,12 +27,47 @@ def snapshot(lib, *, work_ids=None, old_db=None):
         sections = {}
         files = {}
         if getattr(old, 'is_sharded', False):
-            targets = None if work_ids is None else [wid for wid in old.work_order if wid in work_ids]
-            for _wid, shard_db in old.iter_work_shards(targets):
-                for r in shard_db.execute('SELECT * FROM sections'):
-                    sections[r['id']] = dict(r)
-                for r in shard_db.execute('SELECT id,data FROM works'):
-                    files[r['id']] = {f['id']: f.get('sha256') for f in json.loads(r['data']).get('files', [])}
+            targets = list(old.work_order) if work_ids is None else [wid for wid in old.work_order if wid in work_ids]
+            pending_extents = []
+            for wid in targets:
+                try:
+                    sp = old.shard_path(wid)
+                    if sp.is_symlink() or not sp.is_file() or sp.lstat().st_size <= 0:
+                        continue
+                    shard_db = old.shard_for_work(wid)
+                    shard_sections = {r['id']: dict(r) for r in shard_db.execute('SELECT * FROM sections')}
+                    shard_files = {
+                        r['id']: {f['id']: f.get('sha256') for f in json.loads(r['data']).get('files', [])}
+                        for r in shard_db.execute('SELECT id,data FROM works')
+                    }
+                    shard_rows = block_records.passage_boundary_rows(shard_db, work_ids={wid})
+                    for row in shard_rows:
+                        if row['id'] in known:
+                            continue
+                        passage = {k: row[k] for k in row.keys() if k not in ('first_block_id', 'last_block_id')}
+                        checksum = _hash(passage.pop('text'))
+                        record = {
+                            'passage': passage,
+                            'section': shard_sections[row['section_id']],
+                            'first_block_id': row['first_block_id'],
+                            'last_block_id': row['last_block_id'],
+                            'text_sha256': checksum,
+                            'files': {
+                                fid: shard_files[row['work_id']].get(fid)
+                                for fid in json.loads(row['data'])['file_ids']
+                            },
+                        }
+                        pending_extents.append((row['id'], row['work_id'], json.dumps(record, ensure_ascii=False)))
+                except (ValueError, KeyError, TypeError, OSError, sqlite3.Error):
+                    # Unreadable derived shards cannot supply historical extents; rebuild them without
+                    # aborting history capture for readable shards or suppressing durable history writes.
+                    continue
+            for extent in pending_extents:
+                if extent[0] in known:
+                    continue
+                history.execute('INSERT INTO extents VALUES(?,?,?)', extent)
+                known.add(extent[0])
+            return
         elif work_ids is not None:
             ordered = sorted(work_ids)
             for offset in range(0, len(ordered), 500):

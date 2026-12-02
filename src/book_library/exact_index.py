@@ -516,31 +516,34 @@ def resolve_edit_owners(
                     continue
                 if not _plain(old_conn.shard_path(wid)):
                     continue
-                shard_db = old_conn.shard_for_work(wid)
-                if unresolved_sections:
-                    ordered = sorted(unresolved_sections)
-                    for offset in range(0, len(ordered), 500):
-                        batch = ordered[offset:offset + 500]
-                        placeholders = ','.join('?' * len(batch))
-                        for row in shard_db.execute(
-                            f'SELECT id, work_id FROM sections WHERE id IN ({placeholders})',
-                            batch,
-                        ):
-                            if row[1] in known_works:
-                                owner_map[row[0]] = row[1]
-                                unresolved_sections.discard(row[0])
-                if unresolved_passages:
-                    ordered = sorted(unresolved_passages)
-                    for offset in range(0, len(ordered), 500):
-                        batch = ordered[offset:offset + 500]
-                        placeholders = ','.join('?' * len(batch))
-                        for row in shard_db.execute(
-                            f'SELECT id, work_id FROM passages WHERE id IN ({placeholders})',
-                            batch,
-                        ):
-                            if row[1] in known_works:
-                                owner_map[row[0]] = row[1]
-                                unresolved_passages.discard(row[0])
+                try:
+                    shard_db = old_conn.shard_for_work(wid)
+                    if unresolved_sections:
+                        ordered = sorted(unresolved_sections)
+                        for offset in range(0, len(ordered), 500):
+                            batch = ordered[offset:offset + 500]
+                            placeholders = ','.join('?' * len(batch))
+                            for row in shard_db.execute(
+                                f'SELECT id, work_id FROM sections WHERE id IN ({placeholders})',
+                                batch,
+                            ):
+                                if row[1] in known_works:
+                                    owner_map[row[0]] = row[1]
+                                    unresolved_sections.discard(row[0])
+                    if unresolved_passages:
+                        ordered = sorted(unresolved_passages)
+                        for offset in range(0, len(ordered), 500):
+                            batch = ordered[offset:offset + 500]
+                            placeholders = ','.join('?' * len(batch))
+                            for row in shard_db.execute(
+                                f'SELECT id, work_id FROM passages WHERE id IN ({placeholders})',
+                                batch,
+                            ):
+                                if row[1] in known_works:
+                                    owner_map[row[0]] = row[1]
+                                    unresolved_passages.discard(row[0])
+                except (ValueError, OSError, sqlite3.Error):
+                    continue
         else:
             for table, pending in (('sections', unresolved_sections), ('passages', unresolved_passages)):
                 ordered = sorted(pending)
@@ -965,6 +968,9 @@ def rollback_exact_generation(lib, target_generation: str | None = None) -> dict
                     if meta.get('shard_id') != work_entry['shard_id'] or meta.get('work_id') != work_id:
                         raise ValueError(f"Rollback shard metadata mismatch: {work_entry['shard_id']}")
                     shard_db.execute('SELECT 1 FROM passages LIMIT 1').fetchall()
+                    shard_db.execute(
+                        "SELECT 1 FROM passage_fts WHERE passage_fts MATCH 'probe' LIMIT 1"
+                    ).fetchall()
             readers_lock = gen_root / 'readers.lock'
             if (readers_lock.exists() or readers_lock.is_symlink()) and not _plain(readers_lock):
                 raise ValueError('Exact readers lock must be an ordinary file.')
@@ -987,6 +993,9 @@ def rollback_exact_generation(lib, target_generation: str | None = None) -> dict
             info, _ = _legacy_generation_info(legacy)
             with connect(legacy) as legacy_db:
                 legacy_db.execute('SELECT 1 FROM passages LIMIT 1').fetchall()
+                legacy_db.execute(
+                    "SELECT 1 FROM passage_fts WHERE passage_fts MATCH 'probe' LIMIT 1"
+                ).fetchall()
             pointer = {
                 'generation': info['generation'],
                 'database': info['database'],
@@ -1753,6 +1762,97 @@ def _subqueries_are_shard_local(norm: str) -> tuple[bool, list[tuple[str, str]]]
     return True, outer_pairs
 
 
+_COMMA_JOIN_RE = re.compile(
+    r'\bfrom\s+[a-z_][a-z0-9_]*(?:\s+(?:as\s+)?[a-z_][a-z0-9_]*)?\s*,',
+    re.I,
+)
+_UNSAFE_JOIN_RE = re.compile(r'\b(?:cross|left|right|full|natural)\s+(?:outer\s+)?join\b', re.I)
+_JOIN_EQ_RE = re.compile(
+    r'([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\s*=\s*([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)',
+    re.I,
+)
+
+
+def _is_shard_local_column_pair(table1: str, col1: str, table2: str, col2: str) -> bool:
+    for ta, ca, tb, cb in ((table1, col1, table2, col2), (table2, col2, table1, col1)):
+        expected = _SHARD_LOCAL_KEY_TABLES.get(ca)
+        if expected is None:
+            continue
+        if cb == ca:
+            return True
+        if expected == 'block_files' and tb == 'block_files' and cb == 'file_id':
+            return True
+        if tb == expected and cb == 'id':
+            return True
+    return False
+
+
+def _tables_proven_shard_local(norm: str, table_pairs: list[tuple[str, str]]) -> bool:
+    """Return True iff every outer table reference is proven local to the same work shard."""
+    outer_sql, _ = _extract_outer_and_subqueries(norm)
+    stripped_outer = _strip_sql_quotes(outer_sql)
+    if _COMMA_JOIN_RE.search(stripped_outer):
+        return False
+    outer_pairs, _ = _referenced_tables(outer_sql)
+    if len(outer_pairs) <= 1:
+        return True
+    if _UNSAFE_JOIN_RE.search(stripped_outer):
+        return False
+    # Map each unique alias/table identifier to its node index; duplicate unqualified names fail closed.
+    alias_to_node: dict[str, int] = {}
+    node_tables: list[str] = []
+    for idx, (table, alias) in enumerate(outer_pairs):
+        ident = alias or table
+        if ident in alias_to_node:
+            return False
+        alias_to_node[ident] = idx
+        node_tables.append(table)
+    # Extract ON clauses and top-level WHERE AND conjuncts to verify shard-key connectivity.
+    parent = list(range(len(outer_pairs)))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[ra] = rb
+
+    clauses: list[str] = []
+    # Collect ON ... spans between JOIN and the next JOIN/WHERE/GROUP/ORDER/LIMIT/HAVING.
+    for match in re.finditer(
+        r'\bon\s+(.*?)(?=\b(?:inner\s+join|join|where|group\s+by|order\s+by|limit|having)\b|$)',
+        stripped_outer,
+        re.I,
+    ):
+        body = match.group(1).strip()
+        if body and not _has_top_level_or(body):
+            clauses.extend(_split_top_level_and(body))
+    wspan = _extract_where_span(stripped_outer)
+    if wspan is not None:
+        wbody = stripped_outer[wspan[0]:wspan[1]]
+        if not _has_top_level_or(wbody):
+            clauses.extend(_split_top_level_and(wbody))
+
+    for part in clauses:
+        eq = _JOIN_EQ_RE.fullmatch(part.strip())
+        if not eq:
+            continue
+        q1, c1, q2, c2 = (g.lower() for g in eq.groups())
+        n1 = alias_to_node.get(q1)
+        n2 = alias_to_node.get(q2)
+        if n1 is None or n2 is None or n1 == n2:
+            continue
+        if _is_shard_local_column_pair(node_tables[n1], c1, node_tables[n2], c2):
+            _union(n1, n2)
+
+    roots = {_find(i) for i in range(len(outer_pairs))}
+    return len(roots) == 1
+
+
 def _referenced_tables(sql: str) -> tuple[list[tuple[str, str]], set[str]]:
     pairs: list[tuple[str, str]] = []
     names: set[str] = set()
@@ -2326,7 +2426,8 @@ class ShardedConnection:
         has_compound = _has_top_level_compound(norm)
         has_subquery = bool(_SUBQUERY_RE.search(stripped))
         is_cte = stripped_lower.lstrip().startswith('with ')
-        if not has_compound and not is_cte and isinstance(params, (tuple, list)):
+        tables_local = _tables_proven_shard_local(norm, table_pairs)
+        if not has_compound and not is_cte and tables_local and isinstance(params, (tuple, list)):
             can_route = True
             routing_tables = table_pairs
             if has_subquery:
@@ -2338,10 +2439,16 @@ class ShardedConnection:
                         return self._get_empty_db().execute(sql, params)
                     return self.shard_for_work(owner).execute(sql, params)
 
-        # Aggregate COUNT / SUM across all shards without GROUP BY, DISTINCT, LIMIT, subqueries, CTEs, or compound ops.
+        # Aggregate COUNT / SUM across all shards without GROUP BY, DISTINCT, LIMIT, subqueries, CTEs, cross-work joins, or compound ops.
         agg_match = (
             _SINGLE_AGG_RE.match(norm)
-            if (not has_compound and not has_subquery and not is_cte and not _WINDOW_RE.search(stripped))
+            if (
+                not has_compound
+                and not has_subquery
+                and not is_cte
+                and tables_local
+                and not _WINDOW_RE.search(stripped)
+            )
             else None
         )
         if (
@@ -2364,11 +2471,12 @@ class ShardedConnection:
             value = total if (func == 'count' or any_non_null) else None
             return _StaticCursor([_make_single_value_row(col_name, value)])
 
-        # Simple multi-shard SELECT (no aggregates, windows, subqueries, CTEs, GROUP/ORDER/LIMIT/HAVING, or compound ops).
+        # Simple multi-shard SELECT (no aggregates, windows, subqueries, CTEs, cross-work joins, GROUP/ORDER/LIMIT/HAVING, or compound ops).
         if (
             not has_compound
             and not has_subquery
             and not is_cte
+            and tables_local
             and not _has_aggregate_func(norm)
             and not _WINDOW_RE.search(stripped)
             and not _COMPLEX_CLAUSE_RE.search(stripped)
@@ -2438,14 +2546,36 @@ class _LockedShardConnection:
             self._lock_file = None
 
 
-def open_work_shard_connection(lib, work_id: str):
-    """Open a read-only SQLite connection scoped to ``work_id`` (safe for TEMP views)."""
+def _acquire_active_under_reader_lock(lib) -> tuple[dict[str, Any], Any]:
+    """Read ``current.json`` pinned under ``LOCK_SH`` for sharded generations.
+
+    If ``readers.lock`` did not yet exist on the first check (e.g. a concurrent
+    first sharded publish created ``readers.lock`` before switching
+    ``current.json``), acquire ``LOCK_SH`` and re-read ``current.json`` so any
+    sharded pointer is pinned under an active shared lock before opening shards.
+    """
     gen_root = generations_root(lib)
     lock_file = _acquire_reader_lock(gen_root)
     try:
         active = lib._active()
         if not active:
             raise ValueError('No index yet. Run library sync.')
+        if is_sharded_active(active) and lock_file is None:
+            lock_file = _acquire_reader_lock(gen_root)
+            active = lib._active()
+            if not active:
+                raise ValueError('No index yet. Run library sync.')
+        return active, lock_file
+    except BaseException:
+        _release_reader_lock(lock_file)
+        raise
+
+
+def open_work_shard_connection(lib, work_id: str):
+    """Open a read-only SQLite connection scoped to ``work_id`` (safe for TEMP views)."""
+    gen_root = generations_root(lib)
+    active, lock_file = _acquire_active_under_reader_lock(lib)
+    try:
         if not is_sharded_active(active):
             conn = connect(gen_root / active['database'])
             _release_reader_lock(lock_file)
@@ -2467,16 +2597,13 @@ def open_work_shard_connection(lib, work_id: str):
 def open_exact_db(lib):
     """Open the active exact index (sharded or legacy monolithic) read-only.
 
-    Acquires ``LOCK_SH`` on ``generations/readers.lock`` (when present) before
-    reading ``current.json`` so concurrent retention cannot prune the resolved
-    generation between pointer read and lock acquisition.
+    Acquires ``LOCK_SH`` on ``generations/readers.lock`` (re-acquiring and
+    re-reading ``current.json`` if a first sharded publish raced with the check)
+    so concurrent retention cannot prune the resolved generation mid-open.
     """
     gen_root = generations_root(lib)
-    lock_file = _acquire_reader_lock(gen_root)
+    active, lock_file = _acquire_active_under_reader_lock(lib)
     try:
-        active = lib._active()
-        if not active:
-            raise ValueError('No index yet. Run library sync.')
         if is_sharded_active(active):
             # Ownership of lock_file transfers to ShardedConnection.
             return ShardedConnection(lib, active, _lock_file=lock_file)
