@@ -29,6 +29,8 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
         if anchor_offset is not None:
             options['anchor_offset'] = anchor_offset
         reading = reading_tables(await call('read_unit', identifier(unit_id), anchor=identifier(anchor) if anchor else None, cursor=cursor, **options))
+        if callable(getattr(library, '_ensure_http_ai_permission', None)):
+            reading = library._ensure_http_ai_permission(reading)
         reading['selection'] = selection
         return reading
 
@@ -45,7 +47,10 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
     @app.get('/api/units/{unit_id}')
     async def api_unit(unit_id: str, anchor: str = Query('', max_length=160), cursor: int = Query(0, ge=0), match: str = Query('', max_length=160), start: int = Query(0, ge=0), end: int | None = Query(None, ge=0)):
         match_range = {'passage_id': identifier(match), 'start': start, 'end': end} if match else None
-        return await call('read_unit', identifier(unit_id), anchor=identifier(anchor) if anchor else None, cursor=cursor, **({'match': match_range} if match_range else {}))
+        reading = await call('read_unit', identifier(unit_id), anchor=identifier(anchor) if anchor else None, cursor=cursor, **({'match': match_range} if match_range else {}))
+        if callable(getattr(library, '_ensure_http_ai_permission', None)):
+            reading = library._ensure_http_ai_permission(reading)
+        return reading
 
     async def make_selection(request):
         data = await form(request)

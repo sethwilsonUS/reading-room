@@ -1031,6 +1031,70 @@ class Library:
             if b.get('kind') in ('heading','table'):b['kind']='paragraph'
         return b
 
+    _DEFAULT_EXTERNAL_ALLOWED_PERMISSION = {
+        'permission': 'external_allowed',
+        'is_local_only': False,
+        'reason': 'No source-specific local-only restriction is recorded.',
+    }
+
+    def _reading_ai_permission(self,work_id,work=None,*,include_default=True):
+        if callable(getattr(self,'ai_permission',None)):
+            return self.ai_permission(work_id)
+        if isinstance(work,dict) and work.get('ai_processing_permission') is not None:
+            return work['ai_processing_permission']
+        if isinstance(work,dict) and work.get('local_only') is True:
+            return {'permission':'local_only','is_local_only':True,'reason':'This source is marked local-only.'}
+        work_paths=set()
+        if isinstance(work,dict):
+            for entry in work.get('files',[]):
+                if not isinstance(entry,dict): continue
+                if entry.get('path'): work_paths.add(entry['path'])
+                for prev in entry.get('previous_paths',[]):
+                    if prev: work_paths.add(prev)
+        intakes_dir=self.state/'intakes'
+        unreadable={'permission':'local_only','is_local_only':True,'reason':'Source intake permissions could not be read; keeping cloud services disabled.'}
+        # Enumerate explicitly: Path.glob() silently skips unreadable directories on newer Pythons.
+        try:
+            with os.scandir(intakes_dir) as entries:
+                job_names=sorted(e.name for e in entries if e.name.endswith('.json') and not e.name.startswith('.'))
+        except FileNotFoundError:
+            job_names=[]
+        except OSError:
+            return unreadable
+        missing=object()
+        for job_name in job_names:
+            try:
+                job=read_json(intakes_dir/job_name,missing)
+            except (OSError,ValueError):
+                return unreadable
+            if job is missing:
+                continue  # Removed between listing and reading.
+            if not isinstance(job,dict):
+                return unreadable
+            auth=job.get('authorization')
+            if not isinstance(auth,dict) or auth.get('local_only') is not True:
+                continue
+            job_work_ids=job.get('work_ids')
+            if isinstance(job_work_ids,list) and work_id in job_work_ids:
+                return {'permission':'local_only','is_local_only':True,'reason':'This source was added as a local-only intake.'}
+            job_files=job.get('files')
+            job_paths={f.get('path') for f in job_files if isinstance(f,dict) and f.get('path')} if isinstance(job_files,list) else set()
+            if work_paths and work_paths.intersection(job_paths):
+                return {'permission':'local_only','is_local_only':True,'reason':'This source was added as a local-only intake.'}
+        if include_default:
+            return dict(self._DEFAULT_EXTERNAL_ALLOWED_PERMISSION)
+        return None
+
+    def _ensure_http_ai_permission(self,reading):
+        if (
+            not callable(getattr(self,'ai_permission',None))
+            and isinstance(reading,dict)
+            and isinstance(reading.get('work'),dict)
+            and 'ai_processing_permission' not in reading['work']
+        ):
+            reading['work']['ai_processing_permission']=dict(self._DEFAULT_EXTERNAL_ALLOWED_PERMISSION)
+        return reading
+
     def read(self,passage_id,context=3,offset=0,max_chars=20000):
         context=max(0,min(int(context),8));offset=int(offset);max_chars=max(500,min(int(max_chars),45000))
         if offset<0: raise ValueError('Reading offset must be nonnegative.')
@@ -1101,8 +1165,11 @@ class Library:
                 warnings.append(message);hit['limitations'].append(message)
             if offset or end<len(p['text']):warnings.append('This is a bounded fragment of the matched passage. Use continuation offsets to read the rest.')
             if omitted_context:warnings.append('Surrounding context reached the display limit; adjacent passages remain available.')
-            public_work={k:w[k] for k in ('id','edition_id','volume_id','title','author','contributors','profile') if k in w}
+            public_work={k:w[k] for k in ('id','edition_id','volume_id','title','author','contributors','profile','ai_processing_permission','local_only') if k in w}
             public_work['metadata']={k:w.get('metadata',{}).get(k) for k in ('edition','publication_year','publisher','isbn','source_url') if w.get('metadata',{}).get(k) is not None}
+        perm=self._reading_ai_permission(w['id'],w,include_default=False)
+        if perm is not None:
+            public_work['ai_processing_permission']=perm
         return {'passage':hit,'blocks':blocks,'work':public_work,'section':section,'previous':prev[0] if prev else None,'next':nxt[0] if nxt else None,'context_limit':context,'truncated':end<len(p['text']) or offset>0 or omitted_context,'warnings':warnings,'offset':offset,'next_offset':end if end<len(p['text']) else None,'previous_offset':max(0,offset-max_chars) if offset else None,'passage_chars':len(p['text']),'max_chars':max_chars}
 
     def cite(self,passage_id,locator=None,segment_id=None):
