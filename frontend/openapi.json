@@ -10257,6 +10257,18 @@
                           "$ref": "#/components/schemas/HistoryPage"
                         },
                         {
+                          "$ref": "#/components/schemas/ProjectsPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/CoursePage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/SeriesPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ProjectPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
@@ -10289,6 +10301,10 @@
                           "focus-books": "#/components/schemas/FocusBooksPage",
                           "metadata": "#/components/schemas/MetadataPage",
                           "history": "#/components/schemas/HistoryPage",
+                          "projects": "#/components/schemas/ProjectsPage",
+                          "course": "#/components/schemas/CoursePage",
+                          "series": "#/components/schemas/SeriesPage",
+                          "project": "#/components/schemas/ProjectPage",
                           "status": "#/components/schemas/StatusPage",
                           "illustration": "#/components/schemas/IllustrationPage",
                           "error": "#/components/schemas/ErrorPage"
@@ -11737,6 +11753,18 @@
                           "$ref": "#/components/schemas/HistoryPage"
                         },
                         {
+                          "$ref": "#/components/schemas/ProjectsPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/CoursePage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/SeriesPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ProjectPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
@@ -11769,6 +11797,10 @@
                           "focus-books": "#/components/schemas/FocusBooksPage",
                           "metadata": "#/components/schemas/MetadataPage",
                           "history": "#/components/schemas/HistoryPage",
+                          "projects": "#/components/schemas/ProjectsPage",
+                          "course": "#/components/schemas/CoursePage",
+                          "series": "#/components/schemas/SeriesPage",
+                          "project": "#/components/schemas/ProjectPage",
                           "status": "#/components/schemas/StatusPage",
                           "illustration": "#/components/schemas/IllustrationPage",
                           "error": "#/components/schemas/ErrorPage"
@@ -21989,6 +22021,18 @@
                           "$ref": "#/components/schemas/HistoryPage"
                         },
                         {
+                          "$ref": "#/components/schemas/ProjectsPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/CoursePage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/SeriesPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ProjectPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
@@ -22021,6 +22065,10 @@
                           "focus-books": "#/components/schemas/FocusBooksPage",
                           "metadata": "#/components/schemas/MetadataPage",
                           "history": "#/components/schemas/HistoryPage",
+                          "projects": "#/components/schemas/ProjectsPage",
+                          "course": "#/components/schemas/CoursePage",
+                          "series": "#/components/schemas/SeriesPage",
+                          "project": "#/components/schemas/ProjectPage",
                           "status": "#/components/schemas/StatusPage",
                           "illustration": "#/components/schemas/IllustrationPage",
                           "error": "#/components/schemas/ErrorPage"

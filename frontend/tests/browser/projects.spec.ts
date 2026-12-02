@@ -53,8 +53,8 @@ test('courses, series, projects lifecycle, reading list, project-linked usage, a
     'Created project “Midterm Essay” in this course.',
   );
 
-  // Verify axe accessibility on Course detail page in both light and dark modes.
-  for (const theme of ['light', 'dark'] as const) {
+  // Verify axe accessibility on Course detail page across all three themes.
+  for (const theme of ['paper', 'dark', 'high-contrast'] as const) {
     await page.getByLabel('Appearance').selectOption(theme);
     const axe = await new AxeBuilder({ page })
       .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])

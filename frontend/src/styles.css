@@ -3137,6 +3137,15 @@
   .live-region > .notice {
     margin-bottom: 1rem;
   }
+  @media screen {
+    :root[data-theme='high-contrast'] .projects-create-panel,
+    :root[data-theme='high-contrast'] .projects-subform,
+    :root[data-theme='high-contrast'] .project-card,
+    :root[data-theme='high-contrast'] .reading-entry {
+      border: 2px solid var(--control-border);
+      box-shadow: none;
+    }
+  }
   @media print {
     .projects-toolbar,
     .projects-section-header button,
