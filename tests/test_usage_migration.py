@@ -725,3 +725,236 @@ def test_cli_end_to_end_durability_and_usage_import_compatibility(tmp_path, monk
     rolled = json.loads(capsys.readouterr().out)
     assert rolled['rolled_back'] is True
     assert lib.usage_migration_status()['events']['unmigrated'] == 3
+
+
+def test_case_drifted_titles_and_punctuation_path_segments_propose_cleanly(tmp_path):
+    lib = Library(tmp_path / 'books')
+    _seed_events(lib, [
+        {'id': 'c1', 'kind': 'used', 'project': 'seminar-fall', 'evidence': 'Case drift standalone 1'},
+        {'id': 'c2', 'kind': 'used', 'project': 'SEMINAR-FALL', 'evidence': 'Case drift standalone 2'},
+        {'id': 'c3', 'kind': 'used', 'project': 'notes-on-ethics', 'evidence': 'Minor word lower'},
+        {'id': 'c4', 'kind': 'used', 'project': 'Notes On Ethics', 'evidence': 'Minor word upper'},
+        {'id': 'c5', 'kind': 'used', 'project': 'arc:session-1', 'evidence': 'Series sub lower'},
+        {'id': 'c6', 'kind': 'used', 'project': 'arc:SESSION-1', 'evidence': 'Series sub upper'},
+        {'id': 'c7', 'kind': 'inspected', 'project': '/tmp/work/---', 'evidence': 'Punctuation path leaf'},
+        {'id': 'c8', 'kind': 'inspected', 'project': '/tmp/work/harbor-journal/---/2026-03-14', 'evidence': 'Punctuation ancestor'},
+    ])
+
+    proposal = lib.propose_usage_migration()
+    plan = json.loads(Path(proposal['plan_path']).read_text(encoding='utf-8'))
+    by_label = {m['legacy_label']: m for m in plan['mappings']}
+
+    # Each case-drifted pair collapses to a single deterministic title without failing self-validation.
+    assert by_label['seminar-fall']['target']['project_title'] == 'Seminar Fall'
+    assert by_label['SEMINAR-FALL']['target']['project_title'] == 'Seminar Fall'
+    assert by_label['notes-on-ethics']['target']['project_title'] == 'Notes on Ethics'
+    assert by_label['Notes On Ethics']['target']['project_title'] == 'Notes on Ethics'
+    assert by_label['arc:session-1']['target']['project_title'] == 'Arc — Session 1'
+    assert by_label['arc:SESSION-1']['target']['project_title'] == 'Arc — Session 1'
+
+    # Punctuation-only path leaf degrades cleanly to unassigned; punctuation-only intermediate segment is skipped.
+    assert by_label['/tmp/work/---']['action'] == 'unassigned'
+    assert by_label['/tmp/work/---']['confidence'] == 'needs_review'
+    assert by_label['/tmp/work/harbor-journal/---/2026-03-14']['target']['series_title'] == 'Harbor Journal'
+    assert by_label['/tmp/work/harbor-journal/---/2026-03-14']['target']['project_title'] == 'Harbor Journal — 2026-03-14'
+
+    # Applying succeeds cleanly and merges each case-drifted pair onto the exact same Project ID.
+    applied = lib.apply_usage_migration(proposal['plan_path'], confirm=True)
+    assert applied['applied'] is True
+    by_id = {e['id']: e for e in lib.usage(limit=50)}
+    assert by_id['c1']['project_id'] == by_id['c2']['project_id']
+    assert by_id['c3']['project_id'] == by_id['c4']['project_id']
+    assert by_id['c5']['project_id'] == by_id['c6']['project_id']
+    assert 'project_id' not in by_id['c7']
+    assert by_id['c7']['project_migration']['status'] == 'unassigned'
+
+
+def test_series_aliases_on_fresh_library_and_alias_prefix_clustering(tmp_path):
+    # (a) Alias title beats ALL-CAPS surface forms on a fresh library (no pre-existing Series).
+    lib_a = Library(tmp_path / 'books_a')
+    _seed_events(lib_a, [
+        {'id': 'a1', 'kind': 'used', 'project': 'hj:2026-03-14', 'evidence': 'Alias'},
+        {'id': 'a2', 'kind': 'used', 'project': 'HARBOR-JOURNAL:2026-03-14', 'evidence': 'Upper 1'},
+        {'id': 'a3', 'kind': 'used', 'project': 'HARBOR-JOURNAL:2026-03-21', 'evidence': 'Upper 2'},
+        {'id': 'a4', 'kind': 'used', 'project': 'HARBOR-JOURNAL:2026-03-28', 'evidence': 'Upper 3'},
+    ])
+    prop_a = lib_a.propose_usage_migration(rules={'series_aliases': {'hj': 'Harbor-Journal'}})
+    plan_a = json.loads(Path(prop_a['plan_path']).read_text(encoding='utf-8'))
+    for entry in plan_a['mappings']:
+        assert entry['target']['series_title'] == 'Harbor-Journal'
+
+    # (b) Alias keys cluster bare, hyphen-prefixed, dated-suffix, and dated-prefix variants.
+    lib_b = Library(tmp_path / 'books_b')
+    _seed_events(lib_b, [
+        {'id': 'b1', 'kind': 'used', 'project': 'hj:2026-03-14', 'evidence': 'Colon date'},
+        {'id': 'b2', 'kind': 'used', 'project': 'hj-year-2', 'evidence': 'Hyphen bare'},
+        {'id': 'b3', 'kind': 'used', 'project': 'hj-notes-2026-03-14', 'evidence': 'Dated suffix'},
+        {'id': 'b4', 'kind': 'used', 'project': '2026-03-14-hj-outline', 'evidence': 'Dated prefix'},
+    ])
+    prop_b = lib_b.propose_usage_migration(rules={'series_aliases': {'hj': 'The Harbor Journal'}})
+    plan_b = json.loads(Path(prop_b['plan_path']).read_text(encoding='utf-8'))
+    by_label = {m['legacy_label']: m for m in plan_b['mappings']}
+    for variant in ('hj:2026-03-14', 'hj-notes-2026-03-14', '2026-03-14-hj-outline'):
+        assert by_label[variant]['target']['parent_type'] == 'series'
+        assert by_label[variant]['target']['series_title'] == 'The Harbor Journal'
+        assert by_label[variant]['target']['project_title'] == 'The Harbor Journal — 2026-03-14'
+    assert by_label['hj-year-2']['target']['parent_type'] == 'series'
+    assert by_label['hj-year-2']['target']['series_title'] == 'The Harbor Journal'
+    assert by_label['hj-year-2']['target']['project_title'] == 'The Harbor Journal — Year 2'
+
+    # Conflicting canonical titles in series_aliases are rejected explicitly.
+    with pytest.raises(ValueError, match='Conflicting series_aliases'):
+        lib_b.propose_usage_migration(
+            rules={'series_aliases': {'hj': 'Harbor-Journal', 'harbor': 'Harbor Journal'}}
+        )
+
+
+def test_rollback_to_earlier_backup_invalidates_later_applies_and_external_restore(tmp_path):
+    lib = Library(tmp_path / 'books')
+    existing_project = lib.create_project(title='Shared Target')
+
+    # Plan A: alpha -> existing_project
+    _seed_events(lib, [{'id': 'e_alpha', 'kind': 'used', 'project': 'alpha', 'evidence': 'Alpha'}])
+    prop_a = lib.propose_usage_migration(out='plan-a.json')
+    plan_a_path = Path(prop_a['plan_path'])
+    plan_a = json.loads(plan_a_path.read_text(encoding='utf-8'))
+    plan_a['mappings'][0]['target'] = {
+        'parent_type': 'standalone',
+        'course_id': None,
+        'series_id': None,
+        'series_title': None,
+        'project_id': existing_project['id'],
+        'project_title': existing_project['title'],
+        'project_date': None,
+    }
+    plan_a_path.write_text(json.dumps(plan_a, indent=2), encoding='utf-8')
+    applied_a = lib.apply_usage_migration(plan_a_path, confirm=True)
+
+    # Plan B: append beta -> existing_project
+    _seed_events(lib, [{'id': 'e_beta', 'kind': 'used', 'project': 'beta', 'evidence': 'Beta'}])
+    prop_b = lib.propose_usage_migration(out='plan-b.json')
+    plan_b_path = Path(prop_b['plan_path'])
+    plan_b = json.loads(plan_b_path.read_text(encoding='utf-8'))
+    plan_b['mappings'][0]['target'] = {
+        'parent_type': 'standalone',
+        'course_id': None,
+        'series_id': None,
+        'series_title': None,
+        'project_id': existing_project['id'],
+        'project_title': existing_project['title'],
+        'project_date': None,
+    }
+    plan_b_path.write_text(json.dumps(plan_b, indent=2), encoding='utf-8')
+    applied_b = lib.apply_usage_migration(plan_b_path, confirm=True)
+    assert applied_b['applied'] is True
+
+    # Roll back to Plan A's backup (bak_1), undoing BOTH Plan A and Plan B.
+    rolled = lib.rollback_usage_migration(applied_a['backup_id'], force=True)
+    assert rolled['rolled_back'] is True
+
+    # Plan B MUST NOT falsely report already_applied / no_op!
+    with pytest.raises(ValueError, match='does not cover every legacy label|changed since this migration plan'):
+        lib.validate_usage_migration(plan_b_path)
+    with pytest.raises(ValueError, match='does not cover every legacy label|changed since this migration plan'):
+        lib.apply_usage_migration(plan_b_path, confirm=True)
+
+    # Plan A is now valid to re-apply (not already_applied) and succeeds cleanly.
+    val_a = lib.validate_usage_migration(plan_a_path)
+    assert val_a['valid'] is True and val_a['already_applied'] is False
+    pre_a_usage = (lib.state / USAGE_FILENAME).read_bytes()
+    reapplied_a = lib.apply_usage_migration(plan_a_path, confirm=True)
+    assert reapplied_a['applied'] is True
+
+    # External restore of usage.jsonl back to pre-A bytes must also prevent false already_applied.
+    (lib.state / USAGE_FILENAME).write_bytes(pre_a_usage)
+    val_after_external = lib.validate_usage_migration(plan_a_path)
+    assert val_after_external['already_applied'] is False
+    assert lib.apply_usage_migration(plan_a_path, confirm=True)['applied'] is True
+
+
+def test_split_existing_series_casing_and_partial_write_revert_status(tmp_path, monkeypatch):
+    lib = Library(tmp_path / 'books')
+    existing_series = lib.create_series(title='Harbor Journal')
+    _seed_events(lib, [
+        {'id': 's1', 'kind': 'used', 'project': 'label-one', 'evidence': 'E1'},
+        {'id': 's2', 'kind': 'used', 'project': 'label-two', 'evidence': 'E2'},
+    ])
+    proposal = lib.propose_usage_migration()
+    plan_path = Path(proposal['plan_path'])
+    data = json.loads(plan_path.read_text(encoding='utf-8'))
+    by_label = {m['legacy_label']: m for m in data['mappings']}
+    by_label['label-one']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': existing_series['id'],
+        'series_title': 'Harbor Journal',
+        'project_id': None,
+        'project_title': 'Session 1',
+        'project_date': None,
+    }
+    by_label['label-two']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': None,
+        'series_title': 'Harbor Journal',
+        'project_id': None,
+        'project_title': 'SESSION 1',
+        'project_date': None,
+    }
+    plan_path.write_text(json.dumps(data, indent=2), encoding='utf-8')
+
+    with pytest.raises(ValueError, match='Conflicting capitalization for new project title'):
+        lib.validate_usage_migration(plan_path)
+
+    # Fix casing to test partial-write failure when projects_changed=False vs revert error.
+    by_label['label-one']['action'] = 'unassigned'
+    by_label['label-one']['target'] = None
+    by_label['label-two']['action'] = 'unassigned'
+    by_label['label-two']['target'] = None
+    plan_path.write_text(json.dumps(data, indent=2), encoding='utf-8')
+
+    from book_library import usage_migration as um
+    real_atomic_bytes = um._atomic_bytes
+    touched_projects = []
+
+    def fail_usage_track_projects(path: Path, payload: bytes) -> None:
+        if path == lib.state / PROJECTS_STORE_FILENAME:
+            touched_projects.append(path)
+        if path == lib.state / USAGE_FILENAME:
+            raise OSError('Simulated usage write failure')
+        real_atomic_bytes(path, payload)
+
+    monkeypatch.setattr(um, '_atomic_bytes', fail_usage_track_projects)
+    with pytest.raises(OSError, match='Simulated usage write failure'):
+        lib.apply_usage_migration(plan_path, confirm=True)
+    monkeypatch.setattr(um, '_atomic_bytes', real_atomic_bytes)
+    assert touched_projects == []
+
+    # When projects_changed=True and reverting projects.json also fails, status records failed_revert_error.
+    by_label['label-one']['action'] = 'map'
+    by_label['label-one']['target'] = {
+        'parent_type': 'standalone',
+        'course_id': None,
+        'series_id': None,
+        'series_title': None,
+        'project_id': None,
+        'project_title': 'Brand New Project',
+        'project_date': None,
+    }
+    plan_path.write_text(json.dumps(data, indent=2), encoding='utf-8')
+    before_backups = set(p.name for p in (lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME).iterdir())
+
+    def fail_usage_and_revert(path: Path, payload: bytes) -> None:
+        if path in (lib.state / USAGE_FILENAME, lib.state / PROJECTS_STORE_FILENAME):
+            raise OSError('Simulated double failure')
+        real_atomic_bytes(path, payload)
+
+    monkeypatch.setattr(um, '_atomic_bytes', fail_usage_and_revert)
+    with pytest.raises(OSError, match='Simulated double failure'):
+        lib.apply_usage_migration(plan_path, confirm=True)
+    monkeypatch.setattr(um, '_atomic_bytes', real_atomic_bytes)
+
+    new_backups = [p for p in (lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME).iterdir() if p.name not in before_backups]
+    assert len(new_backups) == 1
+    manifest = json.loads((new_backups[0] / 'manifest.json').read_text(encoding='utf-8'))
+    assert manifest['status'] == 'failed_revert_error'

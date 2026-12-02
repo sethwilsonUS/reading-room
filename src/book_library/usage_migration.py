@@ -318,6 +318,7 @@ def _validate_rules(raw: Any) -> dict[str, Any]:
     if raw is None:
         return {
             'series_aliases': {},
+            'canonical_alias_titles': {},
             'standalone_labels': set(),
             'unassigned_labels': set(),
             'ignore_path_segments': set(),
@@ -329,6 +330,8 @@ def _validate_rules(raw: Any) -> dict[str, Any]:
         raise ValueError(f"Unknown migration rules field(s): {', '.join(unknown)}.")
 
     aliases: dict[str, str] = {}
+    canonical_alias_titles: dict[str, str] = {}
+    alias_titles_by_casefold: dict[str, str] = {}
     raw_aliases = raw.get('series_aliases', {})
     if not isinstance(raw_aliases, dict):
         raise ValueError("Migration rules 'series_aliases' must be a JSON object mapping stems to titles.")
@@ -339,7 +342,25 @@ def _validate_rules(raw: Any) -> dict[str, Any]:
         slug = _slugify(key)
         if not slug:
             raise ValueError(f'Series alias key {key!r} must contain letters or digits.')
+        prev_slug = aliases.get(slug)
+        if prev_slug is not None and prev_slug != cleaned_title:
+            raise ValueError(
+                f"Conflicting series_aliases titles for normalized key {slug!r}: {prev_slug!r} vs {cleaned_title!r}."
+            )
+        canon = _slugify(cleaned_title) or slug
+        prev_canon = canonical_alias_titles.get(canon)
+        if prev_canon is not None and prev_canon != cleaned_title:
+            raise ValueError(
+                f"Conflicting series_aliases titles for canonical series {canon!r}: {prev_canon!r} vs {cleaned_title!r}."
+            )
+        prev_cf = alias_titles_by_casefold.get(cleaned_title.casefold())
+        if prev_cf is not None and prev_cf != cleaned_title:
+            raise ValueError(
+                f"Conflicting capitalization in series_aliases: {prev_cf!r} vs {cleaned_title!r}."
+            )
         aliases[slug] = cleaned_title
+        canonical_alias_titles[canon] = cleaned_title
+        alias_titles_by_casefold[cleaned_title.casefold()] = cleaned_title
 
     def _string_set(field: str) -> set[str]:
         items = raw.get(field, [])
@@ -356,6 +377,7 @@ def _validate_rules(raw: Any) -> dict[str, Any]:
 
     return {
         'series_aliases': aliases,
+        'canonical_alias_titles': canonical_alias_titles,
         'standalone_labels': _string_set('standalone_labels'),
         'unassigned_labels': _string_set('unassigned_labels'),
         'ignore_path_segments': _string_set('ignore_path_segments'),
@@ -575,8 +597,8 @@ def _parse_path_label(label: str, *, extra_ignore: set[str]) -> dict[str, Any]:
     ancestors = filtered_parts[:-1]
     ignore = GENERIC_ROOT_SEGMENTS | extra_ignore
 
-    # Partition ancestors into specific folders vs transparent folders.
-    meaningful_ancestors = [a for a in ancestors if a.casefold() not in ignore]
+    # Partition ancestors into specific folders vs transparent folders, ignoring punctuation-only segments.
+    meaningful_ancestors = [a for a in ancestors if a.casefold() not in ignore and _slugify(a)]
     specific_ancestors = [a for a in meaningful_ancestors if a.casefold() not in TRANSPARENT_SUBDIRS]
 
     date_iso, before, after, invalid_date = _extract_date_from_text(leaf)
@@ -764,10 +786,13 @@ def _parse_single_label(label: str, *, rules: dict[str, Any]) -> dict[str, Any]:
 
 
 def _choose_series_title(stem: str, surface_forms: list[str], *, rules: dict[str, Any], existing_series_by_slug: dict[str, dict[str, Any]]) -> str:
-    if stem in rules['series_aliases']:
-        return rules['series_aliases'][stem]
     if stem in existing_series_by_slug:
         return existing_series_by_slug[stem]['title']
+    canonical_aliases = rules.get('canonical_alias_titles', {})
+    if stem in canonical_aliases:
+        return canonical_aliases[stem]
+    if stem in rules['series_aliases']:
+        return rules['series_aliases'][stem]
     # Prefer a surface form that carries intentional uppercase (e.g. "ARC" or "PaR" or "Harbor Journal").
     cased = Counter(
         _sanitize_for_title(form)[0]
@@ -917,7 +942,7 @@ def _build_proposed_mappings(
                     info['series_raw'] = info['ancestor_raw_by_slug'].get(anc_slug, info.get('series_raw'))
                     break
 
-    sorted_stems = sorted(established, key=lambda s: (-len(s), s))
+    matchable_stems = sorted(established | set(rules['series_aliases'].keys()), key=lambda s: (-len(s), s))
 
     def _series_target(stem: str) -> tuple[str | None, str]:
         title = _choose_series_title(
@@ -996,9 +1021,14 @@ def _build_proposed_mappings(
             confidence = 'needs_review'
         elif low_label in rules['standalone_labels']:
             title = _humanize_title(label)
-            target = _project_target(parent_type='standalone', series_id=None, series_title=None, project_title=title)
-            confidence = 'high'
-            match_rule = 'rule_standalone'
+            if title:
+                target = _project_target(parent_type='standalone', series_id=None, series_title=None, project_title=title)
+                confidence = 'high'
+                match_rule = 'rule_standalone'
+            else:
+                action = 'unassigned'
+                reason = 'Standalone label contained no usable letters or digits; assign manually or leave unassigned.'
+                confidence = 'needs_review'
         elif info['shape'] in ('colon_date', 'path_date'):
             stem = _canon_stem(info.get('series_stem'))
             date_iso = info['date']
@@ -1040,13 +1070,18 @@ def _build_proposed_mappings(
                 reason = 'Could not derive a clean sub-project title; assign manually or leave unassigned.'
                 confidence = 'needs_review'
         elif info['shape'] == 'dated_suffix':
-            stem = _canon_stem(info.get('series_stem'))
+            raw_stem = info.get('series_stem')
+            stem = _canon_stem(raw_stem)
             date_iso = info['date']
             matched_stem = stem if (stem and stem in established) else None
-            if matched_stem is None and stem:
-                prefix_hit = _match_prefix_stem(stem, sorted_stems)
+            if matched_stem is None and raw_stem:
+                prefix_hit = _match_prefix_stem(raw_stem, matchable_stems)
                 if prefix_hit is not None:
-                    matched_stem = prefix_hit[0]
+                    matched_stem = _canon_stem(prefix_hit[0])
+            if matched_stem is None and stem and stem != raw_stem:
+                prefix_hit = _match_prefix_stem(stem, matchable_stems)
+                if prefix_hit is not None:
+                    matched_stem = _canon_stem(prefix_hit[0])
             if matched_stem is not None:
                 series_id, series_title = _series_target(matched_stem)
                 project_title = f'{series_title} — {date_iso}'
@@ -1060,7 +1095,7 @@ def _build_proposed_mappings(
                 confidence = 'needs_review' if info.get('needs_review') else 'high'
             else:
                 base_title = _humanize_title(info.get('series_raw') or label)
-                project_title = f'{base_title} — {date_iso}'
+                project_title = f'{base_title} — {date_iso}' if base_title else date_iso
                 target = _project_target(
                     parent_type='standalone',
                     series_id=None,
@@ -1070,13 +1105,18 @@ def _build_proposed_mappings(
                 )
                 confidence = 'needs_review' if info.get('needs_review') else 'proposed'
         elif info['shape'] == 'dated_prefix':
-            stem = _canon_stem(info.get('candidate_stem'))
+            raw_stem = info.get('candidate_stem')
+            stem = _canon_stem(raw_stem)
             date_iso = info['date']
             matched_stem = stem if (stem and stem in established) else None
-            if matched_stem is None and stem:
-                prefix_hit = _match_prefix_stem(stem, sorted_stems)
+            if matched_stem is None and raw_stem:
+                prefix_hit = _match_prefix_stem(raw_stem, matchable_stems)
                 if prefix_hit is not None:
-                    matched_stem = prefix_hit[0]
+                    matched_stem = _canon_stem(prefix_hit[0])
+            if matched_stem is None and stem and stem != raw_stem:
+                prefix_hit = _match_prefix_stem(stem, matchable_stems)
+                if prefix_hit is not None:
+                    matched_stem = _canon_stem(prefix_hit[0])
             if matched_stem is not None:
                 series_id, series_title = _series_target(matched_stem)
                 project_title = f'{series_title} — {date_iso}'
@@ -1090,7 +1130,7 @@ def _build_proposed_mappings(
                 confidence = 'needs_review' if info.get('needs_review') else 'high'
             else:
                 suffix_title = _humanize_title(info['candidate_raw'])
-                project_title = f'{date_iso} — {suffix_title}'
+                project_title = f'{date_iso} — {suffix_title}' if suffix_title else date_iso
                 target = _project_target(
                     parent_type='standalone',
                     series_id=None,
@@ -1111,23 +1151,30 @@ def _build_proposed_mappings(
             confidence = 'needs_review'
         elif info['shape'] == 'path_leaf':
             leaf_title = _humanize_title(info['sub_raw'])
-            target = _project_target(
-                parent_type='standalone',
-                series_id=None,
-                series_title=None,
-                project_title=leaf_title,
-            )
-            confidence = 'needs_review'
+            if leaf_title:
+                target = _project_target(
+                    parent_type='standalone',
+                    series_id=None,
+                    series_title=None,
+                    project_title=leaf_title,
+                )
+                confidence = 'needs_review'
+            else:
+                action = 'unassigned'
+                reason = 'Path leaf contained no usable letters or digits; assign manually or leave unassigned.'
+                confidence = 'needs_review'
         elif info['shape'] == 'bare':
             raw_slug = info['raw_slug']
             canon_bare = _canon_stem(raw_slug) or raw_slug
-            matched = _match_prefix_stem(canon_bare, sorted_stems)
+            matched = _match_prefix_stem(raw_slug, matchable_stems)
             if matched is None and canon_bare != raw_slug:
-                matched = _match_prefix_stem(raw_slug, sorted_stems)
+                matched = _match_prefix_stem(canon_bare, matchable_stems)
             if matched is not None:
-                stem, remainder = matched
+                hit_stem, remainder = matched
+                stem = _canon_stem(hit_stem) or hit_stem
                 series_id, series_title = _series_target(stem)
-                if not remainder:
+                sub_title = _humanize_title(remainder) if remainder else ''
+                if not sub_title:
                     project_title = f'{series_title} (general)'
                     confidence = 'needs_review'
                     match_rule = 'bare_series'
@@ -1136,7 +1183,6 @@ def _build_proposed_mappings(
                         'as a general project in this series, merge into a dated project, or leave unassigned.'
                     )
                 else:
-                    sub_title = _humanize_title(remainder)
                     project_title = f'{series_title} — {sub_title}'
                     confidence = 'needs_review' if info.get('needs_review') else 'proposed'
                     match_rule = 'prefixed_series_variant'
@@ -1148,14 +1194,19 @@ def _build_proposed_mappings(
                 )
             else:
                 standalone_title = _humanize_title(info['raw_text'])
-                target = _project_target(
-                    parent_type='standalone',
-                    series_id=None,
-                    series_title=None,
-                    project_title=standalone_title,
-                )
-                confidence = 'needs_review' if info.get('needs_review') else 'proposed'
-                match_rule = 'standalone'
+                if standalone_title:
+                    target = _project_target(
+                        parent_type='standalone',
+                        series_id=None,
+                        series_title=None,
+                        project_title=standalone_title,
+                    )
+                    confidence = 'needs_review' if info.get('needs_review') else 'proposed'
+                    match_rule = 'standalone'
+                else:
+                    action = 'unassigned'
+                    reason = 'Label contained no usable letters or digits; assign manually or leave unassigned.'
+                    confidence = 'needs_review'
 
         # Note if a proposed new entity collides with an archived entity in projects.json.
         if target is not None:
@@ -1190,7 +1241,76 @@ def _build_proposed_mappings(
             'match_rule': match_rule,
             'review_note': ' '.join(notes).strip(),
         })
+
+    _canonicalize_proposed_titles(mappings, store)
     return mappings
+
+
+def _pick_canonical_title(counts: Counter[str]) -> str:
+    """Deterministically pick one preferred spelling among case-only variants."""
+    def _rank(title: str) -> tuple[int, int, int, str]:
+        tail = title.split(' — ', 1)[1] if ' — ' in title else title
+        has_letters = any(ch.isalpha() for ch in tail)
+        not_all_caps = 1 if (not has_letters or not tail.isupper()) else 0
+        standard_case = 1 if tail == _humanize_title(tail.lower()) else 0
+        return (-not_all_caps, -standard_case, -counts[title], title)
+
+    return sorted(counts, key=_rank)[0]
+
+
+def _canonicalize_proposed_titles(mappings: list[dict[str, Any]], store: dict[str, Any]) -> None:
+    """Unify case-only collisions across proposed new Series and Project titles."""
+    active_series_id_by_title: dict[str, str] = {
+        item['title'].casefold(): sid
+        for sid, item in store['series'].items()
+        if not item.get('archived')
+    }
+
+    # First unify any case-only collisions on proposed new Series titles.
+    series_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    series_counts: dict[str, Counter[str]] = defaultdict(Counter)
+    for entry in mappings:
+        if entry['action'] != 'map' or not entry['target']:
+            continue
+        target = entry['target']
+        if target['parent_type'] == 'series' and target['series_id'] is None and target['series_title']:
+            key = target['series_title'].casefold()
+            series_groups[key].append(entry)
+            series_counts[key][target['series_title']] += entry['event_count']
+
+    for key, group in series_groups.items():
+        if len(series_counts[key]) > 1:
+            winner = _pick_canonical_title(series_counts[key])
+            for entry in group:
+                entry['target']['series_title'] = winner
+
+    # Next unify case-only collisions on proposed new Project titles sharing the same parent.
+    project_groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    project_counts: dict[tuple[str, str, str], Counter[str]] = defaultdict(Counter)
+    for entry in mappings:
+        if entry['action'] != 'map' or not entry['target']:
+            continue
+        target = entry['target']
+        if target['project_id'] is not None or not target['project_title']:
+            continue
+        parent_type = target['parent_type'] or 'standalone'
+        if parent_type == 'course':
+            parent_identity = target['course_id'] or ''
+        elif parent_type == 'series':
+            s_title = target['series_title'] or ''
+            effective_sid = target['series_id'] or active_series_id_by_title.get(s_title.casefold())
+            parent_identity = effective_sid or ('new:' + s_title.casefold())
+        else:
+            parent_identity = ''
+        proj_key = (parent_type, parent_identity, target['project_title'].casefold())
+        project_groups[proj_key].append(entry)
+        project_counts[proj_key][target['project_title']] += entry['event_count']
+
+    for proj_key, group in project_groups.items():
+        if len(project_counts[proj_key]) > 1:
+            winner = _pick_canonical_title(project_counts[proj_key])
+            for entry in group:
+                entry['target']['project_title'] = winner
 
 
 def _summarize_mappings(mappings: list[dict[str, Any]]) -> dict[str, int]:
@@ -1382,20 +1502,65 @@ def _read_history_strict(lib) -> list[dict[str, Any]]:
 
 
 def _latest_active_apply_for_plan(history: list[dict[str, Any]], plan_sha256: str) -> dict[str, Any] | None:
-    """Return the latest apply receipt for `plan_sha256` if it has not been rolled back."""
-    active: dict[str, Any] | None = None
-    rolled_back_backups: set[str] = set()
-    for entry in reversed(history):
+    """Return the latest active apply receipt for `plan_sha256`, invalidating applies undone by any rollback."""
+    active_applies: list[dict[str, Any]] = []
+    for entry in history:
         action = entry.get('action')
-        if action == 'rollback' and isinstance(entry.get('backup_id'), str):
-            rolled_back_backups.add(entry['backup_id'])
-        elif action == 'apply' and entry.get('plan_sha256') == plan_sha256:
-            backup_id = entry.get('backup_id')
-            if isinstance(backup_id, str) and backup_id in rolled_back_backups:
-                return None
-            active = entry
-            break
-    return active
+        if action == 'apply':
+            active_applies.append(entry)
+        elif action == 'rollback':
+            target_backup = entry.get('backup_id')
+            idx = next(
+                (
+                    i
+                    for i in range(len(active_applies) - 1, -1, -1)
+                    if isinstance(target_backup, str) and active_applies[i].get('backup_id') == target_backup
+                ),
+                None,
+            )
+            if idx is not None:
+                # Restoring `target_backup` reverts state to before active_applies[idx],
+                # invalidating that apply and every later apply recorded prior to the rollback.
+                del active_applies[idx:]
+            else:
+                active_applies.clear()
+    for entry in reversed(active_applies):
+        if entry.get('plan_sha256') == plan_sha256:
+            return entry
+    return None
+
+
+def _active_already_applied_receipt(
+    history: list[dict[str, Any]],
+    plan_sha256: str,
+    parsed: Any,
+    store: dict[str, Any],
+    events: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Return the active apply receipt only when its projects remain intact and live events are not unmigrated."""
+    active_receipt = _latest_active_apply_for_plan(history, plan_sha256)
+    if active_receipt is None:
+        return None
+    receipt_projects = (
+        list(active_receipt.get('created_project_ids', []))
+        + list(active_receipt.get('reused_project_ids', []))
+    )
+    if any(pid not in store['projects'] for pid in receipt_projects):
+        return None
+    if isinstance(parsed, dict) and isinstance(parsed.get('source_snapshot'), dict):
+        snap = parsed['source_snapshot']
+        target_events = snap.get('target_events')
+        include_unassigned = snap.get('include_unassigned')
+        expected_fp = snap.get('unmigrated_events_sha256')
+        if (
+            _is_non_bool_int(target_events)
+            and target_events > 0
+            and isinstance(include_unassigned, bool)
+            and isinstance(expected_fp, str)
+            and _target_events_fingerprint(events, include_unassigned=include_unassigned) == expected_fp
+        ):
+            return None
+    return active_receipt
 
 
 def _file_digest_info(path: Path) -> dict[str, Any]:
@@ -1480,6 +1645,11 @@ def _validate_plan_document(
     validated_mappings: dict[str, dict[str, Any]] = {}
     new_series_casing: dict[str, str] = {}
     new_project_casing: dict[tuple[str, str, str], str] = {}
+    active_series_id_by_title: dict[str, str] = {
+        item['title'].casefold(): sid
+        for sid, item in store['series'].items()
+        if not item.get('archived')
+    }
 
     for idx, entry in enumerate(raw_mappings):
         if not isinstance(entry, dict):
@@ -1756,13 +1926,16 @@ def _validate_plan_document(
                         f'Mapping target for {normalized_label!r} with parent_type standalone cannot set course or series fields.'
                     )
 
-            parent_identity = (
-                resolved_course_id if resolved_parent_type == 'course'
-                else (resolved_series_id or ('new:' + (resolved_series_title or '').casefold()))
-                if resolved_parent_type == 'series'
-                else ''
-            )
-            proj_key = (resolved_parent_type, parent_identity or '', resolved_project_title.casefold())
+            if resolved_parent_type == 'course':
+                parent_identity = resolved_course_id or ''
+            elif resolved_parent_type == 'series':
+                effective_sid = resolved_series_id or active_series_id_by_title.get(
+                    (resolved_series_title or '').casefold()
+                )
+                parent_identity = effective_sid or ('new:' + (resolved_series_title or '').casefold())
+            else:
+                parent_identity = ''
+            proj_key = (resolved_parent_type, parent_identity, resolved_project_title.casefold())
             prev_proj = new_project_casing.get(proj_key)
             if prev_proj is not None and prev_proj != resolved_project_title:
                 raise ValueError(
@@ -2031,24 +2204,18 @@ def validate_usage_migration(lib, plan: str | Path) -> dict[str, Any]:
     events, _ = _read_usage_events_strict(lib)
     store = load_store(lib)
     history = _read_history_strict(lib)
-    active_receipt = _latest_active_apply_for_plan(history, plan_sha256)
+    active_receipt = _active_already_applied_receipt(history, plan_sha256, parsed, store, events)
     if active_receipt is not None:
-        receipt_projects = (
-            list(active_receipt.get('created_project_ids', []))
-            + list(active_receipt.get('reused_project_ids', []))
-        )
-        missing_projects = [pid for pid in receipt_projects if pid not in store['projects']]
-        if not missing_projects:
-            remaining = sum(1 for ev in events if _classify_event(ev) == 'unmigrated')
-            return {
-                'valid': True,
-                'already_applied': True,
-                'migration_id': active_receipt.get('migration_id'),
-                'plan_path': str(plan_path),
-                'plan_sha256': plan_sha256,
-                'remaining_unmigrated_events': remaining,
-                'receipt': active_receipt,
-            }
+        remaining = sum(1 for ev in events if _classify_event(ev) == 'unmigrated')
+        return {
+            'valid': True,
+            'already_applied': True,
+            'migration_id': active_receipt.get('migration_id'),
+            'plan_path': str(plan_path),
+            'plan_sha256': plan_sha256,
+            'remaining_unmigrated_events': remaining,
+            'receipt': active_receipt,
+        }
 
     validated = _validate_plan_document(parsed, store=store, events=events)
     mapped = [m for m in validated['mappings'].values() if m['action'] == 'map']
@@ -2099,26 +2266,20 @@ def apply_usage_migration(
         history = _read_history_strict(lib)
 
         # Layer 1 idempotency: exact replay of an already-applied confirmed plan (not rolled back).
-        active_receipt = _latest_active_apply_for_plan(history, plan_sha256)
+        active_receipt = _active_already_applied_receipt(history, plan_sha256, parsed, store, events)
         if active_receipt is not None:
-            receipt_projects = (
-                list(active_receipt.get('created_project_ids', []))
-                + list(active_receipt.get('reused_project_ids', []))
-            )
-            missing_projects = [pid for pid in receipt_projects if pid not in store['projects']]
-            if not missing_projects:
-                remaining = sum(1 for ev in events if _classify_event(ev) == 'unmigrated')
-                return {
-                    'applied': False,
-                    'already_applied': True,
-                    'no_op': True,
-                    'migration_id': active_receipt.get('migration_id'),
-                    'plan_path': str(plan_path),
-                    'plan_sha256': plan_sha256,
-                    'backup_id': active_receipt.get('backup_id'),
-                    'remaining_unmigrated_events': remaining,
-                    'receipt': active_receipt,
-                }
+            remaining = sum(1 for ev in events if _classify_event(ev) == 'unmigrated')
+            return {
+                'applied': False,
+                'already_applied': True,
+                'no_op': True,
+                'migration_id': active_receipt.get('migration_id'),
+                'plan_path': str(plan_path),
+                'plan_sha256': plan_sha256,
+                'backup_id': active_receipt.get('backup_id'),
+                'remaining_unmigrated_events': remaining,
+                'receipt': active_receipt,
+            }
 
         validated = _validate_plan_document(parsed, store=store, events=events)
         include_unassigned = validated['include_unassigned']
@@ -2339,15 +2500,21 @@ def apply_usage_migration(
                 atomic_json(projects_path, new_store)
             _atomic_bytes(usage_path, usage_payload)
         except Exception:
-            # Best-effort immediate rollback of projects.json if usage.jsonl write failed.
+            # Best-effort immediate rollback of projects.json only if this apply modified it.
+            revert_ok = True
+            if projects_changed:
+                try:
+                    if projects_before_bytes is not None:
+                        _atomic_bytes(projects_path, projects_before_bytes)
+                    elif projects_path.exists():
+                        projects_path.unlink()
+                except Exception:
+                    revert_ok = False
             try:
-                if projects_before_bytes is not None:
-                    _atomic_bytes(projects_path, projects_before_bytes)
-                elif projects_path.exists():
-                    projects_path.unlink()
-            finally:
-                manifest['status'] = 'failed_reverted'
+                manifest['status'] = 'failed_reverted' if revert_ok else 'failed_revert_error'
                 atomic_json(backup_dir / 'manifest.json', manifest)
+            except Exception:
+                pass
             raise
 
         files_after = {
