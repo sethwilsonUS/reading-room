@@ -252,3 +252,103 @@ def test_direct_browser_loads_of_project_routes_serve_spa_shell(tmp_path):
             assert '<div id="root"></div>' in response.text
             assert '__READING_ROOM_NONCE__' not in response.text
             assert "'nonce-" in response.headers['content-security-policy']
+
+
+@pytest.mark.parametrize('bad_payload', [
+    '[]',
+    json.dumps({
+        'schema_version': 1,
+        'courses': {'course_bad': {'id': 'course_bad', 'term': 'Fall 2026', 'title': 'Broken', 'reading_list': 'bad'}},
+        'series': {},
+        'projects': {},
+    }),
+])
+def test_malformed_projects_store_keeps_reading_selection_and_search_available(project_client, bad_payload):
+    client, lib, _, unit_id, hit = project_client
+    unit_data = lib.read_unit(unit_id)
+    block = next(b for b in unit_data['blocks'] if b['kind'] == 'paragraph')
+    sel = lib.create_selection(unit_id, [{'block_id': block['id'], 'start': 0, 'end': min(12, len(block['text']))}])
+
+    (lib.state / 'projects.json').write_text(bad_payload, encoding='utf-8')
+
+    # Exact search and reading/selection pages still render with explicit project-choices errors.
+    search_resp = client.get('/api/search', params={'q': 'goldfinch'})
+    assert search_resp.status_code == 200
+    assert search_resp.json()['direct']
+
+    read_data = page_data(client.get(f"/api/ui/read/{hit['id']}"), 'read')
+    assert read_data['reading']['passage']['id'] == hit['id']
+    assert read_data['projects'] == []
+    assert 'could not be loaded' in read_data['projects_error'].lower()
+
+    unit_page_data = page_data(client.get(f'/api/ui/units/{unit_id}'), 'unit')
+    assert unit_page_data['reading']['unit']['id'] == unit_id
+    assert unit_page_data['projects'] == []
+    assert 'could not be loaded' in unit_page_data['projects_error'].lower()
+
+    for action_mode in ('cite', 'record'):
+        sel_data = page_data(client.get(f"/api/ui/selections/{sel['id']}?action={action_mode}"), 'selection')
+        assert sel_data['selection']['id'] == sel['id']
+        assert sel_data['projects'] == []
+        assert 'could not be loaded' in sel_data['projects_error'].lower()
+
+    # Unlinked usage writes still succeed; linked writes and project management stay strict.
+    unlinked_passage = action(client, '/usage', {
+        'passage_id': hit['id'],
+        'purpose': 'research',
+        'kind': 'inspected',
+        'notes': 'Unlinked note while store is damaged.',
+    })
+    assert unlinked_passage.status_code == 200
+    assert unlinked_passage.json()['redirect'].startswith(f"/read/{hit['id']}?saved=true")
+
+    unlinked_unit = action(client, '/usage/target', {
+        'scope': 'unit',
+        'target_id': unit_id,
+        'purpose': 'research',
+        'kind': 'inspected',
+        'notes': 'Unlinked unit note.',
+    })
+    assert unlinked_unit.status_code == 200
+    assert unlinked_unit.json()['redirect'].startswith(f'/units/{unit_id}?saved=true')
+
+    linked_passage = action(client, '/usage', {
+        'passage_id': hit['id'],
+        'purpose': 'research',
+        'kind': 'used',
+        'project_id': 'project_1',
+        'notes': 'Should fail strictly.',
+    })
+    assert linked_passage.status_code == 400
+
+    linked_unit = action(client, '/usage/target', {
+        'scope': 'unit',
+        'target_id': unit_id,
+        'purpose': 'research',
+        'kind': 'used',
+        'project_id': 'project_1',
+        'notes': 'Should fail strictly.',
+    })
+    assert linked_unit.status_code == 400
+
+    assert client.get('/api/ui/projects').status_code == 400
+
+
+def test_unrelated_list_projects_errors_propagate_on_reading_routes(tmp_path, monkeypatch):
+    lib, _, units = unit_book(tmp_path)
+    unit_id = next(u['id'] for u in units if u['title'] == 'Chapter 1')
+    hit = lib.search('goldfinch', engine='exact')['direct'][0]
+    unit_data = lib.read_unit(unit_id)
+    block = next(b for b in unit_data['blocks'] if b['kind'] == 'paragraph')
+    sel = lib.create_selection(unit_id, [{'block_id': block['id'], 'start': 0, 'end': min(12, len(block['text']))}])
+
+    def explode(*args, **kwargs):
+        raise RuntimeError('unexpected internal failure')
+
+    monkeypatch.setattr(lib, 'list_projects', explode)
+
+    # Use raise_server_exceptions=False to assert unrelated errors still produce 500.
+    with TestClient(create_app(lib, enable_intake_worker=False), base_url=ORIGIN, raise_server_exceptions=False) as err_client:
+        assert err_client.get(f"/api/ui/read/{hit['id']}").status_code == 500
+        assert err_client.get(f'/api/ui/units/{unit_id}').status_code == 500
+        assert err_client.get(f"/api/ui/selections/{sel['id']}?action=record").status_code == 500

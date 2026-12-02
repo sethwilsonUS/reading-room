@@ -219,19 +219,40 @@ function LocalForm({
   );
 }
 
+function projectOptionLabel(project: DataRecord): string {
+  const parentType = text(project.parent_type);
+  const parentTitle = text(project.parent_title);
+  const parentTerm = text(project.parent_term);
+  const context =
+    parentType === 'course'
+      ? `Course: ${parentTitle}${parentTerm ? ` (${parentTerm})` : ''}`
+      : parentType === 'series'
+        ? `Series: ${parentTitle}`
+        : 'Standalone project';
+  return `${text(project.title)} — ${context}`;
+}
+
 function ResearchForm({
   scope,
   target,
   projects,
+  projectsError,
   saved,
 }: {
   scope: 'passage' | 'unit' | 'selection';
   target: string;
   projects: DataRecord[];
+  projectsError?: string;
   saved?: boolean;
 }) {
   const [saveTick, setSaveTick] = useState(0);
   const [announcedSaved, setAnnouncedSaved] = useState(false);
+  const [selectedProjectId, setSelectedProjectId] = useState('');
+  const [selectedProjectLabel, setSelectedProjectLabel] = useState('');
+  useEffect(() => {
+    setSelectedProjectId('');
+    setSelectedProjectLabel('');
+  }, [scope, target]);
   useEffect(() => {
     if (saved !== true && saveTick === 0) {
       setAnnouncedSaved(false);
@@ -241,6 +262,9 @@ function ResearchForm({
     const frame = requestAnimationFrame(() => setAnnouncedSaved(true));
     return () => cancelAnimationFrame(frame);
   }, [saved, saveTick]);
+  const hasProjectsError = Boolean(projectsError);
+  const selectedInList =
+    Boolean(selectedProjectId) && projects.some((p) => text(p.id) === selectedProjectId);
   return (
     <section className="research-record" id="research-record" aria-labelledby="record-heading">
       <h2 id="record-heading">Keep a research note</h2>
@@ -286,29 +310,48 @@ function ResearchForm({
             <select
               id="project-id"
               name="project_id"
-              defaultValue=""
-              aria-describedby="project-id-help"
+              value={selectedProjectId}
+              onChange={(event) => {
+                const nextId = event.currentTarget.value;
+                setSelectedProjectId(nextId);
+                const matched = projects.find((project) => text(project.id) === nextId);
+                setSelectedProjectLabel(
+                  matched ? projectOptionLabel(matched) : nextId ? selectedProjectLabel : '',
+                );
+              }}
+              aria-describedby={
+                hasProjectsError ? 'project-id-error project-id-help' : 'project-id-help'
+              }
             >
               <option value="">No project selected</option>
-              {projects.map((project) => {
-                const parentType = text(project.parent_type);
-                const parentTitle = text(project.parent_title);
-                const parentTerm = text(project.parent_term);
-                const context =
-                  parentType === 'course'
-                    ? `Course: ${parentTitle}${parentTerm ? ` (${parentTerm})` : ''}`
-                    : parentType === 'series'
-                      ? `Series: ${parentTitle}`
-                      : 'Standalone project';
-                return (
-                  <option key={text(project.id)} value={text(project.id)}>
-                    {text(project.title)} — {context}
-                  </option>
-                );
-              })}
+              {selectedProjectId && !selectedInList && (
+                <option value={selectedProjectId}>
+                  {selectedProjectLabel || selectedProjectId}
+                  {hasProjectsError
+                    ? ' (selection preserved — project choices unavailable)'
+                    : ' (previously selected)'}
+                </option>
+              )}
+              {projects.map((project) => (
+                <option key={text(project.id)} value={text(project.id)}>
+                  {projectOptionLabel(project)}
+                </option>
+              ))}
             </select>
+            {hasProjectsError && (
+              <p id="project-id-error" className="notice error" role="alert">
+                {projectsError}
+              </p>
+            )}
             <p id="project-id-help" className="hint">
-              {projects.length > 0 ? (
+              {hasProjectsError ? (
+                <>
+                  Project choices are currently unavailable. Leave this set to “No project selected”
+                  to save an unlinked research note, or inspect{' '}
+                  <Link to="/projects">Courses &amp; projects</Link> before linking a note to a
+                  Project.
+                </>
+              ) : projects.length > 0 ? (
                 <>
                   Link this note to a Project identity.{' '}
                   <Link to="/projects">Manage courses, series, and projects</Link>.
@@ -847,6 +890,7 @@ function PassageContent({ data }: { data: DataRecord }) {
         scope="passage"
         target={text(passage.id)}
         projects={array(data.projects).map(record)}
+        projectsError={text(data.projects_error)}
         saved={data.saved === true}
       />
     </>
@@ -1098,6 +1142,7 @@ function UnitContent({ data }: { data: DataRecord }) {
         scope="unit"
         target={text(unit.id)}
         projects={array(data.projects).map(record)}
+        projectsError={text(data.projects_error)}
         saved={data.saved === true}
       />
     </>
@@ -1149,6 +1194,7 @@ export function SelectionPage() {
                 scope="selection"
                 target={text(selection.id)}
                 projects={array(data.projects).map(record)}
+                projectsError={text(data.projects_error)}
                 saved={data.saved === true}
               />
             ) : (

@@ -518,6 +518,7 @@ describe('Courses, Series, and Projects pages', () => {
             parent_term: 'Spring 2027',
           },
         ],
+        projects_error: '',
       },
     };
     renderPage(<PassagePage />, passagePage, '/read/p1');
@@ -557,6 +558,7 @@ describe('Courses, Series, and Projects pages', () => {
         context: 3,
         saved: true,
         projects: [],
+        projects_error: '',
       },
     };
     let resolvePost!: (response: Response) => void;
@@ -663,5 +665,104 @@ describe('Courses, Series, and Projects pages', () => {
     );
     expect(screen.getByText('Legacy project label (unmigrated)')).toBeInTheDocument();
     expect(screen.getByText('legacy-series:2026-10-01')).toBeInTheDocument();
+  });
+
+  it('shows an explicit project-choices error without pretending choices are empty and preserves a selected Project on submit', async () => {
+    const baseReading = {
+      passage: {
+        id: 'p1',
+        work_id: 'w1',
+        title: 'Book',
+        attribution: 'Author',
+        location: 'Ch 1',
+      },
+      blocks: [
+        {
+          id: 'b1',
+          kind: 'paragraph',
+          text: 'Source sentence.',
+          selected: true,
+          location: null,
+          attribution: null,
+        },
+      ],
+    };
+    const healthyPage: UiPage = {
+      page: 'read',
+      title: 'Book',
+      nav: 'books',
+      data: {
+        reading: baseReading,
+        context: 3,
+        saved: false,
+        projects: [
+          {
+            id: 'project_1',
+            title: 'Midterm Paper',
+            parent_type: 'course',
+            parent_id: 'course_1',
+            parent_title: 'Ethics',
+            parent_term: 'Spring 2027',
+          },
+        ],
+        projects_error: '',
+      },
+    };
+    const errorMessage =
+      'Project choices could not be loaded from the private projects store. You can still read this source and save an unlinked research note, or check Courses & projects before linking this note to a Project.';
+    const degradedPage: UiPage = {
+      page: 'read',
+      title: 'Book',
+      nav: 'books',
+      data: {
+        reading: baseReading,
+        context: 3,
+        saved: false,
+        projects: [],
+        projects_error: errorMessage,
+      },
+    };
+    const submittedBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === '/api/ui/bootstrap') return Response.json({ csrf: 'test-token' });
+        if (init?.method === 'POST') {
+          submittedBodies.push(JSON.parse(String(init.body)));
+          return Response.json({ error: 'Private projects store is invalid.' }, { status: 400 });
+        }
+        return Response.json(degradedPage);
+      }),
+    );
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { staleTime: Infinity, retry: false },
+        mutations: { retry: false },
+      },
+    });
+    client.setQueryData(pageKey('/read/p1'), healthyPage);
+    const router = createMemoryRouter([{ path: '*', element: <PassagePage /> }], {
+      initialEntries: ['/read/p1'],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    const select = (await screen.findByLabelText(/Project/i)) as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: 'project_1' } });
+    expect(select.value).toBe('project_1');
+
+    // Simulate a refetch after projects.json becomes malformed.
+    client.setQueryData(pageKey('/read/p1'), degradedPage);
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(errorMessage));
+    expect(screen.queryByText(/No active projects yet/i)).not.toBeInTheDocument();
+    expect(select.value).toBe('project_1');
+
+    // Submitting must preserve the selected project_id instead of silently dropping it.
+    fireEvent.click(screen.getByRole('button', { name: 'Save research note' }));
+    await waitFor(() => expect(submittedBodies).toHaveLength(1));
+    expect((submittedBodies[0].fields as Record<string, unknown>).project_id).toBe('project_1');
   });
 });

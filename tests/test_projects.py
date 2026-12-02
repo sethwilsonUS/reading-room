@@ -388,3 +388,101 @@ def test_private_records_survive_rebuild_compaction_and_backup_restore(tmp_path)
     assert restored.series(series['id'])['title'] == 'Study Circle'
     assert restored.project(project['id'])['parent_id'] == course['id']
     assert restored.usage(project_id=project['id'])[0]['project_summary']['title'] == 'Seminar Paper'
+
+
+def test_malformed_projects_store_does_not_block_exact_search_or_unlinked_usage(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    path = docx(root / 'Fixture' / 'Searchable.docx', [('Heading1', 'Chapter 1'), 'Lantern light across the harbor water.'])
+    lib = seed(root, [{'title': 'Harbor Text', 'author': 'R. Writer', 'paths': [path]}])
+
+    project = lib.create_project(title='Active Study')
+    hit = lib.search('lantern light', engine='exact')['direct'][0]
+    linked = lib.record_usage({
+        'id': 'use_linked_ok',
+        'kind': 'used',
+        'passage_id': hit['id'],
+        'work_id': hit['work_id'],
+        'project_id': project['id'],
+        'evidence': 'Recorded while store was valid.',
+    })
+    legacy = lib.record_usage({
+        'id': 'use_legacy_ok',
+        'kind': 'inspected',
+        'passage_id': hit['id'],
+        'work_id': hit['work_id'],
+        'destination': 'Legacy seminar note',
+        'evidence': 'Recorded without project_id.',
+    })
+
+    # Corrupt projects.json with an invalid course reading_list.
+    (lib.state / 'projects.json').write_text(
+        json.dumps({
+            'schema_version': 1,
+            'courses': {'course_bad': {'id': 'course_bad', 'term': 'Fall 2026', 'title': 'Broken', 'reading_list': 'not-a-list'}},
+            'series': {},
+            'projects': {},
+        }),
+        encoding='utf-8',
+    )
+
+    # Exact search still succeeds even though usage.jsonl has a linked row and projects.json is malformed.
+    result = lib.search('lantern light', engine='exact')
+    assert len(result['direct']) == 1
+
+    # usage() preserves stored project_id without fabricating a missing summary.
+    events = {e['id']: e for e in lib.usage(limit=50)}
+    assert events[linked['id']]['project_id'] == project['id']
+    assert 'project_summary' not in events[linked['id']]
+    assert events[legacy['id']]['legacy_project_label'] == 'Legacy seminar note'
+
+    # Unlinked appends and duplicate acknowledgements (both legacy and linked) succeed.
+    unlinked_new = lib.record_usage({
+        'kind': 'selected',
+        'passage_id': hit['id'],
+        'work_id': hit['work_id'],
+        'destination': 'Fresh legacy import label',
+        'evidence': 'Recorded while projects store is malformed.',
+    })
+    assert 'project_id' not in unlinked_new
+    assert unlinked_new['legacy_project_label'] == 'Fresh legacy import label'
+
+    dup_legacy = lib.record_usage({'id': legacy['id'], 'kind': 'inspected', 'evidence': 'Replay legacy.'})
+    assert dup_legacy['duplicate'] is True
+    assert dup_legacy['legacy_project_label'] == 'Legacy seminar note'
+
+    dup_linked = lib.record_usage({'id': linked['id'], 'kind': 'used', 'project_id': project['id'], 'evidence': 'Replay linked.'})
+    assert dup_linked['duplicate'] is True
+    assert dup_linked['project_id'] == project['id']
+    assert 'project_summary' not in dup_linked
+
+    # New linked writes and project management remain strictly validated.
+    with pytest.raises(ValueError, match='reading_list'):
+        lib.record_usage({
+            'kind': 'used',
+            'passage_id': hit['id'],
+            'work_id': hit['work_id'],
+            'project_id': project['id'],
+            'evidence': 'Should fail strictly.',
+        })
+    with pytest.raises(ValueError, match='reading_list'):
+        lib.list_projects()
+
+    # Empty or legacy-only usage logs must not even attempt to load projects.json.
+    import book_library.projects as projects_mod
+    (lib.state / 'usage.jsonl').write_text(
+        json.dumps({'id': 'use_only_legacy', 'kind': 'inspected', 'destination': 'Old note', 'evidence': 'Legacy only.'}) + '\n',
+        encoding='utf-8',
+    )
+    called = False
+
+    def fail_if_called(_lib):
+        nonlocal called
+        called = True
+        raise AssertionError('load_store should not be called when no row has project_id')
+
+    monkeypatch.setattr(projects_mod, 'load_store', fail_if_called)
+    assert lib.usage(limit=50)[0]['legacy_project_label'] == 'Old note'
+    assert lib.search('lantern light', engine='exact')['direct']
+    assert lib.record_usage({'id': 'use_only_legacy', 'kind': 'inspected', 'evidence': 'Dup.'})['duplicate'] is True
+    assert lib.record_usage({'kind': 'inspected', 'destination': 'Another legacy', 'evidence': 'No project.'})['legacy_project_label'] == 'Another legacy'
+    assert called is False

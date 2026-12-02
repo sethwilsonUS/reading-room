@@ -2974,6 +2974,11 @@ export interface components {
             projects?: {
                 [key: string]: components["schemas"]["JsonValue"];
             }[];
+            /**
+             * Projects Error
+             * @default
+             */
+            projects_error: string;
         } & {
             [key: string]: components["schemas"]["JsonValue"];
         };
@@ -3205,6 +3210,11 @@ export interface components {
             projects?: {
                 [key: string]: components["schemas"]["JsonValue"];
             }[];
+            /**
+             * Projects Error
+             * @default
+             */
+            projects_error: string;
         } & {
             [key: string]: components["schemas"]["JsonValue"];
         };
@@ -3481,6 +3491,11 @@ export interface components {
             projects?: {
                 [key: string]: components["schemas"]["JsonValue"];
             }[];
+            /**
+             * Projects Error
+             * @default
+             */
+            projects_error: string;
         } & {
             [key: string]: components["schemas"]["JsonValue"];
         };

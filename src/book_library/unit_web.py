@@ -7,6 +7,8 @@ from urllib.parse import quote, urlencode
 from fastapi import HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
 
+from .project_web import optional_project_choices
+
 
 def register_unit_routes(app, library, page, form, call, identifier, reading_tables):
     def clean(value, maximum=4000):
@@ -38,8 +40,8 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
     async def unit_page(request: Request, unit_id: str, anchor: str = Query('', max_length=160), cursor: int = Query(0, ge=0), selection: str = Query('', max_length=160), match: str = Query('', max_length=160), start: int = Query(0, ge=0), end: int | None = Query(None, ge=0), saved: bool = False):
         match_range = {'passage_id': identifier(match), 'start': start, 'end': end} if match else None
         reading = await get_reading(unit_id, anchor or None, cursor, selection or None, match_range)
-        projects = await call('list_projects') if hasattr(library, 'list_projects') else []
-        return page(request, 'unit.html', title=reading['unit']['title'], nav='books', reading=reading, saved=saved, projects=projects)
+        projects, projects_error = await optional_project_choices(library, call)
+        return page(request, 'unit.html', title=reading['unit']['title'], nav='books', reading=reading, saved=saved, projects=projects, projects_error=projects_error)
 
     @app.get('/api/contents/{work_id}')
     async def api_contents(work_id: str, offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500)):
@@ -84,8 +86,8 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
         if action not in ('cite', 'record'):
             raise HTTPException(400, 'Choose citation or research use for this selection.')
         selection = await call('selection', identifier(selection_id))
-        projects = await call('list_projects') if hasattr(library, 'list_projects') else []
-        return page(request, 'selection.html', title='Review selected text', nav='books', selection=selection, action=action, saved=saved, projects=projects)
+        projects, projects_error = await optional_project_choices(library, call)
+        return page(request, 'selection.html', title='Review selected text', nav='books', selection=selection, action=action, saved=saved, projects=projects, projects_error=projects_error)
 
     async def citation_page(request, scope, target_id, locator=None):
         citation = await call('cite_unit' if scope == 'unit' else 'cite_selection', identifier(target_id), locator=locator)

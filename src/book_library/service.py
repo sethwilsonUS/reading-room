@@ -1417,7 +1417,12 @@ class Library:
         if project_id is not None:
             events = [e for e in events if e.get('project_id') == project_id]
         bounded = events[:max(1, min(int(limit), 1000))]
-        store = load_store(self)
+        store = None
+        if any(isinstance(event.get('project_id'), str) and event.get('project_id') for event in bounded):
+            try:
+                store = load_store(self)
+            except (ValueError, OSError):
+                store = None
         return [enrich_usage_event(store, event) for event in bounded]
 
     def record_usage(self, data):
@@ -1435,11 +1440,18 @@ class Library:
             payload = {**payload, 'target_scope': 'passage', 'target_id': payload['passage_id']}
         rec = {**payload, 'id': payload.get('id') or uid('use'), 'created_at': payload.get('created_at') or now()}
         with writer(self.state):
-            store = load_store(self)
             existing = next((e for e in jsonl(self.state / 'usage.jsonl') if e.get('id') == rec['id']), None)
             if existing is not None:
+                store = None
+                if isinstance(existing.get('project_id'), str) and existing.get('project_id'):
+                    try:
+                        store = load_store(self)
+                    except (ValueError, OSError):
+                        store = None
                 return {'duplicate': True, **enrich_usage_event(store, existing)}
+            store = None
             if 'project_id' in rec:
+                store = load_store(self)
                 validate_usage_project(store, rec['project_id'])
             append_jsonl(self.state / 'usage.jsonl', rec)
             return enrich_usage_event(store, rec)

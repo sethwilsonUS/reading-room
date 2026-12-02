@@ -328,8 +328,9 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
             raise HTTPException(404, "That passage is not in the current library.")
         if callable(getattr(library, "_ensure_http_ai_permission", None)):
             reading = library._ensure_http_ai_permission(reading)
-        projects = await call("list_projects") if hasattr(library, "list_projects") else []
-        return page(request, "read.html", title=reading["passage"].get("title", "Read a passage"), nav="books", reading=_reading_tables(reading), context=context, saved=saved, projects=projects)
+        from .project_web import optional_project_choices
+        projects, projects_error = await optional_project_choices(library, call)
+        return page(request, "read.html", title=reading["passage"].get("title", "Read a passage"), nav="books", reading=_reading_tables(reading), context=context, saved=saved, projects=projects, projects_error=projects_error)
 
     @app.get("/illustration/{file_id}", response_class=HTMLResponse)
     async def illustration_page(request: Request, file_id: str, member: str = Query(..., max_length=2048)) -> HTMLResponse:

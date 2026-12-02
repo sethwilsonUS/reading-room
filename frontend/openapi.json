@@ -31013,6 +31013,11 @@
             },
             "title": "Projects",
             "type": "array"
+          },
+          "projects_error": {
+            "default": "",
+            "title": "Projects Error",
+            "type": "string"
           }
         },
         "required": [
@@ -31503,6 +31508,11 @@
             },
             "title": "Projects",
             "type": "array"
+          },
+          "projects_error": {
+            "default": "",
+            "title": "Projects Error",
+            "type": "string"
           }
         },
         "required": [
@@ -32088,6 +32098,11 @@
             },
             "title": "Projects",
             "type": "array"
+          },
+          "projects_error": {
+            "default": "",
+            "title": "Projects Error",
+            "type": "string"
           }
         },
         "required": [

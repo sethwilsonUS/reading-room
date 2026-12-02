@@ -18,6 +18,23 @@ from .projects import (
 )
 
 
+PROJECTS_UNAVAILABLE_MESSAGE = (
+    'Project choices could not be loaded from the private projects store. '
+    'You can still read this source and save an unlinked research note, '
+    'or check Courses & projects before linking this note to a Project.'
+)
+
+
+async def optional_project_choices(library, call) -> tuple[list[dict[str, Any]], str]:
+    """Load optional Project selector choices without blocking reading views."""
+    if not hasattr(library, 'list_projects'):
+        return [], ''
+    try:
+        return await call('list_projects'), ''
+    except (ValueError, OSError):
+        return [], PROJECTS_UNAVAILABLE_MESSAGE
+
+
 def register_project_routes(app, library, page, form, call, identifier):
     def clean(value: str, maximum: int = 4000) -> str:
         if len(value) > maximum:

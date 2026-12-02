@@ -127,12 +127,14 @@ class ReadData(Record):
     context: int
     saved: bool
     projects: list[dict[str, JsonValue]] = Field(default_factory=list)
+    projects_error: str = ""
 
 
 class UnitData(Record):
     reading: Reading
     saved: bool
     projects: list[dict[str, JsonValue]] = Field(default_factory=list)
+    projects_error: str = ""
 
 
 class SelectionData(Record):
@@ -140,6 +142,7 @@ class SelectionData(Record):
     action: Literal["cite", "record"]
     saved: bool
     projects: list[dict[str, JsonValue]] = Field(default_factory=list)
+    projects_error: str = ""
 
 
 class CitationData(Record):
