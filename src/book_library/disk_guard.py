@@ -46,6 +46,7 @@ class InsufficientDiskSpace(RuntimeError):
         estimated_peak_bytes: int,
         shortfall_bytes: int,
         details: dict,
+        reassurance: str | None = None,
     ):
         super().__init__(message)
         self.build = build
@@ -55,6 +56,7 @@ class InsufficientDiskSpace(RuntimeError):
         self.estimated_peak_bytes = estimated_peak_bytes
         self.shortfall_bytes = shortfall_bytes
         self.details = details
+        self.reassurance = reassurance
 
 
 def format_bytes(num_bytes: int | None) -> str:
@@ -1309,12 +1311,14 @@ def _build_label(build: str) -> str:
 def reword_refusal(
     exc: InsufficientDiskSpace,
     *,
-    reassurance: str,
+    reassurance: str | None = None,
     prefix: str | None = None,
     **extra_details,
 ) -> InsufficientDiskSpace:
     """Return an InsufficientDiskSpace preserving all numbers with stage-accurate wording."""
     lead = prefix or f'Not enough free disk space to start the {_build_label(exc.build)}.'
+    closing = exc.reassurance if reassurance is None else reassurance
+    tail = f' {closing}' if closing else ''
     message = (
         f'{lead} '
         f'Estimated peak space needed: {format_bytes(exc.estimated_peak_bytes)}. '
@@ -1322,8 +1326,8 @@ def reword_refusal(
         f'{format_bytes(exc.available_for_build_bytes)} available after the '
         f'{format_bytes(exc.safety_margin_bytes)} safety margin. '
         f'Free at least {format_bytes(exc.shortfall_bytes)} '
-        '(or run library storage compact) and try again. '
-        f'{reassurance}'
+        '(or run library storage compact) and try again.'
+        f'{tail}'
     )
     return InsufficientDiskSpace(
         message,
@@ -1334,6 +1338,7 @@ def reword_refusal(
         estimated_peak_bytes=exc.estimated_peak_bytes,
         shortfall_bytes=exc.shortfall_bytes,
         details={**exc.details, **extra_details},
+        reassurance=closing,
     )
 
 
@@ -1413,6 +1418,7 @@ def check_build_space(
             estimated_peak_bytes=peak,
             shortfall_bytes=shortfall,
             details=details,
+            reassurance=reassurance,
         )
     return details
 

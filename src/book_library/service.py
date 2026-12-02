@@ -250,27 +250,35 @@ class Library:
                 result['semantic']=build_index(self)
             except InsufficientDiskSpace as exc:
                 if result.get('changed'):
-                    from .disk_guard import format_bytes
-                    msg=(
+                    from .disk_guard import reword_refusal
+                    base_prefix=(
                         'Text search indexing finished and its exact index remains available, '
-                        'but there is not enough free disk space to start the semantic index build. '
-                        f'Estimated peak space needed: {format_bytes(exc.estimated_peak_bytes)}. '
-                        f'Current free space: {format_bytes(exc.free_bytes)}, leaving '
-                        f'{format_bytes(exc.available_for_build_bytes)} available after the '
-                        f'{format_bytes(exc.safety_margin_bytes)} safety margin. '
-                        f'Free at least {format_bytes(exc.shortfall_bytes)} '
-                        '(or run library storage compact) and try again. '
-                        'No semantic files were written, and no paid requests were started.'
+                        'but there is not enough free disk space to start the semantic index build'
                     )
-                    raise InsufficientDiskSpace(
-                        msg,
-                        build=exc.build,
-                        free_bytes=exc.free_bytes,
-                        safety_margin_bytes=exc.safety_margin_bytes,
-                        available_for_build_bytes=exc.available_for_build_bytes,
-                        estimated_peak_bytes=exc.estimated_peak_bytes,
-                        shortfall_bytes=exc.shortfall_bytes,
-                        details={**exc.details,'exact_published':True},
+                    if exc.details.get('preparation_artifacts_retained'):
+                        prefix=base_prefix+' after the exact index changed.'
+                        reassurance=(
+                            exc.reassurance
+                            or 'Preparation files from an interrupted attempt remain, '
+                            'but no semantic snapshot, index, or paid requests were started.'
+                        )
+                    elif exc.details.get('lock_created'):
+                        prefix=base_prefix+'.'
+                        reassurance=(
+                            exc.reassurance
+                            or 'No semantic snapshot, index, cache preparation, or paid requests were started.'
+                        )
+                    elif exc.reassurance and not exc.reassurance.startswith('Nothing was written'):
+                        prefix=base_prefix+'.'
+                        reassurance=exc.reassurance
+                    else:
+                        prefix=base_prefix+'.'
+                        reassurance='No semantic files were written, and no paid requests were started.'
+                    raise reword_refusal(
+                        exc,
+                        prefix=prefix,
+                        reassurance=reassurance,
+                        exact_published=True,
                     ) from None
                 raise
             except Exception as exc:

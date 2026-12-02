@@ -4,6 +4,7 @@ No test fills a real disk, writes to a personal library, or contacts a real API.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -1480,5 +1481,98 @@ def test_estimate_index_in_writer_refusal_after_lock_creation_does_not_claim_not
     assert exact_exc.value.details.get('lock_created') is True
     assert (fresh_lib.state / 'writer.lock').exists()
     assert not (fresh_lib.state / 'generations').exists()
+
+
+def test_sync_preserves_semantic_stage_reassurance_when_exact_published(tmp_path, monkeypatch):
+    # Part 1: exact sync publishes, build_index writes preparation files on attempt 0,
+    # a concurrent exact sync changes the generation, and the semantic retry refuses
+    # with preparation_artifacts_retained=True. Library.sync must preserve that retained-
+    # preparation wording instead of claiming "No semantic files were written".
+    root = tmp_path / 'books-prep'
+    make_book(root / 'Alpha' / 'Alpha.docx', chapters=2, repeats=3)
+    space = [50_000_000_000]
+    lib = Library(root, free_space=lambda _p: space[0])
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    calls = fake_openai(monkeypatch, lib.state)
+    reserves = []
+    original_reserve = Budget.reserve
+
+    def spy_reserve(self, *args, **kwargs):
+        reserves.append((args, kwargs))
+        return original_reserve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Budget, 'reserve', spy_reserve)
+
+    make_book(root / 'Beta' / 'Beta.docx', chapters=2, repeats=3)
+    original_snapshot = sem._snapshot
+    triggered = [False]
+
+    def change_exact_and_shrink_disk(target_lib, config, cache, **kwargs):
+        if not triggered[0] and target_lib is lib:
+            triggered[0] = True
+            make_distinct_book(root / 'Gamma' / 'Gamma.docx', chapters=8, words_per_para=20, seed='birch')
+            lib.sync(semantic=False)
+            space[0] = 500_000_000
+        return original_snapshot(target_lib, config, cache, **kwargs)
+
+    monkeypatch.setattr(sem, '_snapshot', change_exact_and_shrink_disk)
+    with pytest.raises(InsufficientDiskSpace) as prep_exc:
+        lib.sync(semantic=True)
+    monkeypatch.setattr(sem, '_snapshot', original_snapshot)
+
+    prep_msg = str(prep_exc.value)
+    assert prep_exc.value.details.get('exact_published') is True
+    assert prep_exc.value.details.get('preparation_artifacts_retained') is True
+    assert 'Text search indexing finished and its exact index remains available' in prep_msg
+    assert 'after the exact index changed' in prep_msg
+    assert 'Preparation files from an interrupted attempt remain, but no semantic snapshot, index, or paid requests were started.' in prep_msg
+    assert 'No semantic files were written' not in prep_msg
+    assert 'Nothing was written' not in prep_msg
+    assert (lib.state / 'semantic' / 'progress.json').exists()
+    assert not (lib.state / 'semantic' / 'snapshots').exists()
+    assert reserves == []
+    assert calls == []
+
+    # Part 2: exact sync publishes, build_index passes its pre-lock check, writer(semantic/)
+    # creates semantic/writer.lock, and the in-writer check refuses with lock_created=True.
+    # Library.sync must preserve the lock-created reassurance instead of claiming no semantic files were written.
+    lock_root = tmp_path / 'books-lock'
+    make_book(lock_root / 'Delta' / 'Delta.docx', chapters=2, repeats=3)
+    lock_space = [50_000_000_000]
+    lock_lib = Library(lock_root, free_space=lambda _p: lock_space[0])
+    lock_lib.sync(semantic=False)
+    enable_openai_semantic(lock_lib)
+    lock_calls = fake_openai(monkeypatch, lock_lib.state)
+    assert not (lock_lib.state / 'semantic').exists()
+
+    make_book(lock_root / 'Epsilon' / 'Epsilon.docx', chapters=2, repeats=3)
+    original_writer = sem.writer
+
+    @contextlib.contextmanager
+    def shrink_after_semantic_lock(state_dir):
+        with original_writer(state_dir):
+            if state_dir == lock_lib.state / 'semantic':
+                lock_space[0] = 500_000_000
+            yield
+
+    monkeypatch.setattr(sem, 'writer', shrink_after_semantic_lock)
+    with pytest.raises(InsufficientDiskSpace) as lock_exc:
+        lock_lib.sync(semantic=True)
+    monkeypatch.setattr(sem, 'writer', original_writer)
+
+    lock_msg = str(lock_exc.value)
+    assert lock_exc.value.details.get('exact_published') is True
+    assert lock_exc.value.details.get('lock_created') is True
+    assert 'Text search indexing finished and its exact index remains available' in lock_msg
+    assert 'No semantic snapshot, index, cache preparation, or paid requests were started.' in lock_msg
+    assert 'No semantic files were written' not in lock_msg
+    assert 'Nothing was written' not in lock_msg
+    assert (lock_lib.state / 'semantic' / 'writer.lock').exists()
+    assert not (lock_lib.state / 'semantic' / 'snapshots').exists()
+    assert not (lock_lib.state / 'semantic' / 'cache').exists()
+    assert reserves == []
+    assert lock_calls == []
+
 
 

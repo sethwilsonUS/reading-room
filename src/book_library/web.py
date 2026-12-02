@@ -482,7 +482,12 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
         try:
             await call("sync")
         except InsufficientDiskSpace as exc:
-            raise HTTPException(507, "Your correction was saved, but refreshing the search index could not start. " + str(exc)) from None
+            lead = (
+                "Your correction was saved. "
+                if exc.details.get("exact_published")
+                else "Your correction was saved, but refreshing the search index could not start. "
+            )
+            raise HTTPException(507, lead + str(exc)) from None
         return RedirectResponse("/metadata/" + quote(target_id, safe="") + "?" + urlencode({"work": work_id, "section_offset": section_offset, "saved": "true"}), status_code=303)
 
     @app.get("/history", response_class=HTMLResponse)
