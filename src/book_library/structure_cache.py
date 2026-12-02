@@ -141,6 +141,8 @@ def _references(lib):
         if path.name in ('shards', 'operations') and _ordinary(path, directory=True):
             continue
         if _ordinary(path, directory=True) and GENERATION.fullmatch(path.name):
+            if path.name in seen:
+                raise ValueError('Conflicting exact generation representations; structure retention deferred.')
             manifest, _ = _sharded_generation_info(generations, path)
             for work_id, entry in manifest['works'].items():
                 shard_path = generations / entry['shard_file']
@@ -159,6 +161,8 @@ def _references(lib):
         if (not _ordinary(path) or path.suffix != '.sqlite3'
                 or not GENERATION.fullmatch(path.stem)):
             raise ValueError('Unrecognized exact generation state; structure retention deferred.')
+        if path.stem in seen:
+            raise ValueError('Conflicting exact generation representations; structure retention deferred.')
         with connect(path) as db:
             identity = db.execute("SELECT value FROM metadata WHERE key='generation'").fetchone()
             if not identity or identity[0] != path.stem:

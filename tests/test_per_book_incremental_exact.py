@@ -1,17 +1,18 @@
-"""Comprehensive verification for Ticket 06: per-book incremental exact shards.
+"""Comprehensive verification for per-book incremental exact shards.
 
 All tests use invented synthetic prose, synthetic EPUB/DOCX packages, and fake
 providers. Never reads or modifies any real library.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 from pathlib import Path
 
 import pytest
 
-from book_library import exact_index
+from book_library import exact_index, structure_cache
 from book_library.cli import parser, run
 from book_library.service import INDEX_VERSION, Library
 from book_library.storage import SCHEMA, atomic_json, open_sqlite
@@ -763,12 +764,12 @@ def test_adversarial_edge_cases_duplicate_shard_distinct_count_and_journaled_rol
         {'title': 'Book Two', 'author': 'Shared Synthetic Author', 'paths': [two]},
     ])
 
-    # COUNT(DISTINCT attribution) across 2 shards with the same author must return 1, not 2.
+    # COUNT(DISTINCT attribution) across 2 shards with the same author must return a single row [(1,)].
     with lib._db() as db:
-        distinct_authors = db.execute('SELECT COUNT(DISTINCT attribution) FROM passages').fetchone()[0]
-        total_passages = db.execute('SELECT COUNT(*) FROM passages').fetchone()[0]
-    assert distinct_authors == 1
-    assert total_passages == 2
+        distinct_rows = [tuple(r) for r in db.execute('SELECT COUNT(DISTINCT attribution) FROM passages').fetchall()]
+        total_rows = [tuple(r) for r in db.execute('SELECT COUNT(*) FROM passages').fetchall()]
+    assert distinct_rows == [(1,)]
+    assert total_rows == [(2,)]
 
     # Duplicate shard_id inside a single manifest must fail validation.
     m = exact_index.load_active_manifest(lib)
@@ -794,4 +795,302 @@ def test_adversarial_edge_cases_duplicate_shard_distinct_count_and_journaled_rol
     # Fallback rollback also ignores the journaled generation instead of rolling back to it.
     with pytest.raises(ValueError, match='No retained rollback'):
         exact_index.rollback_exact_generation(lib)
+
+
+def test_sharded_multi_shard_aggregates_subqueries_and_compound_queries(tmp_path):
+    root = tmp_path / 'books'
+    one = docx(
+        root / 'One' / 'One.docx',
+        [('Heading1', 'Ch1a'), 'First prose.', ('Heading1', 'Ch1b'), 'Second prose.'],
+    )
+    two = docx(root / 'Two' / 'Two.docx', [('Heading1', 'Ch2a'), 'Third prose.'])
+    three = docx(
+        root / 'Three' / 'Three.docx',
+        [
+            ('Heading1', 'Ch3a'), 'Fourth prose.',
+            ('Heading1', 'Ch3b'), 'Fifth prose.',
+            ('Heading1', 'Ch3c'), 'Sixth prose.',
+        ],
+    )
+    lib = seed(root, [
+        {'title': 'Book One', 'author': 'Shared Author', 'paths': [one]},
+        {'title': 'Book Two', 'author': 'Shared Author', 'paths': [two]},
+        {'title': 'Book Three', 'author': 'Distinct Author', 'paths': [three]},
+    ])
+    by_title = {b['title']: b['id'] for b in lib.books()}
+    wids = [by_title['Book One'], by_title['Book Two'], by_title['Book Three']]
+    assert len(wids) == 3
+
+    with lib._db() as db:
+        # Multi-shard aggregates must return exactly one corpus-wide aggregated row.
+        assert [tuple(r) for r in db.execute('SELECT COUNT(DISTINCT attribution) FROM passages').fetchall()] == [(2,)]
+        agg_rows = [
+            tuple(r)
+            for r in db.execute(
+                'SELECT COUNT(*), MIN(ordinal), MAX(ordinal), AVG(ordinal), TOTAL(ordinal) FROM passages'
+            ).fetchall()
+        ]
+        assert len(agg_rows) == 1
+        assert agg_rows[0][0] == 6
+        assert agg_rows[0][1] == 1
+        assert agg_rows[0][2] == 3
+        assert agg_rows[0][4] == pytest.approx(10.0)
+        assert agg_rows[0][3] == pytest.approx(10.0 / 6.0)
+
+        gc_rows = [tuple(r) for r in db.execute('SELECT GROUP_CONCAT(id) FROM works').fetchall()]
+        assert len(gc_rows) == 1
+        assert set(gc_rows[0][0].split(',')) == set(wids)
+
+        assert [tuple(r) for r in db.execute('SELECT COUNT(*) FROM passages LIMIT 1').fetchall()] == [(6,)]
+
+        # Compound queries (UNION, EXCEPT, INTERSECT) must span all shards, never route to one shard.
+        union_ids = {
+            r[0]
+            for r in db.execute(
+                'SELECT id FROM works WHERE id=? UNION SELECT id FROM works WHERE id=?',
+                (wids[0], wids[1]),
+            ).fetchall()
+        }
+        assert union_ids == {wids[0], wids[1]}
+
+        except_ids = {
+            r[0]
+            for r in db.execute(
+                'SELECT id FROM works EXCEPT SELECT id FROM works WHERE id=?',
+                (wids[0],),
+            ).fetchall()
+        }
+        assert except_ids == {wids[1], wids[2]}
+
+        intersect_ids = {
+            r[0]
+            for r in db.execute(
+                'SELECT id FROM works INTERSECT SELECT id FROM works WHERE id IN (?, ?)',
+                (wids[0], wids[2]),
+            ).fetchall()
+        }
+        assert intersect_ids == {wids[0], wids[2]}
+
+        # Cross-shard subquery, CTE, and window function must compute across the whole corpus.
+        subquery_ids = {
+            r[0]
+            for r in db.execute(
+                'SELECT id FROM works WHERE author IN (SELECT author FROM works WHERE id=?)',
+                (wids[0],),
+            ).fetchall()
+        }
+        assert subquery_ids == {wids[0], wids[1]}
+
+        cte_rows = [tuple(r) for r in db.execute('WITH all_w AS (SELECT id FROM works) SELECT COUNT(*) FROM all_w').fetchall()]
+        assert cte_rows == [(3,)]
+
+        win_rows = [tuple(r) for r in db.execute('SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM works').fetchall()]
+        assert [r[1] for r in win_rows] == [1, 2, 3]
+
+
+def test_single_shard_and_conjunct_splitting_and_fast_work_id_routing(tmp_path, monkeypatch):
+    # Direct unit tests for top-level AND splitting after alphanumeric/punctuation tokens.
+    assert exact_index._split_top_level_and('boilerplate=0 AND work_id=?') == ['boilerplate=0', 'work_id=?']
+    assert exact_index._split_top_level_and('(a=1)AND(work_id=?)') == ['(a=1)', '(work_id=?)']
+    assert exact_index._split_top_level_and("command=1 AND title='a and b' AND work_id=?") == [
+        'command=1',
+        "title='a and b'",
+        'work_id=?',
+    ]
+    assert exact_index._has_top_level_or('(id=?)OR(id=?)') is True
+    assert exact_index._has_top_level_or("title='x or y' AND order_num=1") is False
+
+    root = tmp_path / 'books'
+    one = docx(root / 'One' / 'One.docx', [('Heading1', 'Ch1'), 'Alpha ledger entry.'])
+    two = docx(root / 'Two' / 'Two.docx', [('Heading1', 'Ch2'), 'Beta ledger entry.'])
+    lib = seed(root, [
+        {'title': 'Book One', 'paths': [one]},
+        {'title': 'Book Two', 'paths': [two]},
+    ])
+    wids = [b['id'] for b in lib.books()]
+
+    with lib._db() as db:
+        first_pid = db.execute('SELECT id FROM passages WHERE work_id=? LIMIT 1', (wids[0],)).fetchone()['id']
+
+        touched: list[str] = []
+        orig_shard_for_work = db.shard_for_work
+
+        def spy_shard_for_work(work_id: str):
+            touched.append(work_id)
+            return orig_shard_for_work(work_id)
+
+        monkeypatch.setattr(db, 'shard_for_work', spy_shard_for_work)
+        monkeypatch.setattr(
+            db,
+            'find_owner',
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError('find_owner should not run when work_id=? is present')),
+        )
+
+        # WHERE boilerplate=0 AND work_id=? must route directly to wids[0] only.
+        rows = db.execute(
+            'SELECT id FROM passages WHERE boilerplate=0 AND work_id=? ORDER BY ordinal',
+            (wids[0],),
+        ).fetchall()
+        assert [r['id'] for r in rows] == [first_pid]
+        assert touched == [wids[0]]
+
+        # WHERE id=? AND work_id=? must prefer O(1) work_id routing without calling find_owner.
+        touched.clear()
+        row = db.execute(
+            'SELECT id FROM passages WHERE id=? AND work_id=?',
+            (first_pid, wids[0]),
+        ).fetchone()
+        assert row is not None and row['id'] == first_pid
+        assert touched == [wids[0]]
+
+        # Top-level OR without spaces must not misroute to a single shard.
+        or_rows = {
+            r[0]
+            for r in db.execute('SELECT id FROM works WHERE (id=?)OR(id=?)', (wids[0], wids[1])).fetchall()
+        }
+        assert or_rows == set(wids)
+
+
+def test_rollback_refuses_generation_with_active_shard_operation_journal(tmp_path):
+    root = tmp_path / 'books'
+    one = docx(root / 'One' / 'One.docx', [('Heading1', 'Ch1'), 'Genesis harbor signal.'])
+    lib = seed(root, [{'title': 'Book One', 'paths': [one]}])
+    gen1 = lib._active()['generation']
+    m1 = exact_index.load_active_manifest(lib)
+    shard1 = next(iter(m1['works'].values()))['shard_id']
+
+    _add_synthetic_book(root, 'Book Two', 'Two', [('Heading1', 'Ch2'), 'Second harbor signal.'])
+    lib.sync(semantic=False)
+    gen2 = lib._active()['generation']
+    assert lib._active()['previous_generation'] == gen1
+
+    gen_root = lib.state / 'generations'
+    for action in ('delete', 'build'):
+        exact_index.begin_operation(gen_root, 'shard', shard1, action=action)
+        try:
+            with pytest.raises(ValueError, match='incomplete operation journal'):
+                exact_index.rollback_exact_generation(lib, target_generation=gen1)
+            with pytest.raises(ValueError, match='No retained rollback'):
+                exact_index.rollback_exact_generation(lib)
+            assert lib._active()['generation'] == gen2
+        finally:
+            exact_index.finish_operation(gen_root, 'shard', shard1)
+
+    # Once the shard journal is cleared, rollback to Gen 1 succeeds cleanly.
+    rolled = exact_index.rollback_exact_generation(lib)
+    assert rolled['generation'] == gen1
+    assert lib._active()['generation'] == gen1
+
+
+def test_reader_lock_acquired_before_active_read_refuses_symlinks_and_releases_on_error(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    one = docx(root / 'One' / 'One.docx', [('Heading1', 'Ch1'), 'Anchor harbor signal.'])
+    lib = seed(root, [{'title': 'Book One', 'paths': [one]}])
+    wid = lib.books()[0]['id']
+    gen_root = lib.state / 'generations'
+    lock_path = gen_root / 'readers.lock'
+    assert lock_path.is_file()
+
+    def _try_exclusive_lock() -> bool:
+        with lock_path.open('rb+') as probe:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            fcntl.flock(probe, fcntl.LOCK_UN)
+            return True
+
+    # Verify LOCK_SH is already held BEFORE lib._active() reads current.json.
+    orig_active = lib._active
+    lock_held_during_active: list[bool] = []
+
+    def spy_active():
+        lock_held_during_active.append(not _try_exclusive_lock())
+        return orig_active()
+
+    monkeypatch.setattr(lib, '_active', spy_active)
+
+    with exact_index.open_exact_db(lib) as db:
+        assert lock_held_during_active == [True]
+        assert db.execute('SELECT COUNT(*) FROM works').fetchone()[0] == 1
+        assert _try_exclusive_lock() is False
+    assert _try_exclusive_lock() is True
+
+    lock_held_during_active.clear()
+    with exact_index.open_work_shard_connection(lib, wid) as sdb:
+        assert lock_held_during_active == [True]
+        assert sdb.execute('SELECT COUNT(*) FROM works').fetchone()[0] == 1
+        assert _try_exclusive_lock() is False
+    assert _try_exclusive_lock() is True
+
+    monkeypatch.setattr(lib, '_active', orig_active)
+
+    # Failed open_work_shard_connection and failed open_exact_db must release lock without double-close errors.
+    with pytest.raises(ValueError, match='Unknown book'):
+        exact_index.open_work_shard_connection(lib, 'work_missing')
+    assert _try_exclusive_lock() is True
+
+    manifest_path = gen_root / lib._active()['manifest']
+    saved_manifest = manifest_path.read_bytes()
+    try:
+        manifest_path.write_text('{corrupt', encoding='utf-8')
+        with pytest.raises(json.JSONDecodeError):
+            exact_index.open_exact_db(lib)
+        assert _try_exclusive_lock() is True
+    finally:
+        manifest_path.write_bytes(saved_manifest)
+
+    # Symlinked readers.lock must be refused (never silently skipped) by both entry points.
+    real_target = tmp_path / 'external-lock'
+    real_target.write_bytes(b'')
+    lock_path.unlink()
+    lock_path.symlink_to(real_target)
+    try:
+        with pytest.raises(ValueError, match='readers lock'):
+            exact_index.open_exact_db(lib)
+        with pytest.raises(ValueError, match='readers lock'):
+            exact_index.open_work_shard_connection(lib, wid)
+    finally:
+        lock_path.unlink()
+        lock_path.touch()
+
+
+def test_colliding_sharded_and_legacy_generation_ids_fail_closed(tmp_path):
+    root = tmp_path / 'books'
+    one = docx(root / 'One' / 'One.docx', [('Heading1', 'Ch1'), 'First beacon prose.'])
+    lib = seed(root, [{'title': 'Book One', 'paths': [one]}])
+    gen1 = lib._active()['generation']
+
+    _add_synthetic_book(root, 'Book Two', 'Two', [('Heading1', 'Ch2'), 'Second beacon prose.'])
+    lib.sync(semantic=False)
+    gen2 = lib._active()['generation']
+    assert lib._active()['previous_generation'] == gen1
+
+    # Add a colliding legacy <gen1>.sqlite3 beside the sharded <gen1>/ directory.
+    gen_root = lib.state / 'generations'
+    colliding_legacy = gen_root / f'{gen1}.sqlite3'
+    with open_sqlite(colliding_legacy) as db:
+        db.executescript(SCHEMA)
+        db.execute('INSERT INTO metadata VALUES (?, ?)', ('generation', gen1))
+        db.commit()
+
+    plan = exact_index.plan_exact_retention(lib)
+    assert str(gen_root / gen1) in plan['skipped_paths']
+    assert str(colliding_legacy) in plan['skipped_paths']
+    assert plan['shard_paths'] == []
+    assert plan['generation_paths'] == []
+    assert plan['operations'] == []
+
+    # Rollback refuses colliding representations both explicitly and on fallback.
+    with pytest.raises(ValueError, match='conflicting generation representations'):
+        exact_index.rollback_exact_generation(lib, target_generation=gen1)
+    with pytest.raises(ValueError, match='No retained rollback'):
+        exact_index.rollback_exact_generation(lib)
+    assert lib._active()['generation'] == gen2
+
+    # Structure cache retention also defers conservatively on colliding representations.
+    sc = structure_cache.maintain_structure_cache(lib, apply=False)
+    if (lib.state / 'structure-analysis').exists():
+        assert 'Conflicting exact generation representations' in sc.get('deferred', '')
+
 

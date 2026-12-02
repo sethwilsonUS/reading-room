@@ -134,6 +134,11 @@ _SINGLE_AGG_RE = re.compile(
     r'^select\s+(count|sum)\s*\(([^()]+|\([^()]*\))+\)\s*(?:as\s+[a-z_][a-z0-9_]*)?\s+from\b',
     re.I,
 )
+_AGG_FUNC_RE = re.compile(r'\b(?:count|sum|avg|min|max|total|group_concat)\s*\(', re.I)
+_WINDOW_RE = re.compile(r'\bover\s*\(', re.I)
+_SUBQUERY_RE = re.compile(r'\(\s*select\b', re.I)
+_COMPLEX_CLAUSE_RE = re.compile(r'\b(?:group\s+by|order\s+by|limit|having|union|except|intersect)\b', re.I)
+_COMPOUND_KEYWORDS = ('union', 'except', 'intersect')
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -753,6 +758,17 @@ def _sharded_generation_info(gen_root: Path, folder: Path) -> tuple[dict[str, An
     return info, _timestamp(info['built_at'])
 
 
+def _active_shard_operation(
+    manifest: Mapping[str, Any],
+    operations: Mapping[tuple[str, str], Mapping[str, Any]],
+) -> str | None:
+    for work_entry in manifest.get('works', {}).values():
+        sid = work_entry.get('shard_id')
+        if isinstance(sid, str) and ('shard', sid) in operations:
+            return sid
+    return None
+
+
 def rollback_exact_generation(lib, target_generation: str | None = None) -> dict[str, Any]:
     """Atomically switch ``current.json`` back to the retained rollback generation."""
     gen_root = generations_root(lib)
@@ -765,12 +781,29 @@ def rollback_exact_generation(lib, target_generation: str | None = None) -> dict
         target = target_generation
         if target is None:
             prev = active.get('previous_generation') if isinstance(active, dict) else None
+            prev_usable = False
             if (
                 isinstance(prev, str)
                 and GENERATION_RE.fullmatch(prev)
                 and prev != active_id
                 and ('generation', prev) not in operations
             ):
+                prev_folder = gen_root / prev
+                prev_legacy = gen_root / f'{prev}.sqlite3'
+                has_folder = prev_folder.exists() or prev_folder.is_symlink()
+                has_legacy = prev_legacy.exists() or prev_legacy.is_symlink()
+                try:
+                    if has_folder and has_legacy:
+                        prev_usable = False
+                    elif has_folder:
+                        prev_manifest, _ = _sharded_generation_info(gen_root, prev_folder)
+                        prev_usable = _active_shard_operation(prev_manifest, operations) is None
+                    elif has_legacy:
+                        _legacy_generation_info(prev_legacy)
+                        prev_usable = True
+                except (ValueError, KeyError, TypeError, OSError, sqlite3.Error):
+                    prev_usable = False
+            if prev_usable:
                 target = prev
             else:
                 # Fall back to the newest valid non-active retained generation on disk.
@@ -780,8 +813,16 @@ def rollback_exact_generation(lib, target_generation: str | None = None) -> dict
                         continue
                     try:
                         if item.is_dir():
+                            alt = gen_root / f'{item.name}.sqlite3'
+                            if alt.exists() or alt.is_symlink():
+                                continue
                             info, stamp = _sharded_generation_info(gen_root, item)
+                            if _active_shard_operation(info, operations) is not None:
+                                continue
                         else:
+                            alt = gen_root / item.stem
+                            if item.suffix == '.sqlite3' and (alt.exists() or alt.is_symlink()):
+                                continue
                             info, stamp = _legacy_generation_info(item)
                         if info['generation'] != active_id and ('generation', info['generation']) not in operations:
                             candidates.append((stamp, info['generation']))
@@ -798,8 +839,17 @@ def rollback_exact_generation(lib, target_generation: str | None = None) -> dict
 
         folder = gen_root / target
         legacy = gen_root / f'{target}.sqlite3'
-        if folder.exists() or folder.is_symlink():
+        has_folder = folder.exists() or folder.is_symlink()
+        has_legacy = legacy.exists() or legacy.is_symlink()
+        if has_folder and has_legacy:
+            raise ValueError(f'Rollback target {target} has conflicting generation representations.')
+        if has_folder:
             manifest, _ = _sharded_generation_info(gen_root, folder)
+            blocked_shard = _active_shard_operation(manifest, operations)
+            if blocked_shard is not None:
+                raise ValueError(
+                    f'Rollback target {target} references shard {blocked_shard} with an incomplete operation journal.'
+                )
             # Quick-check every referenced shard can open and serve reads before switching.
             for work_id, work_entry in manifest['works'].items():
                 with connect(gen_root / work_entry['shard_file']) as shard_db:
@@ -824,7 +874,7 @@ def rollback_exact_generation(lib, target_generation: str | None = None) -> dict
                 'structure_version': manifest.get('structure_version'),
                 'block_format': manifest.get('block_format'),
             }
-        elif legacy.exists() or legacy.is_symlink():
+        elif has_legacy:
             info, _ = _legacy_generation_info(legacy)
             pointer = {
                 'generation': info['generation'],
@@ -895,6 +945,7 @@ def plan_exact_retention(lib) -> dict[str, Any]:
     uncertain_generation = bool(skipped)
     protected = {active, current.get('previous_generation')}
 
+    collided_ids: set[str] = set()
     for item in sorted(gen_root.iterdir()):
         if item.name in _KNOWN_GEN_DIRS or item.name in _KNOWN_GEN_FILES:
             continue
@@ -913,6 +964,14 @@ def plan_exact_retention(lib) -> dict[str, Any]:
             if owned and item.name not in protected:
                 cleanup[('generation', item.name)] = op
                 continue
+            if item.name in records or item.name in collided_ids:
+                existing = records.pop(item.name, None)
+                if existing is not None:
+                    skipped.append(str(existing[3]))
+                skipped.append(str(item))
+                collided_ids.add(item.name)
+                uncertain_generation = True
+                continue
             try:
                 info, stamp = _sharded_generation_info(gen_root, item)
                 records[item.name] = ('sharded', info, stamp, item)
@@ -923,6 +982,14 @@ def plan_exact_retention(lib) -> dict[str, Any]:
             op = operations.get(('generation', item.stem))
             if op and item.stem not in protected:
                 cleanup[('generation', item.stem)] = op
+                continue
+            if item.stem in records or item.stem in collided_ids:
+                existing = records.pop(item.stem, None)
+                if existing is not None:
+                    skipped.append(str(existing[3]))
+                skipped.append(str(item))
+                collided_ids.add(item.stem)
+                uncertain_generation = True
                 continue
             try:
                 info, stamp = _legacy_generation_info(item)
@@ -1253,12 +1320,15 @@ def _split_top_level_and(clause: str) -> list[str]:
             buf.append(ch)
             i += 1
             continue
-        if depth == 0 and clause[i:i + 5].lower() == ' and ' and (
-            i == 0 or not clause[i - 1].isalnum()
+        if (
+            depth == 0
+            and clause[i:i + 3].lower() == 'and'
+            and (i == 0 or not (clause[i - 1].isalnum() or clause[i - 1] == '_'))
+            and (i + 3 == n or not (clause[i + 3].isalnum() or clause[i + 3] == '_'))
         ):
             parts.append(''.join(buf).strip())
             buf.clear()
-            i += 5
+            i += 3
             continue
         buf.append(ch)
         i += 1
@@ -1312,10 +1382,86 @@ def _has_top_level_or(clause: str) -> bool:
             depth += 1
         elif ch == ')':
             depth = max(0, depth - 1)
-        elif depth == 0 and clause[i:i + 4].lower() == ' or ':
+        elif (
+            depth == 0
+            and clause[i:i + 2].lower() == 'or'
+            and (i == 0 or not (clause[i - 1].isalnum() or clause[i - 1] == '_'))
+            and (i + 2 == n or not (clause[i + 2].isalnum() or clause[i + 2] == '_'))
+        ):
             return True
         i += 1
     return False
+
+
+def _strip_sql_quotes(sql: str) -> str:
+    """Replace quoted literal contents with spaces for keyword/function scanning."""
+    out: list[str] = []
+    in_quote: str | None = None
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if in_quote is not None:
+            if ch == in_quote:
+                if i + 1 < n and sql[i + 1] == in_quote:
+                    out.append('  ')
+                    i += 2
+                    continue
+                in_quote = None
+            out.append(' ')
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            out.append(' ')
+        else:
+            out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def _has_top_level_compound(sql: str) -> bool:
+    """Return True if ``sql`` has a top-level UNION, EXCEPT, or INTERSECT operator."""
+    depth = 0
+    in_quote: str | None = None
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if in_quote is not None:
+            if ch == in_quote:
+                if i + 1 < n and sql[i + 1] == in_quote:
+                    i += 2
+                    continue
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            i += 1
+            continue
+        if ch == '(':
+            depth += 1
+            i += 1
+            continue
+        if ch == ')':
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == '_')):
+            rem = sql[i:].lower()
+            for kw in _COMPOUND_KEYWORDS:
+                klen = len(kw)
+                if rem.startswith(kw) and (
+                    i + klen == n or not (sql[i + klen].isalnum() or sql[i + klen] == '_')
+                ):
+                    return True
+        i += 1
+    return False
+
+
+def _has_aggregate_func(sql: str) -> bool:
+    return bool(_AGG_FUNC_RE.search(_strip_sql_quotes(sql)))
 
 
 def _extract_where_span(sql: str) -> tuple[int, int] | None:
@@ -1356,7 +1502,7 @@ def _extract_where_span(sql: str) -> tuple[int, int] | None:
                 i += 6
                 continue
             if where_start is not None:
-                for stopper in ('group by', 'order by', 'limit ', 'having ', 'union '):
+                for stopper in ('group by', 'order by', 'limit ', 'having ', 'union ', 'except ', 'intersect '):
                     if rem.startswith(stopper) and sql[i - 1].isspace():
                         return where_start, i
         i += 1
@@ -1424,6 +1570,33 @@ def _make_single_value_row(col_name: str, value: Any) -> sqlite3.Row:
         return mem.execute(f'SELECT ? AS "{escaped}"', (value,)).fetchone()
 
 
+def _acquire_reader_lock(gen_root: Path):
+    """Acquire shared ``LOCK_SH`` on ``readers.lock`` if present; refuse symlinks."""
+    if gen_root.is_symlink():
+        raise ValueError('Exact generations directory must be an ordinary directory.')
+    lock_path = gen_root / 'readers.lock'
+    if lock_path.is_symlink() or (lock_path.exists() and not _plain(lock_path)):
+        raise ValueError('Exact readers lock must be an ordinary file.')
+    if not lock_path.exists():
+        return None
+    lock_file = lock_path.open('rb')
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_SH)
+    except BaseException:
+        lock_file.close()
+        raise
+    return lock_file
+
+
+def _release_reader_lock(lock_file) -> None:
+    if lock_file is None or lock_file.closed:
+        return
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_UN)
+    finally:
+        lock_file.close()
+
+
 class ShardedConnection:
     """Read-only connection facade over a sharded exact generation.
 
@@ -1435,26 +1608,19 @@ class ShardedConnection:
 
     is_sharded = True
 
-    def __init__(self, lib, active: Mapping[str, Any]) -> None:
+    def __init__(self, lib, active: Mapping[str, Any], *, _lock_file=None) -> None:
         self._lib = lib
         self._gen_root = generations_root(lib)
         self._state_key = str(Path(lib.state).resolve())
-        self._lock_file = None
+        self._lock_file = _lock_file
         self._closed = False
         self.row_factory = sqlite3.Row
         self._shards: OrderedDict[str, ClosingConnection] = OrderedDict()
         self._empty_db: ClosingConnection | None = None
         self._metadata_db: ClosingConnection | None = None
 
-        lock_path = self._gen_root / 'readers.lock'
-        if lock_path.exists() and _plain(lock_path):
-            lock_file = lock_path.open('rb')
-            try:
-                fcntl.flock(lock_file, fcntl.LOCK_SH)
-            except BaseException:
-                lock_file.close()
-                raise
-            self._lock_file = lock_file
+        if self._lock_file is None:
+            self._lock_file = _acquire_reader_lock(self._gen_root)
 
         try:
             self.manifest = load_active_manifest(lib, active)
@@ -1491,12 +1657,8 @@ class ShardedConnection:
         if self._metadata_db is not None:
             self._metadata_db.close()
             self._metadata_db = None
-        if self._lock_file is not None:
-            try:
-                fcntl.flock(self._lock_file, fcntl.LOCK_UN)
-            finally:
-                self._lock_file.close()
-                self._lock_file = None
+        _release_reader_lock(self._lock_file)
+        self._lock_file = None
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -1829,36 +1991,43 @@ class ShardedConnection:
                 alias_to_table[alias] = table
 
         offset_q = base_qmarks
+        entity_fallback: tuple[str, Any] | None = None
         for part in _split_top_level_and(where_body):
             q_in_part = _count_qmarks(part)
             if q_in_part == 1 and offset_q < len(params):
                 val = params[offset_q]
                 if _WORK_ID_CONJUNCT_RE.fullmatch(part):
                     return True, val if isinstance(val, str) and val in self._works else None
-                if _SECTION_ID_CONJUNCT_RE.fullmatch(part):
-                    return True, self.find_owner('section', val) if isinstance(val, str) else None
-                if _UNIT_ID_CONJUNCT_RE.fullmatch(part):
-                    return True, self.find_owner('unit', val) if isinstance(val, str) else None
-                if _FILE_ID_CONJUNCT_RE.fullmatch(part):
-                    return True, self.find_owner('file', val) if isinstance(val, str) else None
-                if _BLOCK_ID_CONJUNCT_RE.fullmatch(part):
-                    return True, self.find_owner('block', val) if isinstance(val, str) else None
                 id_match = _ID_CONJUNCT_RE.fullmatch(part)
                 if id_match:
                     qualifier = (id_match.group(1) or '').lower()
                     target_table = alias_to_table.get(qualifier, primary_table) if qualifier else primary_table
-                    kind_map = {
-                        'works': 'work',
-                        'sections': 'section',
-                        'passages': 'passage',
-                        'reading_units': 'unit',
-                        'outline_nodes': 'outline',
-                        'blocks': 'block',
-                    }
-                    entity_kind = kind_map.get(target_table)
-                    if entity_kind is not None:
-                        return True, self.find_owner(entity_kind, val) if isinstance(val, str) else None
+                    if target_table == 'works':
+                        return True, val if isinstance(val, str) and val in self._works else None
+                    if entity_fallback is None:
+                        kind_map = {
+                            'sections': 'section',
+                            'passages': 'passage',
+                            'reading_units': 'unit',
+                            'outline_nodes': 'outline',
+                            'blocks': 'block',
+                        }
+                        entity_kind = kind_map.get(target_table)
+                        if entity_kind is not None:
+                            entity_fallback = (entity_kind, val)
+                elif entity_fallback is None:
+                    if _SECTION_ID_CONJUNCT_RE.fullmatch(part):
+                        entity_fallback = ('section', val)
+                    elif _UNIT_ID_CONJUNCT_RE.fullmatch(part):
+                        entity_fallback = ('unit', val)
+                    elif _FILE_ID_CONJUNCT_RE.fullmatch(part):
+                        entity_fallback = ('file', val)
+                    elif _BLOCK_ID_CONJUNCT_RE.fullmatch(part):
+                        entity_fallback = ('block', val)
             offset_q += q_in_part
+        if entity_fallback is not None:
+            kind, val = entity_fallback
+            return True, self.find_owner(kind, val) if isinstance(val, str) else None
         return False, None
 
     def execute(self, sql: str, params: Any = ()):
@@ -1878,20 +2047,28 @@ class ShardedConnection:
         if len(self.work_order) == 1:
             return self.shard_for_work(self.work_order[0]).execute(sql, params)
 
-        if isinstance(params, (tuple, list)):
+        stripped = _strip_sql_quotes(norm)
+        stripped_lower = stripped.lower()
+        has_compound = _has_top_level_compound(norm)
+        has_subquery = bool(_SUBQUERY_RE.search(stripped))
+        is_cte = stripped_lower.lstrip().startswith('with ')
+        if not has_compound and isinstance(params, (tuple, list)):
             routed, owner = self._route_single_shard(norm, params, table_pairs)
             if routed:
                 if owner is None:
                     return self._get_empty_db().execute(sql, params)
                 return self.shard_for_work(owner).execute(sql, params)
 
-        # Aggregate COUNT / SUM across all shards without GROUP BY or DISTINCT.
-        agg_match = _SINGLE_AGG_RE.match(norm)
+        # Aggregate COUNT / SUM across all shards without GROUP BY, DISTINCT, LIMIT, subqueries, CTEs, or compound ops.
+        agg_match = (
+            _SINGLE_AGG_RE.match(norm)
+            if (not has_compound and not has_subquery and not is_cte and not _WINDOW_RE.search(stripped))
+            else None
+        )
         if (
             agg_match
-            and ' group by ' not in lower
-            and ' having ' not in lower
-            and not re.search(r'\bdistinct\b', norm[:agg_match.end()], re.I)
+            and not _COMPLEX_CLAUSE_RE.search(stripped)
+            and not re.search(r'\bdistinct\b', stripped[:agg_match.end()], re.I)
         ):
             func = agg_match.group(1).lower()
             total = 0
@@ -1908,9 +2085,15 @@ class ShardedConnection:
             value = total if (func == 'count' or any_non_null) else None
             return _StaticCursor([_make_single_value_row(col_name, value)])
 
-        # Simple multi-shard SELECT (no GROUP BY, ORDER BY, LIMIT, HAVING, UNION).
-        complex_clauses = (' group by ', ' order by ', ' limit ', ' having ', ' union ')
-        if not any(tok in lower for tok in complex_clauses):
+        # Simple multi-shard SELECT (no aggregates, windows, subqueries, CTEs, GROUP/ORDER/LIMIT/HAVING, or compound ops).
+        if (
+            not has_compound
+            and not has_subquery
+            and not is_cte
+            and not _has_aggregate_func(norm)
+            and not _WINDOW_RE.search(stripped)
+            and not _COMPLEX_CLAUSE_RE.search(stripped)
+        ):
             distinct = lower.startswith('select distinct ')
             rows: list[Any] = []
             seen: set[tuple[Any, ...]] = set()
@@ -1950,26 +2133,13 @@ class ShardedConnection:
 class _LockedShardConnection:
     """Read-only single-shard connection that holds ``readers.lock`` until closed."""
 
-    def __init__(self, gen_root: Path, shard_path: Path) -> None:
-        self._lock_file = None
-        lock_path = gen_root / 'readers.lock'
-        if lock_path.exists() and _plain(lock_path):
-            lf = lock_path.open('rb')
-            try:
-                fcntl.flock(lf, fcntl.LOCK_SH)
-            except BaseException:
-                lf.close()
-                raise
-            self._lock_file = lf
+    def __init__(self, shard_path: Path, lock_file) -> None:
+        self._lock_file = lock_file
         try:
             self._conn = connect(shard_path)
         except BaseException:
-            if self._lock_file is not None:
-                try:
-                    fcntl.flock(self._lock_file, fcntl.LOCK_UN)
-                finally:
-                    self._lock_file.close()
-                    self._lock_file = None
+            _release_reader_lock(self._lock_file)
+            self._lock_file = None
             raise
 
     def __getattr__(self, name: str):
@@ -1985,35 +2155,58 @@ class _LockedShardConnection:
         try:
             self._conn.close()
         finally:
-            if self._lock_file is not None:
-                try:
-                    fcntl.flock(self._lock_file, fcntl.LOCK_UN)
-                finally:
-                    self._lock_file.close()
-                    self._lock_file = None
+            _release_reader_lock(self._lock_file)
+            self._lock_file = None
 
 
 def open_work_shard_connection(lib, work_id: str):
     """Open a read-only SQLite connection scoped to ``work_id`` (safe for TEMP views)."""
-    active = lib._active()
-    if not active:
-        raise ValueError('No index yet. Run library sync.')
-    if not is_sharded_active(active):
-        return connect(generations_root(lib) / active['database'])
-    path = work_shard_path(lib, work_id)
-    if not _plain(path):
-        raise ValueError(f'Exact shard is missing or not an ordinary file: {path.name}')
-    return _LockedShardConnection(generations_root(lib), path)
+    gen_root = generations_root(lib)
+    lock_file = _acquire_reader_lock(gen_root)
+    try:
+        active = lib._active()
+        if not active:
+            raise ValueError('No index yet. Run library sync.')
+        if not is_sharded_active(active):
+            conn = connect(gen_root / active['database'])
+            _release_reader_lock(lock_file)
+            return conn
+        manifest = load_active_manifest(lib, active)
+        entry = manifest['works'].get(work_id)
+        if entry is None:
+            raise ValueError(f'Unknown book in exact generation: {work_id}')
+        path = gen_root / entry['shard_file']
+        if not _plain(path):
+            raise ValueError(f'Exact shard is missing or not an ordinary file: {path.name}')
+        # Ownership of lock_file transfers to _LockedShardConnection.
+        return _LockedShardConnection(path, lock_file)
+    except BaseException:
+        _release_reader_lock(lock_file)
+        raise
 
 
 def open_exact_db(lib):
-    """Open the active exact index (sharded or legacy monolithic) read-only."""
-    active = lib._active()
-    if not active:
-        raise ValueError('No index yet. Run library sync.')
-    if is_sharded_active(active):
-        return ShardedConnection(lib, active)
-    return connect(generations_root(lib) / active['database'])
+    """Open the active exact index (sharded or legacy monolithic) read-only.
+
+    Acquires ``LOCK_SH`` on ``generations/readers.lock`` (when present) before
+    reading ``current.json`` so concurrent retention cannot prune the resolved
+    generation between pointer read and lock acquisition.
+    """
+    gen_root = generations_root(lib)
+    lock_file = _acquire_reader_lock(gen_root)
+    try:
+        active = lib._active()
+        if not active:
+            raise ValueError('No index yet. Run library sync.')
+        if is_sharded_active(active):
+            # Ownership of lock_file transfers to ShardedConnection.
+            return ShardedConnection(lib, active, _lock_file=lock_file)
+        conn = connect(gen_root / active['database'])
+        _release_reader_lock(lock_file)
+        return conn
+    except BaseException:
+        _release_reader_lock(lock_file)
+        raise
 
 
 def resolve_work_db(db, work_id: str):

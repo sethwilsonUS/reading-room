@@ -389,11 +389,8 @@ class Library:
             old_work_ids=set()
             from contextlib import nullcontext
             with (self._db() if current else nullcontext()) as old_conn:
-                if current and not rebuild and exact_index.is_sharded_active(current):
-                    try:
-                        old_manifest=exact_index.load_active_manifest(self,current)
-                    except (ValueError,OSError):
-                        old_manifest=None
+                if not rebuild and getattr(old_conn,'is_sharded',False):
+                    old_manifest=old_conn.manifest
                 if old_conn is not None:
                     if getattr(old_conn,'is_sharded',False):
                         old_work_ids=set(old_conn.work_order)
