@@ -26,7 +26,13 @@ SEMANTIC_INDEX_PEAK_MULTIPLIER = 1.15  # New USearch index + save/metadata overh
 SEMANTIC_SNAPSHOT_PEAK_MULTIPLIER = 1.15  # Pending snapshot SQLite + journal overhead
 
 # Ratios used only when no semantic generation exists yet, scaled from actual exact DB size.
+# Calibrated to compact normalized/sharded exact generations (~2x smaller per book than legacy).
 _INITIAL_SEMANTIC_RATIOS = {
+    'openai': {'index': 1.30, 'snapshot': 0.50, 'cache': 1.70},
+    'local': {'index': 0.30, 'snapshot': 0.50, 'cache': 0.40},
+}
+# Legacy pre-normalization monolithic exact DBs are ~2x larger per book than compact shards.
+_LEGACY_INITIAL_SEMANTIC_RATIOS = {
     'openai': {'index': 0.65, 'snapshot': 0.25, 'cache': 0.85},
     'local': {'index': 0.15, 'snapshot': 0.25, 'cache': 0.20},
 }
@@ -198,9 +204,55 @@ def _safe_child(root: Path, relative: str | None) -> Path | None:
         return None
 
 
+def _sharded_generation_manifest_and_bytes(generations_dir: Path, gen_id: str) -> tuple[dict, int] | None:
+    from . import exact_index
+
+    if not isinstance(gen_id, str) or not exact_index.GENERATION_RE.fullmatch(gen_id):
+        return None
+    folder = _safe_child(generations_dir, gen_id)
+    if folder is None or not _plain_dir(folder):
+        return None
+    manifest_path = _safe_child(folder, 'generation.json')
+    if manifest_path is None or not _is_plain_file(manifest_path):
+        return None
+    manifest_bytes = _plain_file_size(manifest_path)
+    if manifest_bytes <= 0:
+        return None
+    raw = _safe_json_dict(manifest_path)
+    try:
+        manifest = exact_index.validate_manifest(raw, expected_gen=gen_id)
+    except (ValueError, TypeError, KeyError):
+        return None
+    total = manifest_bytes
+    seen_shards: set[str] = set()
+    for work_entry in manifest['works'].values():
+        shard_file = work_entry['shard_file']
+        if shard_file in seen_shards:
+            continue
+        seen_shards.add(shard_file)
+        shard_path = _safe_child(generations_dir, shard_file)
+        if shard_path is None or not _is_plain_file(shard_path):
+            return None
+        shard_size = _plain_file_size(shard_path)
+        if shard_size <= 0:
+            return None
+        if 'shard_bytes' in work_entry and shard_size != work_entry['shard_bytes']:
+            return None
+        total += shard_size
+    return manifest, total
+
+
 def _current_exact_generation_bytes(lib) -> tuple[int, dict]:
+    from . import exact_index
+
     current = _safe_json_dict(lib.state / 'current.json')
     generations_dir = lib.state / 'generations'
+    if exact_index.is_sharded_active(current):
+        gen_id = current.get('generation')
+        if current.get('manifest') == f'{gen_id}/generation.json':
+            sharded = _sharded_generation_manifest_and_bytes(generations_dir, gen_id)
+            if sharded is not None and sharded[1] > 0:
+                return sharded[1], current
     database = current.get('database')
     if isinstance(database, str) and database and '/' not in database and '\\' not in database and database not in ('.', '..'):
         active_path = _safe_child(generations_dir, database)
@@ -216,6 +268,10 @@ def _current_exact_generation_bytes(lib) -> tuple[int, dict]:
                     size = _plain_file_size(item)
                     if size > 0:
                         sizes.append(size)
+                elif _plain_dir(item) and exact_index.GENERATION_RE.fullmatch(item.name):
+                    sharded = _sharded_generation_manifest_and_bytes(generations_dir, item.name)
+                    if sharded is not None and sharded[1] > 0:
+                        sizes.append(sharded[1])
         except OSError:
             pass
         if sizes:
@@ -283,24 +339,77 @@ def _published_exact_generation_bytes(lib, sem_current: dict) -> int:
     exact_gen = sem_current.get('exact_generation')
     if not isinstance(exact_gen, str) or not exact_gen or '/' in exact_gen or '\\' in exact_gen or exact_gen in ('.', '..'):
         return 0
-    path = _safe_child(lib.state / 'generations', f'{exact_gen}.sqlite3')
+    generations_dir = lib.state / 'generations'
+    sharded = _sharded_generation_manifest_and_bytes(generations_dir, exact_gen)
+    if sharded is not None and sharded[1] > 0:
+        return sharded[1]
+    path = _safe_child(generations_dir, f'{exact_gen}.sqlite3')
     return _plain_file_size(path) if path is not None else 0
 
 
-def _active_exact_db_path(lib, exact_current: dict) -> Path | None:
-    database = exact_current.get('database')
-    if not isinstance(database, str) or not database or '/' in database or '\\' in database or database in ('.', '..'):
+def _exact_generation_ref(lib, exact_gen: str | None, pointer: dict | None = None):
+    """Return ``('sharded', gen_root, manifest)`` or ``('legacy', db_path)`` or ``None``."""
+    from . import exact_index
+
+    generations_dir = lib.state / 'generations'
+    if pointer is not None:
+        if exact_index.is_sharded_active(pointer):
+            gen_id = pointer.get('generation')
+            if isinstance(gen_id, str) and pointer.get('manifest') == f'{gen_id}/generation.json':
+                sharded = _sharded_generation_manifest_and_bytes(generations_dir, gen_id)
+                if sharded is not None:
+                    return ('sharded', generations_dir, sharded[0])
+            return None
+        database = pointer.get('database')
+        if isinstance(database, str) and database and '/' not in database and '\\' not in database and database not in ('.', '..'):
+            path = _safe_child(generations_dir, database)
+            if path is not None and _plain_file_size(path) > 0:
+                return ('legacy', path)
         return None
-    path = _safe_child(lib.state / 'generations', database)
+
+    if not isinstance(exact_gen, str) or not exact_gen or '/' in exact_gen or '\\' in exact_gen or exact_gen in ('.', '..'):
+        return None
+    sharded = _sharded_generation_manifest_and_bytes(generations_dir, exact_gen)
+    if sharded is not None:
+        return ('sharded', generations_dir, sharded[0])
+    path = _safe_child(generations_dir, f'{exact_gen}.sqlite3')
     if path is not None and _plain_file_size(path) > 0:
-        return path
+        return ('legacy', path)
     return None
 
 
-def _work_embedding_summary(db_path: Path, work_ids: set[str]) -> dict[str, tuple[str | None, str]] | None:
+def _work_embedding_summary(exact_ref, work_ids: set[str]) -> dict[str, tuple[str | None, str]] | None:
     if not work_ids:
         return {}
     try:
+        kind = exact_ref[0]
+        if kind == 'sharded':
+            _, gen_root, manifest = exact_ref
+            result: dict[str, tuple[str | None, str]] = {}
+            for wid in work_ids:
+                entry = manifest['works'].get(wid)
+                if entry is None:
+                    result[wid] = (None, hashlib.sha256().hexdigest())
+                    continue
+                shard_path = _safe_child(gen_root, entry['shard_file'])
+                if shard_path is None or _plain_file_size(shard_path) <= 0:
+                    return None
+                with open_sqlite(shard_path.as_uri() + '?mode=ro', uri=True) as db:
+                    row = db.execute('SELECT title FROM works WHERE id=?', (wid,)).fetchone()
+                    title = row[0] if row is not None else None
+                    hasher = hashlib.sha256()
+                    for heading, text in db.execute(
+                        'SELECT heading, text '
+                        'FROM passages WHERE work_id=? AND boilerplate=0 AND length(trim(text))>0 ORDER BY ordinal',
+                        (wid,),
+                    ):
+                        hasher.update((heading or '').encode('utf-8'))
+                        hasher.update(b'\x00')
+                        hasher.update((text or '').encode('utf-8'))
+                        hasher.update(b'\x00')
+                    result[wid] = (title, hasher.hexdigest())
+            return result
+        db_path = exact_ref[1]
         with open_sqlite(db_path.as_uri() + '?mode=ro', uri=True) as db:
             titles = {
                 row[0]: row[1]
@@ -324,7 +433,7 @@ def _work_embedding_summary(db_path: Path, work_ids: set[str]) -> dict[str, tupl
 
 
 def _snapshot_header_mismatches(
-    active_db: Path,
+    active_ref,
     pub_windows_db: Path,
     work_ids: set[str],
     *,
@@ -335,16 +444,26 @@ def _snapshot_header_mismatches(
         return set()
     allowed = set(allowed_file_ids) if isinstance(allowed_file_ids, list) else None
     try:
-        with open_sqlite(active_db.as_uri() + '?mode=ro', uri=True) as adb:
-            titles = {
-                row[0]: row[1]
-                for row in adb.execute('SELECT id, title FROM works')
-                if row[0] in work_ids
-            }
-            active_passages: dict[str, dict[str, str]] = {wid: {} for wid in work_ids}
-            for pid, wid, heading, raw_data in adb.execute(
-                'SELECT id, work_id, heading, data FROM passages WHERE boilerplate=0 AND length(trim(text))>0'
-            ):
+        titles: dict[str, str] = {}
+        active_passages: dict[str, dict[str, str]] = {wid: {} for wid in work_ids}
+
+        def _collect_passages(adb, target_wid: str | None = None) -> None:
+            if target_wid is None:
+                for row in adb.execute('SELECT id, title FROM works'):
+                    if row[0] in work_ids:
+                        titles[row[0]] = row[1]
+                rows = adb.execute(
+                    'SELECT id, work_id, heading, data FROM passages WHERE boilerplate=0 AND length(trim(text))>0'
+                )
+            else:
+                row = adb.execute('SELECT title FROM works WHERE id=?', (target_wid,)).fetchone()
+                if row is not None:
+                    titles[target_wid] = row[0]
+                rows = adb.execute(
+                    'SELECT id, work_id, heading, data FROM passages WHERE work_id=? AND boilerplate=0 AND length(trim(text))>0',
+                    (target_wid,),
+                )
+            for pid, wid, heading, raw_data in rows:
                 if wid not in active_passages:
                     continue
                 try:
@@ -358,6 +477,21 @@ def _snapshot_header_mismatches(
                     if ready_files is not None and any(fid not in ready_files for fid in file_ids):
                         continue
                 active_passages[wid][pid] = heading or ''
+
+        if active_ref[0] == 'sharded':
+            _, gen_root, manifest = active_ref
+            for wid in work_ids:
+                entry = manifest['works'].get(wid)
+                if entry is None:
+                    continue
+                shard_path = _safe_child(gen_root, entry['shard_file'])
+                if shard_path is None or _plain_file_size(shard_path) <= 0:
+                    return set(work_ids)
+                with open_sqlite(shard_path.as_uri() + '?mode=ro', uri=True) as adb:
+                    _collect_passages(adb, wid)
+        else:
+            with open_sqlite(active_ref[1].as_uri() + '?mode=ro', uri=True) as adb:
+                _collect_passages(adb)
         seen_passages: dict[str, set[str]] = {wid: set() for wid in work_ids}
         changed: set[str] = set()
         with open_sqlite(pub_windows_db.as_uri() + '?mode=ro', uri=True) as wdb:
@@ -410,27 +544,45 @@ def _embedding_inputs_changed_works(
         return set(), curation_pending
 
     changed: set[str] = set()
-    active_db = _active_exact_db_path(lib, exact_current)
+    active_ref = _exact_generation_ref(lib, exact_current.get('generation'), exact_current)
 
     if curation_pending and _is_plain_file(curation_path):
         try:
             works_eff, edits = lib._effective(catalog)
         except (OSError, ValueError, TypeError, KeyError):
             works_eff, edits = None, None
-        if works_eff is None or active_db is None:
+        if works_eff is None or active_ref is None:
             changed.update(candidate_works)
         else:
             try:
-                with open_sqlite(active_db.as_uri() + '?mode=ro', uri=True) as db:
-                    db_titles = {
-                        row[0]: row[1]
-                        for row in db.execute('SELECT id, title FROM works')
-                        if row[0] in candidate_works
-                    }
-                    db_sections = {
-                        row[0]: (row[1], row[2])
-                        for row in db.execute('SELECT id, work_id, title FROM sections')
-                    }
+                db_titles: dict[str, str] = {}
+                db_sections: dict[str, tuple[str, str]] = {}
+                if active_ref[0] == 'sharded':
+                    _, gen_root, manifest = active_ref
+                    for wid in candidate_works:
+                        entry = manifest['works'].get(wid)
+                        if entry is None:
+                            continue
+                        shard_path = _safe_child(gen_root, entry['shard_file'])
+                        if shard_path is None or _plain_file_size(shard_path) <= 0:
+                            raise OSError('Missing active shard')
+                        with open_sqlite(shard_path.as_uri() + '?mode=ro', uri=True) as db:
+                            row = db.execute('SELECT title FROM works WHERE id=?', (wid,)).fetchone()
+                            if row is not None:
+                                db_titles[wid] = row[0]
+                            for srow in db.execute('SELECT id, work_id, title FROM sections WHERE work_id=?', (wid,)):
+                                db_sections[srow[0]] = (srow[1], srow[2])
+                else:
+                    with open_sqlite(active_ref[1].as_uri() + '?mode=ro', uri=True) as db:
+                        db_titles = {
+                            row[0]: row[1]
+                            for row in db.execute('SELECT id, title FROM works')
+                            if row[0] in candidate_works
+                        }
+                        db_sections = {
+                            row[0]: (row[1], row[2])
+                            for row in db.execute('SELECT id, work_id, title FROM sections')
+                        }
                 for wid in candidate_works:
                     if wid in works_eff and wid in db_titles and works_eff[wid].get('title') != db_titles[wid]:
                         changed.add(wid)
@@ -450,21 +602,28 @@ def _embedding_inputs_changed_works(
     remaining = candidate_works - changed
     if not remaining:
         return changed, curation_pending
-    if active_db is None:
+    if active_ref is None:
         changed.update(remaining)
         return changed, curation_pending
 
-    pub_exact_db = None
-    if '/' not in sem_exact_gen and '\\' not in sem_exact_gen and sem_exact_gen not in ('.', '..'):
-        candidate_pub = _safe_child(lib.state / 'generations', f'{sem_exact_gen}.sqlite3')
-        if candidate_pub is not None and _plain_file_size(candidate_pub) > 0:
-            pub_exact_db = candidate_pub
+    pub_ref = _exact_generation_ref(lib, sem_exact_gen)
 
-    if pub_exact_db is not None:
-        pub_summary = _work_embedding_summary(pub_exact_db, remaining)
-        active_summary = _work_embedding_summary(active_db, remaining)
+    if pub_ref is not None:
+        to_compare = remaining
+        if pub_ref[0] == 'sharded' and active_ref[0] == 'sharded':
+            pub_works = pub_ref[2]['works']
+            act_works = active_ref[2]['works']
+            to_compare = {
+                wid
+                for wid in remaining
+                if pub_works.get(wid, {}).get('shard_id') != act_works.get(wid, {}).get('shard_id')
+            }
+        if not to_compare:
+            return changed, curation_pending
+        pub_summary = _work_embedding_summary(pub_ref, to_compare)
+        active_summary = _work_embedding_summary(active_ref, to_compare)
         if pub_summary is not None and active_summary is not None:
-            for wid in remaining:
+            for wid in to_compare:
                 if pub_summary.get(wid) != active_summary.get(wid):
                     changed.add(wid)
             return changed, curation_pending
@@ -473,7 +632,7 @@ def _embedding_inputs_changed_works(
     if pub_windows_db is not None and _plain_file_size(pub_windows_db) > 0:
         changed.update(
             _snapshot_header_mismatches(
-                active_db,
+                active_ref,
                 pub_windows_db,
                 remaining,
                 allowed_file_ids=sem_current.get('allowed_file_ids'),
@@ -924,7 +1083,16 @@ def _estimate_artifacts_with_context(
         exact_peak_bytes = EMPTY_EXACT_SCHEMA_BYTES
         basis_method = 'empty_library_schema'
 
-    ratios = _INITIAL_SEMANTIC_RATIOS[resolved_engine]
+    from . import block_records, exact_index
+
+    is_legacy_unnormalized = bool(
+        current_exact_bytes > 0
+        and _exact_current
+        and not exact_index.is_sharded_active(_exact_current)
+        and _exact_current.get('block_format') != block_records.BLOCK_FORMAT
+    )
+    ratio_table = _LEGACY_INITIAL_SEMANTIC_RATIOS if is_legacy_unnormalized else _INITIAL_SEMANTIC_RATIOS
+    ratios = ratio_table[resolved_engine]
     catalog_files = catalog.get('files', {}) if isinstance(catalog.get('files'), dict) else {}
     ready_files = {
         fid: rec
@@ -1230,15 +1398,16 @@ def exact_build_needed(lib, *, rebuild: bool = False) -> bool:
     """Read-only check for whether _sync_exact would write extractions or a new generation."""
     if rebuild:
         return True
+    from . import exact_index
     from .service import EXTRACT_VERSION, INDEX_VERSION, catalog_signature
     from .structure import ANALYZER_VERSION
 
     current = _safe_json_dict(lib.state / 'current.json')
     if not current or not current.get('generation'):
         return True
-    database = current.get('database')
-    active_db = _safe_child(lib.state / 'generations', database) if isinstance(database, str) and '/' not in database else None
-    if active_db is None or _plain_file_size(active_db) == 0:
+    if not exact_index.is_sharded_active(current):
+        return True
+    if not exact_index.active_shards_intact(lib, current):
         return True
     if current.get('index_version') != INDEX_VERSION or current.get('structure_version') != ANALYZER_VERSION:
         return True

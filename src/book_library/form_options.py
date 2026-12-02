@@ -114,15 +114,29 @@ def _build(lib):
         with lib._db() as db:
             if getattr(db, 'is_sharded', False):
                 seen_facets = set()
-                for wid, shard_db in db.iter_work_shards():
+                edit_targets = {
+                    target
+                    for target, field in edits
+                    if field in ('bibliography', 'attribution', 'segments', 'profile')
+                }
+                unresolved_sections = {t for t in edit_targets if t.startswith('section_')}
+                unresolved_passages = {t for t in edit_targets if t.startswith('passage_')}
+                unresolved_other = {
+                    t for t in edit_targets
+                    if not t.startswith(('work_', 'section_', 'passage_'))
+                }
+                available_wids = [
+                    wid for wid in db.work_order
+                    if db.manifest['works'][wid].get('available', True)
+                ]
+                for wid, shard_db in db.iter_work_shards(available_wids):
                     wmeta = db.manifest['works'][wid]
-                    if not wmeta.get('available', True):
-                        continue
                     for row in shard_db.execute("SELECT id,title,author,data FROM works WHERE coalesce(json_extract(data,'$.available'),1) != 0"):
                         work = json.loads(row['data'])
                         work.update(id=row['id'], title=row['title'], author=row['author'])
                         works[row['id']] = work
                         target_works[row['id']] = row['id']
+                        unresolved_other.discard(row['id'])
                     if wid not in works:
                         continue
                     if wmeta.get('has_facets', True):
@@ -134,12 +148,27 @@ def _build(lib):
                     for row in shard_db.execute("SELECT id,work_id,json_extract(data,'$.source_bibliography') AS bibliography FROM sections WHERE json_extract(data,'$.source_bibliography') IS NOT NULL"):
                         section_sources.append((row['id'], row['work_id'], json.loads(row['bibliography'])))
                         target_works[row['id']] = row['work_id']
+                        unresolved_sections.discard(row['id'])
+                        unresolved_other.discard(row['id'])
+                    sec_pending = sorted(unresolved_sections | unresolved_other)
+                    for offset in range(0, len(sec_pending), 500):
+                        batch = sec_pending[offset:offset + 500]
+                        placeholders = ','.join('?' * len(batch))
+                        for row in shard_db.execute(f'SELECT id,work_id FROM sections WHERE id IN ({placeholders})', batch):
+                            if row['work_id'] in works:
+                                target_works[row['id']] = row['work_id']
+                            unresolved_sections.discard(row['id'])
+                            unresolved_other.discard(row['id'])
+                    pas_pending = sorted(unresolved_passages | unresolved_other)
+                    for offset in range(0, len(pas_pending), 500):
+                        batch = pas_pending[offset:offset + 500]
+                        placeholders = ','.join('?' * len(batch))
+                        for row in shard_db.execute(f'SELECT id,work_id FROM passages WHERE id IN ({placeholders})', batch):
+                            if row['work_id'] in works:
+                                target_works[row['id']] = row['work_id']
+                            unresolved_passages.discard(row['id'])
+                            unresolved_other.discard(row['id'])
                 facets.sort(key=lambda item: (item['facet'], item['value'].casefold(), item['value']))
-                wanted = sorted({target for target, field in edits if field in ('bibliography', 'attribution', 'segments', 'profile')} - target_works.keys())
-                for target in wanted:
-                    owner = db.find_owner('section', target) if target.startswith('section_') else db.find_owner('passage', target) if target.startswith('passage_') else (db.find_owner('section', target) or db.find_owner('passage', target))
-                    if owner in works:
-                        target_works[target] = owner
             else:
                 for row in db.execute("SELECT id,title,author,data FROM works WHERE coalesce(json_extract(data,'$.available'),1) != 0"):
                     work = json.loads(row['data'])

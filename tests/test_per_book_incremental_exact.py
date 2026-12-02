@@ -9,13 +9,14 @@ import fcntl
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 
 import pytest
 
-from book_library import block_records, exact_index, structure_cache
+from book_library import block_records, disk_guard, exact_index, form_options, passage_history, structure_cache
 from book_library.cli import parser, run
 from book_library.service import INDEX_VERSION, Library
-from book_library.storage import SCHEMA, atomic_json, open_sqlite
+from book_library.storage import SCHEMA, append_jsonl, atomic_json, now, open_sqlite, uid
 from book_library.storage_maintenance import storage
 from book_library.structure import STRUCTURE_SCHEMA
 from test_block_records_characterization import _synthetic_docx
@@ -1121,5 +1122,464 @@ def test_colliding_sharded_and_legacy_generation_ids_fail_closed(tmp_path):
     sc = structure_cache.maintain_structure_cache(lib, apply=False)
     if (lib.state / 'structure-analysis').exists():
         assert 'Conflicting exact generation representations' in sc.get('deferred', '')
+
+
+def test_publish_journal_unlink_failure_retains_published_generation(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    one = docx(root / 'One' / 'One.docx', [('Heading1', 'Ch1'), 'Harbor beacon one.'])
+    lib = seed(root, [{'title': 'Book One', 'paths': [one]}])
+    _add_synthetic_book(root, 'Book Two', 'Two', [('Heading1', 'Ch2'), 'Harbor beacon two.'])
+
+    # Case 1: OSError while clearing post-publish journals must keep published generation intact,
+    # leaving leftover build journals for maintenance (which clears them on sync/compact).
+    orig_finish = exact_index.finish_operation
+
+    def fail_unlink(gen_root, kind, identity):
+        raise PermissionError('simulated journal unlink failure')
+
+    monkeypatch.setattr(exact_index, 'finish_operation', fail_unlink)
+    res = lib.sync(semantic=False)
+    assert res['changed'] is True
+    published_gen = res['generation']
+    assert lib._active()['generation'] == published_gen
+    assert exact_index.active_shards_intact(lib)
+    assert len(lib.search('beacon', engine='exact')['direct']) == 2
+    # Maintenance at end of sync already reconciled the leftover build journals without deleting the generation.
+    ops_dir = lib.state / 'generations' / 'operations'
+    assert list(ops_dir.glob('*.json')) == []
+
+    # Also verify a non-OSError raised inside finish_operation AFTER current.json replacement
+    # does NOT run _cleanup_failed_build on the newly published generation, leaving journals for maintenance.
+    _add_synthetic_book(root, 'Book Three', 'Three', [('Heading1', 'Ch3'), 'Harbor beacon three.'])
+
+    def boom_after_publish(gen_root, kind, identity):
+        raise RuntimeError('unexpected post-publish failure')
+
+    monkeypatch.setattr(exact_index, 'finish_operation', boom_after_publish)
+    with pytest.raises(RuntimeError, match='unexpected post-publish failure'):
+        lib.sync(semantic=False)
+    gen3 = lib._active()['generation']
+    assert gen3 != published_gen
+    assert exact_index.active_shards_intact(lib)
+    assert len(lib.search('beacon', engine='exact')['direct']) == 3
+    assert list(ops_dir.glob('*.json')), 'Leftover build journals should remain until maintenance runs'
+
+    monkeypatch.setattr(exact_index, 'finish_operation', orig_finish)
+    compacted = storage(lib, compact=True)['exact']
+    assert compacted['applied'] is True
+    assert gen3 in compacted['retained_generations']
+    assert exact_index.active_shards_intact(lib)
+    assert list(ops_dir.glob('*.json')) == []
+
+
+def test_rollback_refuses_shard_with_unreadable_passages_table(tmp_path):
+    root = tmp_path / 'books'
+    one = docx(root / 'One' / 'One.docx', [('Heading1', 'Ch1'), 'First harbor watch.'])
+    lib = seed(root, [{'title': 'Book One', 'paths': [one]}])
+    gen1 = lib._active()['generation']
+    m1 = exact_index.load_active_manifest(lib)
+    shard1_path = lib.state / 'generations' / next(iter(m1['works'].values()))['shard_file']
+
+    # Modify Book One so Gen 2 builds a new shard while Gen 1 retains shard1.
+    docx(root / 'One' / 'One.docx', [('Heading1', 'Ch1'), 'Updated second harbor watch.'])
+    lib.sync(semantic=False)
+    gen2 = lib._active()['generation']
+    assert lib._active()['previous_generation'] == gen1
+
+    # Damage Gen 1's shard by dropping its passages table while keeping metadata intact.
+    with open_sqlite(shard1_path) as sdb:
+        sdb.execute('DROP TABLE passages')
+        sdb.commit()
+
+    with pytest.raises(sqlite3.Error):
+        exact_index.rollback_exact_generation(lib, target_generation=gen1)
+    assert lib._active()['generation'] == gen2
+    with pytest.raises(sqlite3.Error):
+        exact_index.rollback_exact_generation(lib)
+    assert lib._active()['generation'] == gen2
+    assert 'Updated second harbor watch' in lib.search('Updated second', engine='exact')['direct'][0]['text']
+
+
+def test_temporary_sqlite_connections_closed_on_setup_failure(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    one = docx(root / 'One' / 'One.docx', [('Heading1', 'Ch1'), 'Alpha ledger.'])
+    lib = seed(root, [{'title': 'Book One', 'paths': [one]}])
+
+    opened: list[object] = []
+    closed_flags: list[bool] = []
+    orig_open_sqlite = exact_index.open_sqlite
+
+    class _TrackedConn:
+        def __init__(self, inner):
+            self._inner = inner
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+            closed_flags.append(True)
+            self._inner.close()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def spy_open_sqlite(target, *args, **kwargs):
+        wrapped = _TrackedConn(orig_open_sqlite(target, *args, **kwargs))
+        opened.append(wrapped)
+        return wrapped
+
+    with lib._db() as db:
+        monkeypatch.setattr(exact_index, 'open_sqlite', spy_open_sqlite)
+        monkeypatch.setattr(
+            db,
+            '_populate_metadata',
+            lambda _conn: (_ for _ in ()).throw(RuntimeError('simulated metadata setup failure')),
+        )
+        with pytest.raises(RuntimeError, match='simulated metadata setup failure'):
+            db._get_empty_db()
+        assert db._empty_db is None
+        with pytest.raises(RuntimeError, match='simulated metadata setup failure'):
+            db._get_metadata_db()
+        assert db._metadata_db is None
+    assert len(opened) == 2
+    assert len(closed_flags) == 2
+    assert all(c.closed for c in opened)
+
+
+def test_exact_fts_search_hydrates_only_top_limit_rows_with_exact_bm25(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    one = docx(
+        root / 'One' / 'One.docx',
+        [
+            ('Heading1', 'Ch1a'), 'Harbor beacon lantern signal one.',
+            ('Heading1', 'Ch1b'), 'Harbor signal two with calm tide.',
+            ('Heading1', 'Ch1c'), 'Harbor beacon beacon beacon strong signal.',
+            ('Heading1', 'Ch1d'), 'Harbor channel four notes.',
+        ],
+    )
+    two = docx(
+        root / 'Two' / 'Two.docx',
+        [
+            ('Heading1', 'Ch2a'), 'Harbor beacon five watchtower.',
+            ('Heading1', 'Ch2b'), 'Harbor six shore log.',
+            ('Heading1', 'Ch2c'), 'Beacon seven coastal harbor entry.',
+            ('Heading1', 'Ch2d'), 'Harbor eight quiet reef.',
+        ],
+    )
+    three = docx(
+        root / 'Three' / 'Three.docx',
+        [
+            ('Heading1', 'Ch3a'), 'Harbor beacon nine headland.',
+            ('Heading1', 'Ch3b'), 'Harbor ten shoal mark.',
+            ('Heading1', 'Ch3c'), 'Beacon eleven harbor beacon alert.',
+            ('Heading1', 'Ch3d'), 'Harbor twelve anchorage.',
+        ],
+    )
+    lib = seed(root, [
+        {'title': 'Book One', 'paths': [one]},
+        {'title': 'Book Two', 'paths': [two]},
+        {'title': 'Book Three', 'paths': [three]},
+    ])
+
+    with lib._db() as db:
+        full_top = db.search_passages_fts(['"harbor"', '"beacon"'], limit=20)
+        assert len(full_top) == 12
+
+        hydrated_count = 0
+        saw_select_p_star_during_fts = False
+        orig_shard_for_work = db.shard_for_work
+
+        class _SpyShard:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, sql, params=()):
+                nonlocal hydrated_count, saw_select_p_star_during_fts
+                cur = self._inner.execute(sql, params)
+                if 'FROM passage_fts' in sql and 'p.*' in sql:
+                    saw_select_p_star_during_fts = True
+                if 'FROM passages WHERE rowid IN' in sql:
+                    rows = cur.fetchall()
+                    hydrated_count += len(rows)
+                    return iter(rows)
+                return cur
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        monkeypatch.setattr(db, 'shard_for_work', lambda wid: _SpyShard(orig_shard_for_work(wid)))
+        limited = db.search_passages_fts(['"harbor"', '"beacon"'], limit=3)
+
+    assert saw_select_p_star_during_fts is False
+    assert hydrated_count == 3
+    assert [r['id'] for r in limited] == [r['id'] for r in full_top[:3]]
+
+
+def test_corpus_wide_subquery_with_outer_work_filter_uses_corpus_fallback(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    a = docx(root / 'A' / 'A.docx', [('Heading1', 'ChA'), 'Alpha prose.'])
+    b = docx(root / 'B' / 'B.docx', [('Heading1', 'ChB'), 'Beta prose.'])
+    c = docx(root / 'C' / 'C.docx', [('Heading1', 'ChC'), 'Gamma prose.'])
+    lib = seed(root, [
+        {'title': 'Book A', 'author': 'Shared Author', 'paths': [a]},
+        {'title': 'Book B', 'author': 'Shared Author', 'paths': [b]},
+        {'title': 'Book C', 'author': 'Unique Author', 'paths': [c]},
+    ])
+    by_title = {book['title']: book['id'] for book in lib.books()}
+    wa, wb, wc = by_title['Book A'], by_title['Book B'], by_title['Book C']
+
+    with lib._db() as db:
+        # Outer work filter + cross-shard subquery must NOT route to wa's shard alone.
+        rows = db.execute(
+            'SELECT id FROM works WHERE id=? AND author IN (SELECT author FROM works WHERE id=?)',
+            (wa, wb),
+        ).fetchall()
+        assert [r['id'] for r in rows] == [wa]
+
+        no_rows = db.execute(
+            'SELECT id FROM works WHERE id=? AND author IN (SELECT author FROM works WHERE id=?)',
+            (wa, wc),
+        ).fetchall()
+        assert no_rows == []
+
+        # Correlated cross-shard EXISTS on non-entity column (author) must also use corpus fallback.
+        corr_rows = db.execute(
+            'SELECT id FROM works w WHERE id=? AND EXISTS (SELECT 1 FROM works w2 WHERE w2.author=w.author AND w2.id!=w.id)',
+            (wa,),
+        ).fetchall()
+        assert [r['id'] for r in corr_rows] == [wa]
+        corr_none = db.execute(
+            'SELECT id FROM works w WHERE id=? AND EXISTS (SELECT 1 FROM works w2 WHERE w2.author=w.author AND w2.id!=w.id)',
+            (wc,),
+        ).fetchall()
+        assert corr_none == []
+
+        # Proven shard-local correlated subqueries (like Library.book section listing) stay O(1) single-shard.
+        touched: list[str] = []
+        orig_shard_for_work = db.shard_for_work
+
+        def spy_shard_for_work(work_id: str):
+            touched.append(work_id)
+            return orig_shard_for_work(work_id)
+
+        monkeypatch.setattr(db, 'shard_for_work', spy_shard_for_work)
+        sec_rows = db.execute(
+            'SELECT s.id, s.title, '
+            '(SELECT id FROM passages WHERE section_id=s.id AND boilerplate=0 ORDER BY ordinal LIMIT 1) passage_id, '
+            '(SELECT count(*) FROM passages WHERE section_id=s.id AND boilerplate=0) count '
+            'FROM sections s WHERE work_id=? ORDER BY ordinal LIMIT ? OFFSET ?',
+            (wa, 10, 0),
+        ).fetchall()
+        assert len(sec_rows) >= 1
+        assert any(r['title'] == 'ChA' for r in sec_rows)
+        assert touched == [wa]
+
+
+def test_form_options_batches_edited_targets_per_open_shard_without_rescanning(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    books_spec = []
+    paths = []
+    for idx in range(18):
+        p = docx(
+            root / f'Vol{idx:02d}' / f'Vol{idx:02d}.docx',
+            [('Heading1', f'Chapter {idx:02d}'), f'Synthetic maritime log entry number {idx:02d}.'],
+        )
+        paths.append(p)
+        books_spec.append({'title': f'Volume {idx:02d}', 'author': f'Author {idx:02d}', 'paths': [p]})
+    lib = seed(root, books_spec)
+
+    # Save passage and section attributions across multiple works, including one we will remove.
+    by_title = {b['title']: b['id'] for b in lib.books()}
+    with lib._db() as db:
+        p0 = db.execute('SELECT id FROM passages WHERE work_id=? LIMIT 1', (by_title['Volume 00'],)).fetchone()['id']
+        s5 = db.execute(
+            "SELECT id FROM sections WHERE work_id=? AND title='Chapter 05' LIMIT 1",
+            (by_title['Volume 05'],),
+        ).fetchone()['id']
+        p17 = db.execute('SELECT id FROM passages WHERE work_id=? LIMIT 1', (by_title['Volume 17'],)).fetchone()['id']
+        p_removed = db.execute('SELECT id FROM passages WHERE work_id=? LIMIT 1', (by_title['Volume 16'],)).fetchone()['id']
+
+    lib.annotate(p0, {'field': 'attribution', 'value': 'Active Passage Contributor Zero', 'status': 'confirmed', 'evidence': 'Byline.'})
+    lib.annotate(s5, {'field': 'attribution', 'value': 'Active Section Contributor Five', 'status': 'confirmed', 'evidence': 'Heading.'})
+    lib.annotate(p17, {'field': 'attribution', 'value': 'Active Passage Contributor Seventeen', 'status': 'confirmed', 'evidence': 'Colophon.'})
+    lib.annotate(p_removed, {'field': 'attribution', 'value': 'Removed Book Contributor Sixteen', 'status': 'confirmed', 'evidence': 'Old copy.'})
+    paths[16].unlink()
+    lib.sync(semantic=False)
+
+    shard_opens: dict[str, int] = {}
+    orig_shard_for_work = exact_index.ShardedConnection.shard_for_work
+
+    def spy_shard_for_work(self, work_id: str):
+        shard_opens[work_id] = shard_opens.get(work_id, 0) + 1
+        return orig_shard_for_work(self, work_id)
+
+    monkeypatch.setattr(exact_index.ShardedConnection, 'shard_for_work', spy_shard_for_work)
+    monkeypatch.setattr(
+        exact_index.ShardedConnection,
+        'find_owner',
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError('form_options should batch lookups per open shard')),
+    )
+
+    opts = form_options.suggestions(lib, 'authors', limit=100)
+    author_values = {item['value'] for item in opts['options']}
+    assert 'Active Passage Contributor Zero' in author_values
+    assert 'Active Section Contributor Five' in author_values
+    assert 'Active Passage Contributor Seventeen' in author_values
+    assert 'Removed Book Contributor Sixteen' not in author_values
+    assert all(count == 1 for count in shard_opens.values())
+    assert len(shard_opens) == 17
+
+
+def test_historical_read_pins_generation_and_rechecks_checksum_before_rendering(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    book_file = docx(
+        root / 'One' / 'One.docx',
+        [('Heading1', 'Chapter One'), 'Original verified historical sentence for checksum test.'],
+    )
+    lib = seed(root, [{'title': 'Book One', 'paths': [book_file]}])
+    with lib._db() as db:
+        row = db.execute('SELECT id, work_id FROM passages LIMIT 1').fetchone()
+        pid, wid = row['id'], row['work_id']
+    passage_history.snapshot(lib, work_ids={wid})
+
+    # Part 1: even if a newer generation swaps active shards mid-historical_read, the pinned
+    # connection holds the validated shard from verification through rendering.
+    orig_resolve = passage_history.resolve
+
+    def swap_active_generation_after_resolve(*args, **kwargs):
+        rec = orig_resolve(*args, **kwargs)
+        assert rec is not None
+        # Mutate a fresh copy of the shard and publish it as a newer generation while historical_read is open.
+        m = exact_index.load_active_manifest(lib)
+        old_shard = lib.state / 'generations' / m['works'][wid]['shard_file']
+        alt_shard_id = 'shard_' + 'f' * 20
+        alt_shard = lib.state / 'generations' / 'shards' / f'{alt_shard_id}.sqlite3'
+        alt_shard.write_bytes(old_shard.read_bytes())
+        with open_sqlite(alt_shard) as sdb:
+            sdb.execute("UPDATE blocks SET text='Tampered text that fails checksum' WHERE work_id=?", (wid,))
+            sdb.commit()
+        alt_gen = 'gen_' + 'f' * 20
+        (lib.state / 'generations' / alt_gen).mkdir()
+        alt_manifest = {
+            **m,
+            'generation': alt_gen,
+            'previous_generation': m['generation'],
+            'works': {
+                wid: {
+                    **m['works'][wid],
+                    'shard_id': alt_shard_id,
+                    'shard_file': f'shards/{alt_shard_id}.sqlite3',
+                    'shard_bytes': alt_shard.stat().st_size,
+                    'shard_mtime_ns': alt_shard.stat().st_mtime_ns,
+                }
+            },
+        }
+        atomic_json(lib.state / 'generations' / alt_gen / 'generation.json', alt_manifest)
+        atomic_json(lib.state / 'current.json', {**lib._active(), 'generation': alt_gen, 'manifest': f'{alt_gen}/generation.json'})
+        return rec
+
+    monkeypatch.setattr(passage_history, 'resolve', swap_active_generation_after_resolve)
+    result = passage_history.historical_read(lib, pid)
+    assert 'Original verified historical sentence' in result['passage']['text']
+    assert all('Tampered text' not in b['text'] for b in result['blocks'])
+
+    # Part 2: direct unpinned HistoricalLibrary against the tampered active generation must refuse to render.
+    monkeypatch.setattr(passage_history, 'resolve', orig_resolve)
+    saved = passage_history._load_extent_record(lib, pid)
+    assert saved is not None
+    with pytest.raises(ValueError, match='Saved passage is unavailable'):
+        passage_history.HistoricalLibrary(lib, saved)._db()
+
+
+def test_normal_sync_repairs_missing_active_shard_without_rewriting_healthy_shards(tmp_path):
+    root = tmp_path / 'books'
+    one = docx(root / 'One' / 'One.docx', [('Heading1', 'Ch1'), 'First intact book prose.'])
+    two = docx(root / 'Two' / 'Two.docx', [('Heading1', 'Ch2'), 'Second intact book prose.'])
+    lib = seed(root, [
+        {'title': 'Book One', 'paths': [one]},
+        {'title': 'Book Two', 'paths': [two]},
+    ])
+    by_title = {b['title']: b['id'] for b in lib.books()}
+    w1, w2 = by_title['Book One'], by_title['Book Two']
+    with lib._db() as db:
+        p1 = db.execute('SELECT id FROM passages WHERE work_id=? LIMIT 1', (w1,)).fetchone()['id']
+    lib.annotate(p1, {'field': 'attribution', 'value': 'Verified Author One', 'status': 'confirmed', 'evidence': 'Title page.'})
+    lib.sync(semantic=False)
+    assert disk_guard.exact_build_needed(lib) is False
+
+    before = _shard_snapshot(lib)
+    m = exact_index.load_active_manifest(lib)
+    missing_shard = lib.state / 'generations' / m['works'][w1]['shard_file']
+    missing_shard.unlink()
+    assert not missing_shard.exists()
+
+    # Disk guard and normal sync both detect the missing shard and repair ONLY Book One.
+    assert disk_guard.exact_build_needed(lib) is True
+    repaired = lib.sync(semantic=False)
+    assert repaired['changed'] is True
+    assert repaired['rebuilt_works'] == 1
+    assert repaired['reused_works'] == 1
+    after = _shard_snapshot(lib)
+    assert after[w2] == before[w2], 'Healthy Book Two shard must not be rewritten'
+    assert after[w1] != before[w1]
+
+    hit = lib.search('First intact book', engine='exact')['direct'][0]
+    assert hit['attribution'] == 'Verified Author One'
+    assert disk_guard.exact_build_needed(lib) is False
+    assert lib.sync(semantic=False)['changed'] is False
+
+
+def test_restored_book_passage_edit_included_in_signature_and_revocation_rebuilds(tmp_path):
+    root = tmp_path / 'books'
+    one = docx(root / 'One' / 'One.docx', [('Heading1', 'Ch1'), 'Restorable harbor signal sentence.'])
+    two = docx(root / 'Two' / 'Two.docx', [('Heading1', 'Ch2'), 'Unchanged companion volume sentence.'])
+    saved_one_bytes = one.read_bytes()
+    lib = seed(root, [
+        {'title': 'Book One', 'author': 'Original Volume Author', 'paths': [one]},
+        {'title': 'Book Two', 'author': 'Companion Author', 'paths': [two]},
+    ])
+    by_title = {b['title']: b['id'] for b in lib.books()}
+    w1, w2 = by_title['Book One'], by_title['Book Two']
+    with lib._db() as db:
+        p1 = db.execute('SELECT id FROM passages WHERE work_id=? LIMIT 1', (w1,)).fetchone()['id']
+
+    edit_rec = lib.annotate(
+        p1,
+        {'field': 'attribution', 'value': 'Custom Passage Credit', 'status': 'confirmed', 'evidence': 'Margin note.'},
+    )
+    lib.sync(semantic=False)
+    assert lib.read(p1)['passage']['attribution'] == 'Custom Passage Credit'
+
+    # Remove Book One -> tombstone generation has 0 passages for Book One.
+    one.unlink()
+    tomb = lib.sync(semantic=False)
+    assert tomb['changed'] is True and tomb['rebuilt_works'] == 1 and tomb['reused_works'] == 1
+
+    # Restore exact same bytes -> passage ID returns and saved passage attribution is reapplied.
+    one.write_bytes(saved_one_bytes)
+    restored = lib.sync(semantic=False)
+    assert restored['changed'] is True and restored['rebuilt_works'] == 1 and restored['reused_works'] == 1
+    assert lib.read(p1)['passage']['attribution'] == 'Custom Passage Credit'
+    snap_after_restore = _shard_snapshot(lib)
+
+    # Touching Book Two keeps restored Book One's shard reused (proving signature matches resolve_edit_owners).
+    lib.annotate(w2, {'field': 'notes', 'value': 'Companion note.', 'status': 'confirmed', 'evidence': 'Catalog.'})
+    other_sync = lib.sync(semantic=False)
+    assert other_sync['rebuilt_works'] == 1 and other_sync['reused_works'] == 1
+    assert _shard_snapshot(lib)[w1] == snap_after_restore[w1]
+
+    # Retract the restored passage attribution -> Book One MUST rebuild (not reuse!) and clear the revoked credit.
+    snap_before_revoke = _shard_snapshot(lib)
+    append_jsonl(
+        lib.state / 'curation.jsonl',
+        {'id': uid('edit'), 'operation': 'retract', 'retracts': [edit_rec['id']], 'origin': 'user', 'created_at': now()},
+    )
+    revoked_sync = lib.sync(semantic=False)
+    assert revoked_sync['changed'] is True
+    assert revoked_sync['rebuilt_works'] == 1
+    assert revoked_sync['reused_works'] == 1
+    assert _shard_snapshot(lib)[w2] == snap_before_revoke[w2]
+    assert _shard_snapshot(lib)[w1] != snap_before_revoke[w1]
+    assert lib.read(p1)['passage']['attribution'] == 'Original Volume Author'
+
 
 

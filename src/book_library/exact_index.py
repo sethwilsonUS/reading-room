@@ -18,6 +18,7 @@ from collections.abc import Iterator, Mapping, Sequence
 import datetime as dt
 import fcntl
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -489,31 +490,99 @@ def resolve_edit_owners(
         return by_work
     known_works = set(cat.get('works', ()))
     reg_records = (section_registry or {}).get('records', {})
-    owner_cache: dict[str, str | None] = {}
+    unresolved_sections: set[str] = set()
+    unresolved_passages: set[str] = set()
     for (target_id, field), event in edits.items():
         if target_id in known_works:
-            owner = target_id
-        elif target_id in owner_cache:
-            owner = owner_cache[target_id]
+            by_work.setdefault(target_id, []).append((target_id, field, event))
+            continue
+        if target_id in reg_records and isinstance(reg_records[target_id], Mapping):
+            wid = reg_records[target_id].get('work_id')
+            if isinstance(wid, str) and wid in known_works:
+                by_work.setdefault(wid, []).append((target_id, field, event))
+                continue
+        if target_id.startswith('section_'):
+            unresolved_sections.add(target_id)
+        elif target_id.startswith('passage_'):
+            unresolved_passages.add(target_id)
+
+    if old_conn is not None and (unresolved_sections or unresolved_passages):
+        owner_map: dict[str, str] = {}
+        if getattr(old_conn, 'is_sharded', False):
+            for wid in old_conn.work_order:
+                if not unresolved_sections and not unresolved_passages:
+                    break
+                if wid not in known_works:
+                    continue
+                if not _plain(old_conn.shard_path(wid)):
+                    continue
+                shard_db = old_conn.shard_for_work(wid)
+                if unresolved_sections:
+                    ordered = sorted(unresolved_sections)
+                    for offset in range(0, len(ordered), 500):
+                        batch = ordered[offset:offset + 500]
+                        placeholders = ','.join('?' * len(batch))
+                        for row in shard_db.execute(
+                            f'SELECT id, work_id FROM sections WHERE id IN ({placeholders})',
+                            batch,
+                        ):
+                            if row[1] in known_works:
+                                owner_map[row[0]] = row[1]
+                                unresolved_sections.discard(row[0])
+                if unresolved_passages:
+                    ordered = sorted(unresolved_passages)
+                    for offset in range(0, len(ordered), 500):
+                        batch = ordered[offset:offset + 500]
+                        placeholders = ','.join('?' * len(batch))
+                        for row in shard_db.execute(
+                            f'SELECT id, work_id FROM passages WHERE id IN ({placeholders})',
+                            batch,
+                        ):
+                            if row[1] in known_works:
+                                owner_map[row[0]] = row[1]
+                                unresolved_passages.discard(row[0])
         else:
-            owner = None
-            if target_id in reg_records and isinstance(reg_records[target_id], Mapping):
-                wid = reg_records[target_id].get('work_id')
-                if isinstance(wid, str) and wid in known_works:
-                    owner = wid
-            if owner is None and old_conn is not None:
-                if target_id.startswith('section_'):
-                    row = old_conn.execute('SELECT work_id FROM sections WHERE id=?', (target_id,)).fetchone()
-                    if row is not None and row[0] in known_works:
-                        owner = row[0]
-                elif target_id.startswith('passage_'):
-                    row = old_conn.execute('SELECT work_id FROM passages WHERE id=?', (target_id,)).fetchone()
-                    if row is not None and row[0] in known_works:
-                        owner = row[0]
-            owner_cache[target_id] = owner
-        if owner is not None:
-            by_work.setdefault(owner, []).append((target_id, field, event))
+            for table, pending in (('sections', unresolved_sections), ('passages', unresolved_passages)):
+                ordered = sorted(pending)
+                for offset in range(0, len(ordered), 500):
+                    batch = ordered[offset:offset + 500]
+                    placeholders = ','.join('?' * len(batch))
+                    for row in old_conn.execute(
+                        f'SELECT id, work_id FROM {table} WHERE id IN ({placeholders})',
+                        batch,
+                    ):
+                        if row[1] in known_works:
+                            owner_map[row[0]] = row[1]
+        for (target_id, field), event in edits.items():
+            owner = owner_map.get(target_id)
+            if owner is not None:
+                by_work.setdefault(owner, []).append((target_id, field, event))
     return by_work
+
+
+def active_shards_intact(lib, active: Mapping[str, Any] | None = None) -> bool:
+    """Return True iff the active sharded manifest validates and every shard is an ordinary non-empty file."""
+    pointer = active if active is not None else lib._active()
+    if not is_sharded_active(pointer):
+        return False
+    try:
+        manifest = load_active_manifest(lib, pointer)
+    except (ValueError, KeyError, TypeError, OSError):
+        return False
+    gen_root = generations_root(lib)
+    for work_entry in manifest['works'].values():
+        shard_path = gen_root / work_entry['shard_file']
+        if not _plain(shard_path):
+            return False
+        try:
+            st = shard_path.lstat()
+        except OSError:
+            return False
+        if st.st_size <= 0:
+            return False
+        if 'shard_bytes' in work_entry and st.st_size != work_entry['shard_bytes']:
+            return False
+    return True
 
 
 def can_reuse_shard(
@@ -556,11 +625,14 @@ def build_work_shard(
     *,
     index_version: str,
     structure_version: str,
+    extract_version: str | None = None,
+    section_registry: Mapping[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Index one work into a brand-new immutable SQLite shard under an ADR 0009 journal."""
     from . import block_records
-    from .service import compact
+    from .service import EXTRACT_VERSION, compact
 
+    resolved_extract_version = EXTRACT_VERSION if extract_version is None else extract_version
     gen_root = generations_root(lib)
     if (gen_root.exists() or gen_root.is_symlink()) and not _plain(gen_root, directory=True):
         raise ValueError('Exact generations require an ordinary directory.')
@@ -574,9 +646,37 @@ def build_work_shard(
     final = folder / f'{shard_id}.sqlite3'
     pending.unlink(missing_ok=True)
     db = open_sqlite(pending)
+    actual_work_signature = work_signature
     try:
         db.executescript(SHARD_SCHEMA)
         lib._index_work(db, w, files, edits)
+        # Derive the persisted work signature from the exact work, section, and passage
+        # targets materialized in this rebuilt shard (plus section_registry owners) so
+        # restored passage/section edits after a tombstone round-trip are always hashed.
+        shard_targets: set[str] = {work_id}
+        shard_targets.update(row[0] for row in db.execute('SELECT id FROM sections'))
+        shard_targets.update(row[0] for row in db.execute('SELECT id FROM passages'))
+        reg_records = (section_registry or {}).get('records', {})
+        if isinstance(reg_records, Mapping):
+            for tid, rec in reg_records.items():
+                if isinstance(tid, str) and isinstance(rec, Mapping) and rec.get('work_id') == work_id:
+                    shard_targets.add(tid)
+        applied_work_edits = [
+            (target_id, field, event)
+            for (target_id, field), event in edits.items()
+            if target_id in shard_targets
+        ]
+        actual_work_signature = compute_work_signature(
+            work_id,
+            w,
+            files,
+            applied_work_edits,
+            lib.state,
+            index_version=index_version,
+            extract_version=resolved_extract_version,
+            structure_version=structure_version,
+            block_format=block_records.BLOCK_FORMAT,
+        )
         db.execute(
             'INSERT INTO works VALUES(?,?,?,?)',
             (work_id, w['title'], w['author'], compact(w)),
@@ -601,7 +701,7 @@ def build_work_shard(
             [
                 ('shard_id', shard_id),
                 ('work_id', work_id),
-                ('work_signature', work_signature),
+                ('work_signature', actual_work_signature),
                 ('block_format', block_records.BLOCK_FORMAT),
                 ('index_version', index_version),
                 ('structure_version', structure_version),
@@ -626,7 +726,7 @@ def build_work_shard(
     entry = {
         'shard_id': shard_id,
         'shard_file': f'shards/{shard_id}.sqlite3',
-        'work_signature': work_signature,
+        'work_signature': actual_work_signature,
         'structure_signature': structure_signature,
         'title': str(w.get('title', '')),
         'author': str(w.get('author', '')),
@@ -713,10 +813,18 @@ def publish_generation(
         'block_format': block_records.BLOCK_FORMAT,
     }
     atomic_json(lib.state / 'current.json', current)
-    # Only after current.json is published are the build ownership journals cleared.
-    finish_operation(gen_root, 'generation', gen_id)
+    # Atomic pointer replacement is the publication commit point. Clearing build
+    # ownership journals is best-effort afterward: leave any un-unlinked journal
+    # for maintenance rather than failing or deleting the published generation.
+    try:
+        finish_operation(gen_root, 'generation', gen_id)
+    except OSError:
+        pass
     for shard_id in new_shards:
-        finish_operation(gen_root, 'shard', shard_id)
+        try:
+            finish_operation(gen_root, 'shard', shard_id)
+        except OSError:
+            pass
     return current
 
 
@@ -856,6 +964,7 @@ def rollback_exact_generation(lib, target_generation: str | None = None) -> dict
                     meta = dict(shard_db.execute('SELECT key, value FROM metadata').fetchall())
                     if meta.get('shard_id') != work_entry['shard_id'] or meta.get('work_id') != work_id:
                         raise ValueError(f"Rollback shard metadata mismatch: {work_entry['shard_id']}")
+                    shard_db.execute('SELECT 1 FROM passages LIMIT 1').fetchall()
             readers_lock = gen_root / 'readers.lock'
             if (readers_lock.exists() or readers_lock.is_symlink()) and not _plain(readers_lock):
                 raise ValueError('Exact readers lock must be an ordinary file.')
@@ -876,6 +985,8 @@ def rollback_exact_generation(lib, target_generation: str | None = None) -> dict
             }
         elif has_legacy:
             info, _ = _legacy_generation_info(legacy)
+            with connect(legacy) as legacy_db:
+                legacy_db.execute('SELECT 1 FROM passages LIMIT 1').fetchall()
             pointer = {
                 'generation': info['generation'],
                 'database': info['database'],
@@ -1509,6 +1620,139 @@ def _extract_where_span(sql: str) -> tuple[int, int] | None:
     return (where_start, n) if where_start is not None else None
 
 
+_COL_EQ_COL_RE = re.compile(
+    r'^(?:([a-z_][a-z0-9_]*)\.)?([a-z_][a-z0-9_]*)\s*=\s*(?:([a-z_][a-z0-9_]*)\.)?([a-z_][a-z0-9_]*)$',
+    re.I,
+)
+_SHARD_LOCAL_KEY_TABLES = {
+    'work_id': 'works',
+    'section_id': 'sections',
+    'passage_id': 'passages',
+    'unit_id': 'reading_units',
+    'block_id': 'blocks',
+    'file_id': 'block_files',
+}
+
+
+def _extract_outer_and_subqueries(sql: str) -> tuple[str, list[str]]:
+    """Return depth-0 outer SQL (with parenthesized bodies blanked) and all ``(SELECT ...)`` bodies."""
+    outer_chars: list[str] = []
+    subqueries: list[str] = []
+    paren_stack: list[tuple[int, bool]] = []
+    in_quote: str | None = None
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if in_quote is not None:
+            if not paren_stack:
+                outer_chars.append(ch)
+            if ch == in_quote:
+                if i + 1 < n and sql[i + 1] == in_quote:
+                    if not paren_stack:
+                        outer_chars.append(sql[i + 1])
+                    i += 2
+                    continue
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            if not paren_stack:
+                outer_chars.append(ch)
+            i += 1
+            continue
+        if ch == '(':
+            if not paren_stack:
+                outer_chars.append(' ')
+            j = i + 1
+            while j < n and sql[j].isspace():
+                j += 1
+            is_select = (
+                sql[j:j + 6].lower() == 'select'
+                and (j + 6 == n or not (sql[j + 6].isalnum() or sql[j + 6] == '_'))
+            )
+            paren_stack.append((i + 1, is_select))
+            i += 1
+            continue
+        if ch == ')':
+            if paren_stack:
+                start_idx, is_select = paren_stack.pop()
+                if is_select:
+                    subqueries.append(sql[start_idx:i].strip())
+            else:
+                outer_chars.append(ch)
+            i += 1
+            continue
+        if not paren_stack:
+            outer_chars.append(ch)
+        i += 1
+    return ''.join(outer_chars), subqueries
+
+
+def _subqueries_are_shard_local(norm: str) -> tuple[bool, list[tuple[str, str]]]:
+    """Return ``(all_local, outer_table_pairs)`` proving every subquery is shard-local."""
+    outer_sql, subqueries = _extract_outer_and_subqueries(norm)
+    outer_pairs, _ = _referenced_tables(outer_sql)
+    if not subqueries:
+        return True, outer_pairs
+    outer_aliases: dict[str, str] = {}
+    for table, alias in outer_pairs:
+        outer_aliases[table] = table
+        if alias:
+            outer_aliases[alias] = table
+    if not outer_aliases:
+        return False, outer_pairs
+
+    for sub in subqueries:
+        sub_stripped = _strip_sql_quotes(sub)
+        if _has_top_level_compound(sub) or _SUBQUERY_RE.search(sub_stripped):
+            return False, outer_pairs
+        sub_pairs, sub_tables = _referenced_tables(sub)
+        if not sub_tables or sub_tables <= {'json_each'}:
+            continue
+        span = _extract_where_span(sub)
+        if span is None:
+            return False, outer_pairs
+        sub_where = sub[span[0]:span[1]]
+        if _has_top_level_or(sub_where):
+            return False, outer_pairs
+        inner_aliases: dict[str, str] = {}
+        for table, alias in sub_pairs:
+            inner_aliases[table] = table
+            if alias:
+                inner_aliases[alias] = table
+        correlated = False
+        for conjunct in _split_top_level_and(sub_where):
+            m = _COL_EQ_COL_RE.fullmatch(conjunct.strip())
+            if not m:
+                continue
+            q1, c1, q2, c2 = (g.lower() if g else '' for g in m.groups())
+            for inner_q, inner_c, outer_q, outer_c in ((q1, c1, q2, c2), (q2, c2, q1, c1)):
+                if not outer_q or outer_q not in outer_aliases or outer_q in inner_aliases:
+                    continue
+                if inner_q and inner_q not in inner_aliases:
+                    continue
+                outer_table = outer_aliases[outer_q]
+                expected_table = _SHARD_LOCAL_KEY_TABLES.get(inner_c)
+                if expected_table is None:
+                    continue
+                if outer_c == inner_c:
+                    correlated = True
+                    break
+                if expected_table == 'block_files' and outer_table == 'block_files' and outer_c == 'file_id':
+                    correlated = True
+                    break
+                if outer_table == expected_table and outer_c == 'id':
+                    correlated = True
+                    break
+            if correlated:
+                break
+        if not correlated:
+            return False, outer_pairs
+    return True, outer_pairs
+
+
 def _referenced_tables(sql: str) -> tuple[list[tuple[str, str]], set[str]]:
     pairs: list[tuple[str, str]] = []
     names: set[str] = set()
@@ -1709,9 +1953,13 @@ class ShardedConnection:
         self._ensure_open()
         if self._empty_db is None:
             conn = open_sqlite(':memory:')
-            conn.row_factory = sqlite3.Row
-            conn.executescript(SHARD_SCHEMA)
-            self._populate_metadata(conn)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.executescript(SHARD_SCHEMA)
+                self._populate_metadata(conn)
+            except BaseException:
+                conn.close()
+                raise
             self._empty_db = conn
         return self._empty_db
 
@@ -1730,9 +1978,13 @@ class ShardedConnection:
         self._ensure_open()
         if self._metadata_db is None:
             conn = open_sqlite(':memory:')
-            conn.row_factory = sqlite3.Row
-            conn.execute('CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT)')
-            self._populate_metadata(conn)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute('CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT)')
+                self._populate_metadata(conn)
+            except BaseException:
+                conn.close()
+                raise
             self._metadata_db = conn
         return self._metadata_db
 
@@ -1846,33 +2098,42 @@ class ShardedConnection:
             return []
 
         full_expr = ' OR '.join(phrases)
-        filter_sql = ''
+        cand_parts = [
+            'SELECT p.rowid AS _fts_rowid, ds.sz AS _fts_sz '
+            'FROM passage_fts '
+            'JOIN passages p ON p.rowid = passage_fts.rowid '
+            'JOIN passage_fts_docsize ds ON ds.id = p.rowid '
+            'WHERE passage_fts MATCH ? AND p.boilerplate=0'
+        ]
         filter_args: list[Any] = []
         if text_type:
-            filter_sql += (
+            cand_parts.append(
                 " AND (COALESCE(json_extract(p.data,'$.text_type'),'unknown')=?"
                 " OR EXISTS (SELECT 1 FROM json_each(p.data,'$.text_types') WHERE value=?))"
             )
             filter_args.extend([text_type, text_type])
         if subject:
-            filter_sql += (
+            cand_parts.append(
                 ' AND EXISTS (SELECT 1 FROM facets f '
                 'WHERE f.target_id IN (p.work_id,p.section_id) '
                 'AND f.facet=? AND f.value=? COLLATE NOCASE)'
             )
             filter_args.extend(['subjects', subject])
         if form:
-            filter_sql += (
+            cand_parts.append(
                 ' AND EXISTS (SELECT 1 FROM facets f '
                 'WHERE f.target_id IN (p.work_id,p.section_id) '
                 'AND f.facet=? AND f.value=? COLLATE NOCASE)'
             )
             filter_args.extend(['forms', form])
+        cand_sql = ''.join(cand_parts)
 
         multi_phrase = len(phrases) > 1
         needs_facets = bool(subject or form)
         global_nhit = [0] * len(phrases)
-        candidates: list[tuple[int, int, int, dict[int, float], sqlite3.Row]] = []
+        # Keep only compact scoring inputs until global IDF totals are complete;
+        # full passage rows are hydrated only for the final top-`limit` winners.
+        candidates: list[tuple[int, int, int, dict[int, float]]] = []
 
         for work_index, work_id in enumerate(self.work_order):
             wmeta = self._works[work_id]
@@ -1906,22 +2167,14 @@ class ShardedConnection:
 
             tokens_s = wmeta['fts_total_tokens']
             avgdl_s = (tokens_s / n_s) if tokens_s > 0 else 1.0
-            cand_sql = (
-                'SELECT p.rowid AS _fts_rowid, ds.sz AS _fts_sz, p.* '
-                'FROM passage_fts '
-                'JOIN passages p ON p.rowid = passage_fts.rowid '
-                'JOIN passage_fts_docsize ds ON ds.id = p.rowid '
-                f'WHERE passage_fts MATCH ? AND p.boilerplate=0{filter_sql}'
-            )
-            fetched = sdb.execute(cand_sql, [full_expr, *filter_args]).fetchall()
-            cand_rows: dict[int, tuple[sqlite3.Row, int]] = {
-                int(row['_fts_rowid']): (row, decode_docsize_tokens(row['_fts_sz']))
-                for row in fetched
+            cand_dl: dict[int, int] = {
+                int(row[0]): decode_docsize_tokens(row[1])
+                for row in sdb.execute(cand_sql, [full_expr, *filter_args])
             }
             freqs_by_doc: dict[int, dict[int, float]] = {}
 
             for pi, phrase in enumerate(phrases):
-                if not cand_rows:
+                if not cand_dl:
                     if multi_phrase:
                         global_nhit[pi] += int(
                             sdb.execute(
@@ -1941,32 +2194,53 @@ class ShardedConnection:
                 idf_s = _fts5_idf(n_s, nhit_s)
                 for rowid_val, score_s in pm:
                     rid = int(rowid_val)
-                    if rid in cand_rows:
-                        dl = cand_rows[rid][1]
+                    dl = cand_dl.get(rid)
+                    if dl is not None:
                         freq = _invert_bm25_freq(float(score_s), idf_s, dl, avgdl_s)
                         if freq > 0.0:
                             freqs_by_doc.setdefault(rid, {})[pi] = freq
 
-            for rid, (row, dl) in cand_rows.items():
+            for rid, dl in cand_dl.items():
                 pfreqs = freqs_by_doc.get(rid)
                 if pfreqs:
-                    candidates.append((work_index, rid, dl, pfreqs, row))
+                    candidates.append((work_index, rid, dl, pfreqs))
 
         if not candidates:
             return []
 
         global_idfs = [_fts5_idf(global_n, nh) if nh > 0 else 0.0 for nh in global_nhit]
-        scored: list[tuple[float, int, int, sqlite3.Row]] = []
-        for work_index, rid, dl, pfreqs, row in candidates:
-            k_term = 1.2 * (0.25 + 0.75 * dl / global_avgdl)
-            score = -sum(
-                global_idfs[pi] * (freq * 2.2) / (freq + k_term)
-                for pi, freq in pfreqs.items()
-            )
-            scored.append((score, work_index, rid, row))
 
-        scored.sort(key=lambda item: (item[0], item[1], item[2]))
-        return [item[3] for item in scored[:limit]]
+        def _scored_items() -> Iterator[tuple[float, int, int]]:
+            for work_index, rid, dl, pfreqs in candidates:
+                k_term = 1.2 * (0.25 + 0.75 * dl / global_avgdl)
+                score = -sum(
+                    global_idfs[pi] * (freq * 2.2) / (freq + k_term)
+                    for pi, freq in pfreqs.items()
+                )
+                yield (score, work_index, rid)
+
+        winners = heapq.nsmallest(limit, _scored_items())
+        rids_by_work: dict[int, list[int]] = {}
+        for _score, work_index, rid in winners:
+            rids_by_work.setdefault(work_index, []).append(rid)
+
+        hydrated: dict[tuple[int, int], sqlite3.Row] = {}
+        for work_index, rids in rids_by_work.items():
+            sdb = self.shard_for_work(self.work_order[work_index])
+            for offset in range(0, len(rids), 500):
+                batch = rids[offset:offset + 500]
+                placeholders = ','.join('?' * len(batch))
+                for row in sdb.execute(
+                    f'SELECT rowid AS _fts_rowid, * FROM passages WHERE rowid IN ({placeholders})',
+                    batch,
+                ):
+                    hydrated[(work_index, int(row['_fts_rowid']))] = row
+
+        return [
+            hydrated[(work_index, rid)]
+            for _score, work_index, rid in winners
+            if (work_index, rid) in hydrated
+        ]
 
     def _route_single_shard(
         self,
@@ -2052,12 +2326,17 @@ class ShardedConnection:
         has_compound = _has_top_level_compound(norm)
         has_subquery = bool(_SUBQUERY_RE.search(stripped))
         is_cte = stripped_lower.lstrip().startswith('with ')
-        if not has_compound and isinstance(params, (tuple, list)):
-            routed, owner = self._route_single_shard(norm, params, table_pairs)
-            if routed:
-                if owner is None:
-                    return self._get_empty_db().execute(sql, params)
-                return self.shard_for_work(owner).execute(sql, params)
+        if not has_compound and not is_cte and isinstance(params, (tuple, list)):
+            can_route = True
+            routing_tables = table_pairs
+            if has_subquery:
+                can_route, routing_tables = _subqueries_are_shard_local(norm)
+            if can_route:
+                routed, owner = self._route_single_shard(norm, params, routing_tables)
+                if routed:
+                    if owner is None:
+                        return self._get_empty_db().execute(sql, params)
+                    return self.shard_for_work(owner).execute(sql, params)
 
         # Aggregate COUNT / SUM across all shards without GROUP BY, DISTINCT, LIMIT, subqueries, CTEs, or compound ops.
         agg_match = (

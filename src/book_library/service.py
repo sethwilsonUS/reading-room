@@ -369,7 +369,7 @@ class Library:
             from .structure import ANALYZER_VERSION
             curation_hash=digest(self.state/'curation.jsonl') if (self.state/'curation.jsonl').exists() else ''
             source_signature=catalog_signature(cat)
-            if not changed and not rebuild and current and current.get('format')==exact_index.GENERATION_FORMAT and current.get('index_version')==INDEX_VERSION and current.get('structure_version')==ANALYZER_VERSION and current.get('curation_hash')==curation_hash and current.get('source_signature')==source_signature:
+            if not changed and not rebuild and current and current.get('format')==exact_index.GENERATION_FORMAT and current.get('index_version')==INDEX_VERSION and current.get('structure_version')==ANALYZER_VERSION and current.get('curation_hash')==curation_hash and current.get('source_signature')==source_signature and exact_index.active_shards_intact(self,current):
                 from .semantic_library import refresh_acquisition_statuses
                 if refresh_acquisition_statuses(self,cat):
                     atomic_json(self.state/'catalog.json',cat)
@@ -447,6 +447,11 @@ class Library:
                     )
 
                 affected_old_work_ids=(set(to_build) & old_work_ids) | (old_work_ids - set(works))
+                if old_conn is not None and getattr(old_conn,'is_sharded',False):
+                    affected_old_work_ids={
+                        wid for wid in affected_old_work_ids
+                        if old_conn.shard_path(wid).is_file() and not old_conn.shard_path(wid).is_symlink()
+                    }
                 if old_conn is not None and affected_old_work_ids:
                     from .passage_history import snapshot
                     snapshot(self,work_ids=affected_old_work_ids,old_db=old_conn)
@@ -471,6 +476,7 @@ class Library:
                     shard_id,entry=exact_index.build_work_shard(
                         self,workid,w,files,edits,work_sigs[workid],
                         index_version=INDEX_VERSION,structure_version=ANALYZER_VERSION,
+                        extract_version=EXTRACT_VERSION,section_registry=self._section_registry,
                     )
                     new_shards.append(shard_id)
                     works_entries[workid]=entry
@@ -489,7 +495,8 @@ class Library:
                     gen_id=gen,
                 )
             except BaseException:
-                exact_index._cleanup_failed_build(gen_root,gen,new_shards)
+                if self._active().get('generation')!=gen:
+                    exact_index._cleanup_failed_build(gen_root,gen,new_shards)
                 raise
             from .semantic_library import refresh_acquisition_statuses
             refresh_acquisition_statuses(self,cat)
