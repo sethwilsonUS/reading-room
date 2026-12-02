@@ -92,7 +92,15 @@ def _pattern_for_kind(kind: Any):
     return None
 
 
-def begin_operation(root: Path, kind: str, identity: str, *, snapshot_id: str | None = None, action: str = 'build') -> dict[str, Any]:
+def begin_operation(
+    root: Path,
+    kind: str,
+    identity: str,
+    *,
+    snapshot_id: str | None = None,
+    action: str = 'build',
+    scope: str | None = None,
+) -> dict[str, Any]:
     """Record ownership before creating files; the semantic writer is held.
 
     The journal lives outside the generated directory and is removed last, so
@@ -103,9 +111,13 @@ def begin_operation(root: Path, kind: str, identity: str, *, snapshot_id: str | 
         raise ValueError('Invalid semantic operation identity.')
     if kind == 'generation' and (not isinstance(snapshot_id, str) or not SNAPSHOT.fullmatch(snapshot_id)):
         raise ValueError('Invalid semantic operation snapshot.')
+    if scope is not None and (kind != 'shard' or scope not in {'final', 'all'}):
+        raise ValueError('Invalid semantic operation scope.')
     operation: dict[str, Any] = {'version': 1, 'kind': kind, 'identity': identity, 'action': action}
     if kind == 'generation':
         operation['snapshot_id'] = snapshot_id
+    elif kind == 'shard':
+        operation['scope'] = scope if scope is not None else ('all' if action == 'build' else 'final')
     if (root.exists() or root.is_symlink()) and not _plain(root, directory=True):
         raise ValueError('Semantic operations require an ordinary state directory.')
     folder = root / 'operations'
@@ -140,9 +152,11 @@ def _operations(root: Path) -> tuple[dict[tuple[str, str], dict[str, Any]], list
             info = _record(path)
             kind, identity = info['kind'], info['identity']
             pattern = _pattern_for_kind(kind)
+            scope = info.get('scope')
             if (info.get('version') != 1 or pattern is None or not isinstance(identity, str)
                     or not pattern.fullmatch(identity) or info.get('action') not in {'build', 'delete'}
                     or path != _operation_path(root, kind, identity)
+                    or (scope is not None and (kind != 'shard' or scope not in {'final', 'all'}))
                     or kind == 'generation' and (not isinstance(info.get('snapshot_id'), str)
                                                 or not SNAPSHOT.fullmatch(info['snapshot_id']))):
                 raise ValueError('Invalid semantic operation journal.')
@@ -152,8 +166,13 @@ def _operations(root: Path) -> tuple[dict[tuple[str, str], dict[str, Any]], list
     return operations, skipped
 
 
+def _shard_final_files(root: Path, shard_id: str) -> list[Path]:
+    folder = root / 'shards'
+    return [folder / f'{shard_id}.sqlite3', folder / f'{shard_id}.usearch']
+
+
 def _shard_files(root: Path, shard_id: str) -> list[Path]:
-    # Only these application-owned shard files can be cleaned after a failed build or retirement.
+    # Only these application-owned shard files can be cleaned after a failed build.
     folder = root / 'shards'
     return [
         folder / f'{shard_id}{suffix}'
@@ -166,6 +185,16 @@ def _shard_files(root: Path, shard_id: str) -> list[Path]:
             '.usearch',
         )
     ]
+
+
+def _shard_scope_for_op(op: dict[str, Any]) -> str:
+    if op.get('scope') == 'all' or (op.get('scope') is None and op.get('action') == 'build'):
+        return 'all'
+    return 'final'
+
+
+def _shard_targets_for_op(root: Path, shard_id: str, op: dict[str, Any]) -> list[Path]:
+    return _shard_files(root, shard_id) if _shard_scope_for_op(op) == 'all' else _shard_final_files(root, shard_id)
 
 
 def _snapshot_files(root: Path, sid: str) -> list[Path]:
@@ -366,6 +395,11 @@ def _plan(lib) -> dict[str, Any]:
         keep.add(previous)
     # Legacy complete uncommitted generations have no ownership journal.
     keep.update(key for key, (_, stamp) in records.items() if active and stamp > active_time)
+    # While generation state is uncertain, shard cleanup is frozen: keep older sharded
+    # generations too so their manifests are not deleted before their unique shards can
+    # be journaled and retired together once the uncertainty clears.
+    if uncertain_generation:
+        keep.update(key for key in older if is_sharded_generation(records[key][0]))
     for key in older:
         if key not in keep:
             cleanup['generation', key] = {'kind': 'generation', 'identity': key, 'snapshot_id': records[key][0]['snapshot_id']}
@@ -457,16 +491,24 @@ def _plan(lib) -> dict[str, Any]:
             sid, suffix = match.group(1), match.group(2)
             if sid in retained_shards:
                 continue
-            if any((p.exists() or p.is_symlink()) and not _plain(p) for p in _shard_files(root, sid)):
-                skipped.append(str(path))
-                continue
             op = operations.get(('shard', sid))
             if op is not None:
+                targets = _shard_targets_for_op(root, sid, op)
+                if path not in targets:
+                    skipped.append(str(path))
+                    continue
+                if any((p.exists() or p.is_symlink()) and not _plain(p) for p in targets):
+                    skipped.append(str(path))
+                    continue
                 cleanup['shard', sid] = op
             elif sid in obsolete_shards and suffix in ('.sqlite3', '.usearch'):
-                cleanup['shard', sid] = {'kind': 'shard', 'identity': sid}
+                targets = _shard_final_files(root, sid)
+                if any((p.exists() or p.is_symlink()) and not _plain(p) for p in targets):
+                    skipped.append(str(path))
+                    continue
+                cleanup['shard', sid] = {'kind': 'shard', 'identity': sid, 'scope': 'final'}
             else:
-                # ADR 0009: never infer ownership of an unjournaled shard file
+                # ADR 0009: never infer ownership of an unjournaled shard or temp file
                 # without a validated obsolete generation manifest reference.
                 skipped.append(str(path))
 
@@ -475,8 +517,8 @@ def _plan(lib) -> dict[str, Any]:
             if op['kind'] != 'shard':
                 continue
             sid = op['identity']
-            paths = _shard_files(root, sid)
-            if any((p.exists() or p.is_symlink()) and not _plain(p) for p in paths):
+            targets = _shard_targets_for_op(root, sid, op)
+            if any((p.exists() or p.is_symlink()) and not _plain(p) for p in targets):
                 skipped.append(str(_operation_path(root, *key)))
                 continue
             if sid in retained_shards:
@@ -545,7 +587,7 @@ def _plan(lib) -> dict[str, Any]:
     generation_paths: list[Path] = []
     snapshot_paths: list[Path] = []
     shard_paths: list[Path] = []
-    for (kind, identity), _op in sorted(cleanup.items()):
+    for (kind, identity), op in sorted(cleanup.items()):
         if kind == 'generation':
             folder = root / 'generations' / identity
             if folder.exists():
@@ -553,7 +595,7 @@ def _plan(lib) -> dict[str, Any]:
         elif kind == 'snapshot':
             snapshot_paths.extend(p for p in _snapshot_files(root, identity) if p.exists() and _plain(p))
         else:
-            shard_paths.extend(p for p in _shard_files(root, identity) if p.exists() and _plain(p))
+            shard_paths.extend(p for p in _shard_targets_for_op(root, identity, op) if p.exists() and _plain(p))
     paths = generation_paths + snapshot_paths + shard_paths
     reclaim_seen: set[tuple[int, int]] = set()
     size = 0
@@ -627,7 +669,7 @@ def prune_locked(lib, *, apply: bool = False) -> dict[str, Any]:
                 for operation in other_ops:
                     kind, identity = operation['kind'], operation['identity']
                     if kind == 'shard' and identity not in retained_shards:
-                        begin_operation(root, 'shard', identity, action='delete')
+                        begin_operation(root, 'shard', identity, action='delete', scope=_shard_scope_for_op(operation))
                 for operation in gen_ops:
                     identity = operation['identity']
                     begin_operation(root, 'generation', identity, snapshot_id=operation.get('snapshot_id'), action='delete')
@@ -643,8 +685,13 @@ def prune_locked(lib, *, apply: bool = False) -> dict[str, Any]:
                         continue
                     if kind == 'shard' and identity in retained_shards:
                         continue
-                    begin_operation(root, kind, identity, action='delete')
-                    targets = _snapshot_files(root, identity) if kind == 'snapshot' else _shard_files(root, identity)
+                    if kind == 'snapshot':
+                        begin_operation(root, kind, identity, action='delete')
+                        targets = _snapshot_files(root, identity)
+                    else:
+                        shard_scope = _shard_scope_for_op(operation)
+                        begin_operation(root, kind, identity, action='delete', scope=shard_scope)
+                        targets = _shard_targets_for_op(root, identity, {'action': 'delete', 'scope': shard_scope})
                     for path in targets:
                         if path.exists() and _plain(path):
                             path.unlink()

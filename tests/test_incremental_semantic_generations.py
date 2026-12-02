@@ -1234,4 +1234,206 @@ def test_truncated_sqlite_header_incomplete_reuse_entry_force_cache_growth_and_d
     assert bad_shards.read_bytes() == b'unexpected file'
 
 
+def test_uncertain_generation_preserves_older_sharded_manifest_until_cleared(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    lib, paths = _seed_five_books(root)
+    _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
 
+    gen1 = sem.build_index(lib)
+    glass_id = next(b['id'] for b in lib.books() if b['title'] == 'Glasswork Primer')
+    s1 = gen1['works'][glass_id]['shard_id']
+
+    docx(paths['Glasswork Primer'], [('Heading1', 'Kiln Annealing'), 'Updated glasswork chapter for gen2.'])
+    lib.sync(semantic=False)
+    gen2 = sem.build_index(lib)
+    assert gen2['works'][glass_id]['shard_id'] != s1
+
+    sem_root = sem._root(lib)
+    rogue_dir = sem_root / 'generations' / 'unrecognized_dir'
+    rogue_dir.mkdir()
+    try:
+        docx(paths['Botanical Dyeing'], [('Heading1', 'Mordant Baths'), 'Updated botanical chapter for gen3.'])
+        lib.sync(semantic=False)
+        gen3 = sem.build_index(lib)
+        # While rogue_dir keeps generation state uncertain, gen1 manifest and unique shard s1 MUST both survive!
+        assert (sem_root / 'generations' / gen1['generation'] / 'generation.json').is_file()
+        assert (sem_root / f'shards/{s1}.usearch').is_file()
+        assert (sem_root / f'shards/{s1}.sqlite3').is_file()
+        assert gen1['generation'] in gen3['retention']['retained_generations']
+    finally:
+        rogue_dir.rmdir()
+
+    # Once uncertainty clears, prune retires BOTH gen1 and its unique shard s1 together (zero permanent orphan!).
+    cleaned = prune_semantic_state(lib, apply=True)
+    assert cleaned['applied'] is True
+    assert cleaned['skipped_paths'] == []
+    assert not (sem_root / 'generations' / gen1['generation']).exists()
+    assert not (sem_root / f'shards/{s1}.usearch').exists()
+    assert not (sem_root / f'shards/{s1}.sqlite3').exists()
+
+
+def test_unjournaled_pending_temp_beside_obsolete_shard_survives_while_final_pair_retires(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    lib, paths = _seed_five_books(root)
+    _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    gen1 = sem.build_index(lib)
+    glass_id = next(b['id'] for b in lib.books() if b['title'] == 'Glasswork Primer')
+    s1 = gen1['works'][glass_id]['shard_id']
+
+    docx(paths['Glasswork Primer'], [('Heading1', 'Kiln Annealing'), 'Updated glasswork chapter for gen2.'])
+    lib.sync(semantic=False)
+    sem.build_index(lib)
+
+    sem_root = sem._root(lib)
+    docx(paths['Botanical Dyeing'], [('Heading1', 'Mordant Baths'), 'Updated botanical chapter for gen3.'])
+    lib.sync(semantic=False)
+    with semantic_reader(sem_root):
+        sem.build_index(lib)
+
+    # Plant an unjournaled .pending.usearch beside obsolete shard s1.
+    unowned_pending = sem_root / 'shards' / f'{s1}.pending.usearch'
+    unowned_pending.write_bytes(b'unowned-pending-file')
+
+    dry = prune_semantic_state(lib, apply=False)
+    assert str(unowned_pending) in dry['skipped_paths']
+    assert str(unowned_pending) not in dry['shard_paths']
+    assert str(sem_root / f'shards/{s1}.usearch') in dry['shard_paths']
+    assert str(sem_root / f'shards/{s1}.sqlite3') in dry['shard_paths']
+
+    applied = prune_semantic_state(lib, apply=True)
+    assert applied['applied'] is True
+    assert not (sem_root / f'shards/{s1}.usearch').exists()
+    assert not (sem_root / f'shards/{s1}.sqlite3').exists()
+    assert unowned_pending.is_file() and unowned_pending.read_bytes() == b'unowned-pending-file'
+    unowned_pending.unlink()
+
+    # Meanwhile an interrupted build journal (scope='all') still cleans its owned .pending.usearch even across retry.
+    interrupted_sid = 'semshard_' + '9' * 20
+    begin_operation(sem_root, 'shard', interrupted_sid, action='build')
+    owned_pending = sem_root / 'shards' / f'{interrupted_sid}.pending.usearch'
+    owned_db = sem_root / 'shards' / f'{interrupted_sid}.sqlite3'
+    owned_pending.write_bytes(b'owned-pending')
+    owned_db.write_bytes(b'owned-db')
+    orig_unlink = Path.unlink
+
+    def crash_on_pending(path_self, *args, **kwargs):
+        if path_self == owned_pending:
+            raise OSError('Simulated crash deleting build pending file')
+        return orig_unlink(path_self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'unlink', crash_on_pending)
+        with pytest.raises(OSError, match='Simulated crash'):
+            prune_semantic_state(lib, apply=True)
+    assert owned_pending.is_file()
+    retried = prune_semantic_state(lib, apply=True)
+    assert retried['applied'] is True
+    assert not owned_pending.exists() and not owned_db.exists()
+
+
+def test_estimate_update_disk_merges_intake_scope_for_resume_and_expansion(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    first = docx(root / 'One' / 'One.docx', [('Heading1', 'One'), 'First synthetic intake volume.'])
+    second = docx(root / 'Two' / 'Two.docx', [('Heading1', 'Two'), 'Second synthetic intake volume.'])
+    lib = Library(root)
+    _enable_openai(lib)
+    _install_fake_openai(monkeypatch, lib.state)
+
+    for src in (first, second):
+        lib.intake(src.parent)
+        for _ in range(30):
+            if not intake.run_next(lib):
+                break
+
+    cat_files = lib._catalog()['files']
+    f1 = next(fid for fid, rec in cat_files.items() if rec['path'] == str(first))
+    f2 = next(fid for fid, rec in cat_files.items() if rec['path'] == str(second))
+    b1 = {f1: {'sha256': cat_files[f1]['sha256']}}
+
+    # 1. Covered intake resume: merges prior [f1, f2] -> zero peak disk, zero removed works!
+    est_resume = sem.estimate_update_disk(lib, allowed_file_ids=[f1], source_bindings=b1)
+    assert est_resume['estimated_peak_disk_bytes'] == 0
+    assert est_resume['removed_works'] == 0
+    assert est_resume['reusable_works'] == 2
+
+    # 2. Same covered files with source_bindings=None -> zero peak disk!
+    est_nobind = sem.estimate_update_disk(lib, allowed_file_ids=[f1, f2])
+    assert est_nobind['estimated_peak_disk_bytes'] == 0
+    assert est_nobind['removed_works'] == 0
+
+    # 3. Adding a 3rd intake file merges prior [f1, f2] -> reuses 2, rebuilds 1, removes 0!
+    third = docx(root / 'Three' / 'Three.docx', [('Heading1', 'Three'), 'Third synthetic intake volume.'])
+    lib.sync(third.parent, semantic=False)
+    cat_files = lib._catalog()['files']
+    f3 = next(fid for fid, rec in cat_files.items() if rec['path'] == str(third))
+    b3 = {f3: {'sha256': cat_files[f3]['sha256']}}
+    est_add = sem.estimate_update_disk(lib, allowed_file_ids=[f3], source_bindings=b3)
+    assert est_add['reusable_works'] == 2
+    assert est_add['rebuild_works'] == 1
+    assert est_add['removed_works'] == 0
+    assert est_add['estimated_peak_disk_bytes'] > 0
+
+
+def test_rollback_rejects_size_mismatched_sqlite_shard(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    lib, paths = _seed_five_books(root)
+    _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    gen1 = sem.build_index(lib)
+    docx(paths['Glasswork Primer'], [('Heading1', 'Kiln Annealing'), 'Updated glasswork chapter for gen2.'])
+    lib.sync(semantic=False)
+    gen2 = sem.build_index(lib)
+
+    sem_root = sem._root(lib)
+    glass_id = next(b['id'] for b in lib.books() if b['title'] == 'Glasswork Primer')
+    rollback_db = sem_root / gen1['works'][glass_id]['windows_file']
+    saved_bytes = rollback_db.read_bytes()
+    # Add an extra table so PRAGMA quick_check, metadata, and windows ordinals still pass,
+    # but file byte size no longer matches manifest windows_bytes.
+    with open_sqlite(rollback_db) as sdb:
+        sdb.execute('CREATE TABLE extra_padding(payload TEXT)')
+        sdb.execute('INSERT INTO extra_padding VALUES(?)', ('x' * 8192,))
+        sdb.commit()
+    try:
+        assert rollback_db.lstat().st_size != gen1['works'][glass_id]['windows_bytes']
+        with pytest.raises(ValueError, match='size mismatch'):
+            sem.rollback_semantic_generation(lib, target_generation=gen1['generation'])
+        assert sem._current(lib)['generation'] == gen2['generation']
+    finally:
+        rollback_db.write_bytes(saved_bytes)
+
+
+def test_build_index_refuses_symlinked_current_pointer_and_long_single_paragraph_estimate_is_conservative(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    long_text = ' '.join(f'synthetic_term_{i % 300} meridian calibration' for i in range(9500))
+    long_book = docx(root / 'LongMono' / 'LongMono.docx', [('Heading1', 'Single Long Chapter'), long_text])
+    lib = seed(root, [{'title': 'Long Monograph', 'paths': [long_book]}])
+    _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    # Pre-build estimate on a long single-paragraph book must conservatively cover actual peak_disk_bytes!
+    est = sem.estimate_update_disk(lib, engine='openai')
+    built = sem.build_index(lib)
+    assert built['windows'] > 40
+    assert est['estimated_peak_disk_bytes'] >= built['peak_disk_bytes']
+
+    # Symlinked semantic/current.json must be refused by build_index without altering target.
+    sem_root = sem._root(lib)
+    outside = tmp_path / 'outside-pointer.json'
+    outside.write_text('{"untouched": true}\n')
+    pointer = sem_root / 'current.json'
+    saved = pointer.read_bytes()
+    pointer.unlink()
+    pointer.symlink_to(outside)
+    try:
+        with pytest.raises(ValueError, match='ordinary file'):
+            sem.build_index(lib)
+        assert pointer.is_symlink()
+        assert outside.read_text() == '{"untouched": true}\n'
+    finally:
+        pointer.unlink()
+        pointer.write_bytes(saved)

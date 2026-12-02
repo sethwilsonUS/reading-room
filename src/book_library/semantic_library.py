@@ -193,10 +193,6 @@ def _generation_ready(root: Path, info: Any) -> bool:
                     return False
                 if 'windows_bytes' in entry and win_st.st_size != entry['windows_bytes']:
                     return False
-                if 'index_mtime_ns' in entry and idx_st.st_mtime_ns != entry['index_mtime_ns']:
-                    return False
-                if 'windows_mtime_ns' in entry and win_st.st_mtime_ns != entry['windows_mtime_ns']:
-                    return False
             return True
         return all(_plain(_safe_path(root, info.get(key))) for key in ('index_file', 'windows_file'))
     except (ValueError, OSError):
@@ -1119,11 +1115,16 @@ def estimate_update_disk(
             except (ValueError, OSError):
                 active_ops = {}
 
+    if allowed_file_ids is not None or source_bindings is not None:
+        allowed_file_ids, source_bindings = _merge_intake_scope(
+            lib, allowed_file_ids, current, selected_engine, source_bindings
+        )
+
     if (
         not force
         and current_ready
         and current.get('exact_generation') == exact_active.get('generation')
-        and current.get('allowed_file_ids') == (sorted(set(allowed_file_ids)) if allowed_file_ids is not None else None)
+        and current.get('allowed_file_ids') == allowed_file_ids
         and (allowed_file_ids is None or current.get('authorized_files') == source_bindings)
     ):
         shared_existing = (
@@ -1223,6 +1224,9 @@ def estimate_update_disk(
 
         rebuild_works += 1
         shard_file_bytes = int(wmeta.get('shard_bytes', 0))
+        fts_tokens = int(wmeta.get('fts_total_tokens', 0))
+        token_windows = (fts_tokens + 249) // 250 if fts_tokens > 0 else 0
+        shard_windows = shard_file_bytes // 4096 if shard_file_bytes > 0 else 0
         known_cached = False
         if known_prev is not None:
             prev_win = max(1, int(known_prev.get('windows', 1)))
@@ -1238,7 +1242,7 @@ def estimate_update_disk(
                 est_shard_bytes = int(known_prev.get('index_bytes', 0)) + int(known_prev.get('windows_bytes', 0))
                 est_db_bytes = int(known_prev.get('windows_bytes', 8192))
             else:
-                est_windows = max(nonbp, prev_win, shard_file_bytes // 12288 if shard_file_bytes > 0 else 0)
+                est_windows = max(nonbp, prev_win, token_windows, shard_windows)
                 scale = est_windows / prev_win
                 prev_total = int(known_prev.get('index_bytes', 0)) + int(known_prev.get('windows_bytes', 0))
                 floor_bytes = est_windows * (bytes_per_window_index + bytes_per_window_map) + 8192
@@ -1248,7 +1252,7 @@ def estimate_update_disk(
                     est_windows * bytes_per_window_map + 4096,
                 )
         else:
-            est_windows = max(nonbp, shard_file_bytes // 12288) if shard_file_bytes > 0 else nonbp
+            est_windows = max(nonbp, token_windows, shard_windows)
             floor_bytes = est_windows * (bytes_per_window_index + bytes_per_window_map) + 8192
             if empirical_bytes_per_passage > 0:
                 est_shard_bytes = max(floor_bytes, int(nonbp * empirical_bytes_per_passage))
@@ -1527,6 +1531,9 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
     with writer(root):
         if (root.exists() or root.is_symlink()) and not _plain(root, directory=True):
             raise ValueError('Semantic state requires an ordinary directory.')
+        pointer = root / 'current.json'
+        if (pointer.exists() or pointer.is_symlink()) and not _plain(pointer):
+            raise ValueError('Semantic current pointer must be an ordinary file.')
         for attempt in range(2):
             current = _current(lib)
             allowed_file_ids, source_bindings = _merge_intake_scope(
@@ -2118,6 +2125,14 @@ def _verify_rollback_target(
             win_path = _safe_path(root, entry['windows_file'])
             if not _plain(idx_path) or not _plain(win_path):
                 raise ValueError(f"Rollback semantic shard is missing or not an ordinary file: {entry['shard_id']}")
+            idx_st = idx_path.lstat()
+            win_st = win_path.lstat()
+            if idx_st.st_size <= 0 or win_st.st_size <= 0:
+                raise ValueError(f"Rollback semantic shard is empty: {entry['shard_id']}")
+            if 'index_bytes' in entry and idx_st.st_size != entry['index_bytes']:
+                raise ValueError(f"Rollback semantic shard index size mismatch: {entry['shard_id']}")
+            if 'windows_bytes' in entry and win_st.st_size != entry['windows_bytes']:
+                raise ValueError(f"Rollback semantic shard windows size mismatch: {entry['shard_id']}")
             with open_sqlite(win_path.as_uri() + '?mode=ro', uri=True) as sdb:
                 if sdb.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                     raise ValueError(f"Rollback semantic shard failed integrity check: {entry['shard_id']}")
