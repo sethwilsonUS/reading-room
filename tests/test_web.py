@@ -485,12 +485,17 @@ def test_preferred_book_search_and_pagination_are_bounded(client, library):
 
 
 def test_reading_endpoints_forward_source_ai_processing_permission(tmp_path):
+    from book_library import intake
     from book_library.service import Library
     from test_service import docx
 
-    source = docx(
+    local_source = docx(
         tmp_path / 'LocalOnlyBook' / 'Source.docx',
-        [('Heading1', 'Chapter One'), 'First sentence. Second sentence.'],
+        [('Heading1', 'Restricted Chapter'), 'First restricted sentence. Second restricted sentence.'],
+    )
+    open_source = docx(
+        tmp_path / 'OpenBook' / 'Source.docx',
+        [('Heading1', 'Open Chapter'), 'First open sentence. Second open sentence.'],
     )
     (tmp_path / '.catalog').mkdir()
     (tmp_path / '.catalog' / 'library.json').write_text(
@@ -498,10 +503,10 @@ def test_reading_endpoints_forward_source_ai_processing_permission(tmp_path):
             {
                 'books': [
                     {
-                        'title': 'Licensed Text',
+                        'title': 'Open Text',
                         'author': 'Synthetic Author',
-                        'folder': str(source.parent),
-                        'files': [{'path': str(source), 'name': source.name, 'format': 'docx'}],
+                        'folder': str(open_source.parent),
+                        'files': [{'path': str(open_source), 'name': open_source.name, 'format': 'docx'}],
                     }
                 ]
             }
@@ -509,19 +514,65 @@ def test_reading_endpoints_forward_source_ai_processing_permission(tmp_path):
     )
     lib = Library(tmp_path)
     lib.sync(semantic=False)
-    work = lib.books()[0]
-    permission = {
-        'permission': 'local_only',
-        'is_local_only': True,
-        'reason': 'Synthetic institutional license restriction.',
-    }
-    lib.ai_permission = lambda work_id: permission if work_id == work['id'] else None  # type: ignore[attr-defined]
+    # Persist a genuine local-only intake on main without monkeypatching ai_permission.
+    lib.intake(local_source, local_only=True)
+    while intake.run_next(lib):
+        pass
 
-    outline = lib.contents(work['id'])
-    unit_id = outline['nodes'][0]['unit_id']
-    unit_reading = lib.read_unit(unit_id)
-    assert unit_reading['work']['ai_processing_permission'] == permission
+    books_by_title = {book['title']: book for book in lib.books()}
+    local_work = next(b for b in lib.books() if b['id'] != books_by_title['Open Text']['id'])
+    open_work = books_by_title['Open Text']
 
-    hit = lib.search('First sentence', engine='exact')['direct'][0]
-    passage_reading = lib.read(hit['id'])
-    assert passage_reading['work']['ai_processing_permission'] == permission
+    local_unit_id = lib.contents(local_work['id'])['nodes'][0]['unit_id']
+    local_hit_id = lib.search('First restricted sentence', engine='exact')['direct'][0]['id']
+    open_unit_id = lib.contents(open_work['id'])['nodes'][0]['unit_id']
+    open_hit_id = lib.search('First open sentence', engine='exact')['direct'][0]['id']
+
+    with TestClient(create_app(lib, enable_intake_worker=False), base_url=ORIGIN) as client:
+        for path in (f'/api/units/{local_unit_id}', f'/api/read/{local_hit_id}'):
+            resp = client.get(path)
+            assert resp.status_code == 200
+            perm = resp.json()['work']['ai_processing_permission']
+            assert perm['permission'] == 'local_only'
+            assert perm['is_local_only'] is True
+
+        for path in (f'/api/ui/units/{local_unit_id}', f'/api/ui/read/{local_hit_id}'):
+            resp = client.get(path)
+            assert resp.status_code == 200
+            perm = resp.json()['data']['reading']['work']['ai_processing_permission']
+            assert perm['permission'] == 'local_only'
+            assert perm['is_local_only'] is True
+
+        for path in (f'/api/units/{open_unit_id}', f'/api/read/{open_hit_id}'):
+            resp = client.get(path)
+            assert resp.status_code == 200
+            perm = resp.json()['work']['ai_processing_permission']
+            assert perm['permission'] == 'external_allowed'
+            assert perm['is_local_only'] is False
+
+        for path in (f'/api/ui/units/{open_unit_id}', f'/api/ui/read/{open_hit_id}'):
+            resp = client.get(path)
+            assert resp.status_code == 200
+            perm = resp.json()['data']['reading']['work']['ai_processing_permission']
+            assert perm['permission'] == 'external_allowed'
+            assert perm['is_local_only'] is False
+
+        # Corrupt intake permission records fail closed to local_only over HTTP.
+        corrupt_intake = lib.state / 'intakes' / 'corrupt.json'
+        corrupt_intake.write_text('{not valid json')
+        try:
+            corrupt_perm = client.get(f'/api/units/{open_unit_id}').json()['work']['ai_processing_permission']
+            assert corrupt_perm['permission'] == 'local_only'
+            assert corrupt_perm['is_local_only'] is True
+        finally:
+            corrupt_intake.unlink()
+
+        # Forward compatibility: an explicit Ticket 14 ai_permission() hook takes precedence on both HTTP routes.
+        explicit = {
+            'permission': 'local_only',
+            'is_local_only': True,
+            'reason': 'Synthetic institutional license restriction.',
+        }
+        lib.ai_permission = lambda work_id: explicit if work_id == open_work['id'] else None  # type: ignore[attr-defined]
+        assert client.get(f'/api/units/{open_unit_id}').json()['work']['ai_processing_permission'] == explicit
+        assert client.get(f'/api/read/{open_hit_id}').json()['work']['ai_processing_permission'] == explicit

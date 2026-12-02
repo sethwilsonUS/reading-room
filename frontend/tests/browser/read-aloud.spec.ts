@@ -98,10 +98,8 @@ async function installSpeechMock(
     let voices = voicesSeed.slice();
     let speaking = false;
     let paused = false;
-    let currentUtterance: {
-      onend: ((event: Event) => void) | null;
-      onstart: ((event: Event) => void) | null;
-    } | null = null;
+    let currentUtterance: MockSpeechSynthesisUtterance | null = null;
+    let queuedUtterance: MockSpeechSynthesisUtterance | null = null;
     const listeners = new Set<() => void>();
 
     const state = {
@@ -116,6 +114,20 @@ async function installSpeechMock(
       pauseCount: 0,
       resumeCount: 0,
       scrollCalls: [] as Array<{ text: string; block?: string; behavior?: string }>,
+    };
+
+    const startUtterance = (utterance: MockSpeechSynthesisUtterance) => {
+      speaking = true;
+      currentUtterance = utterance;
+      queuedUtterance = null;
+      state.spoken.push({
+        text: utterance.text,
+        voiceURI: utterance.voice?.voiceURI ?? '',
+        voiceName: utterance.voice?.name ?? '',
+        localService: utterance.voice ? Boolean(utterance.voice.localService) : null,
+        rate: utterance.rate,
+      });
+      utterance.onstart?.(new Event('start'));
     };
 
     const nativeScrollIntoView = Element.prototype.scrollIntoView;
@@ -166,22 +178,18 @@ async function installSpeechMock(
       get paused() {
         return paused;
       },
-      pending: false,
+      get pending() {
+        return queuedUtterance !== null;
+      },
       getVoices() {
         return voices;
       },
       speak(utterance: MockSpeechSynthesisUtterance) {
-        speaking = true;
-        paused = false;
-        currentUtterance = utterance;
-        state.spoken.push({
-          text: utterance.text,
-          voiceURI: utterance.voice?.voiceURI ?? '',
-          voiceName: utterance.voice?.name ?? '',
-          localService: utterance.voice ? Boolean(utterance.voice.localService) : null,
-          rate: utterance.rate,
-        });
-        utterance.onstart?.(new Event('start'));
+        if (paused) {
+          queuedUtterance = utterance;
+          return;
+        }
+        startUtterance(utterance);
       },
       pause() {
         state.pauseCount += 1;
@@ -189,13 +197,18 @@ async function installSpeechMock(
       },
       resume() {
         state.resumeCount += 1;
-        if (paused) paused = false;
+        if (paused) {
+          paused = false;
+          if (queuedUtterance) {
+            startUtterance(queuedUtterance);
+          }
+        }
       },
       cancel() {
         state.cancelCount += 1;
         speaking = false;
-        paused = false;
         currentUtterance = null;
+        queuedUtterance = null;
       },
       addEventListener(type: string, fn: () => void) {
         if (type === 'voiceschanged') listeners.add(fn);

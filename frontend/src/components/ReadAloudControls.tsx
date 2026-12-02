@@ -125,6 +125,17 @@ function cancelBrowserSpeech(): void {
   }
 }
 
+function unpauseBrowserSpeech(): void {
+  if (!hasSpeechSynthesis()) return;
+  try {
+    if (window.speechSynthesis.paused && typeof window.speechSynthesis.resume === 'function') {
+      window.speechSynthesis.resume();
+    }
+  } catch {
+    /* Ignore browser-specific resume errors on an empty queue. */
+  }
+}
+
 function boundaryAnnouncement(boundary: ReadAloudBoundary): string {
   if (boundary.continueHref && boundary.continueLabel) {
     return boundary.mode === 'unit'
@@ -171,6 +182,13 @@ export function useReadAloud({
     [blocks, mode],
   );
   const queue = effectiveIncludeNotes ? fullQueue : bodyOnlyQueue;
+  const fullQueueSignature = useMemo(
+    () =>
+      fullQueue.sentences
+        .map((s) => `${s.blockId}\u001f${s.charStart}\u001f${s.charEnd}\u001f${s.text}`)
+        .join('\u001e'),
+    [fullQueue],
+  );
 
   const blockTriggerLabels = useMemo(() => {
     const labels = new Map<string, string>();
@@ -190,11 +208,44 @@ export function useReadAloud({
   const queueRef = useRef<ReadAloudQueue>(queue);
   const fullQueueRef = useRef<ReadAloudQueue>(fullQueue);
   const bodyOnlyQueueRef = useRef<ReadAloudQueue>(bodyOnlyQueue);
+  const fullQueueSignatureRef = useRef<string>(fullQueueSignature);
   const preferencesRef = useRef<ReadAloudPreferences>(preferences);
   const voicesRef = useRef<SpeechSynthesisVoice[]>(voices);
   const isLocalOnlyRef = useRef<boolean>(isLocalOnly);
   const boundaryRef = useRef<ReadAloudBoundary>(boundary);
   const readingKeyRef = useRef<string>(readingKey);
+  const lastAnnouncementRef = useRef<string>('');
+  const announceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearPendingAnnouncementTimer = useCallback(() => {
+    if (announceTimerRef.current !== null) {
+      clearTimeout(announceTimerRef.current);
+      announceTimerRef.current = null;
+    }
+  }, []);
+
+  const announce = useCallback(
+    (message: string) => {
+      clearPendingAnnouncementTimer();
+      if (!message) {
+        lastAnnouncementRef.current = '';
+        setAnnouncement('');
+        return;
+      }
+      if (message === lastAnnouncementRef.current) {
+        // Clear and restore across separate DOM commits so screen readers re-announce identical boundary feedback.
+        setAnnouncement('');
+        announceTimerRef.current = setTimeout(() => {
+          announceTimerRef.current = null;
+          setAnnouncement(message);
+        }, 0);
+        return;
+      }
+      lastAnnouncementRef.current = message;
+      setAnnouncement(message);
+    },
+    [clearPendingAnnouncementTimer],
+  );
 
   useEffect(() => {
     statusRef.current = status;
@@ -261,16 +312,15 @@ export function useReadAloud({
       activeIndexRef.current = null;
       setStatus('idle');
       setActiveIndex(null);
-      setAnnouncement(
-        'Read-aloud stopped because cloud voices are disabled for this local-only source.',
-      );
+      announce('Read-aloud stopped because cloud voices are disabled for this local-only source.');
     }
-  }, [isLocalOnly]);
+  }, [announce, isLocalOnly]);
 
   // Reset cleanly on reading route/cursor/passage change so ghost audio or stale status never leaks.
   useEffect(() => {
     if (readingKeyRef.current === readingKey) return;
     readingKeyRef.current = readingKey;
+    fullQueueSignatureRef.current = fullQueueSignature;
     utteranceTokenRef.current += 1;
     cancelBrowserSpeech();
     activeUtteranceRef.current = null;
@@ -282,16 +332,74 @@ export function useReadAloud({
     setActiveIndex(null);
     includeNotesOverrideRef.current = false;
     setIncludeNotesOverride(false);
-    setAnnouncement('');
-  }, [readingKey]);
+    announce('');
+  }, [announce, fullQueueSignature, readingKey]);
 
-  // Always cancel speech synthesis on unmount or browser pagehide, and sync cross-tab preference edits.
+  // Stop cleanly if page text/blocks change under the same readingKey while active, avoiding drift or repeats.
   useEffect(() => {
-    const handlePageHide = () => {
+    if (fullQueueSignatureRef.current === fullQueueSignature) return;
+    fullQueueSignatureRef.current = fullQueueSignature;
+    if (
+      statusRef.current === 'playing' ||
+      statusRef.current === 'paused' ||
+      statusRef.current === 'ended'
+    ) {
+      const wasActive = statusRef.current === 'playing' || statusRef.current === 'paused';
       utteranceTokenRef.current += 1;
       cancelBrowserSpeech();
       activeUtteranceRef.current = null;
       pausedViaCancelRef.current = false;
+      includeNotesOverrideRef.current = false;
+      const nextStatus: ReadAloudStatus = hasSpeechSynthesis() ? 'idle' : 'unsupported';
+      statusRef.current = nextStatus;
+      activeIndexRef.current = null;
+      setStatus(nextStatus);
+      setActiveIndex(null);
+      setIncludeNotesOverride(false);
+      announce(wasActive ? 'Read-aloud stopped because the page text updated.' : '');
+    }
+  }, [announce, fullQueueSignature]);
+
+  // Cancel speech synthesis on unmount or browser pagehide (clearing bfcache state),
+  // reconcile on pageshow without auto-restarting, and sync cross-tab preference edits.
+  useEffect(() => {
+    const cancelWithoutState = () => {
+      clearPendingAnnouncementTimer();
+      utteranceTokenRef.current += 1;
+      cancelBrowserSpeech();
+      activeUtteranceRef.current = null;
+      pausedViaCancelRef.current = false;
+    };
+    const resetActiveState = () => {
+      cancelWithoutState();
+      includeNotesOverrideRef.current = false;
+      const nextStatus: ReadAloudStatus = hasSpeechSynthesis() ? 'idle' : 'unsupported';
+      statusRef.current = nextStatus;
+      activeIndexRef.current = null;
+      setStatus(nextStatus);
+      setActiveIndex(null);
+      setIncludeNotesOverride(false);
+      announce('');
+    };
+    const handlePageHide = () => {
+      if (
+        statusRef.current === 'playing' ||
+        statusRef.current === 'paused' ||
+        statusRef.current === 'ended'
+      ) {
+        resetActiveState();
+      } else {
+        cancelWithoutState();
+      }
+    };
+    const handlePageShow = () => {
+      if (
+        (statusRef.current === 'playing' || statusRef.current === 'paused') &&
+        (!hasSpeechSynthesis() ||
+          (!window.speechSynthesis.speaking && !window.speechSynthesis.paused))
+      ) {
+        resetActiveState();
+      }
     };
     const handleStorage = (event: StorageEvent) => {
       if (event.key !== null && event.key !== READ_ALOUD_STORAGE_KEY) return;
@@ -317,15 +425,7 @@ export function useReadAloud({
         (savedVoice && savedVoice.localService !== true),
       );
       if (!loaded.preferences.allowCloudVoices && isPlayingOrPaused && usingCloudVoice) {
-        utteranceTokenRef.current += 1;
-        cancelBrowserSpeech();
-        activeUtteranceRef.current = null;
-        pausedViaCancelRef.current = false;
-        statusRef.current = 'idle';
-        activeIndexRef.current = null;
-        setStatus('idle');
-        setActiveIndex(null);
-        setAnnouncement('');
+        resetActiveState();
         return;
       }
       const currentSentence =
@@ -338,29 +438,23 @@ export function useReadAloud({
         isPlayingOrPaused &&
         currentSentence?.blockRole === 'note'
       ) {
-        utteranceTokenRef.current += 1;
-        cancelBrowserSpeech();
-        activeUtteranceRef.current = null;
-        pausedViaCancelRef.current = false;
-        statusRef.current = 'idle';
-        activeIndexRef.current = null;
-        setStatus('idle');
-        setActiveIndex(null);
-        setAnnouncement('');
+        resetActiveState();
         return;
       }
       if (statusRef.current === 'idle') {
-        setAnnouncement('');
+        announce('');
       }
     };
     window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('pageshow', handlePageShow);
     window.addEventListener('storage', handleStorage);
     return () => {
       window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('pageshow', handlePageShow);
       window.removeEventListener('storage', handleStorage);
-      handlePageHide();
+      cancelWithoutState();
     };
-  }, []);
+  }, [announce, clearPendingAnnouncementTimer]);
 
   // Scroll the active sentence near vertical centre on explicit navigation/advancement (not on pause),
   // respecting prefers-reduced-motion live.
@@ -395,7 +489,7 @@ export function useReadAloud({
         activeIndexRef.current = null;
         setStatus('unsupported');
         setActiveIndex(null);
-        setAnnouncement('Read-aloud is not available in this browser.');
+        announce('Read-aloud is not available in this browser.');
         return;
       }
 
@@ -410,7 +504,7 @@ export function useReadAloud({
         activeIndexRef.current = null;
         setStatus('idle');
         setActiveIndex(null);
-        setAnnouncement('No readable text is available on this page.');
+        announce('No readable text is available on this page.');
         return;
       }
 
@@ -438,7 +532,7 @@ export function useReadAloud({
         activeIndexRef.current = null;
         setStatus('error');
         setActiveIndex(null);
-        setAnnouncement(resolution.message);
+        announce(resolution.message);
         return;
       }
 
@@ -451,7 +545,7 @@ export function useReadAloud({
         activeIndexRef.current = null;
         setStatus('error');
         setActiveIndex(null);
-        setAnnouncement(
+        announce(
           'Cloud voices are disabled for this local-only source. No audio was sent off this device.',
         );
         return;
@@ -460,6 +554,8 @@ export function useReadAloud({
       utteranceTokenRef.current += 1;
       const token = utteranceTokenRef.current;
       cancelBrowserSpeech();
+      // Web Speech API cancel() does not clear native paused state; unpause so replacement speech starts.
+      unpauseBrowserSpeech();
       pausedViaCancelRef.current = false;
 
       const utterance = new SpeechSynthesisUtterance(target.text);
@@ -485,7 +581,7 @@ export function useReadAloud({
           activeIndexRef.current = null;
           setStatus('ended');
           setActiveIndex(null);
-          setAnnouncement(boundaryAnnouncement(boundaryRef.current));
+          announce(boundaryAnnouncement(boundaryRef.current));
         }
       };
 
@@ -498,7 +594,7 @@ export function useReadAloud({
         activeIndexRef.current = null;
         setStatus('error');
         setActiveIndex(null);
-        setAnnouncement(
+        announce(
           'Read-aloud stopped because the browser speech service reported an error. Try starting again or choosing another local voice.',
         );
       };
@@ -514,17 +610,18 @@ export function useReadAloud({
         const baseMessage =
           options?.customAnnouncement ??
           `Reading aloud from ${target.blockLabel}, sentence ${index + 1} of ${activeQueue.sentences.length}.`;
-        setAnnouncement(
+        announce(
           resolution.fellBackFromCloud && resolution.notice
             ? `${resolution.notice} ${baseMessage}`
             : baseMessage,
         );
       } else if (resolution.fellBackFromCloud && resolution.notice) {
-        setAnnouncement(resolution.notice);
+        announce(resolution.notice);
       }
 
       try {
         window.speechSynthesis.speak(utterance);
+        unpauseBrowserSpeech();
       } catch {
         if (token !== utteranceTokenRef.current) return;
         activeUtteranceRef.current = null;
@@ -533,12 +630,10 @@ export function useReadAloud({
         activeIndexRef.current = null;
         setStatus('error');
         setActiveIndex(null);
-        setAnnouncement(
-          'Read-aloud could not start in this browser. Try choosing a local system voice.',
-        );
+        announce('Read-aloud could not start in this browser. Try choosing a local system voice.');
       }
     },
-    [],
+    [announce],
   );
 
   const startFromStart = useCallback(() => {
@@ -547,7 +642,7 @@ export function useReadAloud({
       activeIndexRef.current = null;
       setStatus('unsupported');
       setActiveIndex(null);
-      setAnnouncement('Read-aloud is not available in this browser.');
+      announce('Read-aloud is not available in this browser.');
       return;
     }
     const baseQueue = preferencesRef.current.includeNotes
@@ -557,7 +652,7 @@ export function useReadAloud({
     setIncludeNotesOverride(false);
     queueRef.current = baseQueue;
     if (!baseQueue.sentences.length) {
-      setAnnouncement('No readable text is available on this page.');
+      announce('No readable text is available on this page.');
       return;
     }
     const first = baseQueue.sentences[0];
@@ -565,7 +660,7 @@ export function useReadAloud({
       queueOverride: baseQueue,
       customAnnouncement: `Reading aloud from ${first.blockLabel}, sentence 1 of ${baseQueue.sentences.length}.`,
     });
-  }, [speakIndex]);
+  }, [announce, speakIndex]);
 
   const startFromBlock = useCallback(
     (blockId: string) => {
@@ -633,8 +728,8 @@ export function useReadAloud({
       pausedViaCancelRef.current = true;
     }
     setStatus('paused');
-    setAnnouncement(`Read-aloud paused at sentence ${index + 1} of ${total}.`);
-  }, []);
+    announce(`Read-aloud paused at sentence ${index + 1} of ${total}.`);
+  }, [announce]);
 
   const resume = useCallback(() => {
     if (statusRef.current !== 'paused' || activeIndexRef.current === null) return;
@@ -654,7 +749,7 @@ export function useReadAloud({
         if (utteranceTokenRef.current === tokenBeforeResume && statusRef.current === 'playing') {
           setStatus('playing');
           setScrollTick((tick) => tick + 1);
-          setAnnouncement(`Read-aloud resumed at sentence ${index + 1} of ${total}.`);
+          announce(`Read-aloud resumed at sentence ${index + 1} of ${total}.`);
         }
         return;
       } catch {
@@ -665,7 +760,7 @@ export function useReadAloud({
     speakIndex(index, {
       customAnnouncement: `Read-aloud resumed at sentence ${index + 1} of ${total}.`,
     });
-  }, [speakIndex]);
+  }, [announce, speakIndex]);
 
   const togglePlayPause = useCallback(() => {
     if (statusRef.current === 'playing') {
@@ -695,33 +790,33 @@ export function useReadAloud({
     setStatus(nextStatus);
     setActiveIndex(null);
     if (wasActive) {
-      setAnnouncement('Read-aloud stopped.');
+      announce('Read-aloud stopped.');
     } else {
-      setAnnouncement('Read-aloud is already stopped.');
+      announce('Read-aloud is already stopped.');
     }
-  }, []);
+  }, [announce]);
 
   const skipSentence = useCallback(
     (direction: -1 | 1) => {
       const activeQueue = queueRef.current;
       if (!activeQueue.sentences.length) {
-        setAnnouncement('No readable text is available on this page.');
+        announce('No readable text is available on this page.');
         return;
       }
       if (
         activeIndexRef.current === null ||
         (statusRef.current !== 'playing' && statusRef.current !== 'paused')
       ) {
-        setAnnouncement('Start read-aloud first to skip between sentences.');
+        announce('Start read-aloud first to skip between sentences.');
         return;
       }
       const targetIndex = activeIndexRef.current + direction;
       if (targetIndex < 0) {
-        setAnnouncement('Already at the first sentence.');
+        announce('Already at the first sentence.');
         return;
       }
       if (targetIndex >= activeQueue.sentences.length) {
-        setAnnouncement('Already at the last sentence.');
+        announce('Already at the last sentence.');
         return;
       }
       const target = activeQueue.sentences[targetIndex];
@@ -734,7 +829,7 @@ export function useReadAloud({
         activeIndexRef.current = targetIndex;
         setActiveIndex(targetIndex);
         setScrollTick((tick) => tick + 1);
-        setAnnouncement(
+        announce(
           `Moved to ${target.blockLabel}, sentence ${targetIndex + 1} of ${total} (paused).`,
         );
         return;
@@ -743,21 +838,21 @@ export function useReadAloud({
         customAnnouncement: `Skipped to ${target.blockLabel}, sentence ${targetIndex + 1} of ${total}.`,
       });
     },
-    [speakIndex],
+    [announce, speakIndex],
   );
 
   const skipParagraph = useCallback(
     (direction: -1 | 1) => {
       const activeQueue = queueRef.current;
       if (!activeQueue.sentences.length) {
-        setAnnouncement('No readable text is available on this page.');
+        announce('No readable text is available on this page.');
         return;
       }
       if (
         activeIndexRef.current === null ||
         (statusRef.current !== 'playing' && statusRef.current !== 'paused')
       ) {
-        setAnnouncement('Start read-aloud first to skip between paragraphs.');
+        announce('Start read-aloud first to skip between paragraphs.');
         return;
       }
       const targetIndex = nextParagraphSentenceIndex(
@@ -766,7 +861,7 @@ export function useReadAloud({
         direction,
       );
       if (targetIndex === null) {
-        setAnnouncement(
+        announce(
           direction === -1 ? 'Already at the first paragraph.' : 'Already at the last paragraph.',
         );
         return;
@@ -780,14 +875,14 @@ export function useReadAloud({
         activeIndexRef.current = targetIndex;
         setActiveIndex(targetIndex);
         setScrollTick((tick) => tick + 1);
-        setAnnouncement(`Moved to ${target.blockLabel} (paused).`);
+        announce(`Moved to ${target.blockLabel} (paused).`);
         return;
       }
       speakIndex(targetIndex, {
         customAnnouncement: `Skipped to ${target.blockLabel}.`,
       });
     },
-    [speakIndex],
+    [announce, speakIndex],
   );
 
   const commitPreferences = useCallback((next: ReadAloudPreferences): boolean => {
@@ -814,10 +909,10 @@ export function useReadAloud({
           activeUtteranceRef.current = null;
           pausedViaCancelRef.current = true;
         }
-        setAnnouncement(message);
+        announce(message);
       }
     },
-    [commitPreferences, speakIndex],
+    [announce, commitPreferences, speakIndex],
   );
 
   const setVoiceURI = useCallback(
@@ -829,12 +924,12 @@ export function useReadAloud({
       }
       const chosen = uri ? list.find((voice) => voice.voiceURI === uri) : undefined;
       if (uri && !chosen) {
-        setAnnouncement('That voice is no longer available in this browser.');
+        announce('That voice is no longer available in this browser.');
         return;
       }
       const cloudPermitted = !isLocalOnlyRef.current && preferencesRef.current.allowCloudVoices;
       if (chosen && chosen.localService !== true && !cloudPermitted) {
-        setAnnouncement(
+        announce(
           isLocalOnlyRef.current
             ? 'Cloud voices are disabled for this local-only source.'
             : 'Enable cloud voices first if you want to select a non-local voice.',
@@ -857,16 +952,16 @@ export function useReadAloud({
           activeUtteranceRef.current = null;
           pausedViaCancelRef.current = true;
         }
-        setAnnouncement(message);
+        announce(message);
       }
     },
-    [commitPreferences, speakIndex],
+    [announce, commitPreferences, speakIndex],
   );
 
   const setAllowCloudVoices = useCallback(
     (allowed: boolean) => {
       if (isLocalOnlyRef.current) {
-        setAnnouncement('Cloud voices are disabled for this local-only source.');
+        announce('Cloud voices are disabled for this local-only source.');
         return;
       }
       const list = readBrowserVoices();
@@ -910,10 +1005,10 @@ export function useReadAloud({
           activeUtteranceRef.current = null;
           pausedViaCancelRef.current = true;
         }
-        setAnnouncement(message);
+        announce(message);
       }
     },
-    [commitPreferences, speakIndex],
+    [announce, commitPreferences, speakIndex],
   );
 
   const setIncludeNotes = useCallback(
@@ -937,16 +1032,16 @@ export function useReadAloud({
         activeIndexRef.current = null;
         setStatus('idle');
         setActiveIndex(null);
-        setAnnouncement(`Source notes excluded from read-aloud. Read-aloud stopped.${suffix}`);
+        announce(`Source notes excluded from read-aloud. Read-aloud stopped.${suffix}`);
         return;
       }
-      setAnnouncement(
+      announce(
         include
           ? `Source notes will be read after the main text.${suffix}`
           : `Source notes excluded from continuous read-aloud.${suffix}`,
       );
     },
-    [commitPreferences],
+    [announce, commitPreferences],
   );
 
   // Global modifier-key shortcuts (Alt+Shift+...) that never hijack inputs or browser shortcuts.
@@ -1043,6 +1138,8 @@ export function ReadAloudControls({ controller }: { controller: ReadAloudControl
   const restartButtonRef = useRef<HTMLButtonElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const focusInsideBoundaryRef = useRef<boolean>(false);
+  const prevStatusRef = useRef<ReadAloudStatus>(controller.status);
   const baseId = useId();
   const headingId = `${baseId}-heading`;
   const panelId = `${baseId}-panel`;
@@ -1097,6 +1194,18 @@ export function ReadAloudControls({ controller }: { controller: ReadAloudControl
   }, [cloudPermitted, cloudVoices, localVoices, preferences.voiceURI]);
 
   const primaryLabel = isPlaying ? 'Pause' : isPaused ? 'Resume' : 'Read aloud';
+
+  // Preserve keyboard focus when a shortcut or action dismisses the reading boundary region.
+  useEffect(() => {
+    const prev = prevStatusRef.current;
+    prevStatusRef.current = status;
+    if (prev === 'ended' && status !== 'ended' && focusInsideBoundaryRef.current) {
+      focusInsideBoundaryRef.current = false;
+      if (!document.activeElement || document.activeElement === document.body) {
+        primaryButtonRef.current?.focus();
+      }
+    }
+  }, [status]);
 
   return (
     <section className="read-aloud-controls" aria-labelledby={headingId}>
@@ -1182,7 +1291,19 @@ export function ReadAloudControls({ controller }: { controller: ReadAloudControl
       )}
 
       {status === 'ended' && (
-        <div className="read-aloud-boundary" role="region" aria-label="Reading boundary reached">
+        <div
+          className="read-aloud-boundary"
+          role="region"
+          aria-label="Reading boundary reached"
+          onFocus={() => {
+            focusInsideBoundaryRef.current = true;
+          }}
+          onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+              focusInsideBoundaryRef.current = false;
+            }
+          }}
+        >
           <p>{boundaryAnnouncement(boundary)}</p>
           <div className="read-aloud-boundary-actions">
             <button
@@ -1191,6 +1312,7 @@ export function ReadAloudControls({ controller }: { controller: ReadAloudControl
               className="secondary"
               onClick={() => {
                 const wasFocused = document.activeElement === restartButtonRef.current;
+                focusInsideBoundaryRef.current = false;
                 startFromStart();
                 if (wasFocused) {
                   primaryButtonRef.current?.focus();
@@ -1315,7 +1437,7 @@ export function ReadAloudControls({ controller }: { controller: ReadAloudControl
 
         <p className="hint reader-controls-note">
           {isLocalOnly
-            ? `Cloud voices are disabled because this source is marked local-only.${localOnlyReason ? ` ${localOnlyReason}` : ''} Only on-device system voices can read this source.`
+            ? `Cloud voices are disabled for this source.${localOnlyReason ? ` ${localOnlyReason}` : ' This source is marked local-only.'} Only on-device system voices can read this source.`
             : 'Local system voices on this device are used by default so source text does not leave your machine.'}{' '}
           {preferencesSaved
             ? 'Read-aloud preferences are saved in this browser.'

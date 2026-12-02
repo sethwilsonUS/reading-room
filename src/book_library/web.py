@@ -316,6 +316,8 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
         reading = await call("read", _identifier(passage_id), context=context, **({"offset":offset} if offset else {}))
         if not reading:
             raise HTTPException(404, "That passage is not in the current library.")
+        if callable(getattr(library, "_ensure_http_ai_permission", None)):
+            reading = library._ensure_http_ai_permission(reading)
         return page(request, "read.html", title=reading["passage"].get("title", "Read a passage"), nav="books", reading=_reading_tables(reading), context=context, saved=saved)
 
     @app.get("/illustration/{file_id}", response_class=HTMLResponse)
@@ -519,7 +521,10 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
 
     @app.get("/api/read/{passage_id}")
     async def api_read(passage_id: str, context: int = Query(3, ge=0, le=8), offset: int = Query(0, ge=0)) -> Any:
-        return await call("read", _identifier(passage_id), context=context, **({"offset":offset} if offset else {}))
+        reading = await call("read", _identifier(passage_id), context=context, **({"offset":offset} if offset else {}))
+        if callable(getattr(library, "_ensure_http_ai_permission", None)):
+            reading = library._ensure_http_ai_permission(reading)
+        return reading
 
     @app.get("/api/books")
     async def api_books(q: str = Query("", max_length=300), facet: str = Query("", max_length=200), limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0, le=100000)) -> Any:

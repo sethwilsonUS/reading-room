@@ -38,9 +38,20 @@ function makeVoice(
 function installMockSpeechSynthesis(initialVoices: SpeechSynthesisVoice[]) {
   let voices = [...initialVoices];
   const spoken: MockUtterance[] = [];
+  const started: MockUtterance[] = [];
   const listeners = new Set<() => void>();
+  let current: MockUtterance | null = null;
+  let queued: MockUtterance | null = null;
   let speaking = false;
   let paused = false;
+
+  const startUtterance = (utterance: MockUtterance) => {
+    current = utterance;
+    queued = null;
+    speaking = true;
+    started.push(utterance);
+    utterance.onstart?.(new Event('start'));
+  };
 
   class FakeUtterance implements MockUtterance {
     text: string;
@@ -65,23 +76,35 @@ function installMockSpeechSynthesis(initialVoices: SpeechSynthesisVoice[]) {
     get paused() {
       return paused;
     },
-    pending: false,
+    get pending() {
+      return queued !== null;
+    },
     getVoices: vi.fn(() => voices),
     speak: vi.fn((utterance: MockUtterance) => {
-      speaking = true;
-      paused = false;
       spoken.push(utterance);
-      utterance.onstart?.(new Event('start'));
+      if (paused) {
+        // Per Web Speech API, speak() while paused queues without starting until resume() is called.
+        queued = utterance;
+        return;
+      }
+      startUtterance(utterance);
     }),
     pause: vi.fn(() => {
       if (speaking) paused = true;
     }),
     resume: vi.fn(() => {
-      if (paused) paused = false;
+      if (paused) {
+        paused = false;
+        if (queued) {
+          startUtterance(queued);
+        }
+      }
     }),
     cancel: vi.fn(() => {
+      // Per Web Speech API, cancel() clears speaking/queued utterances but preserves paused state.
       speaking = false;
-      paused = false;
+      current = null;
+      queued = null;
     }),
     addEventListener: vi.fn((type: string, fn: () => void) => {
       if (type === 'voiceschanged') listeners.add(fn);
@@ -101,16 +124,17 @@ function installMockSpeechSynthesis(initialVoices: SpeechSynthesisVoice[]) {
   return {
     synth,
     spoken,
+    started,
     setVoices(next: SpeechSynthesisVoice[]) {
       voices = [...next];
       for (const listener of listeners) listener();
     },
     finishLast() {
-      const last = spoken.at(-1);
-      expect(last).toBeDefined();
+      const active = current;
+      expect(active).not.toBeNull();
       speaking = false;
-      paused = false;
-      last!.onend?.(new Event('end'));
+      current = null;
+      active!.onend?.(new Event('end'));
     },
   };
 }
@@ -125,11 +149,12 @@ function renderReadingPage(
     defaultOptions: { queries: { retry: false, staleTime: Infinity }, mutations: { retry: false } },
   });
   client.setQueryData(pageKey(path), { page, title: 'Synthetic Reading', nav: 'books', data });
-  return render(
+  const view = render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[path]}>{component}</MemoryRouter>
     </QueryClientProvider>,
   );
+  return { ...view, client };
 }
 
 const LOCAL_SAMANTHA = makeVoice('local.samantha', 'Samantha', 'en-US', true, true);
@@ -139,7 +164,14 @@ const CLOUD_ARIA = makeVoice('cloud.aria', 'Cloud Aria', 'en-US', false, true);
 const sampleUnitData = (overrides?: Record<string, unknown>) => ({
   reading: {
     unit: { id: 'u1', title: 'A gathering', attribution: 'Jane Doe' },
-    work: { id: 'w1', title: 'The River and the Thread' },
+    work: {
+      id: 'w1',
+      title: 'The River and the Thread',
+      ai_processing_permission: {
+        permission: 'external_allowed',
+        is_local_only: false,
+      },
+    },
     next: { id: 'u2', title: 'Another chapter' },
     blocks: [
       { id: 'h1', kind: 'heading', role: 'body', text: 'A gathering' },
@@ -682,5 +714,221 @@ describe('ReadAloudControls and reading-page integration', () => {
     expect(speech.synth.speak).toHaveBeenCalledTimes(1);
     expect(speech.spoken[0].voice?.localService).toBe(true);
     expect(speech.spoken[0].voice?.voiceURI).toBe(LOCAL_SAMANTHA.voiceURI);
+  });
+
+  it('fails closed to local voices only when reading payloads omit ai_processing_permission', async () => {
+    const user = userEvent.setup();
+    installMockSpeechSynthesis([CLOUD_ARIA, LOCAL_SAMANTHA]);
+
+    renderReadingPage(
+      '/units/u1',
+      'unit',
+      sampleUnitData({
+        work: { id: 'w1', title: 'Unconfirmed Permission Source' },
+      }),
+      <UnitPage />,
+    );
+
+    expect(screen.getByText('Local voices only')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Read-aloud options' }));
+    const cloudCheckbox = screen.getByRole('checkbox', { name: /Allow cloud voices/i });
+    expect(cloudCheckbox).toBeDisabled();
+    expect(cloudCheckbox).not.toBeChecked();
+    expect(
+      screen.getByText(/Source AI processing permission is not confirmed as allowing external/i),
+    ).toBeVisible();
+  });
+
+  it('unpauses native speechSynthesis when starting replacement utterances after pause-skip or pause-stop', async () => {
+    const user = userEvent.setup();
+    const speech = installMockSpeechSynthesis([LOCAL_SAMANTHA]);
+
+    renderReadingPage('/units/u1', 'unit', sampleUnitData(), <UnitPage />);
+
+    // Pause -> Next sentence -> Resume: cancel() leaves synth.paused=true, so speakIndex() must unpause.
+    await user.click(screen.getByRole('button', { name: 'Read aloud' }));
+    expect(speech.started.at(-1)?.text).toBe('A gathering');
+
+    await user.click(screen.getByRole('button', { name: 'Pause' }));
+    expect(speech.synth.paused).toBe(true);
+
+    await user.click(screen.getByRole('button', { name: 'Next sentence' }));
+    expect(speech.synth.paused).toBe(true);
+
+    await user.click(screen.getByRole('button', { name: 'Resume' }));
+    expect(speech.synth.paused).toBe(false);
+    expect(speech.started.at(-1)?.text).toBe('Copper birds gather beside the river.');
+
+    // Pause -> Stop -> Read aloud: replacement utterance must actually start speaking.
+    await user.click(screen.getByRole('button', { name: 'Pause' }));
+    expect(speech.synth.paused).toBe(true);
+
+    await user.click(screen.getByRole('button', { name: 'Stop' }));
+    await user.click(screen.getByRole('button', { name: 'Read aloud' }));
+    expect(speech.synth.paused).toBe(false);
+    expect(speech.started.at(-1)?.text).toBe('A gathering');
+  });
+
+  it('clears active UI state on pagehide and reconciles stale state on pageshow without auto-restarting', async () => {
+    const user = userEvent.setup();
+    const speech = installMockSpeechSynthesis([LOCAL_SAMANTHA]);
+
+    const { container } = renderReadingPage('/units/u1', 'unit', sampleUnitData(), <UnitPage />);
+    const status = within(screen.getByRole('region', { name: 'Read aloud' })).getByRole('status');
+
+    await user.click(screen.getByRole('button', { name: 'Read aloud' }));
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeVisible();
+    expect(container.querySelector('[data-read-aloud-active="true"]')).toHaveTextContent(
+      'A gathering',
+    );
+
+    // pagehide cancels speech AND resets active playback state for bfcache restoration.
+    const spokenBeforeHide = speech.spoken.length;
+    fireEvent(window, new Event('pagehide'));
+    expect(screen.getByRole('button', { name: 'Read aloud' })).toBeVisible();
+    expect(container.querySelector('[data-read-aloud-active="true"]')).toBeNull();
+    expect(status).toHaveTextContent('');
+
+    // pageshow must never auto-restart speech.
+    fireEvent(window, new Event('pageshow'));
+    expect(speech.spoken).toHaveLength(spokenBeforeHide);
+    expect(screen.getByRole('button', { name: 'Read aloud' })).toBeVisible();
+
+    // If speech stopped externally before pageshow while UI still showed playing, pageshow reconciles cleanly.
+    await user.click(screen.getByRole('button', { name: 'Read aloud' }));
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeVisible();
+    speech.synth.cancel();
+    fireEvent(window, new Event('pageshow'));
+    expect(screen.getByRole('button', { name: 'Read aloud' })).toBeVisible();
+    expect(container.querySelector('[data-read-aloud-active="true"]')).toBeNull();
+  });
+
+  it('stops playback cleanly if page blocks change under the same readingKey mid-playback', async () => {
+    const user = userEvent.setup();
+    const speech = installMockSpeechSynthesis([LOCAL_SAMANTHA]);
+
+    const { container, client } = renderReadingPage(
+      '/units/u1',
+      'unit',
+      sampleUnitData(),
+      <UnitPage />,
+    );
+    const status = within(screen.getByRole('region', { name: 'Read aloud' })).getByRole('status');
+
+    await user.click(screen.getByRole('button', { name: 'Read aloud' }));
+    const oldUtterance = speech.spoken[0];
+    expect(oldUtterance.text).toBe('A gathering');
+
+    const cancelsBefore = speech.synth.cancel.mock.calls.length;
+    await act(async () => {
+      client.setQueryData(pageKey('/units/u1'), {
+        page: 'unit',
+        title: 'Synthetic Reading',
+        nav: 'books',
+        data: sampleUnitData({
+          blocks: [
+            { id: 'h1', kind: 'heading', role: 'body', text: 'A gathering revised' },
+            { id: 'p1', kind: 'paragraph', role: 'body', text: 'Updated passage wording.' },
+          ],
+        }),
+      });
+    });
+
+    expect(await screen.findByText('Updated passage wording.')).toBeVisible();
+    expect(speech.synth.cancel.mock.calls.length).toBeGreaterThan(cancelsBefore);
+    expect(screen.getByRole('button', { name: 'Read aloud' })).toBeVisible();
+    expect(container.querySelector('[data-read-aloud-active="true"]')).toBeNull();
+    expect(status).toHaveTextContent('Read-aloud stopped because the page text updated.');
+
+    // Late onend from the replaced utterance must be ignored without repeating or advancing.
+    const spokenCount = speech.spoken.length;
+    act(() => {
+      oldUtterance.onend?.(new Event('end'));
+    });
+    expect(speech.spoken).toHaveLength(spokenCount);
+  });
+
+  it('re-announces repeated identical boundary messages across commits and cancels pending restores on newer feedback', () => {
+    vi.useFakeTimers();
+    try {
+      installMockSpeechSynthesis([LOCAL_SAMANTHA]);
+      renderReadingPage('/units/u1', 'unit', sampleUnitData(), <UnitPage />);
+      const status = within(screen.getByRole('region', { name: 'Read aloud' })).getByRole('status');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Read aloud' }));
+      const prevSentenceButton = screen.getByRole('button', { name: 'Previous sentence' });
+      const nextSentenceButton = screen.getByRole('button', { name: 'Next sentence' });
+
+      // First boundary press announces immediately.
+      fireEvent.click(prevSentenceButton);
+      expect(status).toHaveTextContent('Already at the first sentence.');
+
+      // Second identical press clears synchronously, then restores on the next timer tick.
+      fireEvent.click(prevSentenceButton);
+      expect(status).toHaveTextContent('');
+      act(() => {
+        vi.runAllTimers();
+      });
+      expect(status).toHaveTextContent('Already at the first sentence.');
+
+      // A superseding announcement before the timer fires cancels the pending restore cleanly.
+      fireEvent.click(prevSentenceButton);
+      expect(status).toHaveTextContent('');
+      fireEvent.click(nextSentenceButton);
+      expect(status).toHaveTextContent('Skipped to paragraph 1, sentence 2 of 6.');
+      act(() => {
+        vi.runAllTimers();
+      });
+      expect(status).toHaveTextContent('Skipped to paragraph 1, sentence 2 of 6.');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves focus when keyboard shortcuts dismiss the reading boundary without hijacking external focus', async () => {
+    const user = userEvent.setup();
+    const speech = installMockSpeechSynthesis([LOCAL_SAMANTHA]);
+
+    renderReadingPage(
+      '/units/u1',
+      'unit',
+      sampleUnitData({
+        blocks: [{ id: 'p1', kind: 'paragraph', role: 'body', text: 'Single closing sentence.' }],
+      }),
+      <UnitPage />,
+    );
+
+    const reachBoundary = async () => {
+      await user.click(screen.getByRole('button', { name: 'Read aloud' }));
+      act(() => {
+        speech.finishLast();
+      });
+      return screen.getByRole('link', { name: 'Open next unit: Another chapter' });
+    };
+
+    // Focus inside boundary + Alt+Shift+P restarts and moves focus safely to Pause.
+    const nextLink1 = await reachBoundary();
+    nextLink1.focus();
+    expect(nextLink1).toHaveFocus();
+    fireEvent.keyDown(window, { altKey: true, shiftKey: true, code: 'KeyP', key: 'P' });
+    expect(screen.getByRole('button', { name: 'Pause' })).toHaveFocus();
+
+    // Reach boundary again: focus inside boundary + Alt+Shift+S stops and moves focus to Read aloud.
+    act(() => {
+      speech.finishLast();
+    });
+    const nextLink2 = screen.getByRole('link', { name: 'Open next unit: Another chapter' });
+    nextLink2.focus();
+    fireEvent.keyDown(window, { altKey: true, shiftKey: true, code: 'KeyS', key: 'S' });
+    expect(screen.getByRole('button', { name: 'Read aloud' })).toHaveFocus();
+
+    // Focus OUTSIDE the boundary + Alt+Shift+P dismisses boundary without stealing focus.
+    await reachBoundary();
+    const displayOptions = screen.getByRole('button', { name: 'Display options' });
+    displayOptions.focus();
+    expect(displayOptions).toHaveFocus();
+    fireEvent.keyDown(window, { altKey: true, shiftKey: true, code: 'KeyP', key: 'P' });
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeVisible();
+    expect(displayOptions).toHaveFocus();
   });
 });

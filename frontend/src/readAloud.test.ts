@@ -99,7 +99,7 @@ describe('sentence segmentation', () => {
     }
   });
 
-  it('handles fallback segmentation cleanly and ignores whitespace-only text', () => {
+  it('handles fallback segmentation cleanly in linear time and ignores whitespace-only text', () => {
     expect(segmentTextIntoSentences('   \n\t  ')).toEqual([]);
     const raw = 'First sentence. Second sentence!\n\nThird stanza';
     const ranges = fallbackSentenceBoundaries(raw);
@@ -107,6 +107,25 @@ describe('sentence segmentation', () => {
       'First sentence.',
       'Second sentence!',
       'Third stanza',
+    ]);
+
+    const punctuation = '"Hello!" Wait... Really? Version 2.0 is ready.\nLine two\n\nFinal stanza';
+    const punctuationRanges = fallbackSentenceBoundaries(punctuation);
+    expect(punctuationRanges.map((r) => punctuation.slice(r.start, r.end).trim())).toEqual([
+      '"Hello!"',
+      'Wait...',
+      'Really?',
+      'Version 2.0 is ready.',
+      'Line two',
+      'Final stanza',
+    ]);
+
+    // Pathological repeated punctuation must scan in O(n) without catastrophic regex backtracking.
+    const repeated = `${'.'.repeat(20_000)}a. Next.`;
+    const repeatedRanges = fallbackSentenceBoundaries(repeated);
+    expect(repeatedRanges.map((r) => repeated.slice(r.start, r.end).trim())).toEqual([
+      `${'.'.repeat(20_000)}a.`,
+      'Next.',
     ]);
   });
 });
@@ -198,18 +217,41 @@ describe('reading order and queue construction', () => {
 });
 
 describe('local system voices and local-only source enforcement (Invariant 5)', () => {
-  it('detects local-only sources across AI processing permission shapes and extracts reasons', () => {
-    expect(isLocalOnlySource({ work: { id: 'w1' } })).toBe(false);
+  it('fails closed when permission is missing/unrecognized and extracts reasons only from restricting markers', () => {
+    // Fail-closed: missing or unrecognized permission metadata blocks cloud voices.
+    expect(isLocalOnlySource({ work: { id: 'w1' } })).toBe(true);
+    expect(sourceLocalOnlyReason({ work: { id: 'w1' } })).toBe(
+      'Source AI processing permission is not confirmed as allowing external services.',
+    );
+    expect(isLocalOnlySource({ work: { ai_processing_permission: 'unrecognized_value' } })).toBe(
+      true,
+    );
+    expect(
+      sourceLocalOnlyReason({ work: { ai_processing_permission: 'unrecognized_value' } }),
+    ).toBe('Source AI processing permission is not confirmed as allowing external services.');
+
     expect(
       isLocalOnlySource({
         work: {
           ai_processing_permission: {
             permission: 'external_allowed',
             is_local_only: false,
+            reason: 'No source-specific local-only restriction is recorded.',
           },
         },
       }),
     ).toBe(false);
+    expect(
+      sourceLocalOnlyReason({
+        work: {
+          ai_processing_permission: {
+            permission: 'external_allowed',
+            is_local_only: false,
+            reason: 'No source-specific local-only restriction is recorded.',
+          },
+        },
+      }),
+    ).toBe('');
     expect(
       isLocalOnlySource({
         work: {
@@ -232,6 +274,43 @@ describe('local system voices and local-only source enforcement (Invariant 5)', 
         },
       }),
     ).toBe('Institutional library license restricts external services.');
+    // Never surface an external_allowed reason when another marker restricts the source.
+    expect(
+      isLocalOnlySource({
+        ai_processing_permission: {
+          permission: 'external_allowed',
+          is_local_only: false,
+          reason: 'Unrestricted copy.',
+        },
+        work: { local_only: true },
+      }),
+    ).toBe(true);
+    expect(
+      sourceLocalOnlyReason({
+        ai_processing_permission: {
+          permission: 'external_allowed',
+          is_local_only: false,
+          reason: 'Unrestricted copy.',
+        },
+        work: { local_only: true },
+      }),
+    ).toBe('');
+    expect(
+      sourceLocalOnlyReason({
+        ai_processing_permission: {
+          permission: 'external_allowed',
+          is_local_only: false,
+          reason: 'Unrestricted copy.',
+        },
+        work: {
+          ai_processing_permission: {
+            permission: 'local_only',
+            is_local_only: true,
+            reason: 'Work license restricts external services.',
+          },
+        },
+      }),
+    ).toBe('Work license restricts external services.');
     expect(isLocalOnlySource({ work: { ai_processing_permission: 'local_only' } })).toBe(true);
     // Fail-closed: conflicting flags on the permission object keep local-only protection active.
     expect(

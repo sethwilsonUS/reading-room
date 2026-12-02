@@ -206,16 +206,12 @@ function parsePermissionLocalOnly(value: unknown): boolean | null {
   return null;
 }
 
-/**
- * Determine whether the current reading source is restricted to local-only
- * processing (Invariant 5). Any explicit local-only marker wins.
- */
-export function isLocalOnlySource(reading: DataRecord): boolean {
+function permissionCandidates(reading: DataRecord): unknown[] {
   const work = record(reading.work);
   const workMetadata = record(work.metadata);
   const unit = record(reading.unit);
   const passage = record(reading.passage);
-  const candidates: unknown[] = [
+  return [
     reading.ai_processing_permission,
     reading.source_ai_permission,
     reading.local_only,
@@ -229,26 +225,39 @@ export function isLocalOnlySource(reading: DataRecord): boolean {
     passage.ai_processing_permission,
     passage.local_only,
   ];
-  return candidates.some((candidate) => parsePermissionLocalOnly(candidate) === true);
+}
+
+/**
+ * Determine whether the current reading source is restricted to local-only
+ * processing (Invariant 5). Fails closed: any explicit local-only marker wins,
+ * and missing or unrecognized permission metadata blocks cloud voices unless an
+ * explicit external-allowed marker is present.
+ */
+export function isLocalOnlySource(reading: DataRecord): boolean {
+  const states = permissionCandidates(reading).map(parsePermissionLocalOnly);
+  if (states.includes(true)) return true;
+  if (states.includes(false)) return false;
+  return true;
 }
 
 export function sourceLocalOnlyReason(reading: DataRecord): string {
-  const work = record(reading.work);
-  const unit = record(reading.unit);
-  const passage = record(reading.passage);
-  const containers = [
-    reading.ai_processing_permission,
-    work.ai_processing_permission,
-    unit.ai_processing_permission,
-    passage.ai_processing_permission,
-  ];
-  for (const candidate of containers) {
-    if (candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate)) {
-      const reason = text(record(candidate).reason).trim();
-      if (reason) return reason;
+  const candidates = permissionCandidates(reading);
+  const states = candidates.map(parsePermissionLocalOnly);
+  if (states.includes(true)) {
+    for (let i = 0; i < candidates.length; i += 1) {
+      if (states[i] !== true) continue;
+      const candidate = candidates[i];
+      if (candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        const reason = text(record(candidate).reason).trim();
+        if (reason) return reason;
+      }
     }
+    return '';
   }
-  return '';
+  if (states.includes(false)) {
+    return '';
+  }
+  return 'Source AI processing permission is not confirmed as allowing external services.';
 }
 
 function buildUtf16ToCodepointMap(value: string): Int32Array {
@@ -295,20 +304,45 @@ function rawSentenceBoundaries(value: string, lang: string): Array<{ start: numb
   return fallbackSentenceBoundaries(value);
 }
 
+const SENTENCE_TERMINATORS = new Set(['.', '!', '?', '…']);
+const SENTENCE_CLOSERS = new Set(['"', "'", '”', '’', ')', ']']);
+
 export function fallbackSentenceBoundaries(value: string): Array<{ start: number; end: number }> {
   const ranges: Array<{ start: number; end: number }> = [];
-  const pattern = /(?:[.!?…]+["'”’)\]]*(?=\s|$)|\n{2,})/g;
+  const len = value.length;
   let lastStart = 0;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(value)) !== null) {
-    const end = match.index + match[0].length;
-    if (end > lastStart && value.slice(lastStart, end).trim()) {
-      ranges.push({ start: lastStart, end });
+  let i = 0;
+
+  while (i < len) {
+    const ch = value[i];
+    if (SENTENCE_TERMINATORS.has(ch)) {
+      // Scan each punctuation run once in O(n) with zero regex backtracking.
+      while (i < len && SENTENCE_TERMINATORS.has(value[i])) i += 1;
+      while (i < len && SENTENCE_CLOSERS.has(value[i])) i += 1;
+      if (i === len || /\s/.test(value[i])) {
+        if (i > lastStart && value.slice(lastStart, i).trim()) {
+          ranges.push({ start: lastStart, end: i });
+        }
+        lastStart = i;
+      }
+      continue;
     }
-    lastStart = end;
+    if (ch === '\n') {
+      const runStart = i;
+      while (i < len && value[i] === '\n') i += 1;
+      if (i - runStart >= 2) {
+        if (runStart > lastStart && value.slice(lastStart, runStart).trim()) {
+          ranges.push({ start: lastStart, end: runStart });
+        }
+        lastStart = i;
+      }
+      continue;
+    }
+    i += 1;
   }
-  if (lastStart < value.length && value.slice(lastStart).trim()) {
-    ranges.push({ start: lastStart, end: value.length });
+
+  if (lastStart < len && value.slice(lastStart).trim()) {
+    ranges.push({ start: lastStart, end: len });
   }
   return ranges;
 }
