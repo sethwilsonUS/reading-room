@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import shutil
 import sys
 from pathlib import Path
 
@@ -840,6 +842,76 @@ def test_intake_semantic_estimate_includes_newly_authorized_book_and_excludes_un
     with pytest.raises(InsufficientDiskSpace, match='semantic index build'):
         intake.resume_intake(lib, job['id'], paused['version'])
 
+    # Controlled known-weight projection: assert exact closed-form bytes from Alpha
+    # and Incoming alone, and verify Unrelated contributes zero bytes even when scaled 10x.
+    def controlled_intake_peak(unrelated_weight: int) -> tuple[int, int]:
+        ctrl_root = tmp_path / f'ctrl_{unrelated_weight}'
+        ctrl_root.mkdir()
+        ctrl_lib = Library(ctrl_root, free_space=lambda _p: 50_000_000_000)
+        state = ctrl_lib.state
+        ext = state / 'extractions'
+        gens = state / 'generations'
+        sem_root = state / 'semantic'
+        gen_dir = sem_root / 'generations' / 'sem_ctrl01'
+        snap_dir = sem_root / 'snapshots'
+        cfg = {'engine': 'openai', 'model': 'text-embedding-3-large', 'dimensions': 3072}
+        cache_dir = sem_root / 'cache' / disk_guard._canonical_hash(cfg)
+        for folder in (ext, gens, gen_dir, snap_dir, cache_dir):
+            folder.mkdir(parents=True)
+
+        alpha_w, incoming_w = 1_000, 4_000
+        total_w = alpha_w + incoming_w + unrelated_weight
+        exact_bytes_per_weight = 100
+        (ext / 'sha_a-v2.json.gz').write_bytes(b'a' * alpha_w)
+        (ext / 'sha_i-v2.json.gz').write_bytes(b'i' * incoming_w)
+        files_map = {
+            'f_alpha': {'id': 'f_alpha', 'work_id': 'w_alpha', 'path': str(ctrl_root / 'Alpha.docx'), 'size': alpha_w, 'sha256': 'sha_a', 'cache': 'sha_a-v2.json.gz', 'available': True, 'state': 'ready'},
+            'f_incoming': {'id': 'f_incoming', 'work_id': 'w_incoming', 'path': str(ctrl_root / 'Incoming.docx'), 'size': incoming_w, 'sha256': 'sha_i', 'cache': 'sha_i-v2.json.gz', 'available': True, 'state': 'ready'},
+        }
+        if unrelated_weight > 0:
+            (ext / 'sha_u-v2.json.gz').write_bytes(b'u' * unrelated_weight)
+            files_map['f_unrelated'] = {'id': 'f_unrelated', 'work_id': 'w_unrelated', 'path': str(ctrl_root / 'Unrelated.docx'), 'size': unrelated_weight, 'sha256': 'sha_u', 'cache': 'sha_u-v2.json.gz', 'available': True, 'state': 'ready'}
+        (state / 'catalog.json').write_text(json.dumps({'files': files_map, 'works': {}}))
+        (gens / 'gen_ctrl.sqlite3').write_bytes(b'g' * (total_w * exact_bytes_per_weight))
+        (state / 'current.json').write_text(json.dumps({'generation': 'gen_ctrl', 'database': 'gen_ctrl.sqlite3', 'curation_hash': ''}))
+        (gen_dir / 'index.usearch').write_bytes(b'x' * 50_000)
+        (snap_dir / 'snap_ctrl.sqlite3').write_bytes(b'y' * 20_000)
+        (cache_dir / 'content.sqlite3').write_bytes(b'z' * 60_000)
+        (sem_root / 'current.json').write_text(
+            json.dumps(
+                {
+                    'generation': 'sem_ctrl01',
+                    'exact_generation': 'gen_ctrl',
+                    'engine': 'openai',
+                    'config': cfg,
+                    'index_file': 'generations/sem_ctrl01/index.usearch',
+                    'windows_file': 'snapshots/snap_ctrl.sqlite3',
+                    'authorized_files': {'f_alpha': {'sha256': 'sha_a'}},
+                    'coverage_books': 1,
+                }
+            )
+        )
+        intake_est = disk_space_report(ctrl_lib, engine='openai', scope='intake', allowed_file_ids=['f_incoming'])['estimates']['semantic_peak_bytes']
+        whole_est = disk_space_report(ctrl_lib, engine='openai', scope='whole_library')['estimates']['semantic_peak_bytes']
+        return intake_est, whole_est
+
+    # Exact closed-form peak for Alpha (reused) + Incoming (400 KB exact share, 4x Alpha):
+    # reused: idx=50_000, snap=20_000, cache_growth=0
+    # uncovered Incoming: exact=400_000, ratios=(0.65, 0.25, 0.85) -> (260_000, 100_000, 340_000)
+    # pub_ratio=4.0 -> (200_000, 80_000, 240_000) -> max is (260_000, 100_000, 340_000)
+    expected_alpha_plus_incoming = (
+        math.ceil((50_000 + 260_000) * disk_guard.SEMANTIC_INDEX_PEAK_MULTIPLIER)
+        + math.ceil((20_000 + 100_000) * disk_guard.SEMANTIC_SNAPSHOT_PEAK_MULTIPLIER)
+        + 340_000
+    )
+    intake_no_unrelated, whole_no_unrelated = controlled_intake_peak(0)
+    intake_small_unrelated, whole_small_unrelated = controlled_intake_peak(5_000)
+    intake_huge_unrelated, whole_huge_unrelated = controlled_intake_peak(50_000)
+    assert intake_no_unrelated == expected_alpha_plus_incoming
+    assert intake_small_unrelated == expected_alpha_plus_incoming
+    assert intake_huge_unrelated == expected_alpha_plus_incoming
+    assert whole_huge_unrelated > whole_small_unrelated > whole_no_unrelated
+
 
 def test_exact_sync_at_exact_fit_does_not_abort_after_extraction_writes(tmp_path):
     root = tmp_path / 'books'
@@ -912,6 +984,292 @@ def test_combined_sync_post_exact_semantic_refusal_reports_exact_published_truth
     assert tree_snapshot(lib.state / 'semantic') == semantic_before
     assert len(reserve_calls) == reserves_before
     assert len(openai_calls) == calls_before
+
+
+def test_retitled_book_after_exact_sync_budgets_vector_cache_growth(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    make_distinct_book(root / 'Alpha' / 'Alpha.docx', chapters=8, words_per_para=20, seed='alder')
+    make_distinct_book(root / 'Beta' / 'Beta.docx', chapters=8, words_per_para=20, seed='birch')
+    space = [50_000_000_000]
+    lib = Library(root, free_space=lambda _p: space[0])
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    openai_calls = fake_openai(monkeypatch, lib.state)
+    reserve_calls = []
+    original_reserve = Budget.reserve
+
+    def spy_reserve(self, *args, **kwargs):
+        reserve_calls.append((args, kwargs))
+        return original_reserve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Budget, 'reserve', spy_reserve)
+
+    first_sem = sem.build_index(lib)
+    covered_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+    books = {b['title']: b['id'] for b in lib.books()}
+    alpha_id, beta_id = books['Alpha'], books['Beta']
+
+    # Non-embedding curation (notes) + exact-only sync preserves reuse (no spurious cache growth).
+    lib.annotate(beta_id, {'field': 'notes', 'value': 'Editorial note only.', 'evidence': 'Fixture.', 'origin': 'user', 'status': 'confirmed'})
+    lib.sync(semantic=False)
+    assert disk_space_report(lib)['estimates']['semantic_peak_bytes'] == covered_peak
+
+    # Re-publish semantic on the current exact generation so the published exact DB is retained
+    # alongside the post-retitle exact generation, allowing a real Path A vs Path B comparison.
+    baseline_sem = sem.build_index(lib)
+    baseline_exact_db = lib.state / 'generations' / f"{baseline_sem['exact_generation']}.sqlite3"
+    assert baseline_exact_db.is_file()
+    covered_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+
+    # Retitling Beta changes window headers -> detected before exact sync (pending curation)
+    # AND after exact-only sync even though Beta.docx sha256 is unchanged.
+    lib.annotate(beta_id, {'field': 'title', 'value': 'Renamed Beta River Volume', 'evidence': 'Title page.', 'origin': 'user', 'status': 'confirmed'})
+    pending_retitle_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+    assert pending_retitle_peak > covered_peak
+
+    lib.sync(semantic=False)
+    # Path A: previous exact generation DB is still present on disk and compared directly.
+    assert baseline_exact_db.is_file()
+    retitled_report = disk_space_report(lib)['estimates']
+    assert retitled_report['basis']['pending_source_bytes'] == 0
+    retitled_peak = retitled_report['semantic_peak_bytes']
+    assert retitled_peak > covered_peak
+
+    # Path B: remove the retained baseline exact DB (without missing_ok) and confirm
+    # published snapshot header comparison independently detects the same retitle.
+    baseline_exact_db.unlink()
+    assert not baseline_exact_db.exists()
+    assert disk_space_report(lib)['estimates']['semantic_peak_bytes'] == retitled_peak
+
+    # Space that only held the old covered peak refuses the semantic build before writing or reserving.
+    before_refusal = tree_snapshot(lib.state)
+    reserves_before = len(reserve_calls)
+    calls_before = len(openai_calls)
+    space[0] = DEFAULT_SAFETY_MARGIN_BYTES + covered_peak
+    with pytest.raises(InsufficientDiskSpace, match='semantic index build'):
+        sem.build_index(lib)
+    assert tree_snapshot(lib.state) == before_refusal
+    assert len(reserve_calls) == reserves_before
+    assert len(openai_calls) == calls_before
+
+    # Retitling Alpha too raises the peak further, proving Alpha stayed reused while only Beta changed.
+    space[0] = 50_000_000_000
+    lib.annotate(alpha_id, {'field': 'title', 'value': 'Renamed Alpha River Volume', 'evidence': 'Title page.', 'origin': 'user', 'status': 'confirmed'})
+    lib.sync(semantic=False)
+    assert disk_space_report(lib)['estimates']['semantic_peak_bytes'] > retitled_peak
+
+
+def test_empty_semantic_snapshot_after_removing_last_book_enforces_floor(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    alpha = make_book(root / 'Alpha' / 'Alpha.docx', chapters=2, repeats=3)
+    space = [50_000_000_000]
+    lib = Library(root, free_space=lambda _p: space[0])
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    fake_openai(monkeypatch, lib.state)
+    sem.build_index(lib)
+
+    # Remove the last indexed book and run exact-only sync; old semantic index stays on disk.
+    alpha.unlink()
+    lib.sync(semantic=False)
+    assert all(not b['available'] for b in lib.books())
+
+    floor = disk_guard.EMPTY_SEMANTIC_SNAPSHOT_BYTES
+    est = disk_space_report(lib)['estimates']
+    assert est['semantic_snapshot_peak_bytes'] == floor
+    assert est['semantic_peak_bytes'] >= floor
+
+    # Snapshot guard fits at exact floor and refuses 1 byte below it.
+    assert check_build_space(lib, 'semantic_snapshot', free_space=lambda _p: DEFAULT_SAFETY_MARGIN_BYTES + floor)['fits'] is True
+    with pytest.raises(InsufficientDiskSpace, match='semantic snapshot preparation'):
+        check_build_space(lib, 'semantic_snapshot', free_space=lambda _p: DEFAULT_SAFETY_MARGIN_BYTES + floor - 1)
+    with pytest.raises(InsufficientDiskSpace, match='semantic index build'):
+        check_build_space(lib, 'semantic', free_space=lambda _p: DEFAULT_SAFETY_MARGIN_BYTES + floor - 1)
+
+    # estimate_index refuses 1 byte below the floor without writing any snapshot files.
+    before = tree_snapshot(lib.state)
+    space[0] = DEFAULT_SAFETY_MARGIN_BYTES + floor - 1
+    with pytest.raises(InsufficientDiskSpace, match='semantic snapshot preparation'):
+        sem.estimate_index(lib, engine='openai')
+    assert tree_snapshot(lib.state) == before
+
+
+def test_unrelated_retained_cache_never_reduces_target_cache_growth(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    book_a = make_distinct_book(root / 'BookA' / 'BookA.docx', chapters=14, words_per_para=30, seed='granite')
+    lib = Library(root, free_space=lambda _p: 50_000_000_000)
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    fake_openai(monkeypatch, lib.state)
+    sem.build_index(lib)
+
+    # Simulate an interrupted first build that saved BookA's cache, snapshot, and even an
+    # unpublished index.usearch without publishing semantic/current.json.
+    sem_root = lib.state / 'semantic'
+    (sem_root / 'current.json').unlink()
+    cache_before = tree_snapshot(sem_root / 'cache')
+    assert cache_before
+
+    # Replace BookA with unrelated BookB and exact-sync.
+    book_a.unlink()
+    make_distinct_book(root / 'BookB' / 'BookB.docx', chapters=10, words_per_para=25, seed='basalt')
+    lib.sync(semantic=False)
+
+    # An unpublished index.usearch must NOT bypass reuse validation or zero out BookB's cache growth.
+    report = disk_space_report(lib)['estimates']
+    assert report['basis']['current_semantic_index_bytes'] > 0
+    assert report['basis']['current_semantic_cache_bytes'] > 0
+    exact_bytes = report['basis']['current_exact_generation_bytes']
+    ratios = disk_guard._INITIAL_SEMANTIC_RATIOS['openai']
+    expected_full_peak = (
+        math.ceil(math.ceil(exact_bytes * ratios['index']) * disk_guard.SEMANTIC_INDEX_PEAK_MULTIPLIER)
+        + math.ceil(math.ceil(exact_bytes * ratios['snapshot']) * disk_guard.SEMANTIC_SNAPSHOT_PEAK_MULTIPLIER)
+        + math.ceil(exact_bytes * ratios['cache'])
+    )
+    assert report['semantic_peak_bytes'] == expected_full_peak
+    # Removing the unpublished generations/ folder yields the exact same full peak.
+    shutil.rmtree(sem_root / 'generations')
+    assert disk_space_report(lib)['estimates']['semantic_peak_bytes'] == expected_full_peak
+    # Read-only inspection neither deleted the retained cache nor created -shm/-wal files.
+    assert tree_snapshot(sem_root / 'cache') == cache_before
+
+    # Positive reuse: if a verified snapshot and matching cached vectors DO exist for BookB,
+    # resuming BookB credits only its own matching cached vectors (and still writes no -shm/-wal).
+    sem.build_index(lib)
+    (sem_root / 'current.json').unlink()
+    shutil.rmtree(sem_root / 'generations')
+    cache_with_b = tree_snapshot(sem_root / 'cache')
+    resumed_report = disk_space_report(lib)['estimates']
+    assert resumed_report['semantic_peak_bytes'] < expected_full_peak
+    assert tree_snapshot(sem_root / 'cache') == cache_with_b
+
+
+def test_semantic_in_writer_refusal_skips_config_repair_and_pins_exact_generation(tmp_path, monkeypatch):
+    # Part 1: in-writer disk refusal must not rewrite config.json to repair openai_initial_complete.
+    root = tmp_path / 'repair'
+    make_book(root / 'Alpha' / 'Alpha.docx', chapters=2, repeats=4)
+    probes: list[int] = [50_000_000_000]
+    call_index = [0]
+
+    def scripted_free_space(_path):
+        idx = min(call_index[0], len(probes) - 1)
+        call_index[0] += 1
+        return probes[idx]
+
+    lib = Library(root, free_space=scripted_free_space)
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    fake_openai(monkeypatch, lib.state)
+    sem.build_index(lib)
+
+    # Simulate crash after publishing current.json before persisting openai_initial_complete.
+    cfg_path = lib.state / 'config.json'
+    cfg = json.loads(cfg_path.read_text())
+    cfg['semantic'].pop('openai_initial_complete', None)
+    cfg_path.write_text(json.dumps(cfg))
+
+    make_book(root / 'Beta' / 'Beta.docx', chapters=2, repeats=4)
+    probes[:] = [50_000_000_000]
+    call_index[0] = 0
+    lib.sync(semantic=False)
+
+    # First probe (pre-lock in build_index) passes; second probe (in-writer) refuses!
+    cfg_before = cfg_path.read_bytes()
+    probes[:] = [50_000_000_000, 500_000_000]
+    call_index[0] = 0
+    with pytest.raises(InsufficientDiskSpace, match='semantic index build'):
+        sem.build_index(lib)
+    assert cfg_path.read_bytes() == cfg_before
+    assert 'openai_initial_complete' not in json.loads(cfg_path.read_text())['semantic']
+
+    # Once space passes, _build_settings repairs openai_initial_complete and selects monthly scope.
+    probes[:] = [50_000_000_000]
+    call_index[0] = 0
+    built = sem.build_index(lib)
+    assert built['budget_scope'] == 'monthly'
+    assert json.loads(cfg_path.read_text())['semantic']['openai_initial_complete'] is True
+
+    # Part 2: concurrent exact sync publishing a larger generation between check_build_space
+    # and _snapshot triggers a re-check against the new generation and refuses if it no longer fits
+    # (or raises ExactGenerationChanged if the generation keeps changing) before any paid calls.
+    race_root = tmp_path / 'race'
+    make_book(race_root / 'Small' / 'Small.docx', chapters=1, repeats=1)
+    race_space = [50_000_000_000]
+    race_lib = Library(race_root, free_space=lambda _p: race_space[0])
+    race_lib.sync(semantic=False)
+    enable_openai_semantic(race_lib)
+    race_calls = fake_openai(monkeypatch, race_lib.state)
+    race_reserves = []
+    original_reserve = Budget.reserve
+
+    def spy_reserve(self, *args, **kwargs):
+        race_reserves.append((args, kwargs))
+        return original_reserve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Budget, 'reserve', spy_reserve)
+
+    # 2a: Concurrent sync publishes a larger G2 right before _snapshot while free space fits only G1.
+    # Attempt 0 catches ExactGenerationChanged; Attempt 1 re-checks G2 and raises InsufficientDiskSpace.
+    small_peak = disk_space_report(race_lib)['estimates']['semantic_peak_bytes']
+    original_build_config = sem._build_config
+    triggered = [False]
+    race_space[0] = DEFAULT_SAFETY_MARGIN_BYTES + small_peak + 50_000
+
+    def inject_new_book_and_sync(engine, target_lib=None):
+        result = original_build_config(engine, target_lib)
+        if not triggered[0] and target_lib is race_lib:
+            triggered[0] = True
+            make_distinct_book(race_root / 'Big' / 'Big.docx', chapters=16, words_per_para=30, seed='quartz')
+            saved_space = race_space[0]
+            race_space[0] = 50_000_000_000
+            race_lib.sync(semantic=False)
+            race_space[0] = saved_space
+        return result
+
+    monkeypatch.setattr(sem, '_build_config', inject_new_book_and_sync)
+    with pytest.raises(InsufficientDiskSpace, match='semantic index build'):
+        sem.build_index(race_lib)
+    assert not (race_lib.state / 'semantic' / 'snapshots').exists()
+    assert race_reserves == []
+    assert race_calls == []
+
+    # 2b: Sustained concurrent exact-generation change raises ExactGenerationChanged (never a provider
+    # failure in intake!), and sibling estimate_index also rejects stale generations.
+    race_space[0] = 50_000_000_000
+    sync_counter = [0]
+
+    def always_sync_before_snapshot(engine, target_lib=None):
+        result = original_build_config(engine, target_lib)
+        if target_lib is race_lib:
+            sync_counter[0] += 1
+            make_book(race_root / f'Burst{sync_counter[0]}' / f'Burst{sync_counter[0]}.docx', chapters=1, repeats=1)
+            race_lib.sync(semantic=False)
+        return result
+
+    monkeypatch.setattr(sem, '_build_config', always_sync_before_snapshot)
+    with pytest.raises(sem.ExactGenerationChanged, match='exact index changed before semantic indexing started'):
+        sem.build_index(race_lib)
+    assert not (race_lib.state / 'semantic' / 'snapshots').exists()
+    assert race_reserves == []
+    assert race_calls == []
+
+    with pytest.raises(sem.ExactGenerationChanged, match='exact index changed before semantic indexing started'):
+        sem.estimate_index(race_lib, engine='openai')
+    assert not (race_lib.state / 'semantic' / 'snapshots').exists()
+
+    # 2c: Intake _semantic classifies ExactGenerationChanged as 'exact_index_changed' (not 'provider').
+    monkeypatch.setattr(sem, '_build_config', original_build_config)
+    intake_src = make_book(race_root / 'IntakeBook' / 'IntakeBook.docx', chapters=1, repeats=2)
+    job = intake.enqueue_intake(race_lib, intake_src.parent, {'provider': 'local', 'metadata': {'title': 'IntakeBook'}})
+    assert intake.run_next(race_lib) is True  # exact stage
+    monkeypatch.setattr(sem, '_build_config', always_sync_before_snapshot)
+    assert intake.run_next(race_lib) is True  # semantic stage hits ExactGenerationChanged
+    paused = intake.intake_status(race_lib, job['id'])
+    assert paused['status'] == 'paused'
+    assert paused['reason_code'] == 'exact_index_changed'
+    assert race_reserves == []
+    assert race_calls == []
+
 
 
 

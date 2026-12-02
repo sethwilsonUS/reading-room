@@ -20,13 +20,17 @@ from . import semantic as provider
 from . import openai_windowing
 from .budget import Budget
 from .semantic_retention import begin_operation, finish_operation, prune_locked, semantic_reader
-from .storage import atomic_json, now, open_sqlite, read_json, stable, uid, writer
+from .storage import atomic_json, connect, now, open_sqlite, read_json, stable, uid, writer
 
 SCHEMA_VERSION = 1
 
 
 class SemanticPaused(RuntimeError):
     """A caller stopped between requests; completed vectors remain reusable."""
+
+
+class ExactGenerationChanged(RuntimeError):
+    """The exact-text index changed while preparing a semantic build or estimate."""
 
 
 def _continue_build(should_continue):
@@ -321,9 +325,18 @@ def _validate_files(lib, snapshot, file_ids=None):
             raise ValueError('A semantic source changed after extraction; synchronize exact search and resume.')
 
 
-def _snapshot(lib, config, cache, *, allowed_file_ids=None, source_bindings=None):
-    generation = lib._active().get('generation')
+def _snapshot(lib, config, cache, *, allowed_file_ids=None, source_bindings=None, expected_generation=None):
+    active = lib._active()
+    generation = active.get('generation')
     if not generation:
+        raise ValueError('Build the exact-text index before semantic indexing.')
+    if expected_generation is not None and generation != expected_generation:
+        raise ExactGenerationChanged('The exact index changed before semantic indexing started; retry to check disk space against the current exact index.')
+    database = active.get('database')
+    if not isinstance(database, str) or not database or '/' in database or '\\' in database or database in ('.', '..'):
+        raise ValueError('Build the exact-text index before semantic indexing.')
+    db_path = lib.state / 'generations' / database
+    if db_path.is_symlink() or not db_path.is_file():
         raise ValueError('Build the exact-text index before semantic indexing.')
     cat = lib._catalog()
     identity = {'exact_generation': generation, 'config': config,
@@ -340,6 +353,8 @@ def _snapshot(lib, config, cache, *, allowed_file_ids=None, source_bindings=None
                 raise ValueError('An authorized semantic source changed after selection; no expanded source bytes were submitted.')
         identity['allowed_file_ids'] = allowed_file_ids
         identity['source_bindings'] = source_bindings
+    if expected_generation is not None and lib._active().get('generation') != expected_generation:
+        raise ExactGenerationChanged('The exact index changed before semantic indexing started; retry to check disk space against the current exact index.')
     snapshot_id = provider.canonical_hash(identity)
     folder = _root(lib) / 'snapshots'
     folder.mkdir(parents=True, exist_ok=True)
@@ -376,7 +391,7 @@ def _snapshot(lib, config, cache, *, allowed_file_ids=None, source_bindings=None
         works = set()
         files = set()
         counter = 0
-        with lib._db() as source:
+        with connect(db_path) as source:
             for p in source.execute('SELECT p.*, w.title FROM passages p JOIN works w ON w.id=p.work_id WHERE p.boilerplate=0 ORDER BY p.work_id,p.ordinal'):
                 data = json.loads(p['data'])
                 file_ids = data['file_ids']
@@ -572,11 +587,14 @@ def estimate_index(lib, *, engine=None):
     from .disk_guard import check_build_space
     check_build_space(lib, 'semantic_snapshot', engine=engine)
     with writer(_root(lib)):
-        check_build_space(lib, 'semantic_snapshot', engine=engine)
+        space_check = check_build_space(lib, 'semantic_snapshot', engine=engine)
+        checked_generation = space_check.get('exact_generation')
+        if not checked_generation or lib._active().get('generation') != checked_generation:
+            raise ExactGenerationChanged('The exact index changed before semantic snapshot preparation started; retry to check disk space against the current exact index.')
         config = _build_config(engine, lib)
         cache = _cache(_root(lib), config)
         try:
-            snapshot, windows_path = _snapshot(lib, config, cache)
+            snapshot, windows_path = _snapshot(lib, config, cache, expected_generation=checked_generation)
             imported = _import_pilot(lib, cache, config)
             encoding = tiktoken.get_encoding('cl100k_base')
             count = tokens = 0
@@ -586,6 +604,8 @@ def estimate_index(lib, *, engine=None):
                         continue
                     count += 1
                     tokens += len(encoding.encode(text, disallowed_special=()))
+            if lib._active().get('generation') != checked_generation:
+                raise ExactGenerationChanged('The exact index changed while preparing the semantic estimate; retry against the current exact index.')
             current = _current(lib)
             completed = settings.get('openai_initial_complete') or current.get('initial_build_completed') or (current.get('budget_scope') == 'initial' and current.get('source_scope', 'whole_library') == 'whole_library')
             scope = 'monthly' if completed else 'initial'
@@ -622,31 +642,66 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
     scope_kind = 'intake' if allowed_file_ids is not None else 'whole_library'
     if semantic_build_needed(lib, force=force, allowed_file_ids=allowed_file_ids, source_bindings=source_bindings):
         check_build_space(lib, 'semantic', engine=engine, scope=scope_kind, allowed_file_ids=allowed_file_ids)
+    orig_allowed_file_ids = allowed_file_ids
+    orig_source_bindings = source_bindings
     with writer(root):
-        current = _current(lib)
-        allowed_file_ids, source_bindings = _merge_intake_scope(lib, allowed_file_ids, current, engine, source_bindings)
-        settings = _build_settings(lib, engine, current)
-        if (not force and current.get('engine') == engine
-                and current.get('exact_generation') == lib._active().get('generation')
-                and current.get('allowed_file_ids') == allowed_file_ids
-                and (allowed_file_ids is None or current.get('authorized_files') == source_bindings)):
-            if all(_safe_path(root, current.get(key)).is_file() for key in ('index_file', 'windows_file')):
+        for attempt in range(2):
+            current = _current(lib)
+            allowed_file_ids, source_bindings = _merge_intake_scope(
+                lib, orig_allowed_file_ids, current, engine, orig_source_bindings
+            )
+            if (not force and current.get('engine') == engine
+                    and current.get('exact_generation') == lib._active().get('generation')
+                    and current.get('allowed_file_ids') == allowed_file_ids
+                    and (allowed_file_ids is None or current.get('authorized_files') == source_bindings)):
+                if all(_safe_path(root, current.get(key)).is_file() for key in ('index_file', 'windows_file')):
+                    unchanged_result = None
+                    with writer(lib.state):
+                        if current.get('exact_generation') == lib._active().get('generation'):
+                            _validate_files(lib, current)
+                            cat = lib._catalog()
+                            if refresh_acquisition_statuses(lib, cat, published=current):
+                                atomic_json(lib.state / 'catalog.json', cat)
+                            unchanged_result = {**current, 'changed': False, 'retention': _retain_generations(lib)}
+                    if unchanged_result is not None:
+                        _build_settings(lib, engine, current)
+                        return unchanged_result
+            space_check = check_build_space(lib, 'semantic', engine=engine, scope=scope_kind, allowed_file_ids=allowed_file_ids)
+            checked_generation = space_check.get('exact_generation')
+            if not checked_generation or lib._active().get('generation') != checked_generation:
+                if attempt == 0:
+                    continue
+                raise ExactGenerationChanged('The exact index changed before semantic indexing started; retry to check disk space against the current exact index.')
+            settings = _build_settings(lib, engine, current)
+            config = _build_config(engine, lib)
+            cache = _cache(root, config)
+            before = Budget(lib.state).report()
+            scope = budget_scope or ('monthly' if settings.get('openai_initial_complete') else 'initial')
+            completed = embedded = cached = batches = 0
+            try:
+                _progress(lib, engine, 'preparing')
+                snapshot, windows_path = _snapshot(
+                    lib,
+                    config,
+                    cache,
+                    allowed_file_ids=allowed_file_ids,
+                    source_bindings=source_bindings,
+                    expected_generation=checked_generation,
+                )
+            except ExactGenerationChanged:
+                cache.close()
+                if attempt == 0:
+                    continue
+                raise
+            except Exception as exc:
+                safe = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
+                _progress(lib, engine, 'pending', completed_windows=0, error=safe[:800])
                 with writer(lib.state):
-                    if current.get('exact_generation') == lib._active().get('generation'):
-                        _validate_files(lib, current)
-                        cat = lib._catalog()
-                        if refresh_acquisition_statuses(lib, cat, published=current):
-                            atomic_json(lib.state / 'catalog.json', cat)
-                        return {**current, 'changed': False, 'retention': _retain_generations(lib)}
-        check_build_space(lib, 'semantic', engine=engine, scope=scope_kind, allowed_file_ids=allowed_file_ids)
-        config = _build_config(engine, lib)
-        cache = _cache(root, config)
-        before = Budget(lib.state).report()
-        scope = budget_scope or ('monthly' if settings.get('openai_initial_complete') else 'initial')
-        completed = embedded = cached = batches = 0
+                    _retain_generations(lib)
+                cache.close()
+                raise
+            break
         try:
-            _progress(lib, engine, 'preparing')
-            snapshot, windows_path = _snapshot(lib, config, cache, allowed_file_ids=allowed_file_ids, source_bindings=source_bindings)
             imported = _import_pilot(lib, cache, config)
             with open_sqlite(windows_path.as_uri() + '?mode=ro', uri=True) as windows:
                 pending = []

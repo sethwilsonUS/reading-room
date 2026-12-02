@@ -552,7 +552,7 @@ def _semantic(lib, intake_id):
         return
     except Exception as exc:
         from .budget import BudgetExceeded
-        from .semantic_library import SemanticPaused
+        from .semantic_library import ExactGenerationChanged, SemanticPaused
         with writer(lib.state):
             job = _load(lib, intake_id)
             job['readiness']['semantic'] = 'pending'
@@ -560,6 +560,12 @@ def _semantic(lib, intake_id):
             if isinstance(exc, SemanticPaused):
                 if job['status'] != 'paused':
                     _pause(job, 'user', 'Semantic indexing paused. Completed indexing work is retained.')
+                _save(lib, job)
+                return
+            if isinstance(exc, ExactGenerationChanged):
+                job['semantic_retry_required'] = True
+                job['semantic_reason'] = str(exc)
+                _pause(job, 'exact_index_changed', 'The exact text index changed before semantic indexing started. Existing text remains available and no paid requests were started; resume to check disk space and continue.')
                 _save(lib, job)
                 return
             job['semantic_retry_required'] = True

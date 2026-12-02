@@ -11,12 +11,15 @@ import json
 import math
 from pathlib import Path
 import shutil
+import sqlite3
 import stat
+import sys
 
-from .storage import digest, read_json
+from .storage import digest, open_sqlite, read_json
 
 DEFAULT_SAFETY_MARGIN_BYTES = 1_000_000_000  # 1 GB headroom kept free on disk
 EMPTY_EXACT_SCHEMA_BYTES = 256 * 1024  # Empty SQLite schema + initial metadata floor
+EMPTY_SEMANTIC_SNAPSHOT_BYTES = 64 * 1024  # Empty snapshot SQLite schema + index + journal floor
 EXACT_PEAK_MULTIPLIER = 1.25  # New generation DB + transient journal/FTS5 rebuild overhead
 EXACT_SOURCE_EXPANSION_FACTOR = 6  # Unindexed compressed EPUB/DOCX -> SQLite + FTS5 + caches
 SEMANTIC_INDEX_PEAK_MULTIPLIER = 1.15  # New USearch index + save/metadata overhead
@@ -218,10 +221,10 @@ def _current_exact_generation_bytes(lib) -> tuple[int, dict]:
     return 0, current
 
 
-def _current_semantic_artifact_bytes(lib) -> tuple[int, int, int, dict]:
+def _current_semantic_artifact_bytes(lib) -> tuple[int, int, int, dict, bool]:
     sem_root = lib.state / 'semantic'
     if not _plain_dir(sem_root):
-        return 0, 0, 0, {}
+        return 0, 0, 0, {}, False
     current = _safe_json_dict(sem_root / 'current.json')
     index_bytes = 0
     snapshot_bytes = 0
@@ -231,6 +234,7 @@ def _current_semantic_artifact_bytes(lib) -> tuple[int, int, int, dict]:
     active_windows = _safe_child(sem_root, current.get('windows_file'))
     if active_windows is not None:
         snapshot_bytes = _plain_file_size(active_windows)
+    has_published = bool(current.get('generation') and index_bytes > 0)
     if index_bytes == 0 and _plain_dir(sem_root / 'generations'):
         try:
             for folder in (sem_root / 'generations').iterdir():
@@ -252,7 +256,7 @@ def _current_semantic_artifact_bytes(lib) -> tuple[int, int, int, dict]:
         except OSError:
             pass
     cache_bytes = _dir_logical_bytes(sem_root / 'cache')
-    return index_bytes, snapshot_bytes, cache_bytes, current
+    return index_bytes, snapshot_bytes, cache_bytes, current, has_published
 
 
 def _canonical_hash(value) -> str:
@@ -279,6 +283,379 @@ def _published_exact_generation_bytes(lib, sem_current: dict) -> int:
         return 0
     path = _safe_child(lib.state / 'generations', f'{exact_gen}.sqlite3')
     return _plain_file_size(path) if path is not None else 0
+
+
+def _active_exact_db_path(lib, exact_current: dict) -> Path | None:
+    database = exact_current.get('database')
+    if not isinstance(database, str) or not database or '/' in database or '\\' in database or database in ('.', '..'):
+        return None
+    path = _safe_child(lib.state / 'generations', database)
+    if path is not None and _plain_file_size(path) > 0:
+        return path
+    return None
+
+
+def _work_embedding_summary(db_path: Path, work_ids: set[str]) -> dict[str, tuple[str | None, str]] | None:
+    if not work_ids:
+        return {}
+    try:
+        with open_sqlite(db_path.as_uri() + '?mode=ro', uri=True) as db:
+            titles = {
+                row[0]: row[1]
+                for row in db.execute('SELECT id, title FROM works')
+                if row[0] in work_ids
+            }
+            hashers = {wid: hashlib.sha256() for wid in work_ids}
+            for wid, heading, text in db.execute(
+                'SELECT work_id, heading, text '
+                'FROM passages WHERE boilerplate=0 AND length(trim(text))>0 ORDER BY work_id, ordinal'
+            ):
+                hasher = hashers.get(wid)
+                if hasher is not None:
+                    hasher.update((heading or '').encode('utf-8'))
+                    hasher.update(b'\x00')
+                    hasher.update((text or '').encode('utf-8'))
+                    hasher.update(b'\x00')
+            return {wid: (titles.get(wid), hashers[wid].hexdigest()) for wid in work_ids}
+    except (OSError, sqlite3.Error):
+        return None
+
+
+def _snapshot_header_mismatches(
+    active_db: Path,
+    pub_windows_db: Path,
+    work_ids: set[str],
+    *,
+    allowed_file_ids=None,
+    ready_files: dict[str, dict] | None = None,
+) -> set[str]:
+    if not work_ids:
+        return set()
+    allowed = set(allowed_file_ids) if isinstance(allowed_file_ids, list) else None
+    try:
+        with open_sqlite(active_db.as_uri() + '?mode=ro', uri=True) as adb:
+            titles = {
+                row[0]: row[1]
+                for row in adb.execute('SELECT id, title FROM works')
+                if row[0] in work_ids
+            }
+            active_passages: dict[str, dict[str, str]] = {wid: {} for wid in work_ids}
+            for pid, wid, heading, raw_data in adb.execute(
+                'SELECT id, work_id, heading, data FROM passages WHERE boilerplate=0 AND length(trim(text))>0'
+            ):
+                if wid not in active_passages:
+                    continue
+                try:
+                    parsed = json.loads(raw_data) if isinstance(raw_data, str) else {}
+                except ValueError:
+                    parsed = {}
+                file_ids = parsed.get('file_ids') if isinstance(parsed, dict) else None
+                if isinstance(file_ids, list):
+                    if allowed is not None and not set(file_ids).issubset(allowed):
+                        continue
+                    if ready_files is not None and any(fid not in ready_files for fid in file_ids):
+                        continue
+                active_passages[wid][pid] = heading or ''
+        seen_passages: dict[str, set[str]] = {wid: set() for wid in work_ids}
+        changed: set[str] = set()
+        with open_sqlite(pub_windows_db.as_uri() + '?mode=ro', uri=True) as wdb:
+            for wid, pid, header, raw_fids in wdb.execute(
+                'SELECT work_id, passage_id, '
+                'substr(text, 1, CASE WHEN instr(text, char(10)) > 0 THEN instr(text, char(10)) - 1 ELSE length(text) END), '
+                'file_ids '
+                'FROM windows'
+            ):
+                if wid not in active_passages:
+                    continue
+                if allowed is not None and isinstance(raw_fids, str):
+                    try:
+                        win_fids = json.loads(raw_fids)
+                    except ValueError:
+                        win_fids = None
+                    if isinstance(win_fids, list) and not set(win_fids).issubset(allowed):
+                        continue
+                seen_passages[wid].add(pid)
+                if pid not in active_passages[wid]:
+                    changed.add(wid)
+                    continue
+                expected = f"{titles.get(wid, '')} · {active_passages[wid][pid]}"
+                if header != expected and not (len(expected) > 96 and len(header) >= 40 and expected.startswith(header)):
+                    changed.add(wid)
+        for wid in work_ids:
+            if seen_passages[wid] != set(active_passages[wid].keys()):
+                changed.add(wid)
+        return changed
+    except (OSError, sqlite3.Error):
+        return set(work_ids)
+
+
+def _embedding_inputs_changed_works(
+    lib,
+    catalog: dict,
+    exact_current: dict,
+    sem_current: dict,
+    candidate_works: set[str],
+    ready_files: dict[str, dict],
+) -> tuple[set[str], bool]:
+    """Identify candidate works whose title/heading/passage embedding inputs changed.
+
+    Returns (changed_work_ids, curation_pending). Strictly read-only.
+    """
+    curation_path = lib.state / 'curation.jsonl'
+    curation_hash = digest(curation_path) if _is_plain_file(curation_path) else ''
+    curation_pending = bool(exact_current and exact_current.get('curation_hash') != curation_hash)
+    if not candidate_works:
+        return set(), curation_pending
+
+    changed: set[str] = set()
+    active_db = _active_exact_db_path(lib, exact_current)
+
+    if curation_pending and _is_plain_file(curation_path):
+        try:
+            works_eff, edits = lib._effective(catalog)
+        except (OSError, ValueError, TypeError, KeyError):
+            works_eff, edits = None, None
+        if works_eff is None or active_db is None:
+            changed.update(candidate_works)
+        else:
+            try:
+                with open_sqlite(active_db.as_uri() + '?mode=ro', uri=True) as db:
+                    db_titles = {
+                        row[0]: row[1]
+                        for row in db.execute('SELECT id, title FROM works')
+                        if row[0] in candidate_works
+                    }
+                    db_sections = {
+                        row[0]: (row[1], row[2])
+                        for row in db.execute('SELECT id, work_id, title FROM sections')
+                    }
+                for wid in candidate_works:
+                    if wid in works_eff and wid in db_titles and works_eff[wid].get('title') != db_titles[wid]:
+                        changed.add(wid)
+                for (target_id, field), event in edits.items():
+                    if field == 'title' and target_id in db_sections:
+                        sec_wid, sec_title = db_sections[target_id]
+                        if sec_wid in candidate_works and event.get('value') != sec_title:
+                            changed.add(sec_wid)
+            except (OSError, sqlite3.Error):
+                changed.update(candidate_works)
+
+    sem_exact_gen = sem_current.get('exact_generation')
+    active_gen = exact_current.get('generation')
+    if not isinstance(sem_exact_gen, str) or not sem_exact_gen or sem_exact_gen == active_gen:
+        return changed, curation_pending
+
+    remaining = candidate_works - changed
+    if not remaining:
+        return changed, curation_pending
+    if active_db is None:
+        changed.update(remaining)
+        return changed, curation_pending
+
+    pub_exact_db = None
+    if '/' not in sem_exact_gen and '\\' not in sem_exact_gen and sem_exact_gen not in ('.', '..'):
+        candidate_pub = _safe_child(lib.state / 'generations', f'{sem_exact_gen}.sqlite3')
+        if candidate_pub is not None and _plain_file_size(candidate_pub) > 0:
+            pub_exact_db = candidate_pub
+
+    if pub_exact_db is not None:
+        pub_summary = _work_embedding_summary(pub_exact_db, remaining)
+        active_summary = _work_embedding_summary(active_db, remaining)
+        if pub_summary is not None and active_summary is not None:
+            for wid in remaining:
+                if pub_summary.get(wid) != active_summary.get(wid):
+                    changed.add(wid)
+            return changed, curation_pending
+
+    pub_windows_db = _safe_child(lib.state / 'semantic', sem_current.get('windows_file'))
+    if pub_windows_db is not None and _plain_file_size(pub_windows_db) > 0:
+        changed.update(
+            _snapshot_header_mismatches(
+                active_db,
+                pub_windows_db,
+                remaining,
+                allowed_file_ids=sem_current.get('allowed_file_ids'),
+                ready_files=ready_files,
+            )
+        )
+    else:
+        changed.update(remaining)
+    return changed, curation_pending
+
+
+def _expected_build_config_readonly(sem_root: Path, resolved_engine: str, sem_current: dict) -> dict | None:
+    """Resolve the exact config build_index would open without writing files or loading models."""
+    if resolved_engine == 'openai':
+        from . import openai_windowing
+
+        selected = None
+        if sem_current.get('engine') == 'openai':
+            cfg = sem_current.get('config')
+            selected = cfg if isinstance(cfg, dict) and cfg else None
+            if selected is None:
+                return None
+        if selected is None:
+            marker = sem_root / 'windowing-openai.json'
+            if _is_plain_file(marker):
+                selected = _safe_json_dict(marker) or None
+        if selected is None and _plain_dir(sem_root / 'snapshots'):
+            legacy: dict[str, dict] = {}
+            try:
+                for path in (sem_root / 'snapshots').iterdir():
+                    if path.suffix != '.json' or not _is_plain_file(path):
+                        continue
+                    candidate = _safe_json_dict(path).get('config', {})
+                    if (
+                        isinstance(candidate, dict)
+                        and candidate.get('engine') == 'openai'
+                        and candidate.get('window_tokenizer') == 'intfloat/multilingual-e5-small'
+                    ):
+                        legacy[_canonical_hash(candidate)] = candidate
+            except (OSError, TypeError, ValueError):
+                return None
+            if len(legacy) > 1:
+                return None
+            selected = next(iter(legacy.values()), None)
+        if selected is None:
+            selected = openai_windowing.config()
+        if (
+            not isinstance(selected, dict)
+            or selected.get('engine') != 'openai'
+            or selected.get('model') != 'text-embedding-3-large'
+            or selected.get('dimensions') != 3072
+            or selected.get('window_tokenizer') not in ('intfloat/multilingual-e5-small', openai_windowing.TOKENIZER)
+        ):
+            return None
+        return selected
+
+    if resolved_engine == 'local':
+        # Never load local model weights during read-only estimation; only match when
+        # the local model revision is already resolved in-process.
+        provider_mod = sys.modules.get('book_library.semantic')
+        revision = getattr(provider_mod, '_LOCAL_REVISION', None) if provider_mod is not None else None
+        if not isinstance(revision, str) or not revision:
+            return None
+        return {
+            'cache_version': getattr(provider_mod, 'CACHE_VERSION', 2),
+            'engine': 'local',
+            'model': getattr(provider_mod, 'LOCAL_MODEL', 'intfloat/multilingual-e5-small'),
+            'model_revision': revision,
+            'dimensions': getattr(provider_mod, 'LOCAL_DIMENSIONS', 384),
+            'normalization': 'unit-l2',
+            'metric': 'cos',
+            'passage_prefix': 'passage: ',
+            'query_prefix': 'query: ',
+        }
+    return None
+
+
+def _matching_cached_semantic_reuse(
+    lib,
+    resolved_engine: str,
+    exact_current: dict,
+    sem_current: dict,
+    target_fids: set[str],
+    ready_files: dict[str, dict],
+    effective_pending_bytes: int,
+    curation_pending: bool,
+) -> tuple[int, int, int, int, int]:
+    """Return (matching_snapshot_bytes, matched_windows, total_unique_windows, total_rows, matched_vector_bytes).
+
+    Only credits vectors whose exact text_hash keys match a verified snapshot for
+    the active exact generation, exact build configuration, and target file hashes.
+    Never creates SQLite -wal/-shm files or deletes retained caches.
+    """
+    if effective_pending_bytes > 0 or curation_pending or not target_fids:
+        return 0, 0, 0, 0, 0
+    active_gen = exact_current.get('generation')
+    if not isinstance(active_gen, str) or not active_gen:
+        return 0, 0, 0, 0, 0
+    sem_root = lib.state / 'semantic'
+    snapshots_dir = sem_root / 'snapshots'
+    if not _plain_dir(snapshots_dir):
+        return 0, 0, 0, 0, 0
+
+    expected_cfg = _expected_build_config_readonly(sem_root, resolved_engine, sem_current)
+    if expected_cfg is None:
+        return 0, 0, 0, 0, 0
+
+    matched_meta = None
+    matched_snap_db = None
+    try:
+        entries = sorted(snapshots_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return 0, 0, 0, 0, 0
+
+    for item in entries:
+        if item.suffix != '.json' or not _is_plain_file(item):
+            continue
+        meta = _safe_json_dict(item)
+        cfg = meta.get('config')
+        if not isinstance(cfg, dict) or cfg != expected_cfg:
+            continue
+        if meta.get('exact_generation') != active_gen:
+            continue
+        auth = meta.get('authorized_files')
+        if not isinstance(auth, dict):
+            auth = meta.get('files')
+        if not isinstance(auth, dict) or set(auth.keys()) != target_fids:
+            continue
+        if any(
+            not isinstance(auth.get(fid), dict) or auth[fid].get('sha256') != ready_files[fid].get('sha256')
+            for fid in target_fids
+        ):
+            continue
+        snap_id = meta.get('snapshot_id')
+        if not isinstance(snap_id, str) or not snap_id or '/' in snap_id or '\\' in snap_id or snap_id in ('.', '..'):
+            continue
+        snap_db = _safe_child(snapshots_dir, f'{snap_id}.sqlite3')
+        if snap_db is not None and _plain_file_size(snap_db) > 0:
+            matched_meta = meta
+            matched_snap_db = snap_db
+            break
+
+    if matched_meta is None or matched_snap_db is None:
+        return 0, 0, 0, 0, 0
+
+    snap_bytes = _plain_file_size(matched_snap_db)
+    try:
+        with open_sqlite(matched_snap_db.as_uri() + '?mode=ro', uri=True) as sdb:
+            total_rows = int(sdb.execute('SELECT COUNT(*) FROM windows').fetchone()[0])
+            target_hashes = {
+                row[0]
+                for row in sdb.execute('SELECT DISTINCT text_hash FROM windows')
+                if isinstance(row[0], str)
+            }
+    except (OSError, sqlite3.Error):
+        return 0, 0, 0, 0, 0
+
+    total_windows = len(target_hashes)
+    if total_windows == 0:
+        return snap_bytes, 0, 0, total_rows, 0
+
+    try:
+        cache_dir = _safe_child(sem_root / 'cache', _canonical_hash(expected_cfg))
+    except (TypeError, ValueError):
+        cache_dir = None
+    if cache_dir is None:
+        return snap_bytes, 0, total_windows, total_rows, 0
+    cache_db = _safe_child(cache_dir, 'content.sqlite3')
+    wal_path = cache_dir / 'content.sqlite3-wal'
+    if cache_db is None or _plain_file_size(cache_db) == 0 or wal_path.exists() or wal_path.is_symlink():
+        return snap_bytes, 0, total_windows, total_rows, 0
+
+    matched_windows = 0
+    matched_vector_bytes = 0
+    try:
+        with open_sqlite(cache_db.as_uri() + '?mode=ro&immutable=1', uri=True) as cdb:
+            for key, vec_len in cdb.execute('SELECT text_hash, length(vector) FROM vectors'):
+                if key in target_hashes:
+                    matched_windows += 1
+                    matched_vector_bytes += int(vec_len or 0)
+    except (OSError, sqlite3.Error):
+        return snap_bytes, 0, total_windows, total_rows, 0
+
+    return snap_bytes, matched_windows, total_windows, total_rows, matched_vector_bytes
 
 
 def _extraction_cache_bytes(extractions_dir: Path, record: dict | None, sha256: str | None = None) -> int:
@@ -409,20 +786,20 @@ def _scan_source_bytes(lib, catalog: dict) -> tuple[int, int]:
     return total, pending
 
 
-def _estimate_artifacts(
+def _estimate_artifacts_with_context(
     lib,
     *,
     engine: str | None = None,
     scope: str = 'whole_library',
     allowed_file_ids=None,
-) -> dict:
+) -> tuple[dict, dict]:
     config = _safe_json_dict(lib.state / 'config.json')
     semantic_cfg = config.get('semantic', {}) if isinstance(config.get('semantic'), dict) else {}
     semantic_enabled = bool(semantic_cfg.get('enabled') and semantic_cfg.get('full_build_approved'))
     catalog = _safe_json_dict(lib.state / 'catalog.json')
 
     current_exact_bytes, _exact_current = _current_exact_generation_bytes(lib)
-    current_index_bytes, current_snapshot_bytes, current_cache_bytes, sem_current = _current_semantic_artifact_bytes(lib)
+    current_index_bytes, current_snapshot_bytes, current_cache_bytes, sem_current, has_published_semantic = _current_semantic_artifact_bytes(lib)
     total_source_bytes, pending_source_bytes, stale_fids, pending_by_fid = _scan_sources(lib, catalog)
 
     resolved_engine = engine or semantic_cfg.get('engine') or sem_current.get('engine') or 'openai'
@@ -441,7 +818,7 @@ def _estimate_artifacts(
             + metadata_bytes
             + pending_source_bytes
         )
-        basis_method = 'current_artifacts' if current_index_bytes > 0 else 'exact_generation_and_sources'
+        basis_method = 'current_artifacts' if has_published_semantic else 'exact_generation_and_sources'
     elif total_source_bytes > 0:
         projected_exact_gen_bytes = total_source_bytes * EXACT_SOURCE_EXPANSION_FACTOR
         exact_peak_bytes = (
@@ -491,7 +868,23 @@ def _estimate_artifacts(
     total_ready_weight = sum(ready_w.values())
     published_exact_bytes = _published_exact_generation_bytes(lib, sem_current) if engine_matches else 0
 
-    if current_index_bytes > 0 and engine_matches:
+    hash_covered_ready_works = (
+        {
+            ready_files[fid].get('work_id')
+            for fid in ready_files
+            if fid not in stale_fids
+            and isinstance(published_bindings.get(fid), dict)
+            and ready_files[fid].get('sha256') == published_bindings[fid].get('sha256')
+            and ready_files[fid].get('work_id')
+        }
+        if has_published_semantic and engine_matches and published_bindings is not None
+        else set()
+    )
+    changed_embedding_works, curation_pending = _embedding_inputs_changed_works(
+        lib, catalog, _exact_current, sem_current, hash_covered_ready_works, ready_files
+    )
+
+    if has_published_semantic and engine_matches:
         base_snapshot = current_snapshot_bytes if current_snapshot_bytes > 0 else math.ceil(current_index_bytes * 0.3)
         published_cache = _published_semantic_cache_bytes(lib.state / 'semantic', sem_current) or current_index_bytes
 
@@ -502,6 +895,7 @@ def _estimate_artifacts(
                 if fid not in stale_fids
                 and isinstance(published_bindings.get(fid), dict)
                 and ready_files[fid].get('sha256') == published_bindings[fid].get('sha256')
+                and ready_files[fid].get('work_id') not in changed_embedding_works
             }
             uncovered_fids = {fid for fid in target_fids if fid not in covered_fids and fid not in stale_fids}
 
@@ -527,6 +921,7 @@ def _estimate_artifacts(
                     and not (
                         isinstance(published_bindings.get(fid), dict)
                         and ready_files[fid].get('sha256') == published_bindings[fid].get('sha256')
+                        and ready_files[fid].get('work_id') not in changed_embedding_works
                     )
                 }
                 if (
@@ -583,6 +978,8 @@ def _estimate_artifacts(
             )
 
         semantic_snapshot_peak_bytes = math.ceil(projected_snapshot_bytes * SEMANTIC_SNAPSHOT_PEAK_MULTIPLIER)
+        if semantic_snapshot_peak_bytes == 0:
+            semantic_snapshot_peak_bytes = EMPTY_SEMANTIC_SNAPSHOT_BYTES
         semantic_peak_bytes = (
             math.ceil(projected_index_bytes * SEMANTIC_INDEX_PEAK_MULTIPLIER)
             + semantic_snapshot_peak_bytes
@@ -599,21 +996,47 @@ def _estimate_artifacts(
                 exact_base = incremental_exact_base
         else:
             exact_base = projected_exact_gen_bytes
-        usable_cache_bytes = current_cache_bytes if engine_matches else 0
-        usable_snapshot_bytes = current_snapshot_bytes if engine_matches else 0
-        projected_index_bytes = max(math.ceil(exact_base * ratios['index']), math.ceil(usable_cache_bytes * 0.75))
-        projected_snapshot_bytes = max(math.ceil(exact_base * ratios['snapshot']), usable_snapshot_bytes)
-        projected_cache_growth = max(0, math.ceil(exact_base * ratios['cache']) - usable_cache_bytes)
+        matching_snap_bytes, matched_win, total_win, total_rows, matched_vec_bytes = (
+            _matching_cached_semantic_reuse(
+                lib,
+                resolved_engine,
+                _exact_current,
+                sem_current,
+                target_fids,
+                ready_files,
+                effective_pending_bytes,
+                curation_pending,
+            )
+            if engine_matches
+            else (0, 0, 0, 0, 0)
+        )
+        base_cache_need = math.ceil(exact_base * ratios['cache'])
+        if total_win > 0 and matched_win > 0:
+            uncached_ratio = max(0.0, (total_win - matched_win) / total_win)
+            avg_vec_bytes = matched_vec_bytes / matched_win
+            remaining_by_vectors = math.ceil((total_win - matched_win) * avg_vec_bytes * 1.15)
+            projected_cache_growth = max(math.ceil(base_cache_need * uncached_ratio), remaining_by_vectors)
+            index_entries = max(total_rows, total_win)
+            projected_index_bytes = max(
+                math.ceil(exact_base * ratios['index']),
+                math.ceil(index_entries * avg_vec_bytes * 1.05),
+            )
+        else:
+            projected_cache_growth = base_cache_need
+            projected_index_bytes = math.ceil(exact_base * ratios['index'])
+        projected_snapshot_bytes = max(math.ceil(exact_base * ratios['snapshot']), matching_snap_bytes)
         semantic_snapshot_peak_bytes = math.ceil(projected_snapshot_bytes * SEMANTIC_SNAPSHOT_PEAK_MULTIPLIER)
+        if semantic_snapshot_peak_bytes == 0:
+            semantic_snapshot_peak_bytes = EMPTY_SEMANTIC_SNAPSHOT_BYTES
         semantic_peak_bytes = (
             math.ceil(projected_index_bytes * SEMANTIC_INDEX_PEAK_MULTIPLIER)
             + semantic_snapshot_peak_bytes
             + projected_cache_growth
         )
-        if exact_base <= EMPTY_EXACT_SCHEMA_BYTES and usable_snapshot_bytes == 0 and usable_cache_bytes == 0:
+        if exact_base <= EMPTY_EXACT_SCHEMA_BYTES and matching_snap_bytes == 0 and matched_win == 0:
             semantic_peak_bytes = max(semantic_peak_bytes, EMPTY_EXACT_SCHEMA_BYTES)
 
-    return {
+    estimates = {
         'exact_peak_bytes': int(exact_peak_bytes),
         'semantic_peak_bytes': int(semantic_peak_bytes),
         'semantic_snapshot_peak_bytes': int(semantic_snapshot_peak_bytes),
@@ -631,6 +1054,20 @@ def _estimate_artifacts(
             'method': basis_method,
         },
     }
+    return estimates, {'exact_generation': _exact_current.get('generation')}
+
+
+def _estimate_artifacts(
+    lib,
+    *,
+    engine: str | None = None,
+    scope: str = 'whole_library',
+    allowed_file_ids=None,
+) -> dict:
+    estimates, _ = _estimate_artifacts_with_context(
+        lib, engine=engine, scope=scope, allowed_file_ids=allowed_file_ids
+    )
+    return estimates
 
 
 def _validate_margin(margin_bytes: int | None) -> int:
@@ -787,8 +1224,10 @@ def check_build_space(
         raise ValueError(f'Unknown build kind for disk guard: {build}')
     margin = _validate_margin(margin_bytes)
     target = (lib.state / 'semantic') if build in {'semantic', 'semantic_snapshot'} else lib.state
+    estimates, context = _estimate_artifacts_with_context(
+        lib, engine=engine, scope=scope, allowed_file_ids=allowed_file_ids
+    )
     free = free_space_bytes(lib, target=target, free_space=free_space)
-    estimates = _estimate_artifacts(lib, engine=engine, scope=scope, allowed_file_ids=allowed_file_ids)
     peak_key = {
         'exact': 'exact_peak_bytes',
         'semantic': 'semantic_peak_bytes',
@@ -801,6 +1240,7 @@ def check_build_space(
     shortfall = max(0, peak + margin - free)
     details = {
         'build': build,
+        'exact_generation': context.get('exact_generation'),
         'free_bytes': free,
         'safety_margin_bytes': margin,
         'available_for_build_bytes': available,
