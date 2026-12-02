@@ -235,3 +235,20 @@ Exact + semantic Reciprocal Rank Fusion (RRF) and on-device local reranking are 
 ```
 
 Rank fusion combines exact and semantic ranks without raw score calibration assumptions and preserves honest match labels: direct matches stay distinct from possible connections even if a semantic-only candidate is reranked to #1. `--exact` remains wholly local and skips semantic retrieval. The built-in `lexical` reranker runs offline with no extra packages; optional on-device neural cross-encoders (`fastembed` via `.[rerank]` on Python <3.15, or `cross-encoder` via `.[rerank-cross-encoder]`) can be installed separately and default to locally cached model files (`local_files_only=True`) without initiating silent network downloads.
+
+### On-device local embedding candidates and three-configuration comparison
+
+You can test modern, pinned open embedding models completely on-device without modifying your existing OpenAI embedding cache, active semantic engine, or spending limits. Candidate metadata (model ID, pinned Hugging Face commit revision, licence, dimensions, max sequence length, and estimated memory) is stored in a machine-readable registry and never downloads weights silently:
+
+```sh
+./bin/library local-embed candidates --json
+./bin/library local-embed estimate qwen3-embedding-0.6b --json
+./bin/library local-embed download qwen3-embedding-0.6b --confirm-download --json
+./bin/library local-embed build qwen3-embedding-0.6b --json
+./bin/library storage report --json
+./bin/library eval run --plan-comparison --local-candidate qwen3-embedding-0.6b --reranker lexical
+```
+
+`local-embed download` requires explicit `--confirm-download` confirmation, pins strictly to the recorded commit hash with `trust_remote_code=False`, and checks free disk space before contacting Hugging Face Hub. `local-embed build` checks free disk space before writing anything, runs strictly offline (`local_files_only=True`), writes incremental per-work shards under `.library/semantic/local-candidates/<candidate_id>/` (leaving `.library/semantic/cache/`, `.library/semantic/current.json`, `.library/costs.jsonl`, and `.library/pilot/` untouched), and records indexing time, index size, and peak memory. Optional neural model dependencies install separately with `pip install -e ".[local-embeddings]"` (Python <3.15).
+
+`eval run --plan-comparison` compares all three planned configurations—**OpenAI-only** (`semantic`), **OpenAI + fusion + rerank** (`hybrid_rerank`), and **Local + fusion + rerank** (`local_hybrid_rerank:<candidate_id>`)—with per-query-type breakdowns, bootstrap 95% confidence intervals, latency p50/p95, paired rank deltas, and build/query resource metrics, defaulting to cached-only mode so zero new paid requests occur. Repository checks validate this workflow on synthetic corpora only; real-library measurements run privately on your own machine after review. OpenAI `text-embedding-3-large` remains the supported full-library semantic default until a later decision updates it.

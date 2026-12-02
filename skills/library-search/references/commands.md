@@ -40,8 +40,14 @@ library work-record show PROJECT_ID --json
 library work-record verify PROJECT_ID --json
 library usage list --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_NAME" --json
 library hybrid status --json
+library local-embed candidates --json
+library local-embed status --json
+library local-embed estimate qwen3-embedding-0.6b --json
+library local-embed download qwen3-embedding-0.6b --confirm-download --json
+library local-embed build qwen3-embedding-0.6b --json
 library eval status --json
 library eval run --engine semantic --engine hybrid --engine hybrid_rerank --json
+library eval run --plan-comparison --local-candidate qwen3-embedding-0.6b --reranker lexical --json
 library serve
 ```
 
@@ -100,7 +106,12 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
   `--reranker lexical|fastembed|cross-encoder`) are **off by default**; enabling
   them never grants paid semantic permission, never bypasses exact-by-default
   agent mode or `local_only` bounds, and never mislabels a semantic-only
-  connection as a direct match.
+  connection as a direct match. Optional on-device local embedding candidates
+  (`library local-embed`, searchable with
+  `library search QUERY --local-candidate CANDIDATE_ID --hybrid --rerank`) use
+  pinned revisions (`trust_remote_code=False`, `local_files_only=True`), require
+  explicit `--confirm-download` before fetching weights, check free disk space
+  before building per-work shards, and leave the paid OpenAI cache untouched.
 - **`local_only` bounded excerpts:** in agent mode, sources with `local_only` AI
   processing permission (and projects with narrowing Project AI policy caps)
   are capped to `max_excerpt_chars` and `max_excerpt_blocks` (defaults: 600

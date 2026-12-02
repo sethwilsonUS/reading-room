@@ -39,6 +39,8 @@ def add_parser(subparsers):
     command.add_argument('--import', dest='import_baseline', action='store_true', help='baseline: import frozen pilot results read-only')
     command.add_argument('--from-file', type=Path, default=None, help='baseline: explicit path to a pilot evaluation.json file')
     command.add_argument('--engine', action='append', default=[], help='run: registered engine name to evaluate (repeatable; default exact)')
+    command.add_argument('--plan-comparison', action='store_true', help='run: compare all three planned configurations (OpenAI-only, OpenAI + fusion + rerank, Local + fusion + rerank)')
+    command.add_argument('--local-candidate', action='append', default=[], help='run (with --plan-comparison): local embedding candidate ID to evaluate (repeatable)')
     command.add_argument('--k', default=None, help='run/baseline: comma-separated top-k cutoffs (default 1,3,5,10)')
     command.add_argument('--reranker', default=None, help='run: local reranker backend for hybrid_rerank (default: lexical; optional: fastembed, cross-encoder)')
     command.add_argument('--reranker-model', default=None, help='run: override local reranker model identifier')
@@ -76,6 +78,8 @@ _FLAG_NAMES: dict[str, str] = {
     'import_baseline': '--import',
     'from_file': '--from-file',
     'engine': '--engine',
+    'plan_comparison': '--plan-comparison',
+    'local_candidate': '--local-candidate',
     'k': '--k',
     'reranker': '--reranker',
     'reranker_model': '--reranker-model',
@@ -323,11 +327,21 @@ def _format_ci_metric(metric: dict[str, Any], *, signed: bool = False) -> str:
 
 def format_report_text(report: dict[str, Any]) -> str:
     """Plain-text summary of an evaluation report friendly to terminal reading and screen readers."""
+    from .local_embeddings import format_bytes
+
     lines = [
         f'Evaluation report {report.get("report_id", "")}',
         f'Queries: {report.get("query_count", 0)} total ({report.get("answerable_query_count", 0)} answerable, {report.get("no_support_query_count", 0)} no_support)',
         f'Paid requests made: {report.get("paid_requests_made", 0)}',
     ]
+    plan_cfg = report.get('plan_configurations')
+    if isinstance(plan_cfg, dict) and plan_cfg.get('complete'):
+        local_list = ', '.join(plan_cfg.get('local_hybrid_rerank', {}).get('engines', []))
+        lines.append(
+            f'Plan configurations: OpenAI-only ({plan_cfg["openai_only"]["engine"]}), '
+            f'OpenAI + fusion + rerank ({plan_cfg["openai_hybrid_rerank"]["engine"]}), '
+            f'Local + fusion + rerank ({local_list})'
+        )
     cfg = report.get('config') if isinstance(report.get('config'), dict) else {}
     raw_ks = cfg.get('ks')
     ks = [k for k in raw_ks if isinstance(k, int) and not isinstance(k, bool) and k > 0] if isinstance(raw_ks, list) else list(ev.DEFAULT_KS)
@@ -399,6 +413,22 @@ def format_report_text(report: dict[str, Any]) -> str:
                 cov_notes.append('permissions unavailable')
             cov_suffix = f' ({", ".join(cov_notes)})' if cov_notes else ''
             lines.append(f'    coverage: {cov_books}/{tot_books} books indexed{cov_suffix}')
+        idx_m = engine.get('index_metrics')
+        if isinstance(idx_m, dict):
+            idx_bits: list[str] = []
+            if idx_m.get('model_id'):
+                rev = str(idx_m.get('revision') or '')
+                rev_tag = f'@{rev[:12]}' if len(rev) >= 40 else ''
+                dim_tag = f', {idx_m["dimensions"]}d' if idx_m.get('dimensions') else ''
+                idx_bits.append(f'model {idx_m["model_id"]}{rev_tag}{dim_tag}')
+            if isinstance(idx_m.get('indexing_seconds'), (int, float)) and not isinstance(idx_m.get('indexing_seconds'), bool):
+                idx_bits.append(f'index time {idx_m["indexing_seconds"]:.2f} s')
+            if isinstance(idx_m.get('index_size_bytes'), int) and not isinstance(idx_m.get('index_size_bytes'), bool):
+                idx_bits.append(f'index size {format_bytes(idx_m["index_size_bytes"])}')
+            if isinstance(idx_m.get('peak_rss_bytes'), int) and not isinstance(idx_m.get('peak_rss_bytes'), bool):
+                idx_bits.append(f'build peak RSS {format_bytes(idx_m["peak_rss_bytes"])}')
+            if idx_bits:
+                lines.append('    index: ' + '; '.join(idx_bits))
         by_type = engine.get('by_query_type') if isinstance(engine.get('by_query_type'), dict) else {}
         for qtype, qmetrics in by_type.items():
             if not isinstance(qmetrics, dict):
@@ -670,6 +700,8 @@ def run(lib, args) -> Any:
             args,
             {
                 'engine',
+                'plan_comparison',
+                'local_candidate',
                 'status',
                 'query_type',
                 'k',
@@ -691,23 +723,50 @@ def run(lib, args) -> Any:
             statuses = (args.status,)
         else:
             statuses = ('approved',)
-        report = ev.evaluate_golden_set(
-            lib,
-            engines=args.engine or None,
-            statuses=statuses,
-            query_types=tuple(args.query_type) if args.query_type else None,
-            ks=_parse_ks('1,3,5,10' if args.k is None else args.k),
-            resamples=ev.DEFAULT_BOOTSTRAP_RESAMPLES if args.resamples is None else args.resamples,
-            confidence_level=ev.DEFAULT_CONFIDENCE_LEVEL if args.confidence is None else args.confidence,
-            seed=ev.DEFAULT_SEED if args.seed is None else args.seed,
-            allow_paid=args.allow_paid,
-            strict=args.strict,
-            save=not args.no_save,
-            reranker=args.reranker,
-            reranker_model=args.reranker_model,
-            rrf_k=args.rrf_k,
-            rerank_top_n=args.rerank_top_n,
-        )
+        ks_val = _parse_ks('1,3,5,10' if args.k is None else args.k)
+        resamples_val = ev.DEFAULT_BOOTSTRAP_RESAMPLES if args.resamples is None else args.resamples
+        confidence_val = ev.DEFAULT_CONFIDENCE_LEVEL if args.confidence is None else args.confidence
+        seed_val = ev.DEFAULT_SEED if args.seed is None else args.seed
+        if args.plan_comparison:
+            if args.engine:
+                raise ValueError('Do not combine `--plan-comparison` with explicit `--engine` flags.')
+            report = ev.compare_plan_configurations(
+                lib,
+                local_candidates=args.local_candidate or None,
+                statuses=statuses,
+                query_types=tuple(args.query_type) if args.query_type else None,
+                ks=ks_val,
+                resamples=resamples_val,
+                confidence_level=confidence_val,
+                seed=seed_val,
+                allow_paid=args.allow_paid,
+                strict=args.strict,
+                save=not args.no_save,
+                reranker=args.reranker,
+                reranker_model=args.reranker_model,
+                rrf_k=args.rrf_k,
+                rerank_top_n=args.rerank_top_n,
+            )
+        else:
+            if args.local_candidate:
+                raise ValueError('Use `--local-candidate` together with `--plan-comparison`, or pass `--engine local_hybrid_rerank:<candidate_id>`.')
+            report = ev.evaluate_golden_set(
+                lib,
+                engines=args.engine or None,
+                statuses=statuses,
+                query_types=tuple(args.query_type) if args.query_type else None,
+                ks=ks_val,
+                resamples=resamples_val,
+                confidence_level=confidence_val,
+                seed=seed_val,
+                allow_paid=args.allow_paid,
+                strict=args.strict,
+                save=not args.no_save,
+                reranker=args.reranker,
+                reranker_model=args.reranker_model,
+                rrf_k=args.rrf_k,
+                rerank_top_n=args.rerank_top_n,
+            )
         if not args.json:
             print(format_report_text(report), file=sys.stdout)
             return None
