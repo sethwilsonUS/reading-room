@@ -1,0 +1,1237 @@
+"""Comprehensive tests for incremental sharded semantic generations (Ticket 07).
+
+All fixtures use invented synthetic sources and deterministic fake embedding
+providers. No real books or external APIs are ever touched.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from book_library import intake, public_config
+from book_library import semantic as provider
+from book_library import semantic_library as sem
+from book_library.budget import Budget, BudgetExceeded
+from book_library.semantic_retention import (
+    begin_operation,
+    prune_semantic_state,
+    semantic_reader,
+    validate_sharded_manifest,
+)
+from book_library.service import Library
+from book_library.storage import atomic_json, open_sqlite, read_json
+from book_library.storage_maintenance import storage
+from test_service import annotate, docx, seed
+
+
+def _dense_vector(text: str, dimensions: int) -> np.ndarray:
+    """Deterministic unit-L2 dense vector seeded by token-level features so
+    shared topic words yield genuinely high cosine similarity without ties."""
+    vec = np.zeros(dimensions, dtype=np.float32)
+    tokens = [tok.strip('.,;:!?()[]{}"\'').lower() for tok in text.split()]
+    tokens = [tok for tok in tokens if len(tok) >= 3]
+    if not tokens:
+        tokens = ['fallback']
+    for tok in tokens:
+        digest = hashlib.sha256(tok.encode('utf-8')).digest()
+        for k in range(4):
+            idx = int.from_bytes(digest[k * 4:(k + 1) * 4], 'little') % dimensions
+            sign = 1.0 if (digest[16 + k] & 1) else -1.0
+            vec[idx] += sign
+    norm = float(np.linalg.norm(vec))
+    if norm <= 0.0:
+        vec[0] = 1.0
+        return vec
+    return (vec / norm).astype(np.float32)
+
+
+def _install_fake_openai(monkeypatch, state: Path, *, behavior: str = 'success'):
+    """Install a deterministic fake OpenAI SDK client tracking every submitted text."""
+    calls: list[dict] = []
+
+    def factory(**options):
+        assert options['max_retries'] == 0
+        assert options['base_url'] == 'https://api.openai.com/v1'
+
+        class Embeddings:
+            def create(self, **request):
+                texts = list(request['input'])
+                calls.append({
+                    'texts': texts,
+                    'dimensions': request['dimensions'],
+                    'ledger_requests': Budget(state).report()['requests'],
+                })
+                if behavior == 'timeout':
+                    raise TimeoutError('Synthetic timeout secret-must-not-leak')
+                if callable(behavior):
+                    behavior(len(calls), texts)
+                rows = []
+                dims = int(request['dimensions'])
+                for i, text in enumerate(texts):
+                    vec = _dense_vector(text, dims).tolist()
+                    rows.append(SimpleNamespace(index=i, embedding=vec))
+                return SimpleNamespace(
+                    data=rows,
+                    usage=SimpleNamespace(total_tokens=max(1, sum(len(t.split()) for t in texts))),
+                )
+
+        return SimpleNamespace(embeddings=Embeddings(), close=lambda: None)
+
+    monkeypatch.setitem(sys.modules, 'openai', SimpleNamespace(OpenAI=factory))
+    monkeypatch.setattr(provider, 'api_key', lambda _state: 'fake-key-never-sent')
+    return calls
+
+
+def _enable_openai(lib: Library, *, initial_usd: str = '50', monthly_usd: str = '25') -> None:
+    public_config.accept_budget(
+        lib,
+        initial_usd=initial_usd,
+        monthly_usd=monthly_usd,
+        timezone='UTC',
+        approval_evidence='Synthetic test accepts budget.',
+    )
+    sem.configure_engine(
+        lib,
+        'openai',
+        approval_evidence='Synthetic test explicitly authorizes OpenAI embeddings.',
+    )
+
+
+def _add_catalog_book(root: Path, title: str, slug: str, paragraphs: list[str | tuple[str, str]]) -> Path:
+    path = docx(root / slug / f'{slug}.docx', paragraphs)
+    manifest_path = root / '.catalog' / 'library.json'
+    if manifest_path.exists():
+        manifest = read_json(manifest_path)
+        manifest.setdefault('books', []).append({
+            'title': title,
+            'author': 'Elena Vesper',
+            'folder': str(path.parent),
+            'files': [{'path': str(path), 'name': path.name, 'format': 'docx'}],
+        })
+        atomic_json(manifest_path, manifest)
+    return path
+
+
+def _semantic_shard_snapshot(lib: Library) -> dict[str, tuple[str, int, int, int, str, int, int, int, str]]:
+    """Capture (shard_id, idx_ino, idx_size, idx_mtime, idx_sha, win_ino, win_size, win_mtime, win_sha)."""
+    root = sem._root(lib)
+    cur = sem._current(lib)
+    snap = {}
+    for wid, entry in cur['works'].items():
+        ip = root / entry['index_file']
+        wp = root / entry['windows_file']
+        ist = ip.lstat()
+        wst = wp.lstat()
+        snap[wid] = (
+            entry['shard_id'],
+            ist.st_ino, ist.st_size, ist.st_mtime_ns, hashlib.sha256(ip.read_bytes()).hexdigest(),
+            wst.st_ino, wst.st_size, wst.st_mtime_ns, hashlib.sha256(wp.read_bytes()).hexdigest(),
+        )
+    return snap
+
+
+def _seed_five_books(root: Path) -> tuple[Library, dict[str, Path]]:
+    specs = [
+        ('Glasswork Primer', 'Glasswork', [
+            ('Heading1', 'Kiln Annealing'),
+            'Borosilicate goblets require gradual furnace cooling across amber thermal zones.',
+            ('Heading1', 'Optical Lenses'),
+            'Optical prism lenses depend on cobalt crucible purity and patient annealing schedules.',
+        ]),
+        ('Coastal Cartography', 'Cartography', [
+            ('Heading1', 'Tidal Soundings'),
+            'Brass sextant bearings chart granite shoals along the northern estuary.',
+            ('Heading1', 'Bathymetry Tables'),
+            'Leadline bathymetry tables document spring ebb currents across rocky channels.',
+        ]),
+        ('Botanical Dyeing', 'Botanical', [
+            ('Heading1', 'Mordant Baths'),
+            'Madder root infusions bind crimson pigment to mordanted linen fibers.',
+            ('Heading1', 'Indigo Reduction'),
+            'Woad vat fermentation produces deep indigo cloth through alkaline reduction.',
+        ]),
+        ('Horology Notes', 'Horology', [
+            ('Heading1', 'Escapement Geometry'),
+            'Anchor escapement pallets regulate pendulum amplitude inside mahogany longcase clocks.',
+            ('Heading1', 'Marine Chronometers'),
+            'Temperature compensated bimetallic balance wheels stabilize marine chronometer accuracy.',
+        ]),
+        ('Alpine Glaciology', 'Glaciology', [
+            ('Heading1', 'Firn Stratigraphy'),
+            'Firn recrystallization compacts seasonal alpine snowpack into dense glacial blue ice.',
+            ('Heading1', 'Terminal Moraines'),
+            'Terminal moraine ridges preserve granite erratics deposited during holocene retreat.',
+        ]),
+    ]
+    paths = {}
+    seed_list = []
+    for title, slug, paras in specs:
+        p = docx(root / slug / f'{slug}.docx', paras)
+        paths[title] = p
+        seed_list.append({'title': title, 'paths': [p]})
+    lib = seed(root, seed_list)
+    return lib, paths
+
+
+def test_adding_one_book_embeds_only_new_windows_and_shares_unchanged_shards_openai(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    lib, _ = _seed_five_books(root)
+    calls = _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    gen1 = sem.build_index(lib)
+    assert gen1['format'] == sem.GENERATION_FORMAT
+    assert gen1['budget_scope'] == 'initial'
+    assert gen1['coverage_books'] == 5
+    assert gen1['rebuilt_works'] == 5
+    assert gen1['reused_works'] == 0
+    assert gen1['embedded_windows'] == 10
+    assert len(calls) == 1
+    assert len(calls[0]['texts']) == 10
+
+    snap1 = _semantic_shard_snapshot(lib)
+    gen1_work_ids = set(gen1['works'])
+    calls.clear()
+
+    # Add 1 new synthetic book with 3 distinct sections (3 windows).
+    _add_catalog_book(
+        root,
+        'Observatory Optics',
+        'Observatory',
+        [
+            ('Heading1', 'Meridian Mirrors'),
+            'Silvered parabolic mirrors resolve faint binary stars above high desert plateaus.',
+            ('Heading1', 'Achromatic Refractors'),
+            'Achromatic doublet refractors minimize violet fringe dispersion during transit timing.',
+            ('Heading1', 'Equatorial Drives'),
+            'Equatorial clock drives track sidereal drift smoothly across winter constellations.',
+        ],
+    )
+    lib.sync(semantic=False)
+
+    est = sem.estimate_update_disk(lib)
+    assert est['incremental'] is True
+    assert est['reusable_works'] == 5
+    assert est['rebuild_works'] == 1
+    assert est['removed_works'] == 0
+    assert est['estimated_peak_disk_bytes'] > 0
+
+    gen2 = sem.build_index(lib)
+    # Fake OpenAI provider MUST have embedded ONLY the 3 new windows from the 1 new book.
+    assert len(calls) == 1
+    assert len(calls[0]['texts']) == 3
+    assert all('Observatory Optics' in t for t in calls[0]['texts'])
+    assert gen2['budget_scope'] == 'monthly'
+    assert gen2['coverage_books'] == 6
+    assert gen2['reused_works'] == 5
+    assert gen2['rebuilt_works'] == 1
+    assert gen2['removed_works'] == 0
+    assert gen2['embedded_windows'] == 3
+    assert gen2['cached_windows'] == 10
+    assert gen2['previous_generation'] == gen1['generation']
+
+    # Unchanged 5 works kept identical shard_id, inode, size, mtime_ns, and bytes.
+    snap2 = _semantic_shard_snapshot(lib)
+    for wid in gen1_work_ids:
+        assert snap2[wid] == snap1[wid]
+
+    new_wid = next(iter(set(gen2['works']) - gen1_work_ids))
+    new_entry = gen2['works'][new_wid]
+    sem_root = sem._root(lib)
+    gen2_manifest_bytes = (sem_root / 'generations' / gen2['generation'] / 'generation.json').lstat().st_size
+    expected_written = new_entry['index_bytes'] + new_entry['windows_bytes'] + gen2_manifest_bytes
+    expected_shared = sum(
+        gen1['works'][wid]['index_bytes'] + gen1['works'][wid]['windows_bytes']
+        for wid in gen1_work_ids
+    )
+    assert gen2['written_bytes'] == expected_written
+    assert gen2['shared_bytes'] == expected_shared
+    assert gen2['peak_disk_bytes'] >= gen2['written_bytes']
+    assert gen2['written_bytes'] < expected_shared * 0.45
+
+    # Storage report deduplicates shared shards and accurately separates shared vs unique bytes.
+    report = storage(lib)
+    sem_report = report['semantic']
+    assert sem_report['retained_generations'] == sorted([gen1['generation'], gen2['generation']])
+    assert set(sem_report['shared_shard_ids']) == {gen1['works'][wid]['shard_id'] for wid in gen1_work_ids}
+    assert sem_report['unique_shard_ids'] == [new_entry['shard_id']]
+    assert sem_report['shared_bytes'] == expected_shared
+    gen1_manifest_bytes = (sem_root / 'generations' / gen1['generation'] / 'generation.json').lstat().st_size
+    assert sem_report['unique_bytes'] == new_entry['index_bytes'] + new_entry['windows_bytes'] + gen1_manifest_bytes + gen2_manifest_bytes
+    assert sem_report['estimated_peak_disk_bytes'] == 0
+    assert report['components']['semantic/shards']['files'] == 12  # 6 works * (.usearch + .sqlite3)
+
+    # Repeat build is an exact no-op with zero API calls and zero written bytes.
+    calls.clear()
+    noop = sem.build_index(lib)
+    assert noop['changed'] is False
+    assert noop['written_bytes'] == 0
+    assert noop['peak_disk_bytes'] == 0
+    assert noop['rebuilt_works'] == 0
+    assert noop['reused_works'] == 6
+    assert calls == []
+
+
+def test_editing_retitling_renaming_notes_and_removing_one_book(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    lib, paths = _seed_five_books(root)
+    calls = _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+    sem.build_index(lib)
+    books_by_title = {b['title']: b['id'] for b in lib.books()}
+
+    # 1. Edit 1 chapter of Botanical Dyeing while keeping chapter 1 unchanged.
+    calls.clear()
+    snap_before = _semantic_shard_snapshot(lib)
+    docx(paths['Botanical Dyeing'], [
+        ('Heading1', 'Mordant Baths'),
+        'Madder root infusions bind crimson pigment to mordanted linen fibers.',
+        ('Heading1', 'Indigo Reduction'),
+        'Weld blossoms yield luminous yellow wool after alum pre-treatment.',
+    ])
+    lib.sync(semantic=False)
+    res_edit = sem.build_index(lib)
+    assert res_edit['reused_works'] == 4 and res_edit['rebuilt_works'] == 1
+    assert res_edit['embedded_windows'] == 1  # Only the 1 changed paragraph; unchanged paragraph hit paid cache!
+    assert len(calls) == 1 and len(calls[0]['texts']) == 1
+    assert 'Weld blossoms' in calls[0]['texts'][0]
+    snap_after_edit = _semantic_shard_snapshot(lib)
+    for title, wid in books_by_title.items():
+        if title != 'Botanical Dyeing':
+            assert snap_after_edit[wid] == snap_before[wid]
+        else:
+            assert snap_after_edit[wid][0] != snap_before[wid][0]
+
+    # 2. Retitle 1 book via curation -> segment headers include title -> ONLY retitled book rebuilds.
+    calls.clear()
+    horology_id = books_by_title['Horology Notes']
+    annotate(lib, horology_id, 'Clockmaking Treatise', field='title')
+    lib.sync(semantic=False)
+    res_retitle = sem.build_index(lib)
+    assert res_retitle['reused_works'] == 4 and res_retitle['rebuilt_works'] == 1
+    assert res_retitle['embedded_windows'] == 2
+    assert len(calls) == 1 and len(calls[0]['texts']) == 2
+    assert all(t.startswith('Clockmaking Treatise · ') for t in calls[0]['texts'])
+    snap_after_retitle = _semantic_shard_snapshot(lib)
+    for wid in snap_after_edit:
+        if wid != horology_id:
+            assert snap_after_retitle[wid] == snap_after_edit[wid]
+        else:
+            assert snap_after_retitle[wid][0] != snap_after_edit[wid][0]
+
+    # 3. Non-semantic curation (notes) + verified file rename -> 0 rebuilds, 0 API calls!
+    calls.clear()
+    annotate(lib, books_by_title['Glasswork Primer'], 'Editorial note for seminar.', field='notes')
+    renamed = paths['Coastal Cartography'].with_name('Coastal-Charts-Renamed.docx')
+    paths['Coastal Cartography'].rename(renamed)
+    paths['Coastal Cartography'] = renamed
+    lib.sync(semantic=False)
+    res_meta = sem.build_index(lib)
+    assert res_meta['changed'] is True
+    assert res_meta['reused_works'] == 5 and res_meta['rebuilt_works'] == 0
+    assert res_meta['embedded_windows'] == 0
+    assert calls == []
+    assert _semantic_shard_snapshot(lib) == snap_after_retitle
+
+    # 4. Remove 1 book -> 0 new shards written, 0 API calls, old shard preserved for rollback.
+    calls.clear()
+    glacier_id = books_by_title['Alpine Glaciology']
+    glacier_shard_id = res_meta['works'][glacier_id]['shard_id']
+    glacier_bytes = paths['Alpine Glaciology'].read_bytes()
+    paths['Alpine Glaciology'].unlink()
+    lib.sync(semantic=False)
+    res_remove = sem.build_index(lib)
+    assert res_remove['reused_works'] == 4 and res_remove['rebuilt_works'] == 0
+    assert res_remove['removed_works'] == 1
+    assert res_remove['embedded_windows'] == 0
+    assert calls == []
+    assert glacier_id not in res_remove['works']
+    # Removed book's shard stays on disk because previous generation (res_meta) references it!
+    assert (sem._root(lib) / f'shards/{glacier_shard_id}.usearch').is_file()
+    assert (sem._root(lib) / f'shards/{glacier_shard_id}.sqlite3').is_file()
+    assert all(hit['work_id'] != glacier_id for hit in sem.search(lib, 'firn moraine glacier', limit=20))
+
+    # 5. Re-add the identical removed book -> ZERO repeat paid calls (cache preserved!).
+    calls.clear()
+    paths['Alpine Glaciology'].write_bytes(glacier_bytes)
+    lib.sync(semantic=False)
+    res_readd = sem.build_index(lib)
+    assert res_readd['reused_works'] == 4 and res_readd['rebuilt_works'] == 1
+    assert res_readd['embedded_windows'] == 0
+    assert calls == []
+    assert glacier_id in res_readd['works']
+
+
+def test_corpus_wide_top_k_search_parity_and_filters_vs_full_rebuild(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    lib, paths = _seed_five_books(root)
+    calls = _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+    sem.build_index(lib)
+
+    # Apply multi-step incremental mutations: add a 6th book, retitle 1, edit 1, annotate a subject facet.
+    _add_catalog_book(
+        root,
+        'Ceramic Kilns',
+        'Ceramics',
+        [
+            ('Heading1', 'Stoneware Glazes'),
+            'Wood-ash stoneware glazes melt cleanly across high-fire kiln chambers.',
+            'Porcelain clay bodies vitrify alongside amber borosilicate thermal zones.',
+            'Reduction firing deepens celadon iron pigments on wheel-thrown bowls.',
+        ],
+    )
+    lib.sync(semantic=False)
+    sem.build_index(lib)
+
+    books = {b['title']: b['id'] for b in lib.books()}
+    annotate(lib, books['Glasswork Primer'], {'subjects': ['pyrotechnology']}, field='profile')
+    annotate(lib, books['Ceramic Kilns'], {'subjects': ['pyrotechnology']}, field='profile')
+    annotate(lib, books['Horology Notes'], 'Precision Horology', field='title')
+    docx(paths['Botanical Dyeing'], [
+        ('Heading1', 'Mordant Baths'),
+        'Madder root infusions bind crimson pigment to mordanted linen fibers.',
+        'Indigo vat fermentation and stoneware kiln ash share alkaline chemistry.',
+    ])
+    lib.sync(semantic=False)
+    inc_gen = sem.build_index(lib)
+    assert inc_gen['reused_works'] == 4 and inc_gen['rebuilt_works'] == 2
+
+    queries = [
+        'amber borosilicate kiln thermal zones stoneware',  # spans Glasswork + Ceramics
+        'pendulum anchor escapement marine chronometer balance',  # concentrated in retitled Horology
+        'alkaline indigo madder pigment chemistry',  # spans edited Botanical + Ceramics
+    ]
+    inc_results = {q: sem.search(lib, q, limit=15) for q in queries}
+    inc_filtered = lib.search('amber kiln glaze thermal', filters={'subject': 'pyrotechnology'})
+
+    # Full rebuild from cache (0 API calls) must match incremental top-k exactly.
+    calls.clear()
+    full_gen = sem.build_index(lib, force=True)
+    assert full_gen['reused_works'] == 0 and full_gen['rebuilt_works'] == 6
+    assert full_gen['embedded_windows'] == 0 and calls == []
+
+    for q in queries:
+        full_hits = sem.search(lib, q, limit=15)
+        inc_hits = inc_results[q]
+        assert len(full_hits) == len(inc_hits) and len(full_hits) > 0
+        for a, b in zip(inc_hits, full_hits):
+            assert (a['passage_id'], a['work_id'], a['window_id'], a['char_start'], a['char_end']) == (
+                b['passage_id'], b['work_id'], b['window_id'], b['char_start'], b['char_end']
+            )
+            assert abs(a['distance'] - b['distance']) < 1e-5
+
+    full_filtered = lib.search('amber kiln glaze thermal', filters={'subject': 'pyrotechnology'})
+    assert [h['id'] for h in full_filtered['connections']] == [h['id'] for h in inc_filtered['connections']]
+
+    # Deleting a file without syncing hides its passages immediately while returning remaining books.
+    paths['Alpine Glaciology'].unlink()
+    glacier_id = books['Alpine Glaciology']
+    stale_hits = sem.search(lib, 'firn moraine glacier borosilicate', limit=15)
+    assert stale_hits and all(h['work_id'] != glacier_id for h in stale_hits)
+
+
+def test_working_rollback_normal_interrupted_and_journal_rejection(tmp_path, monkeypatch):
+    from usearch.index import Index
+
+    root = tmp_path / 'books'
+    lib, _ = _seed_five_books(root)
+    calls = _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    gen1 = sem.build_index(lib)
+    snap1 = _semantic_shard_snapshot(lib)
+
+    _add_catalog_book(
+        root,
+        'Weaving Looms',
+        'Weaving',
+        [('Heading1', 'Shuttle Tension'), 'Countermarch looms weave twill herringbone wool fabrics cleanly.'],
+    )
+    lib.sync(semantic=False)
+    gen2 = sem.build_index(lib)
+    assert gen2['reused_works'] == 5 and gen2['rebuilt_works'] == 1
+    new_wid = next(iter(set(gen2['works']) - set(gen1['works'])))
+    assert any(h['work_id'] == new_wid for h in sem.search(lib, 'countermarch twill herringbone', limit=10))
+
+    # 1. Roll back to gen1: active generation switches cleanly, gen1 queries work, book 6 absent.
+    rolled = sem.rollback_semantic_generation(lib)
+    assert rolled['generation'] == gen1['generation']
+    assert sem._current(lib)['generation'] == gen1['generation']
+    assert all(h['work_id'] != new_wid for h in sem.search(lib, 'countermarch twill herringbone', limit=10))
+    assert sem.search(lib, 'borosilicate amber furnace', limit=5)
+
+    # Roll forward explicitly back to gen2.
+    forward = sem.rollback_semantic_generation(lib, target_generation=gen2['generation'])
+    assert forward['generation'] == gen2['generation']
+    assert any(h['work_id'] == new_wid for h in sem.search(lib, 'countermarch twill herringbone', limit=10))
+
+    # 2. Interrupted update (hard crash during Index.save on book 7) leaves gen2 working & recoverable.
+    _add_catalog_book(
+        root,
+        'Bookbinding Craft',
+        'Bookbinding',
+        [('Heading1', 'Linen Signatures'), 'Kettle stitches bind folded rag paper signatures onto hemp cords.'],
+    )
+    lib.sync(semantic=False)
+    calls.clear()
+    orig_save = Index.save
+
+    def crash_save(index, path, *args, **kwargs):
+        orig_save(index, path, *args, **kwargs)
+        raise SystemExit('Synthetic power loss during shard save')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Index, 'save', crash_save)
+        with pytest.raises(SystemExit, match='power loss'):
+            sem.build_index(lib)
+
+    # Active generation gen2 and rollback gen1 remain intact and searchable!
+    assert sem._current(lib)['generation'] == gen2['generation']
+    assert sem.search(lib, 'countermarch twill herringbone', limit=5)
+    assert len(calls) == 1  # Book 7's window was embedded and durably cached before crash.
+
+    # Retention cleans ONLY the uncommitted generation + uncommitted shard, preserving gen1 + gen2 shards.
+    cleaned = prune_semantic_state(lib, apply=True)
+    assert cleaned['applied'] is True
+    assert cleaned['retained_generations'] == sorted([gen1['generation'], gen2['generation']])
+    assert not list((sem._root(lib) / 'operations').iterdir())
+    for wid, before in snap1.items():
+        assert _semantic_shard_snapshot(lib)[wid] == before
+
+    # Resuming after crash embeds ZERO windows (paid cache preserved!) and publishes cleanly.
+    calls.clear()
+    gen3 = sem.build_index(lib)
+    assert gen3['embedded_windows'] == 0 and calls == []
+    assert gen3['reused_works'] == 6 and gen3['rebuilt_works'] == 1
+    assert any('Bookbinding Craft' == lib.book(h['work_id'])['title'] for h in sem.search(lib, 'kettle stitches signatures', limit=10))
+
+    # 3. Active operation journal on target generation OR referenced shard blocks rollback!
+    sem_root = sem._root(lib)
+    begin_operation(sem_root, 'generation', gen2['generation'], snapshot_id=gen2['snapshot_id'], action='delete')
+    with pytest.raises(ValueError, match='incomplete operation journal'):
+        sem.rollback_semantic_generation(lib, target_generation=gen2['generation'])
+    (sem_root / 'operations' / f"generation-{gen2['generation']}.json").unlink()
+
+    target_shard_id = gen2['works'][new_wid]['shard_id']
+    begin_operation(sem_root, 'shard', target_shard_id, action='delete')
+    with pytest.raises(ValueError, match='incomplete operation journal'):
+        sem.rollback_semantic_generation(lib, target_generation=gen2['generation'])
+    (sem_root / 'operations' / f'shard-{target_shard_id}.json').unlink()
+
+    # 4. Corrupt shard blocks rollback cleanly without altering current.json.
+    corrupt_shard = sem_root / gen2['works'][new_wid]['index_file']
+    saved_bytes = corrupt_shard.read_bytes()
+    corrupt_shard.write_bytes(b'corrupted-usearch-bytes')
+    with pytest.raises((ValueError, RuntimeError)):
+        sem.rollback_semantic_generation(lib, target_generation=gen2['generation'])
+    assert sem._current(lib)['generation'] == gen3['generation']
+    corrupt_shard.write_bytes(saved_bytes)
+    assert sem.rollback_semantic_generation(lib, target_generation=gen2['generation'])['generation'] == gen2['generation']
+
+
+def test_retention_protects_shared_shards_locks_symlinks_and_deduplicates_hardlinks(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    lib, paths = _seed_five_books(root)
+    _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    gen1 = sem.build_index(lib)
+    books = {b['title']: b['id'] for b in lib.books()}
+    glass_id = books['Glasswork Primer']
+    bot_id = books['Botanical Dyeing']
+    gen1_glass_shard = gen1['works'][glass_id]['shard_id']
+
+    # Gen2 edits Glasswork -> shares 4 shards with Gen1, creates new Glasswork shard.
+    docx(paths['Glasswork Primer'], [
+        ('Heading1', 'Kiln Annealing'),
+        'Revised lead-free crystal stemware cooling schedule for studio kilns.',
+    ])
+    lib.sync(semantic=False)
+    gen2 = sem.build_index(lib)
+    gen2_glass_shard = gen2['works'][glass_id]['shard_id']
+    assert gen2_glass_shard != gen1_glass_shard
+    sem_root = sem._root(lib)
+    # Gen1's old Glasswork shard MUST still exist because Gen1 is rollback!
+    assert (sem_root / f'shards/{gen1_glass_shard}.usearch').is_file()
+
+    # Active reader lock defers pruning when Gen3 publishes!
+    docx(paths['Botanical Dyeing'], [
+        ('Heading1', 'Mordant Baths'),
+        'Logwood heartwood extract dyes silk purple in neutral water baths.',
+    ])
+    lib.sync(semantic=False)
+    with semantic_reader(sem_root):
+        gen3 = sem.build_index(lib)
+        assert gen3['retention']['applied'] is False
+        assert 'readers' in gen3['retention']['deferred']
+        # Gen1 and its shard are still on disk while reader is active.
+        assert (sem_root / f'shards/{gen1_glass_shard}.usearch').is_file()
+
+    # Contradictory delete journal on a shard referenced by Gen2 (rollback) NEVER deletes it!
+    gen2_bot_shard = gen2['works'][bot_id]['shard_id']
+    begin_operation(sem_root, 'shard', gen2_bot_shard, action='delete')
+    compact_res = storage(lib, compact=True)
+    assert compact_res['semantic']['applied'] is True
+    # Gen1 retired -> gen1_glass_shard deleted!
+    assert not (sem_root / f'shards/{gen1_glass_shard}.usearch').exists()
+    assert not (sem_root / f'shards/{gen1_glass_shard}.sqlite3').exists()
+    # Gen2's shard (protected rollback) survived despite contradictory delete journal!
+    assert (sem_root / f'shards/{gen2_bot_shard}.usearch').is_file()
+    assert (sem_root / f'shards/{gen2_bot_shard}.sqlite3').is_file()
+    assert (sem_root / 'operations' / f'shard-{gen2_bot_shard}.json').is_file()
+    (sem_root / 'operations' / f'shard-{gen2_bot_shard}.json').unlink()
+
+    # Hardlink deduplication: hardlinking an extra filename in semantic/ does not double-count usage.
+    sample_shard = sem_root / f'shards/{gen2_glass_shard}.usearch'
+    before_usage = storage(lib)['usage']['logical_bytes']
+    hardlink = sem_root / 'generations' / '.hardlink_check'
+    hardlink.hardlink_to(sample_shard)
+    try:
+        assert storage(lib)['usage']['logical_bytes'] == before_usage
+    finally:
+        hardlink.unlink()
+
+    # Symlink checks on readers.lock and shard directory refuse safely without touching target.
+    outside = tmp_path / 'outside-secret.txt'
+    outside.write_bytes(b'precious')
+    readers_lock = sem_root / 'readers.lock'
+    readers_lock.unlink(missing_ok=True)
+    readers_lock.symlink_to(outside)
+    try:
+        with pytest.raises(ValueError, match='ordinary'):
+            with semantic_reader(sem_root):
+                pass
+        with pytest.raises(ValueError, match='ordinary'):
+            prune_semantic_state(lib, apply=True)
+        assert outside.read_bytes() == b'precious'
+    finally:
+        readers_lock.unlink()
+        readers_lock.touch()
+
+
+def test_legacy_monolithic_generations_readable_upgradeable_without_repay_and_rollbackable(tmp_path, monkeypatch):
+    from usearch.index import Index
+
+    root = tmp_path / 'books'
+    lib, paths = _seed_five_books(root)
+    calls = _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    # Seed the paid vector cache using a normal build, then replace generations/current with
+    # an authentic legacy monolithic generation (shared snapshots/<sid>.sqlite3).
+    seeded = sem.build_index(lib)
+    sem_root = sem._root(lib)
+    config = seeded['config']
+    dims = config['dimensions']
+
+    # Clear sharded generations & shards while keeping the paid cache intact!
+    for folder_name in ('generations', 'shards'):
+        folder = sem_root / folder_name
+        if folder.exists():
+            for child in list(folder.rglob('*')):
+                if child.is_file():
+                    child.unlink()
+            for child in sorted(folder.rglob('*'), reverse=True):
+                if child.is_dir():
+                    child.rmdir()
+
+    with sem._cache(sem_root, config) as cache:
+        legacy_snap, snap_path = sem._snapshot(lib, config, cache, sharded=False)
+        with open_sqlite(snap_path) as wdb:
+            rows = wdb.execute('SELECT ordinal, text_hash FROM windows ORDER BY ordinal').fetchall()
+        vecs = np.vstack([sem._get_vector(cache, th, dims) for _, th in rows])
+    idx = Index(ndim=dims, metric='cos', dtype='f32', connectivity=16, expansion_add=128, expansion_search=128)
+    idx.add(np.asarray([o for o, _ in rows], dtype=np.uint64), vecs)
+
+    legacy_gen_id = 'sem_' + '1' * 20
+    legacy_folder = sem_root / 'generations' / legacy_gen_id
+    legacy_folder.mkdir(parents=True, exist_ok=True)
+    idx.save(str(legacy_folder / 'index.usearch'))
+    idx.reset()
+    legacy_info = {
+        **legacy_snap,
+        **config,
+        'generation': legacy_gen_id,
+        'engine': 'openai',
+        'scope': 'whole library',
+        'coverage_books': len(legacy_snap['work_ids']),
+        'total_books': 5,
+        'built_at': '2026-11-01T12:00:00+00:00',
+        'budget_scope': 'initial',
+        'initial_build_completed': True,
+        'index_file': f'generations/{legacy_gen_id}/index.usearch',
+        'windows_file': f"snapshots/{legacy_snap['snapshot_id']}.sqlite3",
+    }
+    atomic_json(legacy_folder / 'generation.json', legacy_info)
+    atomic_json(sem_root / 'current.json', legacy_info)
+
+    # 1. Legacy monolithic generation is readable and searchable.
+    assert sem.status(lib)['state'] == 'ready'
+    legacy_hits = sem.search(lib, 'borosilicate amber furnace', limit=5)
+    assert legacy_hits
+
+    # 2. Add 1 new book -> upgrades to sharded_v1 while embedding ONLY the 1 new book (0 repeat paid calls!).
+    calls.clear()
+    _add_catalog_book(
+        root,
+        'Papermaking Notes',
+        'Papermaking',
+        [('Heading1', 'Cotton Rag Pulp'), 'Hollander beaters macerate linen rags into deckle-edged archival sheets.'],
+    )
+    lib.sync(semantic=False)
+    upgraded = sem.build_index(lib)
+    assert upgraded['format'] == sem.GENERATION_FORMAT
+    assert upgraded['previous_generation'] == legacy_gen_id
+    assert upgraded['embedded_windows'] == 1
+    assert len(calls) == 1 and len(calls[0]['texts']) == 1
+    assert 'Papermaking Notes' in calls[0]['texts'][0]
+    assert upgraded['coverage_books'] == 6
+
+    # Legacy monolithic generation AND its snapshot are preserved as working rollback!
+    assert (legacy_folder / 'index.usearch').is_file()
+    assert snap_path.is_file()
+    rolled_legacy = sem.rollback_semantic_generation(lib)
+    assert rolled_legacy['generation'] == legacy_gen_id
+    assert sem.search(lib, 'borosilicate amber furnace', limit=5) == legacy_hits
+
+    # Roll forward to upgraded sharded gen and publish one more sharded gen -> legacy gen & snapshot retire!
+    sem.rollback_semantic_generation(lib, target_generation=upgraded['generation'])
+    annotate(lib, lib.books()[0]['id'], 'Triggering retirement of legacy rollback.', field='notes')
+    lib.sync(semantic=False)
+    calls.clear()
+    gen_next = sem.build_index(lib)
+    assert gen_next['embedded_windows'] == 0 and calls == []
+    assert not legacy_folder.exists()
+    assert not snap_path.exists()
+
+
+def test_budget_accounting_uncertain_reservations_and_local_only_isolation_unchanged(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    first = docx(root / 'PrivateBook' / 'PrivateBook.docx', [
+        ('Heading1', 'Local Only'),
+        'STRICT_LOCAL_ONLY_SENTINEL must never leave this computer.',
+    ])
+    lib = Library(root)
+    _enable_openai(lib, initial_usd='50', monthly_usd='0.01')
+
+    # Local-only intake never invokes provider.
+    calls = _install_fake_openai(monkeypatch, lib.state)
+    local_job = lib.intake(first.parent, local_only=True)
+    for _ in range(30):
+        if not intake.run_next(lib):
+            break
+    assert not calls and lib.intake_status(local_job['id'])['readiness']['semantic'] == 'not_requested'
+
+    # Approved intake embeds ONLY approved book; never uploads local-only book.
+    second = docx(root / 'ApprovedBook' / 'ApprovedBook.docx', [
+        ('Heading1', 'Approved'),
+        'APPROVED_TOPIC_SENTINEL enters the sharded semantic index.',
+    ])
+    app_job = lib.intake(second.parent)
+    for _ in range(30):
+        if not intake.run_next(lib):
+            break
+    assert lib.intake_status(app_job['id'])['readiness']['semantic'] == 'ready'
+    submitted = '\n'.join(t for c in calls for t in c['texts'])
+    assert 'APPROVED_TOPIC_SENTINEL' in submitted
+    assert 'STRICT_LOCAL_ONLY_SENTINEL' not in submitted
+
+    # Timeout during next incremental build retains uncertain reservation & active generation.
+    active_before = sem._current(lib)['generation']
+    third = _add_catalog_book(
+        root,
+        'TimeoutBook',
+        'TimeoutBook',
+        [('Heading1', 'Timeout Chapter'), 'A third book that experiences a simulated timeout.'],
+    )
+    lib.sync(semantic=False)
+    _install_fake_openai(monkeypatch, lib.state, behavior='timeout')
+    with pytest.raises(RuntimeError, match='reservation is retained'):
+        sem.build_index(lib, budget_scope='monthly')
+    assert Budget(lib.state).report()['uncertain_reservations'] == 1
+    assert sem._current(lib)['generation'] == active_before
+
+    # BudgetExceeded preserves active sharded generation and exact search.
+    public_config.accept_budget(
+        lib,
+        initial_usd='50',
+        monthly_usd='0.00',
+        timezone='UTC',
+        approval_evidence='Zero monthly allowance test.',
+    )
+    _install_fake_openai(monkeypatch, lib.state)
+    with pytest.raises(BudgetExceeded):
+        sem.build_index(lib, budget_scope='monthly')
+    assert sem._current(lib)['generation'] == active_before
+    assert lib.search('simulated timeout', engine='exact')['direct']
+
+
+def test_peak_disk_estimation_scales_from_artifacts_is_read_only_and_reported_in_storage(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    lib, paths = _seed_five_books(root)
+    _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    # Read-only check before semantic/ even exists.
+    assert not (lib.state / 'semantic').exists()
+    est_initial = sem.estimate_update_disk(lib, engine='openai')
+    assert not (lib.state / 'semantic').exists()  # Strictly read-only!
+    assert est_initial['rebuild_works'] == 5 and est_initial['reusable_works'] == 0
+    assert est_initial['estimated_peak_disk_bytes'] > 0
+
+    sem.build_index(lib)
+    # Up-to-date library estimates 0 peak disk bytes.
+    assert sem.estimate_update_disk(lib)['estimated_peak_disk_bytes'] == 0
+    assert storage(lib)['semantic']['estimated_peak_disk_bytes'] == 0
+
+    # Add 1 small book -> incremental estimate << force=True full rebuild estimate.
+    _add_catalog_book(
+        root,
+        'Small Appendix',
+        'SmallAppendix',
+        [('Heading1', 'Brief Note'), 'One short synthetic addendum paragraph.'],
+    )
+    lib.sync(semantic=False)
+    est_inc = sem.estimate_update_disk(lib)
+    est_force = sem.estimate_update_disk(lib, force=True)
+    assert est_inc['incremental'] is True and est_inc['reusable_works'] == 5 and est_inc['rebuild_works'] == 1
+    assert est_force['incremental'] is False and est_force['rebuild_works'] == 6
+    assert 0 < est_inc['estimated_peak_disk_bytes'] < est_force['estimated_peak_disk_bytes']
+
+    # Existing book growth scales estimated_peak_disk_bytes upward.
+    docx(paths['Glasswork Primer'], [
+        ('Heading1', 'Expanded Treatise'),
+        *[f'Expanded kiln annealing study paragraph number {i} with detailed measurements.' for i in range(40)],
+    ])
+    lib.sync(semantic=False)
+    est_grown = sem.estimate_update_disk(lib)
+    assert est_grown['rebuild_works'] == 2 and est_grown['reusable_works'] == 4
+    assert est_grown['estimated_peak_disk_bytes'] > est_inc['estimated_peak_disk_bytes']
+
+    # Reported consistently in storage() and estimate_index().
+    assert storage(lib)['semantic']['estimated_peak_disk_bytes'] == est_grown['estimated_peak_disk_bytes']
+    idx_est = sem.estimate_index(lib, engine='openai')
+    assert idx_est['estimated_peak_disk_bytes'] == est_grown['estimated_peak_disk_bytes']
+
+
+def test_sharded_manifest_strict_boundary_validation():
+    base_shard = {
+        'shard_id': 'semshard_' + 'a' * 20,
+        'index_file': 'shards/semshard_' + 'a' * 20 + '.usearch',
+        'windows_file': 'shards/semshard_' + 'a' * 20 + '.sqlite3',
+        'work_signature': 'b' * 64,
+        'windows': 3,
+        'unique_text_hashes': 3,
+        'index_bytes': 1024,
+        'windows_bytes': 2048,
+    }
+    valid = {
+        'format': 'sharded_v1',
+        'schema_version': 2,
+        'generation': 'sem_' + '1' * 20,
+        'snapshot_id': 'c' * 64,
+        'built_at': '2026-12-01T12:00:00+00:00',
+        'windows': 3,
+        'work_order': ['work_1'],
+        'works': {'work_1': base_shard},
+    }
+    assert validate_sharded_manifest(valid, expected_gen=valid['generation']) == valid
+
+    bad_cases = [
+        {**valid, 'format': 'legacy'},
+        {**valid, 'schema_version': 1},
+        {**valid, 'windows': True},  # bool must not pass strict int check!
+        {**valid, 'windows': 99},  # window sum mismatch
+        {**valid, 'built_at': '2026-12-01T12:00:00'},  # naive timestamp
+        {**valid, 'work_order': ['work_1', 'work_2']},
+        {**valid, 'works': {'work_1': {**base_shard, 'windows': True}}},
+        {**valid, 'works': {'work_1': {**base_shard, 'windows': 0}}},
+        {**valid, 'works': {'work_1': {**base_shard, 'index_file': '../escape.usearch'}}},
+        {**valid, 'works': {'work_1': {**base_shard, 'windows_file': 'snapshots/bad.sqlite3'}}},
+        {**valid, 'works': {'work_1': {**base_shard, 'files': ['not-a-dict']}}},
+        {**valid, 'works': {'work_1': {**base_shard, 'files': {'f1': {'sha256': 123}}}}},
+        {**valid, 'windows': 6, 'work_order': ['work_1', 'work_2'], 'works': {'work_1': base_shard, 'work_2': base_shard}},  # duplicate shard_id
+    ]
+    for bad in bad_cases:
+        with pytest.raises(ValueError):
+            validate_sharded_manifest(bad)
+
+
+def test_empty_library_and_removing_last_book_with_rollback(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    first = docx(root / 'One' / 'One.docx', [('Heading1', 'First'), 'Cobalt harbor lanterns shine brightly.'])
+    second = docx(root / 'Two' / 'Two.docx', [('Heading1', 'Second'), 'Granite seawalls calm winter surf.'])
+    lib = seed(root, [{'title': 'One', 'paths': [first]}, {'title': 'Two', 'paths': [second]}])
+    calls = _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    gen1 = sem.build_index(lib)
+    assert gen1['coverage_books'] == 2 and gen1['windows'] == 2
+
+    # Delete every book.
+    calls.clear()
+    first.unlink()
+    second.unlink()
+    lib.sync(semantic=False)
+    gen_empty = sem.build_index(lib)
+    assert gen_empty['windows'] == 0
+    assert gen_empty['coverage_books'] == 0
+    assert gen_empty['works'] == {}
+    assert gen_empty['removed_works'] == 2
+    assert calls == []
+    assert sem.search(lib, 'cobalt harbor') == []
+    assert calls == []
+
+    # Rollback to the 2-book semantic generation succeeds (even though files are absent on disk,
+    # generation metadata & shards are intact).
+    rolled = sem.rollback_semantic_generation(lib)
+    assert rolled['generation'] == gen1['generation']
+
+
+def test_many_books_bounded_open_fds_during_sharded_search(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    seed_list = []
+    for i in range(20):
+        title = f'Synthetic Volume {i:02d}'
+        p = docx(
+            root / f'Vol{i:02d}' / f'Vol{i:02d}.docx',
+            [('Heading1', f'Chapter {i}'), f'Shared celestial observatory motif number {i} with meridian notes.'],
+        )
+        seed_list.append({'title': title, 'paths': [p]})
+    lib = seed(root, seed_list)
+    _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    gen = sem.build_index(lib)
+    assert gen['coverage_books'] == 20
+    # Query returns hits from all 20 books (> MAX_OPEN_WINDOW_SHARDS = 16) cleanly.
+    hits = sem.search(lib, 'celestial observatory meridian notes', limit=20)
+    assert len(hits) == 20
+    assert len({h['work_id'] for h in hits}) == 20
+
+
+def test_corrupt_sqlite_shard_refuses_query_before_charging_and_heals_from_cache(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    lib, _ = _seed_five_books(root)
+    calls = _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    gen1 = sem.build_index(lib)
+    snap1 = _semantic_shard_snapshot(lib)
+    sem_root = sem._root(lib)
+    damaged_wid = next(iter(gen1['works']))
+    damaged_entry = gen1['works'][damaged_wid]
+    win_path = sem_root / damaged_entry['windows_file']
+
+    # Corrupt one book's SQLite shard -> query fails BEFORE charging for an uncached query!
+    calls.clear()
+    win_path.write_bytes(b'not-a-valid-sqlite-database')
+    with pytest.raises(ValueError, match='does not match'):
+        sem.search(lib, 'brand new uncached query about starlight')
+    assert calls == []
+
+    # Re-running build_index heals ONLY the damaged shard from the paid cache (0 API calls)
+    # and reuses all 4 intact shards!
+    healed = sem.build_index(lib)
+    assert healed['reused_works'] == 4
+    assert healed['rebuilt_works'] == 1
+    assert healed['embedded_windows'] == 0
+    assert calls == []
+    snap2 = _semantic_shard_snapshot(lib)
+    for wid, before in snap1.items():
+        if wid != damaged_wid:
+            assert snap2[wid] == before
+        else:
+            assert snap2[wid][0] != before[0]
+    assert sem.search(lib, 'borosilicate amber furnace', limit=5)
+
+
+def test_symlinked_shards_current_pointer_and_corrupt_journals_handled_conservatively(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    lib, _ = _seed_five_books(root)
+    calls = _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    gen1 = sem.build_index(lib)
+    _add_catalog_book(
+        root,
+        'Extra Volume',
+        'ExtraVol',
+        [('Heading1', 'Addendum'), 'Silver compass needles settle along magnetic meridians.'],
+    )
+    lib.sync(semantic=False)
+    gen2 = sem.build_index(lib)
+    sem_root = sem._root(lib)
+    outside = tmp_path / 'outside-protected.dat'
+    outside.write_bytes(b'never touch')
+
+    # 1. Corrupt (non-JSON) shard journal blocks rollback to gen1!
+    sample_sid = next(iter(gen1['works'].values()))['shard_id']
+    corrupt_journal = sem_root / 'operations' / f'shard-{sample_sid}.json'
+    corrupt_journal.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_journal.write_text('{truncated')
+    try:
+        with pytest.raises(ValueError, match='incomplete operation journal'):
+            sem.rollback_semantic_generation(lib, target_generation=gen1['generation'])
+    finally:
+        corrupt_journal.unlink()
+
+    # 2. Unjournaled lone shard file with no manifest reference is preserved in skipped_paths (ADR 0009),
+    # while a journaled uncommitted shard is frozen by an unrecognized generation dir and cleaned once removed.
+    lone_sid = 'semshard_' + 'f' * 20
+    lone_idx = sem_root / 'shards' / f'{lone_sid}.usearch'
+    lone_idx.write_bytes(b'unknown-unjournaled-shard')
+    orphan_sid = 'semshard_' + 'e' * 20
+    orphan_idx = sem_root / 'shards' / f'{orphan_sid}.usearch'
+    orphan_db = sem_root / 'shards' / f'{orphan_sid}.sqlite3'
+    begin_operation(sem_root, 'shard', orphan_sid, action='build')
+    orphan_idx.write_bytes(b'orphan-index')
+    orphan_db.write_bytes(b'orphan-db')
+    rogue_dir = sem_root / 'generations' / 'unrecognized_dir'
+    rogue_dir.mkdir()
+    try:
+        res_frozen = prune_semantic_state(lib, apply=True)
+        assert str(rogue_dir) in res_frozen['skipped_paths']
+        assert orphan_idx.is_file() and orphan_db.is_file()
+        assert lone_idx.is_file()
+    finally:
+        rogue_dir.rmdir()
+    # Once rogue dir is gone, the journaled shard cleans up while the unjournaled lone shard stays skipped.
+    res_clean = prune_semantic_state(lib, apply=True)
+    assert not orphan_idx.exists() and not orphan_db.exists()
+    assert lone_idx.is_file() and str(lone_idx) in res_clean['skipped_paths']
+    lone_idx.unlink()
+
+    # 3. Symlinked shard file is preserved in skipped_paths and target is untouched.
+    sym_sid = 'semshard_' + 'd' * 20
+    sym_shard = sem_root / 'shards' / f'{sym_sid}.usearch'
+    sym_shard.symlink_to(outside)
+    try:
+        res_sym = prune_semantic_state(lib, apply=True)
+        assert str(sym_shard) in res_sym['skipped_paths']
+        assert sym_shard.is_symlink()
+        assert outside.read_bytes() == b'never touch'
+    finally:
+        sym_shard.unlink()
+
+    # 4. Symlinked current.json refuses retention/rollback and degrades status/search safely without charging.
+    pointer = sem_root / 'current.json'
+    saved_pointer = pointer.read_bytes()
+    pointer.unlink()
+    pointer.symlink_to(outside)
+    calls.clear()
+    try:
+        assert sem.status(lib)['pending'] is True
+        with pytest.raises(ValueError, match='not ready'):
+            sem.search(lib, 'never charge on symlinked pointer')
+        assert calls == []
+        with pytest.raises(ValueError, match='ordinary'):
+            prune_semantic_state(lib, apply=True)
+        with pytest.raises(ValueError, match='ordinary'):
+            sem.rollback_semantic_generation(lib)
+        assert outside.read_bytes() == b'never touch'
+    finally:
+        pointer.unlink()
+        pointer.write_bytes(saved_pointer)
+
+
+def test_local_engine_incremental_update_reuses_shards_and_skips_tokenization(tmp_path, monkeypatch):
+    from test_semantic_library import REV, Tokenizer, approve
+
+    root = tmp_path / 'books'
+    lib, _ = _seed_five_books(root)
+    tokenizer = Tokenizer()
+    monkeypatch.setattr(provider, 'local_model', lambda: SimpleNamespace(tokenizer=tokenizer))
+    monkeypatch.setattr(provider, 'local_revision', lambda: REV)
+    calls = []
+
+    def fake_local(texts, kind='passage'):
+        calls.append((kind, list(texts)))
+        return np.vstack([_dense_vector(t, 384) for t in texts])
+
+    monkeypatch.setattr(provider, 'embed_local', fake_local)
+    approve(lib, 'local')
+
+    gen1 = sem.build_index(lib)
+    assert gen1['rebuilt_works'] == 5 and gen1['embedded_windows'] == 10
+    snap1 = _semantic_shard_snapshot(lib)
+    calls.clear()
+    tok_before = tokenizer.calls
+
+    _add_catalog_book(
+        root,
+        'Acoustics Manual',
+        'Acoustics',
+        [('Heading1', 'Resonance'), 'Spruce soundboards project harmonic overtones across timber halls.'],
+    )
+    lib.sync(semantic=False)
+    gen2 = sem.build_index(lib)
+    assert gen2['reused_works'] == 5 and gen2['rebuilt_works'] == 1
+    assert gen2['embedded_windows'] == 1
+    assert len(calls) == 1 and len(calls[0][1]) == 1
+    assert 'Acoustics Manual' in calls[0][1][0]
+    assert tokenizer.calls > tok_before  # Only the new book needed tokenization
+    snap2 = _semantic_shard_snapshot(lib)
+    for wid, before in snap1.items():
+        assert snap2[wid] == before
+
+    # Rollback to gen1 restores 5-book local generation cleanly.
+    rolled = sem.rollback_semantic_generation(lib)
+    assert rolled['generation'] == gen1['generation']
+    assert sem.search(lib, 'borosilicate amber furnace', limit=5)
+
+
+def test_rollback_preserves_initial_completion_and_rejects_empty_windows_table(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    first = docx(root / 'First' / 'First.docx', [('Heading1', 'One'), 'First synthetic copper chronicle.'])
+    second = docx(root / 'Second' / 'Second.docx', [('Heading1', 'Two'), 'Second synthetic amber ledger.'])
+    lib = Library(root)
+    _enable_openai(lib)
+    calls = _install_fake_openai(monkeypatch, lib.state)
+
+    # 1. Intake build for First only (does NOT complete whole-library initial build).
+    lib.intake(first.parent)
+    for _ in range(30):
+        if not intake.run_next(lib):
+            break
+    gen_intake = sem._current(lib)
+    assert gen_intake['source_scope'] == 'intake'
+    assert not read_json(lib.state / 'config.json')['semantic'].get('openai_initial_complete')
+
+    # 2. Whole-library build completes initial scope; simulate crash before saving config flag.
+    lib.sync(semantic=False)
+    gen_whole = sem.build_index(lib)
+    assert gen_whole['budget_scope'] == 'initial' and gen_whole['initial_build_completed'] is True
+    cfg = read_json(lib.state / 'config.json')
+    cfg['semantic'].pop('openai_initial_complete', None)
+    atomic_json(lib.state / 'config.json', cfg)
+
+    # Rolling back to the earlier intake generation MUST persist openai_initial_complete first!
+    rolled = sem.rollback_semantic_generation(lib, target_generation=gen_intake['generation'])
+    assert rolled['generation'] == gen_intake['generation']
+    assert read_json(lib.state / 'config.json')['semantic'].get('openai_initial_complete') is True
+    # Subsequent default build uses monthly scope, NOT initial again.
+    next_build = sem.build_index(lib)
+    assert next_build['budget_scope'] == 'monthly'
+
+    # 3. Shard with intact metadata + USearch index but missing windows rows is rejected on rollback.
+    sem_root = sem._root(lib)
+    target_wid = next(iter(gen_intake['works']))
+    target_db = sem_root / gen_intake['works'][target_wid]['windows_file']
+    saved_db = target_db.read_bytes()
+    with open_sqlite(target_db) as sdb:
+        sdb.execute('DELETE FROM windows')
+        sdb.commit()
+    try:
+        with pytest.raises(ValueError, match='mapping incomplete'):
+            sem.rollback_semantic_generation(lib, target_generation=gen_intake['generation'])
+        assert sem._current(lib)['generation'] == next_build['generation']
+    finally:
+        target_db.write_bytes(saved_db)
+
+
+def test_truncated_sqlite_header_incomplete_reuse_entry_force_cache_growth_and_deferred_shards_file(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    lib, paths = _seed_five_books(root)
+    calls = _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    gen1 = sem.build_index(lib)
+    sem_root = sem._root(lib)
+
+    # 1. Truncated SQLite shard keeping its 16-byte header fails BEFORE spending a paid query call.
+    wid = next(iter(gen1['works']))
+    win_path = sem_root / gen1['works'][wid]['windows_file']
+    saved_win = win_path.read_bytes()
+    calls.clear()
+    win_path.write_bytes(b'SQLite format 3\x00' + b'\x00' * 16)
+    try:
+        with pytest.raises(ValueError, match='does not match'):
+            sem.search(lib, 'uncached query hitting truncated sqlite shard')
+        assert calls == []
+    finally:
+        win_path.write_bytes(saved_win)
+
+    # 2. Incomplete reused work entry lacking index_bytes/windows_bytes rebuilds cleanly from cache (no KeyError).
+    stripped_cur = json.loads((sem_root / 'current.json').read_text())
+    stripped_cur['works'][wid].pop('index_bytes', None)
+    stripped_cur['works'][wid].pop('windows_bytes', None)
+    atomic_json(sem_root / 'generations' / gen1['generation'] / 'generation.json', stripped_cur)
+    atomic_json(sem_root / 'current.json', stripped_cur)
+    annotate(lib, wid, 'Notes edit triggering incremental check.', field='notes')
+    lib.sync(semantic=False)
+    calls.clear()
+    repaired = sem.build_index(lib)
+    assert repaired['rebuilt_works'] == 1 and repaired['reused_works'] == 4
+    assert repaired['embedded_windows'] == 0 and calls == []
+    assert repaired['works'][wid]['index_bytes'] > 0 and repaired['works'][wid]['windows_bytes'] > 0
+
+    # 3. estimate_update_disk(force=True) includes cache growth for newly added uncached book.
+    est_force_cached = sem.estimate_update_disk(lib, force=True)
+    assert est_force_cached['estimated_cache_growth_bytes'] == 0
+    _add_catalog_book(
+        root,
+        'Uncached New Book',
+        'UncachedNew',
+        [('Heading1', 'Fresh Chapter'), 'Fresh uncached synthetic treatise requiring vector cache storage.'],
+    )
+    lib.sync(semantic=False)
+    est_force_with_new = sem.estimate_update_disk(lib, force=True)
+    assert est_force_with_new['estimated_cache_growth_bytes'] > 0
+
+    # 4. Interrupted prune crashing between obsolete generation removal and shard removal recovers via journal.
+    glass_id = next(b['id'] for b in lib.books() if b['title'] == 'Glasswork Primer')
+    old_glass_sid = repaired['works'][glass_id]['shard_id']
+    docx(paths['Glasswork Primer'], [('Heading1', 'Kiln Annealing'), 'Updated glasswork text for third gen.'])
+    lib.sync(semantic=False)
+    gen3 = sem.build_index(lib)
+    assert gen3['works'][glass_id]['shard_id'] != old_glass_sid
+    # Build gen4 while reader holds lock so obsolete repaired-gen (the sole owner of old_glass_sid) stays for prune.
+    docx(paths['Botanical Dyeing'], [('Heading1', 'Mordant Baths'), 'Updated botanical text for fourth gen.'])
+    lib.sync(semantic=False)
+    with semantic_reader(sem_root):
+        sem.build_index(lib)
+    assert (sem_root / f'shards/{old_glass_sid}.usearch').is_file()
+    orig_unlink = Path.unlink
+
+    def crash_on_shard(path_self, *args, **kwargs):
+        if path_self.name.startswith(old_glass_sid):
+            raise OSError('Simulated crash after obsolete manifest deletion')
+        return orig_unlink(path_self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'unlink', crash_on_shard)
+        with pytest.raises(OSError, match='Simulated crash'):
+            prune_semantic_state(lib, apply=True)
+    # Journal for old_glass_sid was persisted BEFORE obsolete manifest deletion, so retry cleans it cleanly!
+    assert (sem_root / 'operations' / f'shard-{old_glass_sid}.json').is_file()
+    retried = prune_semantic_state(lib, apply=True)
+    assert retried['applied'] is True
+    assert not (sem_root / f'shards/{old_glass_sid}.usearch').exists()
+    assert not (sem_root / f'shards/{old_glass_sid}.sqlite3').exists()
+
+    # 5. Unexpected regular file at semantic/shards defers semantic maintenance without aborting exact maintenance.
+    lib2 = seed(tmp_path / 'books2', [
+        {'title': 'Plain Book', 'paths': [docx(tmp_path / 'books2/Plain/Plain.docx', ['Plain prose.'])]},
+    ])
+    bad_shards = lib2.state / 'semantic' / 'shards'
+    bad_shards.parent.mkdir(parents=True, exist_ok=True)
+    bad_shards.write_bytes(b'unexpected file')
+    rep = storage(lib2)
+    assert rep['semantic']['applied'] is False and 'deferred' in rep['semantic']
+    assert rep['exact']['current_generation'] == lib2._active()['generation']
+    compacted = storage(lib2, compact=True)
+    assert compacted['semantic']['applied'] is False and 'deferred' in compacted['semantic']
+    assert compacted['exact']['applied'] is True
+    assert bad_shards.read_bytes() == b'unexpected file'
+
+
+

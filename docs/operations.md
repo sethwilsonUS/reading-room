@@ -108,12 +108,12 @@ text indexing fits), then retry or resume.
 `storage compact` takes the publication locks and replans before changing
 anything. It removes obsolete exact generations and unreferenced per-book
 shards, compresses recognized legacy structure caches losslessly, and removes
-eligible obsolete structure caches and semantic generations/snapshots. Exact and
-semantic cleanup defer while active searches or readers are using their files.
-Deferred work and unknown paths remain visible in the command output; retry
-after active work finishes. Missing or inconsistent ownership information is
-preserved for review. This command neither rebuilds an index nor makes paid
-requests.
+eligible obsolete structure caches, semantic generations, unreferenced semantic
+shards, and retired legacy snapshots. Exact and semantic cleanup defer while
+active searches or readers are using their files. Deferred work and unknown
+paths remain visible in the command output; retry after active work finishes.
+Missing or inconsistent ownership information is preserved for review. This
+command neither rebuilds an index nor makes paid requests.
 
 Exact indexing keeps its current and previous generation using immutable
 per-book shards under `.library/generations/shards/` referenced by lightweight
@@ -127,11 +127,28 @@ normal sync replaces them and normal generation retention retires the older
 copy. `storage` reports shared and unique exact usage without double-counting
 shared or hardlinked files. Structure caches use gzip and retain references from
 the retained exact generations; maintenance also runs after a successful or
-unchanged exact sync. Semantic indexing retains its current and previous
-generation and the snapshots they need. New semantic generations share their
-immutable snapshot lookup database instead of copying its text into another
-database. Older generation-local lookup files remain readable and are retired
-through normal generation retention.
+unchanged exact sync.
+
+Semantic indexing likewise keeps its current and previous generation using
+immutable per-book semantic shards under `.library/semantic/shards/` (each pair
+holding one book's USearch vector index and compact window lookup table without
+duplicating passage text) referenced by lightweight generation manifests.
+Adding, editing, retitling, or removing a book embeds only new or changed
+windows (reusing cached paid vectors without repeating paid requests) and
+updates only the affected book's shard while the retained rollback generation
+shares unchanged books without duplicating them. Non-semantic metadata edits
+and verified renames reuse unchanged semantic shards directly. `storage`
+reports shared and unique semantic usage without double-counting shared or
+hardlinked files along with a pre-build incremental peak disk estimate
+(`estimated_peak_disk_bytes`); semantic build results report measured
+`written_bytes`, `shared_bytes`, `reused_works`, and `rebuilt_works`, together
+with `estimated_peak_disk_bytes` (the pre-build estimate) and `peak_disk_bytes`
+(a conservative build-time upper-bound estimate derived from measured written
+files, cache growth, and largest single-shard temporary overhead). Older monolithic
+semantic generations (whether using shared `snapshots/*.sqlite3` maps or
+generation-local `windows.sqlite3` files) remain readable and cleanly
+upgradeable from the paid embedding cache without repeat paid requests, and are
+retired through normal generation retention once superseded.
 
 Interrupted exact and semantic builds and deletions record their owned temporary
 files, so later maintenance can resume cleanup. Unrecognized legacy leftovers

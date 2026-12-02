@@ -71,14 +71,22 @@ def maintain_structure_caches(lib):
 
 
 def _semantic_plan(lib, *, apply=False):
+    from .semantic_library import estimate_update_disk
     from .semantic_retention import _plan, prune_locked
     root = lib.state / 'semantic'
     if not root.exists() and not root.is_symlink():
         return {'applied': False, 'state': 'not_initialized', 'reclaimable_bytes': 0}
     try:
-        return prune_locked(lib, apply=True) if apply else {**_plan(lib), 'applied': False}
+        result = prune_locked(lib, apply=True) if apply else {**_plan(lib), 'applied': False}
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
         return {'applied': False, 'deferred': f'Semantic maintenance could not safely complete ({type(exc).__name__}).'}
+    try:
+        disk_est = estimate_update_disk(lib)
+        result['estimated_peak_disk_bytes'] = disk_est['estimated_peak_disk_bytes']
+        result['disk_estimate'] = disk_est
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        pass
+    return result
 
 
 def _check_state(lib):
@@ -123,7 +131,7 @@ def storage(lib, *, compact=False):
 
     from .disk_guard import disk_space_report
     parts = ('generations', 'structure-analysis', 'extractions', 'semantic/generations',
-             'semantic/snapshots', 'semantic/cache', 'semantic/queries', 'pilot', 'work-records')
+             'semantic/shards', 'semantic/snapshots', 'semantic/cache', 'semantic/queries', 'pilot', 'work-records')
     return {'root': str(lib.root), 'state': str(lib.state),
             'mode': 'compact' if compact else 'report',
             'usage': _usage(lib.state),

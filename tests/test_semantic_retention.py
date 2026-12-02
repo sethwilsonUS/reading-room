@@ -132,7 +132,13 @@ def test_successful_rebuilds_bound_history_without_reembedding(library):
     assert len(calls) == 1
     root = lib.state / 'semantic'
     assert sorted(p.name for p in (root / 'generations').iterdir()) == sorted(row['generation'] for row in built[-2:])
-    assert sorted(p.stem for p in (root / 'snapshots').glob('*.json')) == sorted(row['snapshot_id'] for row in built[-2:])
+    expected_shards = {
+        entry['shard_id']
+        for row in built[-2:]
+        for entry in row['works'].values()
+    }
+    assert sorted({p.name.split('.')[0] for p in (root / 'shards').iterdir()}) == sorted(expected_shards)
+    assert not (root / 'snapshots').exists() or not list((root / 'snapshots').glob('*.json'))
     assert built[-1]['previous_generation'] == built[-2]['generation']
     assert built[-1]['retention']['applied']
     assert sem.search(lib, 'river memory')
@@ -171,8 +177,12 @@ def test_failed_publication_keeps_prior_generations_snapshots_and_cached_vectors
     with pytest.raises(OSError, match='publication failure'):
         sem.build_index(lib, force=True)
     for info in built:
-        assert (root / info['index_file']).exists()
-        assert (root / 'snapshots' / (info['snapshot_id'] + '.sqlite3')).exists()
+        assert (root / 'generations' / info['generation'] / 'generation.json').is_file()
+        for entry in info['works'].values():
+            assert (root / entry['index_file']).is_file()
+            assert (root / entry['windows_file']).is_file()
+    expected_shards = {entry['shard_id'] for info in built for entry in info['works'].values()}
+    assert {p.name.split('.')[0] for p in (root / 'shards').iterdir()} == expected_shards
     assert all(path.exists() for path in cached_files)
     assert sem._current(lib)['generation'] == built[-1]['generation']
     assert len(list((root / 'generations').iterdir())) == 2
@@ -355,18 +365,35 @@ def test_failed_snapshot_metadata_publication_cleans_owned_database(library, mon
     root = lib.state / 'semantic'
     original = sem.atomic_json
 
-    def interrupted(path, value):
+    def interrupted_legacy(path, value):
         if path.parent == root / 'snapshots':
             raise OSError('Synthetic snapshot publication failure')
         return original(path, value)
 
+    # Legacy monolithic _snapshot failure leaves an owned journal that retention cleans.
+    config = sem._build_config('local', lib)
     with monkeypatch.context() as patch:
-        patch.setattr(sem, 'atomic_json', interrupted)
-        with pytest.raises(OSError, match='snapshot publication failure'):
-            sem.build_index(lib)
+        patch.setattr(sem, 'atomic_json', interrupted_legacy)
+        with sem._cache(root, config) as cache:
+            with pytest.raises(OSError, match='snapshot publication failure'):
+                sem._snapshot(lib, config, cache, sharded=False)
+    prune_semantic_state(lib, apply=True)
     assert not list((root / 'snapshots').iterdir())
     assert not list((root / 'operations').iterdir())
-    assert not calls
+
+    # Sharded generation.json publication failure cleans uncommitted shards and generation dir.
+    def interrupted_sharded(path, value):
+        if path.name == 'generation.json':
+            raise OSError('Synthetic generation publication failure')
+        return original(path, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sem, 'atomic_json', interrupted_sharded)
+        with pytest.raises(OSError, match='generation publication failure'):
+            sem.build_index(lib)
+    assert not (root / 'shards').exists() or not list((root / 'shards').iterdir())
+    assert not (root / 'generations').exists() or not list((root / 'generations').iterdir())
+    assert not list((root / 'operations').iterdir())
     assert sem.build_index(lib)['coverage_books'] == 2
 
 
@@ -382,8 +409,9 @@ def test_failed_tokenizer_closes_and_cleans_owned_pending_snapshot(library, monk
         patch.setattr(sem.provider, 'local_model', unavailable)
         with pytest.raises(RuntimeError, match='unavailable tokenizer'):
             sem.build_index(lib)
-    assert not list((root / 'snapshots').iterdir())
-    assert not list((root / 'operations').iterdir())
+    for folder_name in ('snapshots', 'shards', 'generations', 'operations'):
+        folder = root / folder_name
+        assert not folder.exists() or not list(folder.iterdir())
     assert not calls
 
 
@@ -405,6 +433,8 @@ def test_failure_after_current_publication_preserves_new_active_generation(libra
             sem.build_index(lib, force=True)
     active = read_json(root / 'current.json')
     assert active['generation'] != before['generation']
-    assert (root / active['index_file']).is_file()
-    assert (root / active['windows_file']).is_file()
+    assert active['works']
+    for entry in active['works'].values():
+        assert (root / entry['index_file']).is_file()
+        assert (root / entry['windows_file']).is_file()
     assert sem.search(lib, 'river memory')
