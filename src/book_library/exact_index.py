@@ -60,7 +60,7 @@ CREATE TABLE blocks(id TEXT PRIMARY KEY,work_id TEXT,section_id TEXT,ordinal INT
 CREATE INDEX blocks_ordinal ON blocks(ordinal);
 CREATE INDEX blocks_section ON blocks(section_id,ordinal);
 CREATE TABLE block_files(file_id TEXT PRIMARY KEY,work_id TEXT,path TEXT,warnings TEXT) WITHOUT ROWID;
-CREATE TABLE block_sections(section_id TEXT PRIMARY KEY,work_id TEXT,attribution TEXT,heading_path_id INTEGER,member_id INTEGER,text_type TEXT) WITHOUT ROWID;
+CREATE TABLE block_sections(section_id TEXT PRIMARY KEY,work_id TEXT,attribution TEXT,heading_path_id INTEGER,member_id INTEGER,text_type TEXT,default_flags INTEGER) WITHOUT ROWID;
 CREATE TABLE block_heading_paths(work_id TEXT,path_id INTEGER,headings TEXT,PRIMARY KEY(work_id,path_id)) WITHOUT ROWID;
 CREATE TABLE block_members(work_id TEXT,member_id INTEGER,member TEXT,PRIMARY KEY(work_id,member_id)) WITHOUT ROWID;
 CREATE TABLE passages(id TEXT PRIMARY KEY,work_id TEXT,section_id TEXT,ordinal INTEGER,first_ordinal INTEGER,last_ordinal INTEGER,text TEXT,heading TEXT,attribution TEXT,boilerplate INTEGER,data TEXT);

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from book_library import exact_index, structure_cache
+from book_library import block_records, exact_index, structure_cache
 from book_library.cli import parser, run
 from book_library.service import INDEX_VERSION, Library
 from book_library.storage import SCHEMA, atomic_json, open_sqlite
@@ -886,6 +886,35 @@ def test_sharded_multi_shard_aggregates_subqueries_and_compound_queries(tmp_path
 
         win_rows = [tuple(r) for r in db.execute('SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM works').fetchall()]
         assert [r[1] for r in win_rows] == [1, 2, 3]
+
+        # Normalized block_sections.default_flags and compact !br:1: framing survive multi-shard merge queries.
+        sec_rows = db.execute(
+            'SELECT section_id, work_id, default_flags FROM block_sections ORDER BY section_id'
+        ).fetchall()
+        assert len(sec_rows) == 6
+        assert all(isinstance(r['default_flags'], int) and r['default_flags'] > 0 for r in sec_rows)
+
+        # Legacy JSON rows containing a literal '_v' key still decode cleanly across sharded queries.
+        sample_block = db.execute('SELECT id, work_id, section_id, ordinal, file_id, text, data FROM blocks LIMIT 1').fetchone()
+        assert sample_block['data'].startswith(
+            f'{block_records.COMPACT_RECORD_PREFIX}{block_records.NORMALIZED_BLOCK_VERSION}:'
+        )
+        legacy_row = {
+            **dict(sample_block),
+            'data': json.dumps({
+                'id': sample_block['id'],
+                'work_id': sample_block['work_id'],
+                'section_id': sample_block['section_id'],
+                'global_ordinal': sample_block['ordinal'],
+                'file_id': sample_block['file_id'],
+                'text': sample_block['text'],
+                'kind': 'paragraph',
+                '_v': 'literal-legacy-field',
+            }),
+        }
+        decoded_legacy = block_records.decode_block_row(legacy_row, db=db)
+        assert decoded_legacy['_v'] == 'literal-legacy-field'
+        assert decoded_legacy['text'] == sample_block['text']
 
 
 def test_single_shard_and_conjunct_splitting_and_fast_work_id_routing(tmp_path, monkeypatch):
