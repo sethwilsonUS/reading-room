@@ -1,0 +1,727 @@
+"""Synthetic end-to-end and adversarial tests for legacy research-use label migration."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+from book_library.cli import main, parser, run
+from book_library.projects import STORE_FILENAME as PROJECTS_STORE_FILENAME
+from book_library.service import Library
+from book_library.storage import append_jsonl
+from book_library.storage_maintenance import storage
+from book_library.usage_import import import_usage
+from book_library.usage_migration import (
+    BACKUPS_DIRNAME,
+    HISTORY_FILENAME,
+    MIGRATIONS_DIRNAME,
+    USAGE_FILENAME,
+)
+from test_service import docx, seed
+
+
+def _cmd(root: Path, *args: str):
+    return run(parser().parse_args(['--root', str(root), *args]))
+
+
+def _seed_events(lib: Library, events: list[dict]) -> None:
+    for event in events:
+        append_jsonl(lib.state / USAGE_FILENAME, event)
+
+
+def _file_hash(path: Path) -> str | None:
+    if not path.exists():
+        return None
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_read_only_status_and_dry_run_proposal_do_not_mutate_library_state(tmp_path):
+    lib = Library(tmp_path / 'books')
+    # Read-only status on an uninitialized library creates nothing on disk.
+    empty_status = lib.usage_migration_status()
+    assert empty_status['events']['total'] == 0
+    assert empty_status['plans'] == []
+    assert not lib.state.exists()
+
+    # Seed synthetic legacy events covering bare names, colon slugs, dates, paths,
+    # acronyms, destination-only, unlabeled, and unusual labels.
+    _seed_events(lib, [
+        {'id': 'u1', 'kind': 'used', 'project': 'harbor-journal', 'evidence': 'Note 1'},
+        {'id': 'u2', 'kind': 'selected', 'project': 'harbor-journal:2026-03-14', 'evidence': 'Note 2'},
+        {'id': 'u3', 'kind': 'offered', 'project': 'harbor-journal:2026-03-14-notes', 'evidence': 'Note 3'},
+        {'id': 'u4', 'kind': 'recommended', 'project': 'harbor-journal-2026-03-14', 'evidence': 'Note 4'},
+        {'id': 'u4b', 'kind': 'recommended', 'project': 'harbor-journal-notes-2026-03-14', 'evidence': 'Note 4b'},
+        {'id': 'u4c', 'kind': 'recommended', 'project': '2026-03-14-harbor-journal-outline', 'evidence': 'Note 4c'},
+        {'id': 'u5', 'kind': 'used', 'project': '/tmp/work/harbor-journal/2026-03-14-spring', 'evidence': 'Note 5'},
+        {'id': 'u6', 'kind': 'offered', 'project': '/tmp/work/harbor-journal/lessons/2026-03-21-reading', 'evidence': 'Note 6'},
+        {'id': 'u7', 'kind': 'used', 'project': '2026-03-28-harbor-journal', 'evidence': 'Note 7'},
+        {'id': 'u8', 'kind': 'used', 'project': '/Users/sampleuser/dev/harbor-journal/2026-04-04-draft', 'evidence': 'Note 8'},
+        {'id': 'u9', 'kind': 'inspected', 'project': 'ARC', 'evidence': 'Note 9'},
+        {'id': 'u10', 'kind': 'used', 'project': 'arc:session-1', 'evidence': 'Note 10'},
+        {'id': 'u11', 'kind': 'used', 'project': 'arc-year-2', 'evidence': 'Note 11'},
+        {'id': 'u12', 'kind': 'inspected', 'project': 'art', 'evidence': 'Note 12'},
+        {'id': 'u13', 'kind': 'inspected', 'project': 'article-review', 'evidence': 'Note 13'},
+        {'id': 'u14', 'kind': 'used', 'project': 'seminar-fall', 'evidence': 'Note 14'},
+        {'id': 'u15', 'kind': 'inspected', 'destination': 'harbor-journal:2026-03-21', 'evidence': 'Note 15'},
+        {'id': 'u16', 'kind': 'inspected', 'evidence': 'Note 16 (unlabeled)'},
+        {'id': 'u17', 'kind': 'inspected', 'project': '   ', 'evidence': 'Note 17 (blank label)'},
+        {'id': 'u18', 'kind': 'inspected', 'project': '/Users/sampleuser/2026-04-11', 'evidence': 'Note 18'},
+        {'id': 'u19', 'kind': 'inspected', 'project': '/tmp/work/lessons/2026-04-18-generic', 'evidence': 'Note 19'},
+        {'id': 'u20', 'kind': 'inspected', 'project': '2026-04-25-guest-lecture', 'evidence': 'Note 20'},
+        {'id': 'u21', 'kind': 'inspected', 'project': 'harbor-journal:2026-02-30', 'evidence': 'Note 21 (invalid date)'},
+        {'id': 'u22', 'kind': 'inspected', 'project': '---', 'evidence': 'Note 22 (punctuation only)'},
+        {'id': 'u23', 'kind': 'inspected', 'project': 'https://example.test/notes', 'evidence': 'Note 23 (url)'},
+        {'id': 'u24', 'kind': 'inspected', 'project': 'line1\nline2', 'evidence': 'Note 24 (control char)'},
+    ])
+
+    usage_hash_before = _file_hash(lib.state / USAGE_FILENAME)
+    assert not (lib.state / PROJECTS_STORE_FILENAME).exists()
+
+    proposal = lib.propose_usage_migration()
+    assert proposal['dry_run'] is True
+    assert proposal['mutated_library_state'] is False
+    # Neither usage.jsonl nor projects.json was created or touched.
+    assert _file_hash(lib.state / USAGE_FILENAME) == usage_hash_before
+    assert not (lib.state / PROJECTS_STORE_FILENAME).exists()
+
+    plan_path = Path(proposal['plan_path'])
+    md_path = Path(proposal['review_markdown_path'])
+    assert plan_path.is_file() and plan_path.is_relative_to(lib.state / MIGRATIONS_DIRNAME)
+    assert md_path.is_file() and md_path.is_relative_to(lib.state / MIGRATIONS_DIRNAME)
+    md_text = md_path.read_text(encoding='utf-8')
+    assert '# Research-use label migration review' in md_text
+    assert 'Harbor Journal' in md_text
+
+    plan = json.loads(plan_path.read_text(encoding='utf-8'))
+    assert plan['status'] == 'proposed'
+    assert plan['source_snapshot']['usage_events_total'] == 26
+    assert plan['source_snapshot']['unmigrated_events'] == 26
+    by_label = {m['legacy_label']: m for m in plan['mappings']}
+
+    # All six 2026-03-14 Harbor Journal variants collapse into one Series + one dated Project.
+    for variant in (
+        'harbor-journal:2026-03-14',
+        'harbor-journal:2026-03-14-notes',
+        'harbor-journal-2026-03-14',
+        'harbor-journal-notes-2026-03-14',
+        '2026-03-14-harbor-journal-outline',
+        '/tmp/work/harbor-journal/2026-03-14-spring',
+    ):
+        entry = by_label[variant]
+        assert entry['action'] == 'map'
+        assert entry['target']['parent_type'] == 'series'
+        assert entry['target']['series_title'] == 'Harbor Journal'
+        assert entry['target']['project_title'] == 'Harbor Journal — 2026-03-14'
+        assert entry['target']['project_date'] == '2026-03-14'
+
+    # Path through transparent `lessons/` and destination-only label both match Harbor Journal 2026-03-21.
+    for variant in ('/tmp/work/harbor-journal/lessons/2026-03-21-reading', 'harbor-journal:2026-03-21'):
+        assert by_label[variant]['target']['series_title'] == 'Harbor Journal'
+        assert by_label[variant]['target']['project_title'] == 'Harbor Journal — 2026-03-21'
+    assert by_label['harbor-journal:2026-03-21']['label_fields'] == ['destination']
+
+    # Date-prefixed variant and `/Users/<username>/dev/harbor-journal/...` both cluster under Harbor Journal.
+    assert by_label['2026-03-28-harbor-journal']['target']['series_title'] == 'Harbor Journal'
+    assert by_label['2026-03-28-harbor-journal']['target']['project_title'] == 'Harbor Journal — 2026-03-28'
+    assert by_label['/Users/sampleuser/dev/harbor-journal/2026-04-04-draft']['target']['series_title'] == 'Harbor Journal'
+    assert by_label['/Users/sampleuser/dev/harbor-journal/2026-04-04-draft']['target']['project_title'] == 'Harbor Journal — 2026-04-04'
+
+    # Bare series label joins Harbor Journal as general project flagged for review.
+    bare_hj = by_label['harbor-journal']
+    assert bare_hj['target']['series_title'] == 'Harbor Journal'
+    assert bare_hj['target']['project_title'] == 'Harbor Journal (general)'
+    assert bare_hj['confidence'] == 'needs_review'
+
+    # Mixed-case acronym ARC clusters `ARC`, `arc:session-1`, and `arc-year-2` under Series "ARC".
+    assert by_label['ARC']['target']['series_title'] == 'ARC'
+    assert by_label['arc:session-1']['target']['series_title'] == 'ARC'
+    assert by_label['arc:session-1']['target']['project_title'] == 'ARC — Session 1'
+    assert by_label['arc-year-2']['target']['series_title'] == 'ARC'
+    assert by_label['arc-year-2']['target']['project_title'] == 'ARC — Year 2'
+
+    # Delimiter boundary check: `art` does NOT swallow `article-review`.
+    assert by_label['art']['target']['parent_type'] == 'standalone'
+    assert by_label['art']['target']['project_title'] == 'Art'
+    assert by_label['article-review']['target']['parent_type'] == 'standalone'
+    assert by_label['article-review']['target']['project_title'] == 'Article Review'
+
+    # Single bare label stays standalone.
+    assert by_label['seminar-fall']['target']['parent_type'] == 'standalone'
+    assert by_label['seminar-fall']['target']['project_title'] == 'Seminar Fall'
+
+    # `/Users/sampleuser/2026-04-11` NEVER invents a series named after the username.
+    home_dated = by_label['/Users/sampleuser/2026-04-11']
+    assert home_dated['target']['parent_type'] == 'standalone'
+    assert home_dated['target']['project_title'] == '2026-04-11'
+    assert home_dated['confidence'] == 'needs_review'
+
+    # Generic transparent parent folder `lessons/` flags for review.
+    generic_path = by_label['/tmp/work/lessons/2026-04-18-generic']
+    assert generic_path['target']['series_title'] == 'Lessons'
+    assert generic_path['confidence'] == 'needs_review'
+
+    # Isolated date-prefixed label becomes standalone dated project.
+    guest = by_label['2026-04-25-guest-lecture']
+    assert guest['target']['parent_type'] == 'standalone'
+    assert guest['target']['project_title'] == '2026-04-25 — Guest Lecture'
+    assert guest['target']['project_date'] == '2026-04-25'
+
+    # Impossible calendar date `2026-02-30` is NOT parsed as project_date and is flagged for review.
+    bad_date = by_label['harbor-journal:2026-02-30']
+    assert bad_date['target']['project_date'] is None
+    assert bad_date['confidence'] == 'needs_review'
+    assert 'not a valid calendar date' in bad_date['review_note']
+
+    # Unlabeled, punctuation-only, and URL labels are explicitly surfaced (never silently dropped).
+    assert by_label['']['unlabeled'] is True
+    assert by_label['']['event_count'] == 2
+    assert by_label['']['action'] == 'unassigned'
+    assert by_label['---']['action'] == 'unassigned'
+    assert by_label['https://example.test/notes']['action'] == 'unassigned'
+
+    # Control-char legacy label gets sanitized title and flagged for review.
+    assert by_label['line1\nline2']['target']['project_title'] == 'Line1 Line2'
+    assert by_label['line1\nline2']['confidence'] == 'needs_review'
+
+
+def test_configurable_rules_and_existing_projects_reuse(tmp_path):
+    lib = Library(tmp_path / 'books')
+    existing_series = lib.create_series(title='Harbor Journal')
+    existing_project = lib.create_project(title='Harbor Journal — 2026-03-14', series_id=existing_series['id'])
+    archived_series = lib.create_series(title='Old Circle')
+    lib.archive_series(archived_series['id'])
+
+    _seed_events(lib, [
+        {'id': 'r1', 'kind': 'used', 'project': 'hj:2026-03-14', 'evidence': 'Alias to existing project'},
+        {'id': 'r2', 'kind': 'used', 'project': 'hj:2026-03-21', 'evidence': 'Alias to existing series'},
+        {'id': 'r3', 'kind': 'inspected', 'project': 'scratch-note', 'evidence': 'Rule unassigned'},
+        {'id': 'r4', 'kind': 'inspected', 'project': 'solo-essay', 'evidence': 'Rule standalone'},
+        {'id': 'r5', 'kind': 'inspected', 'project': 'old-circle:week-1', 'evidence': 'Collides with archived'},
+        {'id': 'r6', 'kind': 'inspected', 'project': '/vault/custom-bucket/harbor-journal/2026-03-28', 'evidence': 'Custom ignored segment'},
+    ])
+
+    rules_file = tmp_path / 'rules.json'
+    rules_file.write_text(json.dumps({
+        'series_aliases': {'hj': 'Harbor Journal'},
+        'unassigned_labels': ['scratch-note'],
+        'standalone_labels': ['solo-essay'],
+        'ignore_path_segments': ['vault', 'custom-bucket'],
+    }), encoding='utf-8')
+
+    proposal = lib.propose_usage_migration(rules_path=rules_file, out='custom-plan.json')
+    plan = json.loads(Path(proposal['plan_path']).read_text(encoding='utf-8'))
+    by_label = {m['legacy_label']: m for m in plan['mappings']}
+
+    assert by_label['hj:2026-03-14']['target']['series_id'] == existing_series['id']
+    assert by_label['hj:2026-03-14']['target']['project_id'] == existing_project['id']
+    assert by_label['hj:2026-03-21']['target']['series_id'] == existing_series['id']
+    assert by_label['hj:2026-03-21']['target']['project_id'] is None
+    assert by_label['scratch-note']['action'] == 'unassigned'
+    assert by_label['solo-essay']['target']['parent_type'] == 'standalone'
+    assert by_label['old-circle:week-1']['target']['series_id'] is None
+    assert 'archived Series' in by_label['old-circle:week-1']['review_note']
+    assert by_label['/vault/custom-bucket/harbor-journal/2026-03-28']['target']['series_id'] == existing_series['id']
+
+    # Applying reuses existing series and project without duplicating them.
+    applied = lib.apply_usage_migration(proposal['plan_relative_path'], confirm=True, confirmed_by='Reviewer')
+    assert applied['applied'] is True
+    assert existing_series['id'] in applied['receipt']['reused_series_ids']
+    assert existing_project['id'] in applied['receipt']['reused_project_ids']
+    assert len([s for s in lib.list_series() if s['title'] == 'Harbor Journal']) == 1
+    assert len([p for p in lib.list_projects(series_id=existing_series['id']) if p['title'] == 'Harbor Journal — 2026-03-14']) == 1
+
+
+def test_confirmation_gate_hand_edits_coverage_fidelity_idempotency_and_rollback(tmp_path):
+    lib = Library(tmp_path / 'books')
+    course = lib.create_course(term='Spring 2027', title='Ethics Seminar')
+    modern_project = lib.create_project(title='Already Linked Paper', course_id=course['id'])
+    lib.record_usage({
+        'id': 'use_modern_1',
+        'kind': 'used',
+        'project_id': modern_project['id'],
+        'evidence': 'Modern event recorded before migration',
+    })
+    _seed_events(lib, [
+        {'id': 'use_old_1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
+        {'id': 'use_old_2', 'kind': 'selected', 'project': '/tmp/work/harbor-journal/2026-03-14-notes', 'evidence': 'E2'},
+        {'id': 'use_old_3', 'kind': 'inspected', 'project': 'ethics-prep', 'destination': 'alt-dest', 'evidence': 'E3'},
+        {'id': 'use_old_4', 'kind': 'offered', 'project': 'scratch-pad', 'evidence': 'E4'},
+        {'id': 'use_old_5', 'kind': 'inspected', 'evidence': 'E5 unlabeled'},
+        # Legacy event without an `id` field must also migrate without being dropped.
+        {'kind': 'inspected', 'destination': 'harbor-journal:2026-03-14', 'evidence': 'E6 no id'},
+    ])
+
+    usage_before_bytes = (lib.state / USAGE_FILENAME).read_bytes()
+    projects_before_bytes = (lib.state / PROJECTS_STORE_FILENAME).read_bytes()
+
+    proposal = lib.propose_usage_migration()
+    plan_path = Path(proposal['plan_path'])
+
+    # Confirmation gate: calling apply without confirm=True MUST fail and mutate nothing.
+    with pytest.raises(ValueError, match='explicit confirmation'):
+        lib.apply_usage_migration(plan_path, confirm=False)
+    assert (lib.state / USAGE_FILENAME).read_bytes() == usage_before_bytes
+    assert (lib.state / PROJECTS_STORE_FILENAME).read_bytes() == projects_before_bytes
+
+    # Hand-edit the plan: rename series, route `ethics-prep` into the existing Course, mark `scratch-pad` unassigned.
+    plan_data = json.loads(plan_path.read_text(encoding='utf-8'))
+    for entry in plan_data['mappings']:
+        if entry['legacy_label'] in ('harbor-journal:2026-03-14', '/tmp/work/harbor-journal/2026-03-14-notes'):
+            entry['target']['series_title'] = 'The Harbor Journal'
+            entry['target']['project_title'] = 'The Harbor Journal — 2026-03-14'
+        elif entry['legacy_label'] == 'ethics-prep':
+            entry['target'] = {
+                'parent_type': 'course',
+                'course_id': course['id'],
+                'series_id': None,
+                'series_title': None,
+                'project_id': None,
+                'project_title': 'Ethics Preparation',
+                'project_date': None,
+            }
+        elif entry['legacy_label'] == 'scratch-pad':
+            entry['action'] = 'unassigned'
+            entry['target'] = None
+            entry['reason'] = 'Temporary scratch query.'
+    plan_data['status'] = 'confirmed'
+    plan_path.write_text(json.dumps(plan_data, indent=2) + '\n', encoding='utf-8')
+
+    # Recording a brand-new project-linked event while reviewing does NOT invalidate legacy snapshot.
+    lib.record_usage({
+        'id': 'use_modern_2',
+        'kind': 'inspected',
+        'project_id': modern_project['id'],
+        'evidence': 'Added while reviewing plan',
+    })
+    usage_before_apply_bytes = (lib.state / USAGE_FILENAME).read_bytes()
+
+    check = lib.validate_usage_migration(plan_path)
+    assert check['valid'] is True
+    assert check['mapped_events'] == 4
+    assert check['unassigned_events'] == 2
+
+    applied = lib.apply_usage_migration(
+        plan_path,
+        confirm=True,
+        confirmed_by='Researcher',
+        confirmation_note='Reviewed every label group.',
+    )
+    assert applied['applied'] is True
+    assert applied['no_op'] is False
+    receipt = applied['receipt']
+    assert receipt['confirmed'] is True
+    assert receipt['confirmed_by'] == 'Researcher'
+    assert receipt['confirmation_note'] == 'Reviewed every label group.'
+    assert receipt['counts']['migrated_to_project'] == 4
+    assert receipt['counts']['marked_unassigned'] == 2
+    assert receipt['counts']['already_assigned'] == 2
+    assert receipt['counts']['total_events'] == 8
+
+    # Verify durable confirmation receipt recorded in history.jsonl.
+    history_lines = [
+        json.loads(line)
+        for line in (lib.state / MIGRATIONS_DIRNAME / HISTORY_FILENAME).read_text(encoding='utf-8').splitlines()
+        if line.strip()
+    ]
+    assert len(history_lines) == 1
+    assert history_lines[0]['receipt_id'] == receipt['receipt_id']
+
+    # Full coverage & original label preservation on disk and via Library.usage().
+    raw_events = [
+        json.loads(line)
+        for line in (lib.state / USAGE_FILENAME).read_text(encoding='utf-8').splitlines()
+        if line.strip()
+    ]
+    assert len(raw_events) == 8
+    store_projects = {p['id']: p for p in lib.list_projects(include_archived=True)}
+    for ev in raw_events:
+        if 'project_id' in ev:
+            assert ev['project_id'] in store_projects
+        else:
+            assert ev['project_migration']['status'] == 'unassigned'
+
+    by_id = {ev.get('id'): ev for ev in raw_events}
+    # Original labels untouched on disk.
+    assert by_id['use_old_1']['project'] == 'harbor-journal:2026-03-14'
+    assert by_id['use_old_2']['project'] == '/tmp/work/harbor-journal/2026-03-14-notes'
+    assert by_id['use_old_1']['project_id'] == by_id['use_old_2']['project_id']
+    assert by_id['use_old_3']['project'] == 'ethics-prep'
+    assert by_id['use_old_3']['destination'] == 'alt-dest'
+    assert by_id['use_old_4']['project'] == 'scratch-pad'
+    assert 'project_id' not in by_id['use_old_4']
+    assert by_id['use_old_4']['project_migration']['reason'] == 'Temporary scratch query.'
+    assert 'project_id' not in by_id['use_old_5']
+    assert by_id['use_old_5']['project_migration']['status'] == 'unassigned'
+    # Legacy event without `id` also mapped to the same Harbor Journal project.
+    no_id_event = next(ev for ev in raw_events if 'id' not in ev)
+    assert no_id_event['project_id'] == by_id['use_old_1']['project_id']
+    assert no_id_event['destination'] == 'harbor-journal:2026-03-14'
+
+    # Enriched reading + live rename propagation works through stable project_id.
+    hj_project_id = by_id['use_old_1']['project_id']
+    hj_events = lib.usage(limit=50, project_id=hj_project_id)
+    assert len(hj_events) == 3
+    assert all(e['project_summary']['parent_title'] == 'The Harbor Journal' for e in hj_events)
+    lib.rename_project(hj_project_id, 'Harbor Journal Session 1')
+    assert all(
+        e['project_summary']['title'] == 'Harbor Journal Session 1'
+        for e in lib.usage(limit=50, project_id=hj_project_id)
+    )
+
+    # Restore exact post-apply title before testing clean idempotency & rollback (first rename back? No, let's test
+    # idempotency first, and test rollback divergence guard!).
+    # Idempotency: re-running apply with the exact same confirmed plan is a clean no-op!
+    usage_after_apply = (lib.state / USAGE_FILENAME).read_bytes()
+    projects_after_rename = (lib.state / PROJECTS_STORE_FILENAME).read_bytes()
+    backups_before = sorted((lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME).iterdir())
+
+    replay = lib.apply_usage_migration(plan_path, confirm=True)
+    assert replay['applied'] is False
+    assert replay['already_applied'] is True
+    assert replay['no_op'] is True
+    assert (lib.state / USAGE_FILENAME).read_bytes() == usage_after_apply
+    assert (lib.state / PROJECTS_STORE_FILENAME).read_bytes() == projects_after_rename
+    assert sorted((lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME).iterdir()) == backups_before
+    assert len(lib.usage_migration_status()['history']) == 1
+
+    # Rollback guard: because we renamed a project after migration, rollback without --force refuses.
+    with pytest.raises(ValueError, match='Pass --force'):
+        lib.rollback_usage_migration(applied['backup_id'], force=False)
+
+    # Forced rollback restores exact pre-apply snapshots byte-for-byte.
+    rolled = lib.rollback_usage_migration(applied['backup_id'], force=True)
+    assert rolled['rolled_back'] is True
+    assert rolled['forced'] is True
+    assert (lib.state / USAGE_FILENAME).read_bytes() == usage_before_apply_bytes
+    assert (lib.state / PROJECTS_STORE_FILENAME).read_bytes() == projects_before_bytes
+
+    # Repeating rollback is an idempotent no-op.
+    rolled_again = lib.rollback_usage_migration(applied['backup_id'])
+    assert rolled_again['rolled_back'] is False
+    assert rolled_again['already_rolled_back'] is True
+    assert rolled_again['no_op'] is True
+
+    # Re-applying the same confirmed plan AFTER rollback succeeds cleanly!
+    reapplied = lib.apply_usage_migration(plan_path, confirm=True)
+    assert reapplied['applied'] is True
+    # Clean rollback without intervening changes needs no --force.
+    clean_rollback = lib.rollback_usage_migration()
+    assert clean_rollback['rolled_back'] is True
+    assert clean_rollback['forced'] is False
+    assert (lib.state / USAGE_FILENAME).read_bytes() == usage_before_apply_bytes
+    assert (lib.state / PROJECTS_STORE_FILENAME).read_bytes() == projects_before_bytes
+
+
+def test_rollback_removes_projects_json_when_absent_before_migration(tmp_path):
+    lib = Library(tmp_path / 'books')
+    _seed_events(lib, [{'id': 'solo1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'}])
+    assert not (lib.state / PROJECTS_STORE_FILENAME).exists()
+
+    proposal = lib.propose_usage_migration()
+    applied = lib.apply_usage_migration(proposal['plan_path'], confirm=True)
+    assert applied['applied'] is True
+    assert (lib.state / PROJECTS_STORE_FILENAME).is_file()
+
+    rolled = lib.rollback_usage_migration()
+    assert rolled['rolled_back'] is True
+    assert not (lib.state / PROJECTS_STORE_FILENAME).exists()
+
+
+def test_strict_validation_rejects_corrupt_plans_bad_dates_paths_and_symlinks(tmp_path):
+    lib = Library(tmp_path / 'books')
+    course = lib.create_course(term='Spring 2027', title='Ethics')
+    archived_project = lib.create_project(title='Archived Work')
+    lib.archive_project(archived_project['id'])
+    _seed_events(lib, [
+        {'id': 'v1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
+        {'id': 'v2', 'kind': 'used', 'project': 'seminar-fall', 'evidence': 'E2'},
+    ])
+
+    proposal = lib.propose_usage_migration()
+    plan_path = Path(proposal['plan_path'])
+    base_plan = json.loads(plan_path.read_text(encoding='utf-8'))
+
+    def _write_mutated(mutator):
+        data = json.loads(json.dumps(base_plan))
+        mutator(data)
+        bad_path = lib.state / MIGRATIONS_DIRNAME / 'bad-plan.json'
+        bad_path.write_text(json.dumps(data, indent=2), encoding='utf-8')
+        return bad_path
+
+    # Corrupt JSON & non-UTF-8
+    corrupt_path = lib.state / MIGRATIONS_DIRNAME / 'corrupt.json'
+    corrupt_path.write_text('{not valid json', encoding='utf-8')
+    with pytest.raises(ValueError, match='invalid JSON'):
+        lib.validate_usage_migration(corrupt_path)
+
+    bad_utf8 = lib.state / MIGRATIONS_DIRNAME / 'bad-utf8.json'
+    bad_utf8.write_bytes(b'\xff\xfe\x00')
+    with pytest.raises(ValueError, match='valid UTF-8'):
+        lib.validate_usage_migration(bad_utf8)
+
+    # Boolean disguised as schema_version int
+    with pytest.raises(ValueError, match='schema_version'):
+        lib.validate_usage_migration(_write_mutated(lambda d: d.__setitem__('schema_version', True)))
+
+    # Unknown top-level key & unknown plan status
+    with pytest.raises(ValueError, match='unrecognized field'):
+        lib.validate_usage_migration(_write_mutated(lambda d: d.__setitem__('extra', 1)))
+    with pytest.raises(ValueError, match='status'):
+        lib.validate_usage_migration(_write_mutated(lambda d: d.__setitem__('status', 'auto-approved')))
+
+    # Unknown mapping action & typo key
+    with pytest.raises(ValueError, match='invalid action'):
+        lib.validate_usage_migration(_write_mutated(lambda d: d['mappings'][0].__setitem__('action', 'delete')))
+    with pytest.raises(ValueError, match='unrecognized field'):
+        lib.validate_usage_migration(_write_mutated(lambda d: d['mappings'][0].__setitem__('typo_field', 'x')))
+
+    # Non-null target on unassigned action
+    def _unassigned_with_target(d):
+        d['mappings'][0]['action'] = 'unassigned'
+    with pytest.raises(ValueError, match='set target to null'):
+        lib.validate_usage_migration(_write_mutated(_unassigned_with_target))
+
+    # Invalid calendar dates (non-existent day, bad month, wrong format)
+    for bad_date in ('2026-02-30', '2026-13-01', '2026-3-14', 'March 14, 2026'):
+        with pytest.raises(ValueError, match='YYYY-MM-DD|valid calendar date'):
+            lib.validate_usage_migration(
+                _write_mutated(lambda d, bd=bad_date: d['mappings'][0]['target'].__setitem__('project_date', bd))
+            )
+
+    # Invalid names (blank, control-char-only, control char, overlong) and corrupt metadata types.
+    with pytest.raises(ValueError, match='non-empty project_title'):
+        lib.validate_usage_migration(_write_mutated(lambda d: d['mappings'][0]['target'].__setitem__('project_title', '   ')))
+    with pytest.raises(ValueError, match='control characters'):
+        lib.validate_usage_migration(_write_mutated(lambda d: d['mappings'][0]['target'].__setitem__('project_title', '\n\t')))
+    with pytest.raises(ValueError, match='control characters'):
+        lib.validate_usage_migration(_write_mutated(lambda d: d['mappings'][0]['target'].__setitem__('series_title', 'Bad\nName')))
+    with pytest.raises(ValueError, match='at most 240'):
+        lib.validate_usage_migration(_write_mutated(lambda d: d['mappings'][0]['target'].__setitem__('project_title', 'A' * 241)))
+    with pytest.raises(ValueError, match='list of strings'):
+        lib.validate_usage_migration(_write_mutated(lambda d: d['mappings'][0].__setitem__('sample_event_ids', 'not-a-list')))
+    with pytest.raises(ValueError, match='non-negative integer'):
+        lib.validate_usage_migration(_write_mutated(lambda d: d['summary'].__setitem__('mapped_labels', True)))
+    with pytest.raises(ValueError, match='review_note.*must be text'):
+        lib.validate_usage_migration(_write_mutated(lambda d: d['mappings'][0].__setitem__('review_note', 123)))
+
+    # Directory obstructing the companion Markdown review path fails cleanly.
+    blocking_md_dir = lib.state / MIGRATIONS_DIRNAME / 'blocked-review.md'
+    blocking_md_dir.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(ValueError, match='ordinary regular file'):
+        lib.propose_usage_migration(out='blocked-plan.json')
+    blocking_md_dir.rmdir()
+
+    # Conflicting course + series dual parent
+    def _dual_parent(d):
+        d['mappings'][0]['target']['course_id'] = course['id']
+    with pytest.raises(ValueError, match='both a course and a series'):
+        lib.validate_usage_migration(_write_mutated(_dual_parent))
+
+    # Archived target project & unknown target project
+    def _archived_target(d):
+        d['mappings'][0]['target'] = {'parent_type': 'standalone', 'project_id': archived_project['id']}
+    with pytest.raises(ValueError, match='archived project'):
+        lib.validate_usage_migration(_write_mutated(_archived_target))
+
+    def _unknown_target(d):
+        d['mappings'][0]['target'] = {'parent_type': 'standalone', 'project_id': 'project_missing'}
+    with pytest.raises(ValueError, match='unknown project_id'):
+        lib.validate_usage_migration(_write_mutated(_unknown_target))
+
+    # Duplicate legacy_label entries
+    with pytest.raises(ValueError, match='Duplicate mapping entry'):
+        lib.validate_usage_migration(_write_mutated(lambda d: d['mappings'].append(dict(d['mappings'][0]))))
+
+    # Missing coverage (drop one label from plan)
+    with pytest.raises(ValueError, match='does not cover every legacy label'):
+        lib.validate_usage_migration(_write_mutated(lambda d: d['mappings'].pop()))
+
+    # Path traversal & escaping .library
+    for bad_path in ('../projects.json', '../../etc/passwd', str(tmp_path / 'outside.json')):
+        with pytest.raises(ValueError, match='traversal|inside'):
+            lib.validate_usage_migration(bad_path)
+    with pytest.raises(ValueError, match='traversal|inside'):
+        lib.propose_usage_migration(out='../escape.json')
+    with pytest.raises(ValueError, match='backup identifier'):
+        lib.rollback_usage_migration('../escape')
+
+    # Symlink rejection on plan file & rules file
+    outside = tmp_path / 'outside.json'
+    outside.write_text(json.dumps(base_plan), encoding='utf-8')
+    link_plan = lib.state / MIGRATIONS_DIRNAME / 'linked-plan.json'
+    link_plan.symlink_to(outside)
+    with pytest.raises(ValueError, match='symbolic link'):
+        lib.validate_usage_migration(link_plan)
+
+    rules_target = tmp_path / 'rules-real.json'
+    rules_target.write_text('{}', encoding='utf-8')
+    rules_link = tmp_path / 'rules-link.json'
+    rules_link.symlink_to(rules_target)
+    with pytest.raises(ValueError, match='symbolic link'):
+        lib.propose_usage_migration(rules_path=rules_link)
+
+    # Stale plan detection when a new unmigrated legacy event is added after propose.
+    _seed_events(lib, [{'id': 'v3', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'Late arrival'}])
+    with pytest.raises(ValueError, match='changed since this migration plan'):
+        lib.apply_usage_migration(plan_path, confirm=True)
+
+
+def test_symlinked_state_dir_tampered_backup_corrupt_usage_and_partial_write_recovery(tmp_path, monkeypatch):
+    # 1. Symlinked .library directory rejected.
+    outside = tmp_path / 'outside_state'
+    outside.mkdir()
+    root_link = tmp_path / 'linked_books'
+    root_link.mkdir()
+    (root_link / '.library').symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match='ordinary .library directory'):
+        Library(root_link).propose_usage_migration()
+
+    # 2. Corrupt JSON line in usage.jsonl fails explicitly instead of silently dropping records.
+    lib = Library(tmp_path / 'books')
+    lib.state.mkdir(parents=True)
+    (lib.state / USAGE_FILENAME).write_text('{"id":"ok","project":"alpha"}\n{broken\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='line 2 contains invalid JSON'):
+        lib.propose_usage_migration()
+
+    # 3. Non-text legacy label in usage.jsonl fails explicitly.
+    (lib.state / USAGE_FILENAME).write_text('{"id":"bad","project":["list"]}\n', encoding='utf-8')
+    with pytest.raises(ValueError, match="field 'project' must be text"):
+        lib.propose_usage_migration()
+
+    # 4. Partial write failure restores projects.json automatically.
+    (lib.state / USAGE_FILENAME).write_text('{"id":"g1","kind":"used","project":"harbor-journal:2026-03-14","evidence":"E1"}\n', encoding='utf-8')
+    proposal = lib.propose_usage_migration()
+    from book_library import usage_migration as um
+    real_atomic_bytes = um._atomic_bytes
+
+    def fail_on_usage(path: Path, data: bytes) -> None:
+        if path == lib.state / USAGE_FILENAME:
+            raise OSError('Simulated disk failure writing usage.jsonl')
+        real_atomic_bytes(path, data)
+
+    monkeypatch.setattr(um, '_atomic_bytes', fail_on_usage)
+    with pytest.raises(OSError, match='Simulated disk failure'):
+        lib.apply_usage_migration(proposal['plan_path'], confirm=True)
+    monkeypatch.setattr(um, '_atomic_bytes', real_atomic_bytes)
+    assert not (lib.state / PROJECTS_STORE_FILENAME).exists()
+    # A failed_reverted backup refuses rollback without --force.
+    failed_backups = sorted((lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME).iterdir())
+    assert len(failed_backups) == 1
+    with pytest.raises(ValueError, match='Pass --force'):
+        lib.rollback_usage_migration(failed_backups[0].name, force=False)
+
+    # 5. Tampered backup file fails SHA-256 verification before touching live state.
+    applied = lib.apply_usage_migration(proposal['plan_path'], confirm=True)
+    backup_usage = lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME / applied['backup_id'] / USAGE_FILENAME
+    backup_usage.write_text('tampered\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='SHA-256 integrity'):
+        lib.rollback_usage_migration(applied['backup_id'])
+
+
+def test_re_migrating_unassigned_events_with_include_unassigned(tmp_path):
+    lib = Library(tmp_path / 'books')
+    _seed_events(lib, [
+        {'id': 'u1', 'kind': 'inspected', 'evidence': 'Unlabeled first pass'},
+    ])
+    first_prop = lib.propose_usage_migration()
+    lib.apply_usage_migration(first_prop['plan_path'], confirm=True)
+    assert lib.usage_migration_status()['events']['explicitly_unassigned'] == 1
+    assert lib.usage_migration_status()['events']['unmigrated'] == 0
+
+    # Default second proposal skips already-unassigned events (0 targets).
+    noop_prop = lib.propose_usage_migration()
+    assert noop_prop['source_snapshot']['target_events'] == 0
+
+    # With include_unassigned=True, user can assign previously unassigned events to a Project.
+    revisit = lib.propose_usage_migration(include_unassigned=True)
+    assert revisit['source_snapshot']['target_events'] == 1
+    plan_path = Path(revisit['plan_path'])
+    data = json.loads(plan_path.read_text(encoding='utf-8'))
+    data['mappings'][0]['action'] = 'map'
+    data['mappings'][0]['target'] = {
+        'parent_type': 'standalone',
+        'course_id': None,
+        'series_id': None,
+        'series_title': None,
+        'project_id': None,
+        'project_title': 'Recovered Notes',
+        'project_date': None,
+    }
+    plan_path.write_text(json.dumps(data, indent=2), encoding='utf-8')
+    applied = lib.apply_usage_migration(plan_path, confirm=True)
+    assert applied['applied'] is True
+    assert lib.usage_migration_status()['events']['assigned'] == 1
+    assert lib.usage_migration_status()['events']['explicitly_unassigned'] == 0
+
+
+def test_cli_end_to_end_durability_and_usage_import_compatibility(tmp_path, monkeypatch, capsys):
+    root = tmp_path / 'books'
+    source = docx(root / 'Synthetic' / 'Source.docx', [('Heading1', 'Chapter 1'), 'Copper birds by the river.'])
+    lib = seed(root, [{'title': 'River Notes', 'author': 'J. Author', 'paths': [source]}])
+
+    # Import synthetic structured lesson records (creates absolute path legacy labels).
+    lessons = tmp_path / 'harbor-journal'
+    lesson = lessons / '2026-03-14-opening'
+    lesson.mkdir(parents=True)
+    (lesson / 'art-manifest.json').write_text(json.dumps({
+        'quotations': [{'id': 'q1', 'local_source_path': str(source), 'exact_text': 'Copper birds by the river.'}],
+        'recommended_quotation_ids': ['q1'],
+        'assets': [],
+    }), encoding='utf-8')
+    (lesson / 'status.json').write_text(json.dumps({'approved_quotation_ids': ['q1'], 'approved_art_ids': []}), encoding='utf-8')
+    imported = import_usage(lib, lessons)
+    assert imported['imported'] == 3
+
+    # CLI propose -> validate -> apply without confirm (error) -> apply with confirm -> status -> rebuild/compact -> rollback.
+    proposal = _cmd(root, 'usage', 'migrate-propose')
+    assert proposal['dry_run'] is True
+    assert proposal['source_snapshot']['target_events'] == 3
+
+    validated = _cmd(root, 'usage', 'migrate-validate', '--plan', proposal['migration_id'])
+    assert validated['valid'] is True
+
+    with pytest.raises(ValueError, match='explicit confirmation'):
+        _cmd(root, 'usage', 'migrate-apply', '--plan', proposal['migration_id'])
+
+    # Misplaced options fail cleanly instead of being silently ignored.
+    with pytest.raises(ValueError, match='Unsupported option'):
+        _cmd(root, 'usage', 'migrate-propose', '--confirm')
+    with pytest.raises(ValueError, match='Unsupported option'):
+        _cmd(root, 'usage', 'list', '--confirm')
+
+    applied = _cmd(
+        root, 'usage', 'migrate-apply',
+        '--plan', proposal['migration_id'],
+        '--confirm',
+        '--confirmed-by', 'CLI Tester',
+        '--note', 'Verified synthetic lessons',
+    )
+    assert applied['applied'] is True
+
+    # Re-importing the same lesson directory deduplicates against migrated events without losing project_id!
+    reimported = import_usage(lib, lessons)
+    assert reimported['imported'] == 0
+    all_usage = lib.usage(limit=50)
+    assert len(all_usage) == 3
+    assert all(e.get('project_id') for e in all_usage)
+    assert all(e['project_summary']['parent_title'] == 'Harbor Journal' for e in all_usage)
+    assert all(e['project_summary']['title'] == 'Harbor Journal — 2026-03-14' for e in all_usage)
+
+    # Full rebuild and storage compaction preserve migrated records, confirmation receipts, and backups.
+    lib.sync(rebuild=True, semantic=False)
+    storage(lib, compact=True)
+    status_after = _cmd(root, 'usage', 'migrate-status')
+    assert status_after['events']['assigned'] == 3
+    assert status_after['events']['unmigrated'] == 0
+    assert len(status_after['history']) == 1
+    assert len(status_after['backups']) == 1
+
+    # CLI `main()` JSON output & exit code check for rollback.
+    monkeypatch.setattr(sys, 'argv', ['library', '--root', str(root), 'usage', 'migrate-rollback', '--json'])
+    assert main() == 0
+    rolled = json.loads(capsys.readouterr().out)
+    assert rolled['rolled_back'] is True
+    assert lib.usage_migration_status()['events']['unmigrated'] == 3

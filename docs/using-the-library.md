@@ -193,6 +193,18 @@ A CLI example for an inspected work linked to a Project:
 ./bin/library usage list --project PROJECT_ID --json
 ```
 
+To map existing free-text project labels into **Series** and **Projects** (or mark them explicitly unassigned) without losing original labels, use the reviewable migration workflow:
+
+```sh
+./bin/library usage migrate-status --json
+./bin/library usage migrate-propose --json
+./bin/library usage migrate-validate --plan PLAN_PATH --json
+./bin/library usage migrate-apply --plan PLAN_PATH --confirm --json
+./bin/library usage migrate-rollback --json
+```
+
+`migrate-propose` is a dry run: it writes a private JSON plan and Markdown review summary inside `.library/usage-migrations/` without changing `usage.jsonl` or `projects.json`. Edit the plan as needed, validate it, and pass `--confirm` to `migrate-apply` only when you are ready. Applying automatically saves a verified pre-migration backup snapshot, preserves original legacy labels alongside the new `project_id` or explicit `unassigned` status, records the confirmation receipt in private state, and is idempotent if repeated with the same confirmed plan.
+
 Keep this history separate from book content and metadata. It is private research information, included in your library backup and excluded from public bug reports.
 
 ## Evaluate retrieval privately

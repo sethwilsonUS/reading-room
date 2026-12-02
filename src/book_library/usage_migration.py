@@ -1,0 +1,2568 @@
+"""Reviewable, reversible migration of legacy research-use labels into Series and Projects.
+
+Workflow:
+1. `propose_usage_migration` scans `usage.jsonl` (read-only on `usage.jsonl` and
+   `projects.json`), clusters drifted label shapes with generic, configurable rules,
+   and writes a private JSON plan plus a human-readable Markdown review summary
+   under `<library_root>/.library/usage-migrations/`.
+2. The researcher reviews and optionally edits the JSON plan file, and may run
+   `validate_usage_migration` to verify every field and coverage rule without
+   modifying any library state.
+3. `apply_usage_migration(..., confirm=True)` validates the reviewed plan strictly,
+   records an automatic verified backup snapshot of `usage.jsonl` and `projects.json`,
+   creates or reuses target Series and Projects, attaches verified `project_id` links
+   (or explicit `unassigned` status) while preserving all original legacy labels and
+   fields untouched, and records a durable confirmation receipt in `history.jsonl`.
+   Re-applying the same confirmed plan is a clean no-op.
+4. `rollback_usage_migration` verifies backup integrity and atomically restores the
+   pre-migration `usage.jsonl` and `projects.json` snapshots.
+"""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+import copy
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+from typing import Any
+
+from .projects import (
+    MAX_TITLE,
+    SCHEMA_VERSION as PROJECTS_SCHEMA_VERSION,
+    STORE_FILENAME as PROJECTS_STORE_FILENAME,
+    _ID_RE,
+    _clean_id,
+    _clean_line,
+    load_store,
+)
+from .storage import append_jsonl, atomic_json, now, uid, writer
+
+PLAN_SCHEMA_VERSION = 1
+BACKUP_SCHEMA_VERSION = 1
+MIGRATIONS_DIRNAME = 'usage-migrations'
+BACKUPS_DIRNAME = 'backups'
+HISTORY_FILENAME = 'history.jsonl'
+USAGE_FILENAME = 'usage.jsonl'
+
+MAX_PLAN_BYTES = 10 * 1024 * 1024
+MAX_RULES_BYTES = 512 * 1024
+MAX_REASON_CHARS = 1_000
+MAX_NOTE_CHARS = 2_000
+MAX_CONFIRMED_BY_CHARS = 240
+MAX_SAMPLE_IDS = 5
+
+VALID_PLAN_STATUSES = frozenset({'proposed', 'confirmed'})
+VALID_MAPPING_ACTIONS = frozenset({'map', 'unassigned'})
+VALID_PARENT_TYPES = frozenset({'series', 'course', 'standalone'})
+VALID_CONFIDENCES = frozenset({'high', 'proposed', 'needs_review'})
+
+ALLOWED_PLAN_KEYS = frozenset({
+    'schema_version',
+    'migration_id',
+    'created_at',
+    'status',
+    'source_snapshot',
+    'review_instructions',
+    'mappings',
+    'summary',
+    'review_markdown_path',
+})
+ALLOWED_SNAPSHOT_KEYS = frozenset({
+    'usage_events_total',
+    'already_assigned_events',
+    'already_unassigned_events',
+    'unmigrated_events',
+    'target_events',
+    'target_labels',
+    'include_unassigned',
+    'unmigrated_events_sha256',
+})
+ALLOWED_MAPPING_KEYS = frozenset({
+    'legacy_label',
+    'unlabeled',
+    'event_count',
+    'sample_event_ids',
+    'label_fields',
+    'alternate_labels',
+    'action',
+    'target',
+    'reason',
+    'confidence',
+    'match_rule',
+    'review_note',
+})
+ALLOWED_TARGET_KEYS = frozenset({
+    'parent_type',
+    'series_id',
+    'series_title',
+    'course_id',
+    'project_id',
+    'project_title',
+    'project_date',
+})
+ALLOWED_RULES_KEYS = frozenset({
+    'series_aliases',
+    'standalone_labels',
+    'unassigned_labels',
+    'ignore_path_segments',
+})
+
+GENERIC_ROOT_SEGMENTS = frozenset({
+    'users', 'home', 'tmp', 'temp', 'var', 'private', 'volumes', 'mnt', 'opt',
+    'etc', 'usr', 'dev', 'work', 'workspace', 'workspaces', 'documents',
+    'desktop', 'downloads', 'dropbox', 'icloud', 'onedrive', 'repos', 'repo',
+    'git', 'src', 'projects', 'code', '_work', 'output', 'build', 'dist',
+    'data', 'library', 'shared', 'public',
+})
+TRANSPARENT_SUBDIRS = frozenset({
+    'lessons', 'lesson', 'sessions', 'session', 'notes', 'note', 'drafts',
+    'draft', 'archive', 'archives', 'materials', 'episodes', 'issues',
+    'entries', 'posts', 'readings', 'weeks', 'units', 'modules',
+    'supplements', 'files', 'daily-inspiration',
+})
+MINOR_TITLE_WORDS = frozenset({
+    'a', 'an', 'and', 'as', 'at', 'by', 'for', 'from', 'in', 'of', 'on',
+    'or', 'the', 'to', 'with',
+})
+
+_ISO_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+_SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
+_WINDOWS_DRIVE_RE = re.compile(r'^[A-Za-z]:[\\/]')
+_URL_RE = re.compile(r'^[A-Za-z][A-Za-z0-9+.-]*://')
+_DATE_CANDIDATE_RE = re.compile(r'(?<!\d)((?:19|20)\d{2})([-_./])(\d{1,2})\2(\d{1,2})(?!\d)')
+_COMPACT_DATE_RE = re.compile(r'(?<!\d)((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)')
+_SLUG_SEP_RE = re.compile(r'[^a-z0-9]+')
+_FILE_EXT_RE = re.compile(r'\.(?:json|jsonl|md|txt|docx|epub|pdf|html|htm|csv|yaml|yml)$', re.IGNORECASE)
+
+
+# ---------------------------------------------------------------------------
+# Atomic I/O and path / symlink safety guards
+# ---------------------------------------------------------------------------
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _atomic_bytes(path: Path, data: bytes) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix='.' + path.name, dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, path)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
+def _atomic_text(path: Path, text: str) -> None:
+    _atomic_bytes(path, text.encode('utf-8'))
+
+
+def _is_non_bool_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _parse_iso_date(value: Any, label: str = 'Date') -> str:
+    if not isinstance(value, str) or not _ISO_DATE_RE.fullmatch(value):
+        raise ValueError(f'{label} must use YYYY-MM-DD format.')
+    try:
+        dt.date.fromisoformat(value)
+    except ValueError:
+        raise ValueError(f'{label} {value!r} is not a valid calendar date.') from None
+    return value
+
+
+def _parse_iso_timestamp(value: Any, label: str = 'Timestamp') -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f'{label} must be an ISO-8601 timestamp string.')
+    try:
+        dt.datetime.fromisoformat(value)
+    except ValueError:
+        raise ValueError(f'{label} {value!r} is not a valid ISO-8601 timestamp.') from None
+    return value
+
+
+def _check_no_symlinks_under(anchor: Path, rel: Path, label: str) -> Path:
+    current = anchor
+    for part in rel.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f'{label} cannot traverse or reference a symbolic link.')
+    return current
+
+
+def _check_state_dir(lib) -> None:
+    if lib.state.is_symlink() or (lib.state.exists() and not lib.state.is_dir()):
+        raise ValueError('Research-use migration requires an ordinary .library directory.')
+    for filename in (USAGE_FILENAME, PROJECTS_STORE_FILENAME):
+        path = lib.state / filename
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f'Private library file {filename!r} must be an ordinary regular file.')
+    mig_dir = lib.state / MIGRATIONS_DIRNAME
+    if mig_dir.is_symlink() or (mig_dir.exists() and not mig_dir.is_dir()):
+        raise ValueError(f'Private directory {MIGRATIONS_DIRNAME!r} must be an ordinary directory.')
+    backups_dir = mig_dir / BACKUPS_DIRNAME
+    if backups_dir.is_symlink() or (backups_dir.exists() and not backups_dir.is_dir()):
+        raise ValueError('Migration backups directory must be an ordinary directory.')
+    history_path = mig_dir / HISTORY_FILENAME
+    if history_path.is_symlink() or (history_path.exists() and not history_path.is_file()):
+        raise ValueError('Migration history log must be an ordinary regular file.')
+
+
+def _resolve_plan_path(lib, raw_plan: str | Path, *, for_write: bool = False, label: str = 'Migration plan path') -> Path:
+    """Resolve a migration plan path strictly inside `lib.state`, rejecting traversal and symlinks."""
+    _check_state_dir(lib)
+    if isinstance(raw_plan, Path):
+        raw_text = str(raw_plan)
+    elif isinstance(raw_plan, str):
+        raw_text = raw_plan
+    else:
+        raise ValueError(f'{label} must be a path or migration ID.')
+    if not raw_text.strip():
+        raise ValueError(f'{label} is required.')
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_text):
+        raise ValueError(f'{label} cannot contain control characters.')
+
+    candidate_input = Path(raw_text.strip())
+    if '..' in candidate_input.parts:
+        raise ValueError(f'{label} cannot contain parent-directory traversal (..).')
+
+    state_resolved = lib.state.resolve()
+    rel: Path
+    if candidate_input.is_absolute():
+        if candidate_input.is_relative_to(lib.state):
+            rel = candidate_input.relative_to(lib.state)
+        elif candidate_input.is_relative_to(state_resolved):
+            rel = candidate_input.relative_to(state_resolved)
+        else:
+            raise ValueError(f'{label} must stay inside the library private .library directory.')
+    else:
+        parts = candidate_input.parts
+        if len(parts) == 1:
+            name = parts[0]
+            if not name.endswith('.json'):
+                if not _ID_RE.fullmatch(name):
+                    raise ValueError(f'{label} must be a valid migration ID or .json filename.')
+                name = f'{name}-plan.json'
+            rel = Path(MIGRATIONS_DIRNAME) / name
+        elif parts[0] == '.library' and len(parts) >= 2:
+            rel = Path(*parts[1:])
+        elif parts[0] == MIGRATIONS_DIRNAME:
+            rel = candidate_input
+        else:
+            raise ValueError(
+                f'{label} must be a migration ID, a filename, or a path inside .library/{MIGRATIONS_DIRNAME}.'
+            )
+
+    if not rel.parts or rel.parts == ('.',):
+        raise ValueError(f'{label} must name a file inside .library.')
+    if for_write:
+        if rel.parts[0] != MIGRATIONS_DIRNAME:
+            raise ValueError(f'{label} must write inside .library/{MIGRATIONS_DIRNAME}.')
+        if rel.name == HISTORY_FILENAME or (len(rel.parts) >= 2 and rel.parts[1] == BACKUPS_DIRNAME):
+            raise ValueError(f'{label} cannot overwrite migration history or backup snapshots.')
+    if rel.suffix.lower() != '.json':
+        raise ValueError(f'{label} must refer to a .json file.')
+
+    target = _check_no_symlinks_under(lib.state, rel, label)
+    if target.exists():
+        if not target.is_file():
+            raise ValueError(f'{label} must refer to a regular file.')
+        if not target.resolve().is_relative_to(state_resolved):
+            raise ValueError(f'{label} must stay inside the library private .library directory.')
+    else:
+        parent_resolved = target.parent.resolve()
+        if not parent_resolved.is_relative_to(state_resolved):
+            raise ValueError(f'{label} must stay inside the library private .library directory.')
+    return target
+
+
+def _read_bounded_json_file(path: Path, *, max_bytes: int, label: str, reject_symlink: bool = True) -> tuple[bytes, Any]:
+    if reject_symlink and path.is_symlink():
+        raise ValueError(f'{label} cannot be a symbolic link.')
+    if not path.exists() or not path.is_file():
+        raise ValueError(f'{label} does not exist or is not a readable regular file.')
+    size = path.stat().st_size
+    if size > max_bytes:
+        raise ValueError(f'{label} must be at most {max_bytes:,} bytes.')
+    raw_bytes = path.read_bytes()
+    try:
+        text = raw_bytes.decode('utf-8')
+    except UnicodeDecodeError:
+        raise ValueError(f'{label} must be valid UTF-8 text.') from None
+    try:
+        parsed = json.loads(text)
+    except ValueError as exc:
+        raise ValueError(f'{label} contains invalid JSON: {exc.msg}.') from None
+    return raw_bytes, parsed
+
+
+def _load_rules_file(path: Path) -> dict[str, Any]:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in str(path)):
+        raise ValueError('Rules file path cannot contain control characters.')
+    if path.is_symlink():
+        raise ValueError('Rules file cannot be a symbolic link.')
+    _, parsed = _read_bounded_json_file(path, max_bytes=MAX_RULES_BYTES, label='Migration rules file')
+    return _validate_rules(parsed)
+
+
+def _validate_rules(raw: Any) -> dict[str, Any]:
+    if raw is None:
+        return {
+            'series_aliases': {},
+            'standalone_labels': set(),
+            'unassigned_labels': set(),
+            'ignore_path_segments': set(),
+        }
+    if not isinstance(raw, dict):
+        raise ValueError('Migration rules must be a JSON object.')
+    unknown = sorted(set(raw) - ALLOWED_RULES_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown migration rules field(s): {', '.join(unknown)}.")
+
+    aliases: dict[str, str] = {}
+    raw_aliases = raw.get('series_aliases', {})
+    if not isinstance(raw_aliases, dict):
+        raise ValueError("Migration rules 'series_aliases' must be a JSON object mapping stems to titles.")
+    for key, title in raw_aliases.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("Each key in 'series_aliases' must be a non-empty string.")
+        cleaned_title = _clean_line(title, 'Series alias title', maximum=MAX_TITLE, required=True)
+        slug = _slugify(key)
+        if not slug:
+            raise ValueError(f'Series alias key {key!r} must contain letters or digits.')
+        aliases[slug] = cleaned_title
+
+    def _string_set(field: str) -> set[str]:
+        items = raw.get(field, [])
+        if not isinstance(items, list):
+            raise ValueError(f"Migration rules {field!r} must be a JSON list of strings.")
+        out: set[str] = set()
+        for item in items:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(f'Every entry in {field!r} must be a non-empty string.')
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in item):
+                raise ValueError(f'Entries in {field!r} cannot contain control characters.')
+            out.add(item.strip().casefold())
+        return out
+
+    return {
+        'series_aliases': aliases,
+        'standalone_labels': _string_set('standalone_labels'),
+        'unassigned_labels': _string_set('unassigned_labels'),
+        'ignore_path_segments': _string_set('ignore_path_segments'),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Strict usage.jsonl reading and event classification
+# ---------------------------------------------------------------------------
+
+def _read_usage_events_strict(lib) -> tuple[list[dict[str, Any]], bytes | None]:
+    """Read `usage.jsonl` strictly without silently dropping corrupt lines."""
+    path = lib.state / USAGE_FILENAME
+    if not path.exists():
+        return [], None
+    raw_bytes = path.read_bytes()
+    try:
+        text = raw_bytes.decode('utf-8')
+    except UnicodeDecodeError:
+        raise ValueError('usage.jsonl must be valid UTF-8 before running migration.') from None
+    events: list[dict[str, Any]] = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError as exc:
+            raise ValueError(
+                f'usage.jsonl line {lineno} contains invalid JSON ({exc.msg}); repair before migrating.'
+            ) from None
+        if not isinstance(obj, dict):
+            raise ValueError(f'usage.jsonl line {lineno} must be a JSON object.')
+        if 'project_id' in obj and obj['project_id'] is not None:
+            if not isinstance(obj['project_id'], str) or not obj['project_id'].strip():
+                raise ValueError(f'usage.jsonl line {lineno} has an invalid project_id value.')
+        for field in ('project', 'destination'):
+            if field in obj and obj[field] is not None and not isinstance(obj[field], str):
+                raise ValueError(f'usage.jsonl line {lineno} field {field!r} must be text.')
+        if 'project_migration' in obj and obj['project_migration'] is not None:
+            mig = obj['project_migration']
+            if not isinstance(mig, dict):
+                raise ValueError(f'usage.jsonl line {lineno} field project_migration must be an object.')
+            status = mig.get('status')
+            if status is not None and status not in ('assigned', 'unassigned'):
+                raise ValueError(f'usage.jsonl line {lineno} has invalid project_migration status {status!r}.')
+        events.append(obj)
+    return events, raw_bytes
+
+
+def _extract_event_label(event: dict[str, Any]) -> tuple[str, str | None, str | None]:
+    """Return `(primary_label, primary_field, alternate_label)` matching `enrich_usage_event`."""
+    raw_project = event.get('project')
+    raw_dest = event.get('destination')
+    proj = raw_project.strip() if isinstance(raw_project, str) and raw_project.strip() else ''
+    dest = raw_dest.strip() if isinstance(raw_dest, str) and raw_dest.strip() else ''
+    if proj:
+        alt = dest if dest and dest != proj else None
+        return proj, 'project', alt
+    if dest:
+        return dest, 'destination', None
+    return '', None, None
+
+
+def _classify_event(event: dict[str, Any]) -> str:
+    project_id = event.get('project_id')
+    if isinstance(project_id, str) and project_id.strip():
+        return 'assigned'
+    mig = event.get('project_migration')
+    if isinstance(mig, dict) and mig.get('status') == 'unassigned':
+        return 'unassigned'
+    return 'unmigrated'
+
+
+def _target_events_fingerprint(events: list[dict[str, Any]], *, include_unassigned: bool) -> str:
+    """Stable digest over the exact multiset of events targeted by a migration plan."""
+    rows: list[list[Any]] = []
+    for index, event in enumerate(events):
+        state = _classify_event(event)
+        if state == 'unmigrated' or (include_unassigned and state == 'unassigned'):
+            label, field, _ = _extract_event_label(event)
+            rows.append([
+                event.get('id') if isinstance(event.get('id'), str) else f'idx:{index}',
+                state,
+                label,
+                field,
+                event.get('kind') if isinstance(event.get('kind'), str) else '',
+                event.get('created_at') if isinstance(event.get('created_at'), str) else '',
+                event.get('evidence') if isinstance(event.get('evidence'), str) else '',
+            ])
+    payload = json.dumps(rows, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    return _sha256_bytes(payload)
+
+
+# ---------------------------------------------------------------------------
+# Generic label parsing and two-pass clustering
+# ---------------------------------------------------------------------------
+
+def _slugify(value: str) -> str:
+    cleaned = _SLUG_SEP_RE.sub('-', value.casefold()).strip('-')
+    return cleaned
+
+
+def _sanitize_for_title(value: str) -> tuple[str, bool]:
+    """Remove control characters and clamp to MAX_TITLE, reporting whether modification occurred."""
+    had_issue = False
+    chars: list[str] = []
+    for ch in value:
+        code = ord(ch)
+        if code < 32 or code == 127:
+            had_issue = True
+            chars.append(' ')
+        else:
+            chars.append(ch)
+    collapsed = ' '.join(''.join(chars).split())
+    if len(collapsed) > MAX_TITLE:
+        had_issue = True
+        collapsed = collapsed[:MAX_TITLE].rstrip()
+    return collapsed, had_issue
+
+
+def _humanize_title(raw: str) -> str:
+    sanitized, _ = _sanitize_for_title(raw)
+    spaced = re.sub(r'[-_]+', ' ', sanitized)
+    words = [w for w in spaced.split() if w]
+    if not words:
+        return ''
+    out: list[str] = []
+    last = len(words) - 1
+    for i, word in enumerate(words):
+        if any(ch.isupper() for ch in word):
+            out.append(word)
+        elif 0 < i < last and word.lower() in MINOR_TITLE_WORDS:
+            out.append(word.lower())
+        else:
+            out.append(word[:1].upper() + word[1:])
+    joined = ' '.join(out)
+    if len(joined) > MAX_TITLE:
+        joined = joined[:MAX_TITLE].rstrip()
+    return joined
+
+
+def _extract_date_from_text(text: str) -> tuple[str | None, str, str, str | None]:
+    """Extract a valid calendar date as `(iso_date, before, after, invalid_candidate)`.
+
+    Returns `(None, text, '', invalid_token)` if a date-like token was invalid
+    (such as `2026-02-30`).
+    """
+    invalid_candidate: str | None = None
+    for match in _DATE_CANDIDATE_RE.finditer(text):
+        year, month, day = int(match.group(1)), int(match.group(3)), int(match.group(4))
+        try:
+            iso = dt.date(year, month, day).isoformat()
+        except ValueError:
+            if invalid_candidate is None:
+                invalid_candidate = match.group(0)
+            continue
+        before = text[:match.start()].strip(' -_./:')
+        after = text[match.end():].strip(' -_./:')
+        return iso, before, after, None
+    for match in _COMPACT_DATE_RE.finditer(text):
+        year, month, day = int(match.group(1)), int(match.group(2)), int(match.group(3))
+        try:
+            iso = dt.date(year, month, day).isoformat()
+        except ValueError:
+            if invalid_candidate is None:
+                invalid_candidate = match.group(0)
+            continue
+        before = text[:match.start()].strip(' -_./:')
+        after = text[match.end():].strip(' -_./:')
+        return iso, before, after, None
+    return None, text, '', invalid_candidate
+
+
+def _looks_like_path(label: str) -> bool:
+    if _URL_RE.match(label):
+        return False
+    if label.startswith(('/', '~/', './', '../')) or _WINDOWS_DRIVE_RE.match(label):
+        return True
+    if '/' in label or '\\' in label:
+        parts = [p for p in re.split(r'[\\/]+', label) if p]
+        return len(parts) >= 2
+    return False
+
+
+def _parse_path_label(label: str, *, extra_ignore: set[str]) -> dict[str, Any]:
+    normalized = label
+    if _WINDOWS_DRIVE_RE.match(normalized):
+        normalized = normalized[2:]
+    raw_parts = [p for p in re.split(r'[\\/]+', normalized) if p and p not in ('.', '~')]
+    # Strip OS home root + username (`/Users/<name>/...` or `/home/<name>/...`).
+    filtered_parts: list[str] = []
+    idx = 0
+    while idx < len(raw_parts):
+        seg = raw_parts[idx]
+        low = seg.casefold()
+        if idx == 0 and low in ('users', 'home'):
+            idx += 2
+            continue
+        if seg.startswith('.') and len(seg) > 1:
+            idx += 1
+            continue
+        filtered_parts.append(seg)
+        idx += 1
+
+    # Step up past trailing filename or transparent artifact leaf if present.
+    while len(filtered_parts) > 1 and (
+        _FILE_EXT_RE.search(filtered_parts[-1])
+        or filtered_parts[-1].casefold() in TRANSPARENT_SUBDIRS
+        or filtered_parts[-1].casefold() == '_work'
+    ):
+        filtered_parts.pop()
+
+    if not filtered_parts:
+        return {'shape': 'ambiguous', 'review_note': 'Filesystem path contained no recognizable project folder.'}
+
+    leaf = filtered_parts[-1]
+    ancestors = filtered_parts[:-1]
+    ignore = GENERIC_ROOT_SEGMENTS | extra_ignore
+
+    # Partition ancestors into specific folders vs transparent folders.
+    meaningful_ancestors = [a for a in ancestors if a.casefold() not in ignore]
+    specific_ancestors = [a for a in meaningful_ancestors if a.casefold() not in TRANSPARENT_SUBDIRS]
+
+    date_iso, before, after, invalid_date = _extract_date_from_text(leaf)
+
+    series_raw: str | None = None
+    used_transparent_parent = False
+    if specific_ancestors:
+        series_raw = specific_ancestors[-1]
+    elif meaningful_ancestors:
+        series_raw = meaningful_ancestors[-1]
+        used_transparent_parent = True
+
+    if date_iso:
+        # If leaf had a meaningful prefix before date and no specific ancestor, prefer leaf prefix.
+        if not specific_ancestors and before and before.casefold() not in ignore and before.casefold() not in TRANSPARENT_SUBDIRS:
+            series_raw = before
+            used_transparent_parent = False
+        review_note = ''
+        if used_transparent_parent and series_raw:
+            review_note = (
+                f'Path only contained a generic parent folder ({series_raw!r}); '
+                'confirm or rename the target Series.'
+            )
+        elif not series_raw:
+            review_note = 'Path contained a dated folder without a named parent series; confirm placement.'
+        return {
+            'shape': 'path_date',
+            'series_stem': _slugify(series_raw) if series_raw else None,
+            'series_raw': series_raw,
+            'date': date_iso,
+            'sub_raw': after or None,
+            'ancestor_slugs': [_slugify(a) for a in specific_ancestors if _slugify(a)],
+            'ancestor_raw_by_slug': {_slugify(a): a for a in specific_ancestors if _slugify(a)},
+            'needs_review': bool(review_note),
+            'review_note': review_note,
+        }
+
+    # Undated path: if we have a parent series folder and a leaf, treat as series + sub-project.
+    if series_raw:
+        review_note = ''
+        if invalid_date:
+            review_note = f'Label contains a date-like token {invalid_date!r} that is not a valid calendar date.'
+        elif used_transparent_parent:
+            review_note = (
+                f'Path only contained a generic parent folder ({series_raw!r}); '
+                'confirm or rename the target Series.'
+            )
+        return {
+            'shape': 'path_sub',
+            'series_stem': _slugify(series_raw),
+            'series_raw': series_raw,
+            'date': None,
+            'sub_raw': leaf,
+            'ancestor_slugs': [_slugify(a) for a in specific_ancestors if _slugify(a)],
+            'ancestor_raw_by_slug': {_slugify(a): a for a in specific_ancestors if _slugify(a)},
+            'needs_review': bool(review_note),
+            'review_note': review_note,
+        }
+
+    review_note = f'Label contains a date-like token {invalid_date!r} that is not a valid calendar date.' if invalid_date else ''
+    return {
+        'shape': 'path_leaf',
+        'series_stem': None,
+        'series_raw': None,
+        'date': None,
+        'sub_raw': leaf,
+        'needs_review': True,
+        'review_note': review_note or 'Path had no specific parent series directory; confirm target project.',
+    }
+
+
+def _parse_single_label(label: str, *, rules: dict[str, Any]) -> dict[str, Any]:
+    if not label:
+        return {
+            'shape': 'unlabeled',
+            'needs_review': True,
+            'review_note': 'Event had no legacy project or destination label.',
+        }
+
+    sanitized, had_sanitization = _sanitize_for_title(label)
+    if not sanitized or not _slugify(sanitized):
+        return {
+            'shape': 'unusable',
+            'needs_review': True,
+            'review_note': 'Label contains no usable letters or digits; assign a target project or leave unassigned.',
+        }
+
+    if _URL_RE.match(sanitized):
+        return {
+            'shape': 'ambiguous',
+            'raw_title': sanitized,
+            'needs_review': True,
+            'review_note': 'URL-shaped label requires manual review to assign a Series/Project or leave unassigned.',
+        }
+
+    if _looks_like_path(sanitized):
+        parsed = _parse_path_label(sanitized, extra_ignore=rules['ignore_path_segments'])
+        if had_sanitization:
+            parsed['needs_review'] = True
+            extra = 'Original label contained control characters or exceeded title length.'
+            parsed['review_note'] = f"{parsed.get('review_note', '')} {extra}".strip()
+        return parsed
+
+    # Colon-separated `prefix:rest`
+    if ':' in sanitized:
+        prefix, rest = sanitized.split(':', 1)
+        prefix = prefix.strip()
+        rest = rest.strip()
+        prefix_slug = _slugify(prefix)
+        if prefix_slug and rest:
+            date_iso, before, after, invalid_date = _extract_date_from_text(rest)
+            if date_iso:
+                note = ''
+                if had_sanitization:
+                    note = 'Original label contained control characters or exceeded title length.'
+                return {
+                    'shape': 'colon_date',
+                    'series_stem': prefix_slug,
+                    'series_raw': prefix,
+                    'date': date_iso,
+                    'sub_raw': ' '.join(p for p in (before, after) if p) or None,
+                    'needs_review': bool(note),
+                    'review_note': note,
+                }
+            note_parts = []
+            if invalid_date:
+                note_parts.append(f'Label contains a date-like token {invalid_date!r} that is not a valid calendar date.')
+            if had_sanitization:
+                note_parts.append('Original label contained control characters or exceeded title length.')
+            return {
+                'shape': 'colon_sub',
+                'series_stem': prefix_slug,
+                'series_raw': prefix,
+                'date': None,
+                'sub_raw': rest,
+                'needs_review': bool(note_parts),
+                'review_note': ' '.join(note_parts),
+            }
+
+    # Date-prefixed or date-suffixed without path or colon
+    date_iso, before, after, invalid_date = _extract_date_from_text(sanitized)
+    if date_iso:
+        before_slug = _slugify(before) if before else ''
+        after_slug = _slugify(after) if after else ''
+        if before_slug:
+            note = 'Original label contained control characters or exceeded title length.' if had_sanitization else ''
+            return {
+                'shape': 'dated_suffix',
+                'series_stem': before_slug,
+                'series_raw': before,
+                'date': date_iso,
+                'sub_raw': after or None,
+                'needs_review': bool(note),
+                'review_note': note,
+            }
+        if after_slug:
+            note = 'Original label contained control characters or exceeded title length.' if had_sanitization else ''
+            return {
+                'shape': 'dated_prefix',
+                'candidate_stem': after_slug,
+                'candidate_raw': after,
+                'date': date_iso,
+                'needs_review': bool(note),
+                'review_note': note,
+            }
+        return {
+            'shape': 'date_only',
+            'date': date_iso,
+            'needs_review': True,
+            'review_note': 'Label contains only a date without a series or project name.',
+        }
+
+    note_parts = []
+    if invalid_date:
+        note_parts.append(f'Label contains a date-like token {invalid_date!r} that is not a valid calendar date.')
+    if had_sanitization:
+        note_parts.append('Original label contained control characters or exceeded title length.')
+    return {
+        'shape': 'bare',
+        'raw_slug': _slugify(sanitized),
+        'raw_text': sanitized,
+        'needs_review': bool(note_parts),
+        'review_note': ' '.join(note_parts),
+    }
+
+
+def _choose_series_title(stem: str, surface_forms: list[str], *, rules: dict[str, Any], existing_series_by_slug: dict[str, dict[str, Any]]) -> str:
+    if stem in rules['series_aliases']:
+        return rules['series_aliases'][stem]
+    if stem in existing_series_by_slug:
+        return existing_series_by_slug[stem]['title']
+    # Prefer a surface form that carries intentional uppercase (e.g. "ARC" or "PaR" or "Harbor Journal").
+    cased = Counter(
+        _sanitize_for_title(form)[0]
+        for form in surface_forms
+        if form and any(ch.isupper() for ch in form)
+    )
+    if cased:
+        best = sorted(cased.items(), key=lambda item: (-item[1], item[0]))[0][0]
+        return _humanize_title(best)
+    return _humanize_title(stem)
+
+
+def _match_prefix_stem(raw_slug: str, established_stems: list[str]) -> tuple[str, str] | None:
+    """Match the longest established series stem on a hyphen boundary (`stem-rest`)."""
+    for stem in established_stems:
+        if len(stem) < 2:
+            continue
+        if raw_slug == stem:
+            return stem, ''
+        prefix = stem + '-'
+        if raw_slug.startswith(prefix) and len(raw_slug) > len(prefix):
+            return stem, raw_slug[len(prefix):]
+    return None
+
+
+def _build_proposed_mappings(
+    label_buckets: dict[str, dict[str, Any]],
+    store: dict[str, Any],
+    rules: dict[str, Any],
+) -> list[dict[str, Any]]:
+    # Lookup tables for existing active (and archived for notes) entities in projects.json.
+    active_series_by_slug: dict[str, dict[str, Any]] = {}
+    archived_series_by_slug: dict[str, dict[str, Any]] = {}
+    for item in store['series'].values():
+        slug = _slugify(item.get('title', ''))
+        if not slug:
+            continue
+        if item.get('archived'):
+            archived_series_by_slug.setdefault(slug, item)
+        else:
+            active_series_by_slug.setdefault(slug, item)
+
+    active_projects_by_key: dict[tuple[str, str | None, str], dict[str, Any]] = {}
+    active_standalone_by_slug: dict[str, dict[str, Any]] = {}
+    archived_projects_by_slug: dict[str, dict[str, Any]] = {}
+    for item in store['projects'].values():
+        slug = _slugify(item.get('title', ''))
+        if not slug:
+            continue
+        if item.get('archived'):
+            archived_projects_by_slug.setdefault(slug, item)
+            continue
+        if item.get('course_id'):
+            active_projects_by_key.setdefault(('course', item['course_id'], slug), item)
+        elif item.get('series_id'):
+            active_projects_by_key.setdefault(('series', item['series_id'], slug), item)
+        else:
+            active_projects_by_key.setdefault(('standalone', None, slug), item)
+            active_standalone_by_slug.setdefault(slug, item)
+
+    # Pass 1: parse each distinct label independently.
+    parsed_by_label: dict[str, dict[str, Any]] = {}
+    for label in sorted(label_buckets):
+        parsed_by_label[label] = _parse_single_label(label, rules=rules)
+
+    # Pass 2: discover established Series stems across the whole library.
+    alias_canonical_slug: dict[str, str] = {
+        alias_slug: _slugify(title) or alias_slug
+        for alias_slug, title in rules['series_aliases'].items()
+    }
+
+    def _canon_stem(stem: str | None) -> str | None:
+        if not stem:
+            return None
+        return alias_canonical_slug.get(stem, stem)
+
+    established: set[str] = set()
+    stem_surface_forms: dict[str, list[str]] = defaultdict(list)
+
+    # Existing active series and rule aliases are immediately known stems.
+    for slug in active_series_by_slug:
+        established.add(slug)
+    for alias_slug, canonical_title in rules['series_aliases'].items():
+        canon = _canon_stem(alias_slug)
+        if canon:
+            established.add(canon)
+            stem_surface_forms[canon].append(canonical_title)
+
+    # Count stem occurrences from structured shapes.
+    dated_stem_counts: Counter[str] = Counter()
+    bare_slugs: set[str] = set()
+    for label, info in parsed_by_label.items():
+        low_label = label.casefold()
+        if low_label in rules['unassigned_labels'] or low_label in rules['standalone_labels']:
+            continue
+        shape = info['shape']
+        if shape in ('colon_date', 'colon_sub', 'path_date', 'path_sub'):
+            stem = _canon_stem(info.get('series_stem'))
+            if stem:
+                established.add(stem)
+                if info.get('series_raw'):
+                    stem_surface_forms[stem].append(info['series_raw'])
+        elif shape == 'dated_suffix':
+            stem = _canon_stem(info.get('series_stem'))
+            if stem:
+                dated_stem_counts[stem] += 1
+                if info.get('series_raw'):
+                    stem_surface_forms[stem].append(info['series_raw'])
+        elif shape == 'dated_prefix':
+            stem = _canon_stem(info.get('candidate_stem'))
+            if stem:
+                dated_stem_counts[stem] += 1
+                if info.get('candidate_raw'):
+                    stem_surface_forms[stem].append(info['candidate_raw'])
+        elif shape == 'bare':
+            slug = _canon_stem(info.get('raw_slug'))
+            if slug:
+                bare_slugs.add(slug)
+                stem_surface_forms[slug].append(info['raw_text'])
+
+    # A stem appearing with dates 2+ times OR paired with a bare label of the same stem is a Series.
+    for stem, count in dated_stem_counts.items():
+        if count >= 2 or stem in bare_slugs:
+            established.add(stem)
+
+    # A bare label `S` (len >= 2) whose delimited children `S-...` also exist establishes Series `S`.
+    all_bare_raw_slugs = [
+        info['raw_slug']
+        for label, info in parsed_by_label.items()
+        if info['shape'] == 'bare'
+        and label.casefold() not in rules['unassigned_labels']
+        and label.casefold() not in rules['standalone_labels']
+    ]
+    for candidate in sorted(bare_slugs):
+        if len(candidate) < 2:
+            continue
+        if any(other.startswith(candidate + '-') for other in all_bare_raw_slugs if other != candidate):
+            established.add(candidate)
+
+    # For path shapes whose ancestors include a known non-path series stem, prefer the known stem!
+    for info in parsed_by_label.values():
+        if info['shape'] in ('path_date', 'path_sub') and info.get('ancestor_slugs'):
+            for anc_slug in reversed(info['ancestor_slugs']):
+                canon_anc = _canon_stem(anc_slug)
+                if canon_anc in established:
+                    info['series_stem'] = canon_anc
+                    info['series_raw'] = info['ancestor_raw_by_slug'].get(anc_slug, info.get('series_raw'))
+                    break
+
+    sorted_stems = sorted(established, key=lambda s: (-len(s), s))
+
+    def _series_target(stem: str) -> tuple[str | None, str]:
+        title = _choose_series_title(
+            stem,
+            stem_surface_forms.get(stem, []),
+            rules=rules,
+            existing_series_by_slug=active_series_by_slug,
+        )
+        existing = active_series_by_slug.get(stem) or active_series_by_slug.get(_slugify(title))
+        if existing is not None:
+            return existing['id'], existing['title']
+        return None, title
+
+    def _project_target(
+        *,
+        parent_type: str,
+        series_id: str | None,
+        series_title: str | None,
+        project_title: str,
+        project_date: str | None = None,
+    ) -> dict[str, Any]:
+        clean_title, _ = _sanitize_for_title(project_title)
+        proj_slug = _slugify(clean_title)
+        project_id: str | None = None
+        if parent_type == 'series' and series_id:
+            existing = active_projects_by_key.get(('series', series_id, proj_slug))
+            if existing is not None:
+                project_id = existing['id']
+                clean_title = existing['title']
+        elif parent_type == 'standalone':
+            existing = active_standalone_by_slug.get(proj_slug)
+            if existing is not None:
+                project_id = existing['id']
+                clean_title = existing['title']
+        return {
+            'parent_type': parent_type,
+            'series_id': series_id if parent_type == 'series' else None,
+            'series_title': series_title if parent_type == 'series' else None,
+            'course_id': None,
+            'project_id': project_id,
+            'project_title': clean_title,
+            'project_date': project_date,
+        }
+
+    # Build final mapping entries.
+    mappings: list[dict[str, Any]] = []
+    for label in sorted(label_buckets, key=lambda s: (s == '', s.casefold(), s)):
+        bucket = label_buckets[label]
+        info = parsed_by_label[label]
+        low_label = label.casefold()
+        notes: list[str] = []
+        if info.get('review_note'):
+            notes.append(info['review_note'])
+        if bucket['alternate_labels']:
+            alts = ', '.join(sorted(bucket['alternate_labels'])[:3])
+            notes.append(f'Some events also carried a distinct destination label: {alts}.')
+
+        action = 'map'
+        target: dict[str, Any] | None = None
+        reason = ''
+        confidence = 'proposed'
+        match_rule = info['shape']
+
+        if info['shape'] == 'unlabeled':
+            action = 'unassigned'
+            reason = 'Event had no legacy project or destination label.'
+            confidence = 'needs_review'
+        elif low_label in rules['unassigned_labels']:
+            action = 'unassigned'
+            reason = 'Matched migration rules unassigned_labels.'
+            confidence = 'high'
+            match_rule = 'rule_unassigned'
+        elif info['shape'] in ('unusable', 'ambiguous'):
+            action = 'unassigned'
+            reason = info.get('review_note') or 'Ambiguous label requires manual assignment.'
+            confidence = 'needs_review'
+        elif low_label in rules['standalone_labels']:
+            title = _humanize_title(label)
+            target = _project_target(parent_type='standalone', series_id=None, series_title=None, project_title=title)
+            confidence = 'high'
+            match_rule = 'rule_standalone'
+        elif info['shape'] in ('colon_date', 'path_date'):
+            stem = _canon_stem(info.get('series_stem'))
+            date_iso = info['date']
+            if stem:
+                series_id, series_title = _series_target(stem)
+                project_title = f'{series_title} — {date_iso}'
+                target = _project_target(
+                    parent_type='series',
+                    series_id=series_id,
+                    series_title=series_title,
+                    project_title=project_title,
+                    project_date=date_iso,
+                )
+                confidence = 'needs_review' if info.get('needs_review') else 'high'
+            else:
+                target = _project_target(
+                    parent_type='standalone',
+                    series_id=None,
+                    series_title=None,
+                    project_title=date_iso,
+                    project_date=date_iso,
+                )
+                confidence = 'needs_review'
+        elif info['shape'] in ('colon_sub', 'path_sub'):
+            stem = _canon_stem(info.get('series_stem'))
+            sub_title = _humanize_title(info['sub_raw'])
+            if stem and sub_title:
+                series_id, series_title = _series_target(stem)
+                project_title = f'{series_title} — {sub_title}'
+                target = _project_target(
+                    parent_type='series',
+                    series_id=series_id,
+                    series_title=series_title,
+                    project_title=project_title,
+                )
+                confidence = 'needs_review' if info.get('needs_review') else 'high'
+            else:
+                action = 'unassigned'
+                reason = 'Could not derive a clean sub-project title; assign manually or leave unassigned.'
+                confidence = 'needs_review'
+        elif info['shape'] == 'dated_suffix':
+            stem = _canon_stem(info.get('series_stem'))
+            date_iso = info['date']
+            matched_stem = stem if (stem and stem in established) else None
+            if matched_stem is None and stem:
+                prefix_hit = _match_prefix_stem(stem, sorted_stems)
+                if prefix_hit is not None:
+                    matched_stem = prefix_hit[0]
+            if matched_stem is not None:
+                series_id, series_title = _series_target(matched_stem)
+                project_title = f'{series_title} — {date_iso}'
+                target = _project_target(
+                    parent_type='series',
+                    series_id=series_id,
+                    series_title=series_title,
+                    project_title=project_title,
+                    project_date=date_iso,
+                )
+                confidence = 'needs_review' if info.get('needs_review') else 'high'
+            else:
+                base_title = _humanize_title(info.get('series_raw') or label)
+                project_title = f'{base_title} — {date_iso}'
+                target = _project_target(
+                    parent_type='standalone',
+                    series_id=None,
+                    series_title=None,
+                    project_title=project_title,
+                    project_date=date_iso,
+                )
+                confidence = 'needs_review' if info.get('needs_review') else 'proposed'
+        elif info['shape'] == 'dated_prefix':
+            stem = _canon_stem(info.get('candidate_stem'))
+            date_iso = info['date']
+            matched_stem = stem if (stem and stem in established) else None
+            if matched_stem is None and stem:
+                prefix_hit = _match_prefix_stem(stem, sorted_stems)
+                if prefix_hit is not None:
+                    matched_stem = prefix_hit[0]
+            if matched_stem is not None:
+                series_id, series_title = _series_target(matched_stem)
+                project_title = f'{series_title} — {date_iso}'
+                target = _project_target(
+                    parent_type='series',
+                    series_id=series_id,
+                    series_title=series_title,
+                    project_title=project_title,
+                    project_date=date_iso,
+                )
+                confidence = 'needs_review' if info.get('needs_review') else 'high'
+            else:
+                suffix_title = _humanize_title(info['candidate_raw'])
+                project_title = f'{date_iso} — {suffix_title}'
+                target = _project_target(
+                    parent_type='standalone',
+                    series_id=None,
+                    series_title=None,
+                    project_title=project_title,
+                    project_date=date_iso,
+                )
+                confidence = 'needs_review' if info.get('needs_review') else 'proposed'
+        elif info['shape'] == 'date_only':
+            date_iso = info['date']
+            target = _project_target(
+                parent_type='standalone',
+                series_id=None,
+                series_title=None,
+                project_title=date_iso,
+                project_date=date_iso,
+            )
+            confidence = 'needs_review'
+        elif info['shape'] == 'path_leaf':
+            leaf_title = _humanize_title(info['sub_raw'])
+            target = _project_target(
+                parent_type='standalone',
+                series_id=None,
+                series_title=None,
+                project_title=leaf_title,
+            )
+            confidence = 'needs_review'
+        elif info['shape'] == 'bare':
+            raw_slug = info['raw_slug']
+            canon_bare = _canon_stem(raw_slug) or raw_slug
+            matched = _match_prefix_stem(canon_bare, sorted_stems)
+            if matched is None and canon_bare != raw_slug:
+                matched = _match_prefix_stem(raw_slug, sorted_stems)
+            if matched is not None:
+                stem, remainder = matched
+                series_id, series_title = _series_target(stem)
+                if not remainder:
+                    project_title = f'{series_title} (general)'
+                    confidence = 'needs_review'
+                    match_rule = 'bare_series'
+                    notes.append(
+                        'Bare series label without a specific date or sub-project; review whether to keep '
+                        'as a general project in this series, merge into a dated project, or leave unassigned.'
+                    )
+                else:
+                    sub_title = _humanize_title(remainder)
+                    project_title = f'{series_title} — {sub_title}'
+                    confidence = 'needs_review' if info.get('needs_review') else 'proposed'
+                    match_rule = 'prefixed_series_variant'
+                target = _project_target(
+                    parent_type='series',
+                    series_id=series_id,
+                    series_title=series_title,
+                    project_title=project_title,
+                )
+            else:
+                standalone_title = _humanize_title(info['raw_text'])
+                target = _project_target(
+                    parent_type='standalone',
+                    series_id=None,
+                    series_title=None,
+                    project_title=standalone_title,
+                )
+                confidence = 'needs_review' if info.get('needs_review') else 'proposed'
+                match_rule = 'standalone'
+
+        # Note if a proposed new entity collides with an archived entity in projects.json.
+        if target is not None:
+            if target['parent_type'] == 'series' and target['series_id'] is None and target['series_title']:
+                archived_s = archived_series_by_slug.get(_slugify(target['series_title']))
+                if archived_s is not None:
+                    confidence = 'needs_review'
+                    notes.append(
+                        f"An archived Series with a matching title exists ({archived_s['id']}); "
+                        'restore it first to reuse it, or keep this entry to create a new active Series.'
+                    )
+            if target['project_id'] is None and target['project_title']:
+                archived_p = archived_projects_by_slug.get(_slugify(target['project_title']))
+                if archived_p is not None:
+                    confidence = 'needs_review'
+                    notes.append(
+                        f"An archived Project with a matching title exists ({archived_p['id']}); "
+                        'restore it first to reuse it, or keep this entry to create a new active Project.'
+                    )
+
+        mappings.append({
+            'legacy_label': label,
+            'unlabeled': label == '',
+            'event_count': bucket['count'],
+            'sample_event_ids': bucket['sample_ids'],
+            'label_fields': sorted(bucket['fields']),
+            'alternate_labels': sorted(bucket['alternate_labels']),
+            'action': action,
+            'target': target,
+            'reason': reason,
+            'confidence': confidence,
+            'match_rule': match_rule,
+            'review_note': ' '.join(notes).strip(),
+        })
+    return mappings
+
+
+def _summarize_mappings(mappings: list[dict[str, Any]]) -> dict[str, int]:
+    new_series: set[str] = set()
+    existing_series: set[str] = set()
+    new_projects: set[tuple[str, str, str]] = set()
+    existing_projects: set[str] = set()
+    mapped_labels = 0
+    mapped_events = 0
+    unassigned_labels = 0
+    unassigned_events = 0
+    needs_review_labels = 0
+
+    for entry in mappings:
+        count = entry.get('event_count', 0)
+        if entry.get('confidence') == 'needs_review':
+            needs_review_labels += 1
+        if entry['action'] == 'unassigned':
+            unassigned_labels += 1
+            unassigned_events += count
+            continue
+        mapped_labels += 1
+        mapped_events += count
+        target = entry['target']
+        parent_type = target.get('parent_type') or 'standalone'
+        if parent_type == 'series':
+            if target.get('series_id'):
+                existing_series.add(target['series_id'])
+                parent_key = target['series_id']
+            else:
+                s_title = (target.get('series_title') or '').strip()
+                new_series.add(s_title.casefold())
+                parent_key = 'new:' + s_title.casefold()
+        elif parent_type == 'course':
+            parent_key = target.get('course_id') or ''
+        else:
+            parent_key = ''
+        if target.get('project_id'):
+            existing_projects.add(target['project_id'])
+        else:
+            p_title = (target.get('project_title') or '').strip()
+            new_projects.add((parent_type, parent_key, p_title.casefold()))
+
+    return {
+        'mapped_labels': mapped_labels,
+        'mapped_events': mapped_events,
+        'unassigned_labels': unassigned_labels,
+        'unassigned_events': unassigned_events,
+        'needs_review_labels': needs_review_labels,
+        'proposed_new_series': len(new_series),
+        'reused_existing_series': len(existing_series),
+        'proposed_new_projects': len(new_projects),
+        'reused_existing_projects': len(existing_projects),
+    }
+
+
+def _render_review_markdown(plan: dict[str, Any], plan_rel_path: str) -> str:
+    snap = plan['source_snapshot']
+    summary = plan['summary']
+    lines = [
+        f"# Research-use label migration review (`{plan['migration_id']}`)",
+        '',
+        f"- Generated: `{plan['created_at']}`",
+        f"- Editable plan file: `{plan_rel_path}`",
+        '- Status: **Dry-run proposal only** — no Series, Projects, or research-use events were modified.',
+        '',
+        '## Summary',
+        '',
+        '| Metric | Count |',
+        '| --- | ---: |',
+        f"| Total research-use events | {snap['usage_events_total']} |",
+        f"| Already assigned to a Project | {snap['already_assigned_events']} |",
+        f"| Already explicitly unassigned | {snap['already_unassigned_events']} |",
+        f"| Events targeted in this plan | {snap['target_events']} |",
+        f"| Distinct legacy labels targeted | {snap['target_labels']} |",
+        f"| Labels mapped to a Project | {summary['mapped_labels']} ({summary['mapped_events']} events) |",
+        f"| Labels marked unassigned | {summary['unassigned_labels']} ({summary['unassigned_events']} events) |",
+        f"| Proposed new Series | {summary['proposed_new_series']} |",
+        f"| Reused existing Series | {summary['reused_existing_series']} |",
+        f"| Proposed new Projects | {summary['proposed_new_projects']} |",
+        f"| Reused existing Projects | {summary['reused_existing_projects']} |",
+        f"| Entries flagged for review | {summary['needs_review_labels']} |",
+        '',
+    ]
+
+    needs_review = [m for m in plan['mappings'] if m.get('confidence') == 'needs_review']
+    if needs_review:
+        lines.extend(['## Entries flagged for review', ''])
+        for entry in needs_review:
+            label_display = '(unlabeled)' if entry['unlabeled'] else f"`{entry['legacy_label']}`"
+            if entry['action'] == 'unassigned':
+                dest = f"unassigned ({entry.get('reason') or 'no reason given'})"
+            else:
+                t = entry['target']
+                if t['parent_type'] == 'series':
+                    dest = f"Series *{t['series_title']}* -> Project *{t['project_title']}*"
+                elif t['parent_type'] == 'course':
+                    dest = f"Course `{t['course_id']}` -> Project *{t['project_title']}*"
+                else:
+                    dest = f"Standalone Project *{t['project_title']}*"
+            note = f" — {entry['review_note']}" if entry.get('review_note') else ''
+            lines.append(f"- {label_display} ({entry['event_count']} events) -> {dest}{note}")
+        lines.append('')
+
+    # Group mapped entries by Series -> Project, Course -> Project, Standalone -> Project.
+    series_groups: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+    standalone_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    unassigned_entries: list[dict[str, Any]] = []
+
+    for entry in plan['mappings']:
+        if entry['action'] == 'unassigned':
+            unassigned_entries.append(entry)
+            continue
+        t = entry['target']
+        if t['parent_type'] == 'series':
+            series_key = t['series_title'] or t['series_id'] or '(series)'
+            proj_key = t['project_title'] or t['project_id'] or '(project)'
+            series_groups[series_key][proj_key].append(entry)
+        else:
+            proj_key = t['project_title'] or t['project_id'] or '(project)'
+            standalone_groups[proj_key].append(entry)
+
+    if series_groups:
+        lines.extend(['## Proposed Series and Projects', ''])
+        for series_name in sorted(series_groups, key=str.casefold):
+            lines.append(f'### Series: {series_name}')
+            lines.append('')
+            for proj_name in sorted(series_groups[series_name], key=str.casefold):
+                group = series_groups[series_name][proj_name]
+                total = sum(item['event_count'] for item in group)
+                labels_joined = ', '.join(f"`{item['legacy_label']}` ({item['event_count']})" for item in group)
+                lines.append(f'- **{proj_name}** ({total} events): {labels_joined}')
+            lines.append('')
+
+    if standalone_groups:
+        lines.extend(['## Proposed standalone Projects', ''])
+        for proj_name in sorted(standalone_groups, key=str.casefold):
+            group = standalone_groups[proj_name]
+            total = sum(item['event_count'] for item in group)
+            labels_joined = ', '.join(f"`{item['legacy_label']}` ({item['event_count']})" for item in group)
+            lines.append(f'- **{proj_name}** ({total} events): {labels_joined}')
+        lines.append('')
+
+    if unassigned_entries:
+        lines.extend(['## Explicitly unassigned', ''])
+        for entry in unassigned_entries:
+            label_display = '(unlabeled)' if entry['unlabeled'] else f"`{entry['legacy_label']}`"
+            reason = entry.get('reason') or 'Explicitly left unassigned.'
+            lines.append(f"- {label_display} ({entry['event_count']} events): {reason}")
+        lines.append('')
+
+    lines.extend([
+        '## Next steps',
+        '',
+        '1. Review and optionally edit the JSON plan file.',
+        f'2. Validate your edits without mutating the library: `library usage migrate-validate --plan {plan_rel_path} --json`',
+        f'3. Apply after explicit confirmation: `library usage migrate-apply --plan {plan_rel_path} --confirm --json`',
+        '4. To restore pre-migration state at any time: `library usage migrate-rollback --json`',
+        '',
+    ])
+    return '\n'.join(lines)
+
+
+# ---------------------------------------------------------------------------
+# History & backup helpers
+# ---------------------------------------------------------------------------
+
+def _read_history_strict(lib) -> list[dict[str, Any]]:
+    path = lib.state / MIGRATIONS_DIRNAME / HISTORY_FILENAME
+    if not path.exists():
+        return []
+    raw_bytes = path.read_bytes()
+    try:
+        text = raw_bytes.decode('utf-8')
+    except UnicodeDecodeError:
+        raise ValueError('Migration history log contains invalid UTF-8.') from None
+    records: list[dict[str, Any]] = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError as exc:
+            raise ValueError(f'Migration history line {lineno} contains invalid JSON ({exc.msg}).') from None
+        if not isinstance(item, dict):
+            raise ValueError(f'Migration history line {lineno} must be a JSON object.')
+        records.append(item)
+    return records
+
+
+def _latest_active_apply_for_plan(history: list[dict[str, Any]], plan_sha256: str) -> dict[str, Any] | None:
+    """Return the latest apply receipt for `plan_sha256` if it has not been rolled back."""
+    active: dict[str, Any] | None = None
+    rolled_back_backups: set[str] = set()
+    for entry in reversed(history):
+        action = entry.get('action')
+        if action == 'rollback' and isinstance(entry.get('backup_id'), str):
+            rolled_back_backups.add(entry['backup_id'])
+        elif action == 'apply' and entry.get('plan_sha256') == plan_sha256:
+            backup_id = entry.get('backup_id')
+            if isinstance(backup_id, str) and backup_id in rolled_back_backups:
+                return None
+            active = entry
+            break
+    return active
+
+
+def _file_digest_info(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {'existed': False, 'sha256': None, 'size': 0}
+    data = path.read_bytes()
+    return {'existed': True, 'sha256': _sha256_bytes(data), 'size': len(data)}
+
+
+# ---------------------------------------------------------------------------
+# Strict plan validator
+# ---------------------------------------------------------------------------
+
+def _validate_plan_document(
+    plan: Any,
+    *,
+    store: dict[str, Any],
+    events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Validate a reviewed (and optionally hand-edited) migration plan strictly."""
+    if not isinstance(plan, dict):
+        raise ValueError('Migration plan must be a JSON object.')
+
+    unknown_top = sorted(set(plan) - ALLOWED_PLAN_KEYS)
+    if unknown_top:
+        raise ValueError(f"Migration plan contains unrecognized field(s): {', '.join(unknown_top)}.")
+
+    schema_version = plan.get('schema_version')
+    if not _is_non_bool_int(schema_version) or schema_version != PLAN_SCHEMA_VERSION:
+        raise ValueError(f'Migration plan schema_version must be integer {PLAN_SCHEMA_VERSION}.')
+
+    migration_id = _clean_id(plan.get('migration_id'), 'migration')
+    created_at = _parse_iso_timestamp(plan.get('created_at'), 'Migration plan created_at')
+
+    status = plan.get('status')
+    if not isinstance(status, str) or status not in VALID_PLAN_STATUSES:
+        raise ValueError(
+            f"Migration plan status must be one of {sorted(VALID_PLAN_STATUSES)!r}; got {status!r}."
+        )
+
+    snapshot = plan.get('source_snapshot')
+    if not isinstance(snapshot, dict):
+        raise ValueError('Migration plan source_snapshot must be a JSON object.')
+    unknown_snap = sorted(set(snapshot) - ALLOWED_SNAPSHOT_KEYS)
+    if unknown_snap:
+        raise ValueError(f"Migration plan source_snapshot has unrecognized field(s): {', '.join(unknown_snap)}.")
+    for int_field in (
+        'usage_events_total',
+        'already_assigned_events',
+        'already_unassigned_events',
+        'unmigrated_events',
+        'target_events',
+        'target_labels',
+    ):
+        val = snapshot.get(int_field)
+        if not _is_non_bool_int(val) or val < 0:
+            raise ValueError(f'Migration plan source_snapshot.{int_field} must be a non-negative integer.')
+    include_unassigned = snapshot.get('include_unassigned')
+    if not isinstance(include_unassigned, bool):
+        raise ValueError('Migration plan source_snapshot.include_unassigned must be a boolean.')
+    expected_fp = snapshot.get('unmigrated_events_sha256')
+    if not isinstance(expected_fp, str) or not _SHA256_RE.fullmatch(expected_fp):
+        raise ValueError('Migration plan source_snapshot.unmigrated_events_sha256 must be a valid SHA-256 hex digest.')
+
+    if 'review_instructions' in plan and plan['review_instructions'] is not None:
+        if not isinstance(plan['review_instructions'], str):
+            raise ValueError('Migration plan review_instructions must be text.')
+    if 'review_markdown_path' in plan and plan['review_markdown_path'] is not None:
+        if not isinstance(plan['review_markdown_path'], str):
+            raise ValueError('Migration plan review_markdown_path must be text.')
+    if 'summary' in plan and plan['summary'] is not None:
+        if not isinstance(plan['summary'], dict):
+            raise ValueError('Migration plan summary must be a JSON object.')
+        for sum_key, sum_val in plan['summary'].items():
+            if not isinstance(sum_key, str) or not _is_non_bool_int(sum_val) or sum_val < 0:
+                raise ValueError(f'Migration plan summary.{sum_key!r} must be a non-negative integer.')
+
+    raw_mappings = plan.get('mappings')
+    if not isinstance(raw_mappings, list):
+        raise ValueError('Migration plan mappings must be a JSON list.')
+
+    validated_mappings: dict[str, dict[str, Any]] = {}
+    new_series_casing: dict[str, str] = {}
+    new_project_casing: dict[tuple[str, str, str], str] = {}
+
+    for idx, entry in enumerate(raw_mappings):
+        if not isinstance(entry, dict):
+            raise ValueError(f'Mapping entry #{idx + 1} must be a JSON object.')
+        unknown_entry = sorted(set(entry) - ALLOWED_MAPPING_KEYS)
+        if unknown_entry:
+            raise ValueError(
+                f"Mapping entry #{idx + 1} contains unrecognized field(s): {', '.join(unknown_entry)}."
+            )
+
+        legacy_label = entry.get('legacy_label')
+        if not isinstance(legacy_label, str):
+            raise ValueError(f'Mapping entry #{idx + 1} field legacy_label must be text.')
+        unlabeled = entry.get('unlabeled', legacy_label == '')
+        if not isinstance(unlabeled, bool):
+            raise ValueError(f'Mapping entry #{idx + 1} field unlabeled must be a boolean.')
+        if unlabeled and legacy_label != '':
+            raise ValueError(f'Mapping entry #{idx + 1} marks unlabeled=true but has a non-empty legacy_label.')
+        if not unlabeled and not legacy_label.strip():
+            raise ValueError(f'Mapping entry #{idx + 1} has an empty legacy_label without unlabeled=true.')
+        normalized_label = '' if unlabeled else legacy_label.strip()
+        if normalized_label in validated_mappings:
+            raise ValueError(f'Duplicate mapping entry for legacy label {normalized_label!r}.')
+
+        if 'event_count' in entry:
+            if not _is_non_bool_int(entry['event_count']) or entry['event_count'] < 0:
+                raise ValueError(f'Mapping entry for {normalized_label!r} event_count must be a non-negative integer.')
+        for list_field in ('sample_event_ids', 'label_fields', 'alternate_labels'):
+            if list_field in entry and entry[list_field] is not None:
+                if not isinstance(entry[list_field], list) or not all(isinstance(v, str) for v in entry[list_field]):
+                    raise ValueError(f'Mapping entry for {normalized_label!r} field {list_field!r} must be a list of strings.')
+        for opt_text_field in ('match_rule', 'review_note'):
+            if opt_text_field in entry and entry[opt_text_field] is not None:
+                if not isinstance(entry[opt_text_field], str):
+                    raise ValueError(f'Mapping entry for {normalized_label!r} field {opt_text_field!r} must be text.')
+        if 'confidence' in entry:
+            if not isinstance(entry['confidence'], str) or entry['confidence'] not in VALID_CONFIDENCES:
+                raise ValueError(
+                    f"Mapping entry for {normalized_label!r} has invalid confidence {entry['confidence']!r}."
+                )
+        if 'reason' in entry and entry['reason'] is not None:
+            reason = _clean_line(entry['reason'], f'Mapping reason for {normalized_label!r}', maximum=MAX_REASON_CHARS)
+        else:
+            reason = ''
+
+        action = entry.get('action')
+        if not isinstance(action, str) or action not in VALID_MAPPING_ACTIONS:
+            raise ValueError(
+                f"Mapping entry for {normalized_label!r} has invalid action {action!r}; "
+                f"must be 'map' or 'unassigned'."
+            )
+
+        raw_target = entry.get('target')
+        if action == 'unassigned':
+            if raw_target is not None:
+                raise ValueError(
+                    f"Mapping for {normalized_label!r} has action 'unassigned'; set target to null."
+                )
+            validated_mappings[normalized_label] = {
+                'legacy_label': normalized_label,
+                'unlabeled': unlabeled,
+                'action': 'unassigned',
+                'target': None,
+                'reason': reason or 'Explicitly left unassigned during migration review.',
+            }
+            continue
+
+        # action == 'map'
+        if not isinstance(raw_target, dict):
+            raise ValueError(f"Mapping for {normalized_label!r} with action 'map' requires a target object.")
+        unknown_target = sorted(set(raw_target) - ALLOWED_TARGET_KEYS)
+        if unknown_target:
+            raise ValueError(
+                f"Mapping target for {normalized_label!r} has unrecognized field(s): {', '.join(unknown_target)}."
+            )
+
+        raw_parent_type = raw_target.get('parent_type')
+        if raw_parent_type is None:
+            parent_type: str | None = None
+        elif isinstance(raw_parent_type, str) and raw_parent_type in VALID_PARENT_TYPES:
+            parent_type = raw_parent_type
+        else:
+            raise ValueError(
+                f"Mapping target for {normalized_label!r} has invalid parent_type {raw_parent_type!r}; "
+                f"must be 'series', 'course', 'standalone', or null."
+            )
+
+        def _opt_str(field: str) -> str | None:
+            val = raw_target.get(field)
+            if val is None:
+                return None
+            if not isinstance(val, str):
+                raise ValueError(f'Mapping target for {normalized_label!r} field {field!r} must be text or null.')
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in val):
+                raise ValueError(
+                    f'Mapping target for {normalized_label!r} field {field!r} cannot contain control characters.'
+                )
+            stripped = val.strip()
+            return stripped if stripped else None
+
+        series_id = _opt_str('series_id')
+        series_title = _opt_str('series_title')
+        course_id = _opt_str('course_id')
+        project_id = _opt_str('project_id')
+        project_title = _opt_str('project_title')
+        project_date = _opt_str('project_date')
+
+        if project_date is not None:
+            project_date = _parse_iso_date(project_date, f'project_date for {normalized_label!r}')
+
+        if course_id and (series_id or series_title):
+            raise ValueError(
+                f'Mapping target for {normalized_label!r} cannot specify both a course and a series.'
+            )
+
+        if series_id is not None:
+            series_id = _clean_id(series_id, f'series for {normalized_label!r}')
+        if course_id is not None:
+            course_id = _clean_id(course_id, f'course for {normalized_label!r}')
+        if project_id is not None:
+            project_id = _clean_id(project_id, f'project for {normalized_label!r}')
+        if series_title is not None:
+            series_title = _clean_line(
+                raw_target['series_title'],
+                f'Series title for {normalized_label!r}',
+                maximum=MAX_TITLE,
+                required=True,
+            )
+        if project_title is not None:
+            project_title = _clean_line(
+                raw_target['project_title'],
+                f'Project title for {normalized_label!r}',
+                maximum=MAX_TITLE,
+                required=True,
+            )
+
+        # Resolve and validate against existing store records.
+        resolved_parent_type: str
+        resolved_course_id: str | None = None
+        resolved_series_id: str | None = None
+        resolved_series_title: str | None = None
+        resolved_project_id: str | None = None
+        resolved_project_title: str | None = None
+
+        if project_id is not None:
+            existing_proj = store['projects'].get(project_id)
+            if existing_proj is None:
+                raise ValueError(
+                    f'Mapping target for {normalized_label!r} references unknown project_id {project_id!r}.'
+                )
+            if existing_proj.get('archived'):
+                raise ValueError(
+                    f'Mapping target for {normalized_label!r} references archived project {project_id!r}; '
+                    'restore it first or choose an active project.'
+                )
+            if project_title is not None and project_title != existing_proj['title']:
+                raise ValueError(
+                    f"Mapping target for {normalized_label!r} sets project_id {project_id!r} "
+                    f"with mismatched project_title {project_title!r} (existing title is {existing_proj['title']!r}). "
+                    'Set project_id to null to create a new project, or rename the project separately.'
+                )
+            resolved_project_id = project_id
+            resolved_project_title = existing_proj['title']
+            existing_parent_type = (
+                'course' if existing_proj.get('course_id')
+                else 'series' if existing_proj.get('series_id')
+                else 'standalone'
+            )
+            if parent_type is not None and parent_type != existing_parent_type:
+                raise ValueError(
+                    f'Mapping target for {normalized_label!r} specifies parent_type {parent_type!r}, '
+                    f'but existing project {project_id!r} has parent_type {existing_parent_type!r}.'
+                )
+            if course_id is not None and course_id != existing_proj.get('course_id'):
+                raise ValueError(
+                    f'Mapping target for {normalized_label!r} course_id does not match existing project {project_id!r}.'
+                )
+            if series_id is not None and series_id != existing_proj.get('series_id'):
+                raise ValueError(
+                    f'Mapping target for {normalized_label!r} series_id does not match existing project {project_id!r}.'
+                )
+            if series_title is not None:
+                if existing_parent_type != 'series':
+                    raise ValueError(
+                        f'Mapping target for {normalized_label!r} sets series_title on non-series project {project_id!r}.'
+                    )
+                existing_s = store['series'].get(existing_proj['series_id'])
+                if existing_s and series_title != existing_s['title']:
+                    raise ValueError(
+                        f'Mapping target for {normalized_label!r} sets series_title {series_title!r}, '
+                        f"which conflicts with project {project_id!r}'s series {existing_s['title']!r}."
+                    )
+            resolved_parent_type = existing_parent_type
+            resolved_course_id = existing_proj.get('course_id')
+            resolved_series_id = existing_proj.get('series_id')
+            if resolved_series_id and resolved_series_id in store['series']:
+                resolved_series_title = store['series'][resolved_series_id]['title']
+        else:
+            if project_title is None:
+                raise ValueError(
+                    f'Mapping target for {normalized_label!r} must specify project_id or a non-empty project_title.'
+                )
+            resolved_project_title = project_title
+            if parent_type is None:
+                if course_id:
+                    resolved_parent_type = 'course'
+                elif series_id or series_title:
+                    resolved_parent_type = 'series'
+                else:
+                    resolved_parent_type = 'standalone'
+            else:
+                resolved_parent_type = parent_type
+
+            if resolved_parent_type == 'course':
+                if series_id or series_title:
+                    raise ValueError(
+                        f'Mapping target for {normalized_label!r} has parent_type course and cannot set series fields.'
+                    )
+                if not course_id:
+                    raise ValueError(
+                        f'Mapping target for {normalized_label!r} with parent_type course requires an existing course_id.'
+                    )
+                existing_course = store['courses'].get(course_id)
+                if existing_course is None:
+                    raise ValueError(
+                        f'Mapping target for {normalized_label!r} references unknown course_id {course_id!r}.'
+                    )
+                if existing_course.get('archived'):
+                    raise ValueError(
+                        f'Mapping target for {normalized_label!r} references archived course {course_id!r}; '
+                        'restore the course first.'
+                    )
+                resolved_course_id = course_id
+            elif resolved_parent_type == 'series':
+                if course_id:
+                    raise ValueError(
+                        f'Mapping target for {normalized_label!r} has parent_type series and cannot set course_id.'
+                    )
+                if series_id is not None:
+                    existing_series = store['series'].get(series_id)
+                    if existing_series is None:
+                        raise ValueError(
+                            f'Mapping target for {normalized_label!r} references unknown series_id {series_id!r}.'
+                        )
+                    if existing_series.get('archived'):
+                        raise ValueError(
+                            f'Mapping target for {normalized_label!r} references archived series {series_id!r}; '
+                            'restore the series first.'
+                        )
+                    if series_title is not None and series_title != existing_series['title']:
+                        raise ValueError(
+                            f"Mapping target for {normalized_label!r} sets series_id {series_id!r} "
+                            f"with mismatched series_title {series_title!r} (existing title is {existing_series['title']!r}). "
+                            'Set series_id to null to create a new series, or rename the series separately.'
+                        )
+                    resolved_series_id = series_id
+                    resolved_series_title = existing_series['title']
+                else:
+                    if not series_title:
+                        raise ValueError(
+                            f'Mapping target for {normalized_label!r} with parent_type series requires series_id or series_title.'
+                        )
+                    key = series_title.casefold()
+                    prev = new_series_casing.get(key)
+                    if prev is not None and prev != series_title:
+                        raise ValueError(
+                            f'Conflicting capitalization for new series title: {prev!r} vs {series_title!r}.'
+                        )
+                    new_series_casing[key] = series_title
+                    resolved_series_title = series_title
+            else:
+                if course_id or series_id or series_title:
+                    raise ValueError(
+                        f'Mapping target for {normalized_label!r} with parent_type standalone cannot set course or series fields.'
+                    )
+
+            parent_identity = (
+                resolved_course_id if resolved_parent_type == 'course'
+                else (resolved_series_id or ('new:' + (resolved_series_title or '').casefold()))
+                if resolved_parent_type == 'series'
+                else ''
+            )
+            proj_key = (resolved_parent_type, parent_identity or '', resolved_project_title.casefold())
+            prev_proj = new_project_casing.get(proj_key)
+            if prev_proj is not None and prev_proj != resolved_project_title:
+                raise ValueError(
+                    f'Conflicting capitalization for new project title: {prev_proj!r} vs {resolved_project_title!r}.'
+                )
+            new_project_casing[proj_key] = resolved_project_title
+
+        validated_mappings[normalized_label] = {
+            'legacy_label': normalized_label,
+            'unlabeled': unlabeled,
+            'action': 'map',
+            'target': {
+                'parent_type': resolved_parent_type,
+                'course_id': resolved_course_id,
+                'series_id': resolved_series_id,
+                'series_title': resolved_series_title,
+                'project_id': resolved_project_id,
+                'project_title': resolved_project_title,
+                'project_date': project_date,
+            },
+            'reason': reason,
+        }
+
+    # Verify freshness and complete coverage of current target events in usage.jsonl.
+    live_fp = _target_events_fingerprint(events, include_unassigned=include_unassigned)
+    live_labels: Counter[str] = Counter()
+    for event in events:
+        state = _classify_event(event)
+        if state == 'unmigrated' or (include_unassigned and state == 'unassigned'):
+            label, _, _ = _extract_event_label(event)
+            live_labels[label] += 1
+
+    missing_labels = sorted(set(live_labels) - set(validated_mappings))
+    if missing_labels:
+        display = ', '.join('(unlabeled)' if lbl == '' else repr(lbl) for lbl in missing_labels[:8])
+        raise ValueError(
+            f'Migration plan does not cover every legacy label currently in usage.jsonl: {display}. '
+            'Re-run migrate-propose or add explicit entries for every label.'
+        )
+
+    if live_fp != expected_fp:
+        raise ValueError(
+            'Legacy research-use events changed since this migration plan was generated; '
+            're-run migrate-propose so your review matches the current library history.'
+        )
+
+    return {
+        'migration_id': migration_id,
+        'created_at': created_at,
+        'status': status,
+        'include_unassigned': include_unassigned,
+        'unmigrated_events_sha256': expected_fp,
+        'mappings': validated_mappings,
+        'live_label_counts': dict(live_labels),
+        'live_target_events': sum(live_labels.values()),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Public service operations
+# ---------------------------------------------------------------------------
+
+def usage_migration_status(lib) -> dict[str, Any]:
+    """Read-only report of legacy label coverage, plans, confirmation receipts, and backups."""
+    _check_state_dir(lib)
+    events, _ = _read_usage_events_strict(lib)
+    store = load_store(lib)
+
+    assigned = 0
+    dangling_project = 0
+    unassigned = 0
+    unmigrated = 0
+    unmigrated_labels: set[str] = set()
+    for event in events:
+        state = _classify_event(event)
+        if state == 'assigned':
+            assigned += 1
+            if event['project_id'] not in store['projects']:
+                dangling_project += 1
+        elif state == 'unassigned':
+            unassigned += 1
+        else:
+            unmigrated += 1
+            label, _, _ = _extract_event_label(event)
+            unmigrated_labels.add(label)
+
+    mig_dir = lib.state / MIGRATIONS_DIRNAME
+    plans: list[str] = []
+    backups: list[dict[str, Any]] = []
+    history: list[dict[str, Any]] = []
+    if mig_dir.is_dir():
+        plans = sorted(
+            f'{MIGRATIONS_DIRNAME}/{p.name}'
+            for p in mig_dir.iterdir()
+            if p.is_file() and not p.is_symlink() and p.name.endswith('.json')
+        )
+        history = _read_history_strict(lib)
+        backups_dir = mig_dir / BACKUPS_DIRNAME
+        if backups_dir.is_dir():
+            for child in sorted(backups_dir.iterdir()):
+                if not child.is_dir() or child.is_symlink():
+                    continue
+                manifest_path = child / 'manifest.json'
+                if manifest_path.is_file() and not manifest_path.is_symlink():
+                    try:
+                        _, manifest = _read_bounded_json_file(
+                            manifest_path,
+                            max_bytes=MAX_PLAN_BYTES,
+                            label=f'Backup manifest {child.name}',
+                        )
+                    except ValueError:
+                        backups.append({'backup_id': child.name, 'valid': False})
+                        continue
+                    backups.append({
+                        'backup_id': manifest.get('backup_id', child.name),
+                        'migration_id': manifest.get('migration_id'),
+                        'created_at': manifest.get('created_at'),
+                        'status': manifest.get('status'),
+                        'valid': True,
+                    })
+
+    return {
+        'events': {
+            'total': len(events),
+            'assigned': assigned,
+            'dangling_project': dangling_project,
+            'explicitly_unassigned': unassigned,
+            'unmigrated': unmigrated,
+            'distinct_unmigrated_labels': len(unmigrated_labels),
+        },
+        'plans': plans,
+        'history': history,
+        'backups': backups,
+    }
+
+
+def propose_usage_migration(
+    lib,
+    *,
+    rules: dict[str, Any] | None = None,
+    rules_path: Path | str | None = None,
+    out: Path | str | None = None,
+    include_unassigned: bool = False,
+) -> dict[str, Any]:
+    """Dry-run proposal: cluster legacy labels and write a private review file in `.library/`."""
+    if rules is not None and rules_path is not None:
+        raise ValueError('Provide either rules or rules_path, not both.')
+    _check_state_dir(lib)
+    parsed_rules = _load_rules_file(Path(rules_path)) if rules_path is not None else _validate_rules(rules)
+
+    events, _ = _read_usage_events_strict(lib)
+    store = load_store(lib)
+
+    assigned_count = 0
+    unassigned_count = 0
+    unmigrated_count = 0
+    buckets: dict[str, dict[str, Any]] = {}
+
+    for event in events:
+        state = _classify_event(event)
+        if state == 'assigned':
+            assigned_count += 1
+            continue
+        if state == 'unassigned':
+            unassigned_count += 1
+            if not include_unassigned:
+                continue
+        else:
+            unmigrated_count += 1
+
+        label, field, alt = _extract_event_label(event)
+        bucket = buckets.setdefault(label, {
+            'count': 0,
+            'sample_ids': [],
+            'fields': set(),
+            'alternate_labels': set(),
+        })
+        bucket['count'] += 1
+        ev_id = event.get('id')
+        if isinstance(ev_id, str) and len(bucket['sample_ids']) < MAX_SAMPLE_IDS and ev_id not in bucket['sample_ids']:
+            bucket['sample_ids'].append(ev_id)
+        if field:
+            bucket['fields'].add(field)
+        if alt:
+            bucket['alternate_labels'].add(alt)
+
+    migration_id = uid('mig')
+    stamp = now()
+    target_events_total = sum(b['count'] for b in buckets.values())
+    fingerprint = _target_events_fingerprint(events, include_unassigned=include_unassigned)
+    mappings = _build_proposed_mappings(buckets, store, parsed_rules)
+    summary = _summarize_mappings(mappings)
+
+    plan_path = (
+        _resolve_plan_path(lib, out, for_write=True, label='Output plan path')
+        if out is not None
+        else _resolve_plan_path(lib, migration_id, for_write=True, label='Output plan path')
+    )
+    rel_plan = plan_path.relative_to(lib.state).as_posix()
+    md_name = (
+        plan_path.name[:-len('-plan.json')] + '-review.md'
+        if plan_path.name.endswith('-plan.json')
+        else plan_path.stem + '-review.md'
+    )
+    md_path = plan_path.with_name(md_name)
+    if md_path.is_symlink() or (md_path.exists() and not md_path.is_file()):
+        raise ValueError('Review Markdown path must be an ordinary regular file (not a directory or symbolic link).')
+    rel_md = md_path.relative_to(lib.state).as_posix()
+
+    plan: dict[str, Any] = {
+        'schema_version': PLAN_SCHEMA_VERSION,
+        'migration_id': migration_id,
+        'created_at': stamp,
+        'status': 'proposed',
+        'source_snapshot': {
+            'usage_events_total': len(events),
+            'already_assigned_events': assigned_count,
+            'already_unassigned_events': unassigned_count,
+            'unmigrated_events': unmigrated_count,
+            'target_events': target_events_total,
+            'target_labels': len(buckets),
+            'include_unassigned': bool(include_unassigned),
+            'unmigrated_events_sha256': fingerprint,
+        },
+        'review_instructions': (
+            'Review and optionally edit mappings below. Each mapping must set action to "map" '
+            '(with a valid target) or "unassigned" (with target set to null). Validate with '
+            f'`library usage migrate-validate --plan {rel_plan} --json`, then apply explicitly with '
+            f'`library usage migrate-apply --plan {rel_plan} --confirm --json`.'
+        ),
+        'review_markdown_path': rel_md,
+        'summary': summary,
+        'mappings': mappings,
+    }
+
+    # Validate our own generated proposal strictly before saving so we never emit an invalid plan.
+    _validate_plan_document(plan, store=store, events=events)
+
+    plan_bytes = (json.dumps(plan, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    md_text = _render_review_markdown(plan, rel_plan)
+
+    _atomic_bytes(plan_path, plan_bytes)
+    _atomic_text(md_path, md_text)
+
+    return {
+        'dry_run': True,
+        'mutated_library_state': False,
+        'migration_id': migration_id,
+        'plan_path': str(plan_path),
+        'plan_relative_path': rel_plan,
+        'plan_sha256': _sha256_bytes(plan_bytes),
+        'review_markdown_path': str(md_path),
+        'review_markdown_relative_path': rel_md,
+        'source_snapshot': plan['source_snapshot'],
+        'summary': summary,
+        'mappings_count': len(mappings),
+    }
+
+
+def validate_usage_migration(lib, plan: str | Path) -> dict[str, Any]:
+    """Validate a reviewed (and optionally hand-edited) plan file without mutating state."""
+    plan_path = _resolve_plan_path(lib, plan, for_write=False, label='Migration plan')
+    raw_bytes, parsed = _read_bounded_json_file(plan_path, max_bytes=MAX_PLAN_BYTES, label='Migration plan')
+    plan_sha256 = _sha256_bytes(raw_bytes)
+
+    events, _ = _read_usage_events_strict(lib)
+    store = load_store(lib)
+    history = _read_history_strict(lib)
+    active_receipt = _latest_active_apply_for_plan(history, plan_sha256)
+    if active_receipt is not None:
+        receipt_projects = (
+            list(active_receipt.get('created_project_ids', []))
+            + list(active_receipt.get('reused_project_ids', []))
+        )
+        missing_projects = [pid for pid in receipt_projects if pid not in store['projects']]
+        if not missing_projects:
+            remaining = sum(1 for ev in events if _classify_event(ev) == 'unmigrated')
+            return {
+                'valid': True,
+                'already_applied': True,
+                'migration_id': active_receipt.get('migration_id'),
+                'plan_path': str(plan_path),
+                'plan_sha256': plan_sha256,
+                'remaining_unmigrated_events': remaining,
+                'receipt': active_receipt,
+            }
+
+    validated = _validate_plan_document(parsed, store=store, events=events)
+    mapped = [m for m in validated['mappings'].values() if m['action'] == 'map']
+    unassigned = [m for m in validated['mappings'].values() if m['action'] == 'unassigned']
+    counts = validated['live_label_counts']
+    return {
+        'valid': True,
+        'already_applied': False,
+        'migration_id': validated['migration_id'],
+        'plan_path': str(plan_path),
+        'plan_sha256': plan_sha256,
+        'target_events': validated['live_target_events'],
+        'mapped_labels': len(mapped),
+        'mapped_events': sum(counts.get(m['legacy_label'], 0) for m in mapped),
+        'unassigned_labels': len(unassigned),
+        'unassigned_events': sum(counts.get(m['legacy_label'], 0) for m in unassigned),
+    }
+
+
+def apply_usage_migration(
+    lib,
+    plan: str | Path,
+    *,
+    confirm: bool = False,
+    confirmed_by: str = '',
+    confirmation_note: str = '',
+) -> dict[str, Any]:
+    """Apply a reviewed and explicitly confirmed migration plan idempotently with automatic backup."""
+    if confirm is not True:
+        raise ValueError(
+            'Migration requires explicit confirmation (--confirm) after reviewing the proposal file. '
+            'No library records were modified.'
+        )
+    cleaned_by = _clean_line(confirmed_by or 'user', 'confirmed_by', maximum=MAX_CONFIRMED_BY_CHARS, required=True)
+    cleaned_note = _clean_line(confirmation_note or '', 'confirmation_note', maximum=MAX_NOTE_CHARS)
+
+    plan_path = _resolve_plan_path(lib, plan, for_write=False, label='Migration plan')
+
+    with writer(lib.state):
+        _check_state_dir(lib)
+        plan_path = _resolve_plan_path(lib, plan, for_write=False, label='Migration plan')
+        raw_bytes, parsed = _read_bounded_json_file(plan_path, max_bytes=MAX_PLAN_BYTES, label='Migration plan')
+        plan_sha256 = _sha256_bytes(raw_bytes)
+        rel_plan = plan_path.relative_to(lib.state).as_posix()
+
+        events, usage_before_bytes = _read_usage_events_strict(lib)
+        store = load_store(lib)
+        history = _read_history_strict(lib)
+
+        # Layer 1 idempotency: exact replay of an already-applied confirmed plan (not rolled back).
+        active_receipt = _latest_active_apply_for_plan(history, plan_sha256)
+        if active_receipt is not None:
+            receipt_projects = (
+                list(active_receipt.get('created_project_ids', []))
+                + list(active_receipt.get('reused_project_ids', []))
+            )
+            missing_projects = [pid for pid in receipt_projects if pid not in store['projects']]
+            if not missing_projects:
+                remaining = sum(1 for ev in events if _classify_event(ev) == 'unmigrated')
+                return {
+                    'applied': False,
+                    'already_applied': True,
+                    'no_op': True,
+                    'migration_id': active_receipt.get('migration_id'),
+                    'plan_path': str(plan_path),
+                    'plan_sha256': plan_sha256,
+                    'backup_id': active_receipt.get('backup_id'),
+                    'remaining_unmigrated_events': remaining,
+                    'receipt': active_receipt,
+                }
+
+        validated = _validate_plan_document(parsed, store=store, events=events)
+        include_unassigned = validated['include_unassigned']
+
+        if validated['live_target_events'] == 0:
+            return {
+                'applied': False,
+                'already_applied': False,
+                'no_op': True,
+                'migration_id': validated['migration_id'],
+                'plan_path': str(plan_path),
+                'plan_sha256': plan_sha256,
+                'reason': 'No unmigrated research-use events match this plan.',
+            }
+
+        stamp = now()
+        migration_id = validated['migration_id']
+
+        # Build the complete updated projects store in memory first.
+        new_store = copy.deepcopy(store)
+        active_series_by_title: dict[str, str] = {
+            item['title'].casefold(): sid
+            for sid, item in new_store['series'].items()
+            if not item.get('archived')
+        }
+        active_project_by_key: dict[tuple[str, str | None, str], str] = {}
+        for pid, item in new_store['projects'].items():
+            if item.get('archived'):
+                continue
+            if item.get('course_id'):
+                active_project_by_key[('course', item['course_id'], item['title'].casefold())] = pid
+            elif item.get('series_id'):
+                active_project_by_key[('series', item['series_id'], item['title'].casefold())] = pid
+            else:
+                active_project_by_key[('standalone', None, item['title'].casefold())] = pid
+
+        created_series_ids: list[str] = []
+        reused_series_ids: list[str] = []
+        created_project_ids: list[str] = []
+        reused_project_ids: list[str] = []
+        resolved_label_targets: dict[str, dict[str, Any]] = {}
+
+        # Only materialize series/projects for labels that actually have target events in usage.jsonl.
+        live_labels = set(validated['live_label_counts'])
+        for label in sorted(live_labels):
+            spec = validated['mappings'][label]
+            if spec['action'] == 'unassigned':
+                resolved_label_targets[label] = {'action': 'unassigned', 'reason': spec['reason']}
+                continue
+
+            target = spec['target']
+            parent_type = target['parent_type']
+            series_id: str | None = target['series_id']
+            course_id: str | None = target['course_id']
+            project_id: str | None = target['project_id']
+
+            if project_id is not None:
+                if project_id not in reused_project_ids:
+                    reused_project_ids.append(project_id)
+                if series_id and series_id not in reused_series_ids:
+                    reused_series_ids.append(series_id)
+                resolved_label_targets[label] = {'action': 'map', 'project_id': project_id}
+                continue
+
+            if parent_type == 'series':
+                if series_id is not None:
+                    if series_id not in reused_series_ids:
+                        reused_series_ids.append(series_id)
+                else:
+                    s_title = target['series_title']
+                    existing_sid = active_series_by_title.get(s_title.casefold())
+                    if existing_sid is not None:
+                        series_id = existing_sid
+                        if series_id not in created_series_ids and series_id not in reused_series_ids:
+                            reused_series_ids.append(series_id)
+                    else:
+                        series_id = uid('series')
+                        new_store['series'][series_id] = {
+                            'id': series_id,
+                            'title': s_title,
+                            'description': '',
+                            'archived': False,
+                            'archived_at': None,
+                            'created_at': stamp,
+                            'updated_at': stamp,
+                        }
+                        active_series_by_title[s_title.casefold()] = series_id
+                        created_series_ids.append(series_id)
+
+            parent_ref = course_id if parent_type == 'course' else series_id if parent_type == 'series' else None
+            p_title = target['project_title']
+            proj_key = (parent_type, parent_ref, p_title.casefold())
+            existing_pid = active_project_by_key.get(proj_key)
+            if existing_pid is not None:
+                project_id = existing_pid
+                if project_id not in created_project_ids and project_id not in reused_project_ids:
+                    reused_project_ids.append(project_id)
+            else:
+                project_id = uid('project')
+                new_store['projects'][project_id] = {
+                    'id': project_id,
+                    'title': p_title,
+                    'description': '',
+                    'course_id': course_id if parent_type == 'course' else None,
+                    'series_id': series_id if parent_type == 'series' else None,
+                    'ai_policy': '',
+                    'archived': False,
+                    'archived_at': None,
+                    'created_at': stamp,
+                    'updated_at': stamp,
+                }
+                active_project_by_key[proj_key] = project_id
+                created_project_ids.append(project_id)
+
+            resolved_label_targets[label] = {'action': 'map', 'project_id': project_id}
+
+        # Build the complete updated usage.jsonl event list in memory without losing any original field.
+        new_events: list[dict[str, Any]] = []
+        already_assigned = 0
+        already_unassigned = 0
+        migrated_to_project = 0
+        marked_unassigned = 0
+
+        for event in events:
+            state = _classify_event(event)
+            if state == 'assigned':
+                already_assigned += 1
+                new_events.append(copy.deepcopy(event))
+                continue
+            if state == 'unassigned' and not include_unassigned:
+                already_unassigned += 1
+                new_events.append(copy.deepcopy(event))
+                continue
+
+            label, label_field, _ = _extract_event_label(event)
+            decision = resolved_label_targets[label]
+            updated = copy.deepcopy(event)
+            if decision['action'] == 'map':
+                updated['project_id'] = decision['project_id']
+                updated['project_migration'] = {
+                    'status': 'assigned',
+                    'migration_id': migration_id,
+                    'plan_sha256': plan_sha256,
+                    'migrated_at': stamp,
+                    'original_label': label,
+                    'original_label_field': label_field,
+                }
+                migrated_to_project += 1
+            else:
+                updated.pop('project_id', None)
+                updated['project_migration'] = {
+                    'status': 'unassigned',
+                    'migration_id': migration_id,
+                    'plan_sha256': plan_sha256,
+                    'migrated_at': stamp,
+                    'original_label': label,
+                    'original_label_field': label_field,
+                    'reason': decision['reason'],
+                }
+                marked_unassigned += 1
+            new_events.append(updated)
+
+        # Pre-write invariant assertions: zero dropped events, 100% coverage, 100% original label fidelity.
+        if len(new_events) != len(events):
+            raise RuntimeError('Internal migration invariant failed: event count changed.')
+        for old_ev, new_ev in zip(events, new_events):
+            if old_ev.get('project') != new_ev.get('project') or old_ev.get('destination') != new_ev.get('destination'):
+                raise RuntimeError('Internal migration invariant failed: original legacy label was altered.')
+            pid = new_ev.get('project_id')
+            if isinstance(pid, str) and pid:
+                if pid not in new_store['projects'] and _classify_event(old_ev) != 'assigned':
+                    raise RuntimeError('Internal migration invariant failed: assigned project_id is missing.')
+            else:
+                mig = new_ev.get('project_migration')
+                if not isinstance(mig, dict) or mig.get('status') != 'unassigned':
+                    raise RuntimeError('Internal migration invariant failed: event left neither assigned nor unassigned.')
+
+        # Create automatic verified pre-migration backup snapshot BEFORE mutating live files.
+        backup_id = uid('bak')
+        backups_root = lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME
+        backup_dir = backups_root / backup_id
+        backup_dir.mkdir(parents=True, exist_ok=True)
+
+        projects_path = lib.state / PROJECTS_STORE_FILENAME
+        usage_path = lib.state / USAGE_FILENAME
+        projects_before_bytes = projects_path.read_bytes() if projects_path.exists() else None
+
+        files_before = {
+            USAGE_FILENAME: _file_digest_info(usage_path),
+            PROJECTS_STORE_FILENAME: _file_digest_info(projects_path),
+        }
+        if usage_before_bytes is not None:
+            _atomic_bytes(backup_dir / USAGE_FILENAME, usage_before_bytes)
+        if projects_before_bytes is not None:
+            _atomic_bytes(backup_dir / PROJECTS_STORE_FILENAME, projects_before_bytes)
+        _atomic_bytes(backup_dir / 'confirmed-plan.json', raw_bytes)
+
+        manifest = {
+            'schema_version': BACKUP_SCHEMA_VERSION,
+            'backup_id': backup_id,
+            'migration_id': migration_id,
+            'created_at': stamp,
+            'status': 'pre_apply',
+            'plan_relative_path': rel_plan,
+            'plan_sha256': plan_sha256,
+            'files': files_before,
+            'post_apply_files': None,
+        }
+        atomic_json(backup_dir / 'manifest.json', manifest)
+
+        # Write projects.json and usage.jsonl atomically; revert projects.json if usage.jsonl write fails.
+        projects_changed = bool(created_series_ids or created_project_ids)
+        usage_payload = ''.join(json.dumps(ev, ensure_ascii=False) + '\n' for ev in new_events).encode('utf-8')
+        try:
+            if projects_changed:
+                new_store['schema_version'] = PROJECTS_SCHEMA_VERSION
+                new_store['updated_at'] = stamp
+                atomic_json(projects_path, new_store)
+            _atomic_bytes(usage_path, usage_payload)
+        except Exception:
+            # Best-effort immediate rollback of projects.json if usage.jsonl write failed.
+            try:
+                if projects_before_bytes is not None:
+                    _atomic_bytes(projects_path, projects_before_bytes)
+                elif projects_path.exists():
+                    projects_path.unlink()
+            finally:
+                manifest['status'] = 'failed_reverted'
+                atomic_json(backup_dir / 'manifest.json', manifest)
+            raise
+
+        files_after = {
+            USAGE_FILENAME: _file_digest_info(usage_path),
+            PROJECTS_STORE_FILENAME: _file_digest_info(projects_path),
+        }
+        manifest['status'] = 'applied'
+        manifest['post_apply_files'] = files_after
+        atomic_json(backup_dir / 'manifest.json', manifest)
+
+        receipt = {
+            'receipt_id': uid('receipt'),
+            'action': 'apply',
+            'migration_id': migration_id,
+            'plan_relative_path': rel_plan,
+            'plan_sha256': plan_sha256,
+            'backup_id': backup_id,
+            'confirmed': True,
+            'confirmed_at': stamp,
+            'confirmed_by': cleaned_by,
+            'confirmation_note': cleaned_note,
+            'created_series_ids': created_series_ids,
+            'reused_series_ids': reused_series_ids,
+            'created_project_ids': created_project_ids,
+            'reused_project_ids': reused_project_ids,
+            'counts': {
+                'total_events': len(new_events),
+                'already_assigned': already_assigned,
+                'already_unassigned': already_unassigned,
+                'migrated_to_project': migrated_to_project,
+                'marked_unassigned': marked_unassigned,
+                'created_series': len(created_series_ids),
+                'created_projects': len(created_project_ids),
+            },
+            'files_before': files_before,
+            'files_after': files_after,
+        }
+        append_jsonl(lib.state / MIGRATIONS_DIRNAME / HISTORY_FILENAME, receipt)
+
+        return {
+            'applied': True,
+            'already_applied': False,
+            'no_op': False,
+            'migration_id': migration_id,
+            'plan_path': str(plan_path),
+            'plan_sha256': plan_sha256,
+            'backup_id': backup_id,
+            'backup_path': str(backup_dir),
+            'receipt': receipt,
+        }
+
+
+def rollback_usage_migration(
+    lib,
+    backup_id: str | None = None,
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Verify backup integrity and restore pre-migration `usage.jsonl` and `projects.json`."""
+    if backup_id is not None:
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in backup_id) or '/' in backup_id or '\\' in backup_id or '..' in backup_id:
+            raise ValueError('Invalid backup identifier.')
+        backup_id = _clean_id(backup_id, 'backup')
+
+    with writer(lib.state):
+        _check_state_dir(lib)
+        history = _read_history_strict(lib)
+
+        chosen_id = backup_id
+        if chosen_id is None:
+            for entry in reversed(history):
+                if entry.get('action') == 'apply' and isinstance(entry.get('backup_id'), str):
+                    chosen_id = _clean_id(entry['backup_id'], 'backup')
+                    break
+            if chosen_id is None:
+                raise ValueError('No applied migration backup is available to roll back.')
+
+        rel_backup_dir = Path(MIGRATIONS_DIRNAME) / BACKUPS_DIRNAME / chosen_id
+        backup_dir = _check_no_symlinks_under(lib.state, rel_backup_dir, 'Migration backup')
+        if not backup_dir.exists() or not backup_dir.is_dir():
+            raise ValueError(f'Migration backup {chosen_id!r} was not found.')
+
+        manifest_path = _check_no_symlinks_under(lib.state, rel_backup_dir / 'manifest.json', 'Backup manifest')
+        _, manifest = _read_bounded_json_file(manifest_path, max_bytes=MAX_PLAN_BYTES, label='Backup manifest')
+        if (
+            not isinstance(manifest, dict)
+            or not _is_non_bool_int(manifest.get('schema_version'))
+            or manifest.get('schema_version') != BACKUP_SCHEMA_VERSION
+        ):
+            raise ValueError('Backup manifest is invalid or uses an unsupported schema version.')
+        if manifest.get('backup_id') != chosen_id:
+            raise ValueError('Backup manifest backup_id does not match the requested backup.')
+        files_spec = manifest.get('files')
+        if not isinstance(files_spec, dict):
+            raise ValueError('Backup manifest is missing file records.')
+
+        # Verify every backed-up file before mutating anything.
+        backup_payloads: dict[str, bytes | None] = {}
+        for filename in (USAGE_FILENAME, PROJECTS_STORE_FILENAME):
+            spec = files_spec.get(filename)
+            if not isinstance(spec, dict) or not isinstance(spec.get('existed'), bool):
+                raise ValueError(f'Backup manifest entry for {filename!r} is invalid.')
+            if spec['existed']:
+                expected_hash = spec.get('sha256')
+                if not isinstance(expected_hash, str) or not _SHA256_RE.fullmatch(expected_hash):
+                    raise ValueError(f'Backup manifest digest for {filename!r} is invalid.')
+                src = _check_no_symlinks_under(lib.state, rel_backup_dir / filename, f'Backup file {filename}')
+                if not src.exists() or not src.is_file():
+                    raise ValueError(f'Backup file {filename!r} is missing from backup {chosen_id!r}.')
+                data = src.read_bytes()
+                if _sha256_bytes(data) != expected_hash:
+                    raise ValueError(
+                        f'Backup file {filename!r} failed SHA-256 integrity verification; refusing rollback.'
+                    )
+                backup_payloads[filename] = data
+            else:
+                backup_payloads[filename] = None
+
+        usage_path = lib.state / USAGE_FILENAME
+        projects_path = lib.state / PROJECTS_STORE_FILENAME
+        current_state = {
+            USAGE_FILENAME: _file_digest_info(usage_path),
+            PROJECTS_STORE_FILENAME: _file_digest_info(projects_path),
+        }
+
+        # Idempotent rollback check: if live files already match the backup and latest action for this backup is rollback.
+        already_matches_backup = all(
+            current_state[name]['existed'] == files_spec[name]['existed']
+            and current_state[name]['sha256'] == files_spec[name].get('sha256')
+            for name in (USAGE_FILENAME, PROJECTS_STORE_FILENAME)
+        )
+        latest_for_backup = next(
+            (entry for entry in reversed(history) if entry.get('backup_id') == chosen_id),
+            None,
+        )
+        if already_matches_backup and latest_for_backup and latest_for_backup.get('action') == 'rollback':
+            return {
+                'rolled_back': False,
+                'already_rolled_back': True,
+                'no_op': True,
+                'backup_id': chosen_id,
+                'migration_id': manifest.get('migration_id'),
+                'receipt': latest_for_backup,
+            }
+
+        # Guard against silently discarding post-migration edits unless --force was requested.
+        post_apply = manifest.get('post_apply_files')
+        if not force:
+            if (
+                manifest.get('status') != 'applied'
+                or not isinstance(post_apply, dict)
+                or not all(isinstance(post_apply.get(name), dict) for name in (USAGE_FILENAME, PROJECTS_STORE_FILENAME))
+            ):
+                raise ValueError(
+                    f"Backup {chosen_id!r} does not record a completed post-apply snapshot (status={manifest.get('status')!r}). "
+                    'Pass --force to restore this backup anyway.'
+                )
+            diverged = [
+                name
+                for name in (USAGE_FILENAME, PROJECTS_STORE_FILENAME)
+                if (
+                    current_state[name]['existed'] != post_apply[name].get('existed')
+                    or current_state[name]['sha256'] != post_apply[name].get('sha256')
+                )
+            ]
+            if diverged:
+                raise ValueError(
+                    f"Library file(s) changed after migration ({', '.join(diverged)}). "
+                    'Pass --force to restore the backup snapshot anyway (post-migration edits would be reverted).'
+                )
+
+        # Save live bytes in memory so a partial rollback failure can recover cleanly.
+        live_before = {
+            USAGE_FILENAME: usage_path.read_bytes() if usage_path.exists() else None,
+            PROJECTS_STORE_FILENAME: projects_path.read_bytes() if projects_path.exists() else None,
+        }
+
+        def _restore_file(target: Path, payload: bytes | None) -> None:
+            if payload is None:
+                if target.exists():
+                    target.unlink()
+            else:
+                _atomic_bytes(target, payload)
+
+        try:
+            _restore_file(projects_path, backup_payloads[PROJECTS_STORE_FILENAME])
+            _restore_file(usage_path, backup_payloads[USAGE_FILENAME])
+        except Exception:
+            _restore_file(projects_path, live_before[PROJECTS_STORE_FILENAME])
+            _restore_file(usage_path, live_before[USAGE_FILENAME])
+            raise
+
+        stamp = now()
+        restored_state = {
+            USAGE_FILENAME: _file_digest_info(usage_path),
+            PROJECTS_STORE_FILENAME: _file_digest_info(projects_path),
+        }
+        receipt = {
+            'receipt_id': uid('receipt'),
+            'action': 'rollback',
+            'migration_id': manifest.get('migration_id'),
+            'backup_id': chosen_id,
+            'plan_sha256': manifest.get('plan_sha256'),
+            'rolled_back_at': stamp,
+            'forced': bool(force),
+            'restored_files': restored_state,
+        }
+        append_jsonl(lib.state / MIGRATIONS_DIRNAME / HISTORY_FILENAME, receipt)
+
+        return {
+            'rolled_back': True,
+            'already_rolled_back': False,
+            'no_op': False,
+            'backup_id': chosen_id,
+            'migration_id': manifest.get('migration_id'),
+            'forced': bool(force),
+            'receipt': receipt,
+        }

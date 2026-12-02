@@ -2535,7 +2535,11 @@ class Library:
         if actor is not None:
             Actor.from_dict(actor)
         validate_producer(producer)
-        payload = {k: v for k, v in data.items() if k not in ('project_summary', 'legacy_project_label', 'work_record_decision')}
+        payload = {
+            k: v
+            for k, v in data.items()
+            if k not in ('project_summary', 'legacy_project_label', 'work_record_decision', 'project_migration')
+        }
         raw_request_id = payload.get('request_id')
         cleaned_request_id = None
         if raw_request_id is not None and raw_request_id != '':
@@ -2708,3 +2712,35 @@ class Library:
             if recovered_entry is not None:
                 result['work_record_entry'] = recovered_entry
             return result
+
+    def usage_migration_status(self):
+        from .usage_migration import usage_migration_status
+        return usage_migration_status(self)
+
+    def propose_usage_migration(self, *, rules=None, rules_path=None, out=None, include_unassigned=False):
+        from .usage_migration import propose_usage_migration
+        return propose_usage_migration(
+            self,
+            rules=rules,
+            rules_path=rules_path,
+            out=out,
+            include_unassigned=include_unassigned,
+        )
+
+    def validate_usage_migration(self, plan):
+        from .usage_migration import validate_usage_migration
+        return validate_usage_migration(self, plan)
+
+    def apply_usage_migration(self, plan, *, confirm=False, confirmed_by='', confirmation_note=''):
+        from .usage_migration import apply_usage_migration
+        return apply_usage_migration(
+            self,
+            plan,
+            confirm=confirm,
+            confirmed_by=confirmed_by,
+            confirmation_note=confirmation_note,
+        )
+
+    def rollback_usage_migration(self, backup_id=None, *, force=False):
+        from .usage_migration import rollback_usage_migration
+        return rollback_usage_migration(self, backup_id, force=force)
