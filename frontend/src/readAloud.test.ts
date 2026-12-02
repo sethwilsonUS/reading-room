@@ -128,6 +128,30 @@ describe('sentence segmentation', () => {
       'Next.',
     ]);
   });
+
+  it('treats CRLF and lone CR blank lines as stanza breaks with exact original offsets', () => {
+    const crlf = 'First stanza\r\n\r\nSecond stanza';
+    expect(fallbackSentenceBoundaries(crlf)).toEqual([
+      { start: 0, end: 12 },
+      { start: 16, end: crlf.length },
+    ]);
+    expect(fallbackSentenceBoundaries(crlf).map((r) => crlf.slice(r.start, r.end))).toEqual([
+      'First stanza',
+      'Second stanza',
+    ]);
+
+    // A single line break of any style is not a blank line.
+    expect(fallbackSentenceBoundaries('Line one\r\nLine two')).toEqual([{ start: 0, end: 18 }]);
+    expect(fallbackSentenceBoundaries('Line one\rLine two')).toEqual([{ start: 0, end: 17 }]);
+
+    // Lone CR blank lines and mixed sequences also split, without merging adjacent stanzas.
+    const mixed = 'Alpha\r\rBeta\n\r\nGamma';
+    expect(fallbackSentenceBoundaries(mixed).map((r) => mixed.slice(r.start, r.end))).toEqual([
+      'Alpha',
+      'Beta',
+      'Gamma',
+    ]);
+  });
 });
 
 describe('reading order and queue construction', () => {

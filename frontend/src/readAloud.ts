@@ -327,10 +327,21 @@ export function fallbackSentenceBoundaries(value: string): Array<{ start: number
       }
       continue;
     }
-    if (ch === '\n') {
+    if (ch === '\n' || ch === '\r') {
+      // Count line breaks (CRLF, LF, or lone CR) without rewriting the input, so offsets stay exact.
       const runStart = i;
-      while (i < len && value[i] === '\n') i += 1;
-      if (i - runStart >= 2) {
+      let lineBreaks = 0;
+      while (i < len) {
+        if (value[i] === '\r' && value[i + 1] === '\n') {
+          i += 2;
+        } else if (value[i] === '\n' || value[i] === '\r') {
+          i += 1;
+        } else {
+          break;
+        }
+        lineBreaks += 1;
+      }
+      if (lineBreaks >= 2) {
         if (runStart > lastStart && value.slice(lastStart, runStart).trim()) {
           ranges.push({ start: lastStart, end: runStart });
         }

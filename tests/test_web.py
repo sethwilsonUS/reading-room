@@ -484,7 +484,7 @@ def test_preferred_book_search_and_pagination_are_bounded(client, library):
     assert 'offset=550' in data['next_url'] and 'offset=450' in data['previous_url']
 
 
-def test_reading_endpoints_forward_source_ai_processing_permission(tmp_path):
+def test_reading_endpoints_forward_source_ai_processing_permission(tmp_path, monkeypatch):
     from book_library import intake
     from book_library.service import Library
     from test_service import docx
@@ -566,6 +566,54 @@ def test_reading_endpoints_forward_source_ai_processing_permission(tmp_path):
             assert corrupt_perm['is_local_only'] is True
         finally:
             corrupt_intake.unlink()
+
+        # Valid JSON `null` (or any non-object) intake record also fails closed.
+        for payload in ('null', '[]', '"local_only"'):
+            odd_intake = lib.state / 'intakes' / 'odd.json'
+            odd_intake.write_text(payload)
+            try:
+                odd_perm = client.get(f'/api/units/{open_unit_id}').json()['work']['ai_processing_permission']
+                assert odd_perm['permission'] == 'local_only', payload
+                assert odd_perm['is_local_only'] is True, payload
+            finally:
+                odd_intake.unlink()
+
+        # An intake directory that exists but cannot be listed fails closed instead of being skipped.
+        import book_library.service as service_module
+
+        real_scandir = service_module.os.scandir
+
+        def unreadable_scandir(path, *args, **kwargs):
+            if str(path) == str(lib.state / 'intakes'):
+                raise PermissionError('synthetic unreadable intake directory')
+            return real_scandir(path, *args, **kwargs)
+
+        monkeypatch.setattr(service_module.os, 'scandir', unreadable_scandir)
+        try:
+            for path in (f'/api/units/{open_unit_id}', f'/api/read/{open_hit_id}'):
+                denied_perm = client.get(path).json()['work']['ai_processing_permission']
+                assert denied_perm['permission'] == 'local_only'
+                assert denied_perm['is_local_only'] is True
+        finally:
+            monkeypatch.setattr(service_module.os, 'scandir', real_scandir)
+
+        # A path that is not a directory also fails closed; only a missing directory keeps the default.
+        intakes_dir = lib.state / 'intakes'
+        parked = lib.state / 'intakes-parked'
+        intakes_dir.rename(parked)
+        try:
+            missing_perm = client.get(f'/api/units/{open_unit_id}').json()['work']['ai_processing_permission']
+            assert missing_perm['permission'] == 'external_allowed'
+            intakes_dir.write_text('not a directory')
+            try:
+                file_perm = client.get(f'/api/units/{open_unit_id}').json()['work']['ai_processing_permission']
+                assert file_perm['permission'] == 'local_only'
+                assert file_perm['is_local_only'] is True
+            finally:
+                intakes_dir.unlink()
+        finally:
+            parked.rename(intakes_dir)
+        assert client.get(f'/api/units/{local_unit_id}').json()['work']['ai_processing_permission']['permission'] == 'local_only'
 
         # Forward compatibility: an explicit Ticket 14 ai_permission() hook takes precedence on both HTTP routes.
         explicit = {

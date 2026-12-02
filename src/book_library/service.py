@@ -1048,26 +1048,35 @@ class Library:
                 for prev in entry.get('previous_paths',[]):
                     if prev: work_paths.add(prev)
         intakes_dir=self.state/'intakes'
-        if intakes_dir.is_dir():
-            for job_path in sorted(intakes_dir.glob('*.json')):
-                try:
-                    job=read_json(job_path,None)
-                except (OSError,ValueError):
-                    return {'permission':'local_only','is_local_only':True,'reason':'Source intake permissions could not be read; keeping cloud services disabled.'}
-                if job is None:
-                    continue
-                if not isinstance(job,dict):
-                    return {'permission':'local_only','is_local_only':True,'reason':'Source intake permissions could not be read; keeping cloud services disabled.'}
-                auth=job.get('authorization')
-                if not isinstance(auth,dict) or auth.get('local_only') is not True:
-                    continue
-                job_work_ids=job.get('work_ids')
-                if isinstance(job_work_ids,list) and work_id in job_work_ids:
-                    return {'permission':'local_only','is_local_only':True,'reason':'This source was added as a local-only intake.'}
-                job_files=job.get('files')
-                job_paths={f.get('path') for f in job_files if isinstance(f,dict) and f.get('path')} if isinstance(job_files,list) else set()
-                if work_paths and work_paths.intersection(job_paths):
-                    return {'permission':'local_only','is_local_only':True,'reason':'This source was added as a local-only intake.'}
+        unreadable={'permission':'local_only','is_local_only':True,'reason':'Source intake permissions could not be read; keeping cloud services disabled.'}
+        # Enumerate explicitly: Path.glob() silently skips unreadable directories on newer Pythons.
+        try:
+            with os.scandir(intakes_dir) as entries:
+                job_names=sorted(e.name for e in entries if e.name.endswith('.json') and not e.name.startswith('.'))
+        except FileNotFoundError:
+            job_names=[]
+        except OSError:
+            return unreadable
+        missing=object()
+        for job_name in job_names:
+            try:
+                job=read_json(intakes_dir/job_name,missing)
+            except (OSError,ValueError):
+                return unreadable
+            if job is missing:
+                continue  # Removed between listing and reading.
+            if not isinstance(job,dict):
+                return unreadable
+            auth=job.get('authorization')
+            if not isinstance(auth,dict) or auth.get('local_only') is not True:
+                continue
+            job_work_ids=job.get('work_ids')
+            if isinstance(job_work_ids,list) and work_id in job_work_ids:
+                return {'permission':'local_only','is_local_only':True,'reason':'This source was added as a local-only intake.'}
+            job_files=job.get('files')
+            job_paths={f.get('path') for f in job_files if isinstance(f,dict) and f.get('path')} if isinstance(job_files,list) else set()
+            if work_paths and work_paths.intersection(job_paths):
+                return {'permission':'local_only','is_local_only':True,'reason':'This source was added as a local-only intake.'}
         if include_default:
             return dict(self._DEFAULT_EXTERNAL_ALLOWED_PERMISSION)
         return None

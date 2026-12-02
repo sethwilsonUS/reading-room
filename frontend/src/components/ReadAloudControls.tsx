@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from 'react';
 import { Link } from 'react-router-dom';
 import {
   READ_ALOUD_RATES,
@@ -272,9 +281,6 @@ export function useReadAloud({
     voicesRef.current = voices;
   }, [voices]);
   useEffect(() => {
-    isLocalOnlyRef.current = isLocalOnly;
-  }, [isLocalOnly]);
-  useEffect(() => {
     boundaryRef.current = boundary;
   }, [boundary]);
 
@@ -295,8 +301,11 @@ export function useReadAloud({
     return undefined;
   }, []);
 
-  // If a source switches to local-only while a non-local voice is speaking, stop immediately (Invariant 5).
-  useEffect(() => {
+  // Sync the local-only guard and stop any non-local voice in a layout effect, which runs during the
+  // commit before the browser can deliver another speech event. A passive effect would leave a gap in
+  // which an in-flight cloud utterance's `onend` could queue more cloud speech (Invariant 5).
+  useLayoutEffect(() => {
+    isLocalOnlyRef.current = isLocalOnly;
     if (!isLocalOnly) return;
     const currentVoice = activeUtteranceRef.current?.voice;
     if (

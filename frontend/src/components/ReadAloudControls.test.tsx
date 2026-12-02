@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
+import { useLayoutEffect, useRef } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pageKey } from '../api';
@@ -801,6 +802,91 @@ describe('ReadAloudControls and reading-page integration', () => {
     fireEvent(window, new Event('pageshow'));
     expect(screen.getByRole('button', { name: 'Read aloud' })).toBeVisible();
     expect(container.querySelector('[data-read-aloud-active="true"]')).toBeNull();
+  });
+
+  it('never queues cloud speech when an in-flight cloud utterance ends during the commit that makes the source local-only', async () => {
+    const user = userEvent.setup();
+    localStorage.setItem(
+      READ_ALOUD_STORAGE_KEY,
+      JSON.stringify({
+        rate: 1,
+        voiceURI: CLOUD_ARIA.voiceURI,
+        allowCloudVoices: true,
+        includeNotes: true,
+      }),
+    );
+    const speech = installMockSpeechSynthesis([CLOUD_ARIA, LOCAL_SAMANTHA]);
+    let raceFired = false;
+    let endInFlightCloudUtterance: () => void = () => undefined;
+
+    // Sibling rendered after the reading page: its layout effect runs in the same commit, after the
+    // reader's layout effects but before any passive effects, mimicking a speech `onend` that lands
+    // between commit and passive-effect flush.
+    function CommitRaceProbe() {
+      const { data } = useQuery<{ data?: { reading?: { work?: Record<string, unknown> } } }>({
+        queryKey: pageKey('/units/u1'),
+        queryFn: () => new Promise<never>(() => undefined),
+      });
+      const reading = data?.data?.reading;
+      const permission = (reading?.work?.ai_processing_permission as { permission?: string })
+        ?.permission;
+      const fired = useRef(false);
+      useLayoutEffect(() => {
+        if (permission === 'local_only' && !fired.current) {
+          fired.current = true;
+          raceFired = true;
+          endInFlightCloudUtterance();
+        }
+      }, [permission]);
+      return null;
+    }
+
+    const { client } = renderReadingPage(
+      '/units/u1',
+      'unit',
+      sampleUnitData(),
+      <>
+        <UnitPage />
+        <CommitRaceProbe />
+      </>,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Read aloud' }));
+    expect(speech.spoken).toHaveLength(1);
+    const cloudUtterance = speech.spoken[0];
+    expect(cloudUtterance.voice?.localService).toBe(false);
+    endInFlightCloudUtterance = () => cloudUtterance.onend?.(new Event('end'));
+
+    await act(async () => {
+      client.setQueryData(pageKey('/units/u1'), {
+        page: 'unit',
+        title: 'Synthetic Reading',
+        nav: 'books',
+        data: sampleUnitData({
+          work: {
+            id: 'w1',
+            title: 'The River and the Thread',
+            ai_processing_permission: {
+              permission: 'local_only',
+              is_local_only: true,
+              reason: 'Synthetic license now restricts external services.',
+            },
+          },
+        }),
+      });
+    });
+
+    expect(await screen.findByText('Local voices only')).toBeVisible();
+    expect(raceFired).toBe(true);
+    // The stale cloud utterance's onend must not queue any further speech, cloud or otherwise.
+    expect(speech.spoken).toHaveLength(1);
+    expect(speech.spoken.every((u) => u === cloudUtterance || u.voice?.localService)).toBe(true);
+    expect(screen.getByRole('button', { name: 'Read aloud' })).toBeVisible();
+    expect(
+      within(screen.getByRole('region', { name: 'Read aloud' })).getByRole('status'),
+    ).toHaveTextContent(
+      'Read-aloud stopped because cloud voices are disabled for this local-only source.',
+    );
   });
 
   it('stops playback cleanly if page blocks change under the same readingKey mid-playback', async () => {
