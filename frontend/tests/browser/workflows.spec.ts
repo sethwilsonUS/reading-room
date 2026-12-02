@@ -250,8 +250,15 @@ test('status page shows disk space estimates and announces low-disk sync refusal
   await expect(syncAlert).toContainText(refusal);
   await expect(syncButton).toBeFocused();
 
-  for (const theme of ['light', 'dark'] as const) {
-    await page.getByLabel('Appearance').selectOption(theme);
+  const appearance = page.getByLabel('Appearance');
+  const themes = await appearance
+    .locator('option')
+    .evaluateAll((options) =>
+      options.map((opt) => (opt as HTMLOptionElement).value).filter((value) => value !== 'system'),
+    );
+  expect(themes.length).toBeGreaterThanOrEqual(2);
+  for (const theme of themes) {
+    await appearance.selectOption(theme);
     const accessibility = await new AxeBuilder({ page })
       .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
       .analyze();

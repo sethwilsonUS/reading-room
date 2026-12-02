@@ -245,19 +245,26 @@ def resume_intake(lib, intake_id, expected_version=None):
             job['stage'] = 'semantic'
         if job.get('semantic_refresh_pending') and job['stage'] not in ('registered', 'indexing'):
             job['stage'] = 'semantic'
-        from .disk_guard import check_build_space, exact_build_needed
+        from .disk_guard import check_build_space, exact_build_needed, semantic_build_needed
         if job.get('stage') in ('registered', 'indexing') or job.get('refresh_pending'):
             if exact_build_needed(lib):
                 check_build_space(lib, 'exact')
         elif job.get('stage') == 'semantic':
             sem_cfg = read_json(lib.state / 'config.json', {}).get('semantic', {})
             if _semantic_authorized(job) and sem_cfg.get('enabled') and sem_cfg.get('full_build_approved'):
-                from .semantic_library import intake_file_ids
+                from .semantic_library import intake_source_bindings
                 try:
-                    file_ids = intake_file_ids(lib, job['files'])
+                    bindings = intake_source_bindings(lib, job['files'])
+                    file_ids = sorted(bindings)
+                    need_sem = semantic_build_needed(
+                        lib,
+                        allowed_file_ids=file_ids,
+                        source_bindings=bindings,
+                    )
                 except ValueError:
                     file_ids = None
-                if file_ids is not None:
+                    need_sem = False
+                if need_sem and file_ids is not None:
                     check_build_space(
                         lib,
                         'semantic',

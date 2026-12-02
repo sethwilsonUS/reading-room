@@ -481,6 +481,14 @@ def _progress(lib, engine, state, **details):
     return record
 
 
+def _persist_openai_windowing_marker(lib, config):
+    if lib is None or not isinstance(config, dict) or config.get('engine') != 'openai':
+        return
+    marker = _root(lib) / 'windowing-openai.json'
+    if not marker.exists():
+        atomic_json(marker, config)
+
+
 def _build_config(engine, lib=None):
     if engine != 'openai':
         return provider.embedding_config(engine)
@@ -520,8 +528,6 @@ def _build_config(engine, lib=None):
             or selected.get('model') != provider.OPENAI_MODEL or selected.get('dimensions') != provider.OPENAI_DIMENSIONS
             or selected.get('window_tokenizer') not in (provider.LOCAL_MODEL, openai_windowing.TOKENIZER)):
         raise ValueError('The saved OpenAI window configuration is invalid; existing caches are retained.')
-    if marker is not None and not marker.exists():
-        atomic_json(marker, selected)
     return selected
 
 
@@ -592,6 +598,9 @@ def estimate_index(lib, *, engine=None):
         if not checked_generation or lib._active().get('generation') != checked_generation:
             raise ExactGenerationChanged('The exact index changed before semantic snapshot preparation started; retry to check disk space against the current exact index.')
         config = _build_config(engine, lib)
+        if lib._active().get('generation') != checked_generation:
+            raise ExactGenerationChanged('The exact index changed before semantic snapshot preparation started; retry to check disk space against the current exact index.')
+        _persist_openai_windowing_marker(lib, config)
         cache = _cache(_root(lib), config)
         try:
             snapshot, windows_path = _snapshot(lib, config, cache, expected_generation=checked_generation)
@@ -638,12 +647,13 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
         raise ValueError('Build the exact-text index before semantic indexing.')
     batch_size = min(256, max(1, int(batch_size or (256 if engine == 'openai' else 128))))
     root = _root(lib)
-    from .disk_guard import check_build_space, semantic_build_needed
+    from .disk_guard import InsufficientDiskSpace, check_build_space, format_bytes, semantic_build_needed
     scope_kind = 'intake' if allowed_file_ids is not None else 'whole_library'
     if semantic_build_needed(lib, force=force, allowed_file_ids=allowed_file_ids, source_bindings=source_bindings):
         check_build_space(lib, 'semantic', engine=engine, scope=scope_kind, allowed_file_ids=allowed_file_ids)
     orig_allowed_file_ids = allowed_file_ids
     orig_source_bindings = source_bindings
+    had_prior_prep = False
     with writer(root):
         for attempt in range(2):
             current = _current(lib)
@@ -666,20 +676,51 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                     if unchanged_result is not None:
                         _build_settings(lib, engine, current)
                         return unchanged_result
-            space_check = check_build_space(lib, 'semantic', engine=engine, scope=scope_kind, allowed_file_ids=allowed_file_ids)
+            try:
+                space_check = check_build_space(lib, 'semantic', engine=engine, scope=scope_kind, allowed_file_ids=allowed_file_ids)
+            except InsufficientDiskSpace as exc:
+                if had_prior_prep:
+                    msg = (
+                        'Not enough free disk space to start the semantic index build after the exact index changed. '
+                        f'Estimated peak space needed: {format_bytes(exc.estimated_peak_bytes)}. '
+                        f'Current free space: {format_bytes(exc.free_bytes)}, leaving '
+                        f'{format_bytes(exc.available_for_build_bytes)} available after the '
+                        f'{format_bytes(exc.safety_margin_bytes)} safety margin. '
+                        f'Free at least {format_bytes(exc.shortfall_bytes)} '
+                        '(or run library storage compact) and try again. '
+                        'Preparation files from an interrupted attempt remain, '
+                        'but no semantic snapshot, index, or paid requests were started.'
+                    )
+                    raise InsufficientDiskSpace(
+                        msg,
+                        build=exc.build,
+                        free_bytes=exc.free_bytes,
+                        safety_margin_bytes=exc.safety_margin_bytes,
+                        available_for_build_bytes=exc.available_for_build_bytes,
+                        estimated_peak_bytes=exc.estimated_peak_bytes,
+                        shortfall_bytes=exc.shortfall_bytes,
+                        details={**exc.details, 'preparation_artifacts_retained': True},
+                    ) from None
+                raise
             checked_generation = space_check.get('exact_generation')
             if not checked_generation or lib._active().get('generation') != checked_generation:
                 if attempt == 0:
                     continue
                 raise ExactGenerationChanged('The exact index changed before semantic indexing started; retry to check disk space against the current exact index.')
-            settings = _build_settings(lib, engine, current)
             config = _build_config(engine, lib)
+            if lib._active().get('generation') != checked_generation:
+                if attempt == 0:
+                    continue
+                raise ExactGenerationChanged('The exact index changed before semantic indexing started; retry to check disk space against the current exact index.')
+            settings = _build_settings(lib, engine, current)
+            _persist_openai_windowing_marker(lib, config)
             cache = _cache(root, config)
             before = Budget(lib.state).report()
             scope = budget_scope or ('monthly' if settings.get('openai_initial_complete') else 'initial')
             completed = embedded = cached = batches = 0
             try:
                 _progress(lib, engine, 'preparing')
+                had_prior_prep = True
                 snapshot, windows_path = _snapshot(
                     lib,
                     config,
@@ -688,17 +729,26 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                     source_bindings=source_bindings,
                     expected_generation=checked_generation,
                 )
-            except ExactGenerationChanged:
-                cache.close()
+            except ExactGenerationChanged as exc:
+                try:
+                    _progress(lib, engine, 'pending', completed_windows=0, error=str(exc)[:800])
+                except OSError:
+                    pass
+                finally:
+                    cache.close()
                 if attempt == 0:
                     continue
                 raise
             except Exception as exc:
                 safe = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
-                _progress(lib, engine, 'pending', completed_windows=0, error=safe[:800])
-                with writer(lib.state):
-                    _retain_generations(lib)
-                cache.close()
+                try:
+                    _progress(lib, engine, 'pending', completed_windows=0, error=safe[:800])
+                    with writer(lib.state):
+                        _retain_generations(lib)
+                except OSError:
+                    pass
+                finally:
+                    cache.close()
                 raise
             break
         try:

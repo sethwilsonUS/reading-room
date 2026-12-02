@@ -658,6 +658,96 @@ def _matching_cached_semantic_reuse(
     return snap_bytes, matched_windows, total_windows, total_rows, matched_vector_bytes
 
 
+def _pilot_import_bytes(lib, resolved_engine: str, sem_current: dict) -> int:
+    """Estimate cache bytes that _import_pilot would write for a valid bound unimported pilot."""
+    pilot_root = lib.state / 'pilot'
+    if not _plain_dir(pilot_root):
+        return 0
+    pilot_dir = _safe_child(pilot_root, resolved_engine)
+    if pilot_dir is None or not _plain_dir(pilot_dir):
+        return 0
+    info = _safe_json_dict(pilot_dir / 'engine.json')
+    if not info or info.get('engine') != resolved_engine:
+        return 0
+    fp = info.get('cache_fingerprint')
+    if not isinstance(fp, str) or not fp or '/' in fp or '\\' in fp or fp in ('.', '..'):
+        return 0
+    sem_root = lib.state / 'semantic'
+    expected_cfg = _expected_build_config_readonly(sem_root, resolved_engine, sem_current)
+    if expected_cfg is not None:
+        if any(info.get(k) != v for k, v in expected_cfg.items()):
+            return 0
+        try:
+            cache_dir = _safe_child(sem_root / 'cache', _canonical_hash(expected_cfg))
+        except (TypeError, ValueError):
+            cache_dir = None
+        if cache_dir is not None:
+            cache_db = _safe_child(cache_dir, 'content.sqlite3')
+            wal_path = cache_dir / 'content.sqlite3-wal'
+            if cache_db is not None and _plain_file_size(cache_db) > 0 and not wal_path.exists() and not wal_path.is_symlink():
+                try:
+                    with open_sqlite(cache_db.as_uri() + '?mode=ro&immutable=1', uri=True) as cdb:
+                        if cdb.execute('SELECT 1 FROM metadata WHERE key=?', (f'pilot:{fp}',)).fetchone():
+                            return 0
+                except (OSError, sqlite3.Error):
+                    pass
+
+    # Mirror _validate_manifest and _import_pilot binding checks strictly read-only.
+    manifest_path = pilot_root / 'manifest.json'
+    queries_path = pilot_root / 'queries.json'
+    windows_path = pilot_root / 'windows.json'
+    if not (_is_plain_file(manifest_path) and _is_plain_file(queries_path) and _is_plain_file(windows_path)):
+        return 0
+    manifest = _safe_json_dict(manifest_path)
+    if manifest.get('frozen') is not True or not manifest.get('tokenizer_revision'):
+        return 0
+    try:
+        if info.get('manifest_hash') != _canonical_hash(manifest):
+            return 0
+        if info.get('windows_sha256') != manifest.get('windows_sha256'):
+            return 0
+        queries = read_json(queries_path, None)
+        if (
+            manifest.get('query_count') != 24
+            or not isinstance(queries, list)
+            or len(queries) != 24
+            or _canonical_hash(queries) != manifest.get('queries_sha256')
+        ):
+            return 0
+        work_ids = manifest.get('work_ids')
+        if not isinstance(work_ids, list) or len(work_ids) != 12 or len(set(work_ids)) != 12:
+            return 0
+        windows = read_json(windows_path, None)
+        if (
+            not isinstance(windows, list)
+            or not windows
+            or _canonical_hash(windows) != manifest.get('windows_sha256')
+        ):
+            return 0
+        if {w.get('work_id') for w in windows if isinstance(w, dict)} != set(work_ids):
+            return 0
+        if len({w.get('id') for w in windows if isinstance(w, dict)}) != len(windows):
+            return 0
+    except (OSError, TypeError, ValueError):
+        return 0
+
+    builds_dir = _safe_child(pilot_dir / 'builds', fp)
+    if builds_dir is None or not _plain_dir(builds_dir):
+        return 0
+    batch_size = 64 if resolved_engine == 'openai' else 128
+    raw_bytes = 0
+    try:
+        for offset in range(0, len(windows), batch_size):
+            part = windows[offset : offset + batch_size]
+            key = _canonical_hash({'binding': fp, 'offset': offset, 'windows': part})
+            batch_path = _safe_child(builds_dir, f'batch-{key}.npy')
+            if batch_path is not None:
+                raw_bytes += _plain_file_size(batch_path)
+    except (OSError, TypeError, ValueError):
+        return 0
+    return math.ceil(raw_bytes * 1.15) if raw_bytes > 0 else 0
+
+
 def _extraction_cache_bytes(extractions_dir: Path, record: dict | None, sha256: str | None = None) -> int:
     from .service import EXTRACT_VERSION
 
@@ -962,6 +1052,7 @@ def _estimate_artifacts_with_context(
             projected_index_bytes = reused_index + uncovered_index + pending_index
             projected_snapshot_bytes = reused_snapshot + uncovered_snapshot + pending_snapshot
             expansion_cache = uncovered_cache + pending_cache
+            seg_cache_growth = uncovered_snapshot + pending_snapshot
         else:
             scale = 1.0
             if covered_books > 0 and len(target_works) > covered_books:
@@ -976,16 +1067,20 @@ def _estimate_artifacts_with_context(
                 math.ceil(published_cache * max(0.0, scale - 1.0))
                 + math.ceil(incremental_exact_base * ratios['cache'])
             )
+            seg_cache_growth = math.ceil(base_snapshot * max(0.0, scale - 1.0)) + incremental_snapshot
 
-        semantic_snapshot_peak_bytes = math.ceil(projected_snapshot_bytes * SEMANTIC_SNAPSHOT_PEAK_MULTIPLIER)
-        if semantic_snapshot_peak_bytes == 0:
-            semantic_snapshot_peak_bytes = EMPTY_SEMANTIC_SNAPSHOT_BYTES
+        pilot_import = _pilot_import_bytes(lib, resolved_engine, sem_current)
+        snapshot_db_peak = math.ceil(projected_snapshot_bytes * SEMANTIC_SNAPSHOT_PEAK_MULTIPLIER)
+        if snapshot_db_peak == 0:
+            snapshot_db_peak = EMPTY_SEMANTIC_SNAPSHOT_BYTES
+        semantic_snapshot_peak_bytes = snapshot_db_peak + seg_cache_growth + pilot_import
         semantic_peak_bytes = (
             math.ceil(projected_index_bytes * SEMANTIC_INDEX_PEAK_MULTIPLIER)
-            + semantic_snapshot_peak_bytes
-            + expansion_cache
+            + snapshot_db_peak
+            + max(expansion_cache, seg_cache_growth)
+            + pilot_import
         )
-        if projected_index_bytes == 0 and projected_snapshot_bytes == 0 and expansion_cache == 0:
+        if projected_index_bytes == 0 and projected_snapshot_bytes == 0 and expansion_cache == 0 and pilot_import == 0:
             semantic_peak_bytes = max(semantic_peak_bytes, EMPTY_EXACT_SCHEMA_BYTES)
     else:
         if allowed_file_ids is not None:
@@ -1011,11 +1106,13 @@ def _estimate_artifacts_with_context(
             else (0, 0, 0, 0, 0)
         )
         base_cache_need = math.ceil(exact_base * ratios['cache'])
+        projected_snapshot_bytes = max(math.ceil(exact_base * ratios['snapshot']), matching_snap_bytes)
         if total_win > 0 and matched_win > 0:
             uncached_ratio = max(0.0, (total_win - matched_win) / total_win)
             avg_vec_bytes = matched_vec_bytes / matched_win
             remaining_by_vectors = math.ceil((total_win - matched_win) * avg_vec_bytes * 1.15)
             projected_cache_growth = max(math.ceil(base_cache_need * uncached_ratio), remaining_by_vectors)
+            seg_cache_growth = math.ceil(projected_snapshot_bytes * uncached_ratio)
             index_entries = max(total_rows, total_win)
             projected_index_bytes = max(
                 math.ceil(exact_base * ratios['index']),
@@ -1023,17 +1120,20 @@ def _estimate_artifacts_with_context(
             )
         else:
             projected_cache_growth = base_cache_need
+            seg_cache_growth = projected_snapshot_bytes
             projected_index_bytes = math.ceil(exact_base * ratios['index'])
-        projected_snapshot_bytes = max(math.ceil(exact_base * ratios['snapshot']), matching_snap_bytes)
-        semantic_snapshot_peak_bytes = math.ceil(projected_snapshot_bytes * SEMANTIC_SNAPSHOT_PEAK_MULTIPLIER)
-        if semantic_snapshot_peak_bytes == 0:
-            semantic_snapshot_peak_bytes = EMPTY_SEMANTIC_SNAPSHOT_BYTES
+        pilot_import = _pilot_import_bytes(lib, resolved_engine, sem_current)
+        snapshot_db_peak = math.ceil(projected_snapshot_bytes * SEMANTIC_SNAPSHOT_PEAK_MULTIPLIER)
+        if snapshot_db_peak == 0:
+            snapshot_db_peak = EMPTY_SEMANTIC_SNAPSHOT_BYTES
+        semantic_snapshot_peak_bytes = snapshot_db_peak + seg_cache_growth + pilot_import
         semantic_peak_bytes = (
             math.ceil(projected_index_bytes * SEMANTIC_INDEX_PEAK_MULTIPLIER)
-            + semantic_snapshot_peak_bytes
-            + projected_cache_growth
+            + snapshot_db_peak
+            + max(projected_cache_growth, seg_cache_growth)
+            + pilot_import
         )
-        if exact_base <= EMPTY_EXACT_SCHEMA_BYTES and matching_snap_bytes == 0 and matched_win == 0:
+        if exact_base <= EMPTY_EXACT_SCHEMA_BYTES and matching_snap_bytes == 0 and matched_win == 0 and pilot_import == 0:
             semantic_peak_bytes = max(semantic_peak_bytes, EMPTY_EXACT_SCHEMA_BYTES)
 
     estimates = {

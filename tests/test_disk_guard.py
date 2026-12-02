@@ -1227,11 +1227,48 @@ def test_semantic_in_writer_refusal_skips_config_repair_and_pins_exact_generatio
         return result
 
     monkeypatch.setattr(sem, '_build_config', inject_new_book_and_sync)
-    with pytest.raises(InsufficientDiskSpace, match='semantic index build'):
+    with pytest.raises(InsufficientDiskSpace, match='Nothing was written'):
         sem.build_index(race_lib)
+    # Pre-cache generation validation caught the change before writing cache, progress, or marker files.
+    assert not (race_lib.state / 'semantic' / 'snapshots').exists()
+    assert not (race_lib.state / 'semantic' / 'cache').exists()
+    assert not (race_lib.state / 'semantic' / 'progress.json').exists()
+    assert not (race_lib.state / 'semantic' / 'windowing-openai.json').exists()
+    assert race_reserves == []
+    assert race_calls == []
+
+    # 2a-late: Even if G2 replaces G1 AFTER _cache and _progress('preparing') already ran,
+    # the interrupted attempt finalizes progress.json to 'pending' and the refused retry
+    # reports truthfully that preparation files remain (never claiming 'Nothing was written').
+    monkeypatch.setattr(sem, '_build_config', original_build_config)
+    original_snapshot = sem._snapshot
+    late_triggered = [False]
+    current_peak = disk_space_report(race_lib)['estimates']['semantic_peak_bytes']
+    race_space[0] = DEFAULT_SAFETY_MARGIN_BYTES + current_peak + 50_000
+
+    def inject_sync_inside_snapshot(target_lib, config, cache, **kwargs):
+        if not late_triggered[0] and target_lib is race_lib:
+            late_triggered[0] = True
+            make_distinct_book(race_root / 'HugeLate' / 'HugeLate.docx', chapters=20, words_per_para=35, seed='onyx')
+            saved_space = race_space[0]
+            race_space[0] = 50_000_000_000
+            race_lib.sync(semantic=False)
+            race_space[0] = saved_space
+        return original_snapshot(target_lib, config, cache, **kwargs)
+
+    monkeypatch.setattr(sem, '_snapshot', inject_sync_inside_snapshot)
+    with pytest.raises(InsufficientDiskSpace) as late_exc:
+        sem.build_index(race_lib)
+    late_msg = str(late_exc.value)
+    assert 'Nothing was written' not in late_msg
+    assert 'Preparation files from an interrupted attempt remain' in late_msg
+    assert late_exc.value.details.get('preparation_artifacts_retained') is True
+    progress_record = json.loads((race_lib.state / 'semantic' / 'progress.json').read_text())
+    assert progress_record['state'] == 'pending'
     assert not (race_lib.state / 'semantic' / 'snapshots').exists()
     assert race_reserves == []
     assert race_calls == []
+    monkeypatch.setattr(sem, '_snapshot', original_snapshot)
 
     # 2b: Sustained concurrent exact-generation change raises ExactGenerationChanged (never a provider
     # failure in intake!), and sibling estimate_index also rejects stale generations.
@@ -1253,7 +1290,7 @@ def test_semantic_in_writer_refusal_skips_config_repair_and_pins_exact_generatio
     assert race_reserves == []
     assert race_calls == []
 
-    with pytest.raises(sem.ExactGenerationChanged, match='exact index changed before semantic indexing started'):
+    with pytest.raises(sem.ExactGenerationChanged, match='exact index changed before semantic snapshot preparation started'):
         sem.estimate_index(race_lib, engine='openai')
     assert not (race_lib.state / 'semantic' / 'snapshots').exists()
 
@@ -1269,6 +1306,108 @@ def test_semantic_in_writer_refusal_skips_config_repair_and_pins_exact_generatio
     assert paused['reason_code'] == 'exact_index_changed'
     assert race_reserves == []
     assert race_calls == []
+
+
+def test_resume_intake_allows_semantic_stage_when_already_covered_on_low_disk(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    source = make_book(root / 'Alpha' / 'Alpha.docx', chapters=2, repeats=4)
+    space = [50_000_000_000]
+    lib = Library(root, free_space=lambda _p: space[0])
+    enable_openai_semantic(lib)
+    fake_openai(monkeypatch, lib.state)
+
+    job = intake.enqueue_intake(lib, source.parent, {'provider': 'local', 'metadata': {'title': 'Alpha'}})
+    assert intake.run_next(lib) is True  # exact stage -> moves to semantic
+    after_exact = intake.intake_status(lib, job['id'])
+    assert after_exact['stage'] == 'semantic'
+
+    # Publish a semantic index that already covers this intake's exact authorized scope.
+    bindings = sem.intake_source_bindings(lib, after_exact['files'])
+    published = sem.build_index(lib, allowed_file_ids=sorted(bindings), source_bindings=bindings)
+    assert published['changed'] is True
+
+    # Pause the intake at stage='semantic', then drop free space well below the 1 GB margin.
+    paused = intake.pause_intake(lib, job['id'], after_exact['version'])
+    assert paused['status'] == 'paused'
+    assert paused['stage'] == 'semantic'
+
+    space[0] = 500_000_000
+    # Because semantic_build_needed is False for this already-covered scope, resume succeeds!
+    resumed = intake.resume_intake(lib, job['id'], paused['version'])
+    assert resumed['status'] == 'queued'
+    assert intake.run_next(lib) is True
+    finished = intake.intake_status(lib, job['id'])
+    assert finished['readiness']['semantic'] == 'ready'
+
+
+def test_estimate_index_budgets_segmentation_and_compatible_pilot_cache_writes(tmp_path):
+    from book_library import openai_windowing
+
+    root = tmp_path / 'books'
+    make_distinct_book(root / 'Alpha' / 'Alpha.docx', chapters=8, words_per_para=20, seed='cedar')
+    space = [50_000_000_000]
+    lib = Library(root, free_space=lambda _p: space[0])
+    lib.sync(semantic=False)
+
+    est_no_pilot = disk_space_report(lib, engine='openai')['estimates']
+    exact_bytes = est_no_pilot['basis']['current_exact_generation_bytes']
+    raw_snap_only = math.ceil(
+        math.ceil(exact_bytes * disk_guard._INITIAL_SEMANTIC_RATIOS['openai']['snapshot'])
+        * disk_guard.SEMANTIC_SNAPSHOT_PEAK_MULTIPLIER
+    )
+    # Snapshot estimate already includes uncached segmentation cache writes beyond the raw snapshot DB.
+    assert est_no_pilot['semantic_snapshot_peak_bytes'] > raw_snap_only
+
+    # Add a valid manifest-bound frozen pilot with 200 KB of unimported vector batches.
+    pilot_root = lib.state / 'pilot'
+    pilot_dir = pilot_root / 'openai'
+    fp = 'pilotfp001'
+    builds_dir = pilot_dir / 'builds' / fp
+    builds_dir.mkdir(parents=True)
+    work_ids = [f'work_pilot_{i:02d}' for i in range(12)]
+    queries = [{'id': f'q_{i:02d}', 'query': f'Synthetic query {i}'} for i in range(24)]
+    windows = [{'id': f'win_{i:02d}', 'work_id': wid, 'text': f'Synthetic pilot window {i}'} for i, wid in enumerate(work_ids)]
+    manifest = {
+        'frozen': True,
+        'query_count': 24,
+        'queries_sha256': disk_guard._canonical_hash(queries),
+        'work_ids': work_ids,
+        'windows_sha256': disk_guard._canonical_hash(windows),
+        'tokenizer_revision': 'pinned-rev-001',
+    }
+    (pilot_root / 'queries.json').write_text(json.dumps(queries))
+    (pilot_root / 'windows.json').write_text(json.dumps(windows))
+    (pilot_root / 'manifest.json').write_text(json.dumps(manifest))
+    cfg = openai_windowing.config()
+    engine_info = {
+        **cfg,
+        'cache_fingerprint': fp,
+        'manifest_hash': disk_guard._canonical_hash(manifest),
+        'windows_sha256': manifest['windows_sha256'],
+    }
+    (pilot_dir / 'engine.json').write_text(json.dumps(engine_info))
+    batch_key = disk_guard._canonical_hash({'binding': fp, 'offset': 0, 'windows': windows})
+    (builds_dir / f'batch-{batch_key}.npy').write_bytes(b'p' * 200_000)
+
+    est_with_pilot = disk_space_report(lib, engine='openai')['estimates']
+    expected_pilot_budget = math.ceil(200_000 * 1.15)
+    assert est_with_pilot['semantic_snapshot_peak_bytes'] == est_no_pilot['semantic_snapshot_peak_bytes'] + expected_pilot_budget
+    assert est_with_pilot['semantic_peak_bytes'] == est_no_pilot['semantic_peak_bytes'] + expected_pilot_budget
+
+    # Free space that covers snapshot + segmentation without the pilot import refuses before writing cache/.
+    before = tree_snapshot(lib.state)
+    space[0] = DEFAULT_SAFETY_MARGIN_BYTES + est_no_pilot['semantic_snapshot_peak_bytes']
+    with pytest.raises(InsufficientDiskSpace, match='semantic snapshot preparation'):
+        sem.estimate_index(lib, engine='openai')
+    assert not (lib.state / 'semantic').exists()
+    assert tree_snapshot(lib.state) == before
+
+    # A stale/unbound pilot (mismatched manifest_hash) adds zero import budget.
+    (pilot_dir / 'engine.json').write_text(json.dumps({**engine_info, 'manifest_hash': 'stale-hash'}))
+    est_stale_pilot = disk_space_report(lib, engine='openai')['estimates']
+    assert est_stale_pilot['semantic_snapshot_peak_bytes'] == est_no_pilot['semantic_snapshot_peak_bytes']
+    assert est_stale_pilot['semantic_peak_bytes'] == est_no_pilot['semantic_peak_bytes']
+
 
 
 
