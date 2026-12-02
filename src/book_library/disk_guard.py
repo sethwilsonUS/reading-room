@@ -1306,6 +1306,37 @@ def _build_label(build: str) -> str:
     }.get(build, f'{build} build')
 
 
+def reword_refusal(
+    exc: InsufficientDiskSpace,
+    *,
+    reassurance: str,
+    prefix: str | None = None,
+    **extra_details,
+) -> InsufficientDiskSpace:
+    """Return an InsufficientDiskSpace preserving all numbers with stage-accurate wording."""
+    lead = prefix or f'Not enough free disk space to start the {_build_label(exc.build)}.'
+    message = (
+        f'{lead} '
+        f'Estimated peak space needed: {format_bytes(exc.estimated_peak_bytes)}. '
+        f'Current free space: {format_bytes(exc.free_bytes)}, leaving '
+        f'{format_bytes(exc.available_for_build_bytes)} available after the '
+        f'{format_bytes(exc.safety_margin_bytes)} safety margin. '
+        f'Free at least {format_bytes(exc.shortfall_bytes)} '
+        '(or run library storage compact) and try again. '
+        f'{reassurance}'
+    )
+    return InsufficientDiskSpace(
+        message,
+        build=exc.build,
+        free_bytes=exc.free_bytes,
+        safety_margin_bytes=exc.safety_margin_bytes,
+        available_for_build_bytes=exc.available_for_build_bytes,
+        estimated_peak_bytes=exc.estimated_peak_bytes,
+        shortfall_bytes=exc.shortfall_bytes,
+        details={**exc.details, **extra_details},
+    )
+
+
 def check_build_space(
     lib,
     build: str,

@@ -590,10 +590,21 @@ def estimate_index(lib, *, engine=None):
         raise ValueError('Choose local or openai semantic search.')
     if not lib._active():
         raise ValueError('Create the local text index first with library sync --exact; estimation never grants paid permission.')
-    from .disk_guard import check_build_space
+    from .disk_guard import InsufficientDiskSpace, check_build_space, reword_refusal
     check_build_space(lib, 'semantic_snapshot', engine=engine)
-    with writer(_root(lib)):
-        space_check = check_build_space(lib, 'semantic_snapshot', engine=engine)
+    root = _root(lib)
+    lock_created = not (root / 'writer.lock').exists()
+    with writer(root):
+        try:
+            space_check = check_build_space(lib, 'semantic_snapshot', engine=engine)
+        except InsufficientDiskSpace as exc:
+            if lock_created:
+                raise reword_refusal(
+                    exc,
+                    reassurance='No snapshot, cache preparation, or paid requests were started.',
+                    lock_created=True,
+                ) from None
+            raise
         checked_generation = space_check.get('exact_generation')
         if not checked_generation or lib._active().get('generation') != checked_generation:
             raise ExactGenerationChanged('The exact index changed before semantic snapshot preparation started; retry to check disk space against the current exact index.')
@@ -647,13 +658,14 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
         raise ValueError('Build the exact-text index before semantic indexing.')
     batch_size = min(256, max(1, int(batch_size or (256 if engine == 'openai' else 128))))
     root = _root(lib)
-    from .disk_guard import InsufficientDiskSpace, check_build_space, format_bytes, semantic_build_needed
+    from .disk_guard import InsufficientDiskSpace, check_build_space, reword_refusal, semantic_build_needed
     scope_kind = 'intake' if allowed_file_ids is not None else 'whole_library'
     if semantic_build_needed(lib, force=force, allowed_file_ids=allowed_file_ids, source_bindings=source_bindings):
         check_build_space(lib, 'semantic', engine=engine, scope=scope_kind, allowed_file_ids=allowed_file_ids)
     orig_allowed_file_ids = allowed_file_ids
     orig_source_bindings = source_bindings
     had_prior_prep = False
+    lock_created = not (root / 'writer.lock').exists()
     with writer(root):
         for attempt in range(2):
             current = _current(lib)
@@ -680,26 +692,17 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                 space_check = check_build_space(lib, 'semantic', engine=engine, scope=scope_kind, allowed_file_ids=allowed_file_ids)
             except InsufficientDiskSpace as exc:
                 if had_prior_prep:
-                    msg = (
-                        'Not enough free disk space to start the semantic index build after the exact index changed. '
-                        f'Estimated peak space needed: {format_bytes(exc.estimated_peak_bytes)}. '
-                        f'Current free space: {format_bytes(exc.free_bytes)}, leaving '
-                        f'{format_bytes(exc.available_for_build_bytes)} available after the '
-                        f'{format_bytes(exc.safety_margin_bytes)} safety margin. '
-                        f'Free at least {format_bytes(exc.shortfall_bytes)} '
-                        '(or run library storage compact) and try again. '
-                        'Preparation files from an interrupted attempt remain, '
-                        'but no semantic snapshot, index, or paid requests were started.'
-                    )
-                    raise InsufficientDiskSpace(
-                        msg,
-                        build=exc.build,
-                        free_bytes=exc.free_bytes,
-                        safety_margin_bytes=exc.safety_margin_bytes,
-                        available_for_build_bytes=exc.available_for_build_bytes,
-                        estimated_peak_bytes=exc.estimated_peak_bytes,
-                        shortfall_bytes=exc.shortfall_bytes,
-                        details={**exc.details, 'preparation_artifacts_retained': True},
+                    raise reword_refusal(
+                        exc,
+                        prefix='Not enough free disk space to start the semantic index build after the exact index changed.',
+                        reassurance='Preparation files from an interrupted attempt remain, but no semantic snapshot, index, or paid requests were started.',
+                        preparation_artifacts_retained=True,
+                    ) from None
+                if lock_created:
+                    raise reword_refusal(
+                        exc,
+                        reassurance='No semantic snapshot, index, cache preparation, or paid requests were started.',
+                        lock_created=True,
                     ) from None
                 raise
             checked_generation = space_check.get('exact_generation')

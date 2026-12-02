@@ -1227,9 +1227,14 @@ def test_semantic_in_writer_refusal_skips_config_repair_and_pins_exact_generatio
         return result
 
     monkeypatch.setattr(sem, '_build_config', inject_new_book_and_sync)
-    with pytest.raises(InsufficientDiskSpace, match='Nothing was written'):
+    with pytest.raises(InsufficientDiskSpace) as retry_exc:
         sem.build_index(race_lib)
-    # Pre-cache generation validation caught the change before writing cache, progress, or marker files.
+    # Pre-cache generation validation caught the change before writing cache, progress, or marker files,
+    # and because writer(root) created semantic/writer.lock on this first attempt, the message accurately
+    # states that no semantic snapshot, index, cache preparation, or paid requests were started.
+    assert 'Nothing was written' not in str(retry_exc.value)
+    assert 'No semantic snapshot, index, cache preparation, or paid requests were started.' in str(retry_exc.value)
+    assert retry_exc.value.details.get('lock_created') is True
     assert not (race_lib.state / 'semantic' / 'snapshots').exists()
     assert not (race_lib.state / 'semantic' / 'cache').exists()
     assert not (race_lib.state / 'semantic' / 'progress.json').exists()
@@ -1358,7 +1363,9 @@ def test_estimate_index_budgets_segmentation_and_compatible_pilot_cache_writes(t
     # Snapshot estimate already includes uncached segmentation cache writes beyond the raw snapshot DB.
     assert est_no_pilot['semantic_snapshot_peak_bytes'] > raw_snap_only
 
-    # Add a valid manifest-bound frozen pilot with 200 KB of unimported vector batches.
+    # Add a valid manifest-bound frozen pilot with a real loadable float32 NumPy batch.
+    import numpy as np
+
     pilot_root = lib.state / 'pilot'
     pilot_dir = pilot_root / 'openai'
     fp = 'pilotfp001'
@@ -1387,10 +1394,13 @@ def test_estimate_index_budgets_segmentation_and_compatible_pilot_cache_writes(t
     }
     (pilot_dir / 'engine.json').write_text(json.dumps(engine_info))
     batch_key = disk_guard._canonical_hash({'binding': fp, 'offset': 0, 'windows': windows})
-    (builds_dir / f'batch-{batch_key}.npy').write_bytes(b'p' * 200_000)
+    batch_path = builds_dir / f'batch-{batch_key}.npy'
+    vectors = np.full((len(windows), cfg['dimensions']), 1.0 / math.sqrt(cfg['dimensions']), dtype=np.float32)
+    np.save(batch_path, vectors)
+    batch_bytes = batch_path.stat().st_size
 
     est_with_pilot = disk_space_report(lib, engine='openai')['estimates']
-    expected_pilot_budget = math.ceil(200_000 * 1.15)
+    expected_pilot_budget = math.ceil(batch_bytes * 1.15)
     assert est_with_pilot['semantic_snapshot_peak_bytes'] == est_no_pilot['semantic_snapshot_peak_bytes'] + expected_pilot_budget
     assert est_with_pilot['semantic_peak_bytes'] == est_no_pilot['semantic_peak_bytes'] + expected_pilot_budget
 
@@ -1402,13 +1412,73 @@ def test_estimate_index_budgets_segmentation_and_compatible_pilot_cache_writes(t
     assert not (lib.state / 'semantic').exists()
     assert tree_snapshot(lib.state) == before
 
-    # A stale/unbound pilot (mismatched manifest_hash) adds zero import budget.
+    # Sufficient-space control: estimate_index actually imports all 12 pilot vectors into cache.
+    space[0] = 50_000_000_000
+    est_result = sem.estimate_index(lib, engine='openai')
+    assert est_result['pilot_vectors_imported'] == len(windows)
+    assert est_result['local_cache_writes'] is True
+    # Once imported, the pilot marker suppresses re-budgeting those pilot batches.
+    assert disk_guard._pilot_import_bytes(lib, 'openai', {}) == 0
+
+    # Reset semantic/ and corrupt manifest_hash: a stale/unbound pilot adds zero budget and imports 0 vectors.
+    shutil.rmtree(lib.state / 'semantic')
     (pilot_dir / 'engine.json').write_text(json.dumps({**engine_info, 'manifest_hash': 'stale-hash'}))
     est_stale_pilot = disk_space_report(lib, engine='openai')['estimates']
     assert est_stale_pilot['semantic_snapshot_peak_bytes'] == est_no_pilot['semantic_snapshot_peak_bytes']
     assert est_stale_pilot['semantic_peak_bytes'] == est_no_pilot['semantic_peak_bytes']
+    stale_result = sem.estimate_index(lib, engine='openai')
+    assert stale_result['pilot_vectors_imported'] == 0
 
 
+def test_estimate_index_in_writer_refusal_after_lock_creation_does_not_claim_nothing_written(tmp_path):
+    root = tmp_path / 'books'
+    make_book(root / 'Alpha' / 'Alpha.docx', chapters=2, repeats=3)
+    probes = [50_000_000_000]
+    call_index = [0]
 
+    def scripted_space(_path):
+        idx = min(call_index[0], len(probes) - 1)
+        call_index[0] += 1
+        return probes[idx]
+
+    lib = Library(root, free_space=scripted_space)
+    lib.sync(semantic=False)
+    assert not (lib.state / 'semantic').exists()
+
+    # Probe 1 (pre-lock) passes; writer(semantic/) creates semantic/writer.lock; probe 2 refuses.
+    probes[:] = [50_000_000_000, 500_000_000]
+    call_index[0] = 0
+    with pytest.raises(InsufficientDiskSpace) as exc_info:
+        sem.estimate_index(lib, engine='openai')
+    message = str(exc_info.value)
+    assert 'Nothing was written' not in message
+    assert 'No snapshot, cache preparation, or paid requests were started.' in message
+    assert exc_info.value.details.get('lock_created') is True
+    assert (lib.state / 'semantic' / 'writer.lock').exists()
+    assert not (lib.state / 'semantic' / 'snapshots').exists()
+    assert not (lib.state / 'semantic' / 'cache').exists()
+
+    # Sibling check for exact sync: pre-lock probe passes, writer(.library) creates writer.lock,
+    # and the in-writer probe refuses without claiming 'Nothing was written'.
+    fresh_root = tmp_path / 'fresh-books'
+    make_book(fresh_root / 'Beta' / 'Beta.docx', chapters=2, repeats=3)
+    exact_probes = [50_000_000_000, 500_000_000]
+    exact_idx = [0]
+
+    def exact_scripted(_path):
+        idx = min(exact_idx[0], len(exact_probes) - 1)
+        exact_idx[0] += 1
+        return exact_probes[idx]
+
+    fresh_lib = Library(fresh_root, free_space=exact_scripted)
+    assert not (fresh_lib.state / 'writer.lock').exists()
+    with pytest.raises(InsufficientDiskSpace) as exact_exc:
+        fresh_lib.sync(semantic=False)
+    exact_msg = str(exact_exc.value)
+    assert 'Nothing was written' not in exact_msg
+    assert 'No index files were written; your existing index and source books were not changed.' in exact_msg
+    assert exact_exc.value.details.get('lock_created') is True
+    assert (fresh_lib.state / 'writer.lock').exists()
+    assert not (fresh_lib.state / 'generations').exists()
 
 

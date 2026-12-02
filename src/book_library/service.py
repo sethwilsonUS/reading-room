@@ -283,20 +283,33 @@ class Library:
             hint=Path(path).expanduser().resolve()
             if hint!=self.root and self.root not in hint.parents: raise ValueError('sync --path must be inside the library.')
         if not self.root.is_dir(): raise ValueError('Library root does not exist: '+str(self.root))
-        from .disk_guard import check_build_space, exact_build_needed
+        from .disk_guard import InsufficientDiskSpace, check_build_space, exact_build_needed, reword_refusal
         if exact_build_needed(self,rebuild=rebuild):
             check_build_space(self,'exact')
+        lock_created=not (self.state/'writer.lock').exists()
         with writer(self.state):
             checked_exact=False
+            def _check_exact_space(*,post_init=False):
+                try:
+                    check_build_space(self,'exact')
+                except InsufficientDiskSpace as exc:
+                    if lock_created or post_init:
+                        extra={'lock_created':True} if lock_created else {}
+                        raise reword_refusal(
+                            exc,
+                            reassurance='No index files were written; your existing index and source books were not changed.',
+                            **extra,
+                        ) from None
+                    raise
             if exact_build_needed(self,rebuild=rebuild):
-                check_build_space(self,'exact')
+                _check_exact_space()
                 checked_exact=True
             self._initialize(); cat=self._catalog(); bootstrapped=self._bootstrap(cat)
             inventory=self._inventory()  # Complete scan must succeed before missing-file tombstones.
             bypath={f['path']:f for f in cat['files'].values()}
             missing=[f for f in cat['files'].values() if f['path'] not in inventory]
             if not checked_exact and (bootstrapped or any(f.get('available') for f in missing)):
-                check_build_space(self,'exact')
+                _check_exact_space(post_init=True)
                 checked_exact=True
             changed=bootstrapped; extracted=0; errors=[]
             from .extract import extract_file
@@ -308,12 +321,12 @@ class Library:
                 if same_source and cache_present and f.get('state')=='ready' and f.get('extract_version')==EXTRACT_VERSION:
                     if not f.get('available'):
                         if not checked_exact:
-                            check_build_space(self,'exact')
+                            _check_exact_space(post_init=True)
                             checked_exact=True
                         changed=True
                     f['available']=True; continue
                 if not checked_exact:
-                    check_build_space(self,'exact')
+                    _check_exact_space(post_init=True)
                     checked_exact=True
                 sha=f['sha256'] if same_source else digest(source)
                 if not f:
@@ -360,7 +373,7 @@ class Library:
                 retention=maintain_structure_caches(self)
                 return {'changed':False,'extracted':0,'generation':current['generation'],'seconds':round(time.perf_counter()-start,3),'errors':errors,'structure_retention':retention}
             if not checked_exact:
-                check_build_space(self,'exact')
+                _check_exact_space(post_init=True)
             cat['updated_at']=now(); atomic_json(self.state/'catalog.json',cat)
             # Extraction caches are disposable. Before publishing a new generation,
             # repair missing/corrupt derived data from its intact source. A damaged
