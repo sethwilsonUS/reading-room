@@ -4,6 +4,7 @@ from zipfile import ZipFile
 
 import pytest
 
+from book_library import block_records
 from test_service import docx, seed
 
 
@@ -135,8 +136,11 @@ def test_page_marker_navigation_resolves_only_members_and_keeps_continuation(tmp
     lib = Library(root)
     lib.sync(semantic=False)
     with lib._db() as db:
-        members = [(json.loads(row['data']), row['unit_id']) for row in db.execute(
-            'SELECT b.data,ub.unit_id FROM blocks b JOIN unit_blocks ub ON ub.block_id=b.id ORDER BY ub.ordinal')]
+        members = [
+            (block, row['id'])
+            for row in db.execute('SELECT id FROM reading_units ORDER BY ordinal')
+            for block in block_records.blocks_for_unit(db, row['id'])
+        ]
     markers = {block['locator']['element_id']: (block['id'], unit) for block, unit in members if block['kind'] == 'pagebreak'}
     unit = markers['start'][1]
     first = next(block['id'] for block, owner in members if owner == unit and block['text'].startswith('Opening argument.'))

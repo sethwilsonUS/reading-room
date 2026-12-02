@@ -98,13 +98,18 @@ unknown paths remain visible in the command output; retry after active work
 finishes. Missing or inconsistent ownership information is preserved for review.
 This command neither rebuilds an index nor makes paid requests.
 
-Exact indexing keeps its current and previous generation. Structure caches use
-gzip and retain references from the retained exact generations; maintenance also
-runs after a successful or unchanged exact sync. Semantic indexing retains its
-current and previous generation and the snapshots they need. New semantic
-generations share their immutable snapshot lookup database instead of copying
-its text into another database. Older generation-local lookup files remain
-readable and are retired through normal generation retention.
+Exact indexing keeps its current and previous generation. Rebuilt exact
+generations store each paragraph block's text once (without duplicating it
+inside per-block metadata) and keep repeated file paths, heading paths, locator
+members, and section defaults once per file, section, or book. Older exact
+generations remain readable until a normal sync replaces them and normal
+generation retention retires the older copy. Structure caches use gzip and retain
+references from the retained exact generations; maintenance also runs after a
+successful or unchanged exact sync. Semantic indexing retains its current and
+previous generation and the snapshots they need. New semantic generations share
+their immutable snapshot lookup database instead of copying its text into
+another database. Older generation-local lookup files remain readable and are
+retired through normal generation retention.
 
 Interrupted semantic builds and deletions record their owned temporary files,
 so later maintenance can resume cleanup. Unrecognized legacy leftovers are not
