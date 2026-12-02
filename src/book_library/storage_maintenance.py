@@ -123,7 +123,7 @@ def storage(lib, *, compact=False):
 
     from .disk_guard import disk_space_report
     parts = ('generations', 'structure-analysis', 'extractions', 'semantic/generations',
-             'semantic/snapshots', 'semantic/cache', 'semantic/queries', 'pilot', 'work-records')
+             'semantic/snapshots', 'semantic/cache', 'semantic/queries', 'pilot', 'work-records', 'mcp')
     return {'root': str(lib.root), 'state': str(lib.state),
             'mode': 'compact' if compact else 'report',
             'usage': _usage(lib.state),

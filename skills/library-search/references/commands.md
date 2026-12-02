@@ -30,6 +30,7 @@ library series list --json
 library project list --json
 library work-record show PROJECT_ID --json
 library usage --json
+library mcp
 library serve
 ```
 
@@ -251,6 +252,17 @@ library work-record export PROJECT_ID --format markdown --json
 ```
 
 `verify` exits non-zero and reports exact issues if any entry was altered, removed, inserted, or reordered. Manual AI entries are labelled as attested by the author, not verified by the library. Exports place the process summary of the author's own work before AI assistance, followed by the complete timeline appendix.
+
+## Local MCP server (stdio)
+
+```sh
+library mcp
+library --root /absolute/path/to/books mcp --agent-name 'Codex'
+```
+
+`library mcp` serves the local Reading Room Model Context Protocol server over stdio with no network listener (diagnostics go strictly to `stderr`; `stdout` carries only JSON-RPC frames). It speaks MCP `2026-07-28` (`server/discover`, stateless per-request envelopes, `resultType`, deterministic tool order) and also accepts the legacy `initialize` handshake.
+
+Current initial tools: `list_projects`, `open_project`, `search`, and `continue_search`. Call `list_projects` and `open_project` first to obtain a server-issued `project_handle`, then supply `project_handle` on every `search` and `continue_search` call. `search` uses the same service layer as the CLI, defaults to wholly local exact-text search (`exact=true`), returns bounded pages with opaque continuation handles, and records `agent_search` entries when the Project work record is enabled. Reading, citing, and usage-recording tools remain CLI-only until follow-up MCP work lands.
 
 ## Usage history
 

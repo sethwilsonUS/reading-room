@@ -37,6 +37,7 @@ The library opens in its own window; closing the window stops the server it star
 - Editable metadata, research focuses, classifications, and separate research-use history.
 - Private Courses (term, pasted syllabus Project AI policy, and required/recommended reading list), Series (recurring work without a syllabus), and Projects referenced by stable identity from research-use history.
 - Tamper-evident, append-only Project work records (on by default for Course projects, toggleable for any Project or Series), with Manual AI entries, hash-chain verification, and screen-reader-friendly HTML and Markdown timeline exports that present the author's own work first.
+- Local stdio MCP server (`./bin/library mcp`, zero network listeners) exposing project discovery (`list_projects`, `open_project`) and project-scoped library search (`search`, `continue_search`) with CLI parity, typed structured output, continuation paging, and automatic agent attribution in enabled Project work records.
 - Durable source selections and corrections that survive index rebuilds.
 - Local storage reporting and cache compaction without rebuilding indexes or making paid requests.
 

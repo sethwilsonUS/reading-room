@@ -1,0 +1,1048 @@
+"""End-to-end tests for the local stdio Reading Room MCP server (Ticket 15, ADR 0013)."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import warnings
+
+import anyio
+import jsonschema
+from mcp.client import Client
+from mcp.client.stdio import StdioServerParameters, stdio_client
+from mcp.shared.exceptions import MCPDeprecationWarning, MCPError
+import mcp_types as types
+import pytest
+
+from book_library.cli import main as cli_main, parser as cli_parser, run as cli_run
+from book_library.mcp_server import (
+    MCP_PRODUCER,
+    SERVER_NAME,
+    SERVER_TITLE,
+    TOOL_ORDER,
+    create_mcp_server,
+)
+from book_library.mcp_server.handles import (
+    CONTINUATIONS_DIRNAME,
+    MAX_CONTINUATION_SNAPSHOTS,
+    MCP_STATE_DIRNAME,
+    SIGNING_KEY_FILENAME,
+    issue_search_continuation,
+    save_search_snapshot,
+    verify_project_handle,
+    verify_search_continuation,
+)
+from book_library.service import Library
+from book_library.work_record import LOG_FILENAME
+from book_library.work_records import WORK_RECORDS_DIRNAME
+from test_service import docx, seed
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _seed_synthetic_library(root: Path) -> Library:
+    """Create a multi-book synthetic library with direct and connection matches."""
+    p1 = docx(
+        root / 'River Studies' / 'river-studies.docx',
+        [
+            ('Heading1', 'Morning River'),
+            'Copper birds gather beside the bright river at dawn while travelers note the current.',
+            ('Heading1', 'Harbor Lanterns'),
+            'Copper birds circle above the harbor lanterns and quiet timber docks in winter.',
+            ('Heading1', 'Estuary Tides'),
+            'Estuary water shifts slowly across tidal marshland without mentioning any metal birds.',
+        ],
+    )
+    p2 = docx(
+        root / 'Bridge Notes' / 'bridge-notes.docx',
+        [
+            ('Heading1', 'Stone Bridge'),
+            'Copper birds rest along the stone bridge arches after summer rainstorms.',
+            ('Heading1', 'Hillside Bells'),
+            'Copper bells ring across the valley whenever travelers cross the eastern pass.',
+        ],
+    )
+    p3 = docx(
+        root / 'Meadow Almanac' / 'meadow-almanac.docx',
+        [
+            ('Heading1', 'Reed Marshes'),
+            'Copper birds return to the reed marshes every autumn beside clear water.',
+            ('Heading1', 'Dry Orchard'),
+            'Only copper coins and dry parchment remained inside the cedar chest.',
+        ],
+    )
+    p4 = docx(
+        root / 'Lantern Essays' / 'lantern-essays.docx',
+        [
+            ('Heading1', 'Shoreline Watch'),
+            'Copper birds sweep above the shoreline watchtower at twilight.',
+            ('Heading1', 'Tidal Reflections'),
+            'Water memory and ecology shape how communities care for coastal watersheds.',
+        ],
+    )
+    return seed(
+        root,
+        [
+            {'title': 'River Studies', 'author': 'M. Finch', 'paths': [p1]},
+            {'title': 'Bridge Notes', 'author': 'A. Wren', 'paths': [p2]},
+            {'title': 'Meadow Almanac', 'author': 'R. Lark', 'paths': [p3]},
+            {'title': 'Lantern Essays', 'author': 'S. Heron', 'paths': [p4]},
+        ],
+    )
+
+
+def _stdio_params(root: Path, *extra_args: str, extra_env: dict[str, str] | None = None) -> StdioServerParameters:
+    env = {
+        'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+        'PYTHONPATH': str(REPO_ROOT / 'src'),
+    }
+    if extra_env:
+        env.update(extra_env)
+    return StdioServerParameters(
+        command=sys.executable,
+        args=['-m', 'book_library.cli', '--root', str(root), 'mcp', *extra_args],
+        env=env,
+        cwd=str(REPO_ROOT),
+    )
+
+
+def _cli_search_json(root: Path, query: str, *extra_args: str) -> dict:
+    args = cli_parser().parse_args(['--root', str(root), 'search', query, *extra_args, '--json'])
+    return cli_run(args)
+
+
+def _send_raw_jsonrpc(root: Path, messages: list[dict], *extra_args: str) -> tuple[list[dict], str, int]:
+    """Run the real stdio server subprocess with interactive newline-delimited JSON-RPC frames."""
+    env = {
+        'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+        'PYTHONPATH': str(REPO_ROOT / 'src'),
+    }
+    with subprocess.Popen(
+        [sys.executable, '-m', 'book_library.cli', '--root', str(root), 'mcp', *extra_args],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        cwd=str(REPO_ROOT),
+    ) as proc:
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        responses: list[dict] = []
+        try:
+            for msg in messages:
+                proc.stdin.write(json.dumps(msg, separators=(',', ':')) + '\n')
+                proc.stdin.flush()
+                if 'id' in msg:
+                    line = proc.stdout.readline()
+                    assert line, f'EOF waiting for response to request id={msg["id"]!r}'
+                    assert line.strip(), 'Empty blank line leaked onto stdout'
+                    responses.append(json.loads(line))
+            proc.stdin.close()
+            trailing = proc.stdout.read()
+            assert trailing == '', f'Unexpected trailing bytes on stdout: {trailing!r}'
+            stderr_text = proc.stderr.read()
+            rc = proc.wait(timeout=15)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+    return responses, stderr_text, rc
+
+
+def test_modern_discovery_capabilities_tool_order_and_legacy_compatibility(tmp_path):
+    """Verify 2026-07-28 server/discover, resultType, deterministic tool order, and legacy initialize."""
+    root = tmp_path / 'books'
+    lib = _seed_synthetic_library(root)
+    course = lib.create_course(
+        term='Spring 2027',
+        title='Christian Ethics',
+        ai_policy='Keep project work records and verify quotations.',
+    )
+    proj = lib.create_project(title='River Metaphors Essay', course_id=course['id'])
+
+    # 1. Raw 2026-07-28 wire check: server/discover, resultType, capabilities, deprecated methods, stderr-only logs.
+    envelope = {
+        'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+        'io.modelcontextprotocol/clientCapabilities': {},
+        'io.modelcontextprotocol/clientInfo': {'name': 'WireProbe', 'version': '2.0'},
+    }
+    responses, stderr_text, rc = _send_raw_jsonrpc(
+        root,
+        [
+            {'jsonrpc': '2.0', 'id': 1, 'method': 'server/discover', 'params': {'_meta': envelope}},
+            {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list', 'params': {'_meta': envelope}},
+            {'jsonrpc': '2.0', 'id': 3, 'method': 'logging/setLevel', 'params': {'level': 'info', '_meta': envelope}},
+            {'jsonrpc': '2.0', 'id': 4, 'method': 'resources/list', 'params': {'_meta': envelope}},
+            {'jsonrpc': '2.0', 'id': 5, 'method': 'prompts/list', 'params': {'_meta': envelope}},
+            {'jsonrpc': '2.0', 'id': 6, 'method': 'tools/list', 'params': {'cursor': 'bogus', '_meta': envelope}},
+            {'jsonrpc': '2.0', 'id': 7, 'method': 'tools/call', 'params': {'name': 'nonexistent_tool', 'arguments': {}, '_meta': envelope}},
+            {'jsonrpc': '2.0', 'id': 8, 'method': 'tools/call', 'params': {'name': 'search', 'arguments': {'query': 'copper birds'}, '_meta': envelope}},
+        ],
+    )
+    assert rc == 0, stderr_text
+    by_id = {item['id']: item for item in responses}
+
+    discover = by_id[1]['result']
+    assert discover['resultType'] == 'complete'
+    assert '2026-07-28' in discover['supportedVersions']
+    assert discover['cacheScope'] == 'private'
+    assert discover['ttlMs'] == 60_000
+    assert discover['capabilities'] == {'tools': {'listChanged': False}}
+    assert discover['_meta']['io.modelcontextprotocol/serverInfo']['name'] == SERVER_NAME
+    assert discover['_meta']['io.modelcontextprotocol/serverInfo']['title'] == SERVER_TITLE
+    assert 'project_handle' in (discover.get('instructions') or '')
+
+    listed = by_id[2]['result']
+    assert listed['resultType'] == 'complete'
+    assert listed['cacheScope'] == 'private'
+    assert [tool['name'] for tool in listed['tools']] == list(TOOL_ORDER)
+    for tool in listed['tools']:
+        assert tool['inputSchema']['type'] == 'object'
+        assert tool['inputSchema'].get('additionalProperties') is False
+        assert tool['outputSchema']['type'] == 'object'
+
+    # Deprecated & unused protocol methods return JSON-RPC -32601 Method not found.
+    for req_id in (3, 4, 5):
+        assert by_id[req_id]['error']['code'] == -32601
+    # Bogus cursor and unknown tool return JSON-RPC -32602 Invalid params.
+    assert by_id[6]['error']['code'] == -32602
+    assert by_id[7]['error']['code'] == -32602
+
+    # Missing project_handle on search returns structured isError result with resultType=complete; diagnostics on stderr.
+    missing_handle = by_id[8]['result']
+    assert missing_handle['resultType'] == 'complete'
+    assert missing_handle['isError'] is True
+    assert missing_handle['structuredContent']['error']['code'] == 'missing_project_handle'
+    assert 'missing_project_handle' in stderr_text
+
+    # 2. Official SDK Client over stdio in BOTH mode='auto' (2026-07-28) and mode='legacy' (initialize).
+    async def exercise_clients() -> None:
+        params = _stdio_params(root)
+        async with Client(
+            stdio_client(params),
+            client_info=types.Implementation(name='ModernAgent', version='1.2'),
+            mode='auto',
+        ) as modern:
+            assert modern.protocol_version == '2026-07-28'
+            assert modern.server_info is not None and modern.server_info.name == SERVER_NAME
+            assert modern.server_capabilities.tools == types.ToolsCapability(list_changed=False)
+            assert modern.server_capabilities.logging is None
+            assert modern.server_capabilities.prompts is None
+            assert modern.server_capabilities.resources is None
+            assert modern.server_capabilities.completions is None
+
+            tools_a = await modern.list_tools()
+            tools_b = await modern.list_tools()
+            assert [t.name for t in tools_a.tools] == list(TOOL_ORDER)
+            assert [t.name for t in tools_b.tools] == list(TOOL_ORDER)
+
+            opened = await modern.call_tool('open_project', {'project_id': proj['id']})
+            assert not opened.is_error
+            assert opened.structured_content is not None
+            assert opened.structured_content['actor'] == {
+                'kind': 'agent',
+                'id': 'agent_modernagent',
+                'name': 'ModernAgent',
+            }
+            assert 'Keep project work records' in opened.structured_content['project']['effective_ai_policy']
+
+        async with Client(
+            stdio_client(params),
+            client_info=types.Implementation(name='LegacyAgent', version='0.8'),
+            mode='legacy',
+        ) as legacy:
+            assert legacy.protocol_version == '2025-11-25'
+            legacy_tools = await legacy.list_tools()
+            assert [t.name for t in legacy_tools.tools] == list(TOOL_ORDER)
+            opened = await legacy.call_tool('open_project', {'project_id': proj['id']})
+            assert not opened.is_error
+            handle = opened.structured_content['project_handle']
+            result = await legacy.call_tool('search', {'project_handle': handle, 'query': 'copper birds'})
+            assert not result.is_error
+            assert len(result.structured_content['direct']) >= 4
+
+    anyio.run(exercise_clients)
+
+    # 3. Raw legacy 2024-11-05 handshake compatibility probe.
+    legacy_responses, legacy_err, legacy_rc = _send_raw_jsonrpc(
+        root,
+        [
+            {
+                'jsonrpc': '2.0',
+                'id': 1,
+                'method': 'initialize',
+                'params': {
+                    'protocolVersion': '2024-11-05',
+                    'capabilities': {},
+                    'clientInfo': {'name': 'OldClient', 'version': '0.1'},
+                },
+            },
+            {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
+            {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list', 'params': {}},
+        ],
+    )
+    assert legacy_rc == 0, legacy_err
+    legacy_by_id = {item['id']: item for item in legacy_responses}
+    assert legacy_by_id[1]['result']['protocolVersion'] == '2024-11-05'
+    assert legacy_by_id[1]['result']['capabilities'] == {'tools': {'listChanged': False}}
+    assert [t['name'] for t in legacy_by_id[2]['result']['tools']] == list(TOOL_ORDER)
+
+    # 4. Real `bin/library` shell launcher over stdio (when checkout .venv is present).
+    launcher = REPO_ROOT / 'bin' / 'library'
+    if (REPO_ROOT / '.venv' / 'bin' / 'python').is_file():
+        async def exercise_bin_launcher() -> None:
+            bin_params = StdioServerParameters(
+                command=str(launcher),
+                args=['--root', str(root), 'mcp'],
+                env={
+                    'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+                    'PYTHONPATH': str(REPO_ROOT / 'src'),
+                },
+                cwd=str(REPO_ROOT),
+            )
+            async with Client(
+                stdio_client(bin_params),
+                client_info=types.Implementation(name='BinLauncherProbe', version='1.0'),
+                mode='auto',
+            ) as bin_client:
+                assert bin_client.protocol_version == '2026-07-28'
+                tools_res = await bin_client.list_tools()
+                assert [t.name for t in tools_res.tools] == list(TOOL_ORDER)
+
+        anyio.run(exercise_bin_launcher)
+
+
+def test_stdio_only_no_network_listener_and_no_deprecation_warnings(tmp_path, monkeypatch):
+    """Server never binds/listens on network sockets, uses zero HTTP transports, and emits zero deprecation warnings."""
+    import ast
+
+    root = tmp_path / 'books'
+    lib = _seed_synthetic_library(root)
+    project = lib.create_project(title='Socket Guard Project')
+
+    def forbidden_network(*args, **kwargs):
+        raise AssertionError('MCP stdio server must never bind or listen on a network socket.')
+
+    monkeypatch.setattr(socket.socket, 'bind', forbidden_network)
+    monkeypatch.setattr(socket.socket, 'listen', forbidden_network)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always', MCPDeprecationWarning)
+        server = create_mcp_server(lib)
+
+        async def run_inproc_session() -> None:
+            async with Client(
+                server,
+                client_info=types.Implementation(name='NoSocketAgent', version='1.0'),
+                mode='auto',
+            ) as client:
+                await client.list_tools()
+                opened = await client.call_tool('open_project', {'project_id': project['id']})
+                assert not opened.is_error
+                handle = opened.structured_content['project_handle']
+                searched = await client.call_tool('search', {'project_handle': handle, 'query': 'copper birds'})
+                assert not searched.is_error
+
+        anyio.run(run_inproc_session)
+
+    assert not [w for w in caught if issubclass(w.category, MCPDeprecationWarning)]
+    caps = server.get_capabilities(protocol_version='2026-07-28')
+    assert caps.tools == types.ToolsCapability(list_changed=False)
+    assert caps.logging is None
+    assert caps.resources is None
+    assert caps.prompts is None
+
+    # Confirm our MCP server package itself never imports HTTP/SSE transport modules.
+    forbidden_prefixes = ('uvicorn', 'fastapi', 'starlette', 'sse_starlette', 'mcp.server.sse', 'mcp.server.streamable_http')
+    for py_file in (REPO_ROOT / 'src' / 'book_library' / 'mcp_server').glob('*.py'):
+        tree = ast.parse(py_file.read_text(encoding='utf-8'), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith(forbidden_prefixes), f'{py_file.name} imports {alias.name}'
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith(forbidden_prefixes), f'{py_file.name} imports from {node.module}'
+
+
+def test_search_cli_parity_and_stateless_cross_process_continuation(tmp_path):
+    """MCP search matches CLI identically; continuation pages cleanly across separate server processes."""
+    root = tmp_path / 'books'
+    lib = _seed_synthetic_library(root)
+    course = lib.create_course(term='Spring 2027', title='Seminar')
+    project = lib.create_project(title='Parity Project', course_id=course['id'])
+
+    # 3-term query produces BOTH direct matches (>=2 terms) and possible connections (1 term).
+    parity_query = 'copper birds lanterns'
+    cli_exact = _cli_search_json(root, parity_query, '--exact', '--limit', '12', '--connections', '5')
+    assert len(cli_exact['direct']) >= 4
+    assert len(cli_exact['connections']) >= 2
+
+    # Also test CLI with author filter and mode=exploratory.
+    cli_filtered = _cli_search_json(
+        root,
+        parity_query,
+        '--exact',
+        '--filter',
+        'author=Finch',
+        '--mode',
+        'exploratory',
+    )
+    assert len(cli_filtered['direct']) >= 1
+
+    # Also test CLI default (no --exact, semantic disabled).
+    cli_default = _cli_search_json(root, parity_query, '--limit', '12', '--connections', '5')
+
+    async def exercise_parity() -> None:
+        params = _stdio_params(root)
+        # Process 1: discover, open project, run full-page search, filtered search, exact=False, and page 1 of paged search.
+        async with Client(
+            stdio_client(params),
+            client_info=types.Implementation(name='ParityBot', version='1.0'),
+            mode='auto',
+        ) as client:
+            tools_res = await client.list_tools()
+            schemas = {t.name: t.output_schema for t in tools_res.tools}
+
+            opened = await client.call_tool('open_project', {'project_id': project['id']})
+            assert not opened.is_error
+            jsonschema.validate(opened.structured_content, schemas['open_project'])
+            handle = opened.structured_content['project_handle']
+
+            # Unpaged search matching CLI `--exact`.
+            mcp_exact = await client.call_tool(
+                'search',
+                {
+                    'project_handle': handle,
+                    'query': parity_query,
+                    'limit': 12,
+                    'connections': 5,
+                    'exact': True,
+                    'page_size': 20,
+                    'max_chars': 100_000,
+                },
+            )
+            assert not mcp_exact.is_error
+            sc = mcp_exact.structured_content
+            jsonschema.validate(sc, schemas['search'])
+            assert sc['continuation'] is None
+            assert sc['pagination']['has_more'] is False
+            assert sc['coverage'] == cli_exact['coverage']
+            assert sc['warnings'] == cli_exact['warnings']
+            assert sc['holdings_gap'] == cli_exact['holdings_gap']
+
+            comparable_fields = (
+                'id',
+                'work_id',
+                'section_id',
+                'title',
+                'attribution',
+                'attribution_scope',
+                'location',
+                'heading',
+                'text',
+                'reason',
+                'limitations',
+                'score',
+                'text_type',
+                'text_types',
+                'unit_id',
+                'source_ranges',
+                'matched_terms',
+            )
+            assert len(sc['direct']) == len(cli_exact['direct'])
+            for mcp_hit, cli_hit in zip(sc['direct'], cli_exact['direct'], strict=True):
+                assert mcp_hit['match_kind'] == 'direct'
+                for field in comparable_fields:
+                    assert mcp_hit.get(field) == cli_hit.get(field), f'direct mismatch on {field}'
+
+            assert len(sc['connections']) == len(cli_exact['connections'])
+            for mcp_hit, cli_hit in zip(sc['connections'], cli_exact['connections'], strict=True):
+                assert mcp_hit['match_kind'] == 'possible_connection'
+                for field in comparable_fields:
+                    assert mcp_hit.get(field) == cli_hit.get(field), f'connection mismatch on {field}'
+
+            # Filtered + exploratory parity.
+            mcp_filtered = await client.call_tool(
+                'search',
+                {
+                    'project_handle': handle,
+                    'query': parity_query,
+                    'filters': {'author': 'Finch'},
+                    'mode': 'exploratory',
+                    'exact': True,
+                },
+            )
+            assert not mcp_filtered.is_error
+            assert [h['id'] for h in mcp_filtered.structured_content['direct']] == [
+                h['id'] for h in cli_filtered['direct']
+            ]
+            assert [h['location'] for h in mcp_filtered.structured_content['direct']] == [
+                h['location'] for h in cli_filtered['direct']
+            ]
+
+            # exact=False parity on local library (semantic disabled).
+            mcp_default = await client.call_tool(
+                'search',
+                {
+                    'project_handle': handle,
+                    'query': parity_query,
+                    'limit': 12,
+                    'connections': 5,
+                    'exact': False,
+                    'page_size': 20,
+                    'max_chars': 100_000,
+                },
+            )
+            assert not mcp_default.is_error
+            assert mcp_default.structured_content['warnings'] == cli_default['warnings']
+            assert [h['id'] for h in mcp_default.structured_content['direct']] == [
+                h['id'] for h in cli_default['direct']
+            ]
+
+            # Start a bounded paged search (page_size=2) and keep the continuation handle across process exit!
+            page1 = await client.call_tool(
+                'search',
+                {
+                    'project_handle': handle,
+                    'query': parity_query,
+                    'limit': 12,
+                    'connections': 5,
+                    'exact': True,
+                    'page_size': 2,
+                    'max_chars': 100_000,
+                },
+            )
+            assert not page1.is_error
+            p1 = page1.structured_content
+            assert p1['pagination']['page_index'] == 0
+            assert p1['pagination']['has_more'] is True
+            assert p1['continuation'] is not None
+            collected_direct = list(p1['direct'])
+            collected_connections = list(p1['connections'])
+            next_token = p1['continuation']
+
+        # Process 2 (fresh stdio server process!): resume continuation statelessly until exhausted!
+        async with Client(
+            stdio_client(params),
+            client_info=types.Implementation(name='ParityBot', version='1.0'),
+            mode='auto',
+        ) as client2:
+            await client2.list_tools()
+            expected_page = 1
+            while next_token is not None:
+                res = await client2.call_tool(
+                    'continue_search',
+                    {'project_handle': handle, 'continuation': next_token},
+                )
+                assert not res.is_error, res.content
+                page_data = res.structured_content
+                assert page_data['pagination']['page_index'] == expected_page
+                collected_direct.extend(page_data['direct'])
+                collected_connections.extend(page_data['connections'])
+                next_token = page_data['continuation']
+                expected_page += 1
+            assert expected_page >= 3  # 4 direct + >=1 connection with page_size=2 -> at least 3 pages
+
+            assert [h['id'] for h in collected_direct] == [h['id'] for h in cli_exact['direct']]
+            assert [h['id'] for h in collected_connections] == [h['id'] for h in cli_exact['connections']]
+
+            # Also verify tight max_chars budget forces pagination while guaranteeing >=1 hit per page.
+            tight = await client2.call_tool(
+                'search',
+                {
+                    'project_handle': handle,
+                    'query': 'copper birds',
+                    'limit': 12,
+                    'connections': 5,
+                    'exact': True,
+                    'page_size': 20,
+                    'max_chars': 500,
+                },
+            )
+            assert not tight.is_error
+            tsc = tight.structured_content
+            assert tsc['pagination']['returned_direct'] == 1
+            assert tsc['pagination']['has_more'] is True
+            assert tsc['continuation'] is not None
+
+            # Verify holdings_gap / empty searchable words query.
+            no_words = await client2.call_tool(
+                'search',
+                {'project_handle': handle, 'query': '!!!'},
+            )
+            assert not no_words.is_error
+            assert no_words.structured_content['holdings_gap'] == 'No searchable words.'
+            assert no_words.structured_content['direct'] == []
+
+    anyio.run(exercise_parity)
+
+
+def test_project_handle_validation_scope_isolation_and_continuation_guards(tmp_path):
+    """Reject missing, forged, cross-library, archived, and cross-project handles cleanly."""
+    root_a = tmp_path / 'library-a'
+    root_b = tmp_path / 'library-b'
+    lib_a = _seed_synthetic_library(root_a)
+    lib_b = _seed_synthetic_library(root_b)
+
+    course_a = lib_a.create_course(term='Spring 2027', title='Course A')
+    proj_a1 = lib_a.create_project(title='Project A1', course_id=course_a['id'])
+    proj_a2 = lib_a.create_project(title='Project A2', course_id=course_a['id'])
+    archived_proj = lib_a.create_project(title='Archived Project')
+    lib_a.archive_project(archived_proj['id'])
+
+    proj_b = lib_b.create_project(title='Project B')
+
+    async def exercise_security() -> None:
+        async with Client(
+            stdio_client(_stdio_params(root_b)),
+            client_info=types.Implementation(name='OtherLibAgent', version='1.0'),
+            mode='auto',
+        ) as client_b:
+            await client_b.list_tools()
+            opened_b = await client_b.call_tool('open_project', {'project_id': proj_b['id']})
+            assert not opened_b.is_error
+            handle_from_b = opened_b.structured_content['project_handle']
+
+        async with Client(
+            stdio_client(_stdio_params(root_a)),
+            client_info=types.Implementation(name='AgentOne', version='1.0'),
+            mode='auto',
+        ) as client_a:
+            await client_a.list_tools()
+
+            # list_projects rejects conflicting filters & unknown extra fields.
+            bad_filter = await client_a.call_tool(
+                'list_projects',
+                {'course_id': course_a['id'], 'standalone': True},
+            )
+            assert bad_filter.is_error
+            assert bad_filter.structured_content['error']['code'] == 'invalid_arguments'
+
+            extra_arg = await client_a.call_tool('list_projects', {'unexpected': 123})
+            assert extra_arg.is_error
+            assert extra_arg.structured_content['error']['code'] == 'invalid_arguments'
+
+            # Strict integer validation: bool must not coerce to int.
+            bool_limit = await client_a.call_tool('list_projects', {'limit': True})
+            assert bool_limit.is_error
+            assert bool_limit.structured_content['error']['code'] == 'invalid_arguments'
+
+            # open_project rejects unknown, malformed, and archived projects.
+            unknown = await client_a.call_tool('open_project', {'project_id': 'project_missing'})
+            assert unknown.is_error
+            assert unknown.structured_content['error']['code'] == 'project_not_found'
+
+            malformed = await client_a.call_tool('open_project', {'project_id': 'bad project!'})
+            assert malformed.is_error
+            assert malformed.structured_content['error']['code'] == 'invalid_arguments'
+
+            archived = await client_a.call_tool('open_project', {'project_id': archived_proj['id']})
+            assert archived.is_error
+            assert archived.structured_content['error']['code'] == 'project_archived'
+
+            # Open valid handles for A1 (AgentOne), A1 (AgentTwo), and A2 (AgentOne).
+            h_a1 = (await client_a.call_tool('open_project', {'project_id': proj_a1['id']})).structured_content['project_handle']
+            h_a1_other_agent = (
+                await client_a.call_tool('open_project', {'project_id': proj_a1['id'], 'agent_name': 'AgentTwo'})
+            ).structured_content['project_handle']
+            h_a2 = (await client_a.call_tool('open_project', {'project_id': proj_a2['id']})).structured_content['project_handle']
+
+            # Missing handle rejected.
+            missing = await client_a.call_tool('search', {'query': 'copper birds'})
+            assert missing.is_error
+            assert missing.structured_content['error']['code'] == 'missing_project_handle'
+
+            # Forged, tampered, and cross-library handles rejected.
+            for bad_handle in ('not-a-handle', h_a1[:-4] + 'AAAA', handle_from_b):
+                res = await client_a.call_tool('search', {'project_handle': bad_handle, 'query': 'copper birds'})
+                assert res.is_error
+                assert res.structured_content['error']['code'] == 'invalid_project_handle'
+
+            # Produce a continuation on A1 (AgentOne).
+            paged = await client_a.call_tool(
+                'search',
+                {'project_handle': h_a1, 'query': 'copper birds', 'page_size': 1},
+            )
+            assert not paged.is_error
+            cont = paged.structured_content['continuation']
+            assert cont is not None
+
+            # Cross-project continuation replay rejected!
+            cross_proj = await client_a.call_tool('continue_search', {'project_handle': h_a2, 'continuation': cont})
+            assert cross_proj.is_error
+            assert cross_proj.structured_content['error']['code'] == 'continuation_scope_mismatch'
+
+            # Cross-agent continuation replay rejected!
+            cross_agent = await client_a.call_tool(
+                'continue_search',
+                {'project_handle': h_a1_other_agent, 'continuation': cont},
+            )
+            assert cross_agent.is_error
+            assert cross_agent.structured_content['error']['code'] == 'continuation_scope_mismatch'
+
+            # Tampered continuation rejected!
+            tampered_cont = await client_a.call_tool(
+                'continue_search',
+                {'project_handle': h_a1, 'continuation': cont[:-3] + 'ZZZ'},
+            )
+            assert tampered_cont.is_error
+            assert tampered_cont.structured_content['error']['code'] == 'invalid_continuation'
+
+            # Archive A1 live -> existing handle is now rejected!
+            lib_a.archive_project(proj_a1['id'])
+            after_archive = await client_a.call_tool('search', {'project_handle': h_a1, 'query': 'copper birds'})
+            assert after_archive.is_error
+            assert after_archive.structured_content['error']['code'] == 'project_archived'
+
+            after_archive_cont = await client_a.call_tool(
+                'continue_search',
+                {'project_handle': h_a1, 'continuation': cont},
+            )
+            assert after_archive_cont.is_error
+            assert after_archive_cont.structured_content['error']['code'] == 'project_archived'
+
+            # Unarchive A1 and delete the continuation snapshot -> continuation_expired!
+            lib_a.unarchive_project(proj_a1['id'])
+            cont_dir = lib_a.state / MCP_STATE_DIRNAME / CONTINUATIONS_DIRNAME
+            for snap in cont_dir.glob('*.json'):
+                snap.unlink()
+            expired = await client_a.call_tool('continue_search', {'project_handle': h_a1, 'continuation': cont})
+            assert expired.is_error
+            assert expired.structured_content['error']['code'] == 'continuation_expired'
+
+    anyio.run(exercise_security)
+
+
+def test_work_record_attribution_live_toggle_export_and_tamper_refusal(tmp_path):
+    """Enabled projects record attributed agent_search entries; disabled record nothing; tampered fails closed."""
+    root = tmp_path / 'books'
+    lib = _seed_synthetic_library(root)
+    course = lib.create_course(term='Spring 2027', title='Biblical Interpretation')
+    course_project = lib.create_project(title='Exegesis Paper', course_id=course['id'])
+    standalone_project = lib.create_project(title='Personal Notes')
+
+    assert course_project['work_record_enabled'] is True
+    assert standalone_project['work_record_enabled'] is False
+
+    async def exercise_work_records() -> None:
+        params = _stdio_params(root, '--agent-name', 'Codex CLI')
+        async with Client(
+            stdio_client(params),
+            client_info=types.Implementation(name='IgnoredWhenDefaultSet', version='1.0'),
+            mode='auto',
+        ) as client:
+            await client.list_tools()
+
+            # Standalone project (work record OFF): zero entries created!
+            h_standalone = (
+                await client.call_tool('open_project', {'project_id': standalone_project['id']})
+            ).structured_content['project_handle']
+            res_off = await client.call_tool(
+                'search',
+                {'project_handle': h_standalone, 'query': 'copper birds', 'page_size': 1},
+            )
+            assert not res_off.is_error
+            assert res_off.structured_content['work_record_recorded'] is False
+            assert res_off.structured_content['work_record_entry_id'] is None
+            standalone_dir = lib.state / WORK_RECORDS_DIRNAME / standalone_project['id']
+            assert not standalone_dir.exists()
+
+            # Enable standalone work record live -> next call with same handle records!
+            lib.set_project_work_record(standalone_project['id'], enabled=True)
+            res_on = await client.call_tool(
+                'continue_search',
+                {'project_handle': h_standalone, 'continuation': res_off.structured_content['continuation']},
+            )
+            assert not res_on.is_error
+            assert res_on.structured_content['work_record_recorded'] is True
+            assert res_on.structured_content['work_record_entry_id'] is not None
+            assert lib.verify_work_record(standalone_project['id'])['valid'] is True
+
+            # Course project (work record ON by default): search + continue_search both recorded and attributed!
+            opened_course = await client.call_tool('open_project', {'project_id': course_project['id']})
+            assert opened_course.structured_content['actor'] == {
+                'kind': 'agent',
+                'id': 'agent_codex-cli',
+                'name': 'Codex CLI',
+            }
+            h_course = opened_course.structured_content['project_handle']
+            s1 = await client.call_tool(
+                'search',
+                {'project_handle': h_course, 'query': 'copper birds', 'page_size': 2},
+            )
+            assert not s1.is_error
+            assert s1.structured_content['work_record_recorded'] is True
+            s2 = await client.call_tool(
+                'continue_search',
+                {'project_handle': h_course, 'continuation': s1.structured_content['continuation']},
+            )
+            assert not s2.is_error
+            assert s2.structured_content['work_record_recorded'] is True
+
+            # Verify intact hash chain and readable exports.
+            wr = lib.project_work_record(course_project['id'])
+            assert wr['verification']['valid'] is True
+            assert wr['verification']['entry_count'] == 3  # enabled + search + continue_search
+            agent_entries = [e for e in wr['entries'] if e['entry_type'] == 'agent_search']
+            assert len(agent_entries) == 2
+            for entry in agent_entries:
+                assert entry['actor'] == {'kind': 'agent', 'id': 'agent_codex-cli', 'name': 'Codex CLI'}
+                assert entry['producer'] == MCP_PRODUCER
+                assert entry['category'] == 'ai_assistance'
+                assert entry['attestation'] == 'system_recorded'
+
+            html_export = lib.export_work_record(course_project['id'], fmt='html')['content']
+            md_export = lib.export_work_record(course_project['id'], fmt='markdown')['content']
+            assert 'Codex CLI' in html_export and 'copper birds' in html_export
+            assert 'Codex CLI' in md_export and 'copper birds' in md_export
+
+            # Tamper with the work-record log -> MCP search must fail closed!
+            log_path = lib.state / WORK_RECORDS_DIRNAME / course_project['id'] / LOG_FILENAME
+            tampered_text = log_path.read_text(encoding='utf-8').replace('copper birds', 'altered query', 1)
+            log_path.write_text(tampered_text, encoding='utf-8')
+            refused = await client.call_tool('search', {'project_handle': h_course, 'query': 'stone bridge'})
+            assert refused.is_error
+            assert refused.structured_content['error']['code'] == 'work_record_integrity_error'
+
+    anyio.run(exercise_work_records)
+
+
+def test_no_unapproved_paid_calls_and_zero_replay_on_continuation(tmp_path, monkeypatch):
+    """Invariant 4: exact=True stays wholly local; continue_search never replays search/semantic calls."""
+    root = tmp_path / 'books'
+    lib = _seed_synthetic_library(root)
+    project = lib.create_project(title='Budget Guard Project')
+
+    # Configure fake approved semantic settings to verify exact=True ignores it and continue_search never replays it.
+    config_path = lib.state / 'config.json'
+    config = json.loads(config_path.read_text(encoding='utf-8')) if config_path.exists() else {}
+    config['semantic'] = {'enabled': True, 'full_build_approved': True, 'engine': 'openai'}
+    config_path.write_text(json.dumps(config), encoding='utf-8')
+
+    semantic_calls: list[str] = []
+
+    def fake_semantic_search(_lib, query, limit=60):
+        semantic_calls.append(query)
+        return []
+
+    import book_library.semantic_library as sem_lib
+
+    monkeypatch.setattr(sem_lib, 'search', fake_semantic_search)
+    monkeypatch.setenv('OPENAI_API_KEY', 'not-a-real-key')
+
+    server = create_mcp_server(lib)
+
+    async def exercise_inproc() -> None:
+        async with Client(
+            server,
+            client_info=types.Implementation(name='BudgetGuardAgent', version='1.0'),
+            mode='auto',
+        ) as client:
+            await client.list_tools()
+            handle = (
+                await client.call_tool('open_project', {'project_id': project['id']})
+            ).structured_content['project_handle']
+
+            # Default exact=True must NEVER call semantic_library.search even when semantic is enabled!
+            res_exact = await client.call_tool('search', {'project_handle': handle, 'query': 'copper birds'})
+            assert not res_exact.is_error
+            assert semantic_calls == []
+
+            # Explicit exact=False calls semantic_library.search ONCE on search, and ZERO times on continue_search!
+            res_p1 = await client.call_tool(
+                'search',
+                {'project_handle': handle, 'query': 'copper birds', 'exact': False, 'page_size': 1},
+            )
+            assert not res_p1.is_error
+            assert len(semantic_calls) == 1
+            cont = res_p1.structured_content['continuation']
+            assert cont is not None
+
+            res_p2 = await client.call_tool(
+                'continue_search',
+                {'project_handle': handle, 'continuation': cont},
+            )
+            assert not res_p2.is_error
+            assert len(semantic_calls) == 1  # Zero replay on continuation!
+
+    anyio.run(exercise_inproc)
+    assert not (lib.state / 'costs.jsonl').exists()
+
+
+def test_continuation_staleness_warning_and_snapshot_pruning(tmp_path):
+    """Index changes surface a warning on continuation; snapshot directory stays pruned and 0600."""
+    root = tmp_path / 'books'
+    lib = _seed_synthetic_library(root)
+    project = lib.create_project(title='Staleness Check')
+    server = create_mcp_server(lib)
+
+    async def exercise_stale() -> None:
+        async with Client(
+            server,
+            client_info=types.Implementation(name='StaleAgent', version='1.0'),
+            mode='auto',
+        ) as client:
+            await client.list_tools()
+            handle = (
+                await client.call_tool('open_project', {'project_id': project['id']})
+            ).structured_content['project_handle']
+            p1 = await client.call_tool(
+                'search',
+                {'project_handle': handle, 'query': 'copper birds', 'page_size': 1},
+            )
+            assert not p1.is_error
+            cont = p1.structured_content['continuation']
+            assert cont is not None
+
+            # Force an index rebuild to advance generation ID.
+            lib.sync(rebuild=True, semantic=False)
+
+            p2 = await client.call_tool(
+                'continue_search',
+                {'project_handle': handle, 'continuation': cont},
+            )
+            assert not p2.is_error
+            assert any('index changed' in w.lower() for w in p2.structured_content['warnings'])
+
+    anyio.run(exercise_stale)
+
+    # Check key permissions and snapshot pruning cap.
+    key_path = lib.state / MCP_STATE_DIRNAME / SIGNING_KEY_FILENAME
+    assert key_path.is_file()
+    assert (key_path.stat().st_mode & 0o777) == 0o600
+
+    for i in range(MAX_CONTINUATION_SNAPSHOTS + 6):
+        save_search_snapshot(
+            lib,
+            project_id=project['id'],
+            actor_id='agent_pruner',
+            index_generation='gen-1',
+            search_payload={'query': f'q{i}', 'direct': [], 'connections': []},
+            now_ts=1_700_000_000.0 + i,
+        )
+    cont_dir = lib.state / MCP_STATE_DIRNAME / CONTINUATIONS_DIRNAME
+    snapshots = list(cont_dir.glob('*.json'))
+    assert len(snapshots) <= MAX_CONTINUATION_SNAPSHOTS
+    for snap in snapshots:
+        assert (snap.stat().st_mode & 0o777) == 0o600
+
+
+def test_handle_negative_boundaries_and_cli_startup_errors(tmp_path, monkeypatch, capsys):
+    """Negative boundary tests for handles/continuations, passage notes, symlinks, and CLI startup stderr hygiene."""
+    root = tmp_path / 'books'
+    lib = _seed_synthetic_library(root)
+    project = lib.create_project(title='Boundary Project')
+
+    # Verify handle fails when no signing key exists yet.
+    with pytest.raises(Exception) as exc_info:
+        verify_project_handle(lib, 'rrph1.abc.def')
+    assert exc_info.value.code == 'invalid_project_handle'
+
+    # Passage with a string `notes` annotation must serialize cleanly with full CLI parity.
+    first_hit = lib.search('copper birds', engine='exact')['direct'][0]
+    lib.annotate(
+        first_hit['id'],
+        {
+            'field': 'notes',
+            'value': 'Synthetic passage research note verifying string notes field.',
+            'evidence': 'Synthetic test fixture note.',
+            'origin': 'user',
+            'status': 'confirmed',
+        },
+    )
+    lib.sync(semantic=False)
+    cli_with_note = _cli_search_json(root, 'copper birds', '--exact')
+    noted_cli_hit = next(h for h in cli_with_note['direct'] if h['id'] == first_hit['id'])
+    assert noted_cli_hit['notes'] == 'Synthetic passage research note verifying string notes field.'
+
+    server = create_mcp_server(lib)
+
+    async def exercise_notes_and_corrupt_snapshot() -> None:
+        async with Client(
+            server,
+            client_info=types.Implementation(name='BoundaryAgent', version='1.0'),
+            mode='auto',
+        ) as client:
+            await client.list_tools()
+            handle = (
+                await client.call_tool('open_project', {'project_id': project['id']})
+            ).structured_content['project_handle']
+            res = await client.call_tool('search', {'project_handle': handle, 'query': 'copper birds', 'page_size': 20})
+            assert not res.is_error
+            noted_mcp_hit = next(h for h in res.structured_content['direct'] if h['id'] == first_hit['id'])
+            assert noted_mcp_hit['notes'] == noted_cli_hit['notes']
+
+            # Corrupt a saved continuation snapshot on disk (valid outer fields, wrong-typed `warnings`).
+            paged = await client.call_tool('search', {'project_handle': handle, 'query': 'copper birds', 'page_size': 1})
+            assert not paged.is_error
+            cont = paged.structured_content['continuation']
+            assert cont is not None
+            cont_dir = lib.state / MCP_STATE_DIRNAME / CONTINUATIONS_DIRNAME
+            snap_files = list(cont_dir.glob('*.json'))
+            assert snap_files
+            for snap in snap_files:
+                data = json.loads(snap.read_text(encoding='utf-8'))
+                data['search_payload']['warnings'] = 'not-a-list'
+                snap.write_text(json.dumps(data), encoding='utf-8')
+            corrupt_res = await client.call_tool('continue_search', {'project_handle': handle, 'continuation': cont})
+            assert corrupt_res.is_error
+            assert corrupt_res.structured_content['error']['code'] == 'continuation_expired'
+
+    anyio.run(exercise_notes_and_corrupt_snapshot)
+
+    # Continuation with offset (0, 0) must be rejected.
+    snap_id = save_search_snapshot(
+        lib,
+        project_id=project['id'],
+        actor_id='agent_test',
+        index_generation=None,
+        search_payload={'query': 'test', 'direct': [{'id': 'p1'}], 'connections': []},
+    )
+    bad_zero_token = issue_search_continuation(
+        lib,
+        project_id=project['id'],
+        actor_id='agent_test',
+        snapshot_id=snap_id,
+        direct_offset=0,
+        connections_offset=0,
+        page_index=1,
+        page_size=5,
+        max_chars=5000,
+    )
+    with pytest.raises(Exception) as cont_exc:
+        verify_search_continuation(
+            lib,
+            bad_zero_token,
+            expected_project_id=project['id'],
+            expected_actor_id='agent_test',
+        )
+    assert cont_exc.value.code == 'invalid_continuation'
+
+    # Symlinked signing key must be refused without following the link.
+    outside_key = tmp_path / 'outside.key'
+    outside_key.write_bytes(b'x' * 32)
+    key_path = lib.state / MCP_STATE_DIRNAME / SIGNING_KEY_FILENAME
+    key_path.unlink()
+    key_path.symlink_to(outside_key)
+    with pytest.raises(ValueError, match='ordinary file'):
+        verify_project_handle(lib, 'rrph1.abc.def')
+
+    # CLI rejects invalid --agent-name and regular-file --root on stderr with zero stdout!
+    monkeypatch.setattr(sys, 'argv', ['library', '--root', str(root), 'mcp', '--agent-name', 'bad\nagent'])
+    rc = cli_main()
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ''
+    assert 'Agent name' in captured.err
+
+    regular_file = tmp_path / 'not-a-dir.txt'
+    regular_file.write_text('hello', encoding='utf-8')
+    monkeypatch.setattr(sys, 'argv', ['library', '--root', str(regular_file), 'mcp'])
+    rc2 = cli_main()
+    captured2 = capsys.readouterr()
+    assert rc2 == 1
+    assert captured2.out == ''
+    assert 'directory' in captured2.err.lower()

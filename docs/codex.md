@@ -78,8 +78,28 @@ The download skill inspects the actual edition, records discrepancies, and suppl
 
 If agent browser access or download handling is unavailable, download manually through Bookshare and follow [manual intake](intake.md#manual-intake). Local research remains available through the CLI.
 
+## Local MCP server (stdio)
+
+The Reading Room includes a local Model Context Protocol server ([ADR 0013](adr/0013-local-stdio-mcp-agent-interface.md)) launched by an agent host over **stdio** with **no network listener**:
+
+```sh
+./bin/library mcp
+./bin/library --root /absolute/path/to/books mcp --agent-name 'Codex'
+```
+
+It runs on the pinned official `mcp` Python SDK (`2.3.0`), targeting MCP protocol revision `2026-07-28` (`server/discover`, stateless requests, `resultType`, deterministic tool order) while accepting the legacy `initialize` handshake from older clients. Diagnostics go strictly to `stderr` so `stdout` carries only JSON-RPC frames. Deprecated protocol features (Roots, Sampling, Logging, and HTTP+SSE) are not advertised or served.
+
+The current initial tool set covers project discovery, project-handle issuance, and library search:
+
+- `list_projects` — list active Reading Room Projects (with Course/Series parents and work-record status).
+- `open_project` — validate an active Project and issue a server-signed `project_handle` bound to the library, project, and agent identity.
+- `search` — search the library through the same service layer as the CLI (requiring `project_handle`, defaulting to wholly local exact-text search with `exact=true`, distinguishing direct matches from possible connections, and returning a continuation handle when results span multiple pages).
+- `continue_search` — fetch subsequent bounded pages using the matching `project_handle` and `continuation` handle without re-running the query or replaying provider calls.
+
+Every `search` and `continue_search` call on a project with its **Project work record** enabled appends an `agent_search` entry attributed to the named agent; calls on projects with work recording disabled record nothing. Additional MCP reading/citing tools, source/project AI policy enforcement inside MCP tools, and pre-built host configuration recipes are planned follow-up work.
+
 ## Codex, ChatGPT, and the local server
 
-This preview supports a local Codex workflow with filesystem and command access. Current OpenAI documentation may describe Codex within the ChatGPT desktop app; labels differ between releases. A normal ChatGPT conversation does not gain access to your localhost library merely because you share a URL.
+This preview supports a local Codex workflow with filesystem and command access, plus the local stdio MCP server described above. Current OpenAI documentation may describe Codex within the ChatGPT desktop app; labels differ between releases. A normal ChatGPT conversation does not gain access to your localhost library merely because you share a URL.
 
-There is no Reading Room ChatGPT connector, remote MCP service, or hosted endpoint. Do not expose the server publicly to work around that boundary. The planned MCP server ([ADR 0013](adr/0013-local-stdio-mcp-agent-interface.md)) is not yet in this release and is distinct from a remote connector or hosted endpoint: it will run as a local process launched by an agent host over stdio with no network listener, keeping the localhost-only, single-user boundary. You can manually copy a citation or a permitted excerpt into another tool, but that is a separate data-sharing action.
+There is no Reading Room ChatGPT connector, remote MCP service, or hosted endpoint. Do not expose the server publicly to work around that boundary. The local MCP server runs solely as a child process over stdio with no network listener, preserving the localhost-only, single-user boundary. You can manually copy a citation or a permitted excerpt into another tool, but that is a separate data-sharing action.

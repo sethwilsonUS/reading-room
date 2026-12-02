@@ -54,6 +54,8 @@ def parser():
     taxonomy=sub.add_parser('taxonomy'); taxonomy.add_argument('action',choices=['list','set']); taxonomy.add_argument('id',nargs='?'); taxonomy.add_argument('--value'); taxonomy.add_argument('--file',type=Path); taxonomy.add_argument('--query',default=''); taxonomy.add_argument('--offset',type=int,default=0)
     serve=sub.add_parser('serve'); serve.add_argument('--port',type=int,default=None,help=f'Override the configured local port (default {DEFAULT_PORT})')
     app=sub.add_parser('app',help='Open the Reading Room in its own window; reuses a running server for this library'); app.add_argument('--port',type=int,default=None,help=f'Override the configured local port (default {DEFAULT_PORT})')
+    mcp_cmd=sub.add_parser('mcp',help='Run the local Reading Room MCP server over stdio (no network listener)')
+    mcp_cmd.add_argument('--agent-name',default=None,help='Optional default agent name for Project work record attribution when the client omits clientInfo')
     for cmd in sub.choices.values(): cmd.add_argument('--json',action='store_true')
     return p
 
@@ -173,6 +175,10 @@ def run(args):
         case 'app':
             from .desktop import run_app
             run_app(lib,args.port)
+        case 'mcp':
+            from .mcp_server import run_stdio_server
+            run_stdio_server(lib,default_agent_name=args.agent_name)
+            return None
 
 
 def main():

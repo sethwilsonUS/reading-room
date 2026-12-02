@@ -144,6 +144,17 @@ A **Project work record** is a private, append-only, SHA-256 hash-chained log st
 
 You can manage the same controls—toggling recording, adding Manual AI entries, verifying the hash chain, and exporting HTML or Markdown timelines—from any Project page under **Courses & projects**. Work records remain in private `.library` state, survive rebuilds and storage compaction, and are included when you back up your books directory and `.library`.
 
+## Connect an agent over local MCP (stdio)
+
+Compatible agent hosts can launch the Reading Room's local MCP server over stdio with no network listener:
+
+```sh
+./bin/library mcp
+./bin/library --root /absolute/path/to/books mcp --agent-name 'Codex'
+```
+
+The server exposes deterministic, schema-validated tools for project discovery (`list_projects`, `open_project`) and library search (`search`, `continue_search`). Every library tool call requires a server-issued `project_handle`, defaults to wholly local exact-text search (`exact=true`), matches CLI search ordering and provenance, returns continuation handles for long result sets, and appends agent-attributed entries to enabled Project work records. See [Codex and skills](codex.md#local-mcp-server-stdio) for protocol details and current scope.
+
 ## Record research use deliberately
 
 Reading or highlighting a passage does not record that you taught, quoted, or published it. Use the app's record-use action when meaningful use occurs. The states `inspected`, `offered`, `recommended`, `selected`, and `used` have different meanings.
