@@ -10,22 +10,36 @@ import collections
 from collections.abc import Collection, Iterator, Mapping, Sequence
 import json
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any
 
 NORMALIZED_BLOCK_VERSION = 1
 BLOCK_FORMAT = 'normalized_v1'
+COMPACT_RECORD_PREFIX = '!br:'
 
+_VERSION_TOKEN_RE = re.compile(r'^(?:0|[1-9][0-9]*)$')
 _BLOCK_COLUMNS = 'id, work_id, section_id, ordinal, file_id, text, data'
 _QUALIFIED_BLOCK_COLUMNS = (
     'b.id, b.work_id, b.section_id, b.ordinal, b.file_id, b.text, b.data'
 )
 _SQL_COLUMN_KEYS = frozenset({'id', 'work_id', 'section_id', 'global_ordinal', 'file_id', 'text'})
+_DEFAULT_FIELD_SPECS: tuple[tuple[int, str, bool], ...] = (
+    (1 << 0, 'is_boilerplate', False),
+    (1 << 1, 'note_refs', True),
+    (1 << 2, 'image_refs', True),
+    (1 << 3, 'is_navigation', False),
+    (1 << 4, 'supplemental', False),
+    (1 << 5, 'links', True),
+    (1 << 6, 'bookmarks', True),
+)
+_ALL_DEFAULT_FLAGS_MASK = (1 << len(_DEFAULT_FIELD_SPECS)) - 1
+_DEFAULT_FIELD_BIT_BY_NAME = {name: bit for bit, name, _is_list in _DEFAULT_FIELD_SPECS}
 _RESERVED_COMPACT_KEYS = frozenset({
-    '_v',
     '_x',
     'o',
     'k',
+    'd',
     'hp',
     'shp',
     'm',
@@ -100,6 +114,28 @@ def _validate_normalized_version(version: Any) -> None:
         raise ValueError(f'Unsupported normalized block record version: {version!r}.')
 
 
+def _validate_default_flags(flags: Any, *, label: str) -> int:
+    if flags is None:
+        return 0
+    if not _is_strict_int(flags) or not 0 <= flags <= _ALL_DEFAULT_FLAGS_MASK:
+        raise ValueError(f'{label} must be a valid default-flags bitmask.')
+    return flags
+
+
+def _compute_default_flags(rec: Mapping[str, Any]) -> int:
+    flags = 0
+    for bit, name, is_list in _DEFAULT_FIELD_SPECS:
+        if name not in rec:
+            continue
+        value = rec[name]
+        if is_list:
+            if type(value) is list and not value:
+                flags |= bit
+        elif value is False:
+            flags |= bit
+    return flags
+
+
 def _parse_block_data(raw_data: Any) -> dict[str, Any]:
     if isinstance(raw_data, str):
         try:
@@ -113,6 +149,24 @@ def _parse_block_data(raw_data: Any) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise ValueError('Block record data must decode to a JSON object.')
     return parsed
+
+
+def _unpack_block_data(raw_data: Any) -> tuple[int | None, dict[str, Any]]:
+    """Unpack ``blocks.data`` into ``(compact_version, payload_dict)``.
+
+    Compact rows use the non-JSON ``!br:<version>:<json-object>`` framing so
+    legacy JSON objects (including ones with a literal ``_v`` field) can never
+    collide with compact version dispatch.
+    """
+    if isinstance(raw_data, str) and raw_data.startswith(COMPACT_RECORD_PREFIX):
+        remainder = raw_data[len(COMPACT_RECORD_PREFIX):]
+        version_token, sep, body = remainder.partition(':')
+        if not sep or not _VERSION_TOKEN_RE.fullmatch(version_token):
+            raise ValueError(f'Unsupported normalized block record version: {version_token!r}.')
+        version = int(version_token)
+        _validate_normalized_version(version)
+        return version, _parse_block_data(body)
+    return None, _parse_block_data(raw_data)
 
 
 def _is_str_list(value: Any) -> bool:
@@ -154,7 +208,7 @@ class _FileInfo:
 
 
 class _SectionDefaults:
-    __slots__ = ('attribution', 'heading_path_id', 'member_id', 'text_type')
+    __slots__ = ('attribution', 'heading_path_id', 'member_id', 'text_type', 'default_flags')
 
     def __init__(
         self,
@@ -162,11 +216,13 @@ class _SectionDefaults:
         heading_path_id: int | None,
         member_id: int | None,
         text_type: str | None,
+        default_flags: int = 0,
     ) -> None:
         self.attribution = attribution
         self.heading_path_id = heading_path_id
         self.member_id = member_id
         self.text_type = text_type
+        self.default_flags = default_flags
 
 
 def _validate_section_defaults(
@@ -174,6 +230,7 @@ def _validate_section_defaults(
     heading_path_id: Any,
     member_id: Any,
     text_type: Any,
+    default_flags: Any = 0,
 ) -> _SectionDefaults:
     if attribution is not None and not isinstance(attribution, str):
         raise ValueError('Normalized section attribution must be a string or null.')
@@ -183,7 +240,8 @@ def _validate_section_defaults(
         raise ValueError('Normalized section member_id must be a positive integer or null.')
     if text_type is not None and not isinstance(text_type, str):
         raise ValueError('Normalized section text_type must be a string or null.')
-    return _SectionDefaults(attribution, heading_path_id, member_id, text_type)
+    checked_flags = _validate_default_flags(default_flags, label='Normalized section default_flags')
+    return _SectionDefaults(attribution, heading_path_id, member_id, text_type, checked_flags)
 
 
 class _LookupContext:
@@ -219,13 +277,13 @@ class _LookupContext:
                 if not isinstance(path, str):
                     raise ValueError('Normalized block file path must be a string.')
                 self._files[(work_id, file_id)] = _FileInfo(path, _parse_warnings_json(raw_warnings))
-            for section_id, attribution, hp_id, member_id, text_type in self._db.execute(
-                'SELECT section_id, attribution, heading_path_id, member_id, text_type '
+            for section_id, attribution, hp_id, member_id, text_type, default_flags in self._db.execute(
+                'SELECT section_id, attribution, heading_path_id, member_id, text_type, default_flags '
                 'FROM block_sections WHERE work_id=?',
                 (work_id,),
             ):
                 self._sections[(work_id, section_id)] = _validate_section_defaults(
-                    attribution, hp_id, member_id, text_type
+                    attribution, hp_id, member_id, text_type, default_flags
                 )
             for path_id, raw_headings in self._db.execute(
                 'SELECT path_id, headings FROM block_heading_paths WHERE work_id=?',
@@ -281,7 +339,7 @@ class _LookupContext:
             raise ValueError(f'Missing normalized block section record for {section_id!r}.')
         try:
             row = self._db.execute(
-                'SELECT attribution, heading_path_id, member_id, text_type '
+                'SELECT attribution, heading_path_id, member_id, text_type, default_flags '
                 'FROM block_sections WHERE section_id=? AND work_id=?',
                 (section_id, work_id),
             ).fetchone()
@@ -289,7 +347,7 @@ class _LookupContext:
             raise ValueError('Normalized block_sections table is missing or unreadable.') from exc
         if row is None:
             raise ValueError(f'Missing normalized block section record for {section_id!r}.')
-        info = _validate_section_defaults(row[0], row[1], row[2], row[3])
+        info = _validate_section_defaults(row[0], row[1], row[2], row[3], row[4])
         self._sections[key] = info
         return info
 
@@ -372,6 +430,7 @@ def _reconcile_sql_columns(
 def _decode_normalized(
     payload: dict[str, Any],
     *,
+    version: int,
     block_id: Any,
     work_id: Any,
     section_id: Any,
@@ -382,7 +441,7 @@ def _decode_normalized(
     unit_role: Any,
     lookup: _LookupContext | None,
 ) -> dict[str, Any]:
-    _validate_normalized_version(payload['_v'])
+    _validate_normalized_version(version)
     if lookup is None:
         raise ValueError('Normalized block records require a database connection.')
     if not isinstance(work_id, str) or not isinstance(section_id, str) or not isinstance(file_id, str):
@@ -422,9 +481,16 @@ def _decode_normalized(
     if not payload.get('no_sl') and 'source_level' not in block:
         block['source_level'] = block.get('level')
 
-    block.setdefault('is_boilerplate', False)
-    block.setdefault('note_refs', [])
-    block.setdefault('image_refs', [])
+    if 'd' in payload:
+        raw_flags = payload['d']
+        if not _is_strict_int(raw_flags) or not 0 <= raw_flags <= _ALL_DEFAULT_FLAGS_MASK:
+            raise ValueError('Normalized block default flags must be a valid bitmask integer.')
+        default_flags = raw_flags
+    else:
+        default_flags = sec.default_flags
+    for bit, name, is_list in _DEFAULT_FIELD_SPECS:
+        if default_flags & bit and name not in block:
+            block[name] = [] if is_list else False
 
     if not payload.get('no_hp') and 'heading_path' not in block:
         if 'hp' in payload:
@@ -520,10 +586,11 @@ def _decode_columns(
     unit_role: Any = None,
     lookup: _LookupContext | None = None,
 ) -> dict[str, Any]:
-    parsed = _parse_block_data(raw_data)
-    if '_v' in parsed:
+    version, parsed = _unpack_block_data(raw_data)
+    if version is not None:
         return _decode_normalized(
             parsed,
+            version=version,
             block_id=block_id,
             work_id=work_id,
             section_id=section_id,
@@ -654,6 +721,8 @@ class BlockWriter:
         sec_hp: dict[str, collections.Counter[int]] = collections.defaultdict(collections.Counter)
         sec_member: dict[str, collections.Counter[int | None]] = collections.defaultdict(collections.Counter)
         sec_tt: dict[str, collections.Counter[str]] = collections.defaultdict(collections.Counter)
+        sec_flags: dict[str, collections.Counter[int]] = collections.defaultdict(collections.Counter)
+        entry_flags: list[int] = []
 
         for _bid, section_id, _global_ordinal, _file_id, text, rec in self._entries:
             if section_id not in sec_seen:
@@ -675,6 +744,9 @@ class BlockWriter:
                 tt = rec.get('text_type')
                 if isinstance(tt, str):
                     sec_tt[section_id][tt] += 1
+            flags = _compute_default_flags(rec)
+            entry_flags.append(flags)
+            sec_flags[section_id][flags] += 1
 
         section_defaults: dict[str, _SectionDefaults] = {}
         for section_id in sec_ids:
@@ -683,16 +755,22 @@ class BlockWriter:
                 heading_path_id=sec_hp[section_id].most_common(1)[0][0] if sec_hp[section_id] else None,
                 member_id=sec_member[section_id].most_common(1)[0][0] if sec_member[section_id] else None,
                 text_type=sec_tt[section_id].most_common(1)[0][0] if sec_tt[section_id] else None,
+                default_flags=sec_flags[section_id].most_common(1)[0][0] if sec_flags[section_id] else 0,
             )
 
         # Pass 2: encode each block against file/section/work tables without duplicating text
         # or repeated per-file/per-section strings.
+        compact_header = f'{COMPACT_RECORD_PREFIX}{NORMALIZED_BLOCK_VERSION}:'
         block_rows: list[tuple[str, str, str, int, str, str, str]] = []
-        for bid, section_id, global_ordinal, file_id, text, rec in self._entries:
+        for (bid, section_id, global_ordinal, file_id, text, rec), flags in zip(
+            self._entries, entry_flags, strict=True
+        ):
             file_path, file_warnings = self._files.get(file_id, ('', []))
             sec = section_defaults[section_id]
-            slim: dict[str, Any] = {'_v': NORMALIZED_BLOCK_VERSION}
+            slim: dict[str, Any] = {}
             escaped: dict[str, Any] = {}
+            if flags != sec.default_flags:
+                slim['d'] = flags
 
             if 'ordinal' in rec:
                 if _is_strict_int(rec['ordinal']):
@@ -796,9 +874,8 @@ class BlockWriter:
             for key, value in rec.items():
                 if key in _OMITTED_HANDLED_KEYS:
                     continue
-                if key in ('is_boilerplate', 'is_navigation', 'supplemental') and value is False:
-                    continue
-                if key in ('note_refs', 'image_refs', 'links', 'bookmarks') and value == []:
+                default_bit = _DEFAULT_FIELD_BIT_BY_NAME.get(key)
+                if default_bit is not None and (flags & default_bit):
                     continue
                 if key in _RESERVED_COMPACT_KEYS:
                     escaped[key] = value
@@ -808,7 +885,9 @@ class BlockWriter:
             if escaped:
                 slim['_x'] = escaped
 
-            block_rows.append((bid, self.work_id, section_id, global_ordinal, file_id, text, _compact_json(slim)))
+            block_rows.append(
+                (bid, self.work_id, section_id, global_ordinal, file_id, text, compact_header + _compact_json(slim))
+            )
 
         db.executemany(
             'INSERT OR REPLACE INTO block_files VALUES(?,?,?,?)',
@@ -829,9 +908,17 @@ class BlockWriter:
             )
         if section_defaults:
             db.executemany(
-                'INSERT INTO block_sections VALUES(?,?,?,?,?,?)',
+                'INSERT INTO block_sections VALUES(?,?,?,?,?,?,?)',
                 (
-                    (section_id, self.work_id, info.attribution, info.heading_path_id, info.member_id, info.text_type)
+                    (
+                        section_id,
+                        self.work_id,
+                        info.attribution,
+                        info.heading_path_id,
+                        info.member_id,
+                        info.text_type,
+                        info.default_flags,
+                    )
                     for section_id, info in section_defaults.items()
                 ),
             )
@@ -857,9 +944,8 @@ class BlockTextView:
     @property
     def kind(self) -> str:
         if self._kind is None:
-            parsed = _parse_block_data(self._raw_data)
-            if '_v' in parsed:
-                _validate_normalized_version(parsed['_v'])
+            version, parsed = _unpack_block_data(self._raw_data)
+            if version is not None:
                 extra = parsed.get('_x')
                 if '_x' in parsed and not isinstance(extra, dict):
                     raise ValueError('Normalized block extra payload must be a JSON object.')

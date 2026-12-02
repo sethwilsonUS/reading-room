@@ -420,13 +420,13 @@ def test_block_writer_round_trips_normalized_blocks_and_deduplicates_storage():
         assert db.execute('SELECT count(*) FROM block_heading_paths').fetchone()[0] == 2
         assert db.execute('SELECT count(*) FROM block_members').fetchone()[0] == 2
 
-        # Verify raw blocks.data does not duplicate text, search_text, path, or standard headings/locations.
-        raw_by_id = {
-            row['id']: json.loads(row['data'])
-            for row in db.execute('SELECT id, data FROM blocks')
-        }
+        # Verify raw blocks.data uses the non-JSON compact prefix and does not duplicate shared fields.
+        compact_prefix = f'{block_records.COMPACT_RECORD_PREFIX}{block_records.NORMALIZED_BLOCK_VERSION}:'
+        raw_by_id = {}
+        for row in db.execute('SELECT id, data FROM blocks'):
+            assert row['data'].startswith(compact_prefix)
+            raw_by_id[row['id']] = json.loads(row['data'][len(compact_prefix):])
         for bid, payload in raw_by_id.items():
-            assert payload['_v'] == block_records.NORMALIZED_BLOCK_VERSION
             for forbidden in ('text', 'search_text', 'id', 'file_id', 'global_ordinal', 'path', 'heading_path'):
                 assert forbidden not in payload, f'{forbidden} leaked into {bid}'
             if bid != 'b5':
@@ -465,10 +465,10 @@ def test_block_writer_round_trips_normalized_blocks_and_deduplicates_storage():
             ('b2', 'paragraph'),
             ('b3', 'pagebreak'),
         ]
-        assert block_records.BlockTextView('bx', 'x', json.dumps({'_v': 1, '_x': {'kind': None}})).kind == ''
-        assert block_records.BlockTextView('by', 'y', json.dumps({'_v': 1, '_x': {'kind': 7}})).kind == '7'
+        assert block_records.BlockTextView('bx', 'x', compact_prefix + json.dumps({'_x': {'kind': None}})).kind == ''
+        assert block_records.BlockTextView('by', 'y', compact_prefix + json.dumps({'_x': {'kind': 7}})).kind == '7'
         with pytest.raises(ValueError, match='extra payload'):
-            _ = block_records.BlockTextView('bz', 'z', json.dumps({'_v': 1, '_x': ['bad']})).kind
+            _ = block_records.BlockTextView('bz', 'z', compact_prefix + json.dumps({'_x': ['bad']})).kind
 
 
 def test_normalized_decode_rejects_malformed_payloads_and_missing_lookups():
@@ -507,9 +507,17 @@ def test_normalized_decode_rejects_malformed_payloads_and_missing_lookups():
         with pytest.raises(ValueError, match='require a database connection'):
             block_records.decode_block_row(raw_row)
 
-        # Unsupported or boolean _v values must fail on both decode and BlockTextView.
-        for bad_version in (0, 2, True, '1', None):
-            bad_payload = json.dumps({'_v': bad_version, 'o': 0})
+        # Unsupported or malformed compact header versions must fail on both decode and BlockTextView.
+        compact_prefix = f'{block_records.COMPACT_RECORD_PREFIX}{block_records.NORMALIZED_BLOCK_VERSION}:'
+        for bad_payload in (
+            f'{block_records.COMPACT_RECORD_PREFIX}0:{{}}',
+            f'{block_records.COMPACT_RECORD_PREFIX}2:{{}}',
+            f'{block_records.COMPACT_RECORD_PREFIX}+1:{{}}',
+            f'{block_records.COMPACT_RECORD_PREFIX}01:{{}}',
+            f'{block_records.COMPACT_RECORD_PREFIX}true:{{}}',
+            f'{block_records.COMPACT_RECORD_PREFIX}1',
+            f'{block_records.COMPACT_RECORD_PREFIX}:{{}}',
+        ):
             with pytest.raises(ValueError, match='Unsupported normalized block record version'):
                 block_records.decode_block_row(
                     {
@@ -526,19 +534,23 @@ def test_normalized_decode_rejects_malformed_payloads_and_missing_lookups():
             with pytest.raises(ValueError, match='Unsupported normalized block record version'):
                 _ = block_records.BlockTextView('bx', 'x', bad_payload).kind
 
-        # Invalid field types inside a _v=1 payload must be rejected at the boundary.
+        # Invalid field types inside a compact v1 payload must be rejected at the boundary.
         bad_payloads = [
-            {'_v': 1, 'o': True},
-            {'_v': 1, 'o': '0'},
-            {'_v': 1, 'o': 0, 'k': 42},
-            {'_v': 1, 'o': 0, 'hp': -1},
-            {'_v': 1, 'o': 0, 'hp': True},
-            {'_v': 1, 'o': 0, 'shp': -2},
-            {'_v': 1, 'o': 0, 'm': 0},
-            {'_v': 1, 'o': 0, 'm': False},
-            {'_v': 1, 'o': 0, 'l': ['not-an-object']},
-            {'_v': 1, 'o': 0, '_x': ['not-an-object']},
-            {'_v': 1, 'o': 0, 'path': 123},
+            {'o': True},
+            {'o': '0'},
+            {'o': 0, 'k': 42},
+            {'o': 0, 'd': -1},
+            {'o': 0, 'd': 128},
+            {'o': 0, 'd': True},
+            {'o': 0, 'd': '0'},
+            {'o': 0, 'hp': -1},
+            {'o': 0, 'hp': True},
+            {'o': 0, 'shp': -2},
+            {'o': 0, 'm': 0},
+            {'o': 0, 'm': False},
+            {'o': 0, 'l': ['not-an-object']},
+            {'o': 0, '_x': ['not-an-object']},
+            {'o': 0, 'path': 123},
         ]
         for bad in bad_payloads:
             with pytest.raises(ValueError):
@@ -550,7 +562,7 @@ def test_normalized_decode_rejects_malformed_payloads_and_missing_lookups():
                         'ordinal': 1,
                         'file_id': 'file_1',
                         'text': 'x',
-                        'data': json.dumps(bad),
+                        'data': compact_prefix + json.dumps(bad),
                     },
                     db=db,
                 )
@@ -724,6 +736,149 @@ def test_normalized_round_trip_preserves_none_and_omitted_edge_keys_and_validate
         assert 'attribution' not in loaded[1]
 
     # BlockTextView.kind must reject non-string compact 'k' just like _decode_normalized.
+    compact_prefix = f'{block_records.COMPACT_RECORD_PREFIX}{block_records.NORMALIZED_BLOCK_VERSION}:'
     for bad_k in (42, True, None, ['paragraph']):
         with pytest.raises(ValueError, match='Normalized block kind must be a string'):
-            _ = block_records.BlockTextView('bx', 'x', json.dumps({'_v': 1, 'k': bad_k})).kind
+            _ = block_records.BlockTextView('bx', 'x', compact_prefix + json.dumps({'k': bad_k})).kind
+
+
+def test_legacy_row_with_literal_underscore_v_field_decodes_as_legacy():
+    legacy_json = json.dumps({'ordinal': 0, 'kind': 'heading', '_v': 'vendor-tag', 'text': 'Legacy heading'})
+    with _make_db() as db:
+        _insert_block(
+            db,
+            bid='b_legacy_v',
+            work_id='work_1',
+            section_id='sec_1',
+            global_ordinal=1,
+            file_id='file_1',
+            text='Legacy heading',
+            data=legacy_json,
+        )
+        loaded = block_records.blocks_for_work(db, 'work_1')
+        assert len(loaded) == 1
+        assert loaded[0]['kind'] == 'heading'
+        assert loaded[0]['_v'] == 'vendor-tag'
+        assert loaded[0]['text'] == 'Legacy heading'
+
+        views = list(block_records.iter_block_text_views_in_range(db, 'work_1', 1, 1))
+        assert [(v.id, v.kind) for v in views] == [('b_legacy_v', 'heading')]
+
+    direct = block_records.decode_block_row({'id': 'b_legacy_v', 'text': 'Legacy heading', 'data': legacy_json})
+    assert direct['kind'] == 'heading' and direct['_v'] == 'vendor-tag'
+
+
+def test_explicit_false_and_empty_default_fields_round_trip_without_inventing_omitted_keys():
+    with _make_db() as db:
+        writer = block_records.BlockWriter('work_1')
+        writer.register_file('file_1', '/synthetic/defaults.epub', [])
+        explicit_epub = {
+            'id': 'b_epub_explicit',
+            'ordinal': 0,
+            'global_ordinal': 1,
+            'file_id': 'file_1',
+            'kind': 'paragraph',
+            'source_kind': 'paragraph',
+            'source_level': None,
+            'text': 'EPUB paragraph with explicit false and empty fields.',
+            'heading_path': ['Chapter 1'],
+            'source_heading_path': ['Chapter 1'],
+            'locator': {'member': 'ch1.xhtml', 'element_ordinal': 1},
+            'path': '/synthetic/defaults.epub',
+            'location': 'defaults.epub · ch1.xhtml · block 1',
+            'attribution': 'Author',
+            'text_type': 'unknown',
+            'is_boilerplate': False,
+            'note_refs': [],
+            'image_refs': [],
+            'is_navigation': False,
+            'supplemental': False,
+            'links': [],
+        }
+        explicit_docx = {
+            'id': 'b_docx_explicit',
+            'ordinal': 1,
+            'global_ordinal': 2,
+            'file_id': 'file_1',
+            'kind': 'paragraph',
+            'source_kind': 'paragraph',
+            'source_level': None,
+            'text': 'DOCX paragraph with explicit bookmarks list and omitted EPUB keys.',
+            'heading_path': ['Chapter 1'],
+            'source_heading_path': ['Chapter 1'],
+            'locator': {'member': 'word/document.xml', 'paragraph': 1},
+            'path': '/synthetic/defaults.epub',
+            'location': 'defaults.epub · word/document.xml · block 2',
+            'attribution': 'Author',
+            'text_type': 'unknown',
+            'is_boilerplate': False,
+            'note_refs': [],
+            'image_refs': [],
+            'bookmarks': [],
+        }
+        omitted_all = {
+            'id': 'b_omitted',
+            'ordinal': 2,
+            'global_ordinal': 3,
+            'file_id': 'file_1',
+            'kind': 'paragraph',
+            'source_kind': 'paragraph',
+            'source_level': None,
+            'text': 'Minimal block omitting every optional default field.',
+            'heading_path': ['Chapter 1'],
+            'source_heading_path': ['Chapter 1'],
+            'locator': {'member': 'ch1.xhtml', 'element_ordinal': 3},
+            'path': '/synthetic/defaults.epub',
+            'location': 'defaults.epub · ch1.xhtml · block 3',
+            'attribution': 'Author',
+            'text_type': 'unknown',
+            '_v': 'custom-user-v-value',
+        }
+        non_bool_falsy = {
+            'id': 'b_non_bool',
+            'ordinal': 3,
+            'global_ordinal': 4,
+            'file_id': 'file_1',
+            'kind': 'paragraph',
+            'source_kind': 'paragraph',
+            'source_level': None,
+            'text': 'Non-bool falsy and None values stay verbatim.',
+            'heading_path': ['Chapter 1'],
+            'source_heading_path': ['Chapter 1'],
+            'locator': {'member': 'ch1.xhtml', 'element_ordinal': 4},
+            'path': '/synthetic/defaults.epub',
+            'location': 'defaults.epub · ch1.xhtml · block 4',
+            'attribution': 'Author',
+            'text_type': 'unknown',
+            'is_navigation': 0,
+            'links': None,
+            'd': 'custom-d-value',
+        }
+        records = [explicit_epub, explicit_docx, omitted_all, non_bool_falsy]
+        for rec in records:
+            writer.add_block(rec['id'], 'sec_defaults', rec['global_ordinal'], 'file_1', rec['text'], dict(rec))
+        writer.flush(db)
+
+        # Ensure default fields are stored via compact bitmask rather than repeated verbose keys.
+        compact_prefix = f'{block_records.COMPACT_RECORD_PREFIX}{block_records.NORMALIZED_BLOCK_VERSION}:'
+        epub_raw = db.execute('SELECT data FROM blocks WHERE id=?', ('b_epub_explicit',)).fetchone()[0]
+        epub_payload = json.loads(epub_raw[len(compact_prefix):])
+        for stripped in ('is_boilerplate', 'note_refs', 'image_refs', 'is_navigation', 'supplemental', 'links'):
+            assert stripped not in epub_payload
+
+        loaded = block_records.blocks_for_work(db, 'work_1')
+        assert len(loaded) == len(records)
+        for expected, actual in zip(records, loaded, strict=True):
+            assert actual == {**expected, 'work_id': 'work_1', 'section_id': 'sec_defaults'}
+        # Explicitly verify presence/absence invariants.
+        assert loaded[0]['is_navigation'] is False and loaded[0]['supplemental'] is False and loaded[0]['links'] == []
+        assert 'bookmarks' not in loaded[0]
+        assert loaded[1]['bookmarks'] == []
+        assert all(k not in loaded[1] for k in ('is_navigation', 'supplemental', 'links'))
+        assert all(
+            k not in loaded[2]
+            for k in ('is_boilerplate', 'note_refs', 'image_refs', 'is_navigation', 'supplemental', 'links', 'bookmarks')
+        )
+        assert loaded[2]['_v'] == 'custom-user-v-value'
+        assert type(loaded[3]['is_navigation']) is int and loaded[3]['is_navigation'] == 0
+        assert loaded[3]['links'] is None and loaded[3]['d'] == 'custom-d-value'

@@ -107,7 +107,7 @@ CREATE INDEX blocks_context ON blocks(work_id,ordinal);
 CREATE INDEX blocks_section ON blocks(section_id,ordinal);
 CREATE TABLE block_files(file_id TEXT PRIMARY KEY,work_id TEXT,path TEXT,warnings TEXT);
 CREATE INDEX block_files_work ON block_files(work_id);
-CREATE TABLE block_sections(section_id TEXT PRIMARY KEY,work_id TEXT,attribution TEXT,heading_path_id INTEGER,member_id INTEGER,text_type TEXT);
+CREATE TABLE block_sections(section_id TEXT PRIMARY KEY,work_id TEXT,attribution TEXT,heading_path_id INTEGER,member_id INTEGER,text_type TEXT,default_flags INTEGER);
 CREATE INDEX block_sections_work ON block_sections(work_id);
 CREATE TABLE block_heading_paths(work_id TEXT,path_id INTEGER,headings TEXT,PRIMARY KEY(work_id,path_id)) WITHOUT ROWID;
 CREATE TABLE block_members(work_id TEXT,member_id INTEGER,member TEXT,PRIMARY KEY(work_id,member_id)) WITHOUT ROWID;

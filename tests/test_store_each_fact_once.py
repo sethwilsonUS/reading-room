@@ -221,9 +221,10 @@ def test_rebuilt_index_stores_each_paragraph_fact_once(tmp_path):
         ]
         assert docx_members == ['word/document.xml']
 
+        compact_prefix = f'{block_records.COMPACT_RECORD_PREFIX}{block_records.NORMALIZED_BLOCK_VERSION}:'
         for row in block_rows:
-            payload = json.loads(row['data'])
-            assert payload['_v'] == block_records.NORMALIZED_BLOCK_VERSION
+            assert row['data'].startswith(compact_prefix)
+            payload = json.loads(row['data'][len(compact_prefix):])
             for duplicated_key in (
                 'text',
                 'search_text',
@@ -302,8 +303,9 @@ def test_legacy_pre_05_generation_remains_readable_and_rebuilds_cleanly(tmp_path
     with lib._db() as db:
         table_names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert not ({'block_files', 'block_sections', 'block_heading_paths', 'block_members'} & table_names)
-        sample_legacy = json.loads(db.execute('SELECT data FROM blocks WHERE length(text) > 20 LIMIT 1').fetchone()[0])
-        assert '_v' not in sample_legacy
+        raw_legacy = db.execute('SELECT data FROM blocks WHERE length(text) > 20 LIMIT 1').fetchone()[0]
+        assert not raw_legacy.startswith(block_records.COMPACT_RECORD_PREFIX)
+        sample_legacy = json.loads(raw_legacy)
         assert 'text' in sample_legacy and 'search_text' in sample_legacy and 'path' in sample_legacy
 
     def _without_generation(citation: dict) -> dict:
