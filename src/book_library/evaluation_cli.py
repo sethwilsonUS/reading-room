@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import sys
 from typing import Any, Callable
@@ -421,12 +422,15 @@ def format_report_text(report: dict[str, Any]) -> str:
                 rev_tag = f'@{rev[:12]}' if len(rev) >= 40 else ''
                 dim_tag = f', {idx_m["dimensions"]}d' if idx_m.get('dimensions') else ''
                 idx_bits.append(f'model {idx_m["model_id"]}{rev_tag}{dim_tag}')
-            if isinstance(idx_m.get('indexing_seconds'), (int, float)) and not isinstance(idx_m.get('indexing_seconds'), bool):
-                idx_bits.append(f'index time {idx_m["indexing_seconds"]:.2f} s')
-            if isinstance(idx_m.get('index_size_bytes'), int) and not isinstance(idx_m.get('index_size_bytes'), bool):
-                idx_bits.append(f'index size {format_bytes(idx_m["index_size_bytes"])}')
-            if isinstance(idx_m.get('peak_rss_bytes'), int) and not isinstance(idx_m.get('peak_rss_bytes'), bool):
-                idx_bits.append(f'build peak RSS {format_bytes(idx_m["peak_rss_bytes"])}')
+            idx_sec = idx_m.get('indexing_seconds')
+            if isinstance(idx_sec, (int, float)) and not isinstance(idx_sec, bool) and math.isfinite(float(idx_sec)):
+                idx_bits.append(f'index time {float(idx_sec):.2f} s')
+            idx_size = idx_m.get('index_size_bytes')
+            if type(idx_size) is int:
+                idx_bits.append(f'index size {format_bytes(idx_size)}')
+            peak_rss = idx_m.get('peak_rss_bytes')
+            if type(peak_rss) is int:
+                idx_bits.append(f'build peak RSS {format_bytes(peak_rss)}')
             if idx_bits:
                 lines.append('    index: ' + '; '.join(idx_bits))
         by_type = engine.get('by_query_type') if isinstance(engine.get('by_query_type'), dict) else {}

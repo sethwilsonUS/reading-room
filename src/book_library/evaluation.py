@@ -2639,7 +2639,7 @@ def _make_local_hybrid_runner(candidate_id: str, *, rerank: bool) -> Callable[[A
         from . import local_embeddings as le
 
         spec = le.get_candidate(candidate_id)
-        st = le.local_candidate_status(lib, spec.id)
+        st = le.local_candidate_coverage(lib, spec.id)
         if st.get('state') not in ('ready', 'pending_update'):
             raise ValueError(
                 f'Local embedding candidate "{spec.id}" is not built for this library. '
@@ -2773,7 +2773,7 @@ def _collect_engine_index_metrics(lib, spec: EngineSpec) -> dict[str, Any] | Non
 
         cid = name.split(':', 1)[1]
         try:
-            st = le.local_candidate_status(lib, cid)
+            st = le.local_candidate_status(lib, cid, include_disk_estimate=False, check_download=False)
         except ValueError:
             return None
         metrics = st.get('metrics') if isinstance(st.get('metrics'), dict) else {}
@@ -2788,6 +2788,8 @@ def _collect_engine_index_metrics(lib, spec: EngineSpec) -> dict[str, Any] | Non
             'local_only': True,
             'storage_layout': le.LOCAL_GENERATION_FORMAT,
             'state': st['state'],
+            'scope': st['scope'],
+            'scoped_work_ids': st['scoped_work_ids'],
             'coverage_books': st['coverage_books'],
             'total_books': st['total_books'],
             'windows': st['windows'],
@@ -2827,7 +2829,12 @@ def _collect_engine_index_metrics(lib, spec: EngineSpec) -> dict[str, Any] | Non
         if isinstance(current.get('works'), dict):
             for entry in current['works'].values():
                 if isinstance(entry, dict):
-                    index_bytes += int(entry.get('index_bytes') or 0) + int(entry.get('windows_bytes') or 0)
+                    ib = entry.get('index_bytes')
+                    wb = entry.get('windows_bytes')
+                    if type(ib) is int and ib > 0:
+                        index_bytes += ib
+                    if type(wb) is int and wb > 0:
+                        index_bytes += wb
         else:
             for key in ('index_file', 'windows_file'):
                 rel = current.get(key)
@@ -3633,24 +3640,60 @@ def evaluate_golden_set(
         )
     exact_generation = observed_generations[0] if len(observed_generations) == 1 else None
 
+    answerable_total = sum(1 for q in selected if q['query_type'] != 'no_support')
+
+    def _engine_succeeded(eng_name: str, *, require_openai: bool = False) -> bool:
+        rep = engine_reports.get(eng_name)
+        if not isinstance(rep, dict):
+            return False
+        if answerable_total > 0:
+            if int(rep.get('overall', {}).get('evaluated_queries') or 0) <= 0:
+                return False
+        elif int(rep.get('no_support', {}).get('evaluated_queries') or 0) <= 0:
+            return False
+        if require_openai:
+            sem_eng = rep.get('metadata', {}).get('semantic_engine')
+            idx_eng = (rep.get('index_metrics') or {}).get('engine')
+            if (sem_eng or idx_eng) != 'openai':
+                return False
+        return True
+
     local_hr_engines = [s.name for s in specs if s.name.startswith('local_hybrid_rerank:')]
+    local_hr_succeeded = [n for n in local_hr_engines if _engine_succeeded(n)]
+    openai_only_ok = _engine_succeeded('semantic', require_openai=True)
+    openai_hr_ok = _engine_succeeded('hybrid_rerank', require_openai=True)
+
+    # Warn if a partial --work-id local subset is compared alongside whole-library OpenAI.
+    if 'semantic' in engine_reports or 'hybrid_rerank' in engine_reports:
+        for eng_name in local_hr_engines:
+            idx_m = engine_reports[eng_name].get('index_metrics') or {}
+            if idx_m.get('scoped_work_ids') is not None:
+                warnings.append(
+                    f'Engine "{eng_name}" covers only a work subset ({len(idx_m["scoped_work_ids"])} selected works) '
+                    'while OpenAI covers the whole library; rebuild without --work-id for a full-library comparison.'
+                )
+
     plan_configurations = {
         'openai_only': {
             'label': 'OpenAI-only',
             'engine': 'semantic' if 'semantic' in engine_reports else None,
             'included': 'semantic' in engine_reports,
+            'succeeded': openai_only_ok,
         },
         'openai_hybrid_rerank': {
             'label': 'OpenAI + fusion + rerank',
             'engine': 'hybrid_rerank' if 'hybrid_rerank' in engine_reports else None,
             'included': 'hybrid_rerank' in engine_reports,
+            'succeeded': openai_hr_ok,
         },
         'local_hybrid_rerank': {
             'label': 'Local + fusion + rerank',
             'engines': local_hr_engines,
+            'succeeded_engines': local_hr_succeeded,
             'included': bool(local_hr_engines),
+            'succeeded': bool(local_hr_succeeded),
         },
-        'complete': ('semantic' in engine_reports) and ('hybrid_rerank' in engine_reports) and bool(local_hr_engines),
+        'complete': openai_only_ok and openai_hr_ok and bool(local_hr_succeeded),
     }
 
     baseline_ref = None
@@ -3739,13 +3782,23 @@ def compare_plan_configurations(
         if not resolved:
             raise ValueError('Choose at least one local embedding candidate for the three-configuration comparison.')
     else:
-        resolved = [
-            item['id']
-            for item in le.candidate_registry()['candidates']
-            if le.local_candidate_status(lib, item['id']).get('state') in ('ready', 'pending_update')
-        ]
+        resolved = []
+        subset_only: list[str] = []
+        for item in le.candidate_registry()['candidates']:
+            cov = le.local_candidate_coverage(lib, item['id'])
+            if cov.get('state') in ('ready', 'pending_update'):
+                if cov.get('scoped_work_ids') is None:
+                    resolved.append(item['id'])
+                else:
+                    subset_only.append(item['id'])
         if not resolved:
             available = ', '.join(item['id'] for item in le.candidate_registry()['candidates'])
+            if subset_only:
+                raise ValueError(
+                    f'Only work-subset local candidate indexes are built ({", ".join(subset_only)}). '
+                    'Rebuild a whole-library index (`library local-embed build <candidate_id>`) '
+                    'or pass `--local-candidate` explicitly.'
+                )
             raise ValueError(
                 'No local embedding candidate index is built for this library yet. '
                 f'Build one first (e.g. `library local-embed build <candidate_id>` from: {available}).'

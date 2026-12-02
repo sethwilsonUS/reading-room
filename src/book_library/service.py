@@ -1783,8 +1783,8 @@ class Library:
         if local_candidate is not None or use_full or engine in ('local','openai'):
             try:
                 if local_candidate is not None:
-                    from .local_embeddings import local_candidate_status, search_local_candidate
-                    semcoverage=local_candidate_status(self,local_candidate)
+                    from .local_embeddings import local_candidate_coverage, search_local_candidate
+                    semcoverage=local_candidate_coverage(self,local_candidate)
                     semantic_results=search_local_candidate(self,query,candidate_id=local_candidate,limit=60)
                     if semcoverage.get('pending'):warnings.append(f'Local embedding candidate "{local_candidate}" has pending changes; exact search includes the current text index. Stale semantic candidates are excluded.')
                     semantic_active=True

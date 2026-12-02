@@ -581,7 +581,7 @@ def test_three_configuration_plan_comparison_report_and_cli(tmp_path, monkeypatc
         ('liturgy and shared attention', 'connection', passages['Liturgy and shared attention']['id']),
     ]
     for q_text, q_type, pid in golden_items:
-        # Pre-cache OpenAI query vector once (simulating Seth's existing cached searches).
+        # Pre-cache OpenAI query vector once (simulating existing cached searches).
         sem.search(lib, q_text, limit=5)
         ev.add_query(lib, q_text, query_type=q_type, relevant_passage_ids=[pid], status='approved', populate_candidates=False)
     sem.search(lib, 'quantum superconducting magnet calibration', limit=5)
@@ -621,9 +621,14 @@ def test_three_configuration_plan_comparison_report_and_cli(tmp_path, monkeypatc
         # Verify all three plan configurations are explicitly reported.
         plan_cfg = report['plan_configurations']
         assert plan_cfg['complete'] is True
-        assert plan_cfg['openai_only'] == {'label': 'OpenAI-only', 'engine': 'semantic', 'included': True}
-        assert plan_cfg['openai_hybrid_rerank'] == {'label': 'OpenAI + fusion + rerank', 'engine': 'hybrid_rerank', 'included': True}
+        assert plan_cfg['openai_only'] == {'label': 'OpenAI-only', 'engine': 'semantic', 'included': True, 'succeeded': True}
+        assert plan_cfg['openai_hybrid_rerank'] == {'label': 'OpenAI + fusion + rerank', 'engine': 'hybrid_rerank', 'included': True, 'succeeded': True}
         assert plan_cfg['local_hybrid_rerank']['engines'] == [
+            'local_hybrid_rerank:qwen3-embedding-0.6b',
+            'local_hybrid_rerank:arctic-embed-l-v2',
+        ]
+        assert plan_cfg['local_hybrid_rerank']['succeeded'] is True
+        assert plan_cfg['local_hybrid_rerank']['succeeded_engines'] == [
             'local_hybrid_rerank:qwen3-embedding-0.6b',
             'local_hybrid_rerank:arctic-embed-l-v2',
         ]
@@ -777,6 +782,295 @@ def test_sentence_transformers_encoder_offline_load_prefixes_and_mps_measurement
         with le.measure_memory() as mem:
             _ = enc.encode_queries(['another query'])
         assert mem['mps_driver_allocated_bytes'] == 123_456_789
+
+        # Runtime truth beats static spec: a lower runtime model.max_seq_length is enforced.
+        le.clear_encoder_cache()
+        class ClampedSentenceTransformer(FakeSentenceTransformer):
+            def __init__(self, path, **kwargs):
+                super().__init__(path, **kwargs)
+                self.max_seq_length = 6
+
+        monkeypatch.setattr(fake_st, 'SentenceTransformer', ClampedSentenceTransformer)
+        clamped_enc = le.SentenceTransformersLocalEncoder(spec, cache_dir=cache_dir)
+        with pytest.raises(ValueError, match='6 tokens'):
+            clamped_enc.encode_passages(['one two three four five six seven'])
+        assert clamped_enc.max_seq_length == 6
     finally:
         le.clear_encoder_cache()
+
+
+def test_reader_lock_active_immediately_after_build_and_unbuilt_is_zero_write(tmp_path, monkeypatch):
+    _install_socket_guard(monkeypatch)
+    root = tmp_path / 'lock-books'
+    b1 = docx(root / 'B1' / 'B1.docx', [('Heading1', 'Ch 1'), 'River stones and clear water.'])
+    lib = seed(root, [{'title': 'Lock Book', 'author': 'A. Example', 'paths': [b1]}])
+
+    # Unbuilt candidate reader must create zero directories or lock files.
+    cand_root = lib.state / 'semantic' / 'local-candidates' / 'qwen3-embedding-0.6b'
+    with le._candidate_reader(cand_root, create=False):
+        assert not cand_root.exists()
+
+    enc = FakeLocalEncoder(le.get_candidate('qwen3-embedding-0.6b'))
+    le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc)
+    # Build creates ordinary readers.lock immediately before publication.
+    assert (cand_root / 'readers.lock').is_file() and not (cand_root / 'readers.lock').is_symlink()
+
+    # Holding _candidate_reader right after first build MUST hold LOCK_SH and defer compaction.
+    with le._candidate_reader(cand_root, create=False):
+        res = le.compact_local_candidates(lib, apply=True)
+        assert res['candidates']['qwen3-embedding-0.6b']['applied'] is False
+        assert 'readers' in res['candidates']['qwen3-embedding-0.6b']['deferred'].lower()
+
+
+def test_search_eval_and_storage_never_scan_full_db(tmp_path, monkeypatch):
+    lib, passages, _ = _synthetic_benchmark_library(tmp_path, monkeypatch)
+    q = 'copper birds beside the river'
+    sem.search(lib, q, limit=5)
+    ev.add_query(lib, q, query_type='direct', relevant_passage_ids=[passages['Water and communal memory']['id']], status='approved', populate_candidates=False)
+
+    _install_socket_guard(monkeypatch)
+    monkeypatch.setattr(provider, 'embed_openai', lambda *a, **kw: pytest.fail('No paid requests'))
+    qwen_enc = FakeLocalEncoder(le.get_candidate('qwen3-embedding-0.6b'))
+    le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=qwen_enc)
+
+    scan_calls = 0
+    orig_collect = le._collect_work_inputs
+
+    def spy_collect(*args, **kwargs):
+        nonlocal scan_calls
+        scan_calls += 1
+        return orig_collect(*args, **kwargs)
+
+    monkeypatch.setattr(le, '_collect_work_inputs', spy_collect)
+
+    with le.use_local_encoder('qwen3-embedding-0.6b', qwen_enc):
+        res = lib.search(q, local_candidate='qwen3-embedding-0.6b', hybrid=True, rerank=True, reranker='lexical')
+        assert res['direct']
+        rep = ev.compare_plan_configurations(lib, local_candidates=['qwen3-embedding-0.6b'], reranker='lexical', resamples=50, save=False)
+        assert rep['plan_configurations']['complete'] is True
+        st_report = storage_maintenance.storage(lib, compact=False)
+        assert st_report['local_candidates']['initialized'] is True
+        assert scan_calls == 0
+
+
+def test_adr0009_retention_journals_force_immutability_retitled_and_isolation(tmp_path, monkeypatch):
+    _install_socket_guard(monkeypatch)
+    root = tmp_path / 'adr-books'
+    b1 = docx(root / 'B1' / 'B1.docx', [('Heading1', 'River'), 'Copper birds gather beside the river.'])
+    b2 = docx(root / 'B2' / 'B2.docx', [('Heading1', 'Liturgy'), 'Repeated liturgy trains shared attention.'])
+    lib = seed(root, [
+        {'title': 'Book One', 'author': 'A. Example', 'paths': [b1]},
+        {'title': 'Book Two', 'author': 'B. Example', 'paths': [b2]},
+    ])
+    enc = FakeLocalEncoder(le.get_candidate('qwen3-embedding-0.6b'))
+    first = le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc)
+    sids_first = {e['shard_id'] for e in first['works'].values()}
+    cand_root = lib.state / 'semantic' / 'local-candidates' / 'qwen3-embedding-0.6b'
+
+    # Retitling ONE book rebuilds ONLY the retitled work while reusing the unchanged book's shard!
+    wid1 = sorted(first['works'])[0]
+    wid2 = sorted(first['works'])[1]
+    lib.annotate(wid1, {'field': 'title', 'value': 'Book One Retitled', 'evidence': 'Synthetic title edit', 'origin': 'user', 'status': 'confirmed'})
+    lib.sync(semantic=False)
+    retitled = le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc)
+    assert retitled['reused_works'] == 1
+    assert retitled['rebuilt_works'] == 1
+    assert retitled['works'][wid2]['shard_id'] == first['works'][wid2]['shard_id']
+    assert retitled['works'][wid1]['shard_id'] != first['works'][wid1]['shard_id']
+
+    # force=True allocates fresh immutable shard IDs and NEVER overwrites previous_generation shards!
+    sids_before_force = {e['shard_id'] for e in retitled['works'].values()}
+    forced = le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc, force=True)
+    sids_after_force = {e['shard_id'] for e in forced['works'].values()}
+    assert sids_before_force.isdisjoint(sids_after_force)
+    for sid in sids_before_force:
+        assert (cand_root / 'shards' / f'{sid}.usearch').is_file()
+
+    # Unjournaled stray locshard_* file is NEVER deleted; preserved in skipped_paths!
+    # Meanwhile, a journaled failed-build shard (with pending files) IS scheduled and cleaned up.
+    stray = cand_root / 'shards' / f'locshard_{"0" * 24}.usearch'
+    stray.write_bytes(b'unjournaled synthetic shard')
+    crashed_sid = f'locshard_{"a" * 24}'
+    crashed_pending = cand_root / 'shards' / f'{crashed_sid}.pending.usearch'
+    crashed_pending.write_bytes(b'interrupted pending shard')
+    le._begin_local_op(cand_root, 'shard', crashed_sid, action='build', scope='all')
+    plan = le._plan_candidate_retention(cand_root)
+    assert str(stray) not in plan['shard_paths']
+    assert str(stray) in plan['skipped_paths']
+    assert str(crashed_pending) in plan['shard_paths']
+
+    # Corrupt sibling generation sets uncertain=True and prevents deleting ANY older gen or shard!
+    bad_gen = cand_root / 'generations' / ('lsem_' + 'f' * 20)
+    bad_gen.mkdir(parents=True)
+    (bad_gen / 'generation.json').write_text('{"corrupt": true}', encoding='utf-8')
+    uncertain_plan = le._plan_candidate_retention(cand_root)
+    assert uncertain_plan['uncertain'] is True
+    assert uncertain_plan['removed_generation_ids'] == []
+    assert uncertain_plan['shard_paths'] == []
+    (bad_gen / 'generation.json').unlink()
+    bad_gen.rmdir()
+
+    # Active generation with malformed works=null fails closed!
+    active_gen_path = cand_root / 'generations' / forced['generation'] / 'generation.json'
+    orig_active_bytes = active_gen_path.read_bytes()
+    tampered = json.loads(orig_active_bytes)
+    tampered['works'] = None
+    active_gen_path.write_text(json.dumps(tampered), encoding='utf-8')
+    with pytest.raises(ValueError, match='missing or corrupt'):
+        le._plan_candidate_retention(cand_root)
+    active_gen_path.write_bytes(orig_active_bytes)
+
+    # Sibling candidate symlinked does NOT discard applied compaction of qwen3-embedding-0.6b!
+    outside = tmp_path / 'outside-sibling'
+    outside.mkdir()
+    arctic_link = lib.state / 'semantic' / 'local-candidates' / 'arctic-embed-l-v2'
+    arctic_link.symlink_to(outside, target_is_directory=True)
+    comp = storage_maintenance.storage(lib, compact=True)
+    assert comp['local_candidates']['retention']['candidates']['qwen3-embedding-0.6b']['applied'] is True
+    assert not (cand_root / 'generations' / first['generation']).exists()
+    assert not (cand_root / 'shards' / f'{first["works"][wid1]["shard_id"]}.usearch').exists()
+    assert not crashed_pending.exists()
+    assert not (cand_root / 'operations' / f'shard-{crashed_sid}.json').exists()
+    for sid in sids_before_force | sids_after_force:
+        assert (cand_root / 'shards' / f'{sid}.usearch').is_file()
+    assert stray.exists()  # Stray unjournaled shard still untouched!
+    arctic_entry = next(c for c in comp['local_candidates']['candidates'] if c['candidate_id'] == 'arctic-embed-l-v2')
+    assert arctic_entry['state'] == 'error'
+    arctic_link.unlink()
+
+    # Non-file directory at readers.lock defers cleanly instead of crashing with IsADirectoryError!
+    rlock = cand_root / 'readers.lock'
+    rlock.unlink()
+    rlock.mkdir()
+    res_dir_lock = le.compact_local_candidates(lib, apply=True)
+    assert res_dir_lock['candidates']['qwen3-embedding-0.6b']['applied'] is False
+    assert 'ordinary file' in res_dir_lock['candidates']['qwen3-embedding-0.6b']['deferred'].lower()
+    rlock.rmdir()
+
+
+def test_corrupt_manifest_null_types_and_non_noop_disk_floor(tmp_path, monkeypatch):
+    _install_socket_guard(monkeypatch)
+    root = tmp_path / 'edge-books'
+    b1 = docx(root / 'B1' / 'B1.docx', [('Heading1', 'One'), 'Alpha synthetic river text.'])
+    b2 = docx(root / 'B2' / 'B2.docx', [('Heading1', 'Two'), 'Beta synthetic liturgy text.'])
+    lib = seed(root, [
+        {'title': 'Book One', 'author': 'A. Example', 'paths': [b1]},
+        {'title': 'Book Two', 'author': 'B. Example', 'paths': [b2]},
+    ])
+    enc = FakeLocalEncoder(le.get_candidate('qwen3-embedding-0.6b'))
+    built = le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc)
+    wids = sorted(built['works'])
+
+    # True no-op has estimated_peak_bytes == 0 and fits even with 0 bytes above margin.
+    zero_avail = le.DEFAULT_SAFETY_MARGIN_BYTES
+    noop_est = le.estimate_local_candidate_disk(lib, 'qwen3-embedding-0.6b', free_space=lambda _p: zero_avail)
+    assert noop_est['noop'] is True
+    assert noop_est['estimated_peak_bytes'] == 0
+    assert noop_est['fits'] is True
+
+    # Narrowing --work-id to one unchanged work is NOT a no-op -> non-zero disk floor -> refuses with 0 bytes available!
+    narrow_est = le.estimate_local_candidate_disk(
+        lib, 'qwen3-embedding-0.6b', work_ids=[wids[0]], free_space=lambda _p: zero_avail
+    )
+    assert narrow_est['noop'] is False
+    assert narrow_est['rebuilt_works'] == 0
+    assert narrow_est['estimated_peak_bytes'] > 0
+    assert narrow_est['fits'] is False
+    with pytest.raises(le.InsufficientDiskSpace):
+        le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc, work_ids=[wids[0]], free_space=lambda _p: zero_avail)
+
+    # Corrupt current.json null/wrong-type checks fail closed without TypeError or AttributeError.
+    curr_path = lib.state / 'semantic' / 'local-candidates' / 'qwen3-embedding-0.6b' / 'current.json'
+    original = json.loads(curr_path.read_text(encoding='utf-8'))
+
+    for mutator in (
+        lambda d: d['works'][wids[0]].__setitem__('window_count', None),
+        lambda d: d.__setitem__('metrics', None),
+        lambda d: d.__setitem__('config', []),
+        lambda d: d.__setitem__('coverage_books', None),
+        lambda d: d.__setitem__('windows', None),
+    ):
+        corrupted = json.loads(json.dumps(original))
+        mutator(corrupted)
+        curr_path.write_text(json.dumps(corrupted), encoding='utf-8')
+        st = le.local_candidate_status(lib, 'qwen3-embedding-0.6b', check_download=False)
+        assert st['state'] == 'error' and st['error']
+        with pytest.raises(ValueError):
+            le.search_local_candidate(lib, 'alpha river', candidate_id='qwen3-embedding-0.6b', encoder=enc)
+
+    # Corrupt works=null raises ValueError cleanly in estimate_local_candidate_disk.
+    bad_works = json.loads(json.dumps(original))
+    bad_works['works'] = None
+    curr_path.write_text(json.dumps(bad_works), encoding='utf-8')
+    with pytest.raises(ValueError, match='Corrupt local semantic manifest'):
+        le.estimate_local_candidate_disk(lib, 'qwen3-embedding-0.6b', free_space=lambda _p: 50_000_000_000)
+
+
+def test_plan_configurations_honesty_work_ids_normalization_and_subset_scope(tmp_path, monkeypatch):
+    lib, passages, _ = _synthetic_benchmark_library(tmp_path, monkeypatch)
+    q = 'copper birds beside the river'
+    sem.search(lib, q, limit=5)
+    ev.add_query(lib, q, query_type='direct', relevant_passage_ids=[passages['Water and communal memory']['id']], status='approved', populate_candidates=False)
+
+    _install_socket_guard(monkeypatch)
+    monkeypatch.setattr(provider, 'embed_openai', lambda *a, **kw: pytest.fail('No paid requests'))
+
+    # 1. Bare string work_ids MUST be rejected (never split into characters); whitespace padded IDs normalize cleanly.
+    wid = sorted(lib._catalog()['works'])[0]
+    enc = FakeLocalEncoder(le.get_candidate('qwen3-embedding-0.6b'))
+    with pytest.raises(ValueError, match='list or sequence'):
+        le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc, work_ids=wid)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match='list or sequence'):
+        le.estimate_local_candidate_disk(lib, 'qwen3-embedding-0.6b', work_ids=wid)  # type: ignore[arg-type]
+    subset = le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc, work_ids=[f' {wid} '])
+    assert subset['scoped_work_ids'] == [wid]
+    assert subset['scope'] == 'selected works'
+    with pytest.raises(ValueError, match='list or sequence'):
+        le.search_local_candidate(lib, q, candidate_id='qwen3-embedding-0.6b', encoder=enc, work_ids=wid)  # type: ignore[arg-type]
+
+    # 2. Auto-discovery in compare_plan_configurations excludes subset-only local indexes!
+    with pytest.raises(ValueError, match='Only work-subset'):
+        ev.compare_plan_configurations(lib, reranker='lexical', resamples=50, save=False)
+
+    # Explicit subset comparison warns clearly and exposes scope/scoped_work_ids in index_metrics.
+    with le.use_local_encoder('qwen3-embedding-0.6b', enc):
+        sub_rep = ev.compare_plan_configurations(lib, local_candidates=['qwen3-embedding-0.6b'], reranker='lexical', resamples=50, save=False)
+        assert any('work subset' in w for w in sub_rep['warnings'])
+        q_idx = sub_rep['engines']['local_hybrid_rerank:qwen3-embedding-0.6b']['index_metrics']
+        assert q_idx['scope'] == 'selected works'
+        assert q_idx['scoped_work_ids'] == [wid]
+
+    # 3. When engines fail (0 evaluated queries, strict=False), plan_configurations['complete'] MUST be False!
+    sem.disable_engine(lib)
+    failed_rep = ev.evaluate_golden_set(
+        lib,
+        engines=['semantic', 'hybrid_rerank', 'local_hybrid_rerank:arctic-embed-l-v2'],
+        strict=False,
+        save=False,
+        resamples=20,
+    )
+    pc = failed_rep['plan_configurations']
+    assert pc['complete'] is False
+    assert pc['openai_only']['succeeded'] is False
+    assert pc['openai_hybrid_rerank']['succeeded'] is False
+    assert pc['local_hybrid_rerank']['succeeded'] is False
+
+    # 4. format_report_text ignores bool/NaN index_metrics cleanly without crashing.
+    bad_fmt_rep = {
+        'report_id': 'eval_test',
+        'query_count': 0,
+        'answerable_query_count': 0,
+        'no_support_query_count': 0,
+        'paid_requests_made': 0,
+        'config': {'ks': [1, 5]},
+        'engines': {
+            'local_hybrid_rerank:qwen3-embedding-0.6b': {
+                'overall': {'evaluated_queries': 0, 'answerable_queries': 0, 'mrr': {'mean': None}, 'hit_at': {}, 'latency_ms': {}},
+                'index_metrics': {'indexing_seconds': float('nan'), 'index_size_bytes': True, 'peak_rss_bytes': False},
+            }
+        },
+    }
+    rendered = evaluation_cli.format_report_text(bad_fmt_rep)
+    assert 'index time' not in rendered and 'index size' not in rendered and 'build peak RSS' not in rendered
+
 

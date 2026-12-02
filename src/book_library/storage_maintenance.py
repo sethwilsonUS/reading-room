@@ -104,11 +104,14 @@ def _local_candidates_plan(lib, *, apply=False):
     from .local_embeddings import compact_local_candidates, local_candidates_storage_report
     try:
         maintenance = compact_local_candidates(lib, apply=apply)
-        report = local_candidates_storage_report(lib)
-        return {**report, 'retention': maintenance}
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
-        return {'initialized': False, 'total_bytes': 0, 'candidates': [],
-                'retention': {'applied': False, 'deferred': f'Local candidate maintenance could not safely complete ({type(exc).__name__}).'}}
+        maintenance = {'applied': False, 'deferred': f'Local candidate maintenance could not safely complete ({type(exc).__name__}).'}
+    try:
+        report = local_candidates_storage_report(lib)
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+        report = {'initialized': False, 'total_bytes': 0, 'candidates': [],
+                  'report_error': f'Local candidate storage inspection deferred ({type(exc).__name__}).'}
+    return {**report, 'retention': maintenance}
 
 
 def storage(lib, *, compact=False):
