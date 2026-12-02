@@ -1046,3 +1046,133 @@ def test_handle_negative_boundaries_and_cli_startup_errors(tmp_path, monkeypatch
     assert rc2 == 1
     assert captured2.out == ''
     assert 'directory' in captured2.err.lower()
+
+
+def test_verifier_regressions_symlinks_corrupt_snapshots_and_eviction(tmp_path, capsys):
+    """Regression coverage for same-dir snapshot symlinks, corrupt snapshot fields, work-record purity, and non-self-eviction."""
+    root = tmp_path / 'books'
+    lib = _seed_synthetic_library(root)
+    course = lib.create_course(term='Spring 2027', title='Verification Seminar')
+    project = lib.create_project(title='Snapshot Guard Project', course_id=course['id'])
+    assert project['work_record_enabled'] is True
+
+    server = create_mcp_server(lib)
+    cont_dir = lib.state / MCP_STATE_DIRNAME / CONTINUATIONS_DIRNAME
+
+    async def exercise_regressions() -> None:
+        async with Client(
+            server,
+            client_info=types.Implementation(name='RegressionAgent', version='1.0'),
+            mode='auto',
+        ) as client:
+            tools_res = await client.list_tools()
+            open_tool = next(t for t in tools_res.tools if t.name == 'open_project')
+            agent_desc = open_tool.input_schema['properties']['agent_name']['description']
+            assert '--agent-name' in agent_desc and 'clientInfo.name' in agent_desc
+
+            handle = (
+                await client.call_tool('open_project', {'project_id': project['id']})
+            ).structured_content['project_handle']
+            paged = await client.call_tool(
+                'search',
+                {'project_handle': handle, 'query': 'copper birds', 'page_size': 1},
+            )
+            assert not paged.is_error
+            cont = paged.structured_content['continuation']
+            assert cont is not None
+
+            wr_before = lib.verify_work_record(project['id'])
+            assert wr_before['valid'] is True
+            before_count = wr_before['entry_count']
+
+            snap_files = list(cont_dir.glob('*.json'))
+            assert len(snap_files) == 1
+            snap_path = snap_files[0]
+            valid_snapshot = json.loads(snap_path.read_text(encoding='utf-8'))
+
+            # 1. Corrupt snapshot mutations must fail cleanly with continuation_expired,
+            # never leak pydantic.dev URLs, and never pollute the append-only work record.
+            mutations = [
+                lambda d: d.__setitem__('schema_version', True),
+                lambda d: d['search_payload'].__setitem__('focus', 123),
+                lambda d: d['search_payload'].__setitem__('mode', 'bogus-mode'),
+                lambda d: d['search_payload'].__setitem__('direct', [{'id': 'p1'}, {'id': 'p2'}]),
+                lambda d: d['search_payload'].__setitem__('warnings', [123]),
+                lambda d: d['search_payload'].__setitem__('filters', {'author': 'bad\nfilter'}),
+                lambda d: d['search_payload'].__setitem__('query', 'bad\x00query'),
+                lambda d: d['search_payload'].__setitem__('holdings_gap', 999),
+                lambda d: d.__setitem__('index_generation', 42),
+            ]
+            for mutate in mutations:
+                mutated = json.loads(json.dumps(valid_snapshot))
+                mutate(mutated)
+                snap_path.write_text(json.dumps(mutated), encoding='utf-8')
+                res = await client.call_tool(
+                    'continue_search',
+                    {'project_handle': handle, 'continuation': cont},
+                )
+                assert res.is_error is True
+                assert res.structured_content['error']['code'] == 'continuation_expired'
+                assert 'pydantic.dev' not in res.content[0].text
+                wr_now = lib.verify_work_record(project['id'])
+                assert wr_now['valid'] is True
+                assert wr_now['entry_count'] == before_count
+
+            # 2. Same-directory symlink (to decoy file and dangling) must be refused without following.
+            decoy = cont_dir / 'decoy.tmp'
+            decoy.write_text(json.dumps(valid_snapshot), encoding='utf-8')
+            snap_path.unlink()
+            snap_path.symlink_to(decoy.name)
+            same_dir_link_res = await client.call_tool(
+                'continue_search',
+                {'project_handle': handle, 'continuation': cont},
+            )
+            assert same_dir_link_res.is_error is True
+            assert same_dir_link_res.structured_content['error']['code'] == 'tool_error'
+            assert 'ordinary file' in same_dir_link_res.structured_content['error']['message']
+
+            decoy.unlink()  # Now snap_path is a dangling same-directory symlink.
+            dangling_link_res = await client.call_tool(
+                'continue_search',
+                {'project_handle': handle, 'continuation': cont},
+            )
+            assert dangling_link_res.is_error is True
+            assert dangling_link_res.structured_content['error']['code'] == 'tool_error'
+            assert 'ordinary file' in dangling_link_res.structured_content['error']['message']
+            assert lib.verify_work_record(project['id'])['entry_count'] == before_count
+            snap_path.unlink()
+
+    anyio.run(exercise_regressions)
+
+    # 3. CLI help accurately documents --agent-name precedence over clientInfo.name.
+    with pytest.raises(SystemExit) as help_exit:
+        cli_parser().parse_args(['mcp', '--help'])
+    assert help_exit.value.code == 0
+    mcp_help = capsys.readouterr().out
+    assert 'overrides clientInfo.name' in mcp_help
+
+    # 4. save_search_snapshot must NEVER self-evict the newly written snapshot even when
+    # 64 existing live snapshots have future mtimes / tied timestamps.
+    base_ts = 1_800_000_000.0
+    for i in range(MAX_CONTINUATION_SNAPSHOTS):
+        sid = save_search_snapshot(
+            lib,
+            project_id=project['id'],
+            actor_id='agent_burst',
+            index_generation='gen-1',
+            search_payload={'query': f'burst {i}', 'direct': [], 'connections': []},
+            now_ts=base_ts,
+        )
+        p = cont_dir / f'{sid}.json'
+        os.utime(p, (base_ts + 3600, base_ts + 3600))
+
+    newest = save_search_snapshot(
+        lib,
+        project_id=project['id'],
+        actor_id='agent_burst',
+        index_generation='gen-1',
+        search_payload={'query': 'newest', 'direct': [], 'connections': []},
+        now_ts=base_ts,
+    )
+    assert (cont_dir / f'{newest}.json').is_file()
+    assert len(list(cont_dir.glob('*.json'))) == MAX_CONTINUATION_SNAPSHOTS

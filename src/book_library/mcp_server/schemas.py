@@ -123,7 +123,7 @@ class OpenProjectInput(BaseModel):
         default=None,
         min_length=1,
         max_length=160,
-        description='Optional explicit agent name for Project work record attribution. Defaults to clientInfo.name or configured server default.',
+        description='Optional explicit agent name for Project work record attribution. Defaults to server --agent-name if configured, otherwise clientInfo.name or "MCP agent".',
     )
 
     @field_validator('project_id')

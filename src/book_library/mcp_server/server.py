@@ -553,6 +553,24 @@ def create_mcp_server(
         if holdings_gap is not None:
             holdings_gap = str(holdings_gap)
 
+        # Validate the complete output payload BEFORE persisting any snapshot or
+        # appending to the append-only Project work record.
+        draft_output = SearchOutput(
+            project_id=project['id'],
+            query=query_text,
+            focus=focus_val,
+            mode=mode_val,
+            direct=page_direct,
+            connections=page_connections,
+            coverage=coverage,
+            warnings=warnings_list,
+            holdings_gap=holdings_gap,
+            pagination=pagination,
+            continuation=None,
+            work_record_recorded=False,
+            work_record_entry_id=None,
+        )
+
         continuation_token: str | None = None
         if pagination.has_more:
             snapshot_payload = {
@@ -606,20 +624,12 @@ def create_mcp_server(
             protocol_version=ctx.protocol_version,
             client_meta=_extract_client_meta(ctx),
         )
-        output = SearchOutput(
-            project_id=project['id'],
-            query=query_text,
-            focus=focus_val,
-            mode=mode_val,
-            direct=page_direct,
-            connections=page_connections,
-            coverage=coverage,
-            warnings=warnings_list,
-            holdings_gap=holdings_gap,
-            pagination=pagination,
-            continuation=continuation_token,
-            work_record_recorded=recorded,
-            work_record_entry_id=entry_id,
+        output = draft_output.model_copy(
+            update={
+                'continuation': continuation_token,
+                'work_record_recorded': recorded,
+                'work_record_entry_id': entry_id,
+            }
         )
         return output, _format_search_text(output)
 
@@ -640,22 +650,53 @@ def create_mcp_server(
         payload = snapshot['search_payload']
         direct_all = list(payload['direct'])
         connections_all = list(payload['connections'])
-        page_direct, page_connections, pagination, next_direct, next_connections = _slice_search_page(
-            direct_all,
-            connections_all,
-            direct_offset=cont.direct_offset,
-            connections_offset=cont.connections_offset,
-            page_index=cont.page_index,
-            page_size=cont.page_size,
-            max_chars=cont.max_chars,
-        )
-        warnings_list = [str(w) for w in payload.get('warnings') or []]
-        saved_gen = snapshot.get('index_generation')
-        current_gen = _current_index_generation(lib)
-        if saved_gen is not None and current_gen is not None and saved_gen != current_gen:
-            warnings_list.append(
-                'Library index changed since this search began; re-run search for refreshed results.'
+        try:
+            page_direct, page_connections, pagination, next_direct, next_connections = _slice_search_page(
+                direct_all,
+                connections_all,
+                direct_offset=cont.direct_offset,
+                connections_offset=cont.connections_offset,
+                page_index=cont.page_index,
+                page_size=cont.page_size,
+                max_chars=cont.max_chars,
             )
+            warnings_list = [str(w) for w in payload.get('warnings') or []]
+            saved_gen = snapshot.get('index_generation')
+            current_gen = _current_index_generation(lib)
+            if saved_gen is not None and current_gen is not None and saved_gen != current_gen:
+                warnings_list.append(
+                    'Library index changed since this search began; re-run search for refreshed results.'
+                )
+            query_text = str(payload['query'])
+            focus_val = payload.get('focus')
+            mode_val = payload.get('mode')
+            filters_dict = dict(payload.get('filters') or {})
+            exact_flag = bool(payload.get('exact', True))
+            limit_val = int(payload.get('limit', 12))
+            connections_val = int(payload.get('connections_limit', 5))
+            holdings_gap = payload.get('holdings_gap')
+            # Validate output BEFORE appending to the append-only Project work record.
+            draft_output = SearchOutput(
+                project_id=project['id'],
+                query=query_text,
+                focus=focus_val,
+                mode=mode_val,
+                direct=page_direct,
+                connections=page_connections,
+                coverage=dict(payload.get('coverage') or {}),
+                warnings=warnings_list,
+                holdings_gap=holdings_gap,
+                pagination=pagination,
+                continuation=None,
+                work_record_recorded=False,
+                work_record_entry_id=None,
+            )
+        except (KeyError, TypeError, ValueError, ValidationError):
+            raise MCPToolError(
+                'continuation_expired',
+                'That search continuation is corrupted. Run search again.',
+            ) from None
+
         continuation_token: str | None = None
         if pagination.has_more:
             continuation_token = issue_search_continuation(
@@ -669,13 +710,6 @@ def create_mcp_server(
                 page_size=cont.page_size,
                 max_chars=cont.max_chars,
             )
-        query_text = str(payload.get('query') or '')
-        focus_val = payload.get('focus')
-        mode_val = payload.get('mode')
-        filters_dict = dict(payload.get('filters') or {})
-        exact_flag = bool(payload.get('exact', True))
-        limit_val = int(payload.get('limit', 12))
-        connections_val = int(payload.get('connections_limit', 5))
         recorded, entry_id = _record_search_action(
             lib,
             project,
@@ -694,21 +728,12 @@ def create_mcp_server(
             protocol_version=ctx.protocol_version,
             client_meta=_extract_client_meta(ctx),
         )
-        holdings_gap = payload.get('holdings_gap')
-        output = SearchOutput(
-            project_id=project['id'],
-            query=query_text,
-            focus=focus_val,
-            mode=mode_val,
-            direct=page_direct,
-            connections=page_connections,
-            coverage=dict(payload.get('coverage') or {}),
-            warnings=warnings_list,
-            holdings_gap=str(holdings_gap) if holdings_gap is not None else None,
-            pagination=pagination,
-            continuation=continuation_token,
-            work_record_recorded=recorded,
-            work_record_entry_id=entry_id,
+        output = draft_output.model_copy(
+            update={
+                'continuation': continuation_token,
+                'work_record_recorded': recorded,
+                'work_record_entry_id': entry_id,
+            }
         )
         return output, _format_search_text(output)
 
@@ -836,6 +861,11 @@ def create_mcp_server(
         except WorkRecordIntegrityError as exc:
             logger.warning('Work record integrity failure during tool %r: %s', params.name, exc)
             return _error_result(MCPToolError('work_record_integrity_error', str(exc)))
+        except ValidationError:
+            logger.exception('Internal output validation failure executing MCP tool %r', params.name)
+            return _error_result(
+                MCPToolError('internal_error', f'Unexpected internal error executing {params.name}.')
+            )
         except ValueError as exc:
             logger.info('Tool %r domain error: %s', params.name, exc)
             return _error_result(MCPToolError('tool_error', str(exc)))

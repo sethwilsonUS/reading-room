@@ -22,6 +22,8 @@ import tempfile
 import time
 from typing import Any, Iterator
 
+from pydantic import ValidationError
+
 from ..work_record import Actor
 from ..work_record.models import is_strict_int, validate_identifier
 from .schemas import (
@@ -30,6 +32,10 @@ from .schemas import (
     MAX_TOKEN_CHARS,
     MIN_PAGE_CHARS,
     MCPToolError,
+    SearchFiltersInput,
+    _reject_line_control_chars,
+    _validate_query_text,
+    search_hit_from_service,
 )
 
 MCP_STATE_DIRNAME = 'mcp'
@@ -251,7 +257,7 @@ def verify_project_handle(lib, token: Any) -> VerifiedProjectHandle:
     )
     if set(payload.keys()) != {'v', 'k', 'lib', 'pid', 'aid', 'aname', 'iat'}:
         raise MCPToolError('invalid_project_handle', err_msg)
-    if payload['v'] != 1 or payload['k'] != 'project':
+    if not is_strict_int(payload['v']) or payload['v'] != 1 or payload['k'] != 'project':
         raise MCPToolError('invalid_project_handle', err_msg)
     expected_lib = library_identity(lib)
     if not isinstance(payload['lib'], str) or not hmac.compare_digest(payload['lib'], expected_lib):
@@ -311,10 +317,19 @@ def _continuations_lock(lib, *, exclusive: bool) -> Iterator[Path]:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
-def _prune_snapshots_unlocked(cont_dir: Path, *, now_ts: float) -> None:
-    live: list[tuple[float, Path]] = []
+def _prune_snapshots_unlocked(
+    cont_dir: Path,
+    *,
+    now_ts: float,
+    keep_name: str | None = None,
+) -> None:
+    evictable: list[tuple[float, int, Path]] = []
+    keep_present = False
     for child in cont_dir.iterdir():
         if child.name.startswith('.') or child.is_symlink() or not child.is_file() or child.suffix != '.json':
+            continue
+        if keep_name is not None and child.name == keep_name:
+            keep_present = True
             continue
         try:
             stat_info = child.stat()
@@ -328,6 +343,15 @@ def _prune_snapshots_unlocked(cont_dir: Path, *, now_ts: float) -> None:
                 expires_at = 0.0
             else:
                 expires_at = float(raw_exp)
+            raw_created = raw.get('created_at') if isinstance(raw, dict) else None
+            if (
+                isinstance(raw_created, (int, float))
+                and not isinstance(raw_created, bool)
+                and math.isfinite(float(raw_created))
+            ):
+                created_at = float(raw_created)
+            else:
+                created_at = 0.0
         except (OSError, ValueError, TypeError):
             with contextlib.suppress(OSError):
                 child.unlink()
@@ -336,10 +360,11 @@ def _prune_snapshots_unlocked(cont_dir: Path, *, now_ts: float) -> None:
             with contextlib.suppress(OSError):
                 child.unlink()
         else:
-            live.append((stat_info.st_mtime, child))
-    if len(live) > MAX_CONTINUATION_SNAPSHOTS:
-        live.sort(key=lambda item: (item[0], item[1].name))
-        for _, victim in live[: len(live) - MAX_CONTINUATION_SNAPSHOTS]:
+            evictable.append((created_at, stat_info.st_mtime_ns, child))
+    max_others = max(0, MAX_CONTINUATION_SNAPSHOTS - (1 if keep_present else 0))
+    if len(evictable) > max_others:
+        evictable.sort(key=lambda item: (item[0], item[1], item[2].name))
+        for _, _, victim in evictable[: len(evictable) - max_others]:
             with contextlib.suppress(OSError):
                 victim.unlink()
 
@@ -381,7 +406,7 @@ def save_search_snapshot(
         finally:
             if os.path.exists(temp_name):
                 os.unlink(temp_name)
-        _prune_snapshots_unlocked(cont_dir, now_ts=current)
+        _prune_snapshots_unlocked(cont_dir, now_ts=current, keep_name=target.name)
     return snapshot_id
 
 
@@ -437,7 +462,7 @@ def verify_search_continuation(
     expected_keys = {'v', 'k', 'lib', 'pid', 'aid', 'sid', 'doff', 'coff', 'page', 'psize', 'mchars'}
     if set(payload.keys()) != expected_keys:
         raise MCPToolError('invalid_continuation', err_msg)
-    if payload['v'] != 1 or payload['k'] != 'search':
+    if not is_strict_int(payload['v']) or payload['v'] != 1 or payload['k'] != 'search':
         raise MCPToolError('invalid_continuation', err_msg)
     expected_lib = library_identity(lib)
     if not isinstance(payload['lib'], str) or not hmac.compare_digest(payload['lib'], expected_lib):
@@ -484,6 +509,90 @@ def verify_search_continuation(
     )
 
 
+def _has_illegal_multiline_control_chars(text: str) -> bool:
+    return any((ord(ch) < 32 and ch not in ('\n', '\t')) or ord(ch) == 127 for ch in text)
+
+
+def _validate_snapshot_search_payload(search_payload: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    corrupt_msg = 'That search continuation is corrupted. Run search again.'
+    if not isinstance(search_payload, dict):
+        raise MCPToolError('continuation_expired', corrupt_msg)
+    query = search_payload.get('query')
+    if not isinstance(query, str):
+        raise MCPToolError('continuation_expired', corrupt_msg)
+    try:
+        _validate_query_text(query)
+    except ValueError:
+        raise MCPToolError('continuation_expired', corrupt_msg) from None
+
+    focus = search_payload.get('focus')
+    if focus is not None:
+        if not isinstance(focus, str) or len(focus) > 160:
+            raise MCPToolError('continuation_expired', corrupt_msg)
+        try:
+            _reject_line_control_chars(focus, 'Focus')
+        except ValueError:
+            raise MCPToolError('continuation_expired', corrupt_msg) from None
+
+    mode = search_payload.get('mode')
+    if mode is not None and mode not in ('focused', 'balanced', 'exploratory'):
+        raise MCPToolError('continuation_expired', corrupt_msg)
+
+    holdings_gap = search_payload.get('holdings_gap')
+    if holdings_gap is not None and (
+        not isinstance(holdings_gap, str) or _has_illegal_multiline_control_chars(holdings_gap)
+    ):
+        raise MCPToolError('continuation_expired', corrupt_msg)
+
+    warnings_val = search_payload.get('warnings', [])
+    if not isinstance(warnings_val, list) or not all(isinstance(item, str) for item in warnings_val):
+        raise MCPToolError('continuation_expired', corrupt_msg)
+
+    coverage = search_payload.get('coverage', {})
+    if not isinstance(coverage, dict):
+        raise MCPToolError('continuation_expired', corrupt_msg)
+
+    filters = search_payload.get('filters', {})
+    if not isinstance(filters, dict):
+        raise MCPToolError('continuation_expired', corrupt_msg)
+    try:
+        SearchFiltersInput.model_validate(filters)
+    except ValidationError:
+        raise MCPToolError('continuation_expired', corrupt_msg) from None
+
+    exact = search_payload.get('exact', True)
+    limit = search_payload.get('limit', 12)
+    connections_limit = search_payload.get('connections_limit', 5)
+    if (
+        not isinstance(exact, bool)
+        or not is_strict_int(limit)
+        or not (1 <= limit <= 30)
+        or not is_strict_int(connections_limit)
+        or not (0 <= connections_limit <= 10)
+    ):
+        raise MCPToolError('continuation_expired', corrupt_msg)
+
+    direct = search_payload.get('direct')
+    connections = search_payload.get('connections')
+    if (
+        not isinstance(direct, list)
+        or not isinstance(connections, list)
+        or not all(isinstance(item, dict) for item in direct)
+        or not all(isinstance(item, dict) for item in connections)
+    ):
+        raise MCPToolError('continuation_expired', corrupt_msg)
+
+    try:
+        for item in direct:
+            search_hit_from_service(item, match_kind='direct')
+        for item in connections:
+            search_hit_from_service(item, match_kind='possible_connection')
+    except (KeyError, TypeError, ValueError, ValidationError):
+        raise MCPToolError('continuation_expired', corrupt_msg) from None
+
+    return direct, connections
+
+
 def load_search_snapshot(
     lib,
     continuation: SearchContinuation,
@@ -500,8 +609,10 @@ def load_search_snapshot(
                 'continuation_expired',
                 'That search continuation has expired or is no longer available. Run search again.',
             )
+        raw_target = cont_dir / f'{continuation.snapshot_id}.json'
+        _assert_ordinary_file(raw_target, 'MCP continuation snapshot')
         resolved_dir = cont_dir.resolve()
-        target = (resolved_dir / f'{continuation.snapshot_id}.json').resolve()
+        target = raw_target.resolve()
         if target.parent != resolved_dir:
             raise MCPToolError('invalid_continuation', 'Invalid continuation snapshot path.')
         _assert_ordinary_file(target, 'MCP continuation snapshot')
@@ -517,7 +628,7 @@ def load_search_snapshot(
                 'continuation_expired',
                 'That search continuation could not be read. Run search again.',
             ) from None
-    if not isinstance(raw, dict) or raw.get('schema_version') != 1:
+    if not isinstance(raw, dict) or not is_strict_int(raw.get('schema_version')) or raw['schema_version'] != 1:
         raise MCPToolError('continuation_expired', 'That search continuation is invalid. Run search again.')
     if (
         raw.get('snapshot_id') != continuation.snapshot_id
@@ -526,6 +637,9 @@ def load_search_snapshot(
         or raw.get('actor_id') != continuation.actor_id
     ):
         raise MCPToolError('continuation_scope_mismatch', 'That continuation snapshot does not match the project handle.')
+    index_gen = raw.get('index_generation')
+    if index_gen is not None and not isinstance(index_gen, str):
+        raise MCPToolError('continuation_expired', 'That search continuation is corrupted. Run search again.')
     expires_at = raw.get('expires_at')
     if (
         not isinstance(expires_at, (int, float))
@@ -537,25 +651,7 @@ def load_search_snapshot(
             'continuation_expired',
             'That search continuation has expired. Run search again.',
         )
-    search_payload = raw.get('search_payload')
-    if not isinstance(search_payload, dict):
-        raise MCPToolError('continuation_expired', 'That search continuation is corrupted. Run search again.')
-    direct = search_payload.get('direct')
-    connections = search_payload.get('connections')
-    if (
-        not isinstance(search_payload.get('query'), str)
-        or not isinstance(direct, list)
-        or not isinstance(connections, list)
-        or not all(isinstance(item, dict) for item in direct)
-        or not all(isinstance(item, dict) for item in connections)
-        or not isinstance(search_payload.get('warnings', []), list)
-        or not isinstance(search_payload.get('coverage', {}), dict)
-        or not isinstance(search_payload.get('filters', {}), dict)
-        or not isinstance(search_payload.get('exact', True), bool)
-        or not is_strict_int(search_payload.get('limit', 12))
-        or not is_strict_int(search_payload.get('connections_limit', 5))
-    ):
-        raise MCPToolError('continuation_expired', 'That search continuation is corrupted. Run search again.')
+    direct, connections = _validate_snapshot_search_payload(raw.get('search_payload'))
     if continuation.direct_offset > len(direct) or continuation.connections_offset > len(connections):
         raise MCPToolError('invalid_continuation', 'Continuation offsets exceed the saved search result.')
     if continuation.connections_offset > 0 and continuation.direct_offset < len(direct):

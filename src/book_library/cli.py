@@ -55,7 +55,7 @@ def parser():
     serve=sub.add_parser('serve'); serve.add_argument('--port',type=int,default=None,help=f'Override the configured local port (default {DEFAULT_PORT})')
     app=sub.add_parser('app',help='Open the Reading Room in its own window; reuses a running server for this library'); app.add_argument('--port',type=int,default=None,help=f'Override the configured local port (default {DEFAULT_PORT})')
     mcp_cmd=sub.add_parser('mcp',help='Run the local Reading Room MCP server over stdio (no network listener)')
-    mcp_cmd.add_argument('--agent-name',default=None,help='Optional default agent name for Project work record attribution when the client omits clientInfo')
+    mcp_cmd.add_argument('--agent-name',default=None,help='Optional default agent name for Project work record attribution (overrides clientInfo.name unless open_project specifies agent_name)')
     for cmd in sub.choices.values(): cmd.add_argument('--json',action='store_true')
     return p
 
