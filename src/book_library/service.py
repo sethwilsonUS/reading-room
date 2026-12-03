@@ -308,7 +308,28 @@ class Library:
             if exact_build_needed(self,rebuild=rebuild):
                 _check_exact_space()
                 checked_exact=True
-            self._initialize(); cat=self._catalog(); bootstrapped=self._bootstrap(cat)
+            def _work_file_fingerprints(catalog):
+                by_work=collections.defaultdict(list)
+                for item in catalog.get('files',{}).values():
+                    wid=item.get('work_id')
+                    if wid:
+                        by_work[wid].append((
+                            item.get('id'),
+                            item.get('sequence'),
+                            item.get('sha256'),
+                            bool(item.get('available')),
+                            item.get('state'),
+                            item.get('extract_version'),
+                        ))
+                return {
+                    wid:tuple(sorted(entries,key=lambda e:(e[1] if e[1] is not None else -1,str(e[0]))))
+                    for wid,entries in by_work.items()
+                }
+            self._initialize(); cat=self._catalog()
+            old_catalog_signature=catalog_signature(cat)
+            old_file_fingerprints=_work_file_fingerprints(cat)
+            old_work_records=copy.deepcopy(cat.get('works',{}))
+            bootstrapped=self._bootstrap(cat)
             inventory=self._inventory()  # Complete scan must succeed before missing-file tombstones.
             bypath={f['path']:f for f in cat['files'].values()}
             missing=[f for f in cat['files'].values() if f['path'] not in inventory]
@@ -451,19 +472,35 @@ class Library:
                     )
 
                 affected_old_work_ids=(set(to_build) & old_work_ids) | (old_work_ids - set(works))
-                if old_conn is not None and getattr(old_conn,'is_sharded',False):
-                    readable_old_work_ids=set()
+                repairable_unchanged_works=set()
+                if (
+                    old_conn is not None
+                    and getattr(old_conn,'is_sharded',False)
+                    and isinstance(current,dict)
+                    and old_catalog_signature==current.get('source_signature')
+                    and curation_hash==current.get('curation_hash','')
+                    and old_conn.manifest.get('index_version')==INDEX_VERSION
+                    and old_conn.manifest.get('extract_version')==EXTRACT_VERSION
+                    and old_conn.manifest.get('structure_version')==ANALYZER_VERSION
+                    and old_conn.manifest.get('block_format')==block_records.BLOCK_FORMAT
+                ):
+                    new_file_fingerprints=_work_file_fingerprints(cat)
                     for wid in affected_old_work_ids:
-                        sp=old_conn.shard_path(wid)
-                        try:
-                            if not sp.is_symlink() and sp.is_file() and sp.lstat().st_size>0:
-                                readable_old_work_ids.add(wid)
-                        except OSError:
-                            continue
-                    affected_old_work_ids=readable_old_work_ids
+                        if (
+                            wid in works
+                            and old_file_fingerprints.get(wid)==new_file_fingerprints.get(wid)
+                            and old_work_records.get(wid)==cat.get('works',{}).get(wid)
+                            and all(f.get('state')!='failed' for f in work_files.get(wid,()))
+                        ):
+                            repairable_unchanged_works.add(wid)
                 if old_conn is not None and affected_old_work_ids:
                     from .passage_history import snapshot
-                    snapshot(self,work_ids=affected_old_work_ids,old_db=old_conn)
+                    snapshot(
+                        self,
+                        work_ids=affected_old_work_ids,
+                        old_db=old_conn,
+                        allow_unreadable_work_ids=repairable_unchanged_works,
+                    )
 
             source_signature=catalog_signature(cat)
             atomic_json(self.state/'catalog.json',cat)

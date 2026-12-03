@@ -331,14 +331,20 @@ def _build(lib):
 
 
 def _shards_unchanged(shard_stamps):
-    return all(_stamp(path) == stamp for path, stamp in shard_stamps)
+    try:
+        return all(_stamp(path) == stamp for path, stamp in shard_stamps)
+    except OSError:
+        return False
 
 
 def _opened_matches_signature(lib, signature, opened_generation, opened_db_path):
     if opened_generation is not None:
         return opened_generation == signature[0]
     if opened_db_path is not None:
-        return opened_db_path.name == signature[1] and _stamp(opened_db_path) == signature[2]
+        try:
+            return opened_db_path.name == signature[1] and _stamp(opened_db_path) == signature[2]
+        except OSError:
+            return False
     return False
 
 

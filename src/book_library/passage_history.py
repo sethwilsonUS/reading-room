@@ -14,11 +14,12 @@ def _hash(text):
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 
-def snapshot(lib, *, work_ids=None, old_db=None):
+def snapshot(lib, *, work_ids=None, old_db=None, allow_unreadable_work_ids=()):
     if not lib._active():
         return
     if work_ids is not None and not work_ids:
         return
+    allow_unreadable = set(allow_unreadable_work_ids or ())
     path = lib.state / 'passage-history.sqlite3'
     from contextlib import nullcontext
     with open_sqlite(path) as history, (nullcontext(old_db) if old_db is not None else lib._db()) as old:
@@ -33,7 +34,9 @@ def snapshot(lib, *, work_ids=None, old_db=None):
                 try:
                     sp = old.shard_path(wid)
                     if sp.is_symlink() or not sp.is_file() or sp.lstat().st_size <= 0:
-                        continue
+                        if wid in allow_unreadable:
+                            continue
+                        raise ValueError(f'Cannot capture passage history for work {wid}: shard is missing or unreadable.')
                     shard_db = old.shard_for_work(wid)
                     shard_sections = {r['id']: dict(r) for r in shard_db.execute('SELECT * FROM sections')}
                     shard_files = {
@@ -59,9 +62,11 @@ def snapshot(lib, *, work_ids=None, old_db=None):
                         }
                         shard_extents.append((row['id'], row['work_id'], json.dumps(record, ensure_ascii=False)))
                 except (ValueError, KeyError, TypeError, OSError, sqlite3.Error):
-                    # Unreadable derived shards cannot supply historical extents; rebuild them without
-                    # aborting history capture for readable shards or suppressing durable history writes.
-                    continue
+                    # Only skip an unreadable derived shard when the caller verified that rebuilding
+                    # this work from unchanged inputs retires no passages; otherwise abort publication.
+                    if wid in allow_unreadable:
+                        continue
+                    raise
                 for extent in shard_extents:
                     if extent[0] in known:
                         continue

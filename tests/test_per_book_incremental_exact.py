@@ -2120,6 +2120,118 @@ def test_legacy_semantic_snapshot_raises_on_generation_mismatch(tmp_path, monkey
         cache.close()
 
 
+def test_form_options_shards_unchanged_treats_stat_oserror_as_cache_miss(tmp_path, monkeypatch):
+    from book_library import form_options
+
+    root = tmp_path / 'books'
+    one = docx(root / 'One' / 'One.docx', [('Heading1', 'Ch1'), 'First cached author prose.'])
+    two = docx(root / 'Two' / 'Two.docx', [('Heading1', 'Ch2'), 'Second cached author prose.'])
+    lib = seed(root, [
+        {'title': 'Book One', 'author': 'Author Alpha', 'paths': [one]},
+        {'title': 'Book Two', 'author': 'Author Beta', 'paths': [two]},
+    ])
+    by_title = {b['title']: b['id'] for b in lib.books()}
+    w1 = by_title['Book One']
+    m = exact_index.load_active_manifest(lib)
+    shard1_path = lib.state / 'generations' / m['works'][w1]['shard_file']
+
+    form_options._CACHE.clear()
+    warm = form_options.suggestions(lib, 'authors')['options']
+    assert {item['value'] for item in warm} >= {'Author Alpha', 'Author Beta'}
+    cache_key = str(Path(lib.state).resolve())
+    cached_stamps = form_options._CACHE[cache_key][1]
+    cached_authors = form_options._CACHE[cache_key][2]['authors']
+    assert any(path == shard1_path for path, _ in cached_stamps)
+
+    orig_stamp = form_options._stamp
+    orig_shard_for_work = exact_index.ShardedConnection.shard_for_work
+
+    def blocked_stamp(path):
+        if Path(path) == shard1_path:
+            raise PermissionError('simulated inaccessible shard parent directory')
+        return orig_stamp(path)
+
+    def blocked_shard(self, wid):
+        if wid == w1:
+            raise PermissionError('simulated inaccessible shard parent directory')
+        return orig_shard_for_work(self, wid)
+
+    monkeypatch.setattr(form_options, '_stamp', blocked_stamp)
+    monkeypatch.setattr(exact_index.ShardedConnection, 'shard_for_work', blocked_shard)
+
+    assert form_options._shards_unchanged(cached_stamps) is False
+    recovered = form_options.suggestions(lib, 'authors')['options']
+    recovered_values = {item['value'] for item in recovered}
+    assert 'Author Beta' in recovered_values
+    # Partial recovery must not overwrite the previously cached complete snapshot.
+    assert form_options._CACHE[cache_key][2]['authors'] == cached_authors
+
+
+def test_sync_aborts_before_publication_when_changed_work_history_capture_fails(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    one = docx(root / 'One' / 'One.docx', [('Heading1', 'Ch1'), 'Original saved passage text in book one.'])
+    two = docx(root / 'Two' / 'Two.docx', [('Heading1', 'Ch2'), 'Companion text in book two.'])
+    lib = seed(root, [
+        {'title': 'Book One', 'paths': [one]},
+        {'title': 'Book Two', 'paths': [two]},
+    ])
+    by_title = {b['title']: b['id'] for b in lib.books()}
+    w1, w2 = by_title['Book One'], by_title['Book Two']
+    gen1 = lib._active()['generation']
+    m1 = exact_index.load_active_manifest(lib)
+    shard1_path = lib.state / 'generations' / m1['works'][w1]['shard_file']
+    shard1_bytes = shard1_path.read_bytes()
+    with lib._db() as db:
+        p1 = db.execute('SELECT id FROM passages WHERE work_id=? LIMIT 1', (w1,)).fetchone()['id']
+    lib.record_usage({
+        'passage_id': p1,
+        'work_id': w1,
+        'title': 'Book One',
+        'purpose': 'Lesson notes',
+        'kind': 'selected',
+        'evidence': 'Saved before revision.',
+    })
+
+    # Modify Book One so p1 will be retired on the next sync.
+    docx(root / 'One' / 'One.docx', [('Heading1', 'Ch1'), 'Completely revised passage text replacing original.'])
+
+    # Subcase A: transient read error during snapshot aborts sync before publication.
+    orig_shard_for_work = exact_index.ShardedConnection.shard_for_work
+
+    def failing_w1(self, wid):
+        if wid == w1:
+            raise sqlite3.OperationalError('simulated transient capture failure')
+        return orig_shard_for_work(self, wid)
+
+    monkeypatch.setattr(exact_index.ShardedConnection, 'shard_for_work', failing_w1)
+    with pytest.raises(sqlite3.OperationalError, match='simulated transient capture failure'):
+        lib.sync(semantic=False)
+    assert lib._active()['generation'] == gen1
+
+    # Subcase B: truncated 0-byte shard on a changed work also aborts before publication.
+    monkeypatch.setattr(exact_index.ShardedConnection, 'shard_for_work', orig_shard_for_work)
+    shard1_path.write_bytes(b'')
+    with pytest.raises(ValueError, match='Cannot capture passage history'):
+        lib.sync(semantic=False)
+    assert lib._active()['generation'] == gen1
+
+    # Subcase C: once the shard is readable, sync captures p1 in passage-history and publishes cleanly.
+    shard1_path.write_bytes(shard1_bytes)
+    res = lib.sync(semantic=False)
+    assert res['changed'] is True
+    assert lib._active()['generation'] != gen1
+    with open_sqlite(lib.state / 'passage-history.sqlite3') as hdb:
+        assert hdb.execute('SELECT id FROM extents WHERE id=?', (p1,)).fetchone() is not None
+
+    # Subcase D: direct snapshot() call without allow_unreadable_work_ids refuses truncated shards.
+    m2 = exact_index.load_active_manifest(lib)
+    shard2_path = lib.state / 'generations' / m2['works'][w2]['shard_file']
+    shard2_path.write_bytes(b'')
+    with pytest.raises(ValueError, match='Cannot capture passage history'):
+        passage_history.snapshot(lib, work_ids={w2})
+
+
+
 
 
 
