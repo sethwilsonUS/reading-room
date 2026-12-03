@@ -68,14 +68,14 @@ def parser():
     usage.add_argument('--event')
     usage.add_argument('--project',dest='project_id',help='Project ID to attach when recording (overrides LIBRARY_PROJECT) or filter when listing')
     usage.add_argument('--agent-name',default=None,help='Agent identity name enabling Agent CLI safeguards and attribution when recording (overrides LIBRARY_AGENT_NAME)')
-    usage.add_argument('--limit',type=int,default=50)
+    usage.add_argument('--limit',type=int,default=None)
     usage.add_argument('--plan',help='Migration plan ID or .json path inside .library/usage-migrations (for migrate-validate/migrate-apply)')
     usage.add_argument('--rules',type=Path,help='Optional JSON clustering rules file (for migrate-propose)')
     usage.add_argument('--out',help='Optional output filename inside .library/usage-migrations (for migrate-propose)')
     usage.add_argument('--include-unassigned',action='store_true',help='Include previously unassigned events in a new migration proposal')
     usage.add_argument('--confirm',action='store_true',help='Explicitly confirm applying a reviewed migration plan (required for migrate-apply)')
-    usage.add_argument('--confirmed-by',default='',help='Optional reviewer name recorded in the confirmation receipt (for migrate-apply)')
-    usage.add_argument('--note',default='',help='Optional confirmation note recorded in the receipt (for migrate-apply)')
+    usage.add_argument('--confirmed-by',default=None,help='Optional reviewer name recorded in the confirmation receipt (for migrate-apply)')
+    usage.add_argument('--note',default=None,help='Optional confirmation note recorded in the receipt (for migrate-apply)')
     usage.add_argument('--backup',dest='backup_id',default=None,help='Backup snapshot ID to restore (for migrate-rollback; defaults to latest applied backup)')
     usage.add_argument('--force',action='store_true',help='Allow rollback even if usage.jsonl or projects.json changed after migration')
     taxonomy=sub.add_parser('taxonomy'); taxonomy.add_argument('action',choices=['list','set']); taxonomy.add_argument('id',nargs='?'); taxonomy.add_argument('--value'); taxonomy.add_argument('--file',type=Path); taxonomy.add_argument('--query',default=''); taxonomy.add_argument('--offset',type=int,default=0)
@@ -663,13 +663,13 @@ def run(args):
                     ('--out', args.out is not None),
                     ('--include-unassigned', bool(args.include_unassigned)),
                     ('--confirm', bool(args.confirm)),
-                    ('--confirmed-by', bool(args.confirmed_by)),
-                    ('--note', bool(args.note)),
+                    ('--confirmed-by', args.confirmed_by is not None),
+                    ('--note', args.note is not None),
                     ('--backup', args.backup_id is not None),
                     ('--force', bool(args.force)),
                 ] if active
             ]
-            def _forbid(allowed, *, allow_path=False, allow_event=False, allow_project=False):
+            def _forbid(allowed, *, allow_path=False, allow_event=False, allow_project=False, allow_limit=False):
                 bad = [flag for flag in migration_flags if flag not in allowed]
                 if not allow_path and args.path is not None:
                     bad.append('positional PATH')
@@ -677,6 +677,8 @@ def run(args):
                     bad.append('--event')
                 if not allow_project and args.project_id is not None:
                     bad.append('--project')
+                if not allow_limit and args.limit is not None:
+                    bad.append('--limit')
                 if bad:
                     raise ValueError(f"Unsupported option(s) for `usage {args.action}`: {', '.join(bad)}.")
             if args.action=='record':
@@ -727,21 +729,22 @@ def run(args):
             if args.action=='migrate-apply':
                 _forbid({'--plan', '--confirm', '--confirmed-by', '--note'})
                 if not args.plan: raise ValueError('Provide --plan with the reviewed migration plan ID or .json path.')
-                return lib.apply_usage_migration(args.plan, confirm=args.confirm, confirmed_by=args.confirmed_by, confirmation_note=args.note)
+                return lib.apply_usage_migration(args.plan, confirm=args.confirm, confirmed_by=args.confirmed_by or '', confirmation_note=args.note or '')
             if args.action=='migrate-rollback':
                 _forbid({'--backup', '--force'})
                 return lib.rollback_usage_migration(args.backup_id, force=args.force)
             if args.action=='migrate-status':
                 _forbid(set())
                 return lib.usage_migration_status()
-            _forbid(set(), allow_project=True)
+            _forbid(set(), allow_project=True, allow_limit=True)
+            resolved_limit = 50 if args.limit is None else args.limit
             agent_actor=_resolve_cli_agent_actor(args)
             if agent_actor is not None:
                 project_id, _, checkpoint=_prepare_cli_context(lib,args)
                 assert checkpoint is not None
                 checkpoint.enforce_project_policy('usage_list')
-                return checkpoint.apply_usage_list_bounds(lib.usage(args.limit,project_id=project_id))
-            return lib.usage(args.limit,project_id=args.project_id)
+                return checkpoint.apply_usage_list_bounds(lib.usage(resolved_limit,project_id=project_id))
+            return lib.usage(resolved_limit,project_id=args.project_id)
         case 'taxonomy':
             from .taxonomy import list_taxonomy,save_term
             if args.action=='list': return list_taxonomy(lib,query=args.query,offset=args.offset)

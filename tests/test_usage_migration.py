@@ -1,8 +1,10 @@
 """Synthetic end-to-end and adversarial tests for legacy research-use label migration."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -18,6 +20,7 @@ from book_library.usage_migration import (
     BACKUPS_DIRNAME,
     HISTORY_FILENAME,
     MIGRATIONS_DIRNAME,
+    PENDING_ROLLBACK_FILENAME,
     USAGE_FILENAME,
 )
 from test_service import docx, seed
@@ -1042,7 +1045,8 @@ def test_work_record_governance_flush_course_init_and_lock_ordering(tmp_path, mo
     # Every work-record flush and initialization ran strictly INSIDE writer(lib.state).
     assert len(append_lock_depths) == 3
     assert all(depth == 1 for _, depth in append_lock_depths)
-    assert append_lock_depths[0][0] == standalone['id']
+    assert append_lock_depths[0] == (standalone['id'], 1)
+    assert {pid for pid, _ in append_lock_depths[1:3]} == set(applied['receipt']['created_project_ids'])
 
     # Pending governance on existing project was flushed cleanly and cleared in live AND backed-up projects.json.
     refreshed_standalone = lib.project(standalone['id'])
@@ -1064,7 +1068,7 @@ def test_work_record_governance_flush_course_init_and_lock_ordering(tmp_path, mo
         assert vr['valid'] is True
         assert vr['entry_count'] == 1
 
-    # Stage a post-migration pending governance event, then test rollback flushes it first and preserves work records.
+    # Stage a post-migration pending governance event.
     live_raw = json.loads(projects_path.read_text(encoding='utf-8'))
     live_raw['projects'][standalone['id']]['work_record_pending_event'] = {
         'entry_id': 'wre_pending_002',
@@ -1074,16 +1078,41 @@ def test_work_record_governance_flush_course_init_and_lock_ordering(tmp_path, mo
         'details': {'enabled': False, 'retained': True},
         'target_updates': {'work_record_enabled': False, 'updated_at': '2026-12-01T11:00:00+00:00'},
     }
-    projects_path.write_text(json.dumps(live_raw, indent=2) + '\n', encoding='utf-8')
+    staged_projects_bytes = (json.dumps(live_raw, indent=2) + '\n').encode('utf-8')
+    projects_path.write_bytes(staged_projects_bytes)
 
-    # Without --force, flushing changes projects.json and triggers divergence refusal (while still preserving entry!).
+    # An incomplete backup (status != 'applied') must be refused with force=False BEFORE flushing pending events.
+    incomplete_dir = lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME / 'bak_incomplete'
+    incomplete_dir.mkdir(parents=True)
+    orig_manifest = json.loads(
+        (lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME / applied['backup_id'] / 'manifest.json').read_text(encoding='utf-8')
+    )
+    for fname in (USAGE_FILENAME, PROJECTS_STORE_FILENAME):
+        src = lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME / applied['backup_id'] / fname
+        if src.exists():
+            (incomplete_dir / fname).write_bytes(src.read_bytes())
+    (incomplete_dir / 'manifest.json').write_text(
+        json.dumps({**orig_manifest, 'backup_id': 'bak_incomplete', 'status': 'failed_reverted', 'post_apply_files': None}, indent=2) + '\n',
+        encoding='utf-8',
+    )
+    with pytest.raises(ValueError, match='completed post-apply snapshot'):
+        lib.rollback_usage_migration('bak_incomplete', force=False)
+    assert len(append_lock_depths) == 3
+    assert projects_path.read_bytes() == staged_projects_bytes
+    assert lib.verify_work_record(standalone['id'])['entry_count'] == 1
+
+    # Without --force on the valid applied backup, rollback flushes the pending event inside writer(lib.state)
+    # and triggers divergence refusal (while preserving the flushed audit entry!).
     with pytest.raises(ValueError, match='Pass --force'):
         lib.rollback_usage_migration(applied['backup_id'], force=False)
+    assert len(append_lock_depths) == 4
+    assert append_lock_depths[3] == (standalone['id'], 1)
     assert lib.verify_work_record(standalone['id'])['entry_count'] == 2
 
     # With --force, rollback restores projects.json/usage.jsonl without deleting append-only work records.
     rolled = lib.rollback_usage_migration(applied['backup_id'], force=True)
     assert rolled['rolled_back'] is True
+    assert len(append_lock_depths) == 4
     assert lib.verify_work_record(standalone['id'])['entry_count'] == 2
 
 
@@ -1117,11 +1146,12 @@ def test_no_clobber_outputs_backup_collision_writer_lock_symlink_null_and_surrog
     monkeypatch.setattr(um, 'uid', real_uid)
     assert json.loads((existing_bak / 'manifest.json').read_text(encoding='utf-8')) == {'sentinel': True}
 
-    # Broken backup dir missing manifest.json is surfaced honestly as valid=False in status.
+    # Broken backup dirs (invalid schema or missing manifest.json) are surfaced honestly as valid=False in status.
     broken_bak = lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME / 'bak_missing_manifest'
     broken_bak.mkdir(parents=True)
     status = lib.usage_migration_status()
     by_bak = {b['backup_id']: b for b in status['backups']}
+    assert by_bak['bak_collision']['valid'] is False
     assert by_bak['bak_missing_manifest']['valid'] is False
 
     # 3. Symlinked writer.lock is rejected BEFORE opening the lock (target outside .library untouched).
@@ -1169,3 +1199,584 @@ def test_no_clobber_outputs_backup_collision_writer_lock_symlink_null_and_surrog
     with pytest.raises(ValueError, match='surrogate'):
         bad_usage.propose_usage_migration()
 
+
+
+def test_fsync_inodes_error_propagation_and_no_clobber_fallback_ordering(tmp_path, monkeypatch):
+    from book_library import usage_migration as um
+
+    # 1. Verify exact (st_dev, st_ino) fsync calls for _mkdir_durable, _atomic_bytes, and _atomic_bytes_no_clobber.
+    synced_inodes: list[tuple[int, int]] = []
+    real_fsync = os.fsync
+
+    def spy_fsync(fd: int) -> None:
+        st = os.fstat(fd)
+        synced_inodes.append((st.st_dev, st.st_ino))
+        real_fsync(fd)
+
+    monkeypatch.setattr(um.os, 'fsync', spy_fsync)
+
+    nested_dir = tmp_path / 'dur_root' / 'sub'
+    um._mkdir_durable(nested_dir, exist_ok=False)
+    root_st = os.stat(tmp_path)
+    dur_root_st = os.stat(tmp_path / 'dur_root')
+    assert (root_st.st_dev, root_st.st_ino) in synced_inodes
+    assert (dur_root_st.st_dev, dur_root_st.st_ino) in synced_inodes
+
+    synced_inodes.clear()
+    atomic_target = nested_dir / 'data.bin'
+    um._atomic_bytes(atomic_target, b'hello atomic\n')
+    target_st = os.stat(atomic_target)
+    dir_st = os.stat(nested_dir)
+    assert synced_inodes == [(target_st.st_dev, target_st.st_ino), (dir_st.st_dev, dir_st.st_ino)]
+
+    # 2. Verify os.link path unlinks temp file BEFORE _fsync_dir(path.parent) and fsyncs file + dir inodes.
+    synced_inodes.clear()
+    events_order: list[str] = []
+    real_unlink = os.unlink
+    real_fsync_dir = um._fsync_dir
+
+    def spy_unlink(p):
+        events_order.append('unlink')
+        real_unlink(p)
+
+    def spy_fsync_dir(p: Path) -> None:
+        events_order.append('fsync_dir')
+        real_fsync_dir(p)
+
+    monkeypatch.setattr(um.os, 'unlink', spy_unlink)
+    monkeypatch.setattr(um, '_fsync_dir', spy_fsync_dir)
+
+    nc_target = nested_dir / 'created.bin'
+    um._atomic_bytes_no_clobber(nc_target, b'no clobber\n', label='Test output')
+    nc_st = os.stat(nc_target)
+    assert synced_inodes == [(nc_st.st_dev, nc_st.st_ino), (dir_st.st_dev, dir_st.st_ino)]
+    assert events_order == ['unlink', 'fsync_dir']
+    assert sorted(p.name for p in nested_dir.iterdir()) == ['created.bin', 'data.bin']
+
+    monkeypatch.setattr(um.os, 'unlink', real_unlink)
+    monkeypatch.setattr(um, '_fsync_dir', real_fsync_dir)
+    monkeypatch.setattr(um.os, 'fsync', real_fsync)
+
+    # 3. Verify _fsync_dir propagates EINVAL, EBADF, and EOPNOTSUPP without swallowing and closes dir_fd.
+    for err_no in (errno.EINVAL, errno.EBADF, errno.EOPNOTSUPP):
+        opened_fds: list[int] = []
+        closed_fds: list[int] = []
+        real_open = os.open
+        real_close = os.close
+
+        def spy_open(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            opened_fds.append(fd)
+            return fd
+
+        def spy_close(fd: int) -> None:
+            closed_fds.append(fd)
+            real_close(fd)
+
+        def fail_fsync(fd: int, _err=err_no) -> None:
+            raise OSError(_err, os.strerror(_err))
+
+        monkeypatch.setattr(um.os, 'open', spy_open)
+        monkeypatch.setattr(um.os, 'close', spy_close)
+        monkeypatch.setattr(um.os, 'fsync', fail_fsync)
+        with pytest.raises(OSError) as exc_info:
+            um._fsync_dir(nested_dir)
+        assert exc_info.value.errno == err_no
+        assert opened_fds and closed_fds == opened_fds
+        monkeypatch.setattr(um.os, 'open', real_open)
+        monkeypatch.setattr(um.os, 'close', real_close)
+        monkeypatch.setattr(um.os, 'fsync', real_fsync)
+
+    # 4. Filesystem-independent fallback stub tests for _atomic_bytes_no_clobber when os.link -> EOPNOTSUPP.
+    def fail_link(src, dst):
+        raise OSError(errno.EOPNOTSUPP, 'Operation not supported')
+
+    monkeypatch.setattr(um.os, 'link', fail_link)
+
+    rename_calls: list[tuple[str, Path]] = []
+
+    def stub_rename_ok(src: str, dst: Path) -> None:
+        rename_calls.append((src, dst))
+        os.replace(src, dst)
+
+    monkeypatch.setattr(um, '_atomic_rename_no_clobber', stub_rename_ok)
+    fallback_target = nested_dir / 'fallback-ok.bin'
+    um._atomic_bytes_no_clobber(fallback_target, b'via rename\n', label='Fallback output')
+    assert fallback_target.read_bytes() == b'via rename\n'
+    assert len(rename_calls) == 1
+    assert not any(p.name.startswith('.fallback-ok.bin.') for p in nested_dir.iterdir())
+
+    # Fallback FileExistsError maps cleanly to ValueError and cleans up temp file.
+    def stub_rename_exists(src: str, dst: Path) -> None:
+        raise FileExistsError(errno.EEXIST, 'File exists', str(dst))
+
+    monkeypatch.setattr(um, '_atomic_rename_no_clobber', stub_rename_exists)
+    race_target = nested_dir / 'fallback-race.bin'
+    with pytest.raises(ValueError, match='already exists'):
+        um._atomic_bytes_no_clobber(race_target, b'race\n', label='Race output')
+    assert not race_target.exists()
+    assert not any(p.name.startswith('.fallback-race.bin.') for p in nested_dir.iterdir())
+
+    # Unsupported filesystem errno on fallback raises clean ValueError with zero leftover temp files.
+    for unsupported_err in (errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL):
+        def stub_rename_unsupported(src: str, dst: Path, _err=unsupported_err) -> None:
+            raise OSError(_err, os.strerror(_err))
+
+        monkeypatch.setattr(um, '_atomic_rename_no_clobber', stub_rename_unsupported)
+        unsup_target = nested_dir / f'fallback-unsup-{unsupported_err}.bin'
+        with pytest.raises(ValueError, match='Cannot atomically write'):
+            um._atomic_bytes_no_clobber(unsup_target, b'nope\n', label='Unsupported output')
+        assert not unsup_target.exists()
+        assert not any(p.name.startswith(f'.{unsup_target.name}.') for p in nested_dir.iterdir())
+
+
+def test_crash_recovery_for_interrupted_apply_and_rollback(tmp_path, monkeypatch):
+    from book_library import usage_migration as um
+
+    # --- Case 1: Hard crash during apply BETWEEN projects.json and usage.jsonl (no projects.json existed before). ---
+    lib1 = Library(tmp_path / 'books_crash_mid_apply')
+    _seed_events(lib1, [
+        {'id': 'cm1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
+    ])
+    p1 = lib1.propose_usage_migration()
+    real_atomic_bytes = um._atomic_bytes
+
+    def crash_before_usage(path: Path, data: bytes) -> None:
+        if path == lib1.state / USAGE_FILENAME:
+            raise BaseException('Simulated SIGKILL between projects.json and usage.jsonl')
+        real_atomic_bytes(path, data)
+
+    monkeypatch.setattr(um, '_atomic_bytes', crash_before_usage)
+    with pytest.raises(BaseException, match='Simulated SIGKILL'):
+        lib1.apply_usage_migration(p1['plan_path'], confirm=True)
+    monkeypatch.setattr(um, '_atomic_bytes', real_atomic_bytes)
+
+    # Verify crashed state: projects.json exists (orphaned), usage.jsonl untouched, manifest stuck in 'applying'.
+    assert (lib1.state / PROJECTS_STORE_FILENAME).exists()
+    bak_dirs = list((lib1.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME).iterdir())
+    assert len(bak_dirs) == 1
+    crashed_bak_id = bak_dirs[0].name
+    assert json.loads((bak_dirs[0] / 'manifest.json').read_text(encoding='utf-8'))['status'] == 'applying'
+    assert not (lib1.state / MIGRATIONS_DIRNAME / HISTORY_FILENAME).exists()
+
+    # Retry apply recovers cleanly: removes orphaned projects.json, marks crashed backup failed_reverted, then applies!
+    recovered_apply = lib1.apply_usage_migration(p1['plan_path'], confirm=True)
+    assert recovered_apply['applied'] is True
+    assert recovered_apply['backup_id'] != crashed_bak_id
+    assert json.loads((bak_dirs[0] / 'manifest.json').read_text(encoding='utf-8'))['status'] == 'failed_reverted'
+    # Only the single real project exists (zero orphaned projects from the crashed attempt!).
+    assert len(lib1.list_projects()) == 1
+    assert lib1.usage_migration_status()['events']['unmigrated'] == 0
+
+    # --- Case 1b: Hard crash between projects.json and usage.jsonl when projects.json ALREADY existed before. ---
+    lib1b = Library(tmp_path / 'books_crash_mid_apply_existing_store')
+    existing_s = lib1b.create_series(title='Preexisting Series')
+    _seed_events(lib1b, [
+        {'id': 'cm1b', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
+    ])
+    p1b = lib1b.propose_usage_migration()
+
+    def crash_before_usage_1b(path: Path, data: bytes) -> None:
+        if path == lib1b.state / USAGE_FILENAME:
+            raise BaseException('Simulated SIGKILL between projects.json and usage.jsonl (existing store)')
+        real_atomic_bytes(path, data)
+
+    monkeypatch.setattr(um, '_atomic_bytes', crash_before_usage_1b)
+    with pytest.raises(BaseException, match='Simulated SIGKILL'):
+        lib1b.apply_usage_migration(p1b['plan_path'], confirm=True)
+    monkeypatch.setattr(um, '_atomic_bytes', real_atomic_bytes)
+
+    recovered_1b = lib1b.apply_usage_migration(p1b['plan_path'], confirm=True)
+    assert recovered_1b['applied'] is True
+    # Only the preexisting series + newly created Harbor Journal series exist (zero orphaned duplicates!).
+    series_ids = {s['id'] for s in lib1b.list_series()}
+    assert existing_s['id'] in series_ids
+    assert len(series_ids) == 2
+    assert len(lib1b.list_projects()) == 1
+
+    # --- Case 2: Crash AFTER both live files committed in apply, BEFORE history.jsonl / manifest='applied'. ---
+    lib2 = Library(tmp_path / 'books_crash_after_apply')
+    _seed_events(lib2, [
+        {'id': 'ca1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
+    ])
+    p2 = lib2.propose_usage_migration()
+    real_append_history = um._append_history_atomic
+
+    def fail_history_once(lib_arg, record, *, dedup=False):
+        raise OSError('Simulated crash writing history.jsonl after live apply')
+
+    monkeypatch.setattr(um, '_append_history_atomic', fail_history_once)
+    with pytest.raises(OSError, match='Simulated crash writing history.jsonl'):
+        lib2.apply_usage_migration(p2['plan_path'], confirm=True)
+    monkeypatch.setattr(um, '_append_history_atomic', real_append_history)
+
+    # Retry apply finalizes history.jsonl + manifest='applied' and returns clean already_applied no-op!
+    retry_apply = lib2.apply_usage_migration(p2['plan_path'], confirm=True)
+    assert retry_apply['already_applied'] is True
+    assert retry_apply['no_op'] is True
+    status2 = lib2.usage_migration_status()
+    assert len(status2['history']) == 1
+    assert status2['history'][0]['action'] == 'apply'
+    assert status2['backups'][0]['status'] == 'applied'
+
+    # Also test default rollback() immediately after a post-commit apply crash (no prior retry apply).
+    lib2b = Library(tmp_path / 'books_crash_after_apply_then_rb')
+    _seed_events(lib2b, [
+        {'id': 'cab1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
+    ])
+    orig_usage_2b = (lib2b.state / USAGE_FILENAME).read_bytes()
+    p2b = lib2b.propose_usage_migration()
+    monkeypatch.setattr(um, '_append_history_atomic', fail_history_once)
+    with pytest.raises(OSError, match='Simulated crash writing history.jsonl'):
+        lib2b.apply_usage_migration(p2b['plan_path'], confirm=True)
+    monkeypatch.setattr(um, '_append_history_atomic', real_append_history)
+
+    rb2b = lib2b.rollback_usage_migration()
+    assert rb2b['rolled_back'] is True
+    assert (lib2b.state / USAGE_FILENAME).read_bytes() == orig_usage_2b
+    assert not (lib2b.state / PROJECTS_STORE_FILENAME).exists()
+
+    # --- Case 3: Partial rollback failure on projects.json NEVER rewrites untouched usage.jsonl. ---
+    lib3 = Library(tmp_path / 'books_partial_rb')
+    lib3.create_series(title='Existing Harbor')
+    _seed_events(lib3, [
+        {'id': 'pr1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
+    ])
+    p3 = lib3.propose_usage_migration()
+    app3 = lib3.apply_usage_migration(p3['plan_path'], confirm=True)
+    applied_usage_bytes = (lib3.state / USAGE_FILENAME).read_bytes()
+    applied_projects_bytes = (lib3.state / PROJECTS_STORE_FILENAME).read_bytes()
+
+    touched_usage = []
+
+    def fail_projects_restore(path: Path, data: bytes) -> None:
+        if path == lib3.state / USAGE_FILENAME:
+            touched_usage.append(path)
+        if path == lib3.state / PROJECTS_STORE_FILENAME:
+            raise OSError('Simulated projects restore failure')
+        real_atomic_bytes(path, data)
+
+    monkeypatch.setattr(um, '_atomic_bytes', fail_projects_restore)
+    with pytest.raises(OSError, match='Simulated projects restore failure'):
+        lib3.rollback_usage_migration(app3['backup_id'])
+    monkeypatch.setattr(um, '_atomic_bytes', real_atomic_bytes)
+
+    assert touched_usage == []
+    assert (lib3.state / USAGE_FILENAME).read_bytes() == applied_usage_bytes
+    assert (lib3.state / PROJECTS_STORE_FILENAME).read_bytes() == applied_projects_bytes
+    assert not (lib3.state / MIGRATIONS_DIRNAME / PENDING_ROLLBACK_FILENAME).exists()
+
+    # --- Case 4: Crash AFTER both files restored in rollback, BEFORE history.jsonl append. ---
+    monkeypatch.setattr(um, '_append_history_atomic', fail_history_once)
+    with pytest.raises(OSError, match='Simulated crash writing history.jsonl'):
+        lib3.rollback_usage_migration(app3['backup_id'])
+    monkeypatch.setattr(um, '_append_history_atomic', real_append_history)
+    assert (lib3.state / MIGRATIONS_DIRNAME / PENDING_ROLLBACK_FILENAME).exists()
+
+    # Retry rollback(force=False) recovers .pending-rollback.json and returns clean already_rolled_back no-op!
+    rb3_retry = lib3.rollback_usage_migration(app3['backup_id'], force=False)
+    assert rb3_retry['already_rolled_back'] is True
+    assert rb3_retry['no_op'] is True
+    assert not (lib3.state / MIGRATIONS_DIRNAME / PENDING_ROLLBACK_FILENAME).exists()
+    assert len(lib3.usage_migration_status()['history']) == 2
+
+    # --- Case 5: Hard crash during rollback BETWEEN restoring projects.json and restoring usage.jsonl. ---
+    app3_again = lib3.apply_usage_migration(p3['plan_path'], confirm=True)
+    pre_usage_again = (lib3.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME / app3_again['backup_id'] / USAGE_FILENAME).read_bytes()
+
+    def crash_before_usage_restore(path: Path, data: bytes) -> None:
+        if path == lib3.state / USAGE_FILENAME:
+            raise BaseException('Simulated SIGKILL during rollback before usage.jsonl restore')
+        real_atomic_bytes(path, data)
+
+    monkeypatch.setattr(um, '_atomic_bytes', crash_before_usage_restore)
+    with pytest.raises(BaseException, match='Simulated SIGKILL during rollback'):
+        lib3.rollback_usage_migration(app3_again['backup_id'])
+    monkeypatch.setattr(um, '_atomic_bytes', real_atomic_bytes)
+    assert (lib3.state / MIGRATIONS_DIRNAME / PENDING_ROLLBACK_FILENAME).exists()
+
+    # Next rollback finishes restoring usage.jsonl from SHA-256-verified backup and finalizes history!
+    rb3_recovered = lib3.rollback_usage_migration(app3_again['backup_id'], force=False)
+    assert rb3_recovered['already_rolled_back'] is True
+    assert (lib3.state / USAGE_FILENAME).read_bytes() == pre_usage_again
+    assert not (lib3.state / MIGRATIONS_DIRNAME / PENDING_ROLLBACK_FILENAME).exists()
+
+
+def test_multi_plan_default_rollback_stack_and_explicit_backup_after_newer_apply(tmp_path):
+    lib = Library(tmp_path / 'books')
+    _seed_events(lib, [
+        {'id': 'mp1', 'kind': 'used', 'project': 'alpha-work', 'evidence': 'E1'},
+    ])
+    orig_usage = (lib.state / USAGE_FILENAME).read_bytes()
+    plan_a = lib.propose_usage_migration(out='plan-a.json')
+    app_a = lib.apply_usage_migration(plan_a['plan_path'], confirm=True)
+
+    # Apply Plan B on top of Plan A.
+    _seed_events(lib, [
+        {'id': 'mp2', 'kind': 'used', 'project': 'beta-work', 'evidence': 'E2'},
+    ])
+    plan_b = lib.propose_usage_migration(out='plan-b.json')
+    app_b = lib.apply_usage_migration(plan_b['plan_path'], confirm=True)
+
+    # Force-rollback to bak_A, invalidating BOTH bak_A and bak_B.
+    rb_a = lib.rollback_usage_migration(app_a['backup_id'], force=True)
+    assert rb_a['rolled_back'] is True
+    assert (lib.state / USAGE_FILENAME).read_bytes() == orig_usage
+
+    # Default rollback() while still matching bak_A returns already_rolled_back for bak_A (never picks bak_B!).
+    default_again = lib.rollback_usage_migration()
+    assert default_again['already_rolled_back'] is True
+    assert default_again['backup_id'] == app_a['backup_id']
+
+    # After live files change, default rollback() (BOTH force=False and force=True) MUST refuse
+    # and NEVER resurrect or roll forward into invalidated bak_B!
+    _seed_events(lib, [
+        {'id': 'mp3', 'kind': 'used', 'project': 'gamma-work', 'evidence': 'E3'},
+    ])
+    edited_usage = (lib.state / USAGE_FILENAME).read_bytes()
+    with pytest.raises(ValueError, match='No active applied migration backup'):
+        lib.rollback_usage_migration(force=False)
+    with pytest.raises(ValueError, match='No active applied migration backup'):
+        lib.rollback_usage_migration(force=True)
+    assert (lib.state / USAGE_FILENAME).read_bytes() == edited_usage
+
+    # Explicit backup_id idempotency must NOT trigger when a newer apply happened after its rollback.
+    lib2 = Library(tmp_path / 'books_newer_apply')
+    _seed_events(lib2, [
+        {'id': 'na1', 'kind': 'used', 'project': 'alpha-work', 'evidence': 'E1'},
+    ])
+    pre_usage_2 = (lib2.state / USAGE_FILENAME).read_bytes()
+    pa2 = lib2.propose_usage_migration(out='pa2.json')
+    apply_1 = lib2.apply_usage_migration(pa2['plan_path'], confirm=True)
+    rb_1 = lib2.rollback_usage_migration(apply_1['backup_id'])
+    assert rb_1['rolled_back'] is True
+    apply_2 = lib2.apply_usage_migration(pa2['plan_path'], confirm=True)
+    assert apply_2['applied'] is True
+
+    # Manually revert live files to match bak_1 without recording a rollback of apply_2.
+    (lib2.state / USAGE_FILENAME).write_bytes(pre_usage_2)
+    (lib2.state / PROJECTS_STORE_FILENAME).unlink()
+
+    # Calling rollback(bak_1, force=False) MUST NOT treat bak_1 as already_rolled_back (apply_2 is newer!).
+    with pytest.raises(ValueError, match='Library file\\(s\\) changed after migration'):
+        lib2.rollback_usage_migration(apply_1['backup_id'], force=False)
+
+    # Calling rollback(bak_1, force=True) records a new rollback receipt so apply_2 is pruned from active stack!
+    rb_forced = lib2.rollback_usage_migration(apply_1['backup_id'], force=True)
+    assert rb_forced['rolled_back'] is True
+    assert rb_forced['already_rolled_back'] is False
+
+
+def test_symlink_and_path_hardening_mkdir_casefold_and_uppercase_json(tmp_path):
+    from book_library import usage_migration as um
+
+    # 1. _mkdir_durable rejects symlinked path, symlinked ancestor, and non-directory path/ancestor.
+    outside_dir = tmp_path / 'outside_dir'
+    outside_dir.mkdir()
+    sym_dir = tmp_path / 'sym_dir'
+    sym_dir.symlink_to(outside_dir)
+    with pytest.raises(ValueError, match='symbolic link'):
+        um._mkdir_durable(sym_dir, exist_ok=True)
+    with pytest.raises(ValueError, match='symbolic link'):
+        um._mkdir_durable(sym_dir / 'nested', exist_ok=True)
+
+    regular_file = tmp_path / 'not_a_dir'
+    regular_file.write_text('hello', encoding='utf-8')
+    with pytest.raises(ValueError, match='must be a directory'):
+        um._mkdir_durable(regular_file, exist_ok=True)
+    with pytest.raises(ValueError, match='must be a directory'):
+        um._mkdir_durable(regular_file / 'nested', exist_ok=True)
+
+    # 2. Case-insensitive BACKUPS blocklist, non-directory/symlinked --out parent, surrogates, and uppercase .JSON.
+    lib = Library(tmp_path / 'books')
+    _seed_events(lib, [
+        {'id': 'sh1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
+    ])
+    mig_dir = lib.state / MIGRATIONS_DIRNAME
+    mig_dir.mkdir(parents=True, exist_ok=True)
+
+    with pytest.raises(ValueError, match='backup snapshots'):
+        lib.propose_usage_migration(out='usage-migrations/BACKUPS/evil.json')
+    with pytest.raises(ValueError, match='internal state'):
+        lib.propose_usage_migration(out='.pending-rollback.json')
+    with pytest.raises(ValueError, match='surrogate'):
+        lib.propose_usage_migration(out='bad-\ud800-plan.json')
+
+    blocker = mig_dir / 'file_parent'
+    blocker.write_text('plain file', encoding='utf-8')
+    with pytest.raises(ValueError, match='must be a directory'):
+        lib.propose_usage_migration(out='usage-migrations/file_parent/plan.json')
+
+    sym_parent = mig_dir / 'sym_parent'
+    sym_parent.symlink_to(outside_dir)
+    with pytest.raises(ValueError, match='symbolic link'):
+        lib.propose_usage_migration(out='usage-migrations/sym_parent/plan.json')
+    sym_parent.unlink()
+    blocker.unlink()
+
+    # Uppercase .JSON extension works consistently across propose, status, validate, and apply.
+    upper = lib.propose_usage_migration(out='CUSTOM-PLAN.JSON')
+    assert Path(upper['plan_path']).name == 'CUSTOM-PLAN.JSON'
+    assert Path(upper['review_markdown_path']).name == 'CUSTOM-review.md'
+    assert 'usage-migrations/CUSTOM-PLAN.JSON' in lib.usage_migration_status()['plans']
+    assert lib.validate_usage_migration('CUSTOM-PLAN.JSON')['valid'] is True
+    applied = lib.apply_usage_migration('CUSTOM-PLAN.JSON', confirm=True)
+    assert applied['applied'] is True
+
+    # 3. Symlinked backups/, history.jsonl, usage.jsonl, and projects.json are all rejected fail-closed.
+    outside_file = tmp_path / 'outside.txt'
+    outside_file.write_text('{}\n', encoding='utf-8')
+
+    # Symlinked backups/
+    backups_dir = mig_dir / BACKUPS_DIRNAME
+    backups_saved = mig_dir / 'backups_saved'
+    backups_dir.rename(backups_saved)
+    backups_dir.symlink_to(outside_dir)
+    with pytest.raises(ValueError, match='backups directory'):
+        lib.usage_migration_status()
+    backups_dir.unlink()
+    backups_saved.rename(backups_dir)
+
+    # Symlinked history.jsonl
+    history_path = mig_dir / HISTORY_FILENAME
+    history_bytes = history_path.read_bytes()
+    history_path.unlink()
+    history_path.symlink_to(outside_file)
+    with pytest.raises(ValueError, match='history log'):
+        lib.usage_migration_status()
+    with pytest.raises(ValueError, match='history log'):
+        lib.rollback_usage_migration()
+    history_path.unlink()
+    history_path.write_bytes(history_bytes)
+
+    # Symlinked usage.jsonl
+    usage_path = lib.state / USAGE_FILENAME
+    usage_bytes = usage_path.read_bytes()
+    usage_path.unlink()
+    usage_path.symlink_to(outside_file)
+    with pytest.raises(ValueError, match="usage.jsonl.*ordinary regular file"):
+        lib.usage_migration_status()
+    usage_path.unlink()
+    usage_path.write_bytes(usage_bytes)
+
+    # Symlinked projects.json
+    projects_path = lib.state / PROJECTS_STORE_FILENAME
+    projects_bytes = projects_path.read_bytes()
+    projects_path.unlink()
+    projects_path.symlink_to(outside_file)
+    with pytest.raises(ValueError, match="projects.json.*ordinary regular file"):
+        lib.usage_migration_status()
+    projects_path.unlink()
+    projects_path.write_bytes(projects_bytes)
+
+
+def test_uninitialized_library_zero_write_purity_and_corrupt_history_schema(tmp_path):
+    # 1. Uninitialized library: missing-plan apply and rollback create ZERO files (no .library or writer.lock).
+    uninit = Library(tmp_path / 'uninitialized_books')
+    assert not uninit.state.exists()
+    with pytest.raises(ValueError, match='does not exist'):
+        uninit.apply_usage_migration('missing-plan.json', confirm=True)
+    assert not uninit.state.exists()
+    with pytest.raises(ValueError, match='No active applied migration backup'):
+        uninit.rollback_usage_migration()
+    assert not uninit.state.exists()
+    with pytest.raises(ValueError, match='was not found'):
+        uninit.rollback_usage_migration('bak_missing')
+    assert not uninit.state.exists()
+
+    # 2. Corrupt history.jsonl schema raises ValueError (never TypeError).
+    lib = Library(tmp_path / 'corrupt_history_books')
+    _seed_events(lib, [
+        {'id': 'ch1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
+    ])
+    prop = lib.propose_usage_migration()
+    history_path = lib.state / MIGRATIONS_DIRNAME / HISTORY_FILENAME
+    fake_sha = 'a' * 64
+    malformed_entries = [
+        {
+            'action': 'apply',
+            'backup_id': 'bak_001',
+            'plan_sha256': fake_sha,
+            'created_series_ids': [],
+            'reused_series_ids': [],
+            'created_project_ids': None,
+            'reused_project_ids': [],
+        },
+        {
+            'action': 'apply',
+            'backup_id': 'bak_001',
+            'plan_sha256': fake_sha,
+            'created_series_ids': [],
+            'reused_series_ids': [],
+            'created_project_ids': [['bad']],
+            'reused_project_ids': [],
+        },
+        {
+            'action': 'unknown_action',
+            'backup_id': 'bak_001',
+            'plan_sha256': fake_sha,
+        },
+        {
+            'action': 'rollback',
+            'backup_id': '../escape',
+            'plan_sha256': fake_sha,
+        },
+    ]
+    for bad_entry in malformed_entries:
+        history_path.write_text(json.dumps(bad_entry) + '\n', encoding='utf-8')
+        with pytest.raises(ValueError):
+            lib.usage_migration_status()
+        with pytest.raises(ValueError):
+            lib.validate_usage_migration(prop['plan_path'])
+        with pytest.raises(ValueError):
+            lib.apply_usage_migration(prop['plan_path'], confirm=True)
+        with pytest.raises(ValueError):
+            lib.rollback_usage_migration()
+
+
+def test_cli_forbid_rejects_empty_confirmed_by_note_and_unsupported_limit(tmp_path):
+    root = tmp_path / 'books'
+    lib = Library(root)
+    _seed_events(lib, [
+        {'id': 'cf1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
+    ])
+    prop = _cmd(root, 'usage', 'migrate-propose')
+
+    # Empty --confirmed-by "" and --note "" must still be caught by _forbid on non-apply actions.
+    with pytest.raises(ValueError, match='--confirmed-by'):
+        _cmd(root, 'usage', 'migrate-status', '--confirmed-by', '')
+    with pytest.raises(ValueError, match='--note'):
+        _cmd(root, 'usage', 'migrate-status', '--note', '')
+    with pytest.raises(ValueError, match='--confirmed-by'):
+        _cmd(root, 'usage', 'list', '--confirmed-by', '')
+    with pytest.raises(ValueError, match='--note'):
+        _cmd(root, 'usage', 'migrate-propose', '--note', '')
+
+    # --limit must be rejected on non-list actions and allowed on `usage list`.
+    with pytest.raises(ValueError, match='--limit'):
+        _cmd(root, 'usage', 'migrate-status', '--limit', '10')
+    with pytest.raises(ValueError, match='--limit'):
+        _cmd(root, 'usage', 'migrate-validate', '--plan', prop['plan_relative_path'], '--limit', '10')
+    with pytest.raises(ValueError, match='--limit'):
+        _cmd(root, 'usage', 'migrate-apply', '--plan', prop['plan_relative_path'], '--confirm', '--limit', '10')
+    with pytest.raises(ValueError, match='--limit'):
+        _cmd(root, 'usage', 'record', '--event', '{"kind":"used"}', '--limit', '5')
+
+    # `usage list --limit 1` works cleanly and `migrate-apply --confirmed-by "" --note ""` applies defaults cleanly.
+    listed = _cmd(root, 'usage', 'list', '--limit', '1')
+    assert len(listed) == 1
+    applied = _cmd(
+        root,
+        'usage',
+        'migrate-apply',
+        '--plan',
+        prop['plan_relative_path'],
+        '--confirm',
+        '--confirmed-by',
+        '',
+        '--note',
+        '',
+    )
+    assert applied['applied'] is True
+    assert applied['receipt']['confirmed_by'] == 'user'
+    assert applied['receipt']['confirmation_note'] == ''
