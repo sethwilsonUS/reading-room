@@ -1032,6 +1032,12 @@ def apply_review(
         receipt = {'request_id': request_id, 'saved': bool(events), 'unchanged': not events,
                    'fields': changed, 'refresh_required': any(e['field'] != 'bibliography' for e in events),
                    'saved_at': now()}
+        if prepared is not None:
+            work_entry = work_records.record_project_activity(
+                lib, project['id'], **prepared, _writer_held=True
+            )
+            if work_entry is not None:
+                receipt['work_record_entry'] = work_entry
         draft['changes'] = {key: value for key, value in proposed.items() if key not in selected}
         draft['applications'] = [*draft.get('applications', []), receipt][-30:]
         # The revision uses live curation, so citation-only saves are immediately visible.
@@ -1044,12 +1050,6 @@ def apply_review(
                 proposal['applied'] = True
             proposal['stale'] = True
         atomic_json(_path(lib, target_id), draft)
-        if prepared is not None:
-            work_entry = work_records.record_project_activity(
-                lib, project['id'], **prepared, _writer_held=True
-            )
-            if work_entry is not None:
-                receipt['work_record_entry'] = work_entry
     if receipt['refresh_required']:
         from .disk_guard import InsufficientDiskSpace
         try:

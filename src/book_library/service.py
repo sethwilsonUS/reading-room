@@ -1737,6 +1737,7 @@ class Library:
                 project = work_records.preflight_project_activity(
                     self, rec['project_id'], actor=actor, producer=producer, _writer_held=True
                 )
+                store = load_store(self)
                 if project is not None:
                     prepared = work_records.prepare_usage_activity(
                         self, project['id'], rec, actor=actor, producer=producer

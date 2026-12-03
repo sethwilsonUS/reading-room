@@ -1487,7 +1487,16 @@ function CitationContent({ data }: { data: DataRecord }) {
       ? ''
       : text(citLocator.display);
   const suppliedLocatorVerified = locator.verified === true && Boolean(text(locator.value));
-  const needsComponentChoice = passageScope && components.length > 0;
+  const isMixedSelection =
+    scope === 'selection' && (components.length > 0 || text(citation.metadata_scope) === 'mixed');
+  const needsComponentChoice = components.length > 0 || isMixedSelection;
+  const componentContextHint = isMixedSelection
+    ? 'This selection spans multiple separately credited source components. Create a selection within a single source component before recording quotation verification.'
+    : needsComponentChoice
+      ? passageScope
+        ? 'This passage has multiple separately credited components. Choose a specific component below before recording a quotation or citation verification.'
+        : 'This source item spans multiple separately credited components. Cite a single component before recording a quotation or citation verification.'
+      : undefined;
   return (
     <>
       <p className="breadcrumb">
@@ -1528,11 +1537,7 @@ function CitationContent({ data }: { data: DataRecord }) {
         projectsError={projectsError}
         activeProjectId={activeProjectId}
         onSelectProject={setActiveProjectId}
-        contextHint={
-          needsComponentChoice
-            ? 'This passage has multiple separately credited components. Choose a specific component below before recording a quotation or citation verification.'
-            : undefined
-        }
+        contextHint={componentContextHint}
         locatorFields={{
           segmentId: passageScope ? text(data.segment_id) : '',
           ...(suppliedLocatorVerified

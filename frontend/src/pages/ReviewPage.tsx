@@ -24,7 +24,7 @@ import {
   text,
   type JsonObject,
 } from './AdminShared';
-import { projectOptionLabel, useActiveProject } from '../components/ProjectActivityBar';
+import { OptionalProjectPicker, useActiveProject } from '../components/ProjectActivityBar';
 
 type DraftEdit = {
   action: 'draft' | 'draft-evidence';
@@ -700,32 +700,14 @@ function PendingChanges({
                 </article>
               );
             })}
-            {projectsError ? (
-              <p className="notice error" role="alert">
-                {projectsError}
-              </p>
-            ) : (
-              projects.length > 0 && (
-                <div className="review-project-picker">
-                  <label htmlFor="review-project-id">
-                    Project <span className="optional">(optional — record in work record)</span>
-                  </label>
-                  <select
-                    id="review-project-id"
-                    name="project_id"
-                    value={activeProjectId}
-                    onChange={(event) => onSelectProject(event.target.value)}
-                  >
-                    <option value="">No project selected</option>
-                    {projects.map((project) => (
-                      <option key={text(project.id)} value={text(project.id)}>
-                        {projectOptionLabel(project)}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )
-            )}
+            <OptionalProjectPicker
+              id="review-project-id"
+              wrapperClassName="review-project-picker"
+              projects={projects}
+              projectsError={projectsError}
+              activeProjectId={activeProjectId}
+              onSelectProject={onSelectProject}
+            />
             <ActionButton
               controller={controller}
               action="apply"
@@ -1515,6 +1497,13 @@ function ReviewSession({ initialPage }: { initialPage: UiPage }) {
   const { activeProjectId, setActiveProjectId } = useActiveProject(projects, !projectsError);
   const activeProjectIdRef = useRef(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
+  const selectActiveProject = useCallback(
+    (projectId: string) => {
+      activeProjectIdRef.current = projectId;
+      setActiveProjectId(projectId);
+    },
+    [setActiveProjectId],
+  );
 
   const applyPage = useCallback(
     (next: UiPage) => {
@@ -2030,7 +2019,7 @@ function ReviewSession({ initialPage }: { initialPage: UiPage }) {
         projects={projects}
         projectsError={projectsError}
         activeProjectId={activeProjectId}
-        onSelectProject={setActiveProjectId}
+        onSelectProject={selectActiveProject}
       />
       <div id="review-history">
         <Disclosure

@@ -740,4 +740,149 @@ describe('disk space reporting and refusal announcements', () => {
     expect(screen.getByRole('alert')).toBe(alertRegion);
     expect(saveButton).toHaveFocus();
   });
+
+  it('preserves active project on MetadataPage and BibliographyPage during projects_error and lets users clear it', async () => {
+    const errorNotice = 'Project choices could not be loaded from the private projects store.';
+    const healthyProjects = [
+      {
+        id: 'project_on',
+        title: 'Ethics Midterm',
+        parent_type: 'course',
+        parent_title: 'Moral Theology',
+        parent_term: 'Spring 2027',
+        work_record_enabled: true,
+      },
+    ];
+    sessionStorage.clear();
+    try {
+      const metadataPage: UiPage = {
+        page: 'metadata',
+        title: 'Edit information',
+        nav: 'books',
+        data: {
+          target_id: 'book-1',
+          work: { id: 'book-1', title: 'Book', author: '' },
+          target: { title: 'Book' },
+          section_offset: 0,
+          saved: false,
+          fields: ['notes'],
+          suggestion_kinds: {},
+          text_types: [],
+          projects: healthyProjects,
+          projects_error: '',
+        },
+      };
+      const degradedMetadataPage: UiPage = {
+        ...metadataPage,
+        data: { ...metadataPage.data, projects: [], projects_error: errorNotice },
+      };
+      let metaStep = 0;
+      const metaRender = renderPage(
+        <MetadataPage />,
+        metadataPage,
+        '/metadata/book-1?work=book-1',
+        () => {
+          metaStep += 1;
+          if (metaStep === 1) return Response.json(degradedMetadataPage, { status: 400 });
+          return Response.json(degradedMetadataPage);
+        },
+      );
+      const metaPicker = screen.getByLabelText(/Project/i);
+      fireEvent.change(metaPicker, { target: { value: 'project_on' } });
+      fireEvent.change(screen.getByRole('textbox', { name: 'Correct value' }), {
+        target: { value: 'Verified note.' },
+      });
+      fireEvent.change(
+        screen.getByRole('textbox', { name: 'Source or reason for the correction' }),
+        { target: { value: 'Title page.' } },
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Save correction' }));
+      await waitFor(() => expect(metaRender.requests).toHaveLength(1));
+      expect(metaRender.requests[0].fields.project_id).toBe('project_on');
+
+      // After degraded response returns projects: [] + projects_error, picker stays mounted with preserved choice.
+      await waitFor(() => expect(metaPicker).toHaveAccessibleDescription(errorNotice));
+      expect(metaPicker).toHaveValue('project_on');
+      expect(
+        screen.getByRole('option', {
+          name: /Ethics Midterm.*selection preserved — project choices unavailable/i,
+        }),
+      ).toBeInTheDocument();
+
+      // Re-submitting before clearing keeps preserved project_id (not silently dropped).
+      fireEvent.click(screen.getByRole('button', { name: 'Save correction' }));
+      await waitFor(() => expect(metaRender.requests).toHaveLength(2));
+      expect(metaRender.requests[1].fields.project_id).toBe('project_on');
+
+      // Clearing to "No project selected" keeps focus on the picker and lets the user save unlinked.
+      metaPicker.focus();
+      fireEvent.change(metaPicker, { target: { value: '' } });
+      expect(metaPicker).toHaveFocus();
+      fireEvent.click(screen.getByRole('button', { name: 'Save correction' }));
+      await waitFor(() => expect(metaRender.requests).toHaveLength(3));
+      expect(metaRender.requests[2].fields.project_id).toBe('');
+      metaRender.unmount();
+
+      // Same behavior on BibliographyPage.
+      sessionStorage.clear();
+      const bibPage: UiPage = {
+        page: 'bibliography',
+        title: 'Citation details',
+        nav: 'books',
+        data: {
+          target: {
+            id: 'book-1',
+            work_id: 'book-1',
+            work_title: 'Book',
+            title: 'Book',
+            is_section: false,
+            is_passage: false,
+            record: { title: 'Book', authors: [], editors: [], translators: [] },
+          },
+          passage_id: '',
+          fields: { publisher: 'Publisher' },
+          roles: ['authors'],
+          inherited_translators: [],
+          saved: false,
+          unchanged: false,
+          projects: healthyProjects,
+          projects_error: '',
+        },
+      };
+      const degradedBibPage: UiPage = {
+        ...bibPage,
+        data: { ...bibPage.data, projects: [], projects_error: errorNotice },
+      };
+      let bibStep = 0;
+      const bibRender = renderPage(<BibliographyPage />, bibPage, '/bibliography/book-1', () => {
+        bibStep += 1;
+        if (bibStep === 1) return Response.json(degradedBibPage, { status: 400 });
+        return Response.json(degradedBibPage);
+      });
+      const bibPicker = screen.getByLabelText(/Project/i);
+      fireEvent.change(bibPicker, { target: { value: 'project_on' } });
+      fireEvent.change(
+        screen.getByRole('textbox', { name: 'What source details did you verify?' }),
+        { target: { value: 'Copyright page.' } },
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Save citation details' }));
+      await waitFor(() => expect(bibRender.requests).toHaveLength(1));
+      expect(bibRender.requests[0].fields.project_id).toBe('project_on');
+
+      await waitFor(() => expect(bibPicker).toHaveAccessibleDescription(errorNotice));
+      expect(bibPicker).toHaveValue('project_on');
+      fireEvent.click(screen.getByRole('button', { name: 'Save citation details' }));
+      await waitFor(() => expect(bibRender.requests).toHaveLength(2));
+      expect(bibRender.requests[1].fields.project_id).toBe('project_on');
+
+      bibPicker.focus();
+      fireEvent.change(bibPicker, { target: { value: '' } });
+      expect(bibPicker).toHaveFocus();
+      fireEvent.click(screen.getByRole('button', { name: 'Save citation details' }));
+      await waitFor(() => expect(bibRender.requests).toHaveLength(3));
+      expect(bibRender.requests[2].fields.project_id).toBe('');
+    } finally {
+      sessionStorage.clear();
+    }
+  });
 });

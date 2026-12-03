@@ -1188,6 +1188,21 @@ def test_multi_component_passage_verification_requires_explicit_segment(tmp_path
     with pytest.raises(ValueError, match='--segment'):
         lib.record_quotation_verification(project['id'], passage_id=passage_id)
 
+    # Mixed / multi-component selection spanning both segments MUST also be refused by service and HTTP.
+    unit_blocks = lib.read_unit(env['paged_unit_1'])['blocks']
+    mixed_sel = lib.create_selection(
+        env['paged_unit_1'],
+        [
+            {'block_id': unit_blocks[0]['id'], 'start': 0, 'end': len(unit_blocks[0]['text'])},
+            {'block_id': unit_blocks[1]['id'], 'start': 0, 'end': min(20, len(unit_blocks[1]['text']))},
+        ],
+    )
+    mixed_cit = lib.cite_selection(mixed_sel['id'])
+    assert mixed_cit['metadata_scope'] == 'mixed'
+    assert len(mixed_cit['component_citations']) == 2
+    with pytest.raises(ValueError, match='multiple separately credited source components'):
+        lib.record_quotation_verification(project['id'], selection_id=mixed_sel['id'])
+
     app = create_app(lib, enable_intake_worker=False)
     with TestClient(app, base_url='http://localhost') as client:
         headers = _csrf_headers(client)
@@ -1198,6 +1213,14 @@ def test_multi_component_passage_verification_requires_explicit_segment(tmp_path
         )
         assert r_bad.status_code == 400
         assert '--segment' in r_bad.json()['error']
+
+        r_mixed = client.post(
+            f"/api/projects/{project['id']}/work-record/verify-quotation",
+            headers=headers,
+            json={'fields': {'scope': 'selection', 'target_id': mixed_sel['id']}},
+        )
+        assert r_mixed.status_code == 400
+        assert 'multiple separately credited source components' in r_mixed.json()['error']
 
     assert lib.project_work_record(project['id'])['verification']['entry_count'] == 1
 
@@ -1220,13 +1243,18 @@ def test_multi_component_passage_verification_requires_explicit_segment(tmp_path
     assert lib.verify_work_record(project['id'])['valid'] is True
 
 
-def test_pending_governance_flushes_before_author_activity_and_enforces_writer_lock_order(tmp_path):
-    """PR #16 alignment: interrupted work_record_pending_event flushes atomically under writer(lib.state) before recording."""
+def test_pending_governance_flushes_before_author_activity_and_enforces_writer_lock_order(tmp_path, monkeypatch):
+    """PR #16 alignment: interrupted work_record_pending_event flushes atomically under writer(lib.state) before WorkRecordStore locks."""
+    from contextlib import contextmanager
+    from book_library import service as service_mod
+    from book_library.work_record.store import WorkRecordStore
+
     env = _seed_library(tmp_path)
     lib = env['lib']
     course = lib.create_course(term='Spring 2027', title='Ethics')
     pausing_proj = lib.create_project(title='Originally Enabled', course_id=course['id'])
     enabling_proj = lib.create_project(title='Originally Off')
+    usage_proj = lib.create_project(title='Usage Before Flush')
 
     projects_path = lib.state / 'projects.json'
     store_data = json.loads(projects_path.read_text(encoding='utf-8'))
@@ -1255,33 +1283,136 @@ def test_pending_governance_flushes_before_author_activity_and_enforces_writer_l
             'title': 'Enabled After Pending Flush',
         },
     }
+    # Simulate an interrupted enable toggle on usage_proj to prove record_usage enriches from post-flush projects.json.
+    store_data['projects'][usage_proj['id']]['work_record_pending_event'] = {
+        'entry_id': 'wre_pending_usage_001',
+        'entry_type': 'work_record_enabled',
+        'producer': 'reading_room_ui',
+        'summary': 'Enabled Project work record.',
+        'details': {'enabled': True, 'source': 'project'},
+        'target_updates': {
+            'work_record_enabled': True,
+            'title': 'Usage Enriched After Flush',
+        },
+    }
     projects_path.write_text(json.dumps(store_data, indent=2) + '\n', encoding='utf-8')
 
-    # Marking read on pausing_proj flushes the pause FIRST, commits disabled state, and records NO reading entry.
+    # Spy on ACTUAL __enter__/__exit__ lock ordering for writer(lib.state) vs WorkRecordStore locks.
+    orig_wr_writer = work_records.writer
+    orig_svc_writer = service_mod.writer
+    orig_write_lock = WorkRecordStore._write_lock
+    orig_read_lock = WorkRecordStore._read_lock
+    writer_depth = 0
+    lock_events: list[tuple[str, str, int]] = []
+
+    @contextmanager
+    def tracked_writer(orig_fn, state_dir):
+        nonlocal writer_depth
+        with orig_fn(state_dir):
+            writer_depth += 1
+            lock_events.append(('writer', 'enter', writer_depth))
+            try:
+                yield
+            finally:
+                lock_events.append(('writer', 'exit', writer_depth))
+                writer_depth -= 1
+
+    @contextmanager
+    def tracked_wr_lock(orig_fn, label, self, record_dir):
+        with orig_fn(self, record_dir):
+            lock_events.append((label, 'enter', writer_depth))
+            try:
+                yield
+            finally:
+                lock_events.append((label, 'exit', writer_depth))
+
+    monkeypatch.setattr(work_records, 'writer', lambda state_dir: tracked_writer(orig_wr_writer, state_dir))
+    monkeypatch.setattr(service_mod, 'writer', lambda state_dir: tracked_writer(orig_svc_writer, state_dir))
+    monkeypatch.setattr(
+        WorkRecordStore,
+        '_write_lock',
+        lambda self, record_dir: tracked_wr_lock(orig_write_lock, 'wr_write_lock', self, record_dir),
+    )
+    monkeypatch.setattr(
+        WorkRecordStore,
+        '_read_lock',
+        lambda self, record_dir: tracked_wr_lock(orig_read_lock, 'wr_read_lock', self, record_dir),
+    )
+
+    # 1. mark_read on pausing_proj flushes pause FIRST, commits disabled state, and records NO reading entry.
     paused_res = lib.mark_read(pausing_proj['id'], unit_id=env['paged_unit_1'])
     assert paused_res['recorded'] is False
     assert paused_res['work_record_enabled'] is False
     assert paused_res['project_title'] == 'Paused After Pending Flush'
+
+    # 2. mark_read on enabling_proj flushes enable FIRST, then appends the author entry using the flushed title.
+    enabled_res = lib.mark_read(enabling_proj['id'], unit_id=env['paged_unit_1'])
+    assert enabled_res['recorded'] is True
+    assert enabled_res['work_record_enabled'] is True
+    assert enabled_res['project_title'] == 'Enabled After Pending Flush'
+    assert 'Enabled After Pending Flush' in enabled_res['message']
+
+    # 3. record_quotation_verification & direct record_project_activity also acquire writer before WorkRecordStore.
+    qv_res = lib.record_quotation_verification(enabling_proj['id'], unit_id=env['paged_unit_1'])
+    assert qv_res['recorded'] is True
+    direct_res = lib.record_project_activity(
+        enabling_proj['id'],
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Direct lock-order check.',
+        producer='reading_room_cli',
+    )
+    assert direct_res is not None
+
+    # 4. record_usage on usage_proj flushes pending enable AND enriches response from post-flush projects.json.
+    usage_res = lib.record_usage({
+        'work_id': env['paged_work']['id'],
+        'passage_id': env['paged_passage'],
+        'project_id': usage_proj['id'],
+        'kind': 'inspected',
+        'evidence': 'Checked after pending governance flush.',
+    })
+    assert usage_res['work_record_entry']['entry_type'] == 'author_note'
+    assert usage_res['project_summary']['title'] == 'Usage Enriched After Flush'
+    assert usage_res['project_summary']['work_record_enabled'] is True
+
+    # Verify strict writer -> WorkRecordStore lock ordering across EVERY write-path lock acquisition.
+    wr_lock_enters = [
+        depth for kind, phase, depth in lock_events if kind in ('wr_write_lock', 'wr_read_lock') and phase == 'enter'
+    ]
+    wr_write_enters = [depth for kind, phase, depth in lock_events if kind == 'wr_write_lock' and phase == 'enter']
+    assert len(wr_write_enters) >= 5
+    assert len(wr_lock_enters) >= 5
+    assert all(depth > 0 for depth in wr_lock_enters), f'Out-of-order lock events: {lock_events}'
+    assert writer_depth == 0
+
+    # Stop tracking read-only verification calls below.
+    monkeypatch.undo()
+
     wr_paused = lib.project_work_record(pausing_proj['id'])
     assert wr_paused['verification']['valid'] is True
     assert [e['entry_type'] for e in wr_paused['entries']] == ['work_record_enabled', 'work_record_disabled']
     assert wr_paused['entries'][-1]['entry_id'] == 'wre_pending_pause_001'
     assert lib.project(pausing_proj['id'])['work_record_enabled'] is False
 
-    # Marking read on enabling_proj flushes the enable FIRST, then appends the author entry using the flushed title.
-    enabled_res = lib.mark_read(enabling_proj['id'], unit_id=env['paged_unit_1'])
-    assert enabled_res['recorded'] is True
-    assert enabled_res['work_record_enabled'] is True
-    assert enabled_res['project_title'] == 'Enabled After Pending Flush'
-    assert 'Enabled After Pending Flush' in enabled_res['message']
     wr_enabled = lib.project_work_record(enabling_proj['id'])
     assert wr_enabled['verification']['valid'] is True
-    assert [e['entry_type'] for e in wr_enabled['entries']] == ['work_record_enabled', 'reading_marked']
+    assert [e['entry_type'] for e in wr_enabled['entries']] == [
+        'work_record_enabled',
+        'reading_marked',
+        'quotation_verified',
+        'author_note',
+    ]
     assert wr_enabled['entries'][0]['entry_id'] == 'wre_pending_enable_001'
+
+    wr_usage = lib.project_work_record(usage_proj['id'])
+    assert wr_usage['verification']['valid'] is True
+    assert [e['entry_type'] for e in wr_usage['entries']] == ['work_record_enabled', 'author_note']
+    assert wr_usage['entries'][0]['entry_id'] == 'wre_pending_usage_001'
 
 
 def test_semantic_validation_unpaired_surrogates_and_mixed_provisional_review_fields(tmp_path):
-    """CodeRabbit preemption: semantic invariants, unpaired surrogates, and mixed verified/provisional review labels."""
+    """CodeRabbit preemption: semantic invariants, agent rejection on author-only APIs, surrogates, review replay & facet labels."""
     env = _seed_library(tmp_path)
     lib = env['lib']
     work_id = env['paged_work']['id']
@@ -1309,6 +1440,16 @@ def test_semantic_validation_unpaired_surrogates_and_mixed_provisional_review_fi
         )
     assert not (lib.state / WORK_RECORDS_DIRNAME / disabled_proj['id']).exists()
 
+    # 1b. Author-only helpers (mark_read & record_quotation_verification) refuse Actor.agent upfront and write nothing.
+    count_before_agent = lib.project_work_record(enabled_proj['id'])['verification']['entry_count']
+    with pytest.raises(ValueError, match='user actor'):
+        lib.mark_read(enabled_proj['id'], unit_id=env['paged_unit_1'], actor=Actor.agent('MCP Bot'))
+    with pytest.raises(ValueError, match='user actor'):
+        lib.record_quotation_verification(
+            enabled_proj['id'], unit_id=env['paged_unit_1'], actor=Actor.agent('MCP Bot')
+        )
+    assert lib.project_work_record(enabled_proj['id'])['verification']['entry_count'] == count_before_agent
+
     # 2. Unpaired UTF-16 surrogates are rejected upfront in explicit mark_read notes and sanitized in activity builders.
     with pytest.raises(ValueError, match='unpaired Unicode surrogate'):
         lib.mark_read(enabled_proj['id'], unit_id=env['paged_unit_1'], note='Bad\ud800note')
@@ -1330,7 +1471,8 @@ def test_semantic_validation_unpaired_surrogates_and_mixed_provisional_review_fi
     exported_utf8 = lib.export_work_record(enabled_proj['id'], fmt='html')['content'].encode('utf-8')
     assert b'Draftnote.' in exported_utf8
 
-    # 3. Mixed verified + provisional Guided Review apply never labels provisional fields as verified.
+    # 3. Mixed verified + provisional Guided Review apply never labels provisional fields as verified,
+    #    and persists work_record_entry into the draft receipt so duplicate replays preserve it without double-appending.
     draft = lib.review_draft(work_id)
     ctx = lib.review_context(work_id)
     lib.save_review_draft(
@@ -1360,13 +1502,59 @@ def test_semantic_validation_unpaired_surrogates_and_mixed_provisional_review_fi
         producer='reading_room_ui',
     )
     entry = receipt['work_record_entry']
+    assert entry['entry_type'] == 'citation_verified'
     assert entry['details']['status'] == 'mixed'
     assert entry['details']['verified_fields'] == ['bibliography.publisher']
     assert entry['details']['provisional_fields'] == ['bibliography.year']
     assert 'provisional bibliography.year' in entry['summary']
+
+    count_after_apply = lib.project_work_record(enabled_proj['id'])['verification']['entry_count']
+    replay = lib.apply_review(
+        work_id,
+        ['bibliography.publisher', 'bibliography.year'],
+        revision=ctx['revision'],
+        expected_version=draft['version'] + 1,
+        request_id='req-mixed-001',
+        project_id=enabled_proj['id'],
+        producer='reading_room_ui',
+    )
+    assert replay['duplicate'] is True
+    assert replay['work_record_entry'] == entry
+    assert lib.project_work_record(enabled_proj['id'])['verification']['entry_count'] == count_after_apply
+
     html_export = lib.export_work_record(enabled_proj['id'], fmt='html')['content']
     assert 'Verified fields' in html_export
     assert 'Provisional fields' in html_export
+
+    # 4. Guided Review confirming ONLY non-citation facets (e.g. profile.subjects) records author_note, NOT citation_verified.
+    draft2 = lib.review_draft(work_id)
+    ctx2 = lib.review_context(work_id)
+    lib.save_review_draft(
+        work_id,
+        {
+            'profile.subjects': {
+                'value': ['Synthetic ethics', 'River studies'],
+                'evidence': 'Confirmed topics from table of contents.',
+                'verified': True,
+            },
+        },
+        revision=ctx2['revision'],
+        expected_version=draft2['version'],
+    )
+    facet_receipt = lib.apply_review(
+        work_id,
+        ['profile.subjects'],
+        revision=ctx2['revision'],
+        expected_version=draft2['version'] + 1,
+        request_id='req-facet-only-001',
+        project_id=enabled_proj['id'],
+        producer='reading_room_ui',
+    )
+    facet_entry = facet_receipt['work_record_entry']
+    assert facet_entry['entry_type'] == 'author_note'
+    assert facet_entry['details']['status'] == 'confirmed'
+    assert facet_entry['details']['verified_fields'] == ['profile.subjects']
+    assert lib.verify_work_record(enabled_proj['id'])['valid'] is True
 
 
 def test_corrupt_projects_store_never_breaks_citation_bibliography_metadata_or_review_views(tmp_path):

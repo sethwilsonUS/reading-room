@@ -226,7 +226,8 @@ export function ProjectActivityBar({
     };
   }, []);
 
-  // Scope runtime status and cancel any in-flight request when target, project, or navigation changes.
+  // Scope runtime status and cancel any in-flight request when target, project, mode, segment, or navigation changes.
+  const segmentId = locatorFields?.segmentId ?? '';
   useEffect(() => {
     abortRef.current?.abort();
     abortRef.current = null;
@@ -236,11 +237,21 @@ export function ProjectActivityBar({
     setStatusMessage('');
     setErrorMessage('');
     setRecordedProjectId('');
-  }, [targetId, activeProjectId, scope, location.key]);
+  }, [
+    targetId,
+    activeProjectId,
+    scope,
+    mode,
+    segmentId,
+    location.key,
+    location.pathname,
+    location.search,
+    location.hash,
+  ]);
 
   useEffect(() => {
     setNote('');
-  }, [targetId, scope]);
+  }, [targetId, scope, segmentId]);
 
   const hasProjectsError = Boolean(projectsError);
   const activeProject =
@@ -479,4 +490,80 @@ export function ProjectActivityBar({
       </div>
     </section>
   );
+}
+
+export function OptionalProjectPicker({
+  id,
+  projects,
+  projectsError = '',
+  activeProjectId,
+  onSelectProject,
+  wrapperClassName,
+}: {
+  id: string;
+  projects: DataRecord[];
+  projectsError?: string;
+  activeProjectId: string;
+  onSelectProject: (projectId: string) => void;
+  wrapperClassName?: string;
+}) {
+  const [preservedLabel, setPreservedLabel] = useState('');
+  const matched =
+    projects.find((project) => text(project.id) === activeProjectId && Boolean(activeProjectId)) ??
+    null;
+
+  useEffect(() => {
+    if (matched) {
+      setPreservedLabel(projectOptionLabel(matched));
+    } else if (!activeProjectId) {
+      setPreservedLabel('');
+    }
+  }, [matched, activeProjectId]);
+
+  const hasProjectsError = Boolean(projectsError);
+  const showSelect = projects.length > 0 || Boolean(activeProjectId) || hasProjectsError;
+  if (!showSelect) return null;
+
+  const errorId = `${id}-error`;
+  const selectedInList = Boolean(matched);
+  const content = (
+    <>
+      {showSelect && (
+        <>
+          <label htmlFor={id}>
+            Project <span className="optional">(optional — record in work record)</span>
+          </label>
+          <select
+            id={id}
+            name="project_id"
+            value={activeProjectId}
+            onChange={(event) => onSelectProject(event.target.value)}
+            aria-describedby={hasProjectsError ? errorId : undefined}
+          >
+            <option value="">No project selected</option>
+            {Boolean(activeProjectId) && !selectedInList && (
+              <option value={activeProjectId}>
+                {preservedLabel || activeProjectId}
+                {hasProjectsError
+                  ? ' (selection preserved — project choices unavailable)'
+                  : ' (previously selected)'}
+              </option>
+            )}
+            {projects.map((project) => (
+              <option key={text(project.id)} value={text(project.id)}>
+                {projectOptionLabel(project)}
+              </option>
+            ))}
+          </select>
+        </>
+      )}
+      {hasProjectsError && (
+        <p id={errorId} className="notice error" role="alert">
+          {projectsError}
+        </p>
+      )}
+    </>
+  );
+
+  return wrapperClassName ? <div className={wrapperClassName}>{content}</div> : content;
 }

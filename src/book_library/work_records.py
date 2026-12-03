@@ -670,6 +670,10 @@ def mark_source_read(
     records nothing if the target project's work record is disabled.
     """
     resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
+    if resolved_actor.kind != 'user':
+        raise ValueError(
+            'Explicit "Mark as read" records only the author\'s own reading and requires a user actor.'
+        )
     cleaned_producer = validate_producer(producer)
     cleaned_note = validate_multiline(note or '', 'Reading note', maximum=MAX_NOTE, required=False)
     cleaned_timestamp = validate_timestamp(timestamp, 'Entry timestamp') if timestamp is not None else None
@@ -827,6 +831,11 @@ def record_quotation_verification(
 ) -> dict[str, Any]:
     """Record an author's explicit quotation or citation verification for a specific target."""
     resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
+    if resolved_actor.kind != 'user':
+        raise ValueError(
+            'Quotation and citation verification records only the author\'s own verification '
+            'and requires a user actor; agents should record agent_citation via record_project_activity.'
+        )
     cleaned_producer = validate_producer(producer)
     cleaned_evidence = validate_multiline(evidence or '', 'Verification evidence', maximum=MAX_NOTE, required=False)
     cleaned_note = validate_multiline(note or '', 'Verification note', maximum=MAX_NOTE, required=False)
@@ -876,6 +885,11 @@ def record_quotation_verification(
         if not saved.get('available'):
             raise ValueError(saved.get('error') or 'Saved selection is unavailable.')
         citation = lib.cite_selection(target_id, locator=locator)
+        if citation.get('component_citations') or citation.get('metadata_scope') == 'mixed':
+            raise ValueError(
+                'This selection spans multiple separately credited source components. '
+                'Create a selection inside one source component before recording quotation verification.'
+            )
         work_id = _clip_line(saved['work_id'], 200)
         work_title = _clip_line(saved.get('work_title') or work_id, 300)
         unit_title = _clip_line(saved.get('title') or '', 300)
@@ -972,7 +986,7 @@ def record_quotation_verification(
     if cleaned_note:
         details['note'] = cleaned_note
 
-    entry_type = 'quotation_verified' if resolved_actor.kind == 'user' else 'agent_citation'
+    entry_type = 'quotation_verified'
     entry = record_project_activity(
         lib,
         project['id'],
@@ -1234,6 +1248,20 @@ def record_usage_activity(
     return record_project_activity(lib, project_id, **prepared)
 
 
+_CITATION_ANNOTATION_FIELDS: frozenset[str] = frozenset({
+    'bibliography',
+    'attribution',
+    'author',
+    'title',
+    'contributors',
+})
+
+
+def _event_field_family(event: dict[str, Any]) -> str:
+    raw_family = event.get('field') or str(event.get('review_field') or '').partition('.')[0]
+    return _clip_line(raw_family, 120)
+
+
 def prepare_annotation_activity(
     lib,
     project_id: str | None,
@@ -1265,15 +1293,9 @@ def prepare_annotation_activity(
     work_title = _clip_line(meta.get('work_title') or meta.get('title') or cleaned_target_id, 300)
     target_title = _clip_line(meta.get('title') or cleaned_target_id, 300)
 
-    is_citation_verification = status == 'confirmed' and field in (
-        'bibliography',
-        'attribution',
-        'author',
-        'title',
-        'contributors',
-    )
+    is_citation_verification = status == 'confirmed' and field in _CITATION_ANNOTATION_FIELDS
     if resolved_actor.kind == 'agent':
-        entry_type = 'agent_citation' if field in ('bibliography', 'attribution', 'author', 'contributors') else 'agent_action'
+        entry_type = 'agent_citation' if field in _CITATION_ANNOTATION_FIELDS else 'agent_action'
     elif is_citation_verification:
         entry_type = 'citation_verified'
     else:
@@ -1418,9 +1440,14 @@ def prepare_review_apply_activity(
     if evidences:
         details['evidence'] = '; '.join(evidences[:5])
 
+    has_citation_field = any(_event_field_family(e) in _CITATION_ANNOTATION_FIELDS for e in events)
+    has_verified_citation_field = any(
+        e.get('status') == 'confirmed' and _event_field_family(e) in _CITATION_ANNOTATION_FIELDS
+        for e in events
+    )
     if resolved_actor.kind == 'agent':
-        entry_type = 'agent_citation'
-    elif verified_fields:
+        entry_type = 'agent_citation' if has_citation_field else 'agent_action'
+    elif has_verified_citation_field:
         entry_type = 'citation_verified'
     else:
         entry_type = 'author_note'

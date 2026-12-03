@@ -678,4 +678,124 @@ describe('ProjectActivityBar and explicit Mark as read controls', () => {
       screen.queryByRole('button', { name: /Record passage citation verification/i }),
     ).not.toBeInTheDocument();
   });
+
+  it('hides Record quotation verification on mixed multi-component selections and explains why', () => {
+    sessionStorage.setItem('reading-room:active-project', 'project_on');
+    const mixedSelectionPage: UiPage = {
+      page: 'unit_citation',
+      title: 'Cite selected text',
+      nav: 'books',
+      data: {
+        scope: 'selection',
+        target_id: 'sel_mixed_1',
+        target_title: 'Chapter One',
+        back_url: '/units/unit_1',
+        citation: {
+          metadata_scope: 'mixed',
+          full_note: '',
+          short_note: '',
+          bibliography: '',
+          quotation: 'Opening heading and first sentence.',
+          warnings: ['The selected text crosses distinct citation scopes.'],
+          locator: { type: null, value: null, display: '', verified: false },
+          component_citations: [
+            {
+              segment_id: 'seg_1',
+              text_type: 'editorial',
+              full_note: 'Editorial Heading.',
+              short_note: 'Heading.',
+              bibliography: 'Heading.',
+              warnings: [],
+            },
+            {
+              segment_id: 'seg_2',
+              text_type: 'prose',
+              full_note: 'J. Synthetic, Synthetic Book, 42.',
+              short_note: 'Synthetic, 42.',
+              bibliography: 'Synthetic, J.',
+              warnings: [],
+            },
+          ],
+        },
+        locator: {},
+        locator_type: '',
+        locator_value: '',
+        projects: makeProjects(),
+        projects_error: '',
+        message: '',
+      },
+    } as UiPage;
+
+    renderReading(<CitationPage />, mixedSelectionPage, '/cite/selection/sel_mixed_1');
+    expect(
+      screen.getByText(/spans multiple separately credited source components/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /Record quotation verification/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('clears draft note and aborts in-flight verification when switching passage segments', async () => {
+    const signals: (AbortSignal | undefined)[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/csrf') return Response.json({ csrf_token: 'tok-seg' });
+        if (init?.method === 'POST') {
+          signals.push(init.signal ?? undefined);
+          return new Promise<Response>((_resolve, reject) => {
+            init.signal?.addEventListener('abort', () => {
+              reject(new DOMException('The operation was aborted.', 'AbortError'));
+            });
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const { ProjectActivityBar } = await import('./ProjectActivityBar');
+    function Harness() {
+      const [segmentId, setSegmentId] = useStateReact('seg_1');
+      const [activeProjectId, setActiveProjectId] = useStateReact('project_on');
+      return (
+        <>
+          <button type="button" onClick={() => setSegmentId('seg_2')}>
+            Switch segment
+          </button>
+          <ProjectActivityBar
+            mode="verify"
+            scope="passage"
+            targetId="p1"
+            targetLabel="Chapter One"
+            projects={makeProjects()}
+            activeProjectId={activeProjectId}
+            onSelectProject={setActiveProjectId}
+            locatorFields={{ segmentId }}
+          />
+        </>
+      );
+    }
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const router = createMemoryRouter([{ path: '*', element: <Harness /> }], {
+      initialEntries: ['/cite/p1?segment=seg_1'],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    const noteInput = screen.getByLabelText('Verification note (optional)');
+    fireEvent.change(noteInput, { target: { value: 'Segment 1 draft note' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Record passage citation verification' }));
+    await waitFor(() => expect(signals).toHaveLength(1));
+    expect(signals[0]?.aborted).toBe(false);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Switch segment' }));
+    await waitFor(() => expect(signals[0]?.aborted).toBe(true));
+    expect(noteInput).toHaveValue('');
+    expect(screen.getByRole('alert')).toHaveTextContent('');
+  });
 });
