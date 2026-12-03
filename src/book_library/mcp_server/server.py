@@ -442,7 +442,8 @@ def _safe_error_text(text: str) -> str:
 
 def _error_result(error: MCPToolError) -> types.CallToolResult:
     safe_message = _safe_error_text(error.message)
-    payload = MCPToolError(error.code, safe_message, fields=error.fields).to_payload()
+    safe_fields = [_safe_error_text(field) for field in error.fields] if error.fields else None
+    payload = MCPToolError(error.code, safe_message, fields=safe_fields).to_payload()
     return types.CallToolResult(
         content=[types.TextContent(type='text', text=f'Error ({error.code}): {safe_message}')],
         structured_content=payload,
@@ -882,7 +883,7 @@ def create_mcp_server(
     ) -> types.CallToolResult:
         spec = specs_by_name.get(params.name)
         if spec is None:
-            raise MCPError(code=types.INVALID_PARAMS, message=f'Unknown tool: {params.name}')
+            raise MCPError(code=types.INVALID_PARAMS, message=f'Unknown tool: {_safe_error_text(params.name)}')
         raw_arguments: Any = {} if params.arguments is None else params.arguments
         if not isinstance(raw_arguments, dict):
             return _error_result(
@@ -953,7 +954,7 @@ async def run_stdio_server_async(
     default_agent_name: str | None = None,
 ) -> None:
     """Serve the Reading Room MCP server over stdio until EOF."""
-    if lib.root.exists() and not lib.root.is_dir():
+    if (lib.root.exists() or lib.root.is_symlink()) and not lib.root.is_dir():
         raise ValueError('Library root must be a directory.')
     server = create_mcp_server(lib, default_agent_name=default_agent_name)
     async with stdio_server() as (read_stream, write_stream):
@@ -970,7 +971,7 @@ def run_stdio_server(
     default_agent_name: str | None = None,
 ) -> None:
     """Synchronous entrypoint for `library mcp` over stdio (no network listener)."""
-    if lib.root.exists() and not lib.root.is_dir():
+    if (lib.root.exists() or lib.root.is_symlink()) and not lib.root.is_dir():
         raise ValueError('Library root must be a directory.')
     if default_agent_name is not None:
         Actor.agent(default_agent_name)

@@ -451,6 +451,14 @@ def _require_str(hit: dict[str, Any], key: str) -> str:
     return _assert_utf8_encodable(value, key)
 
 
+def _require_id_str(hit: dict[str, Any], key: str, *, max_length: int = 256) -> str:
+    value = _require_str(hit, key)
+    cleaned = _reject_line_control_chars(value, key)
+    if len(cleaned) > max_length:
+        raise ValueError(f'Search hit field {key!r} exceeds maximum length ({max_length}).')
+    return cleaned
+
+
 def _optional_str(hit: dict[str, Any], key: str) -> str | None:
     if key not in hit or hit[key] is None:
         return None
@@ -536,9 +544,9 @@ def search_hit_from_service(
     text_type = _default_str(hit, 'text_type', 'unknown')
     return SearchHitOutput(
         match_kind=match_kind,
-        id=_require_str(hit, 'id'),
-        work_id=_require_str(hit, 'work_id'),
-        section_id=_require_str(hit, 'section_id'),
+        id=_require_id_str(hit, 'id'),
+        work_id=_require_id_str(hit, 'work_id'),
+        section_id=_require_id_str(hit, 'section_id'),
         title=_require_str(hit, 'title'),
         edition=_optional_str(hit, 'edition'),
         attribution=_default_str(hit, 'attribution', ''),

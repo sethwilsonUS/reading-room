@@ -1,4 +1,4 @@
-"""End-to-end tests for the local stdio Reading Room MCP server (Ticket 15, ADR 0013)."""
+"""End-to-end tests for the local stdio Reading Room MCP server (ADR 0013)."""
 from __future__ import annotations
 
 import json
@@ -1060,6 +1060,15 @@ def test_handle_negative_boundaries_and_cli_startup_errors(tmp_path, monkeypatch
     assert captured2.out == ''
     assert 'directory' in captured2.err.lower()
 
+    dangling_root = tmp_path / 'dangling-root'
+    dangling_root.symlink_to(tmp_path / 'nonexistent-target')
+    monkeypatch.setattr(sys, 'argv', ['library', '--root', str(dangling_root), 'mcp'])
+    rc3 = cli_main()
+    captured3 = capsys.readouterr()
+    assert rc3 == 1
+    assert captured3.out == ''
+    assert 'directory' in captured3.err.lower()
+
 
 def test_verifier_regressions_symlinks_corrupt_snapshots_and_eviction(tmp_path, capsys):
     """Regression coverage for same-dir snapshot symlinks, corrupt snapshot fields, work-record purity, and non-self-eviction."""
@@ -1547,6 +1556,12 @@ def test_stdio_wire_resilience_against_surrogate_client_info_and_corrupt_snapsho
             assert not opened_fb.is_error, opened_fb.content
             assert opened_fb.structured_content['actor']['name'] == 'MCP agent'
 
+            # Unknown extra argument key containing a lone surrogate returns UTF-8-safe invalid_arguments.
+            bad_key_res = await client_fallback.call_tool('list_projects', {'bad\ud800key': 1})
+            assert bad_key_res.is_error is True
+            assert bad_key_res.structured_content['error']['code'] == 'invalid_arguments'
+            json.dumps(bad_key_res.structured_content, ensure_ascii=False, allow_nan=False).encode('utf-8')
+
         return handle, cont
 
     handle, cont = anyio.run(exercise_surrogate_client_info)
@@ -1648,6 +1663,12 @@ def test_stdio_wire_resilience_against_surrogate_client_info_and_corrupt_snapsho
             sp['direct'][0]['excerpt_start'] = True
         elif label == 'segments_dict':
             sp['direct'][0]['segments'] = {}
+        elif label == 'hit_id_control_char':
+            sp['direct'][1]['id'] = 'p2\x00bad'
+        elif label == 'hit_id_oversized':
+            sp['direct'][1]['id'] = 'p' * 300
+        elif label == 'filter_null_value':
+            sp['filters'] = {'author': None}
         else:
             raise AssertionError(f'Unexpected case: {label}')
         return json.dumps(snap, ensure_ascii=True)
@@ -1664,6 +1685,9 @@ def test_stdio_wire_resilience_against_surrogate_client_info_and_corrupt_snapsho
             'title_int',
             'excerpt_start_bool',
             'segments_dict',
+            'hit_id_control_char',
+            'hit_id_oversized',
+            'filter_null_value',
         ),
         start=10,
     ):

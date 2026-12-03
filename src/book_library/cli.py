@@ -176,6 +176,10 @@ def run(args):
             from .desktop import run_app
             run_app(lib,args.port)
         case 'mcp':
+            if args.root is not None:
+                raw_root = args.root.expanduser()
+                if (raw_root.exists() or raw_root.is_symlink()) and not raw_root.is_dir():
+                    raise ValueError('Library root must be a directory.')
             from .mcp_server import run_stdio_server
             run_stdio_server(lib,default_agent_name=args.agent_name)
             return None

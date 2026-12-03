@@ -408,14 +408,12 @@ def _prune_snapshots_unlocked(
                     pass
                 continue
             raw_exp = raw.get('expires_at') if isinstance(raw, dict) else None
-            if (
+            is_expired = (
                 not isinstance(raw_exp, (int, float))
                 or isinstance(raw_exp, bool)
                 or not math.isfinite(float(raw_exp))
-            ):
-                expires_at = 0.0
-            else:
-                expires_at = float(raw_exp)
+                or float(raw_exp) <= now_ts
+            )
             raw_created = raw.get('created_at') if isinstance(raw, dict) else None
             if (
                 isinstance(raw_created, (int, float))
@@ -425,7 +423,7 @@ def _prune_snapshots_unlocked(
                 created_at = float(raw_created)
             else:
                 created_at = 0.0
-            if expires_at <= now_ts:
+            if is_expired:
                 try:
                     child.unlink()
                     unlinked = True
@@ -639,7 +637,7 @@ def _validate_snapshot_search_payload(search_payload: Any) -> tuple[list[dict[st
         raise MCPToolError('continuation_expired', corrupt_msg)
 
     filters = search_payload.get('filters', {})
-    if not isinstance(filters, dict):
+    if not isinstance(filters, dict) or not all(isinstance(v, str) for v in filters.values()):
         raise MCPToolError('continuation_expired', corrupt_msg)
     try:
         SearchFiltersInput.model_validate(filters)
