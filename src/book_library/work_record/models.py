@@ -1,0 +1,461 @@
+"""Standalone data models and strict boundary validators for project work records.
+
+This package intentionally has zero imports from ``book_library`` internals so
+non-library producers (MCP servers, writing tools, scripts) can record into the
+same tamper-evident work-record format.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import datetime as dt
+import json
+import re
+from typing import Any, Literal
+
+SCHEMA_VERSION = 1
+GENESIS_HASH = '0' * 64
+
+ACTOR_KINDS: tuple[str, ...] = ('user', 'agent')
+CATEGORIES: tuple[str, ...] = ('author_work', 'ai_assistance', 'record_event')
+ATTESTATIONS: tuple[str, ...] = ('system_recorded', 'user_attested')
+
+# Well-known entry types used across the Reading Room and downstream producers.
+# External producers may also supply custom snake_case entry types matching _ENTRY_TYPE_RE.
+ENTRY_TYPES: dict[str, str] = {
+    # Author's own work
+    'author_note': 'Author note',
+    'reading_opened': 'Reading session',
+    'read_aloud': 'Read-aloud session',
+    'selection_created': 'Selection created',
+    'quotation_verified': 'Quotation verified',
+    'draft_snapshot': 'Draft snapshot',
+    'editorial_decision': 'Editorial decision',
+    'author_action': 'Author action',
+    # AI assistance
+    'manual_ai_entry': 'Manual AI entry',
+    'agent_search': 'Agent search',
+    'agent_read': 'Agent reading',
+    'agent_selection': 'Agent selection',
+    'agent_citation': 'Agent citation draft',
+    'agent_action': 'Agent action',
+    'conversation_linked': 'Linked agent conversation',
+    'conversation_unlinked': 'Unlinked agent conversation',
+    'ai_revision': 'AI revision',
+    # Record governance events
+    'work_record_enabled': 'Project work record enabled',
+    'work_record_disabled': 'Project work record paused',
+    'redaction': 'Visible export redaction',
+    'submission_seal': 'Submission seal',
+    'record_event': 'Record event',
+}
+
+EXPECTED_ENTRY_KEYS: frozenset[str] = frozenset({
+    'schema_version',
+    'record_id',
+    'seq',
+    'entry_id',
+    'timestamp',
+    'actor',
+    'producer',
+    'category',
+    'entry_type',
+    'attestation',
+    'summary',
+    'details',
+    'prev_hash',
+    'content_hash',
+})
+
+EXPECTED_HEAD_KEYS: frozenset[str] = frozenset({
+    'schema_version',
+    'record_id',
+    'entry_count',
+    'head_seq',
+    'head_hash',
+    'updated_at',
+    'checkpoint_hash',
+})
+
+EXPECTED_PENDING_KEYS: frozenset[str] = frozenset({
+    'schema_version',
+    'record_id',
+    'expected_entry_count',
+    'expected_head_seq',
+    'expected_head_hash',
+    'entry',
+    'entry_hash',
+    'pending_hash',
+})
+
+MAX_ID = 160
+MAX_ACTOR_NAME = 160
+MAX_PRODUCER = 120
+MAX_TOOL = 200
+MAX_SUMMARY = 1_000
+MAX_DESCRIPTION = 16_000
+MAX_DETAILS_BYTES = 64_000
+MAX_DETAIL_DEPTH = 8
+MAX_DETAIL_KEY = 120
+
+_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$')
+_PRODUCER_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}$')
+_ENTRY_TYPE_RE = re.compile(r'^[a-z][a-z0-9_.-]{1,80}$')
+_HEX64_RE = re.compile(r'^[a-f0-9]{64}$')
+_ISO_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+_SLUG_RE = re.compile(r'[^a-z0-9]+')
+
+
+class WorkRecordIntegrityError(RuntimeError):
+    """Raised when a project work record fails hash-chain or checkpoint verification."""
+
+    def __init__(self, message: str, verification: VerificationResult | None = None):
+        super().__init__(message)
+        self.verification = verification
+
+
+def is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def validate_identifier(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not _ID_RE.fullmatch(value):
+        raise ValueError(f'Invalid {label} identifier.')
+    return value
+
+
+def validate_producer(value: Any) -> str:
+    if not isinstance(value, str) or not _PRODUCER_RE.fullmatch(value):
+        raise ValueError('Producer must be a non-empty identifier (letters, digits, _, ., :, -).')
+    return value
+
+
+def validate_entry_type(value: Any) -> str:
+    if not isinstance(value, str) or not _ENTRY_TYPE_RE.fullmatch(value):
+        raise ValueError('Entry type must be a lowercase identifier (for example, manual_ai_entry).')
+    return value
+
+
+def validate_category(value: Any) -> Literal['author_work', 'ai_assistance', 'record_event']:
+    if not isinstance(value, str) or value not in CATEGORIES:
+        raise ValueError(f"Category must be one of: {', '.join(CATEGORIES)}.")
+    return value  # type: ignore[return-value]
+
+
+def validate_attestation(value: Any) -> Literal['system_recorded', 'user_attested']:
+    if not isinstance(value, str) or value not in ATTESTATIONS:
+        raise ValueError(f"Attestation must be one of: {', '.join(ATTESTATIONS)}.")
+    return value  # type: ignore[return-value]
+
+
+def validate_entry_semantics(
+    *,
+    actor: Actor,
+    category: str,
+    entry_type: str,
+    attestation: str,
+) -> None:
+    """Enforce domain attribution invariants across both builders and parsers."""
+    if actor.kind == 'agent' and category == 'author_work':
+        raise ValueError("Agent-attributed entries cannot be recorded under category 'author_work'.")
+    if entry_type == 'manual_ai_entry':
+        if actor.kind != 'user':
+            raise ValueError('A Manual AI entry must be attributed to a user actor, not an agent.')
+        if category != 'ai_assistance':
+            raise ValueError("A Manual AI entry must belong to category 'ai_assistance'.")
+        if attestation != 'user_attested':
+            raise ValueError("A Manual AI entry must carry attestation 'user_attested'.")
+
+
+def validate_hex64(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not _HEX64_RE.fullmatch(value):
+        raise ValueError(f'{label} must be a 64-character lowercase hexadecimal SHA-256 digest.')
+    return value
+
+
+def _assert_utf8_encodable(value: str, label: str) -> None:
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        raise ValueError(f'{label} cannot contain unpaired Unicode surrogate characters.') from None
+
+
+def validate_line(value: Any, label: str, *, maximum: int, required: bool = False) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f'{label} must be text.')
+    _assert_utf8_encodable(value, label)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f'{label} cannot contain control characters or line breaks.')
+    cleaned = value.strip()
+    if required and not cleaned:
+        raise ValueError(f'{label} is required.')
+    if len(cleaned) > maximum:
+        raise ValueError(f'{label} must be at most {maximum:,} characters.')
+    return cleaned
+
+
+def validate_multiline(value: Any, label: str, *, maximum: int, required: bool = False) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f'{label} must be text.')
+    _assert_utf8_encodable(value, label)
+    normalized = value.replace('\r\n', '\n').replace('\r', '\n')
+    if any((ord(ch) < 32 and ch not in ('\n', '\t')) or ord(ch) == 127 for ch in normalized):
+        raise ValueError(f'{label} cannot contain control characters.')
+    cleaned = normalized.strip()
+    if required and not cleaned:
+        raise ValueError(f'{label} is required.')
+    if len(cleaned) > maximum:
+        raise ValueError(f'{label} must be at most {maximum:,} characters.')
+    return cleaned
+
+
+def validate_iso_date(value: Any, label: str = 'Date') -> str:
+    if not isinstance(value, str):
+        raise ValueError(f'{label} must be in YYYY-MM-DD format.')
+    cleaned = value.strip()
+    if not _ISO_DATE_RE.fullmatch(cleaned):
+        raise ValueError(f'{label} must be in YYYY-MM-DD format.')
+    try:
+        dt.date.fromisoformat(cleaned)
+    except ValueError:
+        raise ValueError(f'{label} must be a valid calendar date in YYYY-MM-DD format.') from None
+    return cleaned
+
+
+def validate_timestamp(value: Any, label: str = 'Timestamp') -> str:
+    if not isinstance(value, str):
+        raise ValueError(f'{label} must be an ISO-8601 timestamp string.')
+    _assert_utf8_encodable(value, label)
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f'{label} is required.')
+    try:
+        parsed = dt.datetime.fromisoformat(cleaned)
+    except ValueError:
+        raise ValueError(f'{label} must be a valid ISO-8601 timestamp.') from None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f'{label} must include an explicit timezone offset (such as UTC).')
+    return cleaned
+
+
+def _validate_json_value(value: Any, *, depth: int) -> Any:
+    if depth > MAX_DETAIL_DEPTH:
+        raise ValueError(f'Entry details exceed maximum nesting depth of {MAX_DETAIL_DEPTH}.')
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        if value != value or value in (float('inf'), float('-inf')):
+            raise ValueError('Entry details cannot contain NaN or infinite numbers.')
+        return value
+    if isinstance(value, str):
+        _assert_utf8_encodable(value, 'Entry details text')
+        normalized = value.replace('\r\n', '\n').replace('\r', '\n')
+        if any((ord(ch) < 32 and ch not in ('\n', '\t')) or ord(ch) == 127 for ch in normalized):
+            raise ValueError('Entry details text cannot contain control characters.')
+        return normalized
+    if isinstance(value, list):
+        return [_validate_json_value(item, depth=depth + 1) for item in value]
+    if isinstance(value, dict):
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str) or not key.strip() or len(key) > MAX_DETAIL_KEY:
+                raise ValueError('Entry details keys must be non-empty strings.')
+            _assert_utf8_encodable(key, 'Entry details keys')
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in key):
+                raise ValueError('Entry details keys cannot contain control characters.')
+            result[key] = _validate_json_value(item, depth=depth + 1)
+        return result
+    raise ValueError(f'Entry details contain an unsupported value type ({type(value).__name__}).')
+
+
+def validate_details(value: Any) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError('Entry details must be a JSON object.')
+    cleaned = _validate_json_value(value, depth=0)
+    encoded = json.dumps(cleaned, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode('utf-8')
+    if len(encoded) > MAX_DETAILS_BYTES:
+        raise ValueError(f'Entry details must be at most {MAX_DETAILS_BYTES:,} bytes.')
+    return cleaned
+
+
+def _slug_id(name: str, fallback: str) -> str:
+    slug = _SLUG_RE.sub('-', name.lower()).strip('-')[:80]
+    return slug or fallback
+
+
+@dataclass(frozen=True)
+class Actor:
+    """Explicit actor attribution for a project work-record entry."""
+
+    kind: Literal['user', 'agent']
+    id: str
+    name: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.kind, str) or self.kind not in ACTOR_KINDS:
+            raise ValueError("Actor kind must be 'user' or 'agent'.")
+        cleaned_id = validate_identifier(self.id, 'actor')
+        cleaned_name = validate_line(self.name, 'Actor name', maximum=MAX_ACTOR_NAME, required=True)
+        object.__setattr__(self, 'id', cleaned_id)
+        object.__setattr__(self, 'name', cleaned_name)
+
+    @classmethod
+    def user(cls, name: str = 'Author', actor_id: str = 'author') -> Actor:
+        return cls(kind='user', id=actor_id, name=name)
+
+    @classmethod
+    def agent(cls, name: str, actor_id: str | None = None) -> Actor:
+        cleaned_name = validate_line(name, 'Agent name', maximum=MAX_ACTOR_NAME, required=True)
+        resolved_id = actor_id if actor_id is not None else f'agent_{_slug_id(cleaned_name, "named")}'
+        return cls(kind='agent', id=resolved_id, name=cleaned_name)
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> Actor:
+        if isinstance(raw, cls):
+            return raw
+        if not isinstance(raw, dict):
+            raise ValueError('Actor must be an object with kind, id, and name.')
+        if set(raw.keys()) != {'kind', 'id', 'name'}:
+            raise ValueError('Actor must contain exactly kind, id, and name.')
+        return cls(kind=raw['kind'], id=raw['id'], name=raw['name'])
+
+    def to_dict(self) -> dict[str, str]:
+        return {'kind': self.kind, 'id': self.id, 'name': self.name}
+
+
+@dataclass(frozen=True)
+class WorkRecordEntry:
+    """Immutable append-only work-record entry bound into a SHA-256 hash chain."""
+
+    schema_version: int
+    record_id: str
+    seq: int
+    entry_id: str
+    timestamp: str
+    actor: Actor
+    producer: str
+    category: Literal['author_work', 'ai_assistance', 'record_event']
+    entry_type: str
+    attestation: Literal['system_recorded', 'user_attested']
+    summary: str
+    details: dict[str, Any]
+    prev_hash: str
+    content_hash: str
+
+    def __post_init__(self) -> None:
+        validate_entry_semantics(
+            actor=self.actor,
+            category=self.category,
+            entry_type=self.entry_type,
+            attestation=self.attestation,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'schema_version': self.schema_version,
+            'record_id': self.record_id,
+            'seq': self.seq,
+            'entry_id': self.entry_id,
+            'timestamp': self.timestamp,
+            'actor': self.actor.to_dict(),
+            'producer': self.producer,
+            'category': self.category,
+            'entry_type': self.entry_type,
+            'attestation': self.attestation,
+            'summary': self.summary,
+            'details': json.loads(json.dumps(self.details, ensure_ascii=False, allow_nan=False)),
+            'prev_hash': self.prev_hash,
+            'content_hash': self.content_hash,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> WorkRecordEntry:
+        if not isinstance(raw, dict):
+            raise ValueError('Work-record entry must be a JSON object.')
+        if set(raw.keys()) != EXPECTED_ENTRY_KEYS:
+            raise ValueError('Work-record entry has missing or unexpected fields.')
+        if not is_strict_int(raw['schema_version']) or raw['schema_version'] != SCHEMA_VERSION:
+            raise ValueError('Unsupported work-record schema version.')
+        if not is_strict_int(raw['seq']) or raw['seq'] < 1:
+            raise ValueError('Entry sequence number must be a positive integer.')
+        return cls(
+            schema_version=raw['schema_version'],
+            record_id=validate_identifier(raw['record_id'], 'record'),
+            seq=raw['seq'],
+            entry_id=validate_identifier(raw['entry_id'], 'entry'),
+            timestamp=validate_timestamp(raw['timestamp'], 'Entry timestamp'),
+            actor=Actor.from_dict(raw['actor']),
+            producer=validate_producer(raw['producer']),
+            category=validate_category(raw['category']),
+            entry_type=validate_entry_type(raw['entry_type']),
+            attestation=validate_attestation(raw['attestation']),
+            summary=validate_line(raw['summary'], 'Entry summary', maximum=MAX_SUMMARY, required=True),
+            details=validate_details(raw['details']),
+            prev_hash=validate_hex64(raw['prev_hash'], 'Previous hash'),
+            content_hash=validate_hex64(raw['content_hash'], 'Content hash'),
+        )
+
+
+@dataclass(frozen=True)
+class VerificationIssue:
+    """Single integrity discrepancy detected while verifying a work record."""
+
+    code: str
+    message: str
+    seq: int | None = None
+    line: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'code': self.code,
+            'message': self.message,
+            'seq': self.seq,
+            'line': self.line,
+        }
+
+
+@dataclass(frozen=True)
+class VerificationResult:
+    """Complete result of verifying a work record's hash chain and checkpoint."""
+
+    record_id: str
+    valid: bool
+    status: Literal['valid', 'empty', 'tampered']
+    entry_count: int
+    head_seq: int
+    head_hash: str
+    issues: tuple[VerificationIssue, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'record_id': self.record_id,
+            'valid': self.valid,
+            'status': self.status,
+            'entry_count': self.entry_count,
+            'head_seq': self.head_seq,
+            'head_hash': self.head_hash,
+            'issues': [issue.to_dict() for issue in self.issues],
+        }
+
+
+@dataclass(frozen=True)
+class ExportContext:
+    """Optional descriptive context provided by a producer when rendering an export."""
+
+    project_id: str
+    project_title: str = ''
+    parent_label: str = ''
+    ai_policy: str = ''
+    author_label: str = 'Author'
+    generated_at: str | None = None
+
+
+def entry_type_label(entry_type: str) -> str:
+    if entry_type in ENTRY_TYPES:
+        return ENTRY_TYPES[entry_type]
+    return entry_type.replace('_', ' ').replace('.', ' ').replace('-', ' ').strip().capitalize() or 'Entry'

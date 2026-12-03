@@ -80,7 +80,10 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
     """
     original_routes = list(app.router.routes)
     app.router.routes.clear()
-    public_resources = {"source_image", "work_cover", "export_citation", "export_verified_citation", "review_state"}
+    public_resources = {
+        "source_image", "work_cover", "export_citation", "export_verified_citation",
+        "export_work_record", "download_work_record", "review_state",
+    }
     public_pages: list[APIRoute] = []
     ui_routes: list[APIRoute] = []
     for route in original_routes:
@@ -106,7 +109,10 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
     schema_specs: dict[int, tuple[Any, str, Any, set[str], Any, type[Response], str, str, bool]] = {}
     for route in ui_routes:
         path = "/api/ui" + route.path
-        binary = route.name in {"source_image", "work_cover", "export_citation", "export_verified_citation"}
+        binary = route.name in {
+            "source_image", "work_cover", "export_citation", "export_verified_citation",
+            "export_work_record", "download_work_record",
+        }
         status_only = route.path.endswith("/state")
         response_model = None if binary or status_only else UiResponse
         response_class = Response if binary else JSONResponse

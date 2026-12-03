@@ -103,12 +103,31 @@ def register_project_routes(app, library, page, form, call, identifier):
             error=error,
         )
 
+    def parse_bool_field(value: str, label: str) -> bool:
+        cleaned = value.strip().lower()
+        if cleaned in ('true', 'on', '1', 'yes'):
+            return True
+        if cleaned in ('false', 'off', '0', 'no', ''):
+            return False
+        raise HTTPException(400, f'Choose a valid {label} value.')
+
+    def parse_optional_work_record(value: str) -> bool | None:
+        cleaned = value.strip().lower()
+        if cleaned in ('', 'default'):
+            return None
+        if cleaned in ('true', 'on', '1', 'yes'):
+            return True
+        if cleaned in ('false', 'off', '0', 'no'):
+            return False
+        raise HTTPException(400, 'Choose a valid Project work record setting.')
+
     async def render_project(request: Request, project_id: str, *, message: str = '', error: str = ''):
         try:
             project_item = await call('project', identifier(project_id))
         except ProjectNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
         usage_entries = await call('usage', limit=100, project_id=project_item['id'])
+        work_record = await call('project_work_record', project_item['id'])
         return page(
             request,
             'project.html',
@@ -116,6 +135,7 @@ def register_project_routes(app, library, page, form, call, identifier):
             nav='projects',
             project=project_item,
             usage_entries=usage_entries,
+            work_record=work_record,
             message=message,
             error=error,
         )
@@ -156,7 +176,17 @@ def register_project_routes(app, library, page, form, call, identifier):
         _, show_archived = parse_return_to(data)
         title = clean(data.get('title', ''), MAX_TITLE)
         description = clean(data.get('description', ''), MAX_DESCRIPTION)
-        created = await run_mutation('create_series', title=title, description=description)
+        work_record_enabled = (
+            parse_bool_field(data['work_record_enabled'], 'Project work record')
+            if 'work_record_enabled' in data
+            else False
+        )
+        created = await run_mutation(
+            'create_series',
+            title=title,
+            description=description,
+            work_record_enabled=work_record_enabled,
+        )
         return await render_index(
             request,
             show_archived=show_archived,
@@ -170,6 +200,11 @@ def register_project_routes(app, library, page, form, call, identifier):
         title = clean(data.get('title', ''), MAX_TITLE)
         description = clean(data.get('description', ''), MAX_DESCRIPTION)
         ai_policy = clean(data.get('ai_policy', ''), MAX_AI_POLICY)
+        work_record_enabled = (
+            parse_optional_work_record(data['work_record_enabled'])
+            if 'work_record_enabled' in data
+            else None
+        )
         parent = data.get('parent', '').strip()
         course_id: str | None = None
         series_id: str | None = None
@@ -196,6 +231,7 @@ def register_project_routes(app, library, page, form, call, identifier):
             series_id=series_id,
             description=description,
             ai_policy=ai_policy,
+            work_record_enabled=work_record_enabled,
         )
         return await render_index(
             request,
@@ -334,6 +370,8 @@ def register_project_routes(app, library, page, form, call, identifier):
             updates['title'] = clean(data.get('title', ''), MAX_TITLE)
         if 'description' in data:
             updates['description'] = clean(data.get('description', ''), MAX_DESCRIPTION)
+        if 'work_record_enabled' in data:
+            updates['work_record_enabled'] = parse_bool_field(data['work_record_enabled'], 'Project work record')
         if not updates:
             raise HTTPException(400, 'Provide at least one series detail to save.')
         updated = await run_mutation('update_series', identifier(series_id), **updates)
@@ -477,4 +515,8 @@ def register_project_routes(app, library, page, form, call, identifier):
             project_item = await call('project', identifier(project_id))
         except ProjectNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
-        return {**project_item, 'usage_entries': await call('usage', limit=100, project_id=project_item['id'])}
+        return {
+            **project_item,
+            'usage_entries': await call('usage', limit=100, project_id=project_item['id']),
+            'work_record': await call('project_work_record', project_item['id']),
+        }

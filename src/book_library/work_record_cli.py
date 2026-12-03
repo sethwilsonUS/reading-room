@@ -1,0 +1,234 @@
+"""CLI commands for Project work records (`library work-record`)."""
+from __future__ import annotations
+
+import ctypes
+import errno
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from typing import Any
+
+from .work_record import ACTOR_KINDS, Actor, CATEGORIES
+
+MAX_TEXT_FILE_BYTES = 200_000
+_DARWIN_RENAME_EXCL = 0x00000004
+_LINUX_AT_FDCWD = -100
+_LINUX_RENAME_NOREPLACE = 1
+
+
+def _atomic_rename_no_clobber(src: str, dst: Path) -> None:
+    """Atomically publish ``src`` to ``dst`` without overwriting, or raise OSError(EOPNOTSUPP)."""
+    src_b = os.fsencode(src)
+    dst_b = os.fsencode(dst)
+    if sys.platform == 'darwin':
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = getattr(libc, 'renamex_np', None)
+        if fn is None:
+            raise OSError(errno.EOPNOTSUPP, 'Atomic no-clobber rename is unavailable.')
+        fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        if fn(src_b, dst_b, _DARWIN_RENAME_EXCL) != 0:
+            err = ctypes.get_errno()
+            if err == errno.EEXIST:
+                raise FileExistsError(err, os.strerror(err), str(dst))
+            raise OSError(err, os.strerror(err))
+        return
+    if sys.platform.startswith('linux'):
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = getattr(libc, 'renameat2', None)
+        if fn is None:
+            raise OSError(errno.EOPNOTSUPP, 'Atomic no-clobber rename is unavailable.')
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        if fn(_LINUX_AT_FDCWD, src_b, _LINUX_AT_FDCWD, dst_b, _LINUX_RENAME_NOREPLACE) != 0:
+            err = ctypes.get_errno()
+            if err == errno.EEXIST:
+                raise FileExistsError(err, os.strerror(err), str(dst))
+            raise OSError(err, os.strerror(err))
+        return
+    raise OSError(errno.EOPNOTSUPP, 'Atomic no-clobber rename is unavailable on this platform.')
+
+
+def _read_text_file(path: Path, *, label: str) -> str:
+    if not path.is_file():
+        raise ValueError(f'{label} must be an existing readable file.')
+    if path.stat().st_size > MAX_TEXT_FILE_BYTES:
+        raise ValueError(f'{label} must be at most {MAX_TEXT_FILE_BYTES:,} bytes.')
+    try:
+        return path.read_text(encoding='utf-8')
+    except UnicodeDecodeError:
+        raise ValueError(f'{label} must be UTF-8 text.') from None
+
+
+def _write_export_file(path: Path, content: str) -> int:
+    resolved = path.expanduser()
+    if resolved.is_symlink() or resolved.is_dir():
+        raise ValueError('Export --output must point to a new ordinary file path, not a directory or link.')
+    if resolved.exists():
+        raise ValueError(
+            f'Export destination already exists ({resolved}). Choose a new file path instead of overwriting an existing file.'
+        )
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    raw = content.encode('utf-8')
+    fd, temp_name = tempfile.mkstemp(prefix='.' + resolved.name + '.', dir=resolved.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temp_name, resolved)
+        except FileExistsError:
+            raise ValueError(
+                f'Export destination already exists ({resolved}). Choose a new file path instead of overwriting an existing file.'
+            ) from None
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
+                raise
+            try:
+                _atomic_rename_no_clobber(temp_name, resolved)
+            except FileExistsError:
+                raise ValueError(
+                    f'Export destination already exists ({resolved}). Choose a new file path instead of overwriting an existing file.'
+                ) from None
+            except OSError as rename_exc:
+                if rename_exc.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.EINVAL, errno.ENOSYS):
+                    raise ValueError(
+                        f'Cannot atomically write export without overwriting on this filesystem ({resolved}). '
+                        'Choose a local filesystem path or omit --output to write to stdout.'
+                    ) from None
+                raise
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+    return len(raw)
+
+
+def add_parsers(subparsers):
+    wr = subparsers.add_parser(
+        'work-record',
+        help='Inspect, enable, record into, verify, or export a Project work record',
+    )
+    wr.add_argument(
+        'action',
+        choices=['show', 'enable', 'disable', 'default', 'add-manual', 'add-entry', 'verify', 'export'],
+        help='Work-record action to run',
+    )
+    wr.add_argument('project_id', help='Project ID')
+    wr.add_argument('--date', dest='event_date', default=None, help='Date of AI use in YYYY-MM-DD format (add-manual)')
+    wr.add_argument('--tool', default=None, help='AI tool or platform name (add-manual)')
+    wr.add_argument('--description', default=None, help='Description of AI assistance (add-manual)')
+    wr.add_argument('--description-file', type=Path, default=None, help='UTF-8 text file describing AI assistance (add-manual)')
+    wr.add_argument('--type', dest='entry_type', default=None, help='Entry type identifier (add-entry)')
+    wr.add_argument('--summary', default=None, help='Concise entry summary (add-entry)')
+    wr.add_argument('--category', choices=list(CATEGORIES), default=None, help='Entry section category (add-entry)')
+    wr.add_argument('--actor-kind', choices=list(ACTOR_KINDS), default='user', help='Actor attribution kind (add-entry)')
+    wr.add_argument('--actor-name', default=None, help='Actor display name; required when --actor-kind agent')
+    wr.add_argument('--actor-id', default=None, help='Optional stable actor identifier (add-entry)')
+    wr.add_argument('--producer', default='reading_room_cli', help='Producer identifier (add-entry / add-manual)')
+    wr.add_argument('--details', default=None, help='Optional JSON object of structured entry details (add-entry)')
+    wr.add_argument('--details-file', type=Path, default=None, help='Optional JSON file of structured entry details (add-entry)')
+    wr.add_argument('--format', dest='export_format', choices=['html', 'markdown', 'md'], default='html', help='Export format (export)')
+    wr.add_argument('--output', type=Path, default=None, help='Write exported HTML or Markdown to this file path (export)')
+    return wr
+
+
+def run(lib, args) -> dict[str, Any]:
+    action = args.action
+    project_id = args.project_id
+
+    if action == 'show':
+        return lib.project_work_record(project_id)
+    if action == 'enable':
+        return lib.set_project_work_record(project_id, enabled=True, producer=args.producer)
+    if action == 'disable':
+        return lib.set_project_work_record(project_id, enabled=False, producer=args.producer)
+    if action == 'default':
+        return lib.set_project_work_record(project_id, enabled=None, producer=args.producer)
+    if action == 'verify':
+        return lib.verify_work_record(project_id)
+
+    if action == 'add-manual':
+        if args.description is not None and args.description_file is not None:
+            raise ValueError('Use either --description or --description-file, not both.')
+        if args.event_date is None:
+            raise ValueError('Provide --date YYYY-MM-DD for a Manual AI entry.')
+        if args.tool is None:
+            raise ValueError('Provide --tool for a Manual AI entry.')
+        description = (
+            _read_text_file(args.description_file, label='Description file')
+            if args.description_file is not None
+            else args.description
+        )
+        if description is None:
+            raise ValueError('Provide --description or --description-file for a Manual AI entry.')
+        return lib.add_manual_ai_entry(
+            project_id,
+            event_date=args.event_date,
+            tool=args.tool,
+            description=description,
+            producer=args.producer,
+        )
+
+    if action == 'add-entry':
+        if args.details is not None and args.details_file is not None:
+            raise ValueError('Use either --details or --details-file, not both.')
+        if not args.entry_type:
+            raise ValueError('Provide --type when recording a work-record entry.')
+        if not args.summary:
+            raise ValueError('Provide --summary when recording a work-record entry.')
+        if args.actor_kind == 'agent':
+            if not args.actor_name:
+                raise ValueError('Provide --actor-name when recording an agent-attributed entry.')
+            actor = Actor.agent(args.actor_name, actor_id=args.actor_id)
+        else:
+            actor = Actor.user(
+                name=args.actor_name or 'Author',
+                actor_id=args.actor_id or 'author',
+            )
+        details: dict[str, Any] | None = None
+        if args.details_file is not None:
+            raw_details = _read_text_file(args.details_file, label='Details file')
+            try:
+                parsed_details = json.loads(raw_details)
+            except ValueError:
+                raise ValueError('Details file must contain valid JSON.') from None
+            if not isinstance(parsed_details, dict):
+                raise ValueError('Details file must contain a JSON object.')
+            details = parsed_details
+        elif args.details is not None:
+            try:
+                parsed_details = json.loads(args.details)
+            except ValueError:
+                raise ValueError('--details must be a valid JSON object.') from None
+            if not isinstance(parsed_details, dict):
+                raise ValueError('--details must be a valid JSON object.')
+            details = parsed_details
+        return lib.record_work_entry(
+            project_id,
+            actor=actor,
+            entry_type=args.entry_type,
+            summary=args.summary,
+            category=args.category,
+            details=details,
+            producer=args.producer,
+        )
+
+    if action == 'export':
+        exported = lib.export_work_record(project_id, fmt=args.export_format)
+        if args.output is not None:
+            written_bytes = _write_export_file(args.output, exported['content'])
+            return {
+                'project_id': exported['project_id'],
+                'project_title': exported['project_title'],
+                'format': exported['format'],
+                'filename': exported['filename'],
+                'output_path': str(args.output),
+                'bytes_written': written_bytes,
+                'verification': exported['verification'],
+            }
+        return exported
+
+    raise ValueError('Unknown work-record action.')

@@ -4,6 +4,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   ApiError,
   apiAction,
+  apiDownload,
   pageKey,
   usePage,
   type Fields,
@@ -11,6 +12,7 @@ import {
   type UiPage,
 } from '../api';
 import { DefinitionList, humanize, number, object, records, text } from './AdminShared';
+import { WorkRecordSection } from './WorkRecordSection';
 
 function LiveRegions({ status, error }: { status: string; error: string }) {
   return (
@@ -60,11 +62,13 @@ function useProjectsPage() {
   const query = usePage(address);
 
   const mountedRef = useRef(false);
-  const locationKeyRef = useRef(location.key);
-  locationKeyRef.current = location.key;
+  const navIdentity = `${address}${location.hash}\u0000${location.key}`;
+  const navIdentityRef = useRef(navIdentity);
+  navIdentityRef.current = navIdentity;
   const requestIdRef = useRef(0);
   const busyRef = useRef(false);
   const frameRef = useRef<number | null>(null);
+  const downloadAbortRef = useRef<AbortController | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
@@ -74,6 +78,8 @@ function useProjectsPage() {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      downloadAbortRef.current?.abort();
+      downloadAbortRef.current = null;
       if (frameRef.current !== null) {
         cancelAnimationFrame(frameRef.current);
         frameRef.current = null;
@@ -82,9 +88,11 @@ function useProjectsPage() {
   }, []);
 
   useEffect(() => {
+    downloadAbortRef.current?.abort();
+    downloadAbortRef.current = null;
     setStatusMessage('');
     setErrorMessage('');
-  }, [address]);
+  }, [navIdentity]);
 
   const mutation = useMutation({
     mutationFn: ({ path, fields }: { path: string; fields: Fields }) => apiAction(path, fields),
@@ -111,9 +119,9 @@ function useProjectsPage() {
     }
 
     const reqId = ++requestIdRef.current;
-    const originKey = locationKeyRef.current;
+    const originNav = navIdentityRef.current;
     const stillCurrent = () =>
-      mountedRef.current && locationKeyRef.current === originKey && requestIdRef.current === reqId;
+      mountedRef.current && navIdentityRef.current === originNav && requestIdRef.current === reqId;
 
     try {
       const response = await mutation.mutateAsync({ path, fields });
@@ -124,8 +132,11 @@ function useProjectsPage() {
         return undefined;
       }
       client.setQueryData(pageKey(address), response);
-      const nextMessage = text(object(response.data).message);
+      const responseData = object(response.data);
+      const nextMessage = text(responseData.message);
+      const nextError = text(responseData.error);
       setStatusMessage(nextMessage);
+      if (nextError) setErrorMessage(nextError);
       options?.onSuccess?.(response);
       if (options?.focusFallback) {
         const pickFocus = options.focusFallback;
@@ -161,6 +172,55 @@ function useProjectsPage() {
     }
   }
 
+  async function runDownload(
+    path: string,
+    fields: Fields,
+    successMessage: string,
+  ): Promise<boolean> {
+    if (busyRef.current) return false;
+    busyRef.current = true;
+    setBusy(true);
+    setStatusMessage('');
+    setErrorMessage('');
+    if (frameRef.current !== null) {
+      cancelAnimationFrame(frameRef.current);
+      frameRef.current = null;
+    }
+    const reqId = ++requestIdRef.current;
+    const originNav = navIdentityRef.current;
+    const controller = new AbortController();
+    downloadAbortRef.current = controller;
+    const stillCurrent = () =>
+      mountedRef.current && navIdentityRef.current === originNav && requestIdRef.current === reqId;
+    try {
+      await apiDownload(path, fields, controller.signal, stillCurrent);
+      if (!stillCurrent()) return false;
+      setStatusMessage(successMessage);
+      return true;
+    } catch (caught) {
+      if (
+        controller.signal.aborted ||
+        (caught instanceof DOMException && caught.name === 'AbortError') ||
+        (caught instanceof Error && caught.name === 'AbortError')
+      ) {
+        return false;
+      }
+      if (!stillCurrent()) return false;
+      setErrorMessage(
+        caught instanceof Error ? caught.message : 'The export could not finish. Please try again.',
+      );
+      return false;
+    } finally {
+      if (downloadAbortRef.current === controller) {
+        downloadAbortRef.current = null;
+      }
+      if (requestIdRef.current === reqId) {
+        busyRef.current = false;
+        if (mountedRef.current) setBusy(false);
+      }
+    }
+  }
+
   return {
     query,
     page: query.data,
@@ -169,6 +229,7 @@ function useProjectsPage() {
     statusMessage,
     errorMessage: errorMessage || query.error?.message || '',
     runAction,
+    runDownload,
     address,
   };
 }
@@ -313,11 +374,13 @@ export function ProjectsIndexPage() {
 
   const [seriesTitle, setSeriesTitle] = useState('');
   const [seriesDescription, setSeriesDescription] = useState('');
+  const [seriesWorkRecord, setSeriesWorkRecord] = useState(false);
 
   const [projectTitle, setProjectTitle] = useState('');
   const [projectParent, setProjectParent] = useState('standalone');
   const [projectDescription, setProjectDescription] = useState('');
   const [projectPolicy, setProjectPolicy] = useState('');
+  const [projectWorkRecord, setProjectWorkRecord] = useState('default');
 
   const coursesHeadingRef = useRef<HTMLHeadingElement>(null);
   const seriesHeadingRef = useRef<HTMLHeadingElement>(null);
@@ -566,12 +629,14 @@ export function ProjectsIndexPage() {
                 {
                   title: seriesTitle,
                   description: seriesDescription,
+                  work_record_enabled: String(seriesWorkRecord),
                   show_archived: String(showArchived),
                 },
                 {
                   onSuccess: () => {
                     setSeriesTitle('');
                     setSeriesDescription('');
+                    setSeriesWorkRecord(false);
                     setShowNewSeries(false);
                   },
                   focusFallback: () => seriesHeadingRef.current,
@@ -600,6 +665,16 @@ export function ProjectsIndexPage() {
               value={seriesDescription}
               onChange={(event) => setSeriesDescription(event.target.value)}
             />
+            <label className="checkbox-label" htmlFor="new-series-work-record">
+              <input
+                id="new-series-work-record"
+                type="checkbox"
+                name="work_record_enabled"
+                checked={seriesWorkRecord}
+                onChange={(event) => setSeriesWorkRecord(event.target.checked)}
+              />
+              Enable Project work record by default for projects in this Series
+            </label>
             <div className="form-actions">
               <button type="submit" aria-disabled={s.busy}>
                 {s.busy ? 'Creating…' : 'Create series'}
@@ -626,7 +701,10 @@ export function ProjectsIndexPage() {
                     </div>
                     {Boolean(text(item.description)) && <p>{text(item.description)}</p>}
                     <p className="project-card-meta">
-                      {projectCount} active {projectCount === 1 ? 'project' : 'projects'}
+                      {projectCount} active {projectCount === 1 ? 'project' : 'projects'} ·{' '}
+                      {item.work_record_enabled === true
+                        ? 'Work record on by default'
+                        : 'Work record off by default'}
                     </p>
                     <div className="project-card-actions">
                       <InlineRename
@@ -700,6 +778,7 @@ export function ProjectsIndexPage() {
                   parent: effectiveProjectParent,
                   description: projectDescription,
                   ai_policy: projectPolicy,
+                  work_record_enabled: projectWorkRecord,
                   show_archived: String(showArchived),
                 },
                 {
@@ -708,6 +787,7 @@ export function ProjectsIndexPage() {
                     setProjectParent('standalone');
                     setProjectDescription('');
                     setProjectPolicy('');
+                    setProjectWorkRecord('default');
                     setShowNewProject(false);
                   },
                   focusFallback: () => projectsHeadingRef.current,
@@ -780,6 +860,19 @@ export function ProjectsIndexPage() {
               value={projectPolicy}
               onChange={(event) => setProjectPolicy(event.target.value)}
             />
+            <label htmlFor="new-project-work-record">Project work record</label>
+            <select
+              id="new-project-work-record"
+              name="work_record_enabled"
+              value={projectWorkRecord}
+              onChange={(event) => setProjectWorkRecord(event.target.value)}
+            >
+              <option value="default">
+                Follow default (on for Course projects, or Series setting)
+              </option>
+              <option value="true">Enable Project work record</option>
+              <option value="false">Keep off for now</option>
+            </select>
             <div className="form-actions">
               <button type="submit" aria-disabled={s.busy}>
                 {s.busy ? 'Creating…' : 'Create project'}
@@ -805,7 +898,8 @@ export function ProjectsIndexPage() {
                     </div>
                     <p className="project-card-meta">
                       {parentLabel(project)}
-                      {project.parent_archived === true ? ' (parent archived)' : ''}
+                      {project.parent_archived === true ? ' (parent archived)' : ''} ·{' '}
+                      {project.work_record_enabled === true ? 'Work record on' : 'Work record off'}
                     </p>
                     {Boolean(text(project.description)) && <p>{text(project.description)}</p>}
                     <div className="project-card-actions">
@@ -1412,13 +1506,15 @@ function SeriesDetailContent({
   const archived = series.archived === true;
   const [title, setTitle] = useState(text(series.title));
   const [description, setDescription] = useState(text(series.description));
+  const [workRecordEnabled, setWorkRecordEnabled] = useState(series.work_record_enabled === true);
   const [newProjectTitle, setNewProjectTitle] = useState('');
   const [newProjectDescription, setNewProjectDescription] = useState('');
 
   useEffect(() => {
     setTitle(text(series.title));
     setDescription(text(series.description));
-  }, [seriesId, series.title, series.description]);
+    setWorkRecordEnabled(series.work_record_enabled === true);
+  }, [seriesId, series.title, series.description, series.work_record_enabled]);
 
   return (
     <div className="projects-page">
@@ -1443,6 +1539,7 @@ function SeriesDetailContent({
             void s.runAction(`/series/${encodeURIComponent(seriesId)}/update`, {
               title,
               description,
+              work_record_enabled: String(workRecordEnabled),
               return_to: 'detail',
             });
           }}
@@ -1467,6 +1564,20 @@ function SeriesDetailContent({
             value={description}
             onChange={(event) => setDescription(event.target.value)}
           />
+          <label className="checkbox-label" htmlFor="series-detail-work-record">
+            <input
+              id="series-detail-work-record"
+              type="checkbox"
+              name="work_record_enabled"
+              checked={workRecordEnabled}
+              onChange={(event) => setWorkRecordEnabled(event.target.checked)}
+            />
+            Enable Project work record by default for projects in this Series
+          </label>
+          <p className="hint">
+            Projects in this Series without a per-project override inherit this setting. Turning it
+            off never deletes existing work records.
+          </p>
           <div className="form-actions">
             <button type="submit" aria-disabled={s.busy}>
               {s.busy ? 'Saving…' : 'Save series details'}
@@ -1583,10 +1694,12 @@ export function SeriesDetailPage() {
 function ProjectDetailContent({
   project,
   usageEntries,
+  workRecord,
   s,
 }: {
   project: JsonObject;
   usageEntries: JsonObject[];
+  workRecord: JsonObject;
   s: ReturnType<typeof useProjectsPage>;
 }) {
   const projectId = text(project.id);
@@ -1728,6 +1841,14 @@ function ProjectDetailContent({
         </form>
       </section>
 
+      <WorkRecordSection
+        project={project}
+        workRecord={workRecord}
+        busy={s.busy}
+        runAction={s.runAction}
+        runDownload={s.runDownload}
+      />
+
       <section className="projects-section" aria-labelledby="project-history-heading">
         <h2 id="project-history-heading">Research history</h2>
         {usageEntries.length > 0 ? (
@@ -1794,6 +1915,7 @@ export function ProjectDetailPage() {
       key={text(project.id)}
       project={project}
       usageEntries={records(s.data.usage_entries)}
+      workRecord={object(s.data.work_record)}
       s={s}
     />
   );

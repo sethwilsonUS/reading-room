@@ -407,6 +407,9 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 0.2rem 1.6rem;
   }
+  .form-grid > * {
+    min-width: 0;
+  }
   .filter-details {
     margin-top: 1rem;
   }
@@ -2183,7 +2186,7 @@
     .book-list,
     .three-columns,
     .status-counts {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
     }
     .three-columns {
       gap: 1rem;
@@ -3127,6 +3130,97 @@
     font-size: 0.8rem;
     font-weight: 600;
   }
+  .status-badge-error {
+    border-color: var(--binding);
+    color: var(--ink);
+  }
+  .work-record-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem 0.65rem;
+    align-items: center;
+  }
+  .work-record-panel {
+    margin: 1rem 0 1.5rem;
+    padding: 1rem 1.25rem;
+    border: 1px solid var(--line);
+    background: var(--paper-light);
+  }
+  .work-record-summary,
+  .work-record-entry-meta {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+    gap: 0.65rem 1.25rem;
+    margin: 0.75rem 0 1rem;
+  }
+  .work-record-summary > div,
+  .work-record-entry-meta > div {
+    min-width: 0;
+  }
+  .work-record-summary dt,
+  .work-record-entry-meta dt {
+    font-weight: 600;
+    font-size: 0.88rem;
+    color: var(--muted);
+  }
+  .work-record-summary dd,
+  .work-record-entry-meta dd {
+    margin: 0.15rem 0 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .work-record-hash {
+    font-size: 0.82rem;
+    word-break: break-all;
+  }
+  .work-record-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.65rem 1rem;
+    margin: 1rem 0;
+  }
+  .work-record-export-form {
+    margin-top: 1rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--line);
+  }
+  .projects-page button {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+  .work-record-export-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.65rem 1rem;
+    margin-top: 0.35rem;
+  }
+  .work-record-export-row select {
+    flex: 1 1 14rem;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .work-record-manual-form input[type='date'] {
+    min-width: 0;
+    max-width: 100%;
+    width: 100%;
+  }
+  @media (max-width: 600px) {
+    .projects-create-panel,
+    .projects-subform,
+    .project-card,
+    .reading-entry,
+    .work-record-panel {
+      padding: 0.75rem 0.65rem;
+    }
+  }
+  .work-record-entry .project-card-header h4 {
+    font-size: 1.15rem;
+    margin: 0;
+  }
+  .work-record-tamper-alert h3 {
+    margin-top: 0;
+  }
   .policy-text {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
@@ -3141,9 +3235,18 @@
     :root[data-theme='high-contrast'] .projects-create-panel,
     :root[data-theme='high-contrast'] .projects-subform,
     :root[data-theme='high-contrast'] .project-card,
-    :root[data-theme='high-contrast'] .reading-entry {
+    :root[data-theme='high-contrast'] .reading-entry,
+    :root[data-theme='high-contrast'] .work-record-panel,
+    :root[data-theme='high-contrast'] .work-record-entry {
       border: 2px solid var(--control-border);
       box-shadow: none;
+    }
+  }
+  @media (forced-colors: active) {
+    .status-badge,
+    .work-record-panel,
+    .work-record-entry {
+      border: 1px solid CanvasText;
     }
   }
   @media print {
@@ -3154,11 +3257,24 @@
     .projects-subform,
     .project-card-actions,
     .inline-edit-form,
+    .work-record-actions,
+    .work-record-export-form,
+    .work-record-manual-form,
     .live-regions {
       display: none !important;
     }
+    .work-record-summary,
+    .work-record-entry-meta {
+      display: block;
+    }
+    .work-record-summary > div + div,
+    .work-record-entry-meta > div + div {
+      margin-top: 0.4rem;
+    }
     .project-card,
-    .reading-entry {
+    .reading-entry,
+    .work-record-panel,
+    .work-record-entry {
       background: white;
       border: 1px solid #999;
       break-inside: avoid;

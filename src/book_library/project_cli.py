@@ -87,6 +87,9 @@ def add_parsers(subparsers):
     series.add_argument('id', nargs='?', help='Series ID')
     series.add_argument('--title', default=None, help='Series title')
     series.add_argument('--description', default=None, help='Optional series description')
+    series_wr = series.add_mutually_exclusive_group()
+    series_wr.add_argument('--work-record', dest='work_record', action='store_true', default=None, help='Enable Project work records by default for projects in this Series')
+    series_wr.add_argument('--no-work-record', dest='work_record', action='store_false', help='Keep Project work records off by default for projects in this Series')
     series.add_argument('--include-archived', action='store_true', help='Include archived series when listing')
 
     project = subparsers.add_parser(
@@ -106,6 +109,10 @@ def add_parsers(subparsers):
     parent.add_argument('--course', dest='course_id', default=None, help='Parent Course ID')
     parent.add_argument('--series', dest='series_id', default=None, help='Parent Series ID')
     parent.add_argument('--standalone', action='store_true', help='Standalone project (filter for list; detach parent for update)')
+    project_wr = project.add_mutually_exclusive_group()
+    project_wr.add_argument('--work-record', dest='work_record_mode', action='store_const', const='on', default=None, help='Enable Project work record for this Project')
+    project_wr.add_argument('--no-work-record', dest='work_record_mode', action='store_const', const='off', help='Disable Project work record for this Project')
+    project_wr.add_argument('--work-record-default', dest='work_record_mode', action='store_const', const='default', help='Follow parent default for Project work record (update only)')
     project.add_argument('--ai-policy', default=None, help='Optional Project AI policy note')
     project.add_argument('--ai-policy-file', type=Path, default=None, help='UTF-8 text file with Project AI policy note')
     project.add_argument('--include-archived', action='store_true', help='Include archived projects when listing')
@@ -183,7 +190,11 @@ def _run_series(lib, args):
     if action == 'create':
         if args.title is None:
             raise ValueError('Provide --title when creating a series.')
-        return lib.create_series(title=args.title, description=args.description or '')
+        return lib.create_series(
+            title=args.title,
+            description=args.description or '',
+            work_record_enabled=bool(args.work_record) if args.work_record is not None else False,
+        )
     series_id = _require_id(args.id, 'series')
     if action == 'show':
         series = lib.series(series_id)
@@ -198,8 +209,10 @@ def _run_series(lib, args):
             updates['title'] = args.title
         if args.description is not None:
             updates['description'] = args.description
+        if args.work_record is not None:
+            updates['work_record_enabled'] = args.work_record
         if not updates:
-            raise ValueError('Provide at least one field to update (--title or --description).')
+            raise ValueError('Provide at least one field to update (--title, --description, --work-record, or --no-work-record).')
         return lib.update_series(series_id, **updates)
     if action == 'archive':
         return lib.archive_series(series_id)
@@ -221,17 +234,27 @@ def _run_project(lib, args):
         if args.title is None:
             raise ValueError('Provide --title when creating a project.')
         policy = _resolve_ai_policy(args, required_absent_default='')
+        work_record_opt: bool | None = None
+        if args.work_record_mode == 'on':
+            work_record_opt = True
+        elif args.work_record_mode == 'off':
+            work_record_opt = False
         return lib.create_project(
             title=args.title,
             course_id=args.course_id,
             series_id=args.series_id,
             description=args.description or '',
             ai_policy=policy,
+            work_record_enabled=work_record_opt,
         )
     project_id = _require_id(args.id, 'project')
     if action == 'show':
         project = lib.project(project_id)
-        return {**project, 'usage_entries': lib.usage(limit=50, project_id=project_id)}
+        return {
+            **project,
+            'usage_entries': lib.usage(limit=50, project_id=project_id),
+            'work_record': lib.project_work_record(project_id),
+        }
     if action == 'rename':
         if args.title is None:
             raise ValueError('Provide --title when renaming a project.')
@@ -252,8 +275,12 @@ def _run_project(lib, args):
         elif args.standalone:
             updates['course_id'] = None
             updates['series_id'] = None
+        if args.work_record_mode is not None:
+            desired: bool | None = True if args.work_record_mode == 'on' else (False if args.work_record_mode == 'off' else None)
+            updates['work_record_enabled'] = desired
+            updates['producer'] = 'reading_room_cli'
         if not updates:
-            raise ValueError('Provide at least one field to update (--title, --description, --course, --series, --standalone, --ai-policy, or --ai-policy-file).')
+            raise ValueError('Provide at least one field to update (--title, --description, --course, --series, --standalone, --ai-policy, --ai-policy-file, --work-record, --no-work-record, or --work-record-default).')
         return lib.update_project(project_id, **updates)
     if action == 'archive':
         return lib.archive_project(project_id)

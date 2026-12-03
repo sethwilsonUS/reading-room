@@ -621,5 +621,7 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
     register_intake_routes(app, library, page, form, call, _identifier)
     from .project_web import register_project_routes
     register_project_routes(app, library, page, form, call, _identifier)
+    from .work_record_web import register_work_record_routes
+    register_work_record_routes(app, library, page, form, call, _identifier)
     install_ui_routes(app, frontend_dir or HERE / "frontend_dist")
     return app

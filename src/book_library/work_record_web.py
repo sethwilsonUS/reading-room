@@ -1,0 +1,229 @@
+"""Local-only web and JSON routes for Project work records."""
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import HTTPException, Query, Request
+from fastapi.responses import Response
+
+from .projects import ProjectNotFoundError
+from .work_record import MAX_DESCRIPTION, MAX_TOOL, WorkRecordIntegrityError
+
+
+def register_work_record_routes(app, library, page, form, call, identifier):
+    def clean(value: str, maximum: int = 4000) -> str:
+        if len(value) > maximum:
+            raise HTTPException(400, f'Please keep this field to {maximum:,} characters or fewer.')
+        return value.strip()
+
+    async def render_project_view(
+        request: Request,
+        project_id: str,
+        *,
+        message: str = '',
+        error: str = '',
+        status_code: int = 200,
+    ):
+        try:
+            project_item = await call('project', identifier(project_id))
+        except ProjectNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        usage_entries = await call('usage', limit=100, project_id=project_item['id'])
+        work_record = await call('project_work_record', project_item['id'])
+        return page(
+            request,
+            'project.html',
+            status_code=status_code,
+            title=project_item['title'],
+            nav='projects',
+            project=project_item,
+            usage_entries=usage_entries,
+            work_record=work_record,
+            message=message,
+            error=error,
+        )
+
+    async def run_mutation(method: str, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return await call(method, *args, **kwargs)
+        except ProjectNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except WorkRecordIntegrityError as exc:
+            raise HTTPException(409, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    async def build_export_response(project_id: str, fmt: str) -> Response:
+        exported = await run_mutation('export_work_record', identifier(project_id), fmt=fmt)
+        return Response(
+            exported['content'],
+            media_type=exported['media_type'],
+            headers={'Content-Disposition': f'attachment; filename="{exported["filename"]}"'},
+        )
+
+    async def render_after_saved(
+        request: Request,
+        project_id: str,
+        *,
+        message: str,
+        fallback_project: dict[str, Any] | None = None,
+        fallback_work_record: dict[str, Any] | None = None,
+        saved_entry: dict[str, Any] | None = None,
+    ):
+        """Return HTTP 200 confirmation after a durable write even if post-save refresh fails."""
+        cleaned_id = identifier(project_id)
+        refresh_errors: list[str] = []
+
+        if fallback_project is not None:
+            project_item = fallback_project
+        else:
+            try:
+                project_item = await call('project', cleaned_id)
+            except Exception:
+                project_item = {'id': cleaned_id, 'title': cleaned_id, 'work_record_enabled': True, 'archived': False}
+                refresh_errors.append('project details')
+
+        if fallback_work_record is not None:
+            work_record = fallback_work_record
+        else:
+            try:
+                work_record = await call('project_work_record', cleaned_id)
+            except Exception:
+                work_record = {
+                    'project_id': cleaned_id,
+                    'enabled': bool(project_item.get('work_record_enabled', True)),
+                    'verification': {'valid': None, 'status': 'unavailable', 'issues': []},
+                    'entries': [saved_entry] if saved_entry is not None else [],
+                }
+                refresh_errors.append('work record entries')
+
+        try:
+            usage_entries = await call('usage', limit=100, project_id=cleaned_id)
+        except Exception:
+            usage_entries = []
+            refresh_errors.append('research history')
+
+        refresh_warning = ''
+        if refresh_errors:
+            refresh_warning = (
+                'Your change was saved, but the page could not refresh '
+                + ', '.join(refresh_errors)
+                + '. Reload the page before submitting again.'
+            )
+
+        return page(
+            request,
+            'project.html',
+            status_code=200,
+            title=str(project_item.get('title') or cleaned_id),
+            nav='projects',
+            project=project_item,
+            usage_entries=usage_entries,
+            work_record=work_record,
+            message=message,
+            error=refresh_warning,
+        )
+
+    @app.post('/projects/{project_id}/work-record/toggle')
+    async def toggle_work_record(request: Request, project_id: str):
+        data = await form(request)
+        raw = data.get('enabled', '').strip().lower()
+        desired: bool | None
+        if raw in ('true', 'on', '1'):
+            desired = True
+        elif raw in ('false', 'off', '0'):
+            desired = False
+        elif raw == 'default':
+            desired = None
+        else:
+            raise HTTPException(400, 'Choose whether to enable, pause, or reset the Project work record.')
+        result = await run_mutation(
+            'set_project_work_record',
+            identifier(project_id),
+            enabled=desired,
+            producer='reading_room_ui',
+        )
+        project_item = result['project']
+        if desired is None:
+            state_word = 'on' if project_item['work_record_enabled'] else 'off'
+            message = f"Reset Project work record for “{project_item['title']}” to its default ({state_word})."
+        elif project_item['work_record_enabled']:
+            message = f"Enabled Project work record for “{project_item['title']}”."
+        else:
+            message = f"Paused Project work record for “{project_item['title']}”. Existing entries remain intact."
+        return await render_after_saved(
+            request,
+            project_item['id'],
+            message=message,
+            fallback_project=project_item,
+            fallback_work_record=result.get('work_record'),
+        )
+
+    @app.post('/projects/{project_id}/work-record/manual-ai')
+    async def add_manual_ai_entry(request: Request, project_id: str):
+        data = await form(request)
+        event_date = clean(data.get('event_date', ''), 20)
+        tool = clean(data.get('tool', ''), MAX_TOOL)
+        description = clean(data.get('description', ''), MAX_DESCRIPTION)
+        entry = await run_mutation(
+            'add_manual_ai_entry',
+            identifier(project_id),
+            event_date=event_date,
+            tool=tool,
+            description=description,
+            producer='reading_room_ui',
+        )
+        recorded_tool = entry.get('details', {}).get('tool', tool)
+        return await render_after_saved(
+            request,
+            identifier(project_id),
+            message=f'Added Manual AI entry (attested by author) for {recorded_tool}.',
+            saved_entry=entry,
+        )
+
+    @app.post('/projects/{project_id}/work-record/verify')
+    async def verify_work_record(request: Request, project_id: str):
+        await form(request)
+        verification = await run_mutation('verify_work_record', identifier(project_id))
+        if verification['valid']:
+            count = verification['entry_count']
+            if count == 0:
+                msg = 'Project work record verified intact (no entries recorded yet).'
+            else:
+                unit = 'entry' if count == 1 else 'entries'
+                msg = f"Project work record verified intact ({count} {unit}, head {verification['head_hash'][:12]}…)."
+            return await render_project_view(request, identifier(project_id), message=msg)
+        first_issue = (
+            verification['issues'][0]['message']
+            if verification.get('issues')
+            else 'Hash-chain verification failed.'
+        )
+        return await render_project_view(
+            request,
+            identifier(project_id),
+            error=f'Project work record verification failed: {first_issue}',
+            status_code=409,
+        )
+
+    @app.get('/projects/{project_id}/work-record/export')
+    async def export_work_record(project_id: str, format: str = Query('html', max_length=20)):
+        return await build_export_response(project_id, format)
+
+    @app.post('/projects/{project_id}/work-record/export')
+    async def download_work_record(request: Request, project_id: str):
+        data = await form(request)
+        return await build_export_response(project_id, data.get('format', 'html'))
+
+    @app.get('/api/projects/{project_id}/work-record')
+    async def api_project_work_record(project_id: str) -> Any:
+        try:
+            return await call('project_work_record', identifier(project_id))
+        except ProjectNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+
+    @app.get('/api/projects/{project_id}/work-record/verify')
+    async def api_verify_work_record(project_id: str) -> Any:
+        try:
+            return await call('verify_work_record', identifier(project_id))
+        except ProjectNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None

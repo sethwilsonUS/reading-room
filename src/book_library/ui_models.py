@@ -300,6 +300,7 @@ class SeriesData(Record):
 class ProjectData(Record):
     project: dict[str, JsonValue]
     usage_entries: list[dict[str, JsonValue]] = Field(default_factory=list)
+    work_record: dict[str, JsonValue] = Field(default_factory=dict)
     message: str = ""
     error: str = ""
 

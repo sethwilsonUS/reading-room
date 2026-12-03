@@ -124,6 +124,26 @@ Use **Courses & projects** in the interface (or `library course`, `library serie
 
 All Course, Series, and Project records stay in your library's private `.library` state and are included in backups. Archiving hides an item from active lists without deleting its projects or research history.
 
+## Keep a Project work record
+
+A **Project work record** is a private, append-only, SHA-256 hash-chained log stored under `.library/work-records/`. It attributes every entry to its actor (the author or a named agent), puts a process summary of the author's own work before AI assistance in exports, and is never deleted automatically.
+
+- **Course projects** enable the Project work record by default.
+- **Standalone Projects** and **Series** start with recording off and can enable it at any time (enabling it on a Series turns it on by default for projects in that Series).
+- A **Manual AI entry** records AI use on a platform that left no importable trace (date, tool, and description). It is explicitly labelled as attested by the author, not verified by the library.
+- Pausing a Project work record stops new recording while keeping all existing entries intact, verifiable, and exportable.
+
+```sh
+./bin/library work-record show PROJECT_ID --json
+./bin/library work-record enable PROJECT_ID --json
+./bin/library work-record add-manual PROJECT_ID --date 2026-12-01 --tool 'Web assistant' --description 'Checked outline flow.' --json
+./bin/library work-record verify PROJECT_ID --json
+./bin/library work-record export PROJECT_ID --format html --output work-record.html --json
+./bin/library work-record export PROJECT_ID --format markdown --output work-record.md --json
+```
+
+You can manage the same controls—toggling recording, adding Manual AI entries, verifying the hash chain, and exporting HTML or Markdown timelines—from any Project page under **Courses & projects**. Work records remain in private `.library` state, survive rebuilds and storage compaction, and are included when you back up your books directory and `.library`.
+
 ## Record research use deliberately
 
 Reading or highlighting a passage does not record that you taught, quoted, or published it. Use the app's record-use action when meaningful use occurs. The states `inspected`, `offered`, `recommended`, `selected`, and `used` have different meanings.
