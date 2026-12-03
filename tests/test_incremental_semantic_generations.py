@@ -1889,3 +1889,78 @@ def test_search_rejects_mismatched_shard_id_and_work_id_metadata_before_charging
     calls.clear()
     assert sem.search(lib, 'uncached query on empty generation') == []
     assert calls == []
+
+
+def test_forged_current_pointer_initial_flag_rejected_when_committed_manifest_is_intake(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    first = docx(root / 'First' / 'First.docx', [('Heading1', 'One'), 'First synthetic copper chronicle.'])
+    docx(root / 'Second' / 'Second.docx', [('Heading1', 'Two'), 'Second synthetic amber ledger.'])
+    lib = Library(root)
+    _enable_openai(lib)
+    _install_fake_openai(monkeypatch, lib.state)
+
+    # Publish an intake-only generation (committed generation.json has initial_build_completed=False).
+    lib.intake(first.parent)
+    for _ in range(30):
+        if not intake.run_next(lib):
+            break
+    gen_intake = sem._current(lib)
+    assert gen_intake['source_scope'] == 'intake'
+    assert gen_intake['initial_build_completed'] is False
+    assert not read_json(lib.state / 'config.json')['semantic'].get('openai_initial_complete')
+
+    # Forge initial_build_completed=True ONLY in current.json (committed generation.json stays honest).
+    sem_root = sem._root(lib)
+    forged_pointer = {**gen_intake, 'initial_build_completed': True}
+    atomic_json(sem_root / 'current.json', forged_pointer)
+
+    assert sem._generation_manifest_committed(sem_root, forged_pointer, require_openai_initial_complete=True) is False
+    # _build_settings must NOT trust the forged pointer flag!
+    lib.sync(semantic=False)
+    built = sem.build_index(lib)
+    assert built['budget_scope'] == 'initial'
+
+    # Also verify rollback ignores a forged pointer flag on the outgoing generation.
+    cfg = read_json(lib.state / 'config.json')
+    cfg['semantic'].pop('openai_initial_complete', None)
+    atomic_json(lib.state / 'config.json', cfg)
+    atomic_json(sem_root / 'current.json', forged_pointer)
+    # Build a clean second intake generation to have a valid rollback target, then roll back from forged pointer.
+    rolled = sem.rollback_semantic_generation(lib, target_generation=built['generation'])
+    assert rolled['generation'] == built['generation']
+    assert not read_json(lib.state / 'config.json')['semantic'].get('openai_initial_complete')
+
+
+def test_backup_restored_mtime_changed_shard_passes_both_rollback_and_readiness(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    lib, _ = _seed_five_books(root)
+    calls = _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    gen1 = sem.build_index(lib)
+    gen2 = sem.build_index(lib, force=True)
+    assert gen2['generation'] != gen1['generation']
+
+    # Shift mtime_ns on every gen1 shard (simulating backup/restore without changing content or size).
+    sem_root = sem._root(lib)
+    for entry in gen1['works'].values():
+        for key in ('index_file', 'windows_file'):
+            p = sem_root / entry[key]
+            st = p.lstat()
+            os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+
+    # Rollback, readiness, status, and reuse MUST all agree that the intact mtime-shifted shards are healthy!
+    rolled = sem.rollback_semantic_generation(lib, target_generation=gen1['generation'])
+    assert rolled['generation'] == gen1['generation']
+    assert sem._generation_ready(sem_root, rolled) is True
+    assert sem.status(lib)['state'] == 'ready'
+    calls.clear()
+    noop_build = sem.build_index(lib)
+    assert noop_build['changed'] is False
+    assert noop_build['reused_works'] == 5
+    annotate(lib, lib.books()[0]['id'], 'Notes edit checking reuse after mtime shift.', field='notes')
+    lib.sync(semantic=False)
+    reused_build = sem.build_index(lib)
+    assert reused_build['reused_works'] == 5
+    assert reused_build['rebuilt_works'] == 0
+    assert calls == []

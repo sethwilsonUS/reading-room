@@ -196,6 +196,105 @@ def _validate_semantic_root_path(lib, *, must_exist: bool = False) -> Path:
     return root
 
 
+def _estimate_sharded_manifest_bytes(
+    work_count: int,
+    sharded_fids,
+    empty_fids=(),
+) -> int:
+    """Estimate serialized byte size of one sharded generation manifest copy.
+
+    Files belonging to sharded works are serialized in top-level ``authorized_files``
+    and ``files`` as well as per-work ``authorized_work_files``, ``files``, and
+    ``file_ids``; files in empty works appear only in top-level ``authorized_files``
+    (and ``allowed_file_ids`` when intake-scoped).
+    """
+    sharded_bytes = sum(512 + 6 * len(str(fid)) for fid in sharded_fids)
+    empty_bytes = sum(256 + 2 * len(str(fid)) for fid in empty_fids)
+    return 4096 + 768 * int(work_count) + sharded_bytes + empty_bytes
+
+
+def _indicates_openai_initial_complete(record: Any) -> bool:
+    return bool(
+        isinstance(record, dict)
+        and record.get('engine') == 'openai'
+        and (
+            record.get('initial_build_completed') is True
+            or (
+                record.get('budget_scope') == 'initial'
+                and record.get('source_scope', 'whole_library') == 'whole_library'
+            )
+        )
+    )
+
+
+def _verify_shard_entry(
+    root: Path,
+    wid: str,
+    entry: dict[str, Any],
+    *,
+    expected_dims: int | None = None,
+    label: str = 'Rollback semantic shard',
+) -> None:
+    """Enforce one shared shard integrity contract for readiness, reuse, and rollback.
+
+    Allows changed ``mtime_ns`` (e.g. backup restores) whenever file type, byte
+    sizes, SQLite header & ``PRAGMA quick_check``, shard metadata, complete
+    ``0..N-1`` ordinal window range, and USearch header all verify cleanly.
+    """
+    shard_id = entry.get('shard_id') if isinstance(entry, dict) else None
+    try:
+        idx_path = _safe_path(root, entry['index_file'])
+        win_path = _safe_path(root, entry['windows_file'])
+    except (ValueError, KeyError, TypeError):
+        raise ValueError(f'{label} path is invalid: {shard_id}') from None
+    if not _plain(idx_path) or not _plain(win_path):
+        raise ValueError(f'{label} is missing or not an ordinary file: {shard_id}')
+    try:
+        idx_st = idx_path.lstat()
+        win_st = win_path.lstat()
+    except OSError:
+        raise ValueError(f'{label} could not be stat-checked: {shard_id}') from None
+    if idx_st.st_size <= 0 or win_st.st_size <= 0:
+        raise ValueError(f'{label} is empty: {shard_id}')
+    if 'index_bytes' in entry and idx_st.st_size != entry['index_bytes']:
+        raise ValueError(f'{label} index size mismatch: {shard_id}')
+    if 'windows_bytes' in entry and win_st.st_size != entry['windows_bytes']:
+        raise ValueError(f'{label} windows size mismatch: {shard_id}')
+    expected_count = entry.get('windows')
+    if type(expected_count) is not int or expected_count <= 0:
+        raise ValueError(f'{label} window count is invalid: {shard_id}')
+    try:
+        with win_path.open('rb') as stream:
+            if stream.read(16) != b'SQLite format 3\x00':
+                raise ValueError(f'{label} failed integrity check: {shard_id}')
+        with open_sqlite(win_path.as_uri() + '?mode=ro&immutable=1', uri=True) as sdb:
+            if sdb.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+                raise ValueError(f'{label} failed integrity check: {shard_id}')
+            meta = dict(sdb.execute('SELECT key, value FROM metadata').fetchall())
+            if (
+                meta.get('shard_id') != shard_id
+                or meta.get('work_id') != wid
+                or meta.get('windows') != str(expected_count)
+            ):
+                raise ValueError(f'{label} metadata mismatch: {shard_id}')
+            row_count, min_ord, max_ord = sdb.execute(
+                'SELECT count(*), min(ordinal), max(ordinal) FROM windows'
+            ).fetchone()
+            if row_count != expected_count or min_ord != 0 or max_ord != expected_count - 1:
+                raise ValueError(f'{label} windows mapping incomplete: {shard_id}')
+        from usearch.index import Index
+
+        idx_meta = Index.metadata(str(idx_path))
+    except ValueError:
+        raise
+    except (OSError, RuntimeError, sqlite3.Error, KeyError, TypeError):
+        raise ValueError(f'{label} failed integrity check: {shard_id}') from None
+    if idx_meta.get('count_present') != expected_count:
+        raise ValueError(f'{label} index count mismatch: {shard_id}')
+    if expected_dims is not None and idx_meta.get('dimensions') != expected_dims:
+        raise ValueError(f'{label} index dimensions mismatch: {shard_id}')
+
+
 def _shard_entry_intact(
     root: Path,
     wid: str,
@@ -203,70 +302,30 @@ def _shard_entry_intact(
     *,
     expected_dims: int | None = None,
 ) -> bool:
-    """Validate a semantic shard's files, size/mtime metadata, SQLite windows map, and USearch header."""
+    """Validate a semantic shard using the shared integrity contract."""
     try:
-        idx_path = _safe_path(root, entry['index_file'])
-        win_path = _safe_path(root, entry['windows_file'])
-    except (ValueError, KeyError, TypeError):
-        return False
-    if not _plain(idx_path) or not _plain(win_path):
-        return False
-    try:
-        idx_st = idx_path.lstat()
-        win_st = win_path.lstat()
-    except OSError:
-        return False
-    if idx_st.st_size <= 0 or win_st.st_size <= 0:
-        return False
-    if 'index_bytes' in entry and idx_st.st_size != entry['index_bytes']:
-        return False
-    if 'windows_bytes' in entry and win_st.st_size != entry['windows_bytes']:
-        return False
-    if 'index_mtime_ns' in entry and idx_st.st_mtime_ns != entry['index_mtime_ns']:
-        return False
-    if 'windows_mtime_ns' in entry and win_st.st_mtime_ns != entry['windows_mtime_ns']:
-        return False
-    expected_count = entry.get('windows')
-    if type(expected_count) is not int or expected_count <= 0:
-        return False
-    try:
-        with win_path.open('rb') as stream:
-            if stream.read(16) != b'SQLite format 3\x00':
-                return False
-        with open_sqlite(win_path.as_uri() + '?mode=ro&immutable=1', uri=True) as sdb:
-            if sdb.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
-                return False
-            meta = dict(sdb.execute('SELECT key, value FROM metadata').fetchall())
-            if (
-                meta.get('shard_id') != entry.get('shard_id')
-                or meta.get('work_id') != wid
-                or meta.get('windows') != str(expected_count)
-            ):
-                return False
-            row_count, min_ord, max_ord = sdb.execute(
-                'SELECT count(*), min(ordinal), max(ordinal) FROM windows'
-            ).fetchone()
-            if row_count != expected_count or min_ord != 0 or max_ord != expected_count - 1:
-                return False
-        from usearch.index import Index
-
-        idx_meta = Index.metadata(str(idx_path))
-        if idx_meta.get('count_present') != expected_count:
-            return False
-        if expected_dims is not None and idx_meta.get('dimensions') != expected_dims:
-            return False
-    except (ValueError, OSError, RuntimeError, sqlite3.Error, KeyError, TypeError):
+        _verify_shard_entry(root, wid, entry, expected_dims=expected_dims, label='Semantic shard')
+    except ValueError:
         return False
     return True
 
 
-def _generation_manifest_committed(root: Path, info: Any) -> bool:
+def _generation_manifest_committed(
+    root: Path,
+    info: Any,
+    *,
+    require_openai_initial_complete: bool = False,
+) -> bool:
     """Return True iff ``info`` matches a committed generation manifest on disk.
 
     Independent of shard payload integrity so durable OpenAI initial-build
     completion survives later shard damage and never re-opens initial scope.
+    When ``require_openai_initial_complete`` is True, the committed manifest
+    itself (not only ``current.json``) must attest OpenAI initial completion.
     """
     if not isinstance(info, dict):
+        return False
+    if require_openai_initial_complete and not _indicates_openai_initial_complete(info):
         return False
     gen = info.get('generation')
     if not isinstance(gen, str) or not GENERATION.fullmatch(gen):
@@ -278,6 +337,8 @@ def _generation_manifest_committed(root: Path, info: Any) -> bool:
         if _plain(manifest):
             on_disk = read_json(manifest, {})
             if not isinstance(on_disk, dict) or on_disk.get('generation') != gen:
+                return False
+            if require_openai_initial_complete and not _indicates_openai_initial_complete(on_disk):
                 return False
             if is_sharded_generation(info):
                 validate_sharded_manifest(info, expected_gen=gen)
@@ -476,12 +537,10 @@ def _build_settings(lib, engine, current):
     occurred between them; later additions must use the monthly ceiling.
     """
     _, settings = _approved(lib, engine)
-    completed_initial = (current.get('initial_build_completed') is True or
-                         (current.get('budget_scope') == 'initial' and current.get('source_scope', 'whole_library') == 'whole_library'))
     if (engine != 'openai' or settings.get('openai_initial_complete')
-            or current.get('engine') != 'openai' or not completed_initial):
+            or not _indicates_openai_initial_complete(current)):
         return settings
-    published = _generation_manifest_committed(_root(lib), current)
+    published = _generation_manifest_committed(_root(lib), current, require_openai_initial_complete=True)
     if published:
         with writer(lib.state):
             _approved(lib, engine)
@@ -1375,9 +1434,12 @@ def estimate_update_disk(
     removed_works = len(set(prev_works) - target_work_ids) if sharded_current else 0
     total_target_works = reusable_works + rebuild_works
     # Count every authorized file binding that build_index serializes into the manifest,
-    # including bindings whose work has no non-boilerplate passages or shards.
-    total_target_files = len(authorized_files)
-    est_manifest_bytes = 4096 + 768 * total_target_works + 256 * total_target_files
+    # sizing sharded-work files for both top-level and per-work bindings while empty-work
+    # files get the single top-level binding allowance.
+    sharded_fids = [fid for wid in target_work_ids for fid in work_auth_files.get(wid, ())]
+    sharded_fid_set = set(sharded_fids)
+    empty_fids = [fid for fid in authorized_files if fid not in sharded_fid_set]
+    est_manifest_bytes = _estimate_sharded_manifest_bytes(total_target_works, sharded_fids, empty_fids)
     estimated_written_bytes = est_new_shards_bytes + est_manifest_bytes
     shard_build_peak = est_new_shards_bytes + est_cache_growth_bytes + max_single_shard_db_bytes * 2
     publish_peak = est_new_shards_bytes + est_cache_growth_bytes + est_manifest_bytes * 2
@@ -2252,42 +2314,13 @@ def _verify_rollback_target(
     if is_sharded_generation(info):
         validated = validate_sharded_manifest(info)
         for wid, entry in validated['works'].items():
-            idx_path = _safe_path(root, entry['index_file'])
-            win_path = _safe_path(root, entry['windows_file'])
-            if not _plain(idx_path) or not _plain(win_path):
-                raise ValueError(f"Rollback semantic shard is missing or not an ordinary file: {entry['shard_id']}")
-            idx_st = idx_path.lstat()
-            win_st = win_path.lstat()
-            if idx_st.st_size <= 0 or win_st.st_size <= 0:
-                raise ValueError(f"Rollback semantic shard is empty: {entry['shard_id']}")
-            if 'index_bytes' in entry and idx_st.st_size != entry['index_bytes']:
-                raise ValueError(f"Rollback semantic shard index size mismatch: {entry['shard_id']}")
-            if 'windows_bytes' in entry and win_st.st_size != entry['windows_bytes']:
-                raise ValueError(f"Rollback semantic shard windows size mismatch: {entry['shard_id']}")
-            try:
-                with open_sqlite(win_path.as_uri() + '?mode=ro&immutable=1', uri=True) as sdb:
-                    if sdb.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
-                        raise ValueError(f"Rollback semantic shard failed integrity check: {entry['shard_id']}")
-                    meta = dict(sdb.execute('SELECT key, value FROM metadata').fetchall())
-                    if (
-                        meta.get('shard_id') != entry['shard_id']
-                        or meta.get('work_id') != wid
-                        or meta.get('windows') != str(entry['windows'])
-                    ):
-                        raise ValueError(f"Rollback semantic shard metadata mismatch: {entry['shard_id']}")
-                    row_count, min_ord, max_ord = sdb.execute(
-                        'SELECT count(*), min(ordinal), max(ordinal) FROM windows'
-                    ).fetchone()
-                    expected_count = entry['windows']
-                    if row_count != expected_count or min_ord != 0 or max_ord != expected_count - 1:
-                        raise ValueError(f"Rollback semantic shard windows mapping incomplete: {entry['shard_id']}")
-                idx_meta = Index.metadata(str(idx_path))
-            except (sqlite3.Error, RuntimeError, OSError):
-                raise ValueError(f"Rollback semantic shard failed integrity check: {entry['shard_id']}") from None
-            if idx_meta.get('count_present') != entry['windows']:
-                raise ValueError(f"Rollback semantic shard index count mismatch: {entry['shard_id']}")
-            if expected_dims is not None and idx_meta.get('dimensions') != expected_dims:
-                raise ValueError(f"Rollback semantic shard index dimensions mismatch: {entry['shard_id']}")
+            _verify_shard_entry(
+                root,
+                wid,
+                entry,
+                expected_dims=expected_dims,
+                label='Rollback semantic shard',
+            )
         return
 
     idx_path = _safe_path(root, info.get('index_file'))
@@ -2380,16 +2413,8 @@ def rollback_semantic_generation(lib, target_generation: str | None = None) -> d
             _ensure_readers_lock(root)
             # Preserve durable OpenAI initial-build completion from an outgoing whole-library
             # build if a prior crash prevented saving openai_initial_complete into config.json.
-            outgoing_completed_initial = (
-                active.get('engine') == 'openai'
-                and (
-                    active.get('initial_build_completed') is True
-                    or (
-                        active.get('budget_scope') == 'initial'
-                        and active.get('source_scope', 'whole_library') == 'whole_library'
-                    )
-                )
-                and _generation_manifest_committed(root, active)
+            outgoing_completed_initial = _generation_manifest_committed(
+                root, active, require_openai_initial_complete=True
             )
             if outgoing_completed_initial:
                 cfg = read_json(lib.state / 'config.json', {})

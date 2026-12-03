@@ -1384,17 +1384,42 @@ def _estimate_artifacts_with_context(
         lib, catalog, _exact_current, sem_current, hash_covered_ready_works, ready_files
     )
 
-    from .semantic_library import is_sharded_generation
+    from .semantic_library import _estimate_sharded_manifest_bytes, is_sharded_generation
 
     is_sharded_sem = is_sharded_generation(sem_current)
     incremental_sharded = bool(is_sharded_sem and not force)
+    semantic_journal_error: str | None = None
 
     if has_published_semantic and engine_matches:
         base_snapshot = current_snapshot_bytes if current_snapshot_bytes > 0 else math.ceil(current_index_bytes * 0.3)
         published_cache = _published_semantic_cache_bytes(lib.state / 'semantic', sem_current) or current_index_bytes
-        single_manifest_bytes = 4096 + 768 * len(target_works) + 256 * len(target_fids)
-        # Publication writes generation.json and replaces current.json alongside it.
-        manifest_bytes = (single_manifest_bytes * 2) if is_sharded_sem else 0
+        if is_sharded_sem:
+            active_exact_ref = _exact_generation_ref(lib, _exact_current.get('generation'), _exact_current)
+            exact_works = (
+                active_exact_ref[2]['works']
+                if active_exact_ref is not None and active_exact_ref[0] == 'sharded'
+                else None
+            )
+            sharded_manifest_fids = []
+            empty_manifest_fids = []
+            for fid in target_fids:
+                wid = ready_files[fid].get('work_id')
+                if (
+                    exact_works is not None
+                    and isinstance(wid, str)
+                    and wid in exact_works
+                    and int(exact_works[wid].get('nonboilerplate_passages', 0)) == 0
+                ):
+                    empty_manifest_fids.append(fid)
+                else:
+                    sharded_manifest_fids.append(fid)
+            single_manifest_bytes = _estimate_sharded_manifest_bytes(
+                len(target_works), sharded_manifest_fids, empty_manifest_fids
+            )
+            # Publication writes generation.json and replaces current.json alongside it.
+            manifest_bytes = single_manifest_bytes * 2
+        else:
+            manifest_bytes = 0
 
         if published_bindings is not None:
             covered_fids = {
@@ -1475,7 +1500,11 @@ def _estimate_artifacts_with_context(
                 from .semantic_retention import _operations
 
                 sem_root = lib.state / 'semantic'
-                active_ops, _ = _operations(sem_root)
+                try:
+                    active_ops, _ = _operations(sem_root)
+                except (ValueError, OSError) as exc:
+                    active_ops = None
+                    semantic_journal_error = f'Semantic operation journals could not be verified ({type(exc).__name__}).'
                 expected_dims = _expected_dimensions(sem_current)
                 sem_works = sem_current.get('works', {}) if isinstance(sem_current.get('works'), dict) else {}
                 stale_works = {
@@ -1489,24 +1518,25 @@ def _estimate_artifacts_with_context(
                     if isinstance(wid, str) and wid:
                         target_fids_by_work.setdefault(wid, set()).add(fid)
                 reusable_works: set[str] = set()
-                for wid, w_fids in target_fids_by_work.items():
-                    if wid in changed_embedding_works or wid in stale_works:
-                        continue
-                    w_entry = sem_works.get(wid)
-                    if not isinstance(w_entry, dict):
-                        continue
-                    pub_w_auth = w_entry.get('authorized_work_files')
-                    if not isinstance(pub_w_auth, dict):
-                        pub_w_auth = {
-                            fid: published_bindings[fid]
-                            for fid in published_bindings
-                            if isinstance(catalog_files.get(fid), dict) and catalog_files[fid].get('work_id') == wid
-                        }
-                    target_w_auth = {fid: {'sha256': ready_files[fid].get('sha256')} for fid in w_fids}
-                    if target_w_auth == pub_w_auth and _can_reuse_semantic_shard(
-                        sem_root, wid, w_entry, active_ops, expected_dims=expected_dims
-                    ):
-                        reusable_works.add(wid)
+                if active_ops is not None:
+                    for wid, w_fids in target_fids_by_work.items():
+                        if wid in changed_embedding_works or wid in stale_works:
+                            continue
+                        w_entry = sem_works.get(wid)
+                        if not isinstance(w_entry, dict):
+                            continue
+                        pub_w_auth = w_entry.get('authorized_work_files')
+                        if not isinstance(pub_w_auth, dict):
+                            pub_w_auth = {
+                                fid: published_bindings[fid]
+                                for fid in published_bindings
+                                if isinstance(catalog_files.get(fid), dict) and catalog_files[fid].get('work_id') == wid
+                            }
+                        target_w_auth = {fid: {'sha256': ready_files[fid].get('sha256')} for fid in w_fids}
+                        if target_w_auth == pub_w_auth and _can_reuse_semantic_shard(
+                            sem_root, wid, w_entry, active_ops, expected_dims=expected_dims
+                        ):
+                            reusable_works.add(wid)
 
                 rebuilt_covered_fids = {
                     fid
@@ -1523,17 +1553,25 @@ def _estimate_artifacts_with_context(
                     rebuilt_cov_frac = (rebuilt_cov_weight / total_pub_weight) if total_pub_weight > 0 else 0.0
                     rebuilt_covered_index = math.ceil(current_index_bytes * rebuilt_cov_frac)
                     rebuilt_covered_snapshot = math.ceil(base_snapshot * rebuilt_cov_frac)
-                    # Also floor by known published shard sizes for non-reusable works whose files remain covered.
-                    exact_shard_idx = sum(
-                        int(sem_works[wid].get('index_bytes', 0))
-                        for wid in rebuilt_covered_works
-                        if isinstance(sem_works.get(wid), dict)
-                    )
-                    exact_shard_win = sum(
-                        int(sem_works[wid].get('windows_bytes', 0))
-                        for wid in rebuilt_covered_works
-                        if isinstance(sem_works.get(wid), dict)
-                    )
+                    # Floor by known or measured on-disk shard sizes for non-reusable works whose files remain covered.
+                    exact_shard_idx = 0
+                    exact_shard_win = 0
+                    for wid in rebuilt_covered_works:
+                        w_entry = sem_works.get(wid)
+                        if not isinstance(w_entry, dict):
+                            continue
+                        raw_idx = w_entry.get('index_bytes')
+                        if type(raw_idx) is int and raw_idx > 0:
+                            exact_shard_idx += raw_idx
+                        else:
+                            idx_p = _safe_child(sem_root, w_entry.get('index_file'))
+                            exact_shard_idx += _plain_file_size(idx_p) if idx_p is not None else 0
+                        raw_win = w_entry.get('windows_bytes')
+                        if type(raw_win) is int and raw_win > 0:
+                            exact_shard_win += raw_win
+                        else:
+                            win_p = _safe_child(sem_root, w_entry.get('windows_file'))
+                            exact_shard_win += _plain_file_size(win_p) if win_p is not None else 0
                     rebuilt_covered_index = max(rebuilt_covered_index, exact_shard_idx)
                     rebuilt_covered_snapshot = max(rebuilt_covered_snapshot, exact_shard_win)
                 else:
@@ -1666,7 +1704,10 @@ def _estimate_artifacts_with_context(
             'method': basis_method,
         },
     }
-    return estimates, {'exact_generation': _exact_current.get('generation')}
+    return estimates, {
+        'exact_generation': _exact_current.get('generation'),
+        'semantic_journal_error': semantic_journal_error,
+    }
 
 
 def _estimate_artifacts(
@@ -1703,9 +1744,10 @@ def disk_space_report(
 ) -> dict:
     """Read-only report of current free space, safety margin, and build peaks."""
     margin = _validate_margin(margin_bytes)
-    estimates = _estimate_artifacts(
+    estimates, context = _estimate_artifacts_with_context(
         lib, engine=engine, scope=scope, allowed_file_ids=allowed_file_ids, force=force
     )
+    semantic_error = context.get('semantic_journal_error')
     probe_error = None
     try:
         free = free_space_bytes(lib, free_space=free_space)
@@ -1714,8 +1756,19 @@ def disk_space_report(
         probe_error = 'Free disk space could not be read.'
     available = max(0, free - margin) if free is not None else None
     exact_peak = estimates['exact_peak_bytes']
-    semantic_peak = estimates['semantic_peak_bytes']
-    combined_peak = estimates['combined_peak_bytes']
+    if semantic_error:
+        estimates = {
+            **estimates,
+            'semantic_peak_bytes': None,
+            'semantic_snapshot_peak_bytes': None,
+            'combined_peak_bytes': None,
+            'semantic_error': semantic_error,
+        }
+        semantic_peak = None
+        combined_peak = None
+    else:
+        semantic_peak = estimates['semantic_peak_bytes']
+        combined_peak = estimates['combined_peak_bytes']
     report = {
         'free_bytes': free,
         'safety_margin_bytes': margin,
@@ -1723,8 +1776,8 @@ def disk_space_report(
         'estimates': {
             **estimates,
             'exact_fits': None if available is None else exact_peak <= available,
-            'semantic_fits': None if available is None else semantic_peak <= available,
-            'combined_fits': None if available is None else combined_peak <= available,
+            'semantic_fits': None if (available is None or semantic_peak is None) else semantic_peak <= available,
+            'combined_fits': None if (available is None or combined_peak is None) else combined_peak <= available,
         },
         'readable': {
             'free': format_bytes(free),
@@ -1876,6 +1929,8 @@ def check_build_space(
     estimates, context = _estimate_artifacts_with_context(
         lib, engine=engine, scope=scope, allowed_file_ids=allowed_file_ids, force=force
     )
+    if build in {'semantic', 'semantic_snapshot', 'combined'} and context.get('semantic_journal_error'):
+        raise ValueError(context['semantic_journal_error'])
     free = free_space_bytes(lib, target=target, free_space=free_space)
     peak_key = {
         'exact': 'exact_peak_bytes',

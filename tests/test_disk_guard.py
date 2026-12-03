@@ -1915,3 +1915,111 @@ def test_sharded_same_size_corrupted_shard_budgets_replacement_under_tight_space
     assert len(openai_calls) == calls_before
     assert healed['works'][healthy_wid]['shard_id'] == initial['works'][healthy_wid]['shard_id']
     assert healed['peak_disk_bytes'] <= damaged_peak
+
+
+def test_disk_space_report_marks_semantic_unavailable_when_journals_unreadable(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    make_book(root / 'Alpha' / 'Alpha.docx', chapters=2, repeats=2)
+    lib = Library(root, free_space=lambda _p: 50_000_000_000)
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    fake_openai(monkeypatch, lib.state)
+    sem.build_index(lib)
+
+    sem_root = lib.state / 'semantic'
+    ops_dir = sem_root / 'operations'
+    outside = tmp_path / 'outside-ops'
+    outside.mkdir()
+    if ops_dir.exists():
+        shutil.rmtree(ops_dir)
+    ops_dir.symlink_to(outside)
+    try:
+        report = disk_space_report(lib)
+        assert report['free_bytes'] == 50_000_000_000
+        assert report['estimates']['exact_peak_bytes'] > 0
+        assert report['estimates']['exact_fits'] is True
+        assert report['estimates']['semantic_peak_bytes'] is None
+        assert report['estimates']['semantic_snapshot_peak_bytes'] is None
+        assert report['estimates']['combined_peak_bytes'] is None
+        assert report['estimates']['semantic_fits'] is None
+        assert report['estimates']['combined_fits'] is None
+        assert report['estimates']['semantic_error']
+        assert report['readable']['semantic_peak'] == 'Unavailable'
+        assert report['readable']['combined_peak'] == 'Unavailable'
+
+        # Exact disk guard still works, while semantic & combined fail closed.
+        assert check_build_space(lib, 'exact')['fits'] is True
+        with pytest.raises(ValueError, match='operation journals'):
+            check_build_space(lib, 'semantic')
+        with pytest.raises(ValueError, match='operation journals'):
+            check_build_space(lib, 'combined')
+    finally:
+        ops_dir.unlink()
+
+
+def test_sharded_rebuilt_floor_measures_on_disk_files_when_byte_fields_omitted(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    make_distinct_book(root / 'Alpha' / 'Alpha.docx', chapters=10, words_per_para=30, seed='cedar')
+    make_distinct_book(root / 'Beta' / 'Beta.docx', chapters=10, words_per_para=30, seed='maple')
+    lib = Library(root, free_space=lambda _p: 50_000_000_000)
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    fake_openai(monkeypatch, lib.state)
+
+    initial = sem.build_index(lib)
+    sem_root = lib.state / 'semantic'
+    target_wid = next(iter(initial['works']))
+    idx_size = (sem_root / initial['works'][target_wid]['index_file']).stat().st_size
+    win_size = (sem_root / initial['works'][target_wid]['windows_file']).stat().st_size
+
+    # Strip recorded index_bytes and windows_bytes from one work entry so it is non-reusable
+    # and forces the rebuilt-work floor to fall back to measured on-disk shard file sizes.
+    stripped = json.loads((sem_root / 'current.json').read_text())
+    stripped['works'][target_wid].pop('index_bytes', None)
+    stripped['works'][target_wid].pop('windows_bytes', None)
+    (sem_root / 'generations' / initial['generation'] / 'generation.json').write_text(json.dumps(stripped))
+    (sem_root / 'current.json').write_text(json.dumps(stripped))
+
+    est = disk_space_report(lib)['estimates']
+    assert est['semantic_peak_bytes'] >= idx_size + win_size
+
+
+def test_sharded_manifest_budget_covers_long_file_ids_and_empty_vs_sharded_works():
+    short_fid = 'file_' + 'a' * 24
+    long_fid = 'file_' + 'b' * 240
+    est_short = sem._estimate_sharded_manifest_bytes(1, [short_fid], [])
+    est_long = sem._estimate_sharded_manifest_bytes(1, [long_fid], [])
+    est_empty_long = sem._estimate_sharded_manifest_bytes(0, [], [long_fid])
+    assert est_long > est_short
+    # Sharded-work file appears in top-level + per-work bindings, exceeding empty-work allowance.
+    assert (est_long - sem._estimate_sharded_manifest_bytes(1, [], [])) > (
+        est_empty_long - sem._estimate_sharded_manifest_bytes(0, [], [])
+    )
+    # Verify actual serialized manifest with a 245-char file_id fits inside the estimate.
+    sample_manifest = {
+        'format': 'sharded_v1',
+        'schema_version': 2,
+        'generation': 'sem_' + '1' * 20,
+        'snapshot_id': '0' * 64,
+        'built_at': '2026-01-01T00:00:00+00:00',
+        'allowed_file_ids': [long_fid],
+        'authorized_files': {long_fid: {'sha256': 'f' * 64}},
+        'files': {long_fid: {'sha256': 'f' * 64}},
+        'work_order': ['work_' + 'c' * 24],
+        'works': {
+            'work_' + 'c' * 24: {
+                'shard_id': 'semshard_' + '2' * 20,
+                'index_file': 'shards/semshard_' + '2' * 20 + '.usearch',
+                'windows_file': 'shards/semshard_' + '2' * 20 + '.sqlite3',
+                'windows': 4,
+                'index_bytes': 123456,
+                'windows_bytes': 12345,
+                'work_signature': 'e' * 64,
+                'file_ids': [long_fid],
+                'files': {long_fid: {'sha256': 'f' * 64}},
+                'authorized_work_files': {long_fid: {'sha256': 'f' * 64}},
+            },
+        },
+    }
+    actual_bytes = len((json.dumps(sample_manifest, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
+    assert est_long >= actual_bytes
