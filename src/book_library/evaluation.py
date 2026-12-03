@@ -60,7 +60,7 @@ MAX_NOTES_LENGTH = 4000
 MAX_SOURCE_FILE_BYTES = 10_000_000
 MAX_CANDIDATES_PER_QUERY = 25
 
-_ID_RE = re.compile(r'[A-Za-z0-9_.:-]{1,160}')
+_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}')
 _REPORT_ID_RE = re.compile(r'eval_[0-9a-f]{20}')
 _QUERY_HASH_RE = re.compile(r'^[0-9a-f]{64}$')
 _MISSING = object()
@@ -194,12 +194,31 @@ def _canonical_hash(value: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _validate_no_control_chars(value: str, label: str, *, allow_multiline: bool = False) -> str:
+    normalized = value.replace('\r\n', '\n').replace('\r', '\n') if allow_multiline else value
+    allowed = {'\n', '\t'} if allow_multiline else {'\n', '\r', '\t'}
+    if any((ord(ch) < 32 and ch not in allowed) or ord(ch) == 127 for ch in normalized):
+        raise ValueError(f'{label} cannot contain control characters.')
+    return normalized
+
+
 def _normalize_query(text: str, *, preserve_spacing: bool = False) -> str:
     _ensure_utf8_text(text, 'Query text')
+    _validate_no_control_chars(text, 'Query text', allow_multiline=False)
     cleaned = text if preserve_spacing else ' '.join(text.split())
     if not cleaned.strip() or len(cleaned) > MAX_QUERY_LENGTH:
         raise ValueError(f'Enter a query between 1 and {MAX_QUERY_LENGTH} characters.')
     return cleaned
+
+
+def _normalize_notes(value: Any, label: str = 'Notes') -> str:
+    if not isinstance(value, str):
+        raise ValueError(f'{label} must be a string.')
+    _ensure_utf8_text(value, label)
+    normalized = _validate_no_control_chars(value, label, allow_multiline=True)
+    if len(normalized) > MAX_NOTES_LENGTH:
+        raise ValueError(f'{label} must be at most {MAX_NOTES_LENGTH:,} characters.')
+    return normalized
 
 
 def _query_key(text: str) -> str:
@@ -207,7 +226,7 @@ def _query_key(text: str) -> str:
 
 
 def _validate_identifier(value: str, label: str = 'identifier') -> str:
-    if not isinstance(value, str) or not _ID_RE.fullmatch(value):
+    if not isinstance(value, str) or not _ID_RE.fullmatch(value) or '..' in value:
         raise ValueError(f'Invalid {label}.')
     return value
 
@@ -227,7 +246,7 @@ def _validate_seed(seed: Any) -> int:
 
 
 def _fsync_dir(path: Path) -> None:
-    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
+    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
     try:
         fd = os.open(path, flags)
     except OSError:
@@ -329,27 +348,45 @@ def _atomic_json_strict(path: Path, data: Any, *, label: str = 'Evaluation file'
     except (TypeError, ValueError, UnicodeEncodeError) as exc:
         raise ValueError(f'{label} contains non-serializable, non-finite, or invalid UTF-8 data: {exc}') from None
     fd, name = tempfile.mkstemp(prefix='.' + target.name, dir=target.parent)
+    replaced = False
     try:
-        with os.fdopen(fd, 'wb') as stream:
+        try:
+            stream = os.fdopen(fd, 'wb')
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, target)
+        replaced = True
         _fsync_dir(target.parent)
     finally:
-        if os.path.exists(name):
-            os.unlink(name)
+        if not replaced:
+            try:
+                os.unlink(name)
+            except FileNotFoundError:
+                pass
 
 
 @contextlib.contextmanager
 def _eval_writer(lib):
     state = _check_ordinary_dir(Path(lib.state), 'Private library state')
     if not state.exists():
+        created_parents: list[Path] = []
+        cursor = state
+        while not cursor.exists() and cursor != cursor.parent:
+            created_parents.append(cursor.parent)
+            cursor = cursor.parent
         state.mkdir(parents=True, exist_ok=True)
-        _fsync_dir(state.parent)
+        _check_ordinary_dir(state, 'Private library state')
+        for parent in reversed(created_parents):
+            _fsync_dir(parent)
         _fsync_dir(state)
     root = _mkdir_ordinary(state / 'evaluation', 'Private evaluation storage')
     lock_path = root / 'writer.lock'
+    existed = lock_path.exists() or lock_path.is_symlink()
     flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
     try:
         fd = os.open(lock_path, flags, 0o600)
@@ -364,6 +401,8 @@ def _eval_writer(lib):
     except Exception:
         os.close(fd)
         raise
+    if not existed:
+        _fsync_dir(root)
     with os.fdopen(fd, 'r+b') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
@@ -457,6 +496,14 @@ def _optional_utf8_text(value: Any, label: str, *, default: str = '', max_len: i
     return result[:max_len] if max_len is not None else result
 
 
+def _optional_timestamp(value: Any, label: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f'{label} must be a string or null.')
+    return _ensure_utf8_text(value, label)
+
+
 def _normalize_candidate(raw: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError('Invalid candidate passage record.')
@@ -468,13 +515,20 @@ def _normalize_candidate(raw: dict[str, Any]) -> dict[str, Any]:
     if raw_engines is None:
         engines: list[str] = []
     elif isinstance(raw_engines, list):
-        engines = [
-            _ensure_utf8_text(e, 'candidate engine')
-            for e in raw_engines
-            if isinstance(e, str) and e
-        ]
+        engines = []
+        for entry in raw_engines:
+            if not isinstance(entry, str) or not entry.strip():
+                raise ValueError('candidate_engines must contain non-empty strings.')
+            engines.append(_ensure_utf8_text(entry, 'candidate engine'))
     else:
         raise ValueError('candidate_engines must be a list of strings.')
+    raw_rank = raw.get('candidate_rank')
+    if raw_rank is None:
+        candidate_rank = None
+    elif _is_real_int(raw_rank) and raw_rank > 0:
+        candidate_rank = int(raw_rank)
+    else:
+        raise ValueError('candidate_rank must be a positive integer or null.')
     return {
         'passage_id': passage_id,
         'work_id': _optional_utf8_text(raw.get('work_id'), 'candidate work_id'),
@@ -485,7 +539,7 @@ def _normalize_candidate(raw: dict[str, Any]) -> dict[str, Any]:
         'location': _optional_utf8_text(raw.get('location'), 'candidate location', max_len=500),
         'excerpt': _optional_utf8_text(raw.get('excerpt'), 'candidate excerpt', max_len=900),
         'candidate_engines': list(dict.fromkeys(engines)),
-        'candidate_rank': int(raw['candidate_rank']) if _is_real_int(raw.get('candidate_rank')) and raw['candidate_rank'] > 0 else None,
+        'candidate_rank': candidate_rank,
     }
 
 
@@ -500,14 +554,20 @@ def _normalize_query_record(raw: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw_query, str):
         raise ValueError('Query text must be a string.')
     query = _normalize_query(raw_query, preserve_spacing=True)
-    raw_qtype = raw.get('query_type', 'direct')
-    if raw_qtype is not None and not isinstance(raw_qtype, str):
-        raise ValueError('Query type must be a string.')
-    qtype = raw_qtype if raw_qtype in QUERY_TYPES else 'direct'
-    raw_status = raw.get('status', 'pending')
-    if raw_status is not None and not isinstance(raw_status, str):
-        raise ValueError('Query status must be a string.')
-    status = raw_status if raw_status in QUERY_STATUSES else 'pending'
+    if 'query_type' in raw:
+        raw_qtype = raw['query_type']
+        if not isinstance(raw_qtype, str) or raw_qtype not in QUERY_TYPES:
+            raise ValueError(f'Query type must be one of: {", ".join(QUERY_TYPES)}.')
+        qtype = raw_qtype
+    else:
+        qtype = 'direct'
+    if 'status' in raw:
+        raw_status = raw['status']
+        if not isinstance(raw_status, str) or raw_status not in QUERY_STATUSES:
+            raise ValueError(f'Query status must be one of: {", ".join(QUERY_STATUSES)}.')
+        status = raw_status
+    else:
+        status = 'pending'
     relevant = _dedupe_ids(raw.get('relevant_passage_ids') if raw.get('relevant_passage_ids') is not None else [], 'relevant passage ID')
     not_relevant = [
         pid for pid in _dedupe_ids(raw.get('not_relevant_passage_ids') if raw.get('not_relevant_passage_ids') is not None else [], 'not-relevant passage ID')
@@ -521,11 +581,10 @@ def _normalize_query_record(raw: dict[str, Any]) -> dict[str, Any]:
     candidates = []
     seen_candidates: set[str] = set()
     for item in raw_candidates:
-        if isinstance(item, dict) and isinstance(item.get('passage_id'), str) and item['passage_id']:
-            normalized = _normalize_candidate(item)
-            if normalized['passage_id'] not in seen_candidates:
-                seen_candidates.add(normalized['passage_id'])
-                candidates.append(normalized)
+        normalized = _normalize_candidate(item)
+        if normalized['passage_id'] not in seen_candidates:
+            seen_candidates.add(normalized['passage_id'])
+            candidates.append(normalized)
     relevant_sections = _dedupe_ids(raw.get('relevant_section_ids') if raw.get('relevant_section_ids') is not None else [], 'relevant section ID')
     if 'explicit_relevant_section_ids' in raw and raw.get('explicit_relevant_section_ids') is not None:
         explicit_sections = _dedupe_ids(raw.get('explicit_relevant_section_ids'), 'explicit relevant section ID')
@@ -547,12 +606,20 @@ def _normalize_query_record(raw: dict[str, Any]) -> dict[str, Any]:
         raw_cached_engines = []
     elif not isinstance(raw_cached_engines, list):
         raise ValueError('cached_embedding_engines must be a list.')
-    cached_engines = [
-        _ensure_utf8_text(e, 'cached embedding engine')
-        for e in raw_cached_engines
-        if isinstance(e, str) and e.strip()
-    ]
-    notes = _optional_utf8_text(raw.get('notes'), 'Notes', max_len=MAX_NOTES_LENGTH)
+    cached_engines: list[str] = []
+    for entry in raw_cached_engines:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError('cached_embedding_engines must contain non-empty strings.')
+        cached_engines.append(_ensure_utf8_text(entry, 'cached embedding engine'))
+    raw_has_cached = raw.get('has_cached_embedding')
+    if raw_has_cached is None:
+        has_cached = bool(cached_engines)
+    elif isinstance(raw_has_cached, bool):
+        has_cached = raw_has_cached
+    else:
+        raise ValueError('has_cached_embedding must be a boolean.')
+    raw_notes = raw.get('notes')
+    notes = '' if raw_notes is None else _normalize_notes(raw_notes, 'Notes')
     source = _optional_utf8_text(raw.get('source'), 'source', default='manual') or 'manual'
     source_detail = _optional_utf8_text(raw.get('source_detail'), 'source_detail', max_len=500)
     return {
@@ -562,7 +629,7 @@ def _normalize_query_record(raw: dict[str, Any]) -> dict[str, Any]:
         'status': status,
         'source': source,
         'source_detail': source_detail,
-        'has_cached_embedding': bool(raw.get('has_cached_embedding', bool(cached_engines))),
+        'has_cached_embedding': has_cached,
         'cached_embedding_engines': list(dict.fromkeys(cached_engines)),
         'relevant_passage_ids': relevant,
         'explicit_relevant_section_ids': explicit_sections,
@@ -571,9 +638,9 @@ def _normalize_query_record(raw: dict[str, Any]) -> dict[str, Any]:
         'not_relevant_passage_ids': not_relevant,
         'candidates': candidates,
         'notes': notes,
-        'created_at': _ensure_utf8_text(raw['created_at'], 'created_at') if isinstance(raw.get('created_at'), str) else None,
-        'updated_at': _ensure_utf8_text(raw['updated_at'], 'updated_at') if isinstance(raw.get('updated_at'), str) else None,
-        'reviewed_at': _ensure_utf8_text(raw['reviewed_at'], 'reviewed_at') if isinstance(raw.get('reviewed_at'), str) else None,
+        'created_at': _optional_timestamp(raw.get('created_at'), 'created_at'),
+        'updated_at': _optional_timestamp(raw.get('updated_at'), 'updated_at'),
+        'reviewed_at': _optional_timestamp(raw.get('reviewed_at'), 'reviewed_at'),
     }
 
 
@@ -605,8 +672,8 @@ def _load_golden_set_with_exists(lib) -> tuple[dict[str, Any], bool]:
             'Golden query set description',
             default='Private retrieval evaluation questions and relevance judgments.',
         ) or 'Private retrieval evaluation questions and relevance judgments.',
-        'created_at': _ensure_utf8_text(raw['created_at'], 'created_at') if isinstance(raw.get('created_at'), str) else None,
-        'updated_at': _ensure_utf8_text(raw['updated_at'], 'updated_at') if isinstance(raw.get('updated_at'), str) else None,
+        'created_at': _optional_timestamp(raw.get('created_at'), 'created_at'),
+        'updated_at': _optional_timestamp(raw.get('updated_at'), 'updated_at'),
         'version': version,
         'query_types': list(QUERY_TYPES),
         'queries': queries,
@@ -668,7 +735,7 @@ def _known_semantic_configs(lib) -> list[dict[str, Any]]:
                         key=lambda p: p.name,
                     )
                 candidates.extend(snap_paths)
-            except FileNotFoundError:
+            except OSError:
                 pass
         generations = root / 'generations'
         if _is_ordinary_directory(generations):
@@ -680,7 +747,7 @@ def _known_semantic_configs(lib) -> list[dict[str, Any]]:
                     )
                 for gen_dir in gen_dirs:
                     candidates.append(gen_dir / 'generation.json')
-            except FileNotFoundError:
+            except OSError:
                 pass
         for path in candidates:
             try:
@@ -782,7 +849,7 @@ def _iter_cached_query_records(lib) -> tuple[list[dict[str, Any]], dict[str, int
         try:
             with os.scandir(folder) as it:
                 entries = sorted(it, key=lambda e: e.name)
-        except FileNotFoundError:
+        except OSError:
             return
         for entry in entries:
             if not entry.is_file(follow_symlinks=False):
@@ -859,7 +926,7 @@ def _iter_cached_query_records(lib) -> tuple[list[dict[str, Any]], dict[str, int
     try:
         with os.scandir(queries_root) as it:
             subdirs = sorted((e for e in it if e.is_dir(follow_symlinks=False)), key=lambda e: e.name)
-    except FileNotFoundError:
+    except OSError:
         subdirs = []
     for subdir in subdirs:
         stats['config_dirs'] += 1
@@ -1002,32 +1069,67 @@ def inspect_query_cache(lib) -> dict[str, Any]:
     }
 
 
-def _passage_metadata(lib, passage_ids: list[str]) -> dict[str, dict[str, Any]]:
-    """Resolve current index details for passage IDs without opening original books."""
-    if not passage_ids or not lib._active():
+def _passage_metadata(
+    lib,
+    passage_ids: list[str],
+    *,
+    work_hints: dict[str, str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Resolve current index details for passage IDs without opening original books.
+
+    Batches queries per known work shard first (O(1) shard routing on sharded exact
+    indexes) and falls back to batched corpus queries for any unhinted IDs.
+    """
+    unique_ids = list(dict.fromkeys(pid for pid in passage_ids if isinstance(pid, str) and pid))
+    if not unique_ids or not lib._active():
         return {}
     result: dict[str, dict[str, Any]] = {}
+
+    def record_row(row) -> None:
+        data = json.loads(row['data'])
+        text = row['text']
+        result[row['id']] = {
+            'passage_id': row['id'],
+            'work_id': row['work_id'],
+            'section_id': row['section_id'],
+            'title': row['title'],
+            'attribution': row['attribution'],
+            'heading': row['heading'],
+            'location': str(data.get('location', ''))[:500],
+            'excerpt': text[:700] + ('…' if len(text) > 700 else ''),
+        }
+
+    by_work: dict[str, list[str]] = {}
+    hints = work_hints or {}
+    for pid in unique_ids:
+        wid = hints.get(pid)
+        if isinstance(wid, str) and wid:
+            by_work.setdefault(wid, []).append(pid)
+
     with lib._db() as db:
-        for pid in passage_ids:
-            row = db.execute(
+        for wid, pids in by_work.items():
+            for offset in range(0, len(pids), 500):
+                batch = pids[offset:offset + 500]
+                placeholders = ','.join('?' * len(batch))
+                rows = db.execute(
+                    'SELECT p.id, p.work_id, p.section_id, p.text, p.heading, p.attribution, p.data, w.title '
+                    f'FROM passages p JOIN works w ON w.id = p.work_id WHERE p.work_id = ? AND p.id IN ({placeholders})',
+                    [wid, *batch],
+                ).fetchall()
+                for row in rows:
+                    record_row(row)
+
+        remaining = [pid for pid in unique_ids if pid not in result]
+        for offset in range(0, len(remaining), 500):
+            batch = remaining[offset:offset + 500]
+            placeholders = ','.join('?' * len(batch))
+            rows = db.execute(
                 'SELECT p.id, p.work_id, p.section_id, p.text, p.heading, p.attribution, p.data, w.title '
-                'FROM passages p JOIN works w ON w.id = p.work_id WHERE p.id = ?',
-                (pid,),
-            ).fetchone()
-            if not row:
-                continue
-            data = json.loads(row['data'])
-            text = row['text']
-            result[pid] = {
-                'passage_id': row['id'],
-                'work_id': row['work_id'],
-                'section_id': row['section_id'],
-                'title': row['title'],
-                'attribution': row['attribution'],
-                'heading': row['heading'],
-                'location': str(data.get('location', ''))[:500],
-                'excerpt': text[:700] + ('…' if len(text) > 700 else ''),
-            }
+                f'FROM passages p JOIN works w ON w.id = p.work_id WHERE p.id IN ({placeholders})',
+                batch,
+            ).fetchall()
+            for row in rows:
+                record_row(row)
     return result
 
 
@@ -1067,7 +1169,12 @@ def pool_local_candidates(
         except (ValueError, RuntimeError, OSError):
             sem_hits = []
         missing_ids = [item['passage_id'] for item in sem_hits if item['passage_id'] not in pooled]
-        meta_map = _passage_metadata(lib, missing_ids)
+        hint_map = {
+            item['passage_id']: item['work_id']
+            for item in sem_hits
+            if item['passage_id'] not in pooled and isinstance(item.get('work_id'), str) and item['work_id']
+        }
+        meta_map = _passage_metadata(lib, missing_ids, work_hints=hint_map)
         for rank, item in enumerate(sem_hits[:limit], start=1):
             pid = item['passage_id']
             if pid in pooled:
@@ -1390,9 +1497,7 @@ def add_query(
         raise ValueError(f'Query type must be one of: {", ".join(QUERY_TYPES)}.')
     if status not in QUERY_STATUSES:
         raise ValueError(f'Status must be one of: {", ".join(QUERY_STATUSES)}.')
-    if not isinstance(notes, str) or len(notes) > MAX_NOTES_LENGTH:
-        raise ValueError(f'Notes must be at most {MAX_NOTES_LENGTH:,} characters.')
-    _ensure_utf8_text(notes, 'Notes')
+    normalized_notes = _normalize_notes(notes, 'Notes')
     rel_passages = _dedupe_ids(relevant_passage_ids or [], 'relevant passage ID')
     rel_sections = _dedupe_ids(relevant_section_ids or [], 'relevant section ID')
     if resolved_type == 'no_support' and (rel_passages or rel_sections):
@@ -1442,7 +1547,7 @@ def add_query(
             'relevant_work_ids': derived_works,
             'not_relevant_passage_ids': [],
             'candidates': candidates,
-            'notes': notes.strip(),
+            'notes': normalized_notes.strip(),
             'created_at': stamp,
             'updated_at': stamp,
             'reviewed_at': stamp if status in ('approved', 'skipped') else None,
@@ -1476,10 +1581,9 @@ def update_judgment(
         raise ValueError(f'Query type must be one of: {", ".join(QUERY_TYPES)}.')
     if status is not None and status not in QUERY_STATUSES:
         raise ValueError(f'Status must be one of: {", ".join(QUERY_STATUSES)}.')
+    normalized_notes: str | None = None
     if notes is not None:
-        if not isinstance(notes, str) or len(notes) > MAX_NOTES_LENGTH:
-            raise ValueError(f'Notes must be at most {MAX_NOTES_LENGTH:,} characters.')
-        _ensure_utf8_text(notes, 'Notes')
+        normalized_notes = _normalize_notes(notes, 'Notes')
 
     with _eval_writer(lib):
         golden = load_golden_set(lib)
@@ -1492,7 +1596,7 @@ def update_judgment(
 
         next_type = query_type if query_type is not None else current['query_type']
         next_status = status if status is not None else current['status']
-        next_notes = notes.strip() if notes is not None else current['notes']
+        next_notes = normalized_notes.strip() if normalized_notes is not None else current['notes']
 
         rel = _dedupe_ids(relevant_passage_ids, 'relevant passage ID') if relevant_passage_ids is not None else list(current['relevant_passage_ids'])
         not_rel = _dedupe_ids(not_relevant_passage_ids, 'not-relevant passage ID') if not_relevant_passage_ids is not None else list(current['not_relevant_passage_ids'])
@@ -1652,9 +1756,9 @@ def bootstrap_ci(
             'confidence_level': confidence_level,
             'resamples': 0,
         }
-    arr = np.asarray(values, dtype=np.float64)
-    if not np.isfinite(arr).all():
+    if any(not _is_finite_number(v) for v in values):
         raise ValueError('Metric values must be finite numbers.')
+    arr = np.asarray(values, dtype=np.float64)
     mean_val = float(arr.mean())
     if n == 1 or resamples == 0:
         note = 'Single observation; confidence interval requires at least 2 queries.' if n == 1 else 'Bootstrap disabled (resamples=0).'
@@ -2002,7 +2106,12 @@ def _run_semantic_engine(lib, query: str, top_k: int, options: dict[str, Any]) -
         if len(deduped_raw) >= top_k:
             break
     hits: list[RetrievalHit] = []
-    section_map = _passage_metadata(lib, [item['passage_id'] for item in deduped_raw])
+    work_hints = {
+        item['passage_id']: item['work_id']
+        for item in deduped_raw
+        if isinstance(item.get('work_id'), str) and item['work_id']
+    }
+    section_map = _passage_metadata(lib, [item['passage_id'] for item in deduped_raw], work_hints=work_hints)
     for item in deduped_raw:
         pid = item['passage_id']
         meta = section_map.get(pid, {})
@@ -2104,8 +2213,9 @@ _REGISTERED_ENGINES: dict[str, EngineSpec] = dict(_BUILTIN_ENGINES)
 
 def register_engine(spec: EngineSpec, *, replace: bool = False) -> None:
     """Register a named retrieval engine adapter for evaluation runs."""
-    if not isinstance(spec, EngineSpec) or not _ID_RE.fullmatch(spec.name):
+    if not isinstance(spec, EngineSpec):
         raise ValueError('EngineSpec requires a valid engine name.')
+    _validate_identifier(spec.name, 'engine name')
     if spec.name in _REGISTERED_ENGINES and not replace:
         raise ValueError(f'Retrieval engine "{spec.name}" is already registered.')
     _REGISTERED_ENGINES[spec.name] = spec
@@ -2227,6 +2337,7 @@ def _resolve_engines(
 ) -> list[EngineSpec]:
     pool: dict[str, EngineSpec] = dict(_REGISTERED_ENGINES)
     for name, entry in (custom_engines or {}).items():
+        _validate_identifier(name, 'engine name')
         if isinstance(entry, EngineSpec):
             pool[name] = entry
         elif callable(entry):
@@ -2648,16 +2759,17 @@ def evaluate_golden_set(
 def list_reports(lib, *, limit: int = 25) -> list[dict[str, Any]]:
     """List saved private evaluation reports newest-first (read-only)."""
     folder = _reports_dir(lib)
-    if not folder.exists():
-        return []
     limit = max(1, min(int(limit), 200))
     summaries: list[dict[str, Any]] = []
-    with os.scandir(folder) as it:
-        entries = sorted(
-            (e for e in it if e.name.startswith('eval_') and e.name.endswith('.json') and e.is_file(follow_symlinks=False)),
-            key=lambda e: e.name,
-            reverse=True,
-        )
+    try:
+        with os.scandir(folder) as it:
+            entries = sorted(
+                (e for e in it if e.name.startswith('eval_') and e.name.endswith('.json') and e.is_file(follow_symlinks=False)),
+                key=lambda e: e.name,
+                reverse=True,
+            )
+    except FileNotFoundError:
+        return []
     for entry in entries:
         path = folder / entry.name
         try:

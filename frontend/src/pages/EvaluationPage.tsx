@@ -15,46 +15,48 @@ import { ErrorMessage } from '../ui';
 
 type JudgmentValue = 'unjudged' | 'relevant' | 'not_relevant';
 
-function hasBootstrapCi(metric: JsonObject): boolean {
-  return (
+function getBootstrapCi(metric: JsonObject): { low: number; high: number } | null {
+  if (
     typeof metric.ci_low === 'number' &&
+    Number.isFinite(metric.ci_low) &&
     typeof metric.ci_high === 'number' &&
+    Number.isFinite(metric.ci_high) &&
     number(metric.n) >= 2 &&
     typeof metric.resamples === 'number' &&
     metric.resamples > 0
-  );
+  ) {
+    return { low: metric.ci_low, high: metric.ci_high };
+  }
+  return null;
 }
 
 function formatMetricCi(metric: JsonObject): string {
   const mean = metric.mean;
-  if (typeof mean !== 'number') return 'Not available';
-  if (hasBootstrapCi(metric)) {
-    const low = metric.ci_low as number;
-    const high = metric.ci_high as number;
-    return `${(mean * 100).toFixed(1)}% (${(low * 100).toFixed(1)}%–${(high * 100).toFixed(1)}%)`;
+  if (typeof mean !== 'number' || !Number.isFinite(mean)) return 'Not available';
+  const ci = getBootstrapCi(metric);
+  if (ci) {
+    return `${(mean * 100).toFixed(1)}% (${(ci.low * 100).toFixed(1)}%–${(ci.high * 100).toFixed(1)}%)`;
   }
   return `${(mean * 100).toFixed(1)}%`;
 }
 
 function formatMrrCi(metric: JsonObject): string {
   const mean = metric.mean;
-  if (typeof mean !== 'number') return 'Not available';
-  if (hasBootstrapCi(metric)) {
-    const low = metric.ci_low as number;
-    const high = metric.ci_high as number;
-    return `${mean.toFixed(3)} [${low.toFixed(3)}, ${high.toFixed(3)}]`;
+  if (typeof mean !== 'number' || !Number.isFinite(mean)) return 'Not available';
+  const ci = getBootstrapCi(metric);
+  if (ci) {
+    return `${mean.toFixed(3)} [${ci.low.toFixed(3)}, ${ci.high.toFixed(3)}]`;
   }
   return mean.toFixed(3);
 }
 
 function formatDeltaCi(metric: JsonObject): string {
   const mean = metric.mean;
-  if (typeof mean !== 'number') return 'Not available';
+  if (typeof mean !== 'number' || !Number.isFinite(mean)) return 'Not available';
   const sign = (n: number) => (n >= 0 ? `+${n.toFixed(3)}` : n.toFixed(3));
-  if (hasBootstrapCi(metric)) {
-    const low = metric.ci_low as number;
-    const high = metric.ci_high as number;
-    return `${sign(mean)} [${sign(low)}, ${sign(high)}]`;
+  const ci = getBootstrapCi(metric);
+  if (ci) {
+    return `${sign(mean)} [${sign(ci.low)}, ${sign(ci.high)}]`;
   }
   return sign(mean);
 }
@@ -257,7 +259,7 @@ export function EvaluationPage() {
             : '/evaluation';
         await client.invalidateQueries({ queryKey: ['page'], refetchType: 'none' });
         if (stillHere()) {
-          if (target === address) {
+          if (target === address + location.hash) {
             const refreshed = await query.refetch();
             if (stillHere()) {
               if (refreshed.error) {
@@ -308,13 +310,16 @@ export function EvaluationPage() {
 
   function reloadFromConflict() {
     if (!conflictPage) return;
-    const nextPage = {
-      ...conflictPage,
-      data: {
-        ...conflictPage.data,
-        error: '',
-      },
-    } as UiPage;
+    const nextPage: UiPage =
+      conflictPage.page === 'evaluation'
+        ? {
+            ...conflictPage,
+            data: {
+              ...conflictPage.data,
+              error: '',
+            },
+          }
+        : conflictPage;
     setConflictPage(null);
     setActionError('');
     syncedEntityRef.current = '';

@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 
-test('evaluation review flow is accessible in light and dark modes and reflows at 200% text', async ({
+test('evaluation review flow is accessible in paper, dark, and high-contrast modes and reflows at 200% text', async ({
   page,
 }) => {
   await page.goto('/status');
@@ -21,20 +21,29 @@ test('evaluation review flow is accessible in light and dark modes and reflows a
     'Copper birds gather beside the river.',
   );
 
-  // Run axe-core WCAG 2.1 AA audit in light mode.
-  await page.getByLabel('Appearance').selectOption('light');
-  const lightAudit = await new AxeBuilder({ page })
+  // Run axe-core WCAG 2.1 AA audit in Paper mode.
+  await page.getByLabel('Appearance').selectOption('paper');
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'paper');
+  const paperAudit = await new AxeBuilder({ page })
     .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
     .analyze();
-  expect(lightAudit.violations.map((v) => `${v.id}: ${v.description}`)).toEqual([]);
+  expect(paperAudit.violations.map((v) => `${v.id}: ${v.description}`)).toEqual([]);
 
-  // Run axe-core WCAG 2.1 AA audit in dark mode.
+  // Run axe-core WCAG 2.1 AA audit in Dark mode.
   await page.getByLabel('Appearance').selectOption('dark');
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   const darkAudit = await new AxeBuilder({ page })
     .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
     .analyze();
   expect(darkAudit.violations.map((v) => `${v.id}: ${v.description}`)).toEqual([]);
+
+  // Run axe-core WCAG 2.1 AA audit in High contrast mode.
+  await page.getByLabel('Appearance').selectOption('high-contrast');
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'high-contrast');
+  const highContrastAudit = await new AxeBuilder({ page })
+    .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+    .analyze();
+  expect(highContrastAudit.violations.map((v) => `${v.id}: ${v.description}`)).toEqual([]);
 
   // Check 320px narrow viewport & 200% enlarged text reflow (no horizontal overflow).
   await page.setViewportSize({ width: 640, height: 900 });

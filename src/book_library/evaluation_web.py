@@ -195,6 +195,14 @@ def _build_view_payload(
     }
 
 
+def _eval_identifier(identifier, value: str) -> str:
+    checked = identifier(value)
+    try:
+        return ev._validate_identifier(checked, 'query ID')
+    except ValueError:
+        raise HTTPException(400, 'That item identifier is not valid.') from None
+
+
 def register_evaluation_routes(app, library, page, form, call, identifier):
     async def render(
         request: Request,
@@ -238,7 +246,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
         notice: str = Query('', max_length=40),
     ):
         if query_id:
-            identifier(query_id)
+            _eval_identifier(identifier, query_id)
         return await render(
             request,
             status=status,
@@ -251,7 +259,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
     @app.post('/evaluation/judge')
     async def evaluation_judge(request: Request):
         data = await form(request)
-        query_id = identifier(data.get('query_id', ''))
+        query_id = _eval_identifier(identifier, data.get('query_id', ''))
         filter_status = data.get('filter_status', 'pending') or 'pending'
         filter_query_type = data.get('filter_query_type', '') or ''
         if filter_status != 'all' and filter_status not in ev.QUERY_STATUSES:
@@ -349,7 +357,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
     @app.post('/evaluation/refresh-candidates')
     async def evaluation_refresh_candidates(request: Request):
         data = await form(request)
-        query_id = identifier(data.get('query_id', ''))
+        query_id = _eval_identifier(identifier, data.get('query_id', ''))
         filter_status = data.get('filter_status', 'pending') or 'pending'
         filter_query_type = data.get('filter_query_type', '') or ''
         if filter_status != 'all' and filter_status not in ev.QUERY_STATUSES:
@@ -393,7 +401,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
         filter_query_type = data.get('filter_query_type', '') or ''
         query_id = data.get('query_id', '').strip()
         if query_id:
-            identifier(query_id)
+            _eval_identifier(identifier, query_id)
         if filter_status != 'all' and filter_status not in ev.QUERY_STATUSES:
             filter_status = 'pending'
         if filter_query_type and filter_query_type not in ev.QUERY_TYPES:
@@ -444,7 +452,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
         filter_query_type = data.get('filter_query_type', '') or ''
         query_id = data.get('query_id', '').strip()
         if query_id:
-            identifier(query_id)
+            _eval_identifier(identifier, query_id)
         if filter_status != 'all' and filter_status not in ev.QUERY_STATUSES:
             filter_status = 'pending'
         if filter_query_type and filter_query_type not in ev.QUERY_TYPES:
@@ -458,6 +466,16 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
                 query_type=filter_query_type,
                 query_id=query_id,
                 error=str(exc),
+                status_code=400,
+                allow_missing_query_id=True,
+            )
+        except OSError:
+            return await render(
+                request,
+                status=filter_status,
+                query_type=filter_query_type,
+                query_id=query_id,
+                error='Could not read the frozen pilot evaluation report.',
                 status_code=400,
                 allow_missing_query_id=True,
             )

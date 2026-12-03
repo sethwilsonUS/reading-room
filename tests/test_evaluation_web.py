@@ -58,6 +58,8 @@ def test_evaluation_get_is_readonly_and_validates_schema(eval_client):
     assert untrusted['message'] == ''
     assert client.get('/api/ui/evaluation?status=invalid').status_code == 400
     assert client.get('/api/ui/evaluation?query_type=invalid').status_code == 400
+    assert client.get('/api/ui/evaluation?query_id=..').status_code == 400
+    assert client.get('/api/ui/evaluation?query_id=.hidden').status_code == 400
     assert client.get('/api/ui/evaluation?query_id=evalq_nonexistent').status_code == 404
 
 
@@ -362,5 +364,15 @@ def test_evaluation_web_corrupt_sidecars_extra_not_relevant_and_concurrent_edge_
     assert 'notice=approved' in committed.json()['redirect']
     monkeypatch.setattr(ev, 'load_golden_set', real_load)
     assert ev.get_query(lib, q_new['id'])['query']['status'] == 'approved'
+
+    # OSError while reading pilot baseline during import returns HTTP 400 with a safe message (no OS path leaked).
+    def raise_oserror(*_a, **_kw):
+        raise PermissionError('/private/secret/pilot/evaluation.json')
+
+    monkeypatch.setattr(ev, 'import_pilot_baseline', raise_oserror)
+    failed_imp = _post(client, '/evaluation/baseline/import', {'filter_status': 'pending', 'filter_query_type': '', 'query_id': ''})
+    imp_err = _page_data(failed_imp, status=400)
+    assert 'could not read the frozen pilot' in imp_err['error'].lower()
+    assert '/private/secret' not in imp_err['error']
 
 

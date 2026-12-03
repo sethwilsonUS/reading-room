@@ -3617,9 +3617,14 @@
       border: 2px solid var(--control-border);
       box-shadow: none;
     }
+    :root[data-theme='high-contrast'] .eval-radio-label:has(input:checked) {
+      border: 2px solid var(--focus);
+    }
   }
   @media (max-width: 600px) {
-    .project-activity-bar {
+    .project-activity-bar,
+    .eval-query-card,
+    .eval-candidate-item {
       padding: 0.75rem 0.65rem;
     }
   }
@@ -3632,7 +3637,9 @@
     .work-record-redaction-card,
     .work-record-preview-box,
     .work-record-dialog,
-    button.danger-button {
+    button.danger-button,
+    .eval-query-card,
+    .eval-candidate-item {
       border: 1px solid CanvasText;
     }
     .eval-radio-label:has(input:checked) {
@@ -3660,6 +3667,7 @@
     .work-record-dialog-backdrop,
     .danger-button,
     .live-regions,
+    .eval-live,
     .eval-filters,
     .eval-pager,
     .eval-actions,
@@ -3679,7 +3687,9 @@
     .work-record-panel,
     .work-record-entry,
     .work-record-conversation,
-    .work-record-redaction-card {
+    .work-record-redaction-card,
+    .eval-query-card,
+    .eval-candidate-item {
       background: white;
       border: 1px solid #999;
       break-inside: avoid;

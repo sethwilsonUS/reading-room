@@ -1082,5 +1082,101 @@ def test_corrupt_sidecars_malformed_golden_set_surrogates_symlinks_and_cli_revie
     assert any('baseline reference' in w.lower() for w in rep_bad_base['warnings'])
 
 
+def test_strict_identifier_control_chars_schema_sharded_batch_and_symlink_cache_guards(synthetic_library, tmp_path):
+    lib, passages = synthetic_library
+    p_water = passages['Water and memory']['id']
+    w_water = passages['Water and memory']['work_id']
+    p_julian = passages['Julian of Norwich']['id']
+    w_julian = passages['Julian of Norwich']['work_id']
 
+    # Dot-segment and leading-dot IDs are rejected across query, passage, and engine boundaries.
+    for bad_id in ('.', '..', '.hidden', 'a..b', '../escape'):
+        with pytest.raises(ValueError):
+            ev.get_query(lib, bad_id)
+        with pytest.raises(ValueError):
+            ev.add_query(lib, 'valid query text', relevant_passage_ids=[bad_id], populate_candidates=False)
+        with pytest.raises(ValueError):
+            ev.register_engine(ev.EngineSpec(bad_id, 'Invalid name', lambda *_a: []))
+        with pytest.raises(ValueError):
+            ev.evaluate_golden_set(
+                lib,
+                engines=[bad_id],
+                custom_engines={bad_id: lambda *_a: []},
+                golden_set={'version': 1, 'queries': [{'id': 'evalq_ok', 'query': 'copper birds', 'status': 'approved', 'relevant_passage_ids': [p_water]}]},
+                resamples=0,
+                save=False,
+            )
+
+    # Control characters including DEL (0x7f) are rejected; CRLF in notes is normalized to LF.
+    with pytest.raises(ValueError, match='control characters'):
+        ev.add_query(lib, 'bad\x00query', populate_candidates=False)
+    with pytest.raises(ValueError, match='control characters'):
+        ev.add_query(lib, 'bad\x7fquery', populate_candidates=False)
+    added = ev.add_query(
+        lib,
+        'copper birds beside the river',
+        notes='Line one\r\nLine two\rLine three',
+        relevant_passage_ids=[p_water],
+        status='approved',
+        populate_candidates=False,
+    )
+    assert added['query']['notes'] == 'Line one\nLine two\nLine three'
+    with pytest.raises(ValueError, match='control characters'):
+        ev.update_judgment(lib, added['query']['id'], notes='bad\x7fnote')
+
+    # Strict schema validation rejects JSON null / wrong types instead of silently coercing or dropping.
+    gs_path = lib.state / 'evaluation' / 'golden-set.json'
+    bad_payloads = [
+        {'schema_version': 1, 'version': 1, 'queries': [{'id': 'evalq_1', 'query': 'ok', 'query_type': None}]},
+        {'schema_version': 1, 'version': 1, 'queries': [{'id': 'evalq_1', 'query': 'ok', 'status': 'typo'}]},
+        {'schema_version': 1, 'version': 1, 'queries': [{'id': 'evalq_1', 'query': 'ok', 'has_cached_embedding': 'false'}]},
+        {'schema_version': 1, 'version': 1, 'queries': [{'id': 'evalq_1', 'query': 'ok', 'candidates': [None]}]},
+        {'schema_version': 1, 'version': 1, 'queries': [{'id': 'evalq_1', 'query': 'ok', 'created_at': 12345}]},
+    ]
+    for payload in bad_payloads:
+        gs_path.write_text(json.dumps(payload), encoding='utf-8')
+        with pytest.raises(ValueError):
+            ev.load_golden_set(lib)
+
+    # Boolean values in bootstrap_ci are rejected cleanly.
+    with pytest.raises(ValueError, match='finite numbers'):
+        ev.bootstrap_ci([True, False])  # type: ignore[list-item]
+
+    # Batched _passage_metadata resolves both hinted and unhinted/stale-hint passages across works.
+    meta = ev._passage_metadata(
+        lib,
+        [p_water, p_julian, p_water, 'passage_missing'],
+        work_hints={p_water: w_water, p_julian: 'work_stale_hint'},
+    )
+    assert set(meta) == {p_water, p_julian}
+    assert meta[p_water]['work_id'] == w_water
+    assert meta[p_julian]['work_id'] == w_julian
+
+    # Semantic search rejects lone UTF-16 surrogates cleanly and refuses symlinked query cache dirs.
+    approve(lib, 'local')
+    sem.build_index(lib)
+    with pytest.raises(ValueError, match='UTF-8'):
+        sem.search(lib, 'surrogate \ud800 query')
+    queries_root = lib.state / 'semantic' / 'queries'
+    outside_dir = tmp_path / 'outside-qcache'
+    outside_dir.mkdir()
+    if queries_root.exists():
+        import shutil
+        shutil.rmtree(queries_root)
+    queries_root.symlink_to(outside_dir)
+    with pytest.raises(ValueError, match='ordinary directory'):
+        sem.search(lib, 'copper birds beside the river')
+    with pytest.raises(sem.CachedQueryMissing):
+        sem.search(lib, 'copper birds beside the river', cached_only=True)
+    queries_root.unlink()
+    sem.search(lib, 'copper birds beside the river')
+    config_cache = next(p for p in queries_root.iterdir() if p.is_dir())
+    lock_file = config_cache / 'writer.lock'
+    outside_lock = tmp_path / 'outside-qcache.lock'
+    outside_lock.write_text('', encoding='utf-8')
+    lock_file.unlink()
+    lock_file.symlink_to(outside_lock)
+    with pytest.raises(ValueError, match='lock file'):
+        sem.search(lib, 'another query blocked by symlink lock')
+    lock_file.unlink()
 
