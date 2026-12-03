@@ -99,7 +99,9 @@ export function WorkRecordSection({
     typeof workRecord.enabled === 'boolean'
       ? workRecord.enabled
       : project.work_record_enabled === true;
-  const hasExplicitOverride = workRecord.override === true || workRecord.override === false;
+  const effectiveOverride =
+    workRecord.override !== undefined ? workRecord.override : project.work_record_override;
+  const hasExplicitOverride = effectiveOverride === true || effectiveOverride === false;
   const source = text(workRecord.source, text(project.work_record_source, 'default'));
   const verification = object(workRecord.verification);
   const summary = object(workRecord.summary);
@@ -181,20 +183,30 @@ export function WorkRecordSection({
           </div>
           <div>
             <dt>Author’s work entries</dt>
-            <dd>{number(summary.author_work_count)}</dd>
+            <dd>
+              {verificationUnavailable
+                ? 'Unavailable (refresh needed)'
+                : number(summary.author_work_count)}
+            </dd>
           </div>
           <div>
             <dt>AI assistance entries</dt>
             <dd>
-              {number(summary.ai_assistance_count)} ({number(summary.manual_ai_count)} Manual AI{' '}
-              {number(summary.manual_ai_count) === 1 ? 'entry' : 'entries'},{' '}
-              {number(summary.agent_action_count)} agent{' '}
-              {number(summary.agent_action_count) === 1 ? 'action' : 'actions'})
+              {verificationUnavailable ? (
+                'Unavailable (refresh needed)'
+              ) : (
+                <>
+                  {number(summary.ai_assistance_count)} ({number(summary.manual_ai_count)} Manual AI{' '}
+                  {number(summary.manual_ai_count) === 1 ? 'entry' : 'entries'},{' '}
+                  {number(summary.agent_action_count)} agent{' '}
+                  {number(summary.agent_action_count) === 1 ? 'action' : 'actions'})
+                </>
+              )}
             </dd>
           </div>
           <div>
             <dt>Total chained entries</dt>
-            <dd>{entryCount}</dd>
+            <dd>{verificationUnavailable ? 'Unavailable (refresh needed)' : entryCount}</dd>
           </div>
           {headHash && (
             <div>
@@ -384,6 +396,12 @@ export function WorkRecordSection({
 
       <div className="work-record-entries">
         <h3 id="work-record-timeline-heading">Recorded entries</h3>
+        {verificationUnavailable && entries.length > 0 && (
+          <p className="hint">
+            Showing the most recently saved entry. Reload the page to view the full timeline and
+            verification status.
+          </p>
+        )}
         {entries.length > 0 ? (
           <ol className="project-card-list work-record-list">
             {entries.map((entry, idx) => {
@@ -473,6 +491,10 @@ export function WorkRecordSection({
               );
             })}
           </ol>
+        ) : verificationUnavailable ? (
+          <p className="empty-state">
+            Work-record entries could not be loaded. Reload the page to view recorded entries.
+          </p>
         ) : (
           <p className="empty-state">No work-record entries recorded yet.</p>
         )}

@@ -228,6 +228,7 @@ def validate_iso_date(value: Any, label: str = 'Date') -> str:
 def validate_timestamp(value: Any, label: str = 'Timestamp') -> str:
     if not isinstance(value, str):
         raise ValueError(f'{label} must be an ISO-8601 timestamp string.')
+    _assert_utf8_encodable(value, label)
     cleaned = value.strip()
     if not cleaned:
         raise ValueError(f'{label} is required.')

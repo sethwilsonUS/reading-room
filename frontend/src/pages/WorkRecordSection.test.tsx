@@ -489,11 +489,52 @@ describe('Project work record UI controls', () => {
     );
     expect(screen.getByRole('alert')).toHaveTextContent('could not refresh research history');
     expect(screen.getByText('Refresh needed')).toBeInTheDocument();
+    expect(screen.getAllByText('Unavailable (refresh needed)')).toHaveLength(3);
+    expect(
+      screen.getByText(/Showing the most recently saved entry\. Reload the page/i),
+    ).toBeInTheDocument();
     expect(screen.queryByText('Verified intact')).not.toBeInTheDocument();
     expect(screen.queryByText('Integrity warning — tampering detected')).not.toBeInTheDocument();
     // Form cleared so the user is not prompted to submit a duplicate attestation.
     expect(screen.getByLabelText('AI tool or platform')).toHaveValue('');
     expect(screen.getByLabelText('Description of AI assistance')).toHaveValue('');
+  });
+
+  it('hides empty-record claim when unavailable with no entries and honors explicit null override', () => {
+    const unavailableEmpty = makeProjectPage({
+      project: { work_record_override: true },
+      work_record: {
+        override: null,
+        verification: { valid: null, status: 'unavailable', issues: [] },
+        entries: [],
+      },
+    });
+    const { unmount } = renderWithMockFetch(
+      <ProjectDetailPage />,
+      unavailableEmpty,
+      '/projects/project_01',
+      () => Response.json(unavailableEmpty),
+    );
+    expect(screen.getByText('Refresh needed')).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'Work-record entries could not be loaded. Reload the page to view recorded entries.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('No work-record entries recorded yet.')).not.toBeInTheDocument();
+    // Explicit null workRecord.override must NOT fall back to project.work_record_override.
+    expect(screen.queryByRole('button', { name: 'Use default setting' })).not.toBeInTheDocument();
+    unmount();
+
+    // Missing (undefined) workRecord.override falls back cleanly to project.work_record_override.
+    const fallbackOverride = makeProjectPage({
+      project: { work_record_override: true },
+      work_record: { override: undefined },
+    });
+    renderWithMockFetch(<ProjectDetailPage />, fallbackOverride, '/projects/project_01', () =>
+      Response.json(fallbackOverride),
+    );
+    expect(screen.getByRole('button', { name: 'Use default setting' })).toBeInTheDocument();
   });
 
   it('preserves edits typed while a Manual AI save is in flight and aborts export on unmount', async () => {
@@ -580,5 +621,29 @@ describe('Project work record UI controls', () => {
     view.unmount();
     expect(exportSignal?.aborted).toBe(true);
     expect(createObjectUrl).not.toHaveBeenCalled();
+
+    // apiDownload shouldProceed guard blocks download even when signal has not aborted yet.
+    const { apiDownload } = await import('../api');
+    const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === '/api/ui/bootstrap') return Response.json({ csrf: 'tok2' });
+        return new Response('# Export\n', {
+          status: 200,
+          headers: { 'Content-Disposition': 'attachment; filename="stale.md"' },
+        });
+      }),
+    );
+    await expect(
+      apiDownload(
+        '/projects/project_01/work-record/export',
+        { format: 'markdown' },
+        undefined,
+        () => false,
+      ),
+    ).rejects.toThrow(/aborted/i);
+    expect(createObjectUrl).not.toHaveBeenCalled();
+    expect(anchorClick).not.toHaveBeenCalled();
   });
 });

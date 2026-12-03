@@ -313,7 +313,7 @@ def _with_optional_work_record_snapshot(wr_store: WorkRecordStore, decorated: di
     """Attach a read-only work-record snapshot without masking an already-committed toggle."""
     try:
         inspected = wr_store.inspect(decorated['id'])
-    except OSError:
+    except (OSError, ValueError):
         return {'project': decorated, 'work_record': None}
     return {
         'project': decorated,

@@ -176,24 +176,6 @@ class WorkRecordStore:
             pending_obj, _ = parse_pending(record_id, pending_path.read_bytes())
             pending_line_bytes = (canonical_json(pending_obj['entry']) + '\n').encode('utf-8')
             if verification.entry_count > 0:
-                # If a short write left a strict non-empty byte prefix of the staged line in
-                # entries.jsonl, append only the missing suffix and fsync while pending.json
-                # remains durable on disk.
-                if log_path.exists():
-                    raw_log = log_path.read_bytes()
-                    if not raw_log.endswith(pending_line_bytes):
-                        last_nl = raw_log.rfind(b'\n')
-                        split_at = last_nl + 1 if last_nl != -1 else 0
-                        partial_bytes = raw_log[split_at:]
-                        if (
-                            0 < len(partial_bytes) < len(pending_line_bytes)
-                            and pending_line_bytes.startswith(partial_bytes)
-                        ):
-                            remainder = pending_line_bytes[len(partial_bytes) :]
-                            with log_path.open('ab') as log_stream:
-                                log_stream.write(remainder)
-                                log_stream.flush()
-                                os.fsync(log_stream.fileno())
                 needs_head = True
                 if head_path.exists():
                     try:
@@ -205,6 +187,25 @@ class WorkRecordStore:
                         )
                     except (OSError, ValueError):
                         needs_head = True
+                # When recovery commits a staged entry into head.json, complete any short write
+                # and always fsync entries.jsonl before writing head.json or removing pending.json.
+                if needs_head and log_path.exists():
+                    raw_log = log_path.read_bytes()
+                    remainder = b''
+                    if not raw_log.endswith(pending_line_bytes):
+                        last_nl = raw_log.rfind(b'\n')
+                        split_at = last_nl + 1 if last_nl != -1 else 0
+                        partial_bytes = raw_log[split_at:]
+                        if (
+                            0 < len(partial_bytes) < len(pending_line_bytes)
+                            and pending_line_bytes.startswith(partial_bytes)
+                        ):
+                            remainder = pending_line_bytes[len(partial_bytes) :]
+                    with log_path.open('ab') as log_stream:
+                        if remainder:
+                            log_stream.write(remainder)
+                            log_stream.flush()
+                        os.fsync(log_stream.fileno())
                 if needs_head:
                     head_payload = build_head(
                         record_id=record_id,
@@ -230,7 +231,7 @@ class WorkRecordStore:
         """Complete or discard any staged ``pending.json`` record under the write lock."""
         cleaned = validate_identifier(record_id, 'record')
         record_dir = self._record_dir(cleaned)
-        if not record_dir.exists() or not (record_dir / PENDING_FILENAME).exists():
+        if not record_dir.exists():
             return self.verify(cleaned)
         with self._write_lock(record_dir):
             verification, _ = self._recover_pending_unlocked(cleaned, record_dir)

@@ -1149,6 +1149,14 @@ def test_unpaired_surrogates_rejected_without_crashing_verify_inspect_or_export(
         store.append('rec_surr', actor=Actor.user(), entry_type='author_note', summary='Bad \ud800 text')
     with pytest.raises(ValueError, match='surrogate'):
         store.append('rec_surr', actor=Actor.user(), entry_type='author_note', summary='Ok', details={'k': 'Bad \udfff'})
+    with pytest.raises(ValueError, match='surrogate'):
+        store.append(
+            'rec_surr',
+            actor=Actor.user(),
+            entry_type='author_note',
+            summary='Bad timestamp separator.',
+            timestamp='2026-12-01\ud80010:00:00+00:00',
+        )
 
     # Tampered JSONL containing an escaped unpaired surrogate must NOT crash verify/inspect/export.
     store.append(
@@ -1203,4 +1211,121 @@ def test_synchronized_read_retries_when_first_writer_creates_lock_mid_snapshot(t
     assert res.valid is True
     assert res.entry_count == 1
     assert calls['count'] == 2
+
+
+def test_synchronized_read_discards_stale_non_raising_snapshot_when_lock_appears(tmp_path, monkeypatch):
+    """If an unlocked read returns a stale snapshot without raising while .lock appears, discard & retry under LOCK_SH."""
+    from book_library.work_record.models import VerificationResult
+
+    store = WorkRecordStore(tmp_path / 'records')
+    store.append(
+        'rec_stale',
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Real entry.',
+        timestamp='2026-12-01T10:00:00+00:00',
+    )
+    rec_dir = tmp_path / 'records' / 'rec_stale'
+    lock_path = rec_dir / LOCK_FILENAME
+    lock_path.unlink()
+
+    real_read = WorkRecordStore._read_and_verify_unlocked
+    calls = {'count': 0}
+
+    def stale_then_fresh(self, record_id, target_dir):
+        calls['count'] += 1
+        if calls['count'] == 1:
+            # Concurrent writer creates .lock mid-read, and unlocked snapshot saw stale empty state.
+            lock_path.write_bytes(b'')
+            return (
+                VerificationResult(
+                    record_id=record_id,
+                    valid=True,
+                    status='empty',
+                    entry_count=0,
+                    head_seq=0,
+                    head_hash=GENESIS_HASH,
+                    issues=(),
+                ),
+                [],
+            )
+        return real_read(self, record_id, target_dir)
+
+    monkeypatch.setattr(WorkRecordStore, '_read_and_verify_unlocked', stale_then_fresh)
+    res = store.verify('rec_stale')
+    assert calls['count'] == 2
+    assert res.valid is True
+    assert res.entry_count == 1
+
+
+def test_recovery_fsyncs_log_before_head_commit_and_recover_locks_existing_records(tmp_path, monkeypatch):
+    """Recovery fsyncs entries.jsonl before head.json even when all bytes exist, and recover() locks existing records."""
+    import os
+    from book_library.work_record import store as store_mod
+
+    store = WorkRecordStore(tmp_path / 'records')
+    e1 = store.append(
+        'rec_sync',
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Committed entry 1.',
+        timestamp='2026-12-01T10:00:00+00:00',
+    )
+    rec_dir = tmp_path / 'records' / 'rec_sync'
+    staged = build_entry(
+        record_id='rec_sync',
+        seq=2,
+        prev_hash=e1.content_hash,
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Full staged line awaiting fsync and head commit.',
+        timestamp='2026-12-01T10:05:00+00:00',
+    )
+    pending = build_pending(
+        record_id='rec_sync',
+        expected_entry_count=1,
+        expected_head_seq=1,
+        expected_head_hash=e1.content_hash,
+        entry=staged,
+    )
+    (rec_dir / PENDING_FILENAME).write_text(json.dumps(pending) + '\n', encoding='utf-8')
+    with (rec_dir / LOG_FILENAME).open('ab') as log_f:
+        log_f.write((canonical_json(staged.to_dict()) + '\n').encode('utf-8'))
+
+    events: list[str] = []
+    real_fsync = os.fsync
+    real_atomic = store_mod._atomic_write_json
+
+    def traced_fsync(fd):
+        events.append('fsync')
+        return real_fsync(fd)
+
+    def traced_atomic(path, payload):
+        events.append(f'atomic:{path.name}')
+        return real_atomic(path, payload)
+
+    monkeypatch.setattr(os, 'fsync', traced_fsync)
+    monkeypatch.setattr(store_mod, '_atomic_write_json', traced_atomic)
+
+    res = store.recover('rec_sync')
+    assert res.valid is True
+    assert res.entry_count == 2
+    assert 'fsync' in events
+    assert f'atomic:{HEAD_FILENAME}' in events
+    assert events.index('fsync') < events.index(f'atomic:{HEAD_FILENAME}')
+
+    # Absent record recover() stays side-effect-free, while existing record recover() acquires _write_lock.
+    assert store.recover('rec_nonexistent').status == 'empty'
+    assert not (tmp_path / 'records' / 'rec_nonexistent').exists()
+
+    lock_entries: list[str] = []
+    real_write_lock = WorkRecordStore._write_lock
+
+    def traced_write_lock(self, target_dir):
+        lock_entries.append(target_dir.name)
+        return real_write_lock(self, target_dir)
+
+    monkeypatch.setattr(WorkRecordStore, '_write_lock', traced_write_lock)
+    assert store.recover('rec_sync').valid is True
+    assert lock_entries == ['rec_sync']
 

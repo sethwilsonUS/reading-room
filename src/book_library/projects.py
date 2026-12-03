@@ -618,6 +618,17 @@ def update_series(
     with writer(lib.state):
         store = load_store(lib)
         series = _require_series(store, cleaned_id)
+        if work_record_enabled is not _UNSET:
+            pending_children = [
+                proj
+                for proj in store['projects'].values()
+                if proj.get('series_id') == cleaned_id and proj.get('work_record_pending_event')
+            ]
+            if pending_children:
+                from .work_records import _flush_pending_governance_locked, work_record_store
+                wr_store = work_record_store(lib)
+                for child in pending_children:
+                    _flush_pending_governance_locked(lib, store, child, wr_store)
         if cleaned_title is not _UNSET:
             series['title'] = cleaned_title
         if cleaned_description is not _UNSET:
@@ -860,6 +871,9 @@ def update_project(
     with writer(lib.state):
         store = load_store(lib)
         project = _require_project(store, cleaned_id)
+        if project.get('work_record_pending_event'):
+            from .work_records import _flush_pending_governance_locked, work_record_store
+            _flush_pending_governance_locked(lib, store, project, work_record_store(lib))
         decorated = _apply_project_update_locked(
             store,
             project,
@@ -882,6 +896,9 @@ def archive_project(lib, project_id: str) -> dict[str, Any]:
     with writer(lib.state):
         store = load_store(lib)
         project = _require_project(store, cleaned_id)
+        if project.get('work_record_pending_event'):
+            from .work_records import _flush_pending_governance_locked, work_record_store
+            _flush_pending_governance_locked(lib, store, project, work_record_store(lib))
         if not project.get('archived'):
             stamp = now()
             project['archived'] = True
@@ -896,6 +913,9 @@ def unarchive_project(lib, project_id: str) -> dict[str, Any]:
     with writer(lib.state):
         store = load_store(lib)
         project = _require_project(store, cleaned_id)
+        if project.get('work_record_pending_event'):
+            from .work_records import _flush_pending_governance_locked, work_record_store
+            _flush_pending_governance_locked(lib, store, project, work_record_store(lib))
         if project.get('archived'):
             project['archived'] = False
             project['archived_at'] = None

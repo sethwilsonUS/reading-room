@@ -62,8 +62,9 @@ function useProjectsPage() {
   const query = usePage(address);
 
   const mountedRef = useRef(false);
-  const locationKeyRef = useRef(location.key);
-  locationKeyRef.current = location.key;
+  const navIdentity = `${address}${location.hash}\u0000${location.key}`;
+  const navIdentityRef = useRef(navIdentity);
+  navIdentityRef.current = navIdentity;
   const requestIdRef = useRef(0);
   const busyRef = useRef(false);
   const frameRef = useRef<number | null>(null);
@@ -91,7 +92,7 @@ function useProjectsPage() {
     downloadAbortRef.current = null;
     setStatusMessage('');
     setErrorMessage('');
-  }, [address]);
+  }, [navIdentity]);
 
   const mutation = useMutation({
     mutationFn: ({ path, fields }: { path: string; fields: Fields }) => apiAction(path, fields),
@@ -118,9 +119,9 @@ function useProjectsPage() {
     }
 
     const reqId = ++requestIdRef.current;
-    const originKey = locationKeyRef.current;
+    const originNav = navIdentityRef.current;
     const stillCurrent = () =>
-      mountedRef.current && locationKeyRef.current === originKey && requestIdRef.current === reqId;
+      mountedRef.current && navIdentityRef.current === originNav && requestIdRef.current === reqId;
 
     try {
       const response = await mutation.mutateAsync({ path, fields });
@@ -186,13 +187,13 @@ function useProjectsPage() {
       frameRef.current = null;
     }
     const reqId = ++requestIdRef.current;
-    const originKey = locationKeyRef.current;
+    const originNav = navIdentityRef.current;
     const controller = new AbortController();
     downloadAbortRef.current = controller;
     const stillCurrent = () =>
-      mountedRef.current && locationKeyRef.current === originKey && requestIdRef.current === reqId;
+      mountedRef.current && navIdentityRef.current === originNav && requestIdRef.current === reqId;
     try {
-      await apiDownload(path, fields, controller.signal);
+      await apiDownload(path, fields, controller.signal, stillCurrent);
       if (!stillCurrent()) return false;
       setStatusMessage(successMessage);
       return true;

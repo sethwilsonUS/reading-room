@@ -155,10 +155,13 @@ export async function apiDownload(
   path: string,
   fields: Fields,
   signal?: AbortSignal,
+  shouldProceed?: () => boolean,
 ): Promise<void> {
   const response = await actionResponse(path, fields, signal);
   const blob = await response.blob();
-  if (signal?.aborted) throw new DOMException('The download was aborted.', 'AbortError');
+  if (signal?.aborted || (shouldProceed && !shouldProceed())) {
+    throw new DOMException('The download was aborted.', 'AbortError');
+  }
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;

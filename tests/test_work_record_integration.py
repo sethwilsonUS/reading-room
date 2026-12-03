@@ -544,15 +544,25 @@ def test_cli_export_output_refuses_to_overwrite_existing_file(tmp_path, monkeypa
     assert meta['bytes_written'] > 0
     assert fresh.is_file()
 
-    # When hard links are unsupported, atomic no-clobber rename still publishes fresh paths atomically.
+    # When hard links are unsupported, atomic no-clobber publication fallback publishes fresh paths atomically.
     def no_link(_src, _dst):
         raise OSError(errno.EOPNOTSUPP, 'Hard links not supported')
 
     monkeypatch.setattr(os, 'link', no_link)
+    fallback_calls: list[str] = []
+
+    def stub_atomic_rename(src, dst):
+        fallback_calls.append(str(dst))
+        if dst.exists():
+            raise FileExistsError(str(dst))
+        os.replace(src, dst)
+
+    monkeypatch.setattr(work_record_cli, '_atomic_rename_no_clobber', stub_atomic_rename)
     rename_out = tmp_path / 'rename-excl-export.html'
     meta_rename = _run_cli(root, 'work-record', 'export', project['id'], '--format', 'html', '--output', str(rename_out))
     assert meta_rename['bytes_written'] > 0
     assert rename_out.is_file()
+    assert fallback_calls == [str(rename_out)]
 
     # If neither hard links nor atomic no-clobber rename is supported, fail cleanly with zero destination created.
     def no_atomic_rename(_src, _dst):
@@ -711,3 +721,80 @@ def test_toggle_governance_recovery_across_append_and_post_append_failures(tmp_p
         'work_record_disabled',
         'work_record_enabled',
     ]
+
+
+def test_metadata_archive_and_series_updates_flush_pending_governance_and_isolate_snapshot_value_errors(
+    tmp_path,
+    monkeypatch,
+):
+    """Metadata-only updates, archive, and update_series flush pending governance; snapshot ValueError is isolated."""
+    lib = Library(tmp_path / 'books')
+    series = lib.create_series(title='Study Series', work_record_enabled=True)
+    proj = lib.create_project(title='Series Paper', series_id=series['id'])
+    pid = proj['id']
+    real_append = WorkRecordStore.append
+
+    # 1. Stage a failed pause, then call metadata-only update_project(title=...) -> flushes pause first!
+    fail_once = {'flag': True}
+
+    def fail_first_append(self, *args, **kwargs):
+        if fail_once['flag']:
+            fail_once['flag'] = False
+            raise OSError('Simulated append failure')
+        return real_append(self, *args, **kwargs)
+
+    monkeypatch.setattr(WorkRecordStore, 'append', fail_first_append)
+    with pytest.raises(OSError, match='Simulated append failure'):
+        lib.set_project_work_record(pid, enabled=False)
+    assert lib.project(pid)['work_record_enabled'] is True
+
+    renamed = lib.update_project(pid, title='Renamed Series Paper')
+    assert renamed['title'] == 'Renamed Series Paper'
+    assert renamed['work_record_enabled'] is False
+    assert [e['entry_type'] for e in lib.project_work_record(pid)['entries']] == [
+        'work_record_enabled',
+        'work_record_disabled',
+    ]
+
+    # 2. Stage a failed re-enable, then call update_series(work_record_enabled=False):
+    #    - If recovery fails, update_series rejects WITHOUT changing Series default.
+    #    - Once recovery succeeds, child pending event flushes before Series default saves.
+    def always_fail_append(self, *args, **kwargs):
+        raise OSError('Persistent disk error')
+
+    monkeypatch.setattr(WorkRecordStore, 'append', always_fail_append)
+    with pytest.raises(OSError, match='Persistent disk error'):
+        lib.set_project_work_record(pid, enabled=True)
+    with pytest.raises(OSError, match='Persistent disk error'):
+        lib.update_series(series['id'], work_record_enabled=False)
+    assert lib.series(series['id'])['work_record_enabled'] is True
+
+    monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+    updated_series = lib.update_series(series['id'], work_record_enabled=False)
+    assert updated_series['work_record_enabled'] is False
+    assert lib.project(pid)['work_record_enabled'] is True
+    assert [e['entry_type'] for e in lib.project_work_record(pid)['entries']] == [
+        'work_record_enabled',
+        'work_record_disabled',
+        'work_record_enabled',
+    ]
+
+    # 3. Stage a failed pause, then archive_project() flushes pending governance before archiving.
+    fail_once['flag'] = True
+    monkeypatch.setattr(WorkRecordStore, 'append', fail_first_append)
+    with pytest.raises(OSError, match='Simulated append failure'):
+        lib.set_project_work_record(pid, enabled=False)
+    archived = lib.archive_project(pid)
+    assert archived['archived'] is True
+    assert archived['work_record_enabled'] is False
+    assert lib.project_work_record(pid)['entries'][-1]['entry_type'] == 'work_record_disabled'
+    lib.unarchive_project(pid)
+
+    # 4. ValueError during post-commit wr_store.inspect() does not mask a committed toggle.
+    def bad_inspect(*_args, **_kwargs):
+        raise ValueError('Simulated non-ordinary snapshot error')
+
+    monkeypatch.setattr(WorkRecordStore, 'inspect', bad_inspect)
+    toggled = lib.set_project_work_record(pid, enabled=True)
+    assert toggled['project']['work_record_enabled'] is True
+    assert toggled['work_record'] is None
