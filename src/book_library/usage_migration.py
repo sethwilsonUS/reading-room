@@ -22,11 +22,13 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 import copy
 import datetime as dt
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 from typing import Any
 
@@ -35,11 +37,12 @@ from .projects import (
     SCHEMA_VERSION as PROJECTS_SCHEMA_VERSION,
     STORE_FILENAME as PROJECTS_STORE_FILENAME,
     _ID_RE,
+    _build_project_record_locked,
     _clean_id,
     _clean_line,
     load_store,
 )
-from .storage import append_jsonl, atomic_json, now, uid, writer
+from .storage import append_jsonl, now, uid, writer
 
 PLAN_SCHEMA_VERSION = 1
 BACKUP_SCHEMA_VERSION = 1
@@ -147,23 +150,142 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _fsync_dir(path: Path) -> None:
+    """Flush directory entry changes (mkdir, link, rename, unlink) to stable storage."""
+    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
+    dir_fd = os.open(path, flags)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _mkdir_durable(path: Path, *, exist_ok: bool = True) -> None:
+    """Create a directory (and any missing parents) and fsync newly created parent directories."""
+    missing: list[Path] = []
+    cur = path
+    while not cur.exists():
+        if cur.is_symlink():
+            raise ValueError(f'Directory path {cur.name!r} cannot be a symbolic link.')
+        missing.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    if not missing:
+        if not exist_ok:
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(path))
+        return
+    for folder in reversed(missing):
+        folder.mkdir(exist_ok=(True if folder != path else exist_ok))
+        _fsync_dir(folder.parent)
+
+
 def _atomic_bytes(path: Path, data: bytes) -> None:
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix='.' + path.name, dir=path.parent)
+    _mkdir_durable(path.parent, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as stream:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp_name, path)
+        _fsync_dir(path.parent)
     finally:
         if os.path.exists(temp_name):
             os.unlink(temp_name)
 
 
-def _atomic_text(path: Path, text: str) -> None:
-    _atomic_bytes(path, text.encode('utf-8'))
+def _atomic_bytes_no_clobber(path: Path, data: bytes, *, label: str) -> None:
+    """Atomically create `path` without overwriting any existing file or symlink."""
+    path = Path(path)
+    if path.is_symlink() or path.exists():
+        raise ValueError(f'{label} already exists ({path.name}). Choose a new filename instead of overwriting.')
+    _mkdir_durable(path.parent, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temp_name, path)
+        except FileExistsError:
+            raise ValueError(
+                f'{label} already exists ({path.name}). Choose a new filename instead of overwriting.'
+            ) from None
+        _fsync_dir(path.parent)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
+def _atomic_json_fsync(path: Path, data: Any) -> None:
+    payload = (json.dumps(data, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    _atomic_bytes(path, payload)
+
+
+def _read_regular_bytes_nofollow(
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+    label: str,
+    allow_missing: bool = False,
+) -> bytes | None:
+    """Open `path` with O_NOFOLLOW, verify regular file via fstat, and enforce streaming byte bounds."""
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        if allow_missing:
+            return None
+        raise ValueError(f'{label} does not exist or is not a readable regular file.') from None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f'{label} cannot be a symbolic link.') from None
+        if exc.errno == errno.EISDIR:
+            raise ValueError(f'{label} must refer to a regular file, not a directory.') from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f'{label} must refer to a regular file.')
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise ValueError(f'{label} must be at most {max_bytes:,} bytes.')
+        with os.fdopen(fd, 'rb') as stream:
+            fd = -1
+            if max_bytes is None:
+                return stream.read()
+            data = stream.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise ValueError(f'{label} must be at most {max_bytes:,} bytes.')
+            return data
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _check_utf8_text(value: str, label: str) -> str:
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        raise ValueError(f'{label} cannot contain unpaired UTF-16 surrogate characters.') from None
+    return value
+
+
+def _check_no_surrogates_recursive(obj: Any, label: str) -> None:
+    stack = [obj]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            _check_utf8_text(current, label)
+        elif isinstance(current, dict):
+            for k, v in current.items():
+                if isinstance(k, str):
+                    _check_utf8_text(k, label)
+                stack.append(v)
+        elif isinstance(current, list):
+            stack.extend(current)
 
 
 def _is_non_bool_int(value: Any) -> bool:
@@ -171,7 +293,10 @@ def _is_non_bool_int(value: Any) -> bool:
 
 
 def _parse_iso_date(value: Any, label: str = 'Date') -> str:
-    if not isinstance(value, str) or not _ISO_DATE_RE.fullmatch(value):
+    if not isinstance(value, str):
+        raise ValueError(f'{label} must use YYYY-MM-DD format.')
+    _check_utf8_text(value, label)
+    if not _ISO_DATE_RE.fullmatch(value):
         raise ValueError(f'{label} must use YYYY-MM-DD format.')
     try:
         dt.date.fromisoformat(value)
@@ -183,6 +308,9 @@ def _parse_iso_date(value: Any, label: str = 'Date') -> str:
 def _parse_iso_timestamp(value: Any, label: str = 'Timestamp') -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f'{label} must be an ISO-8601 timestamp string.')
+    _check_utf8_text(value, label)
+    if len(value) > 10 and value[10] not in ('T', 't', ' '):
+        raise ValueError(f'{label} {value!r} is not a valid ISO-8601 timestamp.')
     try:
         dt.datetime.fromisoformat(value)
     except ValueError:
@@ -202,10 +330,13 @@ def _check_no_symlinks_under(anchor: Path, rel: Path, label: str) -> Path:
 def _check_state_dir(lib) -> None:
     if lib.state.is_symlink() or (lib.state.exists() and not lib.state.is_dir()):
         raise ValueError('Research-use migration requires an ordinary .library directory.')
-    for filename in (USAGE_FILENAME, PROJECTS_STORE_FILENAME):
+    for filename in ('writer.lock', USAGE_FILENAME, PROJECTS_STORE_FILENAME):
         path = lib.state / filename
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise ValueError(f'Private library file {filename!r} must be an ordinary regular file.')
+    work_records_dir = lib.state / 'work-records'
+    if work_records_dir.is_symlink() or (work_records_dir.exists() and not work_records_dir.is_dir()):
+        raise ValueError("Private directory 'work-records' must be an ordinary directory.")
     mig_dir = lib.state / MIGRATIONS_DIRNAME
     if mig_dir.is_symlink() or (mig_dir.exists() and not mig_dir.is_dir()):
         raise ValueError(f'Private directory {MIGRATIONS_DIRNAME!r} must be an ordinary directory.')
@@ -215,6 +346,43 @@ def _check_state_dir(lib) -> None:
     history_path = mig_dir / HISTORY_FILENAME
     if history_path.is_symlink() or (history_path.exists() and not history_path.is_file()):
         raise ValueError('Migration history log must be an ordinary regular file.')
+
+
+def _load_projects_store_strict(lib) -> dict[str, Any]:
+    """Read and strictly validate `projects.json`, failing closed on JSON `null`, symlinks, or surrogates."""
+    projects_path = lib.state / PROJECTS_STORE_FILENAME
+    raw_bytes = _read_regular_bytes_nofollow(
+        projects_path,
+        label=f'Private projects store ({PROJECTS_STORE_FILENAME})',
+        allow_missing=True,
+    )
+    if raw_bytes is not None:
+        try:
+            text = raw_bytes.decode('utf-8')
+        except UnicodeDecodeError:
+            raise ValueError('The private projects store must be valid UTF-8 text.') from None
+        try:
+            parsed = json.loads(text)
+        except ValueError as exc:
+            raise ValueError(f'The private projects store contains invalid JSON: {exc.msg}.') from None
+        if not isinstance(parsed, dict):
+            raise ValueError('The private projects store must be a JSON object.')
+        _check_no_surrogates_recursive(parsed, 'Private projects store')
+    return load_store(lib)
+
+
+def _flush_all_pending_work_records_locked(lib, store: dict[str, Any]) -> bool:
+    """Flush any pending work-record governance events on existing projects (caller holds writer(lib.state))."""
+    pending_projects = [
+        proj for proj in store['projects'].values() if proj.get('work_record_pending_event')
+    ]
+    if not pending_projects:
+        return False
+    from .work_records import _flush_pending_governance_locked, work_record_store
+    wr_store = work_record_store(lib)
+    for proj in pending_projects:
+        _flush_pending_governance_locked(lib, store, proj, wr_store)
+    return True
 
 
 def _resolve_plan_path(lib, raw_plan: str | Path, *, for_write: bool = False, label: str = 'Migration plan path') -> Path:
@@ -288,12 +456,8 @@ def _resolve_plan_path(lib, raw_plan: str | Path, *, for_write: bool = False, la
 def _read_bounded_json_file(path: Path, *, max_bytes: int, label: str, reject_symlink: bool = True) -> tuple[bytes, Any]:
     if reject_symlink and path.is_symlink():
         raise ValueError(f'{label} cannot be a symbolic link.')
-    if not path.exists() or not path.is_file():
-        raise ValueError(f'{label} does not exist or is not a readable regular file.')
-    size = path.stat().st_size
-    if size > max_bytes:
-        raise ValueError(f'{label} must be at most {max_bytes:,} bytes.')
-    raw_bytes = path.read_bytes()
+    raw_bytes = _read_regular_bytes_nofollow(path, max_bytes=max_bytes, label=label)
+    assert raw_bytes is not None
     try:
         text = raw_bytes.decode('utf-8')
     except UnicodeDecodeError:
@@ -302,15 +466,20 @@ def _read_bounded_json_file(path: Path, *, max_bytes: int, label: str, reject_sy
         parsed = json.loads(text)
     except ValueError as exc:
         raise ValueError(f'{label} contains invalid JSON: {exc.msg}.') from None
+    _check_no_surrogates_recursive(parsed, label)
     return raw_bytes, parsed
 
 
 def _load_rules_file(path: Path) -> dict[str, Any]:
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in str(path)):
+    raw_path_text = str(path)
+    _check_utf8_text(raw_path_text, 'Rules file path')
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path_text):
         raise ValueError('Rules file path cannot contain control characters.')
     if path.is_symlink():
         raise ValueError('Rules file cannot be a symbolic link.')
     _, parsed = _read_bounded_json_file(path, max_bytes=MAX_RULES_BYTES, label='Migration rules file')
+    if parsed is None:
+        raise ValueError('Migration rules file must contain a JSON object, not null.')
     return _validate_rules(parsed)
 
 
@@ -325,6 +494,7 @@ def _validate_rules(raw: Any) -> dict[str, Any]:
         }
     if not isinstance(raw, dict):
         raise ValueError('Migration rules must be a JSON object.')
+    _check_no_surrogates_recursive(raw, 'Migration rules')
     unknown = sorted(set(raw) - ALLOWED_RULES_KEYS)
     if unknown:
         raise ValueError(f"Unknown migration rules field(s): {', '.join(unknown)}.")
@@ -389,11 +559,11 @@ def _validate_rules(raw: Any) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def _read_usage_events_strict(lib) -> tuple[list[dict[str, Any]], bytes | None]:
-    """Read `usage.jsonl` strictly without silently dropping corrupt lines."""
+    """Read `usage.jsonl` strictly via O_NOFOLLOW without silently dropping corrupt lines."""
     path = lib.state / USAGE_FILENAME
-    if not path.exists():
+    raw_bytes = _read_regular_bytes_nofollow(path, label=USAGE_FILENAME, allow_missing=True)
+    if raw_bytes is None:
         return [], None
-    raw_bytes = path.read_bytes()
     try:
         text = raw_bytes.decode('utf-8')
     except UnicodeDecodeError:
@@ -410,6 +580,7 @@ def _read_usage_events_strict(lib) -> tuple[list[dict[str, Any]], bytes | None]:
             ) from None
         if not isinstance(obj, dict):
             raise ValueError(f'usage.jsonl line {lineno} must be a JSON object.')
+        _check_no_surrogates_recursive(obj, f'usage.jsonl line {lineno}')
         if 'project_id' in obj and obj['project_id'] is not None:
             if not isinstance(obj['project_id'], str) or not obj['project_id'].strip():
                 raise ValueError(f'usage.jsonl line {lineno} has an invalid project_id value.')
@@ -1480,9 +1651,9 @@ def _render_review_markdown(plan: dict[str, Any], plan_rel_path: str) -> str:
 
 def _read_history_strict(lib) -> list[dict[str, Any]]:
     path = lib.state / MIGRATIONS_DIRNAME / HISTORY_FILENAME
-    if not path.exists():
+    raw_bytes = _read_regular_bytes_nofollow(path, label='Migration history log', allow_missing=True)
+    if raw_bytes is None:
         return []
-    raw_bytes = path.read_bytes()
     try:
         text = raw_bytes.decode('utf-8')
     except UnicodeDecodeError:
@@ -1497,6 +1668,7 @@ def _read_history_strict(lib) -> list[dict[str, Any]]:
             raise ValueError(f'Migration history line {lineno} contains invalid JSON ({exc.msg}).') from None
         if not isinstance(item, dict):
             raise ValueError(f'Migration history line {lineno} must be a JSON object.')
+        _check_no_surrogates_recursive(item, f'Migration history line {lineno}')
         records.append(item)
     return records
 
@@ -1564,9 +1736,9 @@ def _active_already_applied_receipt(
 
 
 def _file_digest_info(path: Path) -> dict[str, Any]:
-    if not path.exists():
+    data = _read_regular_bytes_nofollow(path, label=path.name, allow_missing=True)
+    if data is None:
         return {'existed': False, 'sha256': None, 'size': 0}
-    data = path.read_bytes()
     return {'existed': True, 'sha256': _sha256_bytes(data), 'size': len(data)}
 
 
@@ -1583,6 +1755,7 @@ def _validate_plan_document(
     """Validate a reviewed (and optionally hand-edited) migration plan strictly."""
     if not isinstance(plan, dict):
         raise ValueError('Migration plan must be a JSON object.')
+    _check_no_surrogates_recursive(plan, 'Migration plan')
 
     unknown_top = sorted(set(plan) - ALLOWED_PLAN_KEYS)
     if unknown_top:
@@ -2002,7 +2175,7 @@ def usage_migration_status(lib) -> dict[str, Any]:
     """Read-only report of legacy label coverage, plans, confirmation receipts, and backups."""
     _check_state_dir(lib)
     events, _ = _read_usage_events_strict(lib)
-    store = load_store(lib)
+    store = _load_projects_store_strict(lib)
 
     assigned = 0
     dangling_project = 0
@@ -2027,35 +2200,43 @@ def usage_migration_status(lib) -> dict[str, Any]:
     backups: list[dict[str, Any]] = []
     history: list[dict[str, Any]] = []
     if mig_dir.is_dir():
-        plans = sorted(
-            f'{MIGRATIONS_DIRNAME}/{p.name}'
-            for p in mig_dir.iterdir()
-            if p.is_file() and not p.is_symlink() and p.name.endswith('.json')
-        )
+        with os.scandir(mig_dir) as entries:
+            plans = sorted(
+                f'{MIGRATIONS_DIRNAME}/{entry.name}'
+                for entry in entries
+                if not entry.is_symlink() and entry.is_file(follow_symlinks=False) and entry.name.endswith('.json')
+            )
         history = _read_history_strict(lib)
         backups_dir = mig_dir / BACKUPS_DIRNAME
         if backups_dir.is_dir():
-            for child in sorted(backups_dir.iterdir()):
-                if not child.is_dir() or child.is_symlink():
+            with os.scandir(backups_dir) as entries:
+                backup_entries = sorted(entries, key=lambda item: item.name)
+            for child in backup_entries:
+                if child.is_symlink() or not child.is_dir(follow_symlinks=False):
                     continue
-                manifest_path = child / 'manifest.json'
-                if manifest_path.is_file() and not manifest_path.is_symlink():
-                    try:
-                        _, manifest = _read_bounded_json_file(
-                            manifest_path,
-                            max_bytes=MAX_PLAN_BYTES,
-                            label=f'Backup manifest {child.name}',
-                        )
-                    except ValueError:
-                        backups.append({'backup_id': child.name, 'valid': False})
-                        continue
-                    backups.append({
-                        'backup_id': manifest.get('backup_id', child.name),
-                        'migration_id': manifest.get('migration_id'),
-                        'created_at': manifest.get('created_at'),
-                        'status': manifest.get('status'),
-                        'valid': True,
-                    })
+                manifest_path = Path(child.path) / 'manifest.json'
+                if manifest_path.is_symlink() or not manifest_path.is_file():
+                    backups.append({'backup_id': child.name, 'valid': False})
+                    continue
+                try:
+                    _, manifest = _read_bounded_json_file(
+                        manifest_path,
+                        max_bytes=MAX_PLAN_BYTES,
+                        label=f'Backup manifest {child.name}',
+                    )
+                except ValueError:
+                    backups.append({'backup_id': child.name, 'valid': False})
+                    continue
+                if not isinstance(manifest, dict):
+                    backups.append({'backup_id': child.name, 'valid': False})
+                    continue
+                backups.append({
+                    'backup_id': manifest.get('backup_id', child.name),
+                    'migration_id': manifest.get('migration_id'),
+                    'created_at': manifest.get('created_at'),
+                    'status': manifest.get('status'),
+                    'valid': True,
+                })
 
     return {
         'events': {
@@ -2087,7 +2268,7 @@ def propose_usage_migration(
     parsed_rules = _load_rules_file(Path(rules_path)) if rules_path is not None else _validate_rules(rules)
 
     events, _ = _read_usage_events_strict(lib)
-    store = load_store(lib)
+    store = _load_projects_store_strict(lib)
 
     assigned_count = 0
     unassigned_count = 0
@@ -2143,7 +2324,11 @@ def propose_usage_migration(
     md_path = plan_path.with_name(md_name)
     if md_path.is_symlink() or (md_path.exists() and not md_path.is_file()):
         raise ValueError('Review Markdown path must be an ordinary regular file (not a directory or symbolic link).')
+    if plan_path.is_symlink() or plan_path.exists():
+        raise ValueError(f'Migration plan destination already exists ({rel_plan}). Choose a new filename.')
     rel_md = md_path.relative_to(lib.state).as_posix()
+    if md_path.is_symlink() or md_path.exists():
+        raise ValueError(f'Review Markdown destination already exists ({rel_md}). Choose a new filename.')
 
     plan: dict[str, Any] = {
         'schema_version': PLAN_SCHEMA_VERSION,
@@ -2175,10 +2360,18 @@ def propose_usage_migration(
     _validate_plan_document(plan, store=store, events=events)
 
     plan_bytes = (json.dumps(plan, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
-    md_text = _render_review_markdown(plan, rel_plan)
+    md_bytes = _render_review_markdown(plan, rel_plan).encode('utf-8')
 
-    _atomic_bytes(plan_path, plan_bytes)
-    _atomic_text(md_path, md_text)
+    _atomic_bytes_no_clobber(plan_path, plan_bytes, label='Migration plan destination')
+    try:
+        _atomic_bytes_no_clobber(md_path, md_bytes, label='Review Markdown destination')
+    except Exception:
+        try:
+            plan_path.unlink()
+            _fsync_dir(plan_path.parent)
+        except OSError:
+            pass
+        raise
 
     return {
         'dry_run': True,
@@ -2202,7 +2395,7 @@ def validate_usage_migration(lib, plan: str | Path) -> dict[str, Any]:
     plan_sha256 = _sha256_bytes(raw_bytes)
 
     events, _ = _read_usage_events_strict(lib)
-    store = load_store(lib)
+    store = _load_projects_store_strict(lib)
     history = _read_history_strict(lib)
     active_receipt = _active_already_applied_receipt(history, plan_sha256, parsed, store, events)
     if active_receipt is not None:
@@ -2249,9 +2442,16 @@ def apply_usage_migration(
             'Migration requires explicit confirmation (--confirm) after reviewing the proposal file. '
             'No library records were modified.'
         )
-    cleaned_by = _clean_line(confirmed_by or 'user', 'confirmed_by', maximum=MAX_CONFIRMED_BY_CHARS, required=True)
-    cleaned_note = _clean_line(confirmation_note or '', 'confirmation_note', maximum=MAX_NOTE_CHARS)
+    cleaned_by = _check_utf8_text(
+        _clean_line(confirmed_by or 'user', 'confirmed_by', maximum=MAX_CONFIRMED_BY_CHARS, required=True),
+        'confirmed_by',
+    )
+    cleaned_note = _check_utf8_text(
+        _clean_line(confirmation_note or '', 'confirmation_note', maximum=MAX_NOTE_CHARS),
+        'confirmation_note',
+    )
 
+    # Check state dir & writer.lock BEFORE opening writer(lib.state).
     plan_path = _resolve_plan_path(lib, plan, for_write=False, label='Migration plan')
 
     with writer(lib.state):
@@ -2262,7 +2462,7 @@ def apply_usage_migration(
         rel_plan = plan_path.relative_to(lib.state).as_posix()
 
         events, usage_before_bytes = _read_usage_events_strict(lib)
-        store = load_store(lib)
+        store = _load_projects_store_strict(lib)
         history = _read_history_strict(lib)
 
         # Layer 1 idempotency: exact replay of an already-applied confirmed plan (not rolled back).
@@ -2295,6 +2495,12 @@ def apply_usage_migration(
                 'reason': 'No unmigrated research-use events match this plan.',
             }
 
+        # Flush any pending work-record governance events on existing projects before snapshotting
+        # or mutating projects.json, keeping writer(lib.state) -> WorkRecordStore lock order.
+        if _flush_all_pending_work_records_locked(lib, store):
+            store = _load_projects_store_strict(lib)
+            validated = _validate_plan_document(parsed, store=store, events=events)
+
         stamp = now()
         migration_id = validated['migration_id']
 
@@ -2320,6 +2526,7 @@ def apply_usage_migration(
         reused_series_ids: list[str] = []
         created_project_ids: list[str] = []
         reused_project_ids: list[str] = []
+        work_record_init_projects: list[dict[str, Any]] = []
         resolved_label_targets: dict[str, dict[str, Any]] = {}
 
         # Only materialize series/projects for labels that actually have target events in usage.jsonl.
@@ -2361,6 +2568,7 @@ def apply_usage_migration(
                             'id': series_id,
                             'title': s_title,
                             'description': '',
+                            'work_record_enabled': False,
                             'archived': False,
                             'archived_at': None,
                             'created_at': stamp,
@@ -2378,21 +2586,18 @@ def apply_usage_migration(
                 if project_id not in created_project_ids and project_id not in reused_project_ids:
                     reused_project_ids.append(project_id)
             else:
-                project_id = uid('project')
-                new_store['projects'][project_id] = {
-                    'id': project_id,
-                    'title': p_title,
-                    'description': '',
-                    'course_id': course_id if parent_type == 'course' else None,
-                    'series_id': series_id if parent_type == 'series' else None,
-                    'ai_policy': '',
-                    'archived': False,
-                    'archived_at': None,
-                    'created_at': stamp,
-                    'updated_at': stamp,
-                }
+                record, decorated = _build_project_record_locked(
+                    new_store,
+                    title=p_title,
+                    course_id=course_id if parent_type == 'course' else None,
+                    series_id=series_id if parent_type == 'series' else None,
+                )
+                project_id = record['id']
+                new_store['projects'][project_id] = record
                 active_project_by_key[proj_key] = project_id
                 created_project_ids.append(project_id)
+                if decorated.get('work_record_enabled'):
+                    work_record_init_projects.append(decorated)
 
             resolved_label_targets[label] = {'action': 'map', 'project_id': project_id}
 
@@ -2457,25 +2662,42 @@ def apply_usage_migration(
                 if not isinstance(mig, dict) or mig.get('status') != 'unassigned':
                     raise RuntimeError('Internal migration invariant failed: event left neither assigned nor unassigned.')
 
-        # Create automatic verified pre-migration backup snapshot BEFORE mutating live files.
+        # Create automatic verified pre-migration backup snapshot (no-clobber) BEFORE mutating live files.
         backup_id = uid('bak')
         backups_root = lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME
+        _mkdir_durable(backups_root, exist_ok=True)
         backup_dir = backups_root / backup_id
-        backup_dir.mkdir(parents=True, exist_ok=True)
+        _mkdir_durable(backup_dir, exist_ok=False)
 
         projects_path = lib.state / PROJECTS_STORE_FILENAME
         usage_path = lib.state / USAGE_FILENAME
-        projects_before_bytes = projects_path.read_bytes() if projects_path.exists() else None
+        projects_before_bytes = _read_regular_bytes_nofollow(
+            projects_path,
+            label=PROJECTS_STORE_FILENAME,
+            allow_missing=True,
+        )
 
         files_before = {
-            USAGE_FILENAME: _file_digest_info(usage_path),
-            PROJECTS_STORE_FILENAME: _file_digest_info(projects_path),
+            USAGE_FILENAME: (
+                {'existed': True, 'sha256': _sha256_bytes(usage_before_bytes), 'size': len(usage_before_bytes)}
+                if usage_before_bytes is not None
+                else {'existed': False, 'sha256': None, 'size': 0}
+            ),
+            PROJECTS_STORE_FILENAME: (
+                {'existed': True, 'sha256': _sha256_bytes(projects_before_bytes), 'size': len(projects_before_bytes)}
+                if projects_before_bytes is not None
+                else {'existed': False, 'sha256': None, 'size': 0}
+            ),
         }
         if usage_before_bytes is not None:
-            _atomic_bytes(backup_dir / USAGE_FILENAME, usage_before_bytes)
+            _atomic_bytes_no_clobber(backup_dir / USAGE_FILENAME, usage_before_bytes, label=f'Backup {USAGE_FILENAME}')
         if projects_before_bytes is not None:
-            _atomic_bytes(backup_dir / PROJECTS_STORE_FILENAME, projects_before_bytes)
-        _atomic_bytes(backup_dir / 'confirmed-plan.json', raw_bytes)
+            _atomic_bytes_no_clobber(
+                backup_dir / PROJECTS_STORE_FILENAME,
+                projects_before_bytes,
+                label=f'Backup {PROJECTS_STORE_FILENAME}',
+            )
+        _atomic_bytes_no_clobber(backup_dir / 'confirmed-plan.json', raw_bytes, label='Backup confirmed-plan.json')
 
         manifest = {
             'schema_version': BACKUP_SCHEMA_VERSION,
@@ -2488,31 +2710,53 @@ def apply_usage_migration(
             'files': files_before,
             'post_apply_files': None,
         }
-        atomic_json(backup_dir / 'manifest.json', manifest)
+        _atomic_json_fsync(backup_dir / 'manifest.json', manifest)
 
-        # Write projects.json and usage.jsonl atomically; revert projects.json if usage.jsonl write fails.
+        # Initialize opening work-record governance entries for newly created projects that inherit
+        # work_record_enabled=True (Course projects or enabled Series) BEFORE publishing projects.json,
+        # strictly honoring writer(lib.state) -> WorkRecordStore lock order.
         projects_changed = bool(created_series_ids or created_project_ids)
+        projects_written = False
         usage_payload = ''.join(json.dumps(ev, ensure_ascii=False) + '\n' for ev in new_events).encode('utf-8')
         try:
+            if work_record_init_projects:
+                from .work_record import Actor
+                from .work_records import work_record_store
+                wr_store = work_record_store(lib)
+                for decorated_proj in work_record_init_projects:
+                    wr_store.append(
+                        decorated_proj['id'],
+                        actor=Actor.user(),
+                        entry_type='work_record_enabled',
+                        category='record_event',
+                        producer='reading_room',
+                        summary='Enabled Project work record.',
+                        details={
+                            'enabled': True,
+                            'source': decorated_proj.get('work_record_source', 'default'),
+                        },
+                    )
             if projects_changed:
                 new_store['schema_version'] = PROJECTS_SCHEMA_VERSION
                 new_store['updated_at'] = stamp
-                atomic_json(projects_path, new_store)
+                _atomic_json_fsync(projects_path, new_store)
+                projects_written = True
             _atomic_bytes(usage_path, usage_payload)
         except Exception:
-            # Best-effort immediate rollback of projects.json only if this apply modified it.
+            # Best-effort immediate rollback of projects.json only if this apply already wrote it.
             revert_ok = True
-            if projects_changed:
+            if projects_written:
                 try:
                     if projects_before_bytes is not None:
                         _atomic_bytes(projects_path, projects_before_bytes)
                     elif projects_path.exists():
                         projects_path.unlink()
+                        _fsync_dir(projects_path.parent)
                 except Exception:
                     revert_ok = False
             try:
                 manifest['status'] = 'failed_reverted' if revert_ok else 'failed_revert_error'
-                atomic_json(backup_dir / 'manifest.json', manifest)
+                _atomic_json_fsync(backup_dir / 'manifest.json', manifest)
             except Exception:
                 pass
             raise
@@ -2523,7 +2767,7 @@ def apply_usage_migration(
         }
         manifest['status'] = 'applied'
         manifest['post_apply_files'] = files_after
-        atomic_json(backup_dir / 'manifest.json', manifest)
+        _atomic_json_fsync(backup_dir / 'manifest.json', manifest)
 
         receipt = {
             'receipt_id': uid('receipt'),
@@ -2553,6 +2797,7 @@ def apply_usage_migration(
             'files_after': files_after,
         }
         append_jsonl(lib.state / MIGRATIONS_DIRNAME / HISTORY_FILENAME, receipt)
+        _fsync_dir(lib.state / MIGRATIONS_DIRNAME)
 
         return {
             'applied': True,
@@ -2578,6 +2823,9 @@ def rollback_usage_migration(
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in backup_id) or '/' in backup_id or '\\' in backup_id or '..' in backup_id:
             raise ValueError('Invalid backup identifier.')
         backup_id = _clean_id(backup_id, 'backup')
+
+    # Reject symlinked .library / writer.lock BEFORE acquiring writer(lib.state).
+    _check_state_dir(lib)
 
     with writer(lib.state):
         _check_state_dir(lib)
@@ -2611,7 +2859,7 @@ def rollback_usage_migration(
         if not isinstance(files_spec, dict):
             raise ValueError('Backup manifest is missing file records.')
 
-        # Verify every backed-up file before mutating anything.
+        # Verify every backed-up file via O_NOFOLLOW before mutating anything.
         backup_payloads: dict[str, bytes | None] = {}
         for filename in (USAGE_FILENAME, PROJECTS_STORE_FILENAME):
             spec = files_spec.get(filename)
@@ -2622,9 +2870,8 @@ def rollback_usage_migration(
                 if not isinstance(expected_hash, str) or not _SHA256_RE.fullmatch(expected_hash):
                     raise ValueError(f'Backup manifest digest for {filename!r} is invalid.')
                 src = _check_no_symlinks_under(lib.state, rel_backup_dir / filename, f'Backup file {filename}')
-                if not src.exists() or not src.is_file():
-                    raise ValueError(f'Backup file {filename!r} is missing from backup {chosen_id!r}.')
-                data = src.read_bytes()
+                data = _read_regular_bytes_nofollow(src, label=f'Backup file {filename}')
+                assert data is not None
                 if _sha256_bytes(data) != expected_hash:
                     raise ValueError(
                         f'Backup file {filename!r} failed SHA-256 integrity verification; refusing rollback.'
@@ -2635,6 +2882,18 @@ def rollback_usage_migration(
 
         usage_path = lib.state / USAGE_FILENAME
         projects_path = lib.state / PROJECTS_STORE_FILENAME
+
+        # Flush any staged work-record governance events on live projects.json before checking
+        # divergence or overwriting projects.json so audit entries are never silently lost.
+        try:
+            live_store = _load_projects_store_strict(lib)
+        except (ValueError, OSError):
+            if not force:
+                raise
+            live_store = None
+        if live_store is not None:
+            _flush_all_pending_work_records_locked(lib, live_store)
+
         current_state = {
             USAGE_FILENAME: _file_digest_info(usage_path),
             PROJECTS_STORE_FILENAME: _file_digest_info(projects_path),
@@ -2686,16 +2945,21 @@ def rollback_usage_migration(
                     'Pass --force to restore the backup snapshot anyway (post-migration edits would be reverted).'
                 )
 
-        # Save live bytes in memory so a partial rollback failure can recover cleanly.
+        # Save live bytes in memory via O_NOFOLLOW so a partial rollback failure can recover cleanly.
         live_before = {
-            USAGE_FILENAME: usage_path.read_bytes() if usage_path.exists() else None,
-            PROJECTS_STORE_FILENAME: projects_path.read_bytes() if projects_path.exists() else None,
+            USAGE_FILENAME: _read_regular_bytes_nofollow(usage_path, label=USAGE_FILENAME, allow_missing=True),
+            PROJECTS_STORE_FILENAME: _read_regular_bytes_nofollow(
+                projects_path,
+                label=PROJECTS_STORE_FILENAME,
+                allow_missing=True,
+            ),
         }
 
         def _restore_file(target: Path, payload: bytes | None) -> None:
             if payload is None:
                 if target.exists():
                     target.unlink()
+                    _fsync_dir(target.parent)
             else:
                 _atomic_bytes(target, payload)
 
@@ -2703,8 +2967,11 @@ def rollback_usage_migration(
             _restore_file(projects_path, backup_payloads[PROJECTS_STORE_FILENAME])
             _restore_file(usage_path, backup_payloads[USAGE_FILENAME])
         except Exception:
-            _restore_file(projects_path, live_before[PROJECTS_STORE_FILENAME])
-            _restore_file(usage_path, live_before[USAGE_FILENAME])
+            try:
+                _restore_file(projects_path, live_before[PROJECTS_STORE_FILENAME])
+                _restore_file(usage_path, live_before[USAGE_FILENAME])
+            except Exception:
+                pass
             raise
 
         stamp = now()
@@ -2723,6 +2990,7 @@ def rollback_usage_migration(
             'restored_files': restored_state,
         }
         append_jsonl(lib.state / MIGRATIONS_DIRNAME / HISTORY_FILENAME, receipt)
+        _fsync_dir(lib.state / MIGRATIONS_DIRNAME)
 
         return {
             'rolled_back': True,

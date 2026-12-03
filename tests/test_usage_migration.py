@@ -944,8 +944,17 @@ def test_split_existing_series_casing_and_partial_write_revert_status(tmp_path, 
     plan_path.write_text(json.dumps(data, indent=2), encoding='utf-8')
     before_backups = set(p.name for p in (lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME).iterdir())
 
+    project_writes = 0
+
     def fail_usage_and_revert(path: Path, payload: bytes) -> None:
-        if path in (lib.state / USAGE_FILENAME, lib.state / PROJECTS_STORE_FILENAME):
+        nonlocal project_writes
+        if path == lib.state / PROJECTS_STORE_FILENAME:
+            project_writes += 1
+            if project_writes >= 2:
+                raise OSError('Simulated revert failure on projects.json')
+            real_atomic_bytes(path, payload)
+            return
+        if path == lib.state / USAGE_FILENAME:
             raise OSError('Simulated double failure')
         real_atomic_bytes(path, payload)
 
@@ -953,8 +962,210 @@ def test_split_existing_series_casing_and_partial_write_revert_status(tmp_path, 
     with pytest.raises(OSError, match='Simulated double failure'):
         lib.apply_usage_migration(plan_path, confirm=True)
     monkeypatch.setattr(um, '_atomic_bytes', real_atomic_bytes)
+    assert project_writes == 2
 
     new_backups = [p for p in (lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME).iterdir() if p.name not in before_backups]
     assert len(new_backups) == 1
     manifest = json.loads((new_backups[0] / 'manifest.json').read_text(encoding='utf-8'))
     assert manifest['status'] == 'failed_revert_error'
+
+
+def test_work_record_governance_flush_course_init_and_lock_ordering(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from book_library import usage_migration as um
+    from book_library.work_record.store import WorkRecordStore
+
+    lib = Library(tmp_path / 'books')
+    course = lib.create_course(term='Spring 2027', title='Ethics Seminar')
+    enabled_series = lib.create_series(title='Tracked Series', work_record_enabled=True)
+    standalone = lib.create_project(title='Pending Toggle Project')
+
+    # Stage an interrupted work_record_pending_event directly in projects.json (simulating crash mid-toggle).
+    projects_path = lib.state / PROJECTS_STORE_FILENAME
+    store_raw = json.loads(projects_path.read_text(encoding='utf-8'))
+    store_raw['projects'][standalone['id']]['work_record_pending_event'] = {
+        'entry_id': 'wre_pending_001',
+        'entry_type': 'work_record_enabled',
+        'producer': 'reading_room',
+        'summary': 'Enabled Project work record.',
+        'details': {'enabled': True, 'source': 'project'},
+        'target_updates': {'work_record_enabled': True, 'updated_at': '2026-12-01T10:00:00+00:00'},
+    }
+    projects_path.write_text(json.dumps(store_raw, indent=2) + '\n', encoding='utf-8')
+
+    _seed_events(lib, [
+        {'id': 'wr1', 'kind': 'used', 'project': 'ethics-paper', 'evidence': 'Course project event'},
+        {'id': 'wr2', 'kind': 'used', 'project': 'tracked-series:2026-03-14', 'evidence': 'Series project event'},
+    ])
+    proposal = lib.propose_usage_migration()
+    plan_path = Path(proposal['plan_path'])
+    plan = json.loads(plan_path.read_text(encoding='utf-8'))
+    for entry in plan['mappings']:
+        if entry['legacy_label'] == 'ethics-paper':
+            entry['target'] = {
+                'parent_type': 'course',
+                'course_id': course['id'],
+                'series_id': None,
+                'series_title': None,
+                'project_id': None,
+                'project_title': 'Ethics Essay',
+                'project_date': None,
+            }
+    plan_path.write_text(json.dumps(plan, indent=2) + '\n', encoding='utf-8')
+
+    # Spy on actual writer lock entry (__enter__/__exit__) and WorkRecordStore.append lock ordering.
+    lock_depth = 0
+    append_lock_depths: list[tuple[str, int]] = []
+    real_writer = um.writer
+    real_append = WorkRecordStore.append
+
+    @contextmanager
+    def spy_writer(state):
+        nonlocal lock_depth
+        with real_writer(state):
+            lock_depth += 1
+            try:
+                yield
+            finally:
+                lock_depth -= 1
+
+    def spy_append(self, project_id, *args, **kwargs):
+        append_lock_depths.append((project_id, lock_depth))
+        return real_append(self, project_id, *args, **kwargs)
+
+    monkeypatch.setattr(um, 'writer', spy_writer)
+    monkeypatch.setattr(WorkRecordStore, 'append', spy_append)
+
+    applied = lib.apply_usage_migration(plan_path, confirm=True)
+    assert applied['applied'] is True
+
+    # Every work-record flush and initialization ran strictly INSIDE writer(lib.state).
+    assert len(append_lock_depths) == 3
+    assert all(depth == 1 for _, depth in append_lock_depths)
+    assert append_lock_depths[0][0] == standalone['id']
+
+    # Pending governance on existing project was flushed cleanly and cleared in live AND backed-up projects.json.
+    refreshed_standalone = lib.project(standalone['id'])
+    assert refreshed_standalone['work_record_enabled'] is True
+    assert lib.verify_work_record(standalone['id'])['valid'] is True
+    assert lib.verify_work_record(standalone['id'])['entry_count'] == 1
+    backup_projects = json.loads(
+        (lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME / applied['backup_id'] / PROJECTS_STORE_FILENAME).read_text(encoding='utf-8')
+    )
+    assert backup_projects['projects'][standalone['id']]['work_record_pending_event'] is None
+    assert backup_projects['projects'][standalone['id']]['work_record_enabled'] is True
+
+    # Newly created Course project and enabled-Series project both initialized verified work records.
+    created_projects = [lib.project(pid) for pid in applied['receipt']['created_project_ids']]
+    assert len(created_projects) == 2
+    for proj in created_projects:
+        assert proj['work_record_enabled'] is True
+        vr = lib.verify_work_record(proj['id'])
+        assert vr['valid'] is True
+        assert vr['entry_count'] == 1
+
+    # Stage a post-migration pending governance event, then test rollback flushes it first and preserves work records.
+    live_raw = json.loads(projects_path.read_text(encoding='utf-8'))
+    live_raw['projects'][standalone['id']]['work_record_pending_event'] = {
+        'entry_id': 'wre_pending_002',
+        'entry_type': 'work_record_disabled',
+        'producer': 'reading_room',
+        'summary': 'Paused Project work record. Existing entries remain intact.',
+        'details': {'enabled': False, 'retained': True},
+        'target_updates': {'work_record_enabled': False, 'updated_at': '2026-12-01T11:00:00+00:00'},
+    }
+    projects_path.write_text(json.dumps(live_raw, indent=2) + '\n', encoding='utf-8')
+
+    # Without --force, flushing changes projects.json and triggers divergence refusal (while still preserving entry!).
+    with pytest.raises(ValueError, match='Pass --force'):
+        lib.rollback_usage_migration(applied['backup_id'], force=False)
+    assert lib.verify_work_record(standalone['id'])['entry_count'] == 2
+
+    # With --force, rollback restores projects.json/usage.jsonl without deleting append-only work records.
+    rolled = lib.rollback_usage_migration(applied['backup_id'], force=True)
+    assert rolled['rolled_back'] is True
+    assert lib.verify_work_record(standalone['id'])['entry_count'] == 2
+
+
+def test_no_clobber_outputs_backup_collision_writer_lock_symlink_null_and_surrogates(tmp_path, monkeypatch):
+    from book_library import usage_migration as um
+
+    lib = Library(tmp_path / 'books')
+    _seed_events(lib, [{'id': 'nc1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'}])
+
+    # 1. No-clobber on --out plan and companion review Markdown.
+    first = lib.propose_usage_migration(out='fixed-plan.json')
+    first_bytes = Path(first['plan_path']).read_bytes()
+    with pytest.raises(ValueError, match='already exists'):
+        lib.propose_usage_migration(out='fixed-plan.json')
+    assert Path(first['plan_path']).read_bytes() == first_bytes
+
+    # Existing review Markdown blocks creating a new plan sharing that Markdown name.
+    (lib.state / MIGRATIONS_DIRNAME / 'clash-review.md').write_text('existing review\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='already exists'):
+        lib.propose_usage_migration(out='clash-plan.json')
+    assert not (lib.state / MIGRATIONS_DIRNAME / 'clash-plan.json').exists()
+
+    # 2. Backup directory collision never overwrites an existing backup snapshot.
+    existing_bak = lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME / 'bak_collision'
+    existing_bak.mkdir(parents=True)
+    (existing_bak / 'manifest.json').write_text('{"sentinel": true}\n', encoding='utf-8')
+    real_uid = um.uid
+    monkeypatch.setattr(um, 'uid', lambda prefix: 'bak_collision' if prefix == 'bak' else real_uid(prefix))
+    with pytest.raises(FileExistsError):
+        lib.apply_usage_migration(first['plan_path'], confirm=True)
+    monkeypatch.setattr(um, 'uid', real_uid)
+    assert json.loads((existing_bak / 'manifest.json').read_text(encoding='utf-8')) == {'sentinel': True}
+
+    # Broken backup dir missing manifest.json is surfaced honestly as valid=False in status.
+    broken_bak = lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME / 'bak_missing_manifest'
+    broken_bak.mkdir(parents=True)
+    status = lib.usage_migration_status()
+    by_bak = {b['backup_id']: b for b in status['backups']}
+    assert by_bak['bak_missing_manifest']['valid'] is False
+
+    # 3. Symlinked writer.lock is rejected BEFORE opening the lock (target outside .library untouched).
+    outside_lock = tmp_path / 'outside-lock.txt'
+    lock_path = lib.state / 'writer.lock'
+    if lock_path.exists():
+        lock_path.unlink()
+    lock_path.symlink_to(outside_lock)
+    with pytest.raises(ValueError, match="writer.lock.*ordinary regular file"):
+        lib.apply_usage_migration(first['plan_path'], confirm=True)
+    with pytest.raises(ValueError, match="writer.lock.*ordinary regular file"):
+        lib.rollback_usage_migration()
+    assert not outside_lock.exists()
+    (lib.state / 'writer.lock').unlink()
+
+    # 4. JSON `null` sentinels fail closed for projects.json and rules.json.
+    (lib.state / PROJECTS_STORE_FILENAME).write_text('null\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='JSON object'):
+        lib.usage_migration_status()
+    with pytest.raises(ValueError, match='JSON object'):
+        lib.propose_usage_migration()
+    with pytest.raises(ValueError, match='JSON object'):
+        lib.apply_usage_migration(first['plan_path'], confirm=True)
+    (lib.state / PROJECTS_STORE_FILENAME).unlink()
+
+    null_rules = tmp_path / 'null-rules.json'
+    null_rules.write_text('null\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='JSON object, not null'):
+        lib.propose_usage_migration(rules_path=null_rules)
+
+    # 5. Unpaired UTF-16 surrogates rejected in timestamps (CPython fromisoformat trap), plans, rules, and usage.jsonl.
+    plan_data = json.loads(Path(first['plan_path']).read_text(encoding='utf-8'))
+    bad_ts_plan = lib.state / MIGRATIONS_DIRNAME / 'surrogate-ts-plan.json'
+    surrogate_ts = json.dumps({**plan_data, 'created_at': '2026-12-01X12:00:00+00:00'}).replace('X', '\\ud800')
+    bad_ts_plan.write_text(surrogate_ts, encoding='utf-8')
+    with pytest.raises(ValueError, match='surrogate'):
+        lib.validate_usage_migration(bad_ts_plan)
+
+    with pytest.raises(ValueError, match='surrogate'):
+        lib.apply_usage_migration(first['plan_path'], confirm=True, confirmed_by='Bad\ud800User')
+
+    bad_usage = Library(tmp_path / 'books_surrogate')
+    bad_usage.state.mkdir(parents=True)
+    (bad_usage.state / USAGE_FILENAME).write_text('{"id":"s1","project":"bad\\ud800label"}\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='surrogate'):
+        bad_usage.propose_usage_migration()
+
