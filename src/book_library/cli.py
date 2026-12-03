@@ -188,15 +188,24 @@ def run(args):
         from . import agent_cli
         return agent_cli.run(lib,args)
     match args.command:
-        case 'sync': return lib.sync(args.path,args.rebuild,semantic=not args.exact)
+        case 'sync':
+            if not args.exact:
+                from .agent_checkpoint import assert_author_only_cli
+                assert_author_only_cli('sync', action_label='running paid semantic indexing during sync')
+            return lib.sync(args.path,args.rebuild,semantic=not args.exact)
         case 'intake':
+            if args.action!='add' and any((args.ai_permission is not None,args.ai_permission_reason is not None,args.ai_permission_origin is not None,args.confirm_less_restrictive)):
+                raise ValueError('AI permission flags apply only to `intake add`; use `library ai-permission set` to change an existing intake or book.')
+            if args.action=='status': return lib.intake_status(args.intake_id)
+            from .agent_checkpoint import assert_author_only_cli
+            assert_author_only_cli(
+                f'intake {args.action}',
+                action_label='modifying intake authorization or source AI processing permissions',
+            )
             if args.action=='add':
                 if not args.path: raise ValueError('Provide --path for one book file or folder.')
                 if args.context and args.context.stat().st_size>1_000_000: raise ValueError('Intake context must be at most one million bytes.')
                 return lib.intake(args.path,json.loads(args.context.read_text()) if args.context else None,review_metadata=args.review_metadata,local_only=args.local_only,ai_permission=args.ai_permission,ai_permission_reason=args.ai_permission_reason,ai_permission_origin=args.ai_permission_origin,confirm_less_restrictive=args.confirm_less_restrictive)
-            if any((args.ai_permission is not None,args.ai_permission_reason is not None,args.ai_permission_origin is not None,args.confirm_less_restrictive)):
-                raise ValueError('AI permission flags apply only to `intake add`; use `library ai-permission set` to change an existing intake or book.')
-            if args.action=='status': return lib.intake_status(args.intake_id)
             if not args.intake_id: raise ValueError('Provide the intake identifier from intake status.')
             if args.action=='review': return lib.review_intake(args.intake_id,expected_version=args.version)
             if args.action=='pause': return lib.pause_intake(args.intake_id,expected_version=args.version)
@@ -388,11 +397,18 @@ def run(args):
             return lib.cite_unit(args.unit_id,locator=locator_payload)
         case 'create-selection':
             from .agent_checkpoint import lookup_unit_work_id
+            from .ai_policy import read_strict_text, reject_json_constant
             from .work_records import CLI_PRODUCER
             project_id,actor,checkpoint=_prepare_cli_context(lib,args)
             if checkpoint is not None:
                 checkpoint.enforce_project_policy('create-selection')
-            ranges_payload=json.loads(args.file.read_text() if args.file else args.ranges or '[]')
+            if args.file is not None:
+                raw_ranges_text=read_strict_text(args.file,'Selection ranges file',max_bytes=1_000_000)
+                if raw_ranges_text is None:
+                    raise ValueError('Selection ranges file must be an existing readable file.')
+            else:
+                raw_ranges_text=args.ranges or '[]'
+            ranges_payload=json.loads(raw_ranges_text,parse_constant=reject_json_constant)
             if checkpoint is not None:
                 work_id=lookup_unit_work_id(lib,args.unit_id)
                 source_policy=checkpoint.resolve_source_policy(work_id) if work_id is not None else None
@@ -542,8 +558,8 @@ def run(args):
             )
         case 'usage':
             if args.action=='record':
-                from .agent_checkpoint import lookup_passage_work_id, lookup_selection_work_id, lookup_unit_work_id
-                from .work_records import CLI_PRODUCER, record_cli_project_activity
+                from .agent_checkpoint import resolve_usage_work_id
+                from .work_records import CLI_PRODUCER
                 event=json.loads(args.event or '{}')
                 if not isinstance(event,dict): raise ValueError('Usage --event must be a JSON object.')
                 project_id,actor,checkpoint=_prepare_cli_context(
@@ -561,13 +577,7 @@ def run(args):
                 else:
                     raw_result=lib.record_usage(event,actor=actor,producer=CLI_PRODUCER)
                 if checkpoint is not None:
-                    resolved_wid=raw_result.get('work_id') if isinstance(raw_result.get('work_id'),str) else None
-                    if not resolved_wid and isinstance(raw_result.get('passage_id'),str):
-                        resolved_wid=lookup_passage_work_id(lib,raw_result['passage_id'])
-                    if not resolved_wid and isinstance(raw_result.get('unit_id'),str):
-                        resolved_wid=lookup_unit_work_id(lib,raw_result['unit_id'])
-                    if not resolved_wid and isinstance(raw_result.get('selection_id'),str):
-                        resolved_wid=lookup_selection_work_id(lib,raw_result['selection_id'])
+                    resolved_wid=resolve_usage_work_id(lib,raw_result)
                     return checkpoint.apply_usage_record_bounds(raw_result,work_id=resolved_wid)
                 return raw_result
             if args.action=='import':
@@ -575,21 +585,14 @@ def run(args):
                 return import_usage(lib,args.path)
             agent_actor=_resolve_cli_agent_actor(args)
             if agent_actor is not None:
-                from .agent_checkpoint import lookup_passage_work_id, lookup_selection_work_id, lookup_unit_work_id
-                _, _, checkpoint=_prepare_cli_context(lib,args)
+                from .agent_checkpoint import resolve_usage_work_id
+                project_id, _, checkpoint=_prepare_cli_context(lib,args)
                 assert checkpoint is not None
                 checkpoint.enforce_project_policy('usage_list')
-                bounded_usage=[]
-                for item in lib.usage(args.limit,project_id=args.project_id):
-                    resolved_wid=item.get('work_id') if isinstance(item.get('work_id'),str) else None
-                    if not resolved_wid and isinstance(item.get('passage_id'),str):
-                        resolved_wid=lookup_passage_work_id(lib,item['passage_id'])
-                    if not resolved_wid and isinstance(item.get('unit_id'),str):
-                        resolved_wid=lookup_unit_work_id(lib,item['unit_id'])
-                    if not resolved_wid and isinstance(item.get('selection_id'),str):
-                        resolved_wid=lookup_selection_work_id(lib,item['selection_id'])
-                    bounded_usage.append(checkpoint.apply_usage_record_bounds(item,work_id=resolved_wid))
-                return bounded_usage
+                return [
+                    checkpoint.apply_usage_record_bounds(item,work_id=resolve_usage_work_id(lib,item))
+                    for item in lib.usage(args.limit,project_id=project_id)
+                ]
             return lib.usage(args.limit,project_id=args.project_id)
         case 'taxonomy':
             from .taxonomy import list_taxonomy,save_term

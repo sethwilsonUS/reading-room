@@ -317,6 +317,8 @@ def run(lib, args) -> dict[str, Any]:
         )
 
     if action == 'add-manual':
+        from .agent_checkpoint import assert_author_only_cli
+        assert_author_only_cli('work-record add-manual', action_label='recording an author-attested Manual AI entry')
         if args.description is not None and args.description_file is not None:
             raise ValueError('Use either --description or --description-file, not both.')
         if args.event_date is None:

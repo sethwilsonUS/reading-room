@@ -1566,3 +1566,260 @@ def test_agent_mode_closes_side_channels_on_selection_book_metadata_and_usage_li
     assert agent_usage[0]['bounded'] is True
     assert len(agent_usage[0]['quotation']) <= DEFAULT_LOCAL_ONLY_MAX_EXCERPT_CHARS
     assert tail not in json.dumps(agent_usage)
+
+
+def test_citation_and_search_with_context_share_single_char_budget_without_multiplier(
+    synth_library, monkeypatch, capsys
+):
+    root = synth_library['root']
+    lib = synth_library['lib']
+    lib.configure_agent_policy(local_only_max_excerpt_chars=150, local_only_max_blocks=2)
+
+    # 1. apply_cite_bounds shares one 150-char budget across quotation, excerpt, and component_citations.
+    from book_library.agent_checkpoint import AgentCheckpoint
+    from book_library.work_record import Actor
+
+    cp = AgentCheckpoint(lib, actor=Actor.agent('Codex'), project=None)
+    decision = cp.resolve_source_policy(synth_library['local_work_id'])
+    multi_cite = {
+        'full_note': 'Clara Vance, Harbor Lantern Manual.',
+        'excerpt': 'E' * 300,
+        'quotation': 'Q' * 300,
+        'component_citations': [
+            {'excerpt': 'C1' * 150, 'quotation': 'K1' * 150},
+            {'excerpt': 'C2' * 150, 'quotation': 'K2' * 150},
+        ],
+        'warnings': [],
+    }
+    bounded_cite = cp.apply_cite_bounds(multi_cite, decision)
+    assert bounded_cite['bounded'] is True
+    assert AgentCheckpoint._cite_body_chars(bounded_cite) <= 150
+
+    # 2. search --with-context shares one per-work 150-char budget across passage context + citation excerpts.
+    import book_library.agent_checkpoint as cp_mod
+
+    orig_cite_summary = cp_mod.citation_summary
+
+    def cite_with_component_prose(library, passage_id):
+        summary = orig_cite_summary(library, passage_id)
+        summary['component_citations'] = [
+            {'excerpt': 'LATER_SEGMENT_PROSE_' + ('Z' * 200), 'quotation': 'QUOT_' + ('W' * 200)}
+        ]
+        return summary
+
+    monkeypatch.setattr(cp_mod, 'citation_summary', cite_with_component_prose)
+    search_ctx = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['search', 'lantern', '--with-context'],
+        env={'LIBRARY_AGENT_NAME': 'Codex'},
+    )
+    local_hits = [h for h in search_ctx['direct'] if h['work_id'] == synth_library['local_work_id']]
+    assert local_hits
+    total_local_chars = sum(
+        (h['context']['chars'] if h.get('context') else len(h['text']))
+        + AgentCheckpoint._cite_body_chars(h['citation'])
+        for h in local_hits
+    )
+    assert total_local_chars <= 150
+    assert 'LATER_SEGMENT_PROSE_' not in json.dumps(local_hits)
+
+    # 3. On read ValueError fallback inside search --with-context, snippet + citation still stays <= 150.
+    orig_read = Library.read
+
+    def failing_local_read(self, passage_id, *args, **kwargs):
+        if passage_id == synth_library['local_passage_id']:
+            raise ValueError('Simulated stale source file.')
+        return orig_read(self, passage_id, *args, **kwargs)
+
+    def fallback_cite_with_prose(library, passage_id):
+        return {
+            'full_note': 'Clara Vance, Harbor Lantern Manual.',
+            'component_citations': [
+                {'excerpt': 'FALLBACK_CITE_PROSE_' + ('V' * 200), 'quotation': 'FQ_' + ('U' * 200)}
+            ],
+            'warnings': [],
+        }
+
+    monkeypatch.setattr(Library, 'read', failing_local_read)
+    monkeypatch.setattr(cp_mod, 'citation_summary', fallback_cite_with_prose)
+    fallback_ctx = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['search', 'lantern', '--with-context'],
+        env={'LIBRARY_AGENT_NAME': 'Codex'},
+    )
+    local_fallback = [h for h in fallback_ctx['direct'] if h['work_id'] == synth_library['local_work_id']]
+    assert local_fallback
+    assert any(h.get('context_error') for h in local_fallback)
+    assert all(isinstance(h.get('citation'), dict) for h in local_fallback)
+    total_fallback_chars = sum(
+        (h['context']['chars'] if h.get('context') else len(h['text']))
+        + AgentCheckpoint._cite_body_chars(h['citation'])
+        for h in local_fallback
+    )
+    assert total_fallback_chars <= 150
+    assert 'FALLBACK_CITE_PROSE_' not in json.dumps(local_fallback)
+
+
+def test_usage_record_and_list_resolve_target_scope_and_filter_by_library_project(
+    synth_library, monkeypatch, capsys
+):
+    root = synth_library['root']
+    lib = synth_library['lib']
+    lib.configure_agent_policy(local_only_max_excerpt_chars=150, local_only_max_blocks=2)
+
+    proj_a = lib.create_project(title='Project Alpha')
+    proj_b = lib.create_project(title='Project Beta')
+
+    # Record usage using only (target_scope='passage', target_id=local_pid) without work_id or passage_id.
+    passage_event = json.dumps({
+        'kind': 'selected',
+        'target_scope': 'passage',
+        'target_id': synth_library['local_passage_id'],
+        'quotation': 'P' * 500,
+        'evidence': 'Passage target scope test.',
+    })
+    rec_passage = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['usage', 'record', '--event', passage_event],
+        env={'LIBRARY_PROJECT': proj_a['id'], 'LIBRARY_AGENT_NAME': 'Codex'},
+    )
+    assert rec_passage['bounded'] is True
+    assert rec_passage['source_permission'] == 'local_only'
+    assert len(rec_passage['quotation']) <= 150
+
+    # Also test a stored raw usage row with target_scope='unit' + target_id=local_unit_id (no work_id).
+    lib.record_usage({
+        'kind': 'selected',
+        'project_id': proj_a['id'],
+        'target_scope': 'unit',
+        'target_id': synth_library['local_unit_id'],
+        'quotation': 'U' * 500,
+        'evidence': 'Unit target scope stored row.',
+    })
+    # Unrelated project B usage event must NOT be returned when LIBRARY_PROJECT=proj_a in agent mode.
+    lib.record_usage({
+        'kind': 'selected',
+        'project_id': proj_b['id'],
+        'work_id': synth_library['ext_work_id'],
+        'quotation': 'UNRELATED_PROJECT_B_TEXT',
+        'evidence': 'Project B evidence.',
+    })
+
+    listed_a = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['usage', 'list'],
+        env={'LIBRARY_PROJECT': proj_a['id'], 'LIBRARY_AGENT_NAME': 'Codex'},
+    )
+    assert len(listed_a) == 2
+    assert all(item['project_id'] == proj_a['id'] for item in listed_a)
+    assert all(item['bounded'] is True for item in listed_a)
+    assert all(len(item['quotation']) <= 150 for item in listed_a)
+    assert 'UNRELATED_PROJECT_B_TEXT' not in json.dumps(listed_a)
+
+
+def test_author_only_governance_guards_block_series_policy_paid_and_intake_in_agent_mode(
+    synth_library, monkeypatch, capsys
+):
+    root = synth_library['root']
+    lib = synth_library['lib']
+    course = lib.create_course(
+        term='Spring 2027',
+        title='Policy Course',
+        ai_policy='Keep original syllabus policy intact.',
+    )
+    series = lib.create_series(title='Weekly Study', work_record_enabled=True)
+    project = lib.create_project(
+        title='Policy Paper',
+        course_id=course['id'],
+        ai_policy='Keep project policy note intact.',
+    )
+    env = {'LIBRARY_AGENT_NAME': 'Codex'}
+
+    book_file = next((root / 'Clara Vance - Harbor Lantern Manual').glob('*.epub'))
+    forbidden_commands = [
+        ['series', 'update', series['id'], '--no-work-record'],
+        ['course', 'update', course['id'], '--ai-policy', ''],
+        ['project', 'update', project['id'], '--ai-policy', ''],
+        ['budget', 'configure', '--accept-budget'],
+        ['review', 'enable', '--accept-budget'],
+        ['semantic', 'enable', '--accept-budget'],
+        ['intake', 'add', '--path', str(book_file), '--ai-permission', 'external-allowed', '--confirm-less-restrictive'],
+        ['work-record', 'add-manual', project['id'], '--date', '2026-12-03', '--tool', 'External', '--description', 'Agent attempt'],
+        ['sync'],
+    ]
+    for argv in forbidden_commands:
+        res = _run_json(monkeypatch, capsys, root, argv, env=env, expect_code=1)
+        assert res['code'] == 'policy_refused', f'Expected policy_refused for {argv}, got {res}'
+        assert res['policy_refusal']['override_allowed'] is False
+
+    # Verify zero mutations occurred on series, course, project, or paid settings.
+    assert lib.series(series['id'])['work_record_enabled'] is True
+    assert lib.course(course['id'])['ai_policy'] == 'Keep original syllabus policy intact.'
+    assert lib.project(project['id'])['ai_policy'] == 'Keep project policy note intact.'
+    cfg_path = lib.state / 'config.json'
+    if cfg_path.exists():
+        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+        assert not cfg.get('semantic', {}).get('enabled')
+
+
+def test_create_selection_file_rejects_symlink_and_strict_json_rejects_nan_infinity_and_fsync_enotsup(
+    synth_library, monkeypatch, capsys, tmp_path: Path
+):
+    import errno
+    import book_library.ai_policy as ai_policy_mod
+
+    root = synth_library['root']
+    lib = synth_library['lib']
+
+    # 1. create-selection --file rejects symlinks (never follows symlinks).
+    real_ranges = tmp_path / 'real-ranges.json'
+    real_ranges.write_text('[]', encoding='utf-8')
+    sym_ranges = tmp_path / 'sym-ranges.json'
+    sym_ranges.symlink_to(real_ranges)
+    err_sym = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['create-selection', synth_library['ext_unit_id'], '--file', str(sym_ranges)],
+        expect_code=1,
+    )
+    assert 'symlink' in err_sym['error'].lower()
+
+    # 2. read_strict_json_object rejects NaN, Infinity, and -Infinity in config.json.
+    cfg_path = lib.state / 'config.json'
+    orig_cfg = cfg_path.read_text(encoding='utf-8') if cfg_path.exists() else None
+    for token in ('NaN', 'Infinity', '-Infinity'):
+        cfg_path.write_text(
+            '{"agent_policy": {"local_only_max_excerpt_chars": 500}, "extra": ' + token + '}',
+            encoding='utf-8',
+        )
+        err_const = _run_json(
+            monkeypatch,
+            capsys,
+            root,
+            ['read', synth_library['ext_passage_id'], '--agent-name', 'Codex'],
+            expect_code=1,
+        )
+        assert err_const['code'] == 'policy_state_error'
+    if orig_cfg is not None:
+        cfg_path.write_text(orig_cfg, encoding='utf-8')
+    elif cfg_path.exists():
+        cfg_path.unlink()
+
+    # 3. _fsync_dir ignores EOPNOTSUPP / ENOTSUP for tmpfs/FUSE portability while propagating EIO.
+    for ignorable in (errno.EOPNOTSUPP, errno.ENOTSUP):
+        monkeypatch.setattr(ai_policy_mod.os, 'fsync', lambda _fd, err=ignorable: (_ for _ in ()).throw(OSError(err, 'unsupported')))
+        ai_policy_mod._fsync_dir(lib.state)
+
+    monkeypatch.setattr(ai_policy_mod.os, 'fsync', lambda _fd: (_ for _ in ()).throw(OSError(errno.EIO, 'io error')))
+    with pytest.raises(OSError) as exc_info:
+        ai_policy_mod._fsync_dir(lib.state)
+    assert exc_info.value.errno == errno.EIO

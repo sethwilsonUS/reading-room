@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .agent_checkpoint import assert_author_only_cli
-from .ai_policy import ALL_RESTRICTION_KEYS, read_strict_text
+from .ai_policy import ALL_RESTRICTION_KEYS, read_strict_text, reject_json_constant
 from .projects import REQUIREMENT_LEVELS
 
 MAX_POLICY_FILE_BYTES = 200_000
@@ -24,7 +24,7 @@ def _read_text_file(path: Path, *, maximum: int, label: str) -> str:
 def _read_reading_list_file(path: Path) -> list[dict[str, Any]]:
     raw = _read_text_file(path, maximum=MAX_READING_LIST_FILE_BYTES, label='Reading list file')
     try:
-        data = json.loads(raw)
+        data = json.loads(raw, parse_constant=reject_json_constant)
     except ValueError:
         raise ValueError('Reading list file must contain valid JSON.') from None
     if not isinstance(data, list):
@@ -58,7 +58,7 @@ def _resolve_ai_restrictions(args) -> dict[str, Any] | None:
     if raw_str is None:
         return None
     try:
-        parsed = json.loads(raw_str)
+        parsed = json.loads(raw_str, parse_constant=reject_json_constant)
     except ValueError:
         raise ValueError('AI policy restrictions must be valid JSON.') from None
     if not isinstance(parsed, dict):
@@ -181,6 +181,7 @@ def _run_course(lib, args):
             updates['term'] = args.term
         policy = _resolve_ai_policy(args, required_absent_default=None)
         if policy is not None:
+            assert_author_only_cli('course update', action_label='changing Course AI policy text')
             updates['ai_policy'] = policy
         restrictions = _resolve_ai_restrictions(args)
         if restrictions is not None:
@@ -190,8 +191,10 @@ def _run_course(lib, args):
             raise ValueError('Provide at least one field to update (--title, --term, --ai-policy, --ai-policy-file, --ai-restrictions, or --ai-restrictions-file).')
         return lib.update_course(course_id, **updates)
     if action == 'archive':
+        assert_author_only_cli('course archive', action_label='archiving a Course')
         return lib.archive_course(course_id)
     if action == 'unarchive':
+        assert_author_only_cli('course unarchive', action_label='restoring an archived Course')
         return lib.unarchive_course(course_id)
     if action == 'reading-add':
         if args.title is None:
@@ -247,13 +250,16 @@ def _run_series(lib, args):
         if args.description is not None:
             updates['description'] = args.description
         if args.work_record is not None:
+            assert_author_only_cli('series update', action_label='changing Series work-record defaults')
             updates['work_record_enabled'] = args.work_record
         if not updates:
             raise ValueError('Provide at least one field to update (--title, --description, --work-record, or --no-work-record).')
         return lib.update_series(series_id, **updates)
     if action == 'archive':
+        assert_author_only_cli('series archive', action_label='archiving a Series')
         return lib.archive_series(series_id)
     if action == 'unarchive':
+        assert_author_only_cli('series unarchive', action_label='restoring an archived Series')
         return lib.unarchive_series(series_id)
     raise ValueError('Unknown series action.')
 
@@ -331,6 +337,7 @@ def _run_project(lib, args):
             updates['description'] = args.description
         policy = _resolve_ai_policy(args, required_absent_default=None)
         if policy is not None:
+            assert_author_only_cli('project update', action_label='changing Project AI policy text')
             updates['ai_policy'] = policy
         restrictions = _resolve_ai_restrictions(args)
         if restrictions is not None:
@@ -355,8 +362,10 @@ def _run_project(lib, args):
             raise ValueError('Provide at least one field to update (--title, --description, --course, --series, --standalone, --ai-policy, --ai-policy-file, --ai-restrictions, --ai-restrictions-file, --work-record, --no-work-record, or --work-record-default).')
         return lib.update_project(project_id, **updates)
     if action == 'archive':
+        assert_author_only_cli('project archive', action_label='archiving a Project')
         return lib.archive_project(project_id)
     if action == 'unarchive':
+        assert_author_only_cli('project unarchive', action_label='restoring an archived Project')
         return lib.unarchive_project(project_id)
     raise ValueError('Unknown project action.')
 

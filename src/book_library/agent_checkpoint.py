@@ -33,6 +33,7 @@ from .ai_policy import (
     read_agent_policy_settings,
     read_strict_json_object,
     read_strict_text,
+    reject_json_constant,
     truncate_excerpt,
 )
 from .projects import get_project, load_store
@@ -262,7 +263,7 @@ def lookup_selection_work_id(lib, selection_id: str) -> str | None:
         if not line.strip():
             continue
         try:
-            item = json.loads(line)
+            item = json.loads(line, parse_constant=reject_json_constant)
         except ValueError:
             raise PolicyStateError('Saved selections log contains invalid JSON.') from None
         if not isinstance(item, dict):
@@ -272,6 +273,54 @@ def lookup_selection_work_id(lib, selection_id: str) -> str | None:
             if isinstance(work_id, str) and work_id.strip():
                 return work_id
             raise PolicyStateError('Saved selection record is missing a valid work_id.')
+    return None
+
+
+def resolve_usage_work_id(lib, event: dict[str, Any]) -> str | None:
+    """Resolve ``work_id`` for a usage event across explicit IDs and ``(target_scope, target_id)``."""
+    if not isinstance(event, dict):
+        return None
+    work_id = event.get('work_id')
+    if isinstance(work_id, str) and work_id.strip():
+        return work_id.strip()
+    passage_id = event.get('passage_id')
+    if isinstance(passage_id, str) and passage_id.strip():
+        found = lookup_passage_work_id(lib, passage_id.strip())
+        if found:
+            return found
+    unit_id = event.get('unit_id')
+    if isinstance(unit_id, str) and unit_id.strip():
+        found = lookup_unit_work_id(lib, unit_id.strip())
+        if found:
+            return found
+    selection_id = event.get('selection_id')
+    if isinstance(selection_id, str) and selection_id.strip():
+        found = lookup_selection_work_id(lib, selection_id.strip())
+        if found:
+            return found
+    target_scope = event.get('target_scope')
+    target_id = event.get('target_id')
+    if isinstance(target_scope, str) and isinstance(target_id, str) and target_id.strip():
+        cleaned_target = target_id.strip()
+        if target_scope == 'work':
+            return cleaned_target
+        if target_scope == 'passage':
+            found = lookup_passage_work_id(lib, cleaned_target)
+            if found:
+                return found
+        elif target_scope == 'unit':
+            found = lookup_unit_work_id(lib, cleaned_target)
+            if found:
+                return found
+        elif target_scope == 'selection':
+            found = lookup_selection_work_id(lib, cleaned_target)
+            if found:
+                return found
+    source_identity = event.get('source_identity')
+    if isinstance(source_identity, dict):
+        si_work = source_identity.get('work_id')
+        if isinstance(si_work, str) and si_work.strip():
+            return si_work.strip()
     return None
 
 
@@ -1029,6 +1078,26 @@ class AgentCheckpoint:
         result['max_excerpt_blocks'] = source_policy.max_excerpt_blocks
         return result
 
+    @staticmethod
+    def _cite_body_chars(payload: dict[str, Any] | None) -> int:
+        if not isinstance(payload, dict):
+            return 0
+        total = 0
+        for field in ('quotation', 'excerpt'):
+            val = payload.get(field)
+            if isinstance(val, str):
+                total += len(val)
+        components = payload.get('component_citations')
+        if isinstance(components, list):
+            for comp in components:
+                if not isinstance(comp, dict):
+                    continue
+                for field in ('quotation', 'excerpt'):
+                    val = comp.get(field)
+                    if isinstance(val, str):
+                        total += len(val)
+        return total
+
     def apply_cite_bounds(
         self,
         raw: dict[str, Any],
@@ -1037,7 +1106,11 @@ class AgentCheckpoint:
         segment_requested: bool = False,
         max_chars_override: int | None = None,
     ) -> dict[str, Any]:
-        """Keep bibliographic provenance intact while bounding any source body text in `cite*`."""
+        """Keep bibliographic provenance intact while bounding any source body text in `cite*`.
+
+        Shares one single character budget across top-level ``quotation``/``excerpt`` and
+        every ``component_citations`` entry so total returned prose never exceeds the ceiling.
+        """
         result = copy.deepcopy(raw)
         if not source_policy.excerpt_bounded:
             result['bounded'] = False
@@ -1052,7 +1125,7 @@ class AgentCheckpoint:
 
         any_clipped = False
         if segment_requested or (max_chars is not None and max_chars <= 0):
-            for field in ('excerpt', 'quotation'):
+            for field in ('quotation', 'excerpt'):
                 if isinstance(result.get(field), str):
                     if result[field]:
                         any_clipped = True
@@ -1062,45 +1135,39 @@ class AgentCheckpoint:
                 for comp in components:
                     if not isinstance(comp, dict):
                         continue
-                    for field in ('excerpt', 'quotation'):
+                    for field in ('quotation', 'excerpt'):
                         if isinstance(comp.get(field), str):
                             if comp[field]:
                                 any_clipped = True
                             comp[field] = ''
         elif max_chars is not None:
-            for field in ('excerpt', 'quotation'):
-                if isinstance(result.get(field), str):
-                    clipped, was_clipped = truncate_excerpt(result[field], max_chars)
-                    result[field] = clipped
-                    any_clipped = any_clipped or was_clipped
+            remaining = max_chars
+
+            def _clip_field(container: dict[str, Any], key: str) -> None:
+                nonlocal remaining, any_clipped
+                val = container.get(key)
+                if not isinstance(val, str):
+                    return
+                if remaining <= 0:
+                    if val:
+                        any_clipped = True
+                    container[key] = ''
+                    return
+                clipped, was_clipped = truncate_excerpt(val, remaining)
+                container[key] = clipped
+                remaining = max(0, remaining - len(clipped))
+                any_clipped = any_clipped or was_clipped
+
+            for field in ('quotation', 'excerpt'):
+                _clip_field(result, field)
 
             components = result.get('component_citations')
             if isinstance(components, list):
-                remaining_excerpt = max_chars
-                remaining_quotation = max_chars
                 for comp in components:
                     if not isinstance(comp, dict):
                         continue
-                    if isinstance(comp.get('excerpt'), str):
-                        if remaining_excerpt <= 0:
-                            if comp['excerpt']:
-                                any_clipped = True
-                            comp['excerpt'] = ''
-                        else:
-                            clipped, was_clipped = truncate_excerpt(comp['excerpt'], remaining_excerpt)
-                            comp['excerpt'] = clipped
-                            remaining_excerpt = max(0, remaining_excerpt - len(clipped))
-                            any_clipped = any_clipped or was_clipped
-                    if isinstance(comp.get('quotation'), str):
-                        if remaining_quotation <= 0:
-                            if comp['quotation']:
-                                any_clipped = True
-                            comp['quotation'] = ''
-                        else:
-                            clipped, was_clipped = truncate_excerpt(comp['quotation'], remaining_quotation)
-                            comp['quotation'] = clipped
-                            remaining_quotation = max(0, remaining_quotation - len(clipped))
-                            any_clipped = any_clipped or was_clipped
+                    for field in ('quotation', 'excerpt'):
+                        _clip_field(comp, field)
 
         if any_clipped and source_policy.bound_reason:
             warnings = list(result.get('warnings') or [])
@@ -1255,7 +1322,6 @@ class AgentCheckpoint:
                                 'max_excerpt_chars': decision.max_excerpt_chars,
                                 'max_excerpt_blocks': decision.max_excerpt_blocks,
                             }
-                            cite_budget = 0
                         elif remaining_total <= 0:
                             # Still bound hit['text'] strictly against remaining per-work cap.
                             bounded_hit, _ = self._apply_snippet_bounds(
@@ -1263,11 +1329,12 @@ class AgentCheckpoint:
                             )
                             hit = bounded_hit
                             hit['bounded'] = True
+                            if not hit.get('bound_reason'):
+                                hit['bound_reason'] = decision.bound_reason
                             hit['context'] = None
                             hit['context_omitted'] = (
                                 'The total context budget was used by earlier results.'
                             )
-                            cite_budget = 0
                         else:
                             budget_candidates = [per_hit_cap, remaining_total]
                             if work_remaining is not None:
@@ -1320,7 +1387,6 @@ class AgentCheckpoint:
                                 }
                                 remaining_total = max(0, remaining_total - len(passage_text))
                                 work_used_chars[work_id] = used_before + len(passage_text)
-                                cite_budget = effective_cap
                             except ValueError as exc:
                                 bounded_hit, _ = self._apply_snippet_bounds(
                                     hit, decision, work_used_chars=work_used_chars
@@ -1331,12 +1397,10 @@ class AgentCheckpoint:
                                     hit['bound_reason'] = decision.bound_reason
                                 hit['context'] = None
                                 hit['context_error'] = str(exc)
-                                cite_budget = work_remaining if work_remaining is not None else effective_cap
                     else:
                         hit['bounded'] = False
                         hit['bound_reason'] = None
                         hit['max_excerpt_chars'] = None
-                        cite_budget = None
                         if remaining_total < MIN_HIT_CHARS:
                             hit['context'] = None
                             hit['context_omitted'] = (
@@ -1376,13 +1440,25 @@ class AgentCheckpoint:
                             else:
                                 remaining_total = max(0, remaining_total - hit['context']['chars'])
 
+                    cite_budget: int | None = None
+                    if decision.excerpt_bounded:
+                        if decision.max_excerpt_chars is not None:
+                            work_left = max(0, decision.max_excerpt_chars - work_used_chars.get(work_id, 0))
+                            cite_budget = min(work_left, remaining_total)
+                        else:
+                            cite_budget = remaining_total
                     try:
                         raw_cite = citation_summary(self.lib, hit['id'])
                         hit['citation'] = self.apply_cite_bounds(
                             raw_cite,
                             decision,
-                            max_chars_override=cite_budget if decision.excerpt_bounded else None,
+                            max_chars_override=cite_budget,
                         )
+                        if decision.excerpt_bounded:
+                            cite_chars = self._cite_body_chars(hit['citation'])
+                            if cite_chars > 0:
+                                work_used_chars[work_id] = work_used_chars.get(work_id, 0) + cite_chars
+                                remaining_total = max(0, remaining_total - cite_chars)
                     except ValueError as exc:
                         hit['citation'] = None
                         hit['citation_error'] = str(exc)
@@ -1419,10 +1495,33 @@ class AgentCheckpoint:
     ) -> dict[str, Any]:
         """Return a safe agent CLI response copy of a usage event without leaking unbounded quotations."""
         event_copy = copy.deepcopy(saved_event)
-        resolved_work_id = work_id
-        if not resolved_work_id and isinstance(event_copy.get('work_id'), str) and event_copy['work_id'].strip():
-            resolved_work_id = event_copy['work_id']
+        resolved_work_id = work_id if (isinstance(work_id, str) and work_id.strip()) else resolve_usage_work_id(self.lib, event_copy)
         if not resolved_work_id:
+            has_quotation = isinstance(event_copy.get('quotation'), str)
+            eff = self.effective_restrictions
+            proj_cap: int | None = None
+            if eff['require_local_only']:
+                lib_cap = self.agent_settings['local_only_max_excerpt_chars']
+                proj_cap = min(lib_cap, eff['max_excerpt_chars']) if eff['max_excerpt_chars'] is not None else lib_cap
+            elif eff['max_excerpt_chars'] is not None:
+                proj_cap = eff['max_excerpt_chars']
+            has_unresolved_target = any(
+                isinstance(event_copy.get(key), str) and event_copy[key].strip()
+                for key in ('passage_id', 'unit_id', 'selection_id', 'target_id')
+            )
+            if has_quotation and (proj_cap is not None or has_unresolved_target):
+                cap = proj_cap if proj_cap is not None else self.agent_settings['local_only_max_excerpt_chars']
+                if has_unresolved_target and proj_cap is not None:
+                    cap = min(proj_cap, self.agent_settings['local_only_max_excerpt_chars'])
+                clipped, _ = truncate_excerpt(event_copy['quotation'], cap)
+                event_copy['quotation'] = clipped
+                event_copy['bounded'] = True
+                event_copy['bound_reason'] = (
+                    'Bounded excerpt enforced because the referenced source could not be verified.'
+                    if has_unresolved_target
+                    else f'Bounded excerpt enforced by Project AI policy: at most {cap} characters per agent call.'
+                )
+                return event_copy
             event_copy['bounded'] = False
             event_copy['bound_reason'] = None
             return event_copy

@@ -114,6 +114,24 @@ def _reject_lone_surrogates(value: Any, label: str) -> None:
             stack.extend(current)
 
 
+_IGNORED_FSYNC_DIR_ERRNOS = frozenset(
+    code
+    for code in (
+        errno.EINVAL,
+        errno.EBADF,
+        errno.EROFS,
+        getattr(errno, 'EOPNOTSUPP', None),
+        getattr(errno, 'ENOTSUP', None),
+    )
+    if code is not None
+)
+
+
+def reject_json_constant(token: str) -> Any:
+    """Reject non-standard JSON constants (NaN, Infinity, -Infinity) during strict parsing."""
+    raise PolicyConfigurationError(f'Non-standard JSON constant {token!r} is not allowed.')
+
+
 def _fsync_dir(directory: Path) -> None:
     """Flush directory entry changes to stable storage, propagating real I/O errors."""
     flags = os.O_RDONLY | _NOFOLLOW | getattr(os, 'O_DIRECTORY', 0)
@@ -122,7 +140,7 @@ def _fsync_dir(directory: Path) -> None:
         try:
             os.fsync(fd)
         except OSError as exc:
-            if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS):
+            if exc.errno not in _IGNORED_FSYNC_DIR_ERRNOS:
                 raise
     finally:
         os.close(fd)
@@ -204,7 +222,9 @@ def read_strict_json_object(path: Path, label: str) -> dict[str, Any] | None:
     if raw_text is None:
         return None
     try:
-        data = json.loads(raw_text)
+        data = json.loads(raw_text, parse_constant=reject_json_constant)
+    except PolicyConfigurationError:
+        raise
     except (ValueError, RecursionError):
         raise PolicyConfigurationError(f'{label} contains invalid JSON.') from None
     if not isinstance(data, dict):
