@@ -970,6 +970,37 @@ def test_skill_launcher_rejects_dangling_and_cyclic_symlinks_cleanly(tmp_path: P
     assert proc_dangling.returncode == 1
     assert 'cannot locate its source checkout' in proc_dangling.stderr
 
+    # Dangling symlink whose parent directory is a valid scripts/ folder must fail closed too.
+    valid_scripts_dir = staged['staged_checkout'] / 'skills' / 'library-search' / 'scripts'
+    dangling_valid_dir = tmp_path / 'dangling-in-valid-dir'
+    dangling_valid_dir.symlink_to(valid_scripts_dir / 'missing-launcher')
+    proc_dangling_valid = subprocess.run(
+        ['/bin/sh', '-c', launcher_body, str(dangling_valid_dir), '--help'],
+        cwd=workdir,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert proc_dangling_valid.returncode == 1
+    assert 'cannot locate its source checkout' in proc_dangling_valid.stderr
+
+    # Symlink targeting a directory inside scripts/ must fail closed rather than exec bin/library.
+    subdir = valid_scripts_dir / 'subdir'
+    subdir.mkdir()
+    dir_link = tmp_path / 'dir-link'
+    dir_link.symlink_to(subdir, target_is_directory=True)
+    proc_dir_link = subprocess.run(
+        ['/bin/sh', '-c', launcher_body, str(dir_link), '--help'],
+        cwd=workdir,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert proc_dir_link.returncode == 1
+    assert 'cannot locate its source checkout' in proc_dir_link.stderr
+
     # Orphan copy outside a valid checkout exits 1 with a clear message.
     orphan_dir = tmp_path / 'orphan skill' / 'scripts'
     orphan_dir.mkdir(parents=True)
