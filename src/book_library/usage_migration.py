@@ -163,7 +163,7 @@ def _sha256_bytes(data: bytes) -> str:
 
 def _fsync_dir(path: Path) -> None:
     """Flush directory entry changes (mkdir, link, rename, unlink) to stable storage."""
-    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
+    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
     dir_fd = os.open(path, flags)
     try:
         os.fsync(dir_fd)
@@ -254,7 +254,8 @@ def _atomic_bytes_no_clobber(path: Path, data: bytes, *, label: str) -> None:
                 f'{label} already exists ({path.name}). Choose a new filename instead of overwriting.'
             ) from None
         except OSError as exc:
-            if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
+            enotsup = getattr(errno, 'ENOTSUP', errno.EOPNOTSUPP)
+            if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, enotsup, errno.EXDEV):
                 raise
             try:
                 _atomic_rename_no_clobber(temp_name, path)
@@ -263,7 +264,7 @@ def _atomic_bytes_no_clobber(path: Path, data: bytes, *, label: str) -> None:
                     f'{label} already exists ({path.name}). Choose a new filename instead of overwriting.'
                 ) from None
             except OSError as rename_exc:
-                if rename_exc.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.EINVAL, errno.ENOSYS):
+                if rename_exc.errno in (errno.EPERM, errno.EOPNOTSUPP, enotsup, errno.EXDEV, errno.EINVAL, errno.ENOSYS):
                     raise ValueError(
                         f'Cannot atomically write {label} without overwriting on this filesystem ({path.name}).'
                     ) from None
@@ -289,7 +290,7 @@ def _read_regular_bytes_nofollow(
     allow_missing: bool = False,
 ) -> bytes | None:
     """Open `path` with O_NOFOLLOW, verify regular file via fstat, and enforce streaming byte bounds."""
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:
@@ -697,6 +698,9 @@ def _target_events_fingerprint(events: list[dict[str, Any]], *, include_unassign
         state = _classify_event(event)
         if state == 'unmigrated' or (include_unassigned and state == 'unassigned'):
             label, field, _ = _extract_event_label(event)
+            mig = event.get('project_migration') if state == 'unassigned' and isinstance(event.get('project_migration'), dict) else None
+            mig_plan_sha = mig.get('plan_sha256') if mig and isinstance(mig.get('plan_sha256'), str) else ''
+            mig_reason = mig.get('reason') if mig and isinstance(mig.get('reason'), str) else ''
             rows.append([
                 event.get('id') if isinstance(event.get('id'), str) else f'idx:{index}',
                 state,
@@ -705,6 +709,8 @@ def _target_events_fingerprint(events: list[dict[str, Any]], *, include_unassign
                 event.get('kind') if isinstance(event.get('kind'), str) else '',
                 event.get('created_at') if isinstance(event.get('created_at'), str) else '',
                 event.get('evidence') if isinstance(event.get('evidence'), str) else '',
+                mig_plan_sha,
+                mig_reason,
             ])
     payload = json.dumps(rows, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     return _sha256_bytes(payload)
@@ -1909,6 +1915,12 @@ def _active_already_applied_receipt(
     )
     if any(pid not in store['projects'] for pid in receipt_projects):
         return None
+    receipt_series = (
+        list(active_receipt['created_series_ids'])
+        + list(active_receipt['reused_series_ids'])
+    )
+    if any(sid not in store['series'] for sid in receipt_series):
+        return None
     if isinstance(parsed, dict) and isinstance(parsed.get('source_snapshot'), dict):
         snap = parsed['source_snapshot']
         target_events = snap.get('target_events')
@@ -1951,7 +1963,7 @@ def _load_and_verify_backup(lib, backup_id: str) -> tuple[Path, dict[str, Any], 
             src = _check_no_symlinks_under(lib.state, rel_backup_dir / filename, f'Backup file {filename}')
             data = _read_regular_bytes_nofollow(src, label=f'Backup file {filename}')
             assert data is not None
-            if _sha256_bytes(data) != spec['sha256']:
+            if len(data) != spec['size'] or _sha256_bytes(data) != spec['sha256']:
                 raise ValueError(
                     f'Backup file {filename!r} failed SHA-256 integrity verification; refusing rollback.'
                 )
@@ -2627,7 +2639,7 @@ def usage_migration_status(lib) -> dict[str, Any]:
                         label=f'Backup manifest {child.name}',
                     )
                     manifest = _validate_backup_manifest(raw_manifest, expected_backup_id=child.name)
-                except ValueError:
+                except (ValueError, OSError):
                     backups.append({'backup_id': child.name, 'valid': False})
                     continue
                 backups.append({
@@ -2841,12 +2853,16 @@ def apply_usage_migration(
             'Migration requires explicit confirmation (--confirm) after reviewing the proposal file. '
             'No library records were modified.'
         )
+    if not isinstance(confirmed_by, str):
+        raise ValueError('confirmed_by must be text.')
+    if not isinstance(confirmation_note, str):
+        raise ValueError('confirmation_note must be text.')
     cleaned_by = _check_utf8_text(
-        _clean_line(confirmed_by or 'user', 'confirmed_by', maximum=MAX_CONFIRMED_BY_CHARS, required=True),
+        _clean_line(confirmed_by if confirmed_by != '' else 'user', 'confirmed_by', maximum=MAX_CONFIRMED_BY_CHARS, required=True),
         'confirmed_by',
     )
     cleaned_note = _check_utf8_text(
-        _clean_line(confirmation_note or '', 'confirmation_note', maximum=MAX_NOTE_CHARS),
+        _clean_line(confirmation_note, 'confirmation_note', maximum=MAX_NOTE_CHARS),
         'confirmation_note',
     )
 
@@ -3180,13 +3196,23 @@ def apply_usage_migration(
                 projects_written = True
             _atomic_bytes(usage_path, usage_payload)
         except Exception:
-            # Best-effort immediate rollback of projects.json only if this apply already wrote it.
+            # Best-effort immediate rollback of any live file whose on-disk state diverged
+            # (including if directory fsync failed after os.replace succeeded).
             revert_ok = True
-            if projects_written:
+            if projects_changed:
                 try:
-                    _restore_file(projects_path, projects_before_bytes)
+                    if projects_written or not _digest_matches(
+                        _file_digest_info(projects_path),
+                        files_before[PROJECTS_STORE_FILENAME],
+                    ):
+                        _restore_file(projects_path, projects_before_bytes)
                 except Exception:
                     revert_ok = False
+            try:
+                if not _digest_matches(_file_digest_info(usage_path), files_before[USAGE_FILENAME]):
+                    _restore_file(usage_path, usage_before_bytes)
+            except Exception:
+                revert_ok = False
             try:
                 manifest['status'] = 'failed_reverted' if revert_ok else 'failed_revert_error'
                 manifest['post_apply_files'] = None
@@ -3224,7 +3250,13 @@ def rollback_usage_migration(
 ) -> dict[str, Any]:
     """Verify backup integrity and restore pre-migration `usage.jsonl` and `projects.json`."""
     if backup_id is not None:
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in backup_id) or '/' in backup_id or '\\' in backup_id or '..' in backup_id:
+        if (
+            not isinstance(backup_id, str)
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in backup_id)
+            or '/' in backup_id
+            or '\\' in backup_id
+            or '..' in backup_id
+        ):
             raise ValueError('Invalid backup identifier.')
         backup_id = _clean_id(backup_id, 'backup')
 
