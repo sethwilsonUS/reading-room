@@ -76,6 +76,7 @@ function bibliography(): UiPage {
       passage_id: '',
       saved: false,
       unchanged: false,
+      projects_error: '',
     },
   };
 }
@@ -345,6 +346,7 @@ describe('vocabulary and catalog controls', () => {
         fields: ['text_type', 'title'],
         suggestion_kinds: {},
         text_types: ['prose', 'commentary', 'mixed'],
+        projects_error: '',
       },
     } as UiPage;
     renderPage(<MetadataPage />, page, '/metadata/section-1?work=book-1');
@@ -373,6 +375,7 @@ describe('vocabulary and catalog controls', () => {
         fields: ['title', 'text_type', 'author'],
         suggestion_kinds: { author: 'authors' },
         text_types: ['prose', 'commentary', 'mixed'],
+        projects_error: '',
       },
     };
     const { requests } = renderPage(
@@ -444,6 +447,7 @@ describe('vocabulary and catalog controls', () => {
         fields: ['author'],
         suggestion_kinds: { author: 'authors' },
         text_types: [],
+        projects_error: '',
       },
     };
     renderPage(<MetadataPage />, page, '/metadata/book-1');
@@ -714,6 +718,7 @@ describe('disk space reporting and refusal announcements', () => {
         fields: ['notes'],
         suggestion_kinds: {},
         text_types: [],
+        projects_error: '',
       },
     };
     renderPage(<MetadataPage />, page, '/metadata/book-1?work=book-1', () =>

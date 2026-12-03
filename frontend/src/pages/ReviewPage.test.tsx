@@ -64,6 +64,7 @@ function reviewPage(
       handled: [],
       important_guidance: [],
       optional_guidance: [],
+      projects_error: '',
     },
   };
 }
@@ -378,5 +379,72 @@ describe('review drafts', () => {
       await new Promise((resolve) => setTimeout(resolve, 30));
     });
     expect(fetcher.mock.calls.some(([input]) => String(input).endsWith('/state'))).toBe(false);
+  });
+
+  it('wires optional Project selection into Guided Review apply and surfaces 409 tamper errors cleanly', async () => {
+    sessionStorage.clear();
+    const page = reviewPage(2, 'Updated title');
+    const titleField = page.data.field_map.title;
+    page.data.draft.changes = {
+      title: { value: 'Updated title', evidence: 'Checked title page.', verified: true },
+    };
+    page.data.pending = [
+      {
+        field: titleField,
+        change: { value: 'Updated title', evidence: 'Checked title page.', verified: true },
+        proposed_display: 'Updated title',
+      },
+    ];
+    page.data.summary_open = true;
+    page.data.projects = [
+      {
+        id: 'project_on',
+        title: 'Ethics Midterm',
+        parent_type: 'course',
+        parent_title: 'Moral Theology',
+        parent_term: 'Spring 2027',
+        work_record_enabled: true,
+      },
+    ];
+
+    let returnTamper = false;
+    const { requests } = setup(page, async () => {
+      if (returnTamper) {
+        const errPage = reviewPage(2, 'Updated title');
+        errPage.data.pending = page.data.pending;
+        errPage.data.summary_open = true;
+        errPage.data.projects = page.data.projects;
+        errPage.data.error =
+          'Cannot record activity on a tampered Project work record for “Ethics Midterm”.';
+        return Response.json(errPage, { status: 409 });
+      }
+      const okPage = reviewPage(3, 'Updated title');
+      okPage.data.projects = page.data.projects;
+      okPage.data.message =
+        'Selected corrections saved to the library. Recorded in Project work record (entry #2).';
+      return Response.json(okPage);
+    });
+
+    const picker = screen.getByLabelText(/Project/i);
+    fireEvent.change(picker, { target: { value: 'project_on' } });
+    expect(sessionStorage.getItem('reading-room:active-project')).toBe('project_on');
+
+    // First test 409 tamper error preserves pending changes and announces the error.
+    returnTamper = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(requests).toHaveLength(1));
+    expect(requests[0].path).toBe('/api/ui/review/book-1/apply');
+    expect(requests[0].fields.project_id).toBe('project_on');
+    expect(await screen.findByText(/tampered Project work record/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeInTheDocument();
+
+    // Retry when healthy succeeds and reports work-record capture.
+    returnTamper = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[1].fields.project_id).toBe('project_on');
+    expect(
+      await screen.findByText(/Recorded in Project work record \(entry #2\)/),
+    ).toBeInTheDocument();
   });
 });

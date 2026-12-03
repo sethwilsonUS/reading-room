@@ -911,10 +911,29 @@ class Library:
         rec={**data,'id':uid('edit'),'target_id':target_id,'origin':data.get('origin','user'),'status':data.get('status','provisional'),'created_at':now()}
         return rec
 
-    def annotate(self,target_id,data):
+    def annotate(self,target_id,data,*,project_id=None,actor=None,producer='reading_room'):
+        from . import work_records
         rec=self._validated_annotation(target_id,data)
-        with writer(self.state): append_jsonl(self.state/'curation.jsonl',rec)
-        return {**rec,'index_refresh_required':True}
+        with writer(self.state):
+            project=work_records.preflight_project_activity(
+                self,project_id,actor=actor,producer=producer,_writer_held=True
+            )
+            prepared=(
+                work_records.prepare_annotation_activity(
+                    self,project['id'],target_id,rec,actor=actor,producer=producer
+                )
+                if project is not None
+                else None
+            )
+            append_jsonl(self.state/'curation.jsonl',rec)
+            result={**rec,'index_refresh_required':True}
+            if prepared is not None:
+                work_entry=work_records.record_project_activity(
+                    self,project['id'],**prepared,_writer_held=True
+                )
+                if work_entry is not None:
+                    result['work_record_entry']=work_entry
+        return result
 
     def intake(self,path,context=None,*,review_metadata=None,local_only=False):
         from .intake import enqueue_intake
@@ -985,9 +1004,9 @@ class Library:
         from .review import store_suggestions
         return store_suggestions(self,target_id,result,revision=revision)
 
-    def apply_review(self,target_id,selected_fields,*,revision,expected_version,request_id,changes=None):
+    def apply_review(self,target_id,selected_fields,*,revision,expected_version,request_id,changes=None,project_id=None,actor=None,producer='reading_room'):
         from .review import apply_review
-        return apply_review(self,target_id,selected_fields,revision=revision,expected_version=expected_version,request_id=request_id,changes=changes)
+        return apply_review(self,target_id,selected_fields,revision=revision,expected_version=expected_version,request_id=request_id,changes=changes,project_id=project_id,actor=actor,producer=producer)
 
     def books(self,query='',facet=None,limit=50,offset=0):
         limit=max(1,min(int(limit),100)); offset=max(0,int(offset))
@@ -1423,9 +1442,9 @@ class Library:
         from .unit_reading import read_unit
         return read_unit(self,unit_id,anchor,cursor,max_chars,match=match,anchor_offset=anchor_offset)
 
-    def create_selection(self,unit_id,source_ranges):
+    def create_selection(self,unit_id,source_ranges,*,project_id=None,actor=None,producer='reading_room'):
         from .unit_citations import create_selection
-        return create_selection(self,unit_id,source_ranges)
+        return create_selection(self,unit_id,source_ranges,project_id=project_id,actor=actor,producer=producer)
 
     def selection(self,selection_id):
         from .unit_citations import selection
@@ -1439,9 +1458,9 @@ class Library:
         from .unit_citations import cite_selection
         return cite_selection(self,selection_id,locator=locator)
 
-    def record_target_usage(self,scope,target_id,event):
+    def record_target_usage(self,scope,target_id,event,*,actor=None,producer='reading_room'):
         from .unit_citations import record_target_usage
-        return record_target_usage(self,scope,target_id,event)
+        return record_target_usage(self,scope,target_id,event,actor=actor,producer=producer)
 
     def bibliography_record(self,target_id):
         works,edits=self._effective(self._catalog())
@@ -1584,6 +1603,52 @@ class Library:
         from .work_records import set_project_work_record
         return set_project_work_record(self, project_id, enabled=enabled, producer=producer)
 
+    def record_project_activity(self, project_id, *, actor, entry_type, summary, details=None, producer='reading_room', category=None, attestation='system_recorded', timestamp=None, require_enabled=False):
+        from .work_records import record_project_activity
+        return record_project_activity(
+            self,
+            project_id,
+            actor=actor,
+            entry_type=entry_type,
+            summary=summary,
+            details=details,
+            producer=producer,
+            category=category,
+            attestation=attestation,
+            timestamp=timestamp,
+            require_enabled=require_enabled,
+        )
+
+    def mark_read(self, project_id, *, unit_id=None, passage_id=None, note='', actor=None, producer='reading_room', timestamp=None):
+        from .work_records import mark_source_read
+        return mark_source_read(
+            self,
+            project_id,
+            unit_id=unit_id,
+            passage_id=passage_id,
+            note=note,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+
+    def record_quotation_verification(self, project_id, *, selection_id=None, passage_id=None, unit_id=None, segment_id=None, locator=None, evidence='', note='', actor=None, producer='reading_room', timestamp=None):
+        from .work_records import record_quotation_verification
+        return record_quotation_verification(
+            self,
+            project_id,
+            selection_id=selection_id,
+            passage_id=passage_id,
+            unit_id=unit_id,
+            segment_id=segment_id,
+            locator=locator,
+            evidence=evidence,
+            note=note,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+
     def record_work_entry(self, project_id, *, actor, entry_type, summary, category=None, details=None, producer='reading_room', attestation='system_recorded', timestamp=None):
         from .work_records import record_project_entry
         return record_project_entry(
@@ -1634,14 +1699,19 @@ class Library:
                 store = None
         return [enrich_usage_event(store, event) for event in bounded]
 
-    def record_usage(self, data):
+    def record_usage(self, data, *, actor=None, producer='reading_room'):
+        from . import work_records
         from .projects import enrich_usage_event, load_store, validate_usage_project
+        from .work_record import Actor, validate_producer
         if not isinstance(data, dict):
             raise ValueError('Usage event must be a JSON object.')
         if data.get('kind') not in ('inspected', 'offered', 'recommended', 'selected', 'used'):
             raise ValueError('Unknown usage event kind.')
         if not data.get('evidence'):
             raise ValueError('Usage events need an evidence link or explicit action.')
+        if actor is not None:
+            Actor.from_dict(actor)
+        validate_producer(producer)
         payload = {k: v for k, v in data.items() if k not in ('project_summary', 'legacy_project_label')}
         if 'project_id' in payload and payload['project_id'] is None:
             del payload['project_id']
@@ -1659,8 +1729,24 @@ class Library:
                         store = None
                 return {'duplicate': True, **enrich_usage_event(store, existing)}
             store = None
+            prepared = None
+            project = None
             if 'project_id' in rec:
                 store = load_store(self)
                 validate_usage_project(store, rec['project_id'])
+                project = work_records.preflight_project_activity(
+                    self, rec['project_id'], actor=actor, producer=producer, _writer_held=True
+                )
+                if project is not None:
+                    prepared = work_records.prepare_usage_activity(
+                        self, project['id'], rec, actor=actor, producer=producer
+                    )
             append_jsonl(self.state / 'usage.jsonl', rec)
-            return enrich_usage_event(store, rec)
+            enriched = enrich_usage_event(store, rec)
+            if prepared is not None and project is not None:
+                work_entry = work_records.record_project_activity(
+                    self, project['id'], **prepared, _writer_held=True
+                )
+                if work_entry is not None:
+                    enriched['work_record_entry'] = work_entry
+        return enriched

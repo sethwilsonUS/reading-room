@@ -22,10 +22,12 @@ const CATEGORY_LABELS: Record<string, string> = {
 
 const ENTRY_TYPE_LABELS: Record<string, string> = {
   author_note: 'Author note',
+  reading_marked: 'Marked as read',
   reading_opened: 'Reading session',
   read_aloud: 'Read-aloud session',
   selection_created: 'Selection created',
   quotation_verified: 'Quotation verified',
+  citation_verified: 'Citation details verified',
   draft_snapshot: 'Draft snapshot',
   editorial_decision: 'Editorial decision',
   author_action: 'Author action',
@@ -472,10 +474,101 @@ export function WorkRecordSection({
                           </div>
                         </>
                       ) : (
-                        <div>
-                          <dt>Summary</dt>
-                          <dd>{text(entry.summary)}</dd>
-                        </div>
+                        <>
+                          <div>
+                            <dt>Summary</dt>
+                            <dd>{text(entry.summary)}</dd>
+                          </div>
+                          {text(details.scope) && (
+                            <div>
+                              <dt>Scope</dt>
+                              <dd>{humanize(text(details.scope))}</dd>
+                            </div>
+                          )}
+                          {text(details.work_title) && (
+                            <div>
+                              <dt>Book</dt>
+                              <dd>{text(details.work_title)}</dd>
+                            </div>
+                          )}
+                          {text(details.unit_title) && (
+                            <div>
+                              <dt>Reading unit</dt>
+                              <dd>{text(details.unit_title)}</dd>
+                            </div>
+                          )}
+                          {text(details.printed_page) && (
+                            <div>
+                              <dt>Printed page</dt>
+                              <dd>{text(details.printed_page)}</dd>
+                            </div>
+                          )}
+                          {text(details.locator) &&
+                            text(details.locator) !== text(details.printed_page) && (
+                              <div>
+                                <dt>Citation locator</dt>
+                                <dd>{text(details.locator)}</dd>
+                              </div>
+                            )}
+                          {Array.isArray(details.verified_fields) &&
+                            details.verified_fields.length > 0 && (
+                              <div>
+                                <dt>Verified fields</dt>
+                                <dd>
+                                  {details.verified_fields
+                                    .map((item) => text(item))
+                                    .filter(Boolean)
+                                    .join(', ')}
+                                </dd>
+                              </div>
+                            )}
+                          {Array.isArray(details.provisional_fields) &&
+                            details.provisional_fields.length > 0 && (
+                              <div>
+                                <dt>Provisional fields</dt>
+                                <dd>
+                                  {details.provisional_fields
+                                    .map((item) => text(item))
+                                    .filter(Boolean)
+                                    .join(', ')}
+                                </dd>
+                              </div>
+                            )}
+                          {!(
+                            (Array.isArray(details.verified_fields) &&
+                              details.verified_fields.length > 0) ||
+                            (Array.isArray(details.provisional_fields) &&
+                              details.provisional_fields.length > 0)
+                          ) &&
+                            Array.isArray(details.fields) &&
+                            details.fields.length > 0 && (
+                              <div>
+                                <dt>
+                                  {text(details.status) === 'confirmed'
+                                    ? 'Verified fields'
+                                    : 'Updated fields'}
+                                </dt>
+                                <dd>
+                                  {details.fields
+                                    .map((item) => text(item))
+                                    .filter(Boolean)
+                                    .join(', ')}
+                                </dd>
+                              </div>
+                            )}
+                          {text(details.evidence) && (
+                            <div>
+                              <dt>Source evidence</dt>
+                              <dd className="policy-text">{text(details.evidence)}</dd>
+                            </div>
+                          )}
+                          {text(details.note) && (
+                            <div>
+                              <dt>Note</dt>
+                              <dd className="policy-text">{text(details.note)}</dd>
+                            </div>
+                          )}
+                        </>
                       )}
                       {contentHash && (
                         <div>

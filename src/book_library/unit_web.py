@@ -8,6 +8,8 @@ from fastapi import HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
 
 from .project_web import optional_project_choices
+from .projects import ProjectNotFoundError
+from .work_record import WorkRecordIntegrityError
 
 
 def register_unit_routes(app, library, page, form, call, identifier, reading_tables):
@@ -64,18 +66,43 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
             ranges = json.loads(data.get('source_ranges', ''))
         except (ValueError, TypeError):
             raise HTTPException(400, 'Highlight source text in the reader, then choose an action.') from None
-        result = await call('create_selection', identifier(data.get('unit_id', '')), ranges)
-        return result, action
+        project_id = clean(data.get('project_id', ''), 160)
+        if project_id:
+            identifier(project_id)
+        try:
+            if project_id:
+                result = await call(
+                    'create_selection',
+                    identifier(data.get('unit_id', '')),
+                    ranges,
+                    project_id=project_id,
+                    producer='reading_room_ui',
+                )
+            else:
+                result = await call('create_selection', identifier(data.get('unit_id', '')), ranges)
+        except ProjectNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except WorkRecordIntegrityError as exc:
+            raise HTTPException(409, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return result, action, project_id
 
     @app.post('/selections')
     async def create_selection(request: Request):
-        result, action = await make_selection(request)
-        return RedirectResponse('/selections/' + quote(result['id'], safe='') + '?' + urlencode({'action': action}), status_code=303)
+        result, action, project_id = await make_selection(request)
+        params = {'action': action}
+        if project_id:
+            params['project_id'] = project_id
+        return RedirectResponse('/selections/' + quote(result['id'], safe='') + '?' + urlencode(params), status_code=303)
 
     @app.post('/api/selections')
     async def api_create_selection(request: Request):
-        result, action = await make_selection(request)
-        return {**result, 'preview_url': '/selections/' + quote(result['id'], safe='') + '?' + urlencode({'action': action})}
+        result, action, project_id = await make_selection(request)
+        params = {'action': action}
+        if project_id:
+            params['project_id'] = project_id
+        return {**result, 'preview_url': '/selections/' + quote(result['id'], safe='') + '?' + urlencode(params)}
 
     @app.get('/api/selections/{selection_id}')
     async def api_selection(selection_id: str):
@@ -89,7 +116,7 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
         projects, projects_error = await optional_project_choices(library, call)
         return page(request, 'selection.html', title='Review selected text', nav='books', selection=selection, action=action, saved=saved, projects=projects, projects_error=projects_error)
 
-    async def citation_page(request, scope, target_id, locator=None):
+    async def citation_page(request, scope, target_id, locator=None, *, message=''):
         citation = await call('cite_unit' if scope == 'unit' else 'cite_selection', identifier(target_id), locator=locator)
         if scope == 'selection':
             selection = await call('selection', target_id)
@@ -98,7 +125,8 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
         else:
             unit = (await call('read_unit', target_id, max_chars=500))['unit']
             title, back = unit['title'], '/units/' + quote(target_id, safe='')
-        return page(request, 'unit_citation.html', title='Cite selected text' if scope == 'selection' else 'Cite this reading unit', nav='books', citation=citation, scope=scope, target_id=target_id, target_title=title, back_url=back, locator=locator or {})
+        projects, projects_error = await optional_project_choices(library, call)
+        return page(request, 'unit_citation.html', title='Cite selected text' if scope == 'selection' else 'Cite this reading unit', nav='books', citation=citation, scope=scope, target_id=target_id, target_title=title, back_url=back, locator=locator or {}, projects=projects, projects_error=projects_error, message=message)
 
     @app.get('/cite/unit/{unit_id}')
     async def cite_unit(request: Request, unit_id: str):
@@ -123,7 +151,30 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
         data = await form(request)
         value = clean(data.get('locator_value', ''), 300)
         locator = {'type': data.get('locator_type', 'section'), 'value': value, 'verified': data.get('locator_verified') == 'yes', 'evidence': clean(data.get('locator_evidence', ''))} if value else None
-        return await citation_page(request, scope, target_id, locator)
+        project_id = clean(data.get('project_id', ''), 160)
+        if project_id:
+            identifier(project_id)
+        message = ''
+        if project_id and locator and locator.get('verified') is True and hasattr(library, 'record_quotation_verification'):
+            try:
+                recorded = await call(
+                    'record_quotation_verification',
+                    project_id,
+                    selection_id=identifier(target_id) if scope == 'selection' else None,
+                    unit_id=identifier(target_id) if scope == 'unit' else None,
+                    locator=locator,
+                    evidence=locator.get('evidence', ''),
+                    producer='reading_room_ui',
+                )
+            except ProjectNotFoundError as exc:
+                raise HTTPException(404, str(exc)) from None
+            except WorkRecordIntegrityError as exc:
+                raise HTTPException(409, str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
+            if recorded.get('recorded'):
+                message = recorded.get('message', '')
+        return await citation_page(request, scope, target_id, locator, message=message)
 
     @app.post('/usage/target')
     async def target_usage(request: Request):
@@ -145,7 +196,14 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
         if destination:
             event['destination'] = destination
         try:
-            await call('record_target_usage', scope, target, event)
+            if project_id:
+                await call('record_target_usage', scope, target, event, producer='reading_room_ui')
+            else:
+                await call('record_target_usage', scope, target, event)
+        except ProjectNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except WorkRecordIntegrityError as exc:
+            raise HTTPException(409, str(exc)) from None
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
         redirect_base = '/units/' if scope == 'unit' else '/selections/'

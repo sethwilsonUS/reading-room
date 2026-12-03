@@ -237,12 +237,18 @@ library project archive PROJECT_ID --json
 
 ## Project work records
 
-Project work records live under private `.library/work-records/` state, are on by default for Course projects, and can be enabled for any Project or Series (`--work-record` / `--no-work-record` on `series` and `project`, or `work-record enable|disable|default`). Entries are append-only, SHA-256 hash-chained, and never deleted automatically.
+Project work records live under private `.library/work-records/` state, are on by default for Course projects, and can be enabled for any Project or Series (`--work-record` / `--no-work-record` on `series` and `project`, or `work-record enable|disable|default`). Entries are append-only, SHA-256 hash-chained, and never deleted automatically. Projects without the record enabled record nothing and create no work-record files.
+
+Reading is never inferred from passive `read`, `read-unit`, `cite`, or page views. Use explicit `work-record mark-read` scoped strictly to one `--unit` or `--passage` (never a whole book). Passing `--project PROJECT_ID` to `create-selection`, `annotate`, `correction apply`, `usage record`, or a verified `cite` / `cite-unit` / `cite-selection --locator '{"verified":true,...}'` routes through the same shared recording function and records an author-attributed entry when the project's work record is enabled.
 
 ```sh
 library work-record show PROJECT_ID --json
 library work-record enable PROJECT_ID --json
 library work-record disable PROJECT_ID --json
+library work-record mark-read PROJECT_ID --unit UNIT_ID --note 'Read section closely.' --json
+library work-record mark-read PROJECT_ID --passage PASSAGE_ID --json
+library work-record verify-quotation PROJECT_ID --selection SELECTION_ID --evidence 'Checked printed page 42.' --json
+library work-record verify-quotation PROJECT_ID --passage PASSAGE_ID --segment SEGMENT_ID --evidence 'Checked component wording.' --json
 library work-record add-manual PROJECT_ID --date 2026-12-01 --tool 'Web assistant' --description 'Reviewed draft structure.' --json
 library work-record add-entry PROJECT_ID --type author_note --category author_work --summary 'Reviewed primary chapter notes.' --json
 library work-record verify PROJECT_ID --json

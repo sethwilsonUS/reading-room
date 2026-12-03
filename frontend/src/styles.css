@@ -3231,21 +3231,105 @@
   .live-region > .notice {
     margin-bottom: 1rem;
   }
+  .project-activity-bar {
+    margin: 1rem 0 1.25rem;
+    padding: 0.9rem 1.1rem;
+    border: 1px solid var(--line);
+    border-left: 4px solid var(--teal);
+    background: var(--paper-light);
+    max-width: 100%;
+  }
+  .project-activity-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem 0.75rem;
+    margin-bottom: 0.65rem;
+  }
+  .project-activity-header h2 {
+    margin: 0;
+    font-size: 1.15rem;
+  }
+  .project-activity-picker {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    min-width: 0;
+  }
+  .project-activity-picker select {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+  }
+  .project-activity-off-note {
+    margin: 0.65rem 0 0;
+  }
+  .project-activity-form {
+    margin-top: 0.75rem;
+    padding-top: 0.75rem;
+    border-top: 1px solid var(--line);
+  }
+  .project-activity-scope {
+    margin: 0 0 0.65rem;
+    overflow-wrap: anywhere;
+  }
+  .project-activity-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 0.65rem 0.9rem;
+  }
+  .project-activity-note-field {
+    flex: 1 1 15rem;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+  .project-activity-note-field input {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+  }
+  .project-activity-bar button {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+  .review-project-picker {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    margin: 1rem 0;
+    min-width: 0;
+  }
+  .review-project-picker select {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+  }
   @media screen {
     :root[data-theme='high-contrast'] .projects-create-panel,
     :root[data-theme='high-contrast'] .projects-subform,
     :root[data-theme='high-contrast'] .project-card,
     :root[data-theme='high-contrast'] .reading-entry,
     :root[data-theme='high-contrast'] .work-record-panel,
-    :root[data-theme='high-contrast'] .work-record-entry {
+    :root[data-theme='high-contrast'] .work-record-entry,
+    :root[data-theme='high-contrast'] .project-activity-bar {
       border: 2px solid var(--control-border);
       box-shadow: none;
+    }
+  }
+  @media (max-width: 600px) {
+    .project-activity-bar {
+      padding: 0.75rem 0.65rem;
     }
   }
   @media (forced-colors: active) {
     .status-badge,
     .work-record-panel,
-    .work-record-entry {
+    .work-record-entry,
+    .project-activity-bar {
       border: 1px solid CanvasText;
     }
   }
@@ -3260,6 +3344,8 @@
     .work-record-actions,
     .work-record-export-form,
     .work-record-manual-form,
+    .project-activity-bar,
+    .review-project-picker,
     .live-regions {
       display: none !important;
     }

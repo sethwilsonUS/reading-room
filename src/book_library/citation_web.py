@@ -4,6 +4,9 @@ from urllib.parse import quote
 from fastapi import HTTPException, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from .citations import _display as contributor_name
+from .project_web import optional_project_choices
+from .projects import ProjectNotFoundError
+from .work_record import WorkRecordIntegrityError
 
 TEXT_FIELDS={'title':'Title','short_title':'Short title (optional)','publisher':'Publisher','year':'Publication year of this edition','edition':'Edition statement (optional)','volume':'Volume number (optional)','volume_title':'Volume title (optional)','url':'Stable source URL (optional)','doi':'DOI (optional)','format':'Format (for example, EPUB)'}
 SCRIPTURE_FIELDS={'bible_translation':'Bible translation — full name (Scripture only)', 'bible_translation_short':'Bible translation — abbreviation (optional)'}
@@ -18,10 +21,11 @@ def register_citation_routes(app, library, page, form, call, identifier):
         return {'type':data.get('locator_type','section'),'value':value,
                 'verified':data.get('locator_verified')=='yes','evidence':data.get('locator_evidence','').strip()}
 
-    async def render_citation(request,passage_id,locator=None,saved=False,segment=None):
+    async def render_citation(request,passage_id,locator=None,saved=False,segment=None,message=''):
         result=await call('cite',identifier(passage_id),locator=locator,segment_id=identifier(segment) if segment else None)
         reading=await call('read',passage_id,context=0)
-        return page(request,'citation.html',title='Cite this passage',nav='books',citation=result,passage=reading['passage'],section=reading['section'],locator=locator or {},locator_type=(locator or {}).get('type',''),locator_value=(locator or {}).get('value',''),saved=saved,segment_id=segment or result.get('segment_id',''))
+        projects,projects_error=await optional_project_choices(library,call)
+        return page(request,'citation.html',title='Cite this passage',nav='books',citation=result,passage=reading['passage'],section=reading['section'],locator=locator or {},locator_type=(locator or {}).get('type',''),locator_value=(locator or {}).get('value',''),saved=saved,segment_id=segment or result.get('segment_id',''),projects=projects,projects_error=projects_error,message=message)
 
     @app.get('/cite/{passage_id}')
     async def citation_page(request:Request,passage_id:str,locator_type:str=Query('',max_length=20),locator_value:str=Query('',max_length=300),saved:bool=False,segment:str=Query('',max_length=160)):
@@ -31,7 +35,25 @@ def register_citation_routes(app, library, page, form, call, identifier):
     @app.post('/cite/{passage_id}/preview')
     async def preview_citation(request:Request,passage_id:str):
         data=await form(request)
-        return await render_citation(request,passage_id,supplied_locator(data),segment=data.get('segment'))
+        locator=supplied_locator(data)
+        segment=data.get('segment')
+        project_id=data.get('project_id','').strip()
+        if project_id:
+            if len(project_id)>160:raise HTTPException(400,'That item identifier is not valid.')
+            identifier(project_id)
+        message=''
+        if project_id and locator and locator.get('verified') is True and hasattr(library,'record_quotation_verification'):
+            try:
+                recorded=await call('record_quotation_verification',project_id,passage_id=identifier(passage_id),segment_id=identifier(segment) if segment else None,locator=locator,evidence=locator.get('evidence',''),producer='reading_room_ui')
+            except ProjectNotFoundError as exc:
+                raise HTTPException(404,str(exc)) from None
+            except WorkRecordIntegrityError as exc:
+                raise HTTPException(409,str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(400,str(exc)) from None
+            if recorded.get('recorded'):
+                message=recorded.get('message','')
+        return await render_citation(request,passage_id,locator,segment=segment,message=message)
 
     @app.get('/api/cite/{passage_id}')
     async def api_citation(passage_id:str,segment:str=Query('',max_length=160)):
@@ -62,7 +84,8 @@ def register_citation_routes(app, library, page, form, call, identifier):
     async def bibliography_page(request:Request,target_id:str,passage:str=Query('',max_length=160),saved:bool=False,unchanged:bool=False):
         target=await call('bibliography_record',identifier(target_id))
         container=await call('bibliography_record',target['work_id']) if target['is_section'] else target
-        return page(request,'bibliography.html',title='Citation details',nav='books',target=target,fields={k:v for k,v in TEXT_FIELDS.items() if (target['is_section'] and k in CONTRIBUTION_FIELDS) or (not target['is_section'] and k not in SCRIPTURE_FIELDS)},roles=('authors','translators') if target['is_section'] else ('authors','editors','translators'),contributor_name=contributor_name,inherited_translators=container['record'].get('translators') or [],passage_id=identifier(passage) if passage else '',saved=saved,unchanged=unchanged)
+        projects,projects_error=await optional_project_choices(library,call)
+        return page(request,'bibliography.html',title='Citation details',nav='books',target=target,fields={k:v for k,v in TEXT_FIELDS.items() if (target['is_section'] and k in CONTRIBUTION_FIELDS) or (not target['is_section'] and k not in SCRIPTURE_FIELDS)},roles=('authors','translators') if target['is_section'] else ('authors','editors','translators'),contributor_name=contributor_name,inherited_translators=container['record'].get('translators') or [],passage_id=identifier(passage) if passage else '',saved=saved,unchanged=unchanged,projects=projects,projects_error=projects_error)
 
     @app.post('/bibliography/{target_id}')
     async def save_bibliography(request:Request,target_id:str):
@@ -132,6 +155,20 @@ def register_citation_routes(app, library, page, form, call, identifier):
             location='/bibliography/'+quote(target_id,safe='')+'?unchanged=true'
             if passage:location+='&passage='+quote(passage,safe='')
             return RedirectResponse(location,status_code=303)
-        await call('annotate',target_id,{'field':'bibliography','value':patch,'origin':'user','status':'confirmed','evidence':evidence})
+        project_id=data.get('project_id','').strip()
+        if project_id:
+            if len(project_id)>160:raise HTTPException(400,'That item identifier is not valid.')
+            identifier(project_id)
+        try:
+            if project_id:
+                await call('annotate',target_id,{'field':'bibliography','value':patch,'origin':'user','status':'confirmed','evidence':evidence},project_id=project_id,producer='reading_room_ui')
+            else:
+                await call('annotate',target_id,{'field':'bibliography','value':patch,'origin':'user','status':'confirmed','evidence':evidence})
+        except ProjectNotFoundError as exc:
+            raise HTTPException(404,str(exc)) from None
+        except WorkRecordIntegrityError as exc:
+            raise HTTPException(409,str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400,str(exc)) from None
         if passage:return RedirectResponse('/cite/'+quote(identifier(passage),safe='')+'?saved=true',status_code=303)
         return RedirectResponse('/bibliography/'+quote(target_id,safe='')+'?saved=true',status_code=303)

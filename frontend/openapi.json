@@ -2990,6 +2990,164 @@
         }
       }
     },
+    "/api/projects/{project_id}/work-record/mark-read": {
+      "post": {
+        "summary": "Api Mark Read",
+        "operationId": "api_mark_read_api_projects__project_id__work_record_mark_read_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkRecordActivityResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "fields": {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      ]
+                    },
+                    "maxProperties": 200,
+                    "title": "Fields",
+                    "type": "object"
+                  }
+                },
+                "title": "UiAction",
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{project_id}/work-record/verify-quotation": {
+      "post": {
+        "summary": "Api Verify Quotation",
+        "operationId": "api_verify_quotation_api_projects__project_id__work_record_verify_quotation_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkRecordActivityResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "fields": {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      ]
+                    },
+                    "maxProperties": 200,
+                    "title": "Fields",
+                    "type": "object"
+                  }
+                },
+                "title": "UiAction",
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/ui/bootstrap": {
       "get": {
         "summary": "Bootstrap",
@@ -31482,6 +31640,21 @@
           "unchanged": {
             "title": "Unchanged",
             "type": "boolean"
+          },
+          "projects": {
+            "items": {
+              "additionalProperties": {
+                "$ref": "#/components/schemas/JsonValue"
+              },
+              "type": "object"
+            },
+            "title": "Projects",
+            "type": "array"
+          },
+          "projects_error": {
+            "default": "",
+            "title": "Projects Error",
+            "type": "string"
           }
         },
         "required": [
@@ -31821,6 +31994,26 @@
           },
           "segment_id": {
             "title": "Segment Id",
+            "type": "string"
+          },
+          "projects": {
+            "items": {
+              "additionalProperties": {
+                "$ref": "#/components/schemas/JsonValue"
+              },
+              "type": "object"
+            },
+            "title": "Projects",
+            "type": "array"
+          },
+          "projects_error": {
+            "default": "",
+            "title": "Projects Error",
+            "type": "string"
+          },
+          "message": {
+            "default": "",
+            "title": "Message",
             "type": "string"
           }
         },
@@ -32589,6 +32782,21 @@
             },
             "title": "Text Types",
             "type": "array"
+          },
+          "projects": {
+            "items": {
+              "additionalProperties": {
+                "$ref": "#/components/schemas/JsonValue"
+              },
+              "type": "object"
+            },
+            "title": "Projects",
+            "type": "array"
+          },
+          "projects_error": {
+            "default": "",
+            "title": "Projects Error",
+            "type": "string"
           }
         },
         "required": [
@@ -32984,6 +33192,21 @@
           "busy": {
             "title": "Busy",
             "type": "boolean"
+          },
+          "projects": {
+            "items": {
+              "additionalProperties": {
+                "$ref": "#/components/schemas/JsonValue"
+              },
+              "type": "object"
+            },
+            "title": "Projects",
+            "type": "array"
+          },
+          "projects_error": {
+            "default": "",
+            "title": "Projects Error",
+            "type": "string"
           }
         },
         "required": [
@@ -33856,6 +34079,26 @@
             },
             "title": "Locator",
             "type": "object"
+          },
+          "projects": {
+            "items": {
+              "additionalProperties": {
+                "$ref": "#/components/schemas/JsonValue"
+              },
+              "type": "object"
+            },
+            "title": "Projects",
+            "type": "array"
+          },
+          "projects_error": {
+            "default": "",
+            "title": "Projects Error",
+            "type": "string"
+          },
+          "message": {
+            "default": "",
+            "title": "Message",
+            "type": "string"
           }
         },
         "required": [
@@ -33999,6 +34242,63 @@
           "type"
         ],
         "title": "ValidationError"
+      },
+      "WorkRecordActivityResponse": {
+        "properties": {
+          "recorded": {
+            "type": "boolean",
+            "title": "Recorded"
+          },
+          "project_id": {
+            "type": "string",
+            "title": "Project Id"
+          },
+          "project_title": {
+            "type": "string",
+            "title": "Project Title",
+            "default": ""
+          },
+          "work_record_enabled": {
+            "type": "boolean",
+            "title": "Work Record Enabled"
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "target_id": {
+            "type": "string",
+            "title": "Target Id"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "entry": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/JsonValue"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Entry"
+          }
+        },
+        "type": "object",
+        "required": [
+          "recorded",
+          "project_id",
+          "work_record_enabled",
+          "scope",
+          "target_id",
+          "message"
+        ],
+        "title": "WorkRecordActivityResponse"
       },
       "UiPage": {
         "discriminator": {

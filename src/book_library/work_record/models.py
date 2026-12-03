@@ -24,10 +24,12 @@ ATTESTATIONS: tuple[str, ...] = ('system_recorded', 'user_attested')
 ENTRY_TYPES: dict[str, str] = {
     # Author's own work
     'author_note': 'Author note',
+    'reading_marked': 'Marked as read',
     'reading_opened': 'Reading session',
     'read_aloud': 'Read-aloud session',
     'selection_created': 'Selection created',
     'quotation_verified': 'Quotation verified',
+    'citation_verified': 'Citation details verified',
     'draft_snapshot': 'Draft snapshot',
     'editorial_decision': 'Editorial decision',
     'author_action': 'Author action',

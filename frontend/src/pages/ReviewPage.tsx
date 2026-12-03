@@ -24,6 +24,7 @@ import {
   text,
   type JsonObject,
 } from './AdminShared';
+import { projectOptionLabel, useActiveProject } from '../components/ProjectActivityBar';
 
 type DraftEdit = {
   action: 'draft' | 'draft-evidence';
@@ -602,7 +603,21 @@ function PendingEvidence({ item, controller }: { item: JsonObject; controller: R
   );
 }
 
-function PendingChanges({ data, controller }: { data: JsonObject; controller: ReviewController }) {
+function PendingChanges({
+  data,
+  controller,
+  projects,
+  projectsError,
+  activeProjectId,
+  onSelectProject,
+}: {
+  data: JsonObject;
+  controller: ReviewController;
+  projects: JsonObject[];
+  projectsError: string;
+  activeProjectId: string;
+  onSelectProject: (projectId: string) => void;
+}) {
   const pending = records(data.pending),
     draft = object(data.draft),
     fieldMap = object(data.field_map);
@@ -611,6 +626,9 @@ function PendingChanges({ data, controller }: { data: JsonObject; controller: Re
     applyFields[`field_${i}`] = text(object(item.field).key);
     applyFields[`selected_${i}`] = 'yes';
   });
+  if (activeProjectId) {
+    applyFields.project_id = activeProjectId;
+  }
   return (
     <section
       id="pending-review"
@@ -682,6 +700,32 @@ function PendingChanges({ data, controller }: { data: JsonObject; controller: Re
                 </article>
               );
             })}
+            {projectsError ? (
+              <p className="notice error" role="alert">
+                {projectsError}
+              </p>
+            ) : (
+              projects.length > 0 && (
+                <div className="review-project-picker">
+                  <label htmlFor="review-project-id">
+                    Project <span className="optional">(optional — record in work record)</span>
+                  </label>
+                  <select
+                    id="review-project-id"
+                    name="project_id"
+                    value={activeProjectId}
+                    onChange={(event) => onSelectProject(event.target.value)}
+                  >
+                    <option value="">No project selected</option>
+                    {projects.map((project) => (
+                      <option key={text(project.id)} value={text(project.id)}>
+                        {projectOptionLabel(project)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )
+            )}
             <ActionButton
               controller={controller}
               action="apply"
@@ -1465,7 +1509,12 @@ function ReviewSession({ initialPage }: { initialPage: UiPage }) {
     draft = object(data.draft),
     review = object(data.review),
     navigation = object(data.navigation),
-    fieldMap = object(data.field_map);
+    fieldMap = object(data.field_map),
+    projects = records(data.projects),
+    projectsError = text(data.projects_error);
+  const { activeProjectId, setActiveProjectId } = useActiveProject(projects, !projectsError);
+  const activeProjectIdRef = useRef(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
 
   const applyPage = useCallback(
     (next: UiPage) => {
@@ -1648,6 +1697,9 @@ function ReviewSession({ initialPage }: { initialPage: UiPage }) {
             fields[`field_${index}`] = text(object(item.field).key);
             fields[`selected_${index}`] = 'yes';
           });
+          if (activeProjectIdRef.current) {
+            fields.project_id = activeProjectIdRef.current;
+          }
         }
         setStatus(
           action === 'suggest'
@@ -1972,7 +2024,14 @@ function ReviewSession({ initialPage }: { initialPage: UiPage }) {
           <IndividualFindings data={data} controller={controller} />
         </div>
       </section>
-      <PendingChanges data={data} controller={controller} />
+      <PendingChanges
+        data={data}
+        controller={controller}
+        projects={projects}
+        projectsError={projectsError}
+        activeProjectId={activeProjectId}
+        onSelectProject={setActiveProjectId}
+      />
       <div id="review-history">
         <Disclosure
           id="deferred-review"

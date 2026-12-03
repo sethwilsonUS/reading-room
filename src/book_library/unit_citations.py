@@ -118,9 +118,22 @@ def _selection_links(lib, unit_id, selection_id):
             'local_citation': base + '/cite/selection/' + selection_id}
 
 
-def create_selection(lib, unit_id, source_ranges):
+def create_selection(
+    lib,
+    unit_id,
+    source_ranges,
+    *,
+    project_id=None,
+    actor=None,
+    producer='reading_room',
+):
     """Persist an explicitly selected, validated source extent; no usage event."""
+    from . import work_records
+
     with writer(lib.state):
+        project = work_records.preflight_project_activity(
+            lib, project_id, actor=actor, producer=producer, _writer_held=True
+        )
         unit, work, blocks, _ = _load_unit(lib, unit_id)
         ranges, chosen = _ranges(blocks, source_ranges)
         files = _verify_files(lib, work, chosen)
@@ -130,19 +143,41 @@ def create_selection(lib, unit_id, source_ranges):
         selection_id = stable('selection', json.dumps(identity, sort_keys=True, ensure_ascii=False))
         existing = next((r for r in jsonl(lib.state / 'selections.jsonl') if r['id'] == selection_id), None)
         if existing:
-            checked = selection(lib, selection_id)
-            if not checked['available']:
-                raise ValueError(checked['error'])
-            return checked
-        record = {'id': selection_id, 'target_scope': 'selection', 'unit_id': unit_id,
-                  'work_id': work['id'], 'title': unit['title'], 'work_title': work['title'],
-                  'source_ranges': ranges, 'quotation': '\n\n'.join(b['text'] for b in chosen),
-                  'source_files': files, 'source_identity': identity,
-                  'source_anchors': [{'block_id': r['block_id'], 'locator': lookup[r['block_id']]['locator'],
-                                      'text_sha256': _hash(lookup[r['block_id']]['text'])} for r in ranges],
-                  'created_at': now(), 'offset_unit': 'unicode_code_points'}
-        append_jsonl(lib.state / 'selections.jsonl', record)
-        return {**record, 'available': True, 'links': _selection_links(lib, unit_id, selection_id)}
+            result = selection(lib, selection_id)
+            if not result['available']:
+                raise ValueError(result['error'])
+        else:
+            record = {'id': selection_id, 'target_scope': 'selection', 'unit_id': unit_id,
+                      'work_id': work['id'], 'title': unit['title'], 'work_title': work['title'],
+                      'source_ranges': ranges, 'quotation': '\n\n'.join(b['text'] for b in chosen),
+                      'source_files': files, 'source_identity': identity,
+                      'source_anchors': [{'block_id': r['block_id'], 'locator': lookup[r['block_id']]['locator'],
+                                          'text_sha256': _hash(lookup[r['block_id']]['text'])} for r in ranges],
+                      'created_at': now(), 'offset_unit': 'unicode_code_points'}
+            if project is not None:
+                # Validate work-record payload before appending to selections.jsonl.
+                work_records.prepare_selection_activity(
+                    lib, project['id'], record, citation=None, actor=actor, producer=producer
+                )
+            append_jsonl(lib.state / 'selections.jsonl', record)
+            result = {**record, 'available': True, 'links': _selection_links(lib, unit_id, selection_id)}
+        if project is not None:
+            citation = cite_selection(lib, result['id'])
+            prepared = work_records.prepare_selection_activity(
+                lib,
+                project['id'],
+                result,
+                citation=citation,
+                actor=actor,
+                producer=producer,
+            )
+            if prepared is not None:
+                work_entry = work_records.record_project_activity(
+                    lib, project['id'], **prepared, _writer_held=True
+                )
+                if work_entry is not None:
+                    result = {**result, 'work_record_entry': work_entry}
+    return result
 
 
 def selection(lib, selection_id):
@@ -378,7 +413,7 @@ def cite_unit(lib, unit_id, locator=None):
     return _decorate(lib, result, unit, 'unit', unit_id, blocks)
 
 
-def record_target_usage(lib, scope, target_id, event):
+def record_target_usage(lib, scope, target_id, event, *, actor=None, producer='reading_room'):
     """Resolve scope server-side; client text cannot choose a source or author."""
     if scope not in {'unit', 'selection'} or not isinstance(event, dict):
         raise ValueError('Choose a reading unit or saved selection as the research target.')
@@ -414,8 +449,20 @@ def record_target_usage(lib, scope, target_id, event):
         if result.get('citation_extent') == 'containing_work' and metadata.get('editors'):
             return 'Contributor unverified; edited by ' + '; '.join(citations._display(person) for person in metadata['editors'])
         return result.get('attribution', '')
-    return lib.record_usage({**allowed, 'target_scope': scope, 'target_id': target_id, 'unit_id': unit['id'],
-                             'work_id': work['id'], 'title': work['title'], 'unit_title': unit['title'],
-                             'location': citation.get('locator', {}).get('display') or chosen[0].get('location', ''),
-                             'attribution': credit(citation),
-                             'source_identity': identity, **extra})
+    return lib.record_usage(
+        {
+            **allowed,
+            'target_scope': scope,
+            'target_id': target_id,
+            'unit_id': unit['id'],
+            'work_id': work['id'],
+            'title': work['title'],
+            'unit_title': unit['title'],
+            'location': citation.get('locator', {}).get('display') or chosen[0].get('location', ''),
+            'attribution': credit(citation),
+            'source_identity': identity,
+            **extra,
+        },
+        actor=actor,
+        producer=producer,
+    )

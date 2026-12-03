@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
+import { projectOptionLabel, useActiveProject } from '../components/ProjectActivityBar';
 import { appendSuggestion, SuggestionInput } from '../components/SuggestionInput';
 import { StructuralIssues } from './ReadingPages';
 import {
@@ -978,6 +979,12 @@ export function StatusPage() {
 
 export function MetadataPage() {
   const s = useAdminPage();
+  const projects = records(s.data.projects);
+  const projectsError = text(s.data.projects_error);
+  const { activeProjectId, setActiveProjectId } = useActiveProject(
+    projects,
+    Boolean(s.page) && !projectsError,
+  );
   const [chosen, setChosen] = useState('');
   const [json, setJson] = useState(false);
   const [value, setValue] = useState(''),
@@ -1148,6 +1155,32 @@ export function MetadataPage() {
           For example, “Contributor name on the chapter title page,” with a page or section
           location.
         </p>
+        {projectsError ? (
+          <p className="notice error" role="alert">
+            {projectsError}
+          </p>
+        ) : (
+          projects.length > 0 && (
+            <>
+              <label htmlFor="metadata-project-id">
+                Project <span className="optional">(optional — record in work record)</span>
+              </label>
+              <select
+                id="metadata-project-id"
+                name="project_id"
+                value={activeProjectId}
+                onChange={(event) => setActiveProjectId(event.target.value)}
+              >
+                <option value="">No project selected</option>
+                {projects.map((project) => (
+                  <option key={text(project.id)} value={text(project.id)}>
+                    {projectOptionLabel(project)}
+                  </option>
+                ))}
+              </select>
+            </>
+          )
+        )}
         <div className="form-actions">
           <button type="submit" aria-disabled={s.busy || undefined}>
             Save correction
@@ -1246,6 +1279,12 @@ function NameRole({
 
 export function BibliographyPage() {
   const s = useAdminPage();
+  const projects = records(s.data.projects);
+  const projectsError = text(s.data.projects_error);
+  const { activeProjectId, setActiveProjectId } = useActiveProject(
+    projects,
+    Boolean(s.page) && !projectsError,
+  );
   if (!s.page) return <PageLoading query={s.query} />;
   const target = object(s.data.target),
     record = object(target.record);
@@ -1421,6 +1460,32 @@ export function BibliographyPage() {
           location. This evidence verifies your changed fields, plus unchanged displayed details
           only when you explicitly check the option above.
         </p>
+        {projectsError ? (
+          <p className="notice error" role="alert">
+            {projectsError}
+          </p>
+        ) : (
+          projects.length > 0 && (
+            <>
+              <label htmlFor="bibliography-project-id">
+                Project <span className="optional">(optional — record in work record)</span>
+              </label>
+              <select
+                id="bibliography-project-id"
+                name="project_id"
+                value={activeProjectId}
+                onChange={(event) => setActiveProjectId(event.target.value)}
+              >
+                <option value="">No project selected</option>
+                {projects.map((project) => (
+                  <option key={text(project.id)} value={text(project.id)}>
+                    {projectOptionLabel(project)}
+                  </option>
+                ))}
+              </select>
+            </>
+          )
+        )}
         <button type="submit" disabled={s.busy}>
           Save citation details
         </button>

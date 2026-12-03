@@ -928,12 +928,30 @@ def _mark_saved(draft, context, keys, values, evidence=None):
                         saved_evidence=(evidence or {}).get(key, ''))
 
 
-def apply_review(lib, target_id, selected_fields, *, revision, expected_version, request_id, changes=None):
+def apply_review(
+    lib,
+    target_id,
+    selected_fields,
+    *,
+    revision,
+    expected_version,
+    request_id,
+    changes=None,
+    project_id=None,
+    actor=None,
+    producer='reading_room',
+):
     """Commit one selected batch, independently verifying each changed field."""
+    from . import work_records
+    from .work_record import Actor, validate_producer
+
     if not isinstance(request_id, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,160}', request_id):
         raise ValueError('A save request needs a valid idempotency identifier.')
     if not isinstance(selected_fields, (list, tuple)) or any(not isinstance(k, str) for k in selected_fields):
         raise ValueError('Choose the fields to apply.')
+    if actor is not None:
+        Actor.from_dict(actor)
+    validate_producer(producer)
     selected = list(dict.fromkeys(selected_fields))
     with writer(lib.state):
         context = review_context(lib, target_id)
@@ -965,6 +983,13 @@ def apply_review(lib, target_id, selected_fields, *, revision, expected_version,
                 proposal['stale'] = True
             atomic_json(_path(lib, target_id), draft)
             return {**receipt, 'duplicate': True}
+        project = (
+            work_records.preflight_project_activity(
+                lib, project_id, actor=actor, producer=producer, _writer_held=True
+            )
+            if project_id is not None and (not isinstance(project_id, str) or project_id.strip())
+            else None
+        )
         _check_version(draft, expected_version)
         _check_revision(context, draft, revision)
         if not selected:
@@ -996,6 +1021,13 @@ def apply_review(lib, target_id, selected_fields, *, revision, expected_version,
             if 'ai_provenance' in change:
                 annotation['ai_provenance'] = change['ai_provenance']
             events.append(lib._validated_annotation(target_id, annotation)); changed.append(key)
+        prepared = (
+            work_records.prepare_review_apply_activity(
+                lib, project['id'], target_id, events, actor=actor, producer=producer
+            )
+            if events and project is not None
+            else None
+        )
         append_jsonl_batch(lib.state / 'curation.jsonl', events)
         receipt = {'request_id': request_id, 'saved': bool(events), 'unchanged': not events,
                    'fields': changed, 'refresh_required': any(e['field'] != 'bibliography' for e in events),
@@ -1012,6 +1044,12 @@ def apply_review(lib, target_id, selected_fields, *, revision, expected_version,
                 proposal['applied'] = True
             proposal['stale'] = True
         atomic_json(_path(lib, target_id), draft)
+        if prepared is not None:
+            work_entry = work_records.record_project_activity(
+                lib, project['id'], **prepared, _writer_held=True
+            )
+            if work_entry is not None:
+                receipt['work_record_entry'] = work_entry
     if receipt['refresh_required']:
         from .disk_guard import InsufficientDiskSpace
         try:

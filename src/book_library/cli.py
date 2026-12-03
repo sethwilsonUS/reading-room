@@ -32,11 +32,11 @@ def parser():
     read=sub.add_parser('read'); read.add_argument('passage_id'); read.add_argument('--context',type=int,default=3); read.add_argument('--offset',type=int,default=0); read.add_argument('--max-chars',type=int,default=20000)
     contents=sub.add_parser('contents'); contents.add_argument('work_id'); contents.add_argument('--offset',type=int,default=0); contents.add_argument('--limit',type=int,default=100)
     unit=sub.add_parser('read-unit'); unit.add_argument('unit_id'); unit.add_argument('--anchor'); unit.add_argument('--cursor',type=int,default=0); unit.add_argument('--max-chars',type=int,default=200000)
-    cite_unit=sub.add_parser('cite-unit'); cite_unit.add_argument('unit_id'); cite_unit.add_argument('--locator',help='JSON source-verified locator')
-    select=sub.add_parser('create-selection'); select.add_argument('unit_id'); select.add_argument('--ranges',help='JSON list of block_id/start/end source ranges'); select.add_argument('--file',type=Path)
+    cite_unit=sub.add_parser('cite-unit'); cite_unit.add_argument('unit_id'); cite_unit.add_argument('--locator',help='JSON source-verified locator'); cite_unit.add_argument('--project',dest='project_id',help='Project ID to record a verified locator check in its Project work record')
+    select=sub.add_parser('create-selection'); select.add_argument('unit_id'); select.add_argument('--ranges',help='JSON list of block_id/start/end source ranges'); select.add_argument('--file',type=Path); select.add_argument('--project',dest='project_id',help='Project ID to record this selection in its Project work record')
     selection=sub.add_parser('selection'); selection.add_argument('selection_id')
-    cite_selection=sub.add_parser('cite-selection'); cite_selection.add_argument('selection_id'); cite_selection.add_argument('--locator',help='JSON source-verified locator')
-    cite=sub.add_parser('cite'); cite.add_argument('passage_id'); cite.add_argument('--locator',help='JSON locator with type, value, verified and evidence'); cite.add_argument('--format',choices=['all','note','short','bibliography','markdown'],default='all')
+    cite_selection=sub.add_parser('cite-selection'); cite_selection.add_argument('selection_id'); cite_selection.add_argument('--locator',help='JSON source-verified locator'); cite_selection.add_argument('--project',dest='project_id',help='Project ID to record a verified locator check in its Project work record')
+    cite=sub.add_parser('cite'); cite.add_argument('passage_id'); cite.add_argument('--locator',help='JSON locator with type, value, verified and evidence'); cite.add_argument('--format',choices=['all','note','short','bibliography','markdown'],default='all'); cite.add_argument('--project',dest='project_id',help='Project ID to record a verified locator check in its Project work record')
     cite.add_argument('--segment',help='First source block ID of a separately credited portion; see component_citations')
     sub.add_parser('status')
     storage=sub.add_parser('storage',help='Inspect disk usage or compact recognized derived caches without indexing or paid work')
@@ -49,7 +49,7 @@ def parser():
     browse.add_argument('--sort',choices=['title','creator'],default='title'); browse.add_argument('--limit',type=int,default=50); browse.add_argument('--offset',type=int,default=0)
     book=sub.add_parser('book'); book.add_argument('id'); book.add_argument('--section-offset',type=int,default=0); book.add_argument('--section-limit',type=int,default=100)
     focus=sub.add_parser('focus'); focus.add_argument('action',choices=['list','show','set']); focus.add_argument('id',nargs='?'); focus.add_argument('--value'); focus.add_argument('--file',type=Path)
-    annotate=sub.add_parser('annotate'); annotate.add_argument('target'); annotate.add_argument('--field',required=True); annotate.add_argument('--value',required=True); annotate.add_argument('--evidence',required=True); annotate.add_argument('--origin',choices=['user','codex','import'],default='user'); annotate.add_argument('--status',choices=['provisional','confirmed','disputed'],default='confirmed')
+    annotate=sub.add_parser('annotate'); annotate.add_argument('target'); annotate.add_argument('--field',required=True); annotate.add_argument('--value',required=True); annotate.add_argument('--evidence',required=True); annotate.add_argument('--origin',choices=['user','codex','import'],default='user'); annotate.add_argument('--status',choices=['provisional','confirmed','disputed'],default='confirmed'); annotate.add_argument('--project',dest='project_id',help='Project ID to record this note or verification in its Project work record')
     usage=sub.add_parser('usage',help='List, record, or import research-use events'); usage.add_argument('action',choices=['list','record','import'],default='list',nargs='?'); usage.add_argument('path',type=Path,nargs='?'); usage.add_argument('--event'); usage.add_argument('--project',dest='project_id',help='Project ID to attach when recording or filter when listing'); usage.add_argument('--limit',type=int,default=50)
     taxonomy=sub.add_parser('taxonomy'); taxonomy.add_argument('action',choices=['list','set']); taxonomy.add_argument('id',nargs='?'); taxonomy.add_argument('--value'); taxonomy.add_argument('--file',type=Path); taxonomy.add_argument('--query',default=''); taxonomy.add_argument('--offset',type=int,default=0)
     serve=sub.add_parser('serve'); serve.add_argument('--port',type=int,default=None,help=f'Override the configured local port (default {DEFAULT_PORT})')
@@ -129,11 +129,44 @@ def run(args):
         case 'read': return lib.read(args.passage_id,args.context,offset=args.offset,max_chars=args.max_chars)
         case 'contents': return lib.contents(args.work_id,offset=args.offset,limit=args.limit)
         case 'read-unit': return lib.read_unit(args.unit_id,anchor=args.anchor,cursor=args.cursor,max_chars=args.max_chars)
-        case 'cite-unit': return lib.cite_unit(args.unit_id,locator=json.loads(args.locator) if args.locator else None)
-        case 'create-selection': return lib.create_selection(args.unit_id,json.loads(args.file.read_text() if args.file else args.ranges or '[]'))
+        case 'cite-unit':
+            locator=json.loads(args.locator) if args.locator else None
+            if args.project_id:
+                if not isinstance(locator,dict) or locator.get('verified') is not True:
+                    raise ValueError('Provide a verified --locator (with "verified": true and "evidence") to record a citation verification with --project, or use `library work-record verify-quotation`.')
+                result=lib.cite_unit(args.unit_id,locator=locator)
+                recorded=lib.record_quotation_verification(args.project_id,unit_id=args.unit_id,locator=locator,evidence=locator.get('evidence','') if isinstance(locator.get('evidence'),str) else '',producer='reading_room_cli')
+                if recorded.get('entry') is not None: result={**result,'work_record_entry':recorded['entry']}
+                return result
+            return lib.cite_unit(args.unit_id,locator=locator)
+        case 'create-selection':
+            return lib.create_selection(
+                args.unit_id,
+                json.loads(args.file.read_text() if args.file else args.ranges or '[]'),
+                project_id=args.project_id,
+                producer='reading_room_cli',
+            )
         case 'selection': return lib.selection(args.selection_id)
-        case 'cite-selection': return lib.cite_selection(args.selection_id,locator=json.loads(args.locator) if args.locator else None)
-        case 'cite': return lib.cite(args.passage_id,locator=json.loads(args.locator) if args.locator else None,segment_id=args.segment)
+        case 'cite-selection':
+            locator=json.loads(args.locator) if args.locator else None
+            if args.project_id:
+                if not isinstance(locator,dict) or locator.get('verified') is not True:
+                    raise ValueError('Provide a verified --locator (with "verified": true and "evidence") to record a citation verification with --project, or use `library work-record verify-quotation`.')
+                result=lib.cite_selection(args.selection_id,locator=locator)
+                recorded=lib.record_quotation_verification(args.project_id,selection_id=args.selection_id,locator=locator,evidence=locator.get('evidence','') if isinstance(locator.get('evidence'),str) else '',producer='reading_room_cli')
+                if recorded.get('entry') is not None: result={**result,'work_record_entry':recorded['entry']}
+                return result
+            return lib.cite_selection(args.selection_id,locator=locator)
+        case 'cite':
+            locator=json.loads(args.locator) if args.locator else None
+            if args.project_id:
+                if not isinstance(locator,dict) or locator.get('verified') is not True:
+                    raise ValueError('Provide a verified --locator (with "verified": true and "evidence") to record a citation verification with --project, or use `library work-record verify-quotation`.')
+                result=lib.cite(args.passage_id,locator=locator,segment_id=args.segment)
+                recorded=lib.record_quotation_verification(args.project_id,passage_id=args.passage_id,segment_id=args.segment,locator=locator,evidence=locator.get('evidence','') if isinstance(locator.get('evidence'),str) else '',producer='reading_room_cli')
+                if recorded.get('entry') is not None: result={**result,'work_record_entry':recorded['entry']}
+                return result
+            return lib.cite(args.passage_id,locator=locator,segment_id=args.segment)
         case 'books': return lib.books(args.query,limit=args.limit,offset=args.offset)
         case 'browse': return browse(lib,args)
         case 'book': return lib.book(args.id,args.section_offset,args.section_limit)
@@ -143,7 +176,13 @@ def run(args):
             if not args.id: raise ValueError('Provide a focus ID.')
             data=json.loads(args.file.read_text() if args.file else args.value or '{}')
             return lib.save_focus(args.id,data)
-        case 'annotate': return lib.annotate(args.target,{'field':args.field,'value':json.loads(args.value),'evidence':args.evidence,'origin':args.origin,'status':args.status})
+        case 'annotate':
+            return lib.annotate(
+                args.target,
+                {'field':args.field,'value':json.loads(args.value),'evidence':args.evidence,'origin':args.origin,'status':args.status},
+                project_id=args.project_id,
+                producer='reading_room_cli',
+            )
         case 'usage':
             if args.action=='record':
                 event=json.loads(args.event or '{}')
@@ -153,8 +192,8 @@ def run(args):
                         raise ValueError('Conflicting project_id values between --project and --event.')
                     event['project_id']=args.project_id
                 if event.get('target_scope') in ('unit','selection'):
-                    return lib.record_target_usage(event['target_scope'],event.get('target_id',''),event)
-                return lib.record_usage(event)
+                    return lib.record_target_usage(event['target_scope'],event.get('target_id',''),event,producer='reading_room_cli')
+                return lib.record_usage(event,producer='reading_room_cli')
             if args.action=='import':
                 from .usage_import import import_usage
                 return import_usage(lib,args.path)

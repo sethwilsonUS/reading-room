@@ -42,8 +42,16 @@ from .models import (
     WorkRecordEntry,
     WorkRecordIntegrityError,
     entry_type_label,
+    validate_attestation,
+    validate_category,
+    validate_details,
     validate_entry_semantics,
+    validate_entry_type,
+    validate_identifier,
+    validate_line,
+    validate_multiline,
     validate_producer,
+    validate_timestamp,
 )
 from .store import HEAD_FILENAME, LOG_FILENAME, PENDING_FILENAME, WorkRecordStore
 
@@ -87,7 +95,15 @@ __all__ = [
     'render_markdown',
     'safe_export_filename',
     'summarize_entries',
+    'validate_attestation',
+    'validate_category',
+    'validate_details',
     'validate_entry_semantics',
+    'validate_entry_type',
+    'validate_identifier',
+    'validate_line',
+    'validate_multiline',
     'validate_producer',
+    'validate_timestamp',
     'verify_chain',
 ]

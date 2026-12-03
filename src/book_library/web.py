@@ -181,6 +181,9 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
 
     @app.exception_handler(LookupError)
     async def missing_error(request: Request, exc: LookupError) -> Any:
+        from .projects import ProjectNotFoundError
+        if isinstance(exc, ProjectNotFoundError):
+            return await known_error(request, HTTPException(404, str(exc)))
         return await known_error(request, HTTPException(404, "That item is not in the current library. It may have moved or been removed."))
 
     @app.exception_handler(InsufficientDiskSpace)
@@ -191,6 +194,12 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
                 status_code=507,
             ))
         return secure_response(error_response(request, 507, str(exc), "Not enough free disk space"))
+
+    from .work_record import WorkRecordIntegrityError
+
+    @app.exception_handler(WorkRecordIntegrityError)
+    async def work_record_integrity_error(request: Request, exc: WorkRecordIntegrityError) -> Any:
+        return await known_error(request, HTTPException(409, str(exc)))
 
     @app.exception_handler(ValueError)
     async def value_error(request: Request, exc: ValueError) -> Any:
@@ -449,7 +458,9 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
         fields = EDIT_FIELDS if target_id == item["id"] else sorted(FACET_FIELDS | {"title", "attribution", "text_type"})
         from .passage_segments import TEXT_TYPES
         kinds = {field: field for field in FACET_FIELDS} | {"author": "authors", "attribution": "authors"}
-        return page(request, "metadata.html", title="Correct library information", nav="books", work=item, target=target, target_id=target_id, fields=fields, saved=saved, section_offset=section_offset, suggestion_kinds=kinds, text_types=sorted(TEXT_TYPES))
+        from .project_web import optional_project_choices
+        projects, projects_error = await optional_project_choices(library, call)
+        return page(request, "metadata.html", title="Correct library information", nav="books", work=item, target=target, target_id=target_id, fields=fields, saved=saved, section_offset=section_offset, suggestion_kinds=kinds, text_types=sorted(TEXT_TYPES), projects=projects, projects_error=projects_error)
 
     @app.post("/metadata/{target_id}")
     async def annotate(request: Request, target_id: str) -> RedirectResponse:
@@ -482,7 +493,18 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
                 raise HTTPException(400, "A subject or other facet must contain a list of text values.")
             value = {field: value}
             field = "profile"
-        await call("annotate", target_id, {"field": field, "value": value, "evidence": evidence, "status": "confirmed", "origin": "user"})
+        project_id = check_text(data.get("project_id", ""), 160)
+        if project_id:
+            _identifier(project_id)
+        try:
+            if project_id:
+                await call("annotate", target_id, {"field": field, "value": value, "evidence": evidence, "status": "confirmed", "origin": "user"}, project_id=project_id, producer="reading_room_ui")
+            else:
+                await call("annotate", target_id, {"field": field, "value": value, "evidence": evidence, "status": "confirmed", "origin": "user"})
+        except WorkRecordIntegrityError as exc:
+            raise HTTPException(409, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
         try:
             await call("sync")
         except InsufficientDiskSpace as exc:
@@ -545,7 +567,12 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
         if destination:
             event["destination"] = destination
         try:
-            await call("record_usage", event)
+            if project_id:
+                await call("record_usage", event, producer="reading_room_ui")
+            else:
+                await call("record_usage", event)
+        except WorkRecordIntegrityError as exc:
+            raise HTTPException(409, str(exc)) from None
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
         return RedirectResponse(f"/read/{quote(passage_id, safe='')}?saved=true#research-record", status_code=303)
