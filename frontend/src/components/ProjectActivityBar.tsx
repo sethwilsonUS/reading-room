@@ -528,35 +528,31 @@ export function OptionalProjectPicker({
   const selectedInList = Boolean(matched);
   const content = (
     <>
-      {showSelect && (
-        <>
-          <label htmlFor={id}>
-            Project <span className="optional">(optional — record in work record)</span>
-          </label>
-          <select
-            id={id}
-            name="project_id"
-            value={activeProjectId}
-            onChange={(event) => onSelectProject(event.target.value)}
-            aria-describedby={hasProjectsError ? errorId : undefined}
-          >
-            <option value="">No project selected</option>
-            {Boolean(activeProjectId) && !selectedInList && (
-              <option value={activeProjectId}>
-                {preservedLabel || activeProjectId}
-                {hasProjectsError
-                  ? ' (selection preserved — project choices unavailable)'
-                  : ' (previously selected)'}
-              </option>
-            )}
-            {projects.map((project) => (
-              <option key={text(project.id)} value={text(project.id)}>
-                {projectOptionLabel(project)}
-              </option>
-            ))}
-          </select>
-        </>
-      )}
+      <label htmlFor={id}>
+        Project <span className="optional">(optional — record in work record)</span>
+      </label>
+      <select
+        id={id}
+        name="project_id"
+        value={activeProjectId}
+        onChange={(event) => onSelectProject(event.target.value)}
+        aria-describedby={hasProjectsError ? errorId : undefined}
+      >
+        <option value="">No project selected</option>
+        {Boolean(activeProjectId) && !selectedInList && (
+          <option value={activeProjectId}>
+            {preservedLabel || activeProjectId}
+            {hasProjectsError
+              ? ' (selection preserved — project choices unavailable)'
+              : ' (previously selected)'}
+          </option>
+        )}
+        {projects.map((project) => (
+          <option key={text(project.id)} value={text(project.id)}>
+            {projectOptionLabel(project)}
+          </option>
+        ))}
+      </select>
       {hasProjectsError && (
         <p id={errorId} className="notice error" role="alert">
           {projectsError}

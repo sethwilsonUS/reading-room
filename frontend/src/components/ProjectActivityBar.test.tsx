@@ -741,7 +741,7 @@ describe('ProjectActivityBar and explicit Mark as read controls', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (url === '/api/csrf') return Response.json({ csrf_token: 'tok-seg' });
+        if (url === '/api/ui/bootstrap') return Response.json({ csrf: 'tok-seg' });
         if (init?.method === 'POST') {
           signals.push(init.signal ?? undefined);
           return new Promise<Response>((_resolve, reject) => {
