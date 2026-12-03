@@ -4,11 +4,15 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import fcntl
+import json
+import os
 import re
+import stat
+import tempfile
 from pathlib import Path
 from typing import Any
 
-from .storage import atomic_json, read_json, writer
+from .storage import read_json, writer
 
 GENERATION_FORMAT = 'sharded_v1'
 SHARD_SCHEMA_VERSION = 2
@@ -19,6 +23,10 @@ GENERATION_FILES = {'generation.json', 'index.usearch', 'windows.sqlite3'}
 _SHARD_FILE_RE = re.compile(
     r'(semshard_[0-9a-f]{20})'
     r'(\.pending\.sqlite3-journal|\.pending\.sqlite3|\.sqlite3-journal|\.sqlite3|\.pending\.usearch|\.usearch)'
+)
+_STAGING_DIR_NAME = '.operations-staging'
+_STAGING_JOURNAL_RE = re.compile(
+    r'\.(?:generation-sem_[0-9a-f]{20}|snapshot-[0-9a-f]{64}|shard-semshard_[0-9a-f]{20})\.json\.[^/]+'
 )
 
 
@@ -92,6 +100,33 @@ def _pattern_for_kind(kind: Any):
     return None
 
 
+def _fsync_dir(path: Path) -> None:
+    """Flush directory entry changes (mkdir, rename, unlink) to stable storage."""
+    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    dir_fd = os.open(path, flags)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _validate_staging_dir(root: Path) -> Path:
+    """Verify ``.operations-staging`` is an ordinary directory containing only ordinary files."""
+    staging = root / _STAGING_DIR_NAME
+    if staging.exists() or staging.is_symlink():
+        if not _plain(staging, directory=True):
+            raise ValueError('Semantic operation staging requires an ordinary directory.')
+        for child in sorted(staging.iterdir()):
+            try:
+                st = child.lstat()
+            except FileNotFoundError:
+                # Ignore staging files concurrently renamed out into operations/.
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError('Semantic operation staging must contain only ordinary files.')
+    return staging
+
+
 def begin_operation(
     root: Path,
     kind: str,
@@ -123,10 +158,41 @@ def begin_operation(
     folder = root / 'operations'
     if (folder.exists() or folder.is_symlink()) and not _plain(folder, directory=True):
         raise ValueError('Semantic operations require an ordinary directory.')
+    staging = _validate_staging_dir(root)
+    root.mkdir(parents=True, exist_ok=True)
+    created_subdirs = not folder.exists() or not staging.exists()
+    folder.mkdir(parents=True, exist_ok=True)
+    staging.mkdir(parents=True, exist_ok=True)
+    if created_subdirs:
+        _fsync_dir(root)
     path = _operation_path(root, kind, identity)
     if path.is_symlink():
         raise ValueError('Semantic operation journal must not be a symlink.')
-    atomic_json(path, operation)
+    # Stage journal writes in a dedicated sibling directory on the same filesystem so
+    # an abandoned pre-rename temp file never lands inside operations/ or blocks retries.
+    fd, tmp_name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=staging)
+    renamed = False
+    try:
+        try:
+            stream = os.fdopen(fd, 'w', encoding='utf-8')
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
+            json.dump(operation, stream, ensure_ascii=False, indent=2)
+            stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, path)
+        renamed = True
+        _fsync_dir(folder)
+        _fsync_dir(staging)
+    finally:
+        if not renamed:
+            try:
+                os.unlink(tmp_name)
+            except FileNotFoundError:
+                pass
     return operation
 
 
@@ -134,10 +200,16 @@ def finish_operation(root: Path, kind: str, identity: str) -> None:
     path = _operation_path(root, kind, identity)
     if path.is_symlink():
         raise ValueError('Semantic operation journal must not be a symlink.')
-    path.unlink(missing_ok=True)
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return
+    if _plain(path.parent, directory=True):
+        _fsync_dir(path.parent)
 
 
 def _operations(root: Path) -> tuple[dict[tuple[str, str], dict[str, Any]], list[str]]:
+    _validate_staging_dir(root)
     folder = root / 'operations'
     if not folder.exists() and not folder.is_symlink():
         return {}, []
@@ -147,9 +219,26 @@ def _operations(root: Path) -> tuple[dict[tuple[str, str], dict[str, Any]], list
     skipped: list[str] = []
     for path in sorted(folder.iterdir()):
         try:
-            if not _plain(path):
+            try:
+                st = path.lstat()
+            except FileNotFoundError:
+                # Ignore journals removed concurrently (e.g. finish_operation) after listing.
+                continue
+            if not stat.S_ISREG(st.st_mode):
                 raise ValueError('Not an ordinary operation journal.')
-            info = _record(path)
+            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+            fd = os.open(path, flags)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError('Not an ordinary operation journal.')
+                with os.fdopen(fd, 'r', encoding='utf-8') as stream:
+                    fd = -1
+                    info = json.load(stream)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            if not isinstance(info, dict):
+                raise ValueError('Invalid semantic operation journal.')
             kind, identity = info['kind'], info['identity']
             pattern = _pattern_for_kind(kind)
             scope = info.get('scope')
@@ -161,6 +250,9 @@ def _operations(root: Path) -> tuple[dict[tuple[str, str], dict[str, Any]], list
                                                 or not SNAPSHOT.fullmatch(info['snapshot_id']))):
                 raise ValueError('Invalid semantic operation journal.')
             operations[kind, identity] = info
+        except FileNotFoundError:
+            # Vanished concurrently between lstat() and read.
+            continue
         except (ValueError, KeyError, TypeError, OSError):
             skipped.append(str(path))
     return operations, skipped
@@ -590,6 +682,7 @@ def _plan(lib) -> dict[str, Any]:
     generation_paths: list[Path] = []
     snapshot_paths: list[Path] = []
     shard_paths: list[Path] = []
+    staging_paths: list[Path] = []
     for (kind, identity), op in sorted(cleanup.items()):
         if kind == 'generation':
             folder = root / 'generations' / identity
@@ -599,16 +692,32 @@ def _plan(lib) -> dict[str, Any]:
             snapshot_paths.extend(p for p in _snapshot_files(root, identity) if p.exists() and _plain(p))
         else:
             shard_paths.extend(p for p in _shard_targets_for_op(root, identity, op) if p.exists() and _plain(p))
-    paths = generation_paths + snapshot_paths + shard_paths
+    staging_dir = root / _STAGING_DIR_NAME
+    if staging_dir.exists() and _plain(staging_dir, directory=True):
+        for child in sorted(staging_dir.iterdir()):
+            try:
+                st = child.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(st.st_mode) and _STAGING_JOURNAL_RE.fullmatch(child.name):
+                staging_paths.append(child)
+            else:
+                skipped.append(str(child))
+    paths = generation_paths + snapshot_paths + shard_paths + staging_paths
     reclaim_links: dict[tuple[int, int], tuple[int, int, int]] = {}
     seen_reclaim_paths: set[Path] = set()
     for path in paths:
         children = list(path.iterdir()) if path.is_dir() else [path]
         for child in children:
-            if child in seen_reclaim_paths or not _plain(child):
+            if child in seen_reclaim_paths:
+                continue
+            try:
+                st = child.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
                 continue
             seen_reclaim_paths.add(child)
-            st = child.lstat()
             ident = (st.st_dev, st.st_ino)
             if ident in seen_inodes:
                 continue
@@ -631,6 +740,7 @@ def _plan(lib) -> dict[str, Any]:
         'generation_paths': [str(p) for p in sorted(generation_paths)],
         'snapshot_paths': [str(p) for p in sorted(snapshot_paths)],
         'shard_paths': [str(p) for p in sorted(shard_paths)],
+        'staging_paths': [str(p) for p in sorted(staging_paths)],
         'operation_paths': [str(_operation_path(root, *key)) for key in sorted(cleanup)],
         'completed_operation_paths': [str(p) for p in sorted(discard_journals)],
         'operations': [cleanup[key] for key in sorted(cleanup)],
@@ -707,6 +817,11 @@ def prune_locked(lib, *, apply: bool = False) -> dict[str, Any]:
                     p = Path(path)
                     if not p.is_symlink():
                         p.unlink(missing_ok=True)
+                for path in plan.get('staging_paths', ()):
+                    p = Path(path)
+                    if p.exists() and _plain(p):
+                        p.unlink()
+                        removed.append(str(p))
             return {**plan, 'applied': apply, 'removed_paths': removed}
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)

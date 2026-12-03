@@ -918,8 +918,17 @@ def test_intake_semantic_estimate_includes_newly_authorized_book_and_excludes_un
         (gens / 'gen_ctrl.sqlite3').write_bytes(b'g' * (total_w * exact_bytes_per_weight))
         (state / 'current.json').write_text(json.dumps({'generation': 'gen_ctrl', 'database': 'gen_ctrl.sqlite3', 'curation_hash': ''}))
         (gen_dir / 'index.usearch').write_bytes(b'x' * 50_000)
-        (snap_dir / 'snap_ctrl.sqlite3').write_bytes(b'y' * 20_000)
-        (cache_dir / 'content.sqlite3').write_bytes(b'z' * 60_000)
+        from book_library.storage import open_sqlite
+
+        with open_sqlite(snap_dir / 'snap_ctrl.sqlite3') as sdb:
+            sdb.execute('CREATE TABLE windows(work_id TEXT, text_hash TEXT)')
+            sdb.execute('INSERT INTO windows VALUES(?, ?)', ('w_alpha', 'hash_alpha_001'))
+            sdb.commit()
+        with open_sqlite(cache_dir / 'content.sqlite3') as cdb:
+            cdb.execute('CREATE TABLE vectors(text_hash TEXT PRIMARY KEY, dimensions INTEGER, vector BLOB, origin TEXT)')
+            cdb.execute('INSERT INTO vectors VALUES(?, ?, ?, ?)', ('hash_alpha_001', 3072, b'\x00' * 12288, 'test'))
+            cdb.commit()
+        snap_ctrl_bytes = (snap_dir / 'snap_ctrl.sqlite3').stat().st_size
         (sem_root / 'current.json').write_text(
             json.dumps(
                 {
@@ -936,20 +945,22 @@ def test_intake_semantic_estimate_includes_newly_authorized_book_and_excludes_un
         )
         intake_est = disk_space_report(ctrl_lib, engine='openai', scope='intake', allowed_file_ids=['f_incoming'])['estimates']['semantic_peak_bytes']
         whole_est = disk_space_report(ctrl_lib, engine='openai', scope='whole_library')['estimates']['semantic_peak_bytes']
-        return intake_est, whole_est
+        return intake_est, whole_est, snap_ctrl_bytes
 
-    # Exact closed-form peak for Alpha (reused) + Incoming (400 KB exact share, 4x Alpha):
-    # reused: idx=50_000, snap=20_000, cache_growth=0
+    # Exact closed-form peak for Alpha (reused, cached in content.sqlite3) + Incoming (400 KB exact share, 4x Alpha),
+    # including the sharded manifest written on upgrade (generation.json + current.json):
+    # reused: idx=50_000, snap=snap_ctrl_bytes, cache_growth=0
     # uncovered Incoming: exact=400_000, ratios=(0.65, 0.25, 0.85) -> (260_000, 100_000, 340_000)
-    # pub_ratio=4.0 -> (200_000, 80_000, 240_000) -> max is (260_000, 100_000, 340_000)
+    intake_no_unrelated, whole_no_unrelated, snap_bytes = controlled_intake_peak(0)
+    manifest_budget = sem._estimate_sharded_manifest_bytes(2, ['f_alpha', 'f_incoming']) * 2
     expected_alpha_plus_incoming = (
         math.ceil((50_000 + 260_000) * disk_guard.SEMANTIC_INDEX_PEAK_MULTIPLIER)
-        + math.ceil((20_000 + 100_000) * disk_guard.SEMANTIC_SNAPSHOT_PEAK_MULTIPLIER)
+        + math.ceil((snap_bytes + 100_000) * disk_guard.SEMANTIC_SNAPSHOT_PEAK_MULTIPLIER)
+        + manifest_budget
         + 340_000
     )
-    intake_no_unrelated, whole_no_unrelated = controlled_intake_peak(0)
-    intake_small_unrelated, whole_small_unrelated = controlled_intake_peak(5_000)
-    intake_huge_unrelated, whole_huge_unrelated = controlled_intake_peak(50_000)
+    intake_small_unrelated, whole_small_unrelated, _ = controlled_intake_peak(5_000)
+    intake_huge_unrelated, whole_huge_unrelated, _ = controlled_intake_peak(50_000)
     assert intake_no_unrelated == expected_alpha_plus_incoming
     assert intake_small_unrelated == expected_alpha_plus_incoming
     assert intake_huge_unrelated == expected_alpha_plus_incoming
@@ -2103,13 +2114,315 @@ def test_disk_guard_and_build_refuse_symlinked_and_malformed_journals_across_fir
     shutil.rmtree(ops_dir)
     ops_dir.symlink_to(outside)
     try:
-        rep_force = disk_space_report(first_lib, force=True)
-        assert rep_force['estimates']['exact_peak_bytes'] > 0
-        assert rep_force['estimates']['semantic_peak_bytes'] is None
-        with pytest.raises(ValueError, match='operation journals'):
-            check_build_space(first_lib, 'semantic', force=True)
-        with pytest.raises(ValueError, match='operation journals'):
-            sem.build_index(first_lib, force=True)
+        for is_force in (False, True):
+            rep_sym = disk_space_report(first_lib, force=is_force)
+            assert rep_sym['estimates']['exact_peak_bytes'] > 0
+            assert rep_sym['estimates']['semantic_peak_bytes'] is None
+            assert rep_sym['estimates']['semantic_error']
+            with pytest.raises(ValueError, match='operation journals'):
+                check_build_space(first_lib, 'semantic', force=is_force)
+            with pytest.raises(ValueError, match='operation journals'):
+                sem.build_index(first_lib, force=is_force)
+        assert check_build_space(first_lib, 'exact')['fits'] is True
         assert len(first_calls) == calls_after_build
     finally:
         ops_dir.unlink()
+
+
+def test_vanished_operation_journal_after_listing_is_ignored_while_invalid_journal_fails(tmp_path, monkeypatch):
+    from book_library.semantic_retention import _operations, begin_operation
+
+    root = tmp_path / 'books'
+    make_book(root / 'Alpha' / 'Alpha.docx', chapters=2, repeats=2)
+    lib = Library(root, free_space=lambda _p: 50_000_000_000)
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    fake_openai(monkeypatch, lib.state)
+    sem.build_index(lib)
+
+    sem_root = lib.state / 'semantic'
+    vanishing_sid = 'semshard_' + 'a' * 20
+    begin_operation(sem_root, 'shard', vanishing_sid, action='build')
+    vanishing_path = sem_root / 'operations' / f'shard-{vanishing_sid}.json'
+    assert vanishing_path.is_file()
+
+    real_lstat = Path.lstat
+
+    def lstat_after_concurrent_finish(self, *args, **kwargs):
+        if self == vanishing_path and self.exists():
+            self.unlink()
+        return real_lstat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'lstat', lstat_after_concurrent_finish)
+    ops, skipped = _operations(sem_root)
+    assert ops == {} and skipped == []
+    assert not vanishing_path.exists()
+
+    # Re-create and verify vanishing BETWEEN lstat() and os.open() is also ignored cleanly.
+    import os as _os
+    begin_operation(sem_root, 'shard', vanishing_sid, action='build')
+    monkeypatch.setattr(Path, 'lstat', real_lstat)
+    real_os_open = _os.open
+
+    def open_after_concurrent_finish(path, *args, **kwargs):
+        if Path(path) == vanishing_path and vanishing_path.exists():
+            vanishing_path.unlink()
+        return real_os_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(_os, 'open', open_after_concurrent_finish)
+    rep = disk_space_report(lib)
+    assert rep['estimates']['semantic_peak_bytes'] is not None
+    assert 'semantic_error' not in rep['estimates']
+    assert check_build_space(lib, 'semantic')['fits'] is True
+    assert not vanishing_path.exists()
+
+    # Real malformed journal that remains on disk still fails closed.
+    monkeypatch.setattr(_os, 'open', real_os_open)
+    bad = sem_root / 'operations' / 'shard-invalid.json'
+    bad.write_text('{not-json')
+    try:
+        ops_bad, skipped_bad = _operations(sem_root)
+        assert str(bad) in skipped_bad
+        rep_bad = disk_space_report(lib)
+        assert rep_bad['estimates']['semantic_peak_bytes'] is None
+        assert rep_bad['estimates']['semantic_error']
+        with pytest.raises(ValueError, match='unreadable or invalid'):
+            check_build_space(lib, 'semantic')
+    finally:
+        bad.unlink()
+
+    # Replacing a listed journal with a FIFO between lstat() and os.open() must fail closed immediately without blocking!
+    if hasattr(_os, 'mkfifo'):
+        begin_operation(sem_root, 'shard', vanishing_sid, action='build')
+        fifo_path = sem_root / 'operations' / f'shard-{vanishing_sid}.json'
+
+        def open_after_fifo_swap(path, *args, **kwargs):
+            if Path(path) == fifo_path and fifo_path.is_file():
+                fifo_path.unlink()
+                _os.mkfifo(fifo_path)
+            return real_os_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(_os, 'open', open_after_fifo_swap)
+        try:
+            ops_fifo, skipped_fifo = _operations(sem_root)
+            assert ops_fifo == {}
+            assert str(fifo_path) in skipped_fifo
+        finally:
+            monkeypatch.setattr(_os, 'open', real_os_open)
+            fifo_path.unlink(missing_ok=True)
+
+
+def test_legacy_generation_forced_rebuild_budgets_sharded_manifest_and_empty_work_files(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    make_book(root / 'Alpha' / 'Alpha.docx', chapters=1, repeats=1)
+    # Create 15 valid empty DOCX files (0 non-boilerplate passages, authorized in catalog).
+    for idx in range(15):
+        ep = root / 'EmptyDocs' / f'Empty_{idx:02d}.docx'
+        docx(ep, [])
+
+    lib = Library(root, free_space=lambda _p: 50_000_000_000)
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    fake_openai(monkeypatch, lib.state)
+
+    # First build a real sharded generation so cache + vectors exist, then synthesize an equivalent
+    # legacy monolithic current.json covering Alpha + all 15 empty authorized files.
+    sharded_gen = sem.build_index(lib)
+    sem_root = lib.state / 'semantic'
+    alpha_wid = next(iter(sharded_gen['works']))
+    alpha_entry = sharded_gen['works'][alpha_wid]
+    legacy_gen_id = 'sem_' + '9' * 20
+    legacy_dir = sem_root / 'generations' / legacy_gen_id
+    legacy_dir.mkdir(parents=True)
+    legacy_idx = legacy_dir / 'index.usearch'
+    legacy_idx.write_bytes((sem_root / alpha_entry['index_file']).read_bytes())
+    snap_dir = sem_root / 'snapshots'
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    legacy_win = snap_dir / ('9' * 64 + '.sqlite3')
+    shutil.copyfile(sem_root / alpha_entry['windows_file'], legacy_win)
+
+    legacy_meta = {
+        'schema_version': 1,
+        'generation': legacy_gen_id,
+        'snapshot_id': '9' * 64,
+        'exact_generation': sharded_gen['exact_generation'],
+        'engine': 'openai',
+        'config': sharded_gen['config'],
+        'index_file': f'generations/{legacy_gen_id}/index.usearch',
+        'windows_file': f"snapshots/{'9' * 64}.sqlite3",
+        'windows': sharded_gen['windows'],
+        'work_ids': [alpha_wid],
+        'coverage_books': 1,
+        'files': sharded_gen['files'],
+        'authorized_files': sharded_gen['authorized_files'],
+        'built_at': sharded_gen['built_at'],
+    }
+    (legacy_dir / 'generation.json').write_text(json.dumps(legacy_meta))
+    (sem_root / 'current.json').write_text(json.dumps(legacy_meta))
+
+    force_peak_with_empties = disk_space_report(lib, force=True)['estimates']['semantic_peak_bytes']
+    idx_sz = legacy_idx.stat().st_size
+    win_sz = legacy_win.stat().st_size
+    base_without_manifest = (
+        math.ceil(idx_sz * disk_guard.SEMANTIC_INDEX_PEAK_MULTIPLIER)
+        + math.ceil(win_sz * disk_guard.SEMANTIC_SNAPSHOT_PEAK_MULTIPLIER)
+    )
+    # Forced rebuild of a legacy generation writes a sharded manifest (generation.json + current.json)
+    # serializing Alpha plus all 15 empty authorized files.
+    sharded_fids = sorted(sharded_gen['files'])
+    empty_fids = sorted(fid for fid in sharded_gen['authorized_files'] if fid not in sharded_gen['files'])
+    assert len(empty_fids) == 15
+    target_work_count = len({
+        rec['work_id']
+        for rec in lib._catalog()['files'].values()
+        if rec.get('available') and rec.get('state') == 'ready' and rec.get('work_id')
+    })
+    expected_manifest_bytes = sem._estimate_sharded_manifest_bytes(target_work_count, sharded_fids, empty_fids) * 2
+    manifest_without_empties = sem._estimate_sharded_manifest_bytes(target_work_count, sharded_fids, []) * 2
+    assert expected_manifest_bytes > manifest_without_empties
+    assert force_peak_with_empties == base_without_manifest + expected_manifest_bytes
+    upgraded = sem.build_index(lib, force=True)
+    assert upgraded['format'] == 'sharded_v1'
+    actual_manifests = (
+        (sem_root / upgraded['manifest_file']).stat().st_size
+        + (sem_root / 'current.json').stat().st_size
+    )
+    assert force_peak_with_empties >= base_without_manifest + actual_manifests
+    assert force_peak_with_empties >= upgraded['written_bytes'] + actual_manifests
+
+
+def test_missing_vector_cache_budgets_cache_growth_for_forced_and_rebuilt_covered_works(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    make_distinct_book(root / 'Alpha' / 'Alpha.docx', chapters=10, words_per_para=30, seed='cedar')
+    make_distinct_book(root / 'Beta' / 'Beta.docx', chapters=10, words_per_para=30, seed='maple')
+    space = [50_000_000_000]
+    lib = Library(root, free_space=lambda _p: space[0])
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    openai_calls = fake_openai(monkeypatch, lib.state)
+
+    initial = sem.build_index(lib)
+    sem_root = lib.state / 'semantic'
+    # With healthy content.sqlite3, force=True credits present vectors (0 cache growth).
+    assert sem.estimate_update_disk(lib, force=True)['estimated_cache_growth_bytes'] == 0
+    force_peak_cached = disk_space_report(lib, force=True)['estimates']['semantic_peak_bytes']
+
+    # Simulate a restore omitting semantic/cache/*/content.sqlite3.
+    cache_dbs = list((sem_root / 'cache').glob('*/content.sqlite3'))
+    assert len(cache_dbs) == 1
+    saved_cache = cache_dbs[0].read_bytes()
+    cache_dbs[0].unlink()
+
+    force_peak_missing = disk_space_report(lib, force=True)['estimates']['semantic_peak_bytes']
+    assert force_peak_missing > force_peak_cached
+    assert sem.estimate_update_disk(lib, force=True)['estimated_cache_growth_bytes'] > 0
+
+    # Space fitting only the cached force rebuild now refuses before calling provider!
+    calls_before = len(openai_calls)
+    space[0] = DEFAULT_SAFETY_MARGIN_BYTES + force_peak_cached + 5_000
+    assert space[0] - DEFAULT_SAFETY_MARGIN_BYTES < force_peak_missing
+    with pytest.raises(InsufficientDiskSpace, match='semantic index build'):
+        sem.build_index(lib, force=True)
+    assert len(openai_calls) == calls_before
+
+    # Non-forced rebuilt_covered_fids (one work's .usearch swapped/corrupted while other stays intact):
+    # with cache present -> 0 cache growth; with cache missing -> budgets that work's missing cache.
+    space[0] = 50_000_000_000
+    alpha_wid, _beta_wid = sorted(initial['works'])
+    alpha_idx = sem_root / initial['works'][alpha_wid]['index_file']
+    saved_alpha_idx = alpha_idx.read_bytes()
+    # Flip bytes inside alpha_idx keeping exact size so SQLite windows remain readable while checksum fails.
+    flipped = bytearray(saved_alpha_idx)
+    flipped[-1] ^= 0xFF
+    alpha_idx.write_bytes(bytes(flipped))
+    try:
+        cache_dbs[0].write_bytes(saved_cache)
+        rebuilt_peak_with_cache = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+        assert sem.estimate_update_disk(lib)['estimated_cache_growth_bytes'] == 0
+
+        cache_dbs[0].unlink()
+        rebuilt_peak_without_cache = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+        assert rebuilt_peak_without_cache > rebuilt_peak_with_cache
+        assert sem.estimate_update_disk(lib)['estimated_cache_growth_bytes'] > 0
+        # Still less than full 2-book forced rebuild because Beta stays reused.
+        assert rebuilt_peak_without_cache < force_peak_missing
+    finally:
+        alpha_idx.write_bytes(saved_alpha_idx)
+        cache_dbs[0].write_bytes(saved_cache)
+
+    # Verify force_peak_missing actually covers the real force=True rebuild peak when cache is absent!
+    cache_dbs[0].unlink()
+    try:
+        actual_rebuilt = sem.build_index(lib, force=True)
+        assert force_peak_missing >= actual_rebuilt['peak_disk_bytes']
+    finally:
+        cache_dbs[0].write_bytes(saved_cache)
+
+    # Verify _missing_cached_windows_by_work fails conservatively on:
+    # (1) symlinked sem_root, (2) missing/unknown expected dimensions, (3) -journal sidecar,
+    # (4) TEXT vector blob / wrong dimensions type, (5) NULL text_hash in windows,
+    # and (6) published_bindings=None fallback with empty schema-only content.sqlite3.
+    from book_library.storage import open_sqlite
+
+    cur = sem._current(lib)
+    all_wids = set(cur['works'])
+    assert sem._missing_cached_windows_by_work(sem_root, cur, all_wids) == {wid: (0, cur['works'][wid]['windows']) for wid in all_wids}
+
+    # (1) Symlinked sem_root fails conservatively.
+    sym_root = tmp_path / 'sym-sem-root'
+    sym_root.symlink_to(sem_root)
+    try:
+        assert sem._missing_cached_windows_by_work(sym_root, cur, all_wids) == {wid: (1, 1) for wid in all_wids}
+    finally:
+        sym_root.unlink()
+
+    # (2) Missing/unknown expected dimensions fails conservatively instead of accepting corrupt vectors.
+    no_dims_cur = {**cur, 'engine': 'custom', 'config': {**cur['config'], 'dimensions': None}}
+    assert sem._missing_cached_windows_by_work(sem_root, no_dims_cur, all_wids) == {wid: (1, 1) for wid in all_wids}
+
+    # (3) Hot -journal sidecar on windows DB fails conservatively for that work.
+    alpha_win_path = sem_root / cur['works'][alpha_wid]['windows_file']
+    journal_sidecar = Path(f'{alpha_win_path}-journal')
+    journal_sidecar.write_bytes(b'hot-journal')
+    try:
+        res_journal = sem._missing_cached_windows_by_work(sem_root, cur, all_wids)
+        assert res_journal[alpha_wid] == (1, 1)
+    finally:
+        journal_sidecar.unlink()
+
+    # (4) TEXT vector column of matching length is rejected by typeof(vector)='blob'.
+    with open_sqlite(cache_dbs[0]) as cdb:
+        cdb.execute("UPDATE vectors SET vector = printf('%.*c', 12288, 'a')")
+        cdb.commit()
+    try:
+        res_text = sem._missing_cached_windows_by_work(sem_root, cur, all_wids)
+        assert all(miss == tot and tot > 0 for miss, tot in res_text.values())
+    finally:
+        cache_dbs[0].write_bytes(saved_cache)
+
+    # (5) NULL text_hash row in a windows DB marks that work unverifiable (1, 1).
+    saved_alpha_win = alpha_win_path.read_bytes()
+    with open_sqlite(alpha_win_path) as wdb:
+        wdb.execute('UPDATE windows SET text_hash = NULL WHERE ordinal = 0')
+        wdb.commit()
+    try:
+        res_null = sem._missing_cached_windows_by_work(sem_root, cur, all_wids)
+        assert res_null[alpha_wid] == (1, 1)
+    finally:
+        alpha_win_path.write_bytes(saved_alpha_win)
+
+    # (6) published_bindings=None fallback with empty schema-only content.sqlite3 (>0 bytes, 0 rows)
+    # still budgets full vector-cache growth.
+    saved_current_raw = (sem_root / 'current.json').read_text()
+    no_bindings_cur = {k: v for k, v in cur.items() if k not in ('files', 'authorized_files')}
+    (sem_root / 'current.json').write_text(json.dumps(no_bindings_cur))
+    with open_sqlite(cache_dbs[0]) as cdb:
+        cdb.execute('DELETE FROM vectors')
+        cdb.commit()
+    try:
+        assert cache_dbs[0].stat().st_size > 0
+        fallback_peak_empty = disk_space_report(lib, force=True)['estimates']['semantic_peak_bytes']
+        assert fallback_peak_empty >= actual_rebuilt['peak_disk_bytes']
+    finally:
+        (sem_root / 'current.json').write_text(saved_current_raw)
+        cache_dbs[0].write_bytes(saved_cache)

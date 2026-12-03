@@ -1410,33 +1410,32 @@ def _estimate_artifacts_with_context(
     if has_published_semantic and engine_matches:
         base_snapshot = current_snapshot_bytes if current_snapshot_bytes > 0 else math.ceil(current_index_bytes * 0.3)
         published_cache = _published_semantic_cache_bytes(lib.state / 'semantic', sem_current) or current_index_bytes
-        if is_sharded_sem:
-            active_exact_ref = _exact_generation_ref(lib, _exact_current.get('generation'), _exact_current)
-            exact_works = (
-                active_exact_ref[2]['works']
-                if active_exact_ref is not None and active_exact_ref[0] == 'sharded'
-                else None
-            )
-            sharded_manifest_fids = []
-            empty_manifest_fids = []
-            for fid in target_fids:
-                wid = ready_files[fid].get('work_id')
-                if (
-                    exact_works is not None
-                    and isinstance(wid, str)
-                    and wid in exact_works
-                    and int(exact_works[wid].get('nonboilerplate_passages', 0)) == 0
-                ):
-                    empty_manifest_fids.append(fid)
-                else:
-                    sharded_manifest_fids.append(fid)
-            single_manifest_bytes = _estimate_sharded_manifest_bytes(
-                len(target_works), sharded_manifest_fids, empty_manifest_fids
-            )
-            # Publication writes generation.json and replaces current.json alongside it.
-            manifest_bytes = single_manifest_bytes * 2
-        else:
-            manifest_bytes = 0
+        # Semantic builds always publish format='sharded_v1' (both generation.json and
+        # current.json), even when replacing or force-rebuilding a legacy generation.
+        active_exact_ref = _exact_generation_ref(lib, _exact_current.get('generation'), _exact_current)
+        exact_works = (
+            active_exact_ref[2]['works']
+            if active_exact_ref is not None and active_exact_ref[0] == 'sharded'
+            else None
+        )
+        sharded_manifest_fids = []
+        empty_manifest_fids = []
+        for fid in target_fids:
+            wid = ready_files[fid].get('work_id')
+            if (
+                exact_works is not None
+                and isinstance(wid, str)
+                and wid in exact_works
+                and int(exact_works[wid].get('nonboilerplate_passages', 0)) == 0
+            ):
+                empty_manifest_fids.append(fid)
+            else:
+                sharded_manifest_fids.append(fid)
+        single_manifest_bytes = _estimate_sharded_manifest_bytes(
+            len(target_works), sharded_manifest_fids, empty_manifest_fids
+        )
+        manifest_bytes = single_manifest_bytes * 2
+        empty_fid_set = set(empty_manifest_fids)
 
         if published_bindings is not None:
             covered_fids = {
@@ -1551,7 +1550,7 @@ def _estimate_artifacts_with_context(
                 rebuilt_covered_fids = {
                     fid
                     for fid in covered_fids
-                    if ready_files[fid].get('work_id') not in reusable_works
+                    if fid not in empty_fid_set and ready_files[fid].get('work_id') not in reusable_works
                 }
                 if rebuilt_covered_fids:
                     rebuilt_covered_works = {
@@ -1589,10 +1588,63 @@ def _estimate_artifacts_with_context(
 
                 projected_index_bytes = rebuilt_covered_index + uncovered_index + pending_index
                 projected_snapshot_bytes = rebuilt_covered_snapshot + uncovered_snapshot + pending_snapshot
+                covered_rebuild_fids = rebuilt_covered_fids
             else:
                 projected_index_bytes = reused_index + uncovered_index + pending_index
                 projected_snapshot_bytes = reused_snapshot + uncovered_snapshot + pending_snapshot
-            expansion_cache = uncovered_cache + pending_cache
+                covered_rebuild_fids = {fid for fid in covered_fids if fid not in empty_fid_set}
+
+            # Budget vector-cache writes for covered works that will be rebuilt whenever
+            # their vectors are missing from content.sqlite3 (preserving 0 credit when present).
+            covered_missing_cache = 0
+            if covered_rebuild_fids:
+                from .semantic_library import _expected_dimensions, _missing_cached_windows_by_work
+
+                covered_rebuild_works = {
+                    ready_files[fid].get('work_id')
+                    for fid in covered_rebuild_fids
+                    if isinstance(ready_files[fid].get('work_id'), str) and ready_files[fid].get('work_id')
+                }
+                missing_by_work = _missing_cached_windows_by_work(sem_root, sem_current, covered_rebuild_works)
+                missing_ready_weight = 0.0
+                missing_pub_weight = 0.0
+                missing_source_bytes = 0.0
+                missing_verified_windows = 0
+                for fid in covered_rebuild_fids:
+                    wid = ready_files[fid].get('work_id')
+                    missing_cnt, total_cnt = missing_by_work.get(wid, (1, 1)) if isinstance(wid, str) else (1, 1)
+                    if missing_cnt <= 0:
+                        continue
+                    frac = (missing_cnt / total_cnt) if total_cnt > 0 else 1.0
+                    missing_ready_weight += ready_w.get(fid, 0) * frac
+                    missing_pub_weight += pub_w.get(fid, 0) * frac
+                    missing_source_bytes += _source_size_for_sha(ready_files[fid]) * frac
+                for wid in covered_rebuild_works:
+                    missing_cnt, total_cnt = missing_by_work.get(wid, (1, 1))
+                    if missing_cnt > 0 and total_cnt > 1:
+                        missing_verified_windows += missing_cnt
+                    elif missing_cnt > 0 and total_cnt == 1:
+                        # Single-window or unverifiable work: floor using manifest window count when known.
+                        w_entry = sem_current.get('works', {}).get(wid) if is_sharded_sem else None
+                        w_count = w_entry.get('windows') if isinstance(w_entry, dict) and type(w_entry.get('windows')) is int else 1
+                        missing_verified_windows += max(1, w_count)
+                if missing_ready_weight > 0 or missing_pub_weight > 0 or missing_verified_windows > 0:
+                    if current_exact_bytes > 0 and total_ready_weight > 0:
+                        missing_exact_bytes = math.ceil(current_exact_bytes * (missing_ready_weight / total_ready_weight))
+                    else:
+                        missing_exact_bytes = math.ceil(missing_source_bytes * EXACT_SOURCE_EXPANSION_FACTOR)
+                    covered_missing_cache = math.ceil(missing_exact_bytes * ratios['cache'])
+                    if total_pub_weight > 0 and missing_pub_weight > 0:
+                        covered_missing_cache = max(
+                            covered_missing_cache,
+                            math.ceil(published_cache * (missing_pub_weight / total_pub_weight)),
+                        )
+                    dims = _expected_dimensions(sem_current) or (3072 if resolved_engine == 'openai' else 384)
+                    covered_missing_cache = max(
+                        covered_missing_cache,
+                        missing_verified_windows * (int(dims * 4 * 1.6) + 1024),
+                    )
+            expansion_cache = uncovered_cache + pending_cache + covered_missing_cache
             seg_cache_growth = uncovered_snapshot + pending_snapshot
         else:
             scale = 1.0
@@ -1608,6 +1660,49 @@ def _estimate_artifacts_with_context(
                 math.ceil(published_cache * max(0.0, scale - 1.0))
                 + math.ceil(incremental_exact_base * ratios['cache'])
             )
+            from .semantic_library import _expected_dimensions, _missing_cached_windows_by_work
+
+            empty_work_ids = {
+                ready_files[fid].get('work_id')
+                for fid in empty_fid_set
+                if isinstance(ready_files[fid].get('work_id'), str)
+            }
+            raw_sem_work_ids = sem_current.get('work_ids')
+            fallback_works = {
+                wid
+                for wid in (
+                    *target_works,
+                    *(raw_sem_work_ids if isinstance(raw_sem_work_ids, list) else ()),
+                )
+                if isinstance(wid, str) and wid and wid not in empty_work_ids
+            }
+            if fallback_works:
+                missing_by_work = _missing_cached_windows_by_work(sem_root, sem_current, fallback_works)
+                missing_fracs = [
+                    (missing_cnt / total_cnt) if total_cnt > 0 else 1.0
+                    for missing_cnt, total_cnt in (missing_by_work.get(wid, (1, 1)) for wid in fallback_works)
+                    if missing_cnt > 0
+                ]
+                if missing_fracs:
+                    avg_missing_frac = sum(missing_fracs) / len(fallback_works)
+                    dims = _expected_dimensions(sem_current) or (3072 if resolved_engine == 'openai' else 384)
+                    known_win_total = sem_current.get('windows')
+                    est_missing_windows = (
+                        math.ceil(known_win_total * avg_missing_frac)
+                        if type(known_win_total) is int and known_win_total > 0
+                        else sum(
+                            missing_cnt
+                            for missing_cnt, _tot in (missing_by_work.get(wid, (1, 1)) for wid in fallback_works)
+                            if missing_cnt > 0
+                        )
+                    )
+                    expansion_cache += max(
+                        math.ceil(published_cache * avg_missing_frac),
+                        math.ceil(current_exact_bytes * ratios['cache'] * avg_missing_frac),
+                        est_missing_windows * (int(dims * 4 * 1.6) + 1024),
+                    )
+            elif _published_semantic_cache_bytes(sem_root, sem_current) == 0:
+                expansion_cache += max(published_cache, math.ceil(current_exact_bytes * ratios['cache']))
             seg_cache_growth = math.ceil(base_snapshot * max(0.0, scale - 1.0)) + incremental_snapshot
 
         pilot_import = _pilot_import_bytes(lib, resolved_engine, sem_current)

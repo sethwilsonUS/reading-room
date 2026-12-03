@@ -2033,9 +2033,11 @@ def test_swapped_same_size_usearch_shard_rejected_across_search_readiness_reuse_
     assert healed['works'][beta_wid]['shard_id'] == beta_entry['shard_id']
     assert healed['works'][alpha_wid]['shard_id'] != alpha_entry['shard_id']
 
-    # 4. Rollback to gen1 (which still references the swapped alpha_idx) rejects on index checksum mismatch!
+    # 4. Rollback to gen1 (which still references the swapped alpha_idx) rejects on index checksum mismatch
+    # and leaves the healed generation active!
     with pytest.raises(ValueError, match='index checksum mismatch'):
         sem.rollback_semantic_generation(lib, target_generation=gen1['generation'])
+    assert sem._current(lib)['generation'] == healed['generation']
 
     # 5. Restoring Alpha's original bytes with a shifted mtime_ns passes rollback, readiness, search, and reuse!
     alpha_idx.write_bytes(alpha_bytes)
@@ -2045,3 +2047,213 @@ def test_swapped_same_size_usearch_shard_rejected_across_search_readiness_reuse_
     assert sem._generation_ready(sem_root, rolled) is True
     assert sem.search(lib, 'borosilicate furnace glasswork', limit=2)
     assert sem.build_index(lib)['changed'] is False
+
+
+def test_abandoned_operation_staging_file_does_not_block_retry_and_compacts_cleanly(tmp_path, monkeypatch):
+    from book_library.disk_guard import check_build_space, disk_space_report
+    from book_library.semantic_retention import _STAGING_DIR_NAME, _operations, begin_operation
+
+    root = tmp_path / 'books'
+    lib, _ = _seed_five_books(root)
+    calls = _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    gen1 = sem.build_index(lib)
+    sem_root = sem._root(lib)
+    staging_dir = sem_root / _STAGING_DIR_NAME
+    assert staging_dir.is_dir()
+
+    # Leave an abandoned pre-rename staging file in .operations-staging/ (simulating crash mid-begin_operation).
+    abandoned = staging_dir / f".shard-semshard_{'a' * 20}.json.abandoned"
+    abandoned.write_text('{partial-write')
+    assert abandoned.is_file()
+
+    # Abandoned staging file must NOT block _operations, disk_space_report, or build retries!
+    ops, skipped = _operations(sem_root)
+    assert ops == {} and skipped == []
+    rep = disk_space_report(lib)
+    assert rep['estimates']['semantic_peak_bytes'] is not None
+    assert check_build_space(lib, 'semantic')['fits'] is True
+
+    calls.clear()
+    retried = sem.build_index(lib, force=True)
+    assert retried['changed'] is True
+    assert retried['embedded_windows'] == 0
+    assert calls == []  # Vector cache preserved; zero repeat paid calls!
+    assert str(abandoned) in retried['retention']['removed_paths']
+    assert not abandoned.exists()
+
+    # Standalone compaction cleans up a newly abandoned staging file while preserving foreign ordinary files.
+    abandoned2 = staging_dir / f".shard-semshard_{'b' * 20}.json.abandoned2"
+    abandoned2.write_text('{partial-write-2')
+    foreign = staging_dir / 'user-notes.txt'
+    foreign.write_text('keep me')
+    compacted = prune_semantic_state(lib, apply=True)
+    assert compacted['applied'] is True
+    assert str(abandoned2) in compacted['removed_paths']
+    assert not abandoned2.exists()
+    assert str(foreign) in compacted['skipped_paths']
+    assert foreign.exists()
+    foreign.unlink()
+
+    # A symlinked file INSIDE .operations-staging/ MUST fail closed everywhere!
+    outside = tmp_path / 'outside-staging'
+    outside.mkdir()
+    outside_secret = outside / 'secret.txt'
+    outside_secret.write_text('outside')
+    bad_link = staging_dir / f".shard-semshard_{'c' * 20}.json.link"
+    bad_link.symlink_to(outside_secret)
+    try:
+        with pytest.raises(ValueError, match='ordinary files'):
+            _operations(sem_root)
+        with pytest.raises(ValueError, match='ordinary files'):
+            begin_operation(sem_root, 'shard', 'semshard_' + 'd' * 20)
+        rep_link = disk_space_report(lib)
+        assert rep_link['estimates']['semantic_peak_bytes'] is None
+        with pytest.raises(ValueError, match='operation journals'):
+            check_build_space(lib, 'semantic')
+        with pytest.raises(ValueError, match='operation journals'):
+            sem.build_index(lib, force=True)
+        with pytest.raises(ValueError, match='ordinary files'):
+            prune_semantic_state(lib, apply=True)
+    finally:
+        bad_link.unlink()
+
+    # Replacing .operations-staging with a symlink MUST fail closed everywhere!
+    shutil.rmtree(staging_dir)
+    staging_dir.symlink_to(outside)
+    try:
+        with pytest.raises(ValueError, match='ordinary directory'):
+            _operations(sem_root)
+        with pytest.raises(ValueError, match='ordinary directory'):
+            begin_operation(sem_root, 'shard', 'semshard_' + 'b' * 20)
+        rep_sym = disk_space_report(lib)
+        assert rep_sym['estimates']['semantic_peak_bytes'] is None
+        with pytest.raises(ValueError, match='operation journals'):
+            check_build_space(lib, 'semantic')
+        with pytest.raises(ValueError, match='operation journals'):
+            sem.build_index(lib, force=True)
+        with pytest.raises(ValueError, match='ordinary directory'):
+            prune_semantic_state(lib, apply=True)
+        assert sorted(p.name for p in outside.iterdir()) == ['secret.txt']
+    finally:
+        staging_dir.unlink()
+
+
+def test_verified_sha256_cache_reuses_settled_digests_and_rehashes_same_size_mtime_swap(tmp_path, monkeypatch):
+    import time as _time
+
+    root = tmp_path / 'books'
+    p_alpha = docx(
+        root / 'Alpha' / 'Alpha.docx',
+        [('Heading1', 'Glass'), 'Borosilicate furnace glasswork cools inside annealed kiln chambers.'],
+    )
+    p_beta = docx(
+        root / 'Beta' / 'Beta.docx',
+        [('Heading1', 'Harbor'), 'Granite breakwater stones shelter coastal lighthouses during winter tides.'],
+    )
+    lib = seed(root, [
+        {'title': 'Alpha Treatise', 'paths': [p_alpha]},
+        {'title': 'Beta Treatise', 'paths': [p_beta]},
+    ])
+    calls = _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    gen1 = sem.build_index(lib)
+    sem_root = sem._root(lib)
+    alpha_wid, beta_wid = sorted(gen1['works'])
+    alpha_idx = sem_root / gen1['works'][alpha_wid]['index_file']
+    beta_idx = sem_root / gen1['works'][beta_wid]['index_file']
+    beta_bytes = beta_idx.read_bytes()
+    assert alpha_idx.stat().st_size == len(beta_bytes)
+
+    # Direct security invariants on _verified_file_sha256 / _file_sha256:
+    # refuse symlinks (no target caching under symlink lstat) and refuse FIFOs without blocking.
+    sym_idx = tmp_path / 'sym-shard.usearch'
+    sym_idx.symlink_to(alpha_idx)
+    try:
+        with pytest.raises(ValueError, match='ordinary file'):
+            sem._verified_file_sha256(sym_idx)
+        with pytest.raises(ValueError, match='ordinary file'):
+            sem._file_sha256(sym_idx)
+    finally:
+        sym_idx.unlink()
+
+    if hasattr(os, 'mkfifo'):
+        fifo_idx = tmp_path / 'fifo-shard.usearch'
+        os.mkfifo(fifo_idx)
+        try:
+            with pytest.raises(ValueError, match='ordinary file'):
+                sem._verified_file_sha256(fifo_idx)
+            with pytest.raises(ValueError, match='ordinary file'):
+                sem._file_sha256(fifo_idx)
+        finally:
+            fifo_idx.unlink()
+
+    with sem._SHA256_CACHE_LOCK:
+        sem._SHA256_CACHE.clear()
+
+    real_stream = sem._stream_sha256_fd
+    hash_reads: list[tuple[int, int]] = []
+
+    def spy_stream(fd: int) -> str:
+        st = os.fstat(fd)
+        hash_reads.append((st.st_dev, st.st_ino))
+        return real_stream(fd)
+
+    monkeypatch.setattr(sem, '_stream_sha256_fd', spy_stream)
+    real_time_ns = _time.time_ns
+
+    # 1. Fresh (<2s) files MUST NOT populate or hit the cache.
+    monkeypatch.setattr(sem.time, 'time_ns', lambda: alpha_idx.lstat().st_ctime_ns + 500_000_000)
+    assert sem.search(lib, 'borosilicate furnace glasswork', limit=2)
+    assert len(hash_reads) == 2
+    hash_reads.clear()
+    assert sem.search(lib, 'borosilicate furnace glasswork', limit=2)
+    assert len(hash_reads) == 2
+
+    # 2. Negative clock-skew (now_ns < st_ctime_ns) MUST NOT populate or hit the cache.
+    hash_reads.clear()
+    monkeypatch.setattr(sem.time, 'time_ns', lambda: alpha_idx.lstat().st_ctime_ns - 10_000_000_000)
+    assert sem.search(lib, 'borosilicate furnace glasswork', limit=2)
+    assert len(hash_reads) == 2
+
+    # 3. Settled (>=2s) files hash once and then reuse verified digests with 0 reads!
+    hash_reads.clear()
+    monkeypatch.setattr(sem.time, 'time_ns', lambda: real_time_ns() + 5_000_000_000)
+    hits1 = sem.search(lib, 'borosilicate furnace glasswork', limit=2)
+    assert hits1
+    assert len(hash_reads) == 2
+
+    hash_reads.clear()
+    hits2 = sem.search(lib, 'borosilicate furnace glasswork', limit=2)
+    assert hits2 == hits1
+    assert hash_reads == []
+
+    # 4. Restore REAL clock before swapping Beta's bytes into Alpha's .usearch preserving
+    # exact st_size AND st_mtime_ns — real racy-clean guard + changed ctime both force rehash!
+    monkeypatch.setattr(sem.time, 'time_ns', real_time_ns)
+    orig_st = alpha_idx.lstat()
+    alpha_idx.write_bytes(beta_bytes)
+    os.utime(alpha_idx, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+    for _ in range(20):
+        if alpha_idx.lstat().st_ctime_ns != orig_st.st_ctime_ns:
+            break
+        _time.sleep(0.01)
+        os.utime(alpha_idx, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+    alpha_ident = (alpha_idx.lstat().st_dev, alpha_idx.lstat().st_ino)
+
+    calls.clear()
+    hash_reads.clear()
+    with pytest.raises(ValueError, match='does not match'):
+        sem.search(lib, 'uncached query detecting same-size mtime swap')
+    assert alpha_ident in hash_reads
+    assert calls == []
+
+    # 5. Even once settled (+5s post-swap), bumped st_ctime_ns prevents stale pre-swap cache hit!
+    monkeypatch.setattr(sem.time, 'time_ns', lambda: real_time_ns() + 5_000_000_000)
+    hash_reads.clear()
+    with pytest.raises(ValueError, match='does not match'):
+        sem.search(lib, 'settled query after same-size mtime swap')
+    assert alpha_ident in hash_reads
+    assert calls == []

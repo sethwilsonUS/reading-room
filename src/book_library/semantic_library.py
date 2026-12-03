@@ -11,12 +11,15 @@ module. All API requests go through the same persistent budget ledger as the pil
 from __future__ import annotations
 
 from collections import OrderedDict
+import errno
 import hashlib
 import heapq
 import json
+import math
 import os
 import sqlite3
 import stat
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -197,13 +200,225 @@ def _validate_semantic_root_path(lib, *, must_exist: bool = False) -> Path:
     return root
 
 
-def _file_sha256(path: Path) -> str:
-    """Return lowercase 64-hex SHA-256 of ``path`` streamed in 64 KiB chunks."""
+_SHA256_CACHE_MAX = 2048
+_SHA256_RACY_WINDOW_NS = 2_000_000_000  # 2 s Git-style racy-clean guard
+_SHA256_CACHE_LOCK = threading.Lock()
+_SHA256_CACHE: OrderedDict[tuple[str, int, int, int, int, int], str] = OrderedDict()
+
+
+def _open_ordinary_readonly(path: Path) -> tuple[int, os.stat_result]:
+    """Open ``path`` once without following leaf symlinks or blocking on FIFOs."""
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, getattr(errno, 'EMLINK', errno.ELOOP)}:
+            raise ValueError('Expected an ordinary file for SHA-256 verification.') from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError('Expected an ordinary file for SHA-256 verification.')
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, st
+
+
+def _stream_sha256_fd(fd: int) -> str:
+    """Return lowercase 64-hex SHA-256 streamed in 64 KiB chunks from an open fd."""
     hasher = hashlib.sha256()
-    with path.open('rb') as stream:
-        for chunk in iter(lambda: stream.read(65536), b''):
-            hasher.update(chunk)
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        hasher.update(chunk)
     return hasher.hexdigest()
+
+
+def _file_sha256(path: Path) -> str:
+    """Return lowercase 64-hex SHA-256 of ordinary file ``path`` streamed in 64 KiB chunks."""
+    fd, _st = _open_ordinary_readonly(path)
+    try:
+        return _stream_sha256_fd(fd)
+    finally:
+        os.close(fd)
+
+
+def _verified_file_sha256(path: Path) -> str:
+    """Return SHA-256 of ordinary file ``path`` via a single-open racy-clean stat cache."""
+    fd, st = _open_ordinary_readonly(path)
+    try:
+        # Canonicalize only parent directories; O_NOFOLLOW already guarantees the leaf is not a symlink.
+        canonical = os.path.join(os.path.realpath(path.parent), path.name)
+        key = (canonical, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        now_ns = time.time_ns()
+        # Only reuse or populate a cached digest once both ctime and mtime are outside the
+        # 2 s racy-clean window (and never under negative clock skew) so same-tick swaps
+        # neither hit nor poison the cache.
+        if (
+            (now_ns - st.st_ctime_ns) >= _SHA256_RACY_WINDOW_NS
+            and (now_ns - st.st_mtime_ns) >= _SHA256_RACY_WINDOW_NS
+        ):
+            with _SHA256_CACHE_LOCK:
+                cached = _SHA256_CACHE.get(key)
+                if cached is not None:
+                    _SHA256_CACHE.move_to_end(key)
+                    return cached
+        digest_hex = _stream_sha256_fd(fd)
+        after_st = os.fstat(fd)
+        after_now_ns = time.time_ns()
+        after_key = (
+            canonical,
+            after_st.st_dev,
+            after_st.st_ino,
+            after_st.st_size,
+            after_st.st_mtime_ns,
+            after_st.st_ctime_ns,
+        )
+        if (
+            after_key == key
+            and (after_now_ns - after_st.st_ctime_ns) >= _SHA256_RACY_WINDOW_NS
+            and (after_now_ns - after_st.st_mtime_ns) >= _SHA256_RACY_WINDOW_NS
+        ):
+            with _SHA256_CACHE_LOCK:
+                _SHA256_CACHE[key] = digest_hex
+                _SHA256_CACHE.move_to_end(key)
+                while len(_SHA256_CACHE) > _SHA256_CACHE_MAX:
+                    _SHA256_CACHE.popitem(last=False)
+        return digest_hex
+    finally:
+        os.close(fd)
+
+
+def _has_sqlite_sidecar(db_path: Path) -> bool:
+    for suffix in ('-wal', '-journal'):
+        sidecar = Path(f'{db_path}{suffix}')
+        if sidecar.exists() or sidecar.is_symlink():
+            return True
+    return False
+
+
+def _missing_cached_windows_by_work(
+    sem_root: Path,
+    sem_current: dict[str, Any],
+    work_ids: set[str],
+) -> dict[str, tuple[int, int]]:
+    """Return ``{work_id: (missing_unique_hashes, total_unique_hashes)}`` read-only.
+
+    Returns ``(1, 1)`` for any work whose window hashes or ``content.sqlite3``
+    vector cache cannot be verified (e.g. restored library omitting vector cache
+    or unreadable shard/cache DB), so callers conservatively budget cache growth
+    while preserving zero credit for verified cached vectors.
+    """
+    if not work_ids:
+        return {}
+    if not _plain(sem_root, directory=True):
+        return {wid: (1, 1) for wid in work_ids}
+    expected_dims = _expected_dimensions(sem_current)
+    if type(expected_dims) is not int or expected_dims <= 0:
+        return {wid: (1, 1) for wid in work_ids}
+    sem_cfg = sem_current.get('config')
+    if not isinstance(sem_cfg, dict) or not sem_cfg:
+        return {wid: (1, 1) for wid in work_ids}
+    try:
+        cache_dir = _safe_path(sem_root, f'cache/{provider.canonical_hash(sem_cfg)}')
+    except (ValueError, TypeError):
+        return {wid: (1, 1) for wid in work_ids}
+    cache_db = cache_dir / 'content.sqlite3'
+    if not _plain(cache_db) or _has_sqlite_sidecar(cache_db):
+        return {wid: (1, 1) for wid in work_ids}
+    try:
+        if cache_db.lstat().st_size <= 0:
+            return {wid: (1, 1) for wid in work_ids}
+    except OSError:
+        return {wid: (1, 1) for wid in work_ids}
+
+    work_hashes: dict[str, set[str] | None] = {}
+    if is_sharded_generation(sem_current):
+        works_map = sem_current.get('works', {}) if isinstance(sem_current.get('works'), dict) else {}
+        for wid in work_ids:
+            entry = works_map.get(wid)
+            if not isinstance(entry, dict):
+                work_hashes[wid] = None
+                continue
+            try:
+                win_path = _safe_path(sem_root, entry.get('windows_file'))
+            except ValueError:
+                work_hashes[wid] = None
+                continue
+            if not _plain(win_path) or _has_sqlite_sidecar(win_path):
+                work_hashes[wid] = None
+                continue
+            try:
+                with open_sqlite(win_path.as_uri() + '?mode=ro&immutable=1', uri=True) as wdb:
+                    hashes: set[str] = set()
+                    invalid_row = False
+                    for row in wdb.execute('SELECT DISTINCT text_hash FROM windows'):
+                        val = row[0]
+                        if not isinstance(val, str) or not val:
+                            invalid_row = True
+                            break
+                        hashes.add(val)
+                work_hashes[wid] = None if (invalid_row or not hashes) else hashes
+            except (OSError, sqlite3.Error):
+                work_hashes[wid] = None
+    else:
+        try:
+            win_path = _safe_path(sem_root, sem_current.get('windows_file'))
+        except ValueError:
+            return {wid: (1, 1) for wid in work_ids}
+        if not _plain(win_path) or _has_sqlite_sidecar(win_path):
+            return {wid: (1, 1) for wid in work_ids}
+        try:
+            with open_sqlite(win_path.as_uri() + '?mode=ro&immutable=1', uri=True) as wdb:
+                for wid in work_ids:
+                    hashes = set()
+                    invalid_row = False
+                    for row in wdb.execute(
+                        'SELECT DISTINCT text_hash FROM windows WHERE work_id=?', (wid,)
+                    ):
+                        val = row[0]
+                        if not isinstance(val, str) or not val:
+                            invalid_row = True
+                            break
+                        hashes.add(val)
+                    work_hashes[wid] = None if (invalid_row or not hashes) else hashes
+        except (OSError, sqlite3.Error):
+            return {wid: (1, 1) for wid in work_ids}
+
+    all_hashes = {h for hs in work_hashes.values() if hs for h in hs}
+    present_hashes: set[str] = set()
+    try:
+        with open_sqlite(cache_db.as_uri() + '?mode=ro&immutable=1', uri=True) as cdb:
+            if all_hashes:
+                ordered = sorted(all_hashes)
+                for offset in range(0, len(ordered), 500):
+                    chunk = ordered[offset : offset + 500]
+                    placeholders = ','.join('?' for _ in chunk)
+                    rows = cdb.execute(
+                        f'SELECT text_hash FROM vectors WHERE text_hash IN ({placeholders}) '
+                        "AND typeof(dimensions)='integer' AND dimensions=? "
+                        "AND typeof(vector)='blob' AND length(vector)=?",
+                        (*chunk, expected_dims, expected_dims * 4),
+                    )
+                    for row in rows:
+                        if isinstance(row[0], str):
+                            present_hashes.add(row[0])
+            else:
+                cdb.execute('SELECT 1 FROM vectors LIMIT 1').fetchone()
+    except (OSError, sqlite3.Error):
+        return {wid: (1, 1) for wid in work_ids}
+
+    result: dict[str, tuple[int, int]] = {}
+    for wid in work_ids:
+        hs = work_hashes.get(wid)
+        if not hs:
+            result[wid] = (1, 1)
+        else:
+            missing = sum(1 for h in hs if h not in present_hashes)
+            result[wid] = (missing, len(hs))
+    return result
 
 
 def _require_valid_operations(root: Path) -> dict[tuple[str, str], dict[str, Any]]:
@@ -308,7 +523,7 @@ def _verify_shard_entry(
             ).fetchone()
             if row_count != expected_count or min_ord != 0 or max_ord != expected_count - 1:
                 raise ValueError(f'{label} windows mapping incomplete: {shard_id}')
-        if _file_sha256(idx_path) != expected_sha:
+        if _verified_file_sha256(idx_path) != expected_sha:
             raise ValueError(f'{label} index checksum mismatch: {shard_id}')
         from usearch.index import Index
 
@@ -1289,8 +1504,16 @@ def estimate_update_disk(
 
     with semantic_reader(root, create=False):
         current = _current(lib)
-        current_ready = current.get('engine') == selected_engine and _generation_ready(root, current)
-        sharded_current = current_ready and is_sharded_generation(current)
+        current_engine_matches = current.get('engine') == selected_engine
+        current_ready = current_engine_matches and _generation_ready(root, current)
+        # Validate the committed sharded manifest independently of per-shard payload
+        # health so a single damaged shard still reuses intact siblings and checks
+        # content.sqlite3 for its cached vectors (matching _plan_sharded_snapshot).
+        sharded_current = (
+            current_engine_matches
+            and is_sharded_generation(current)
+            and _generation_manifest_committed(root, current)
+        )
         prev_works: dict[str, dict[str, Any]] = current.get('works', {}) if sharded_current else {}
         active_ops = _require_valid_operations(root)
 
@@ -1299,6 +1522,9 @@ def estimate_update_disk(
             lib, allowed_file_ids, current, selected_engine, source_bindings
         )
 
+    # When not forced and all published artifacts are intact for the matching exact
+    # generation and scope, build_index(force=False) returns unchanged without opening
+    # content.sqlite3 or rewriting shards.
     if (
         not force
         and current_ready
@@ -1378,6 +1604,7 @@ def estimate_update_disk(
     est_cache_growth_bytes = 0
     max_single_shard_db_bytes = 0
     target_work_ids: set[str] = set()
+    rebuild_items: list[tuple[str, int, bool]] = []
 
     for wid, wmeta in sorted(exact_works_meta.items()):
         nonbp = int(wmeta.get('nonboilerplate_passages', 0))
@@ -1406,7 +1633,7 @@ def estimate_update_disk(
         fts_tokens = int(wmeta.get('fts_total_tokens', 0))
         token_windows = (fts_tokens + 249) // 250 if fts_tokens > 0 else 0
         shard_windows = shard_file_bytes // 4096 if shard_file_bytes > 0 else 0
-        known_cached = False
+        candidate_cached = False
         if known_prev is not None:
             prev_win = max(1, int(known_prev.get('windows', 1)))
             same_exact = (
@@ -1416,7 +1643,7 @@ def estimate_update_disk(
                 and known_prev.get('authorized_work_files') == w_auth
             )
             if same_exact:
-                known_cached = True
+                candidate_cached = True
                 est_windows = prev_win
                 est_shard_bytes = int(known_prev.get('index_bytes', 0)) + int(known_prev.get('windows_bytes', 0))
                 est_db_bytes = int(known_prev.get('windows_bytes', 8192))
@@ -1444,13 +1671,32 @@ def estimate_update_disk(
                 and current.get('exact_generation') == exact_active.get('generation')
                 and wid in set(current.get('work_ids', ()))
             ):
-                known_cached = True
+                candidate_cached = True
 
         est_new_shards_bytes += est_shard_bytes
         max_single_shard_db_bytes = max(max_single_shard_db_bytes, est_db_bytes)
-        # Only omit projected cache growth for works already proven cached under the same engine/exact state.
-        if not known_cached:
+        rebuild_items.append((wid, est_windows, candidate_cached))
+
+    # Verify vector presence in content.sqlite3 before crediting zero cache growth
+    # for rebuilt works whose inputs match the previous generation (e.g. force=True).
+    candidate_cached_works = {wid for wid, _ew, cand in rebuild_items if cand}
+    missing_by_work = (
+        _missing_cached_windows_by_work(root, current, candidate_cached_works)
+        if candidate_cached_works
+        else {}
+    )
+    for wid, est_windows, candidate_cached in rebuild_items:
+        if not candidate_cached:
             est_cache_growth_bytes += est_windows * bytes_per_window_cache
+            continue
+        missing_cnt, total_cnt = missing_by_work.get(wid, (1, 1))
+        if missing_cnt > 0:
+            missing_windows = (
+                est_windows
+                if total_cnt <= 0 or missing_cnt >= total_cnt
+                else max(missing_cnt, math.ceil(est_windows * (missing_cnt / total_cnt)))
+            )
+            est_cache_growth_bytes += missing_windows * bytes_per_window_cache
 
     removed_works = len(set(prev_works) - target_work_ids) if sharded_current else 0
     total_target_works = reusable_works + rebuild_works
