@@ -40,16 +40,27 @@ from .projects import (
     _build_project_record_locked,
     _clean_id,
     _clean_line,
-    load_store,
+    _empty_store as _empty_projects_store,
+    validate_store_data as validate_projects_store_data,
 )
-from .storage import append_jsonl, now, uid, writer
+from .storage import now, uid, writer
+from .work_record_cli import _atomic_rename_no_clobber
 
 PLAN_SCHEMA_VERSION = 1
 BACKUP_SCHEMA_VERSION = 1
 MIGRATIONS_DIRNAME = 'usage-migrations'
 BACKUPS_DIRNAME = 'backups'
 HISTORY_FILENAME = 'history.jsonl'
+PENDING_ROLLBACK_FILENAME = '.pending-rollback.json'
 USAGE_FILENAME = 'usage.jsonl'
+
+VALID_BACKUP_STATUSES = frozenset({
+    'pre_apply',
+    'applying',
+    'applied',
+    'failed_reverted',
+    'failed_revert_error',
+})
 
 MAX_PLAN_BYTES = 10 * 1024 * 1024
 MAX_RULES_BYTES = 512 * 1024
@@ -160,17 +171,32 @@ def _fsync_dir(path: Path) -> None:
         os.close(dir_fd)
 
 
-def _mkdir_durable(path: Path, *, exist_ok: bool = True) -> None:
+def _mkdir_durable(path: Path, *, exist_ok: bool = True, stop_at: Path | None = None) -> None:
     """Create a directory (and any missing parents) and fsync newly created parent directories."""
+    path = Path(path)
+    if path.is_symlink():
+        raise ValueError(f'Directory path {path.name!r} cannot be a symbolic link.')
     missing: list[Path] = []
     cur = path
-    while not cur.exists():
+    while True:
         if cur.is_symlink():
             raise ValueError(f'Directory path {cur.name!r} cannot be a symbolic link.')
+        if cur.exists():
+            if not cur.is_dir():
+                raise ValueError(f'Directory path {cur.name!r} must be a directory, not a file.')
+            break
         missing.append(cur)
         if cur.parent == cur:
             break
         cur = cur.parent
+    if stop_at is not None:
+        stop_path = Path(stop_at)
+        if path.is_relative_to(stop_path):
+            rel = path.relative_to(stop_path)
+            if rel.parts:
+                _check_no_symlinks_under(stop_path, rel, f'Directory path {path.name!r}')
+                if path.exists() and not path.is_dir():
+                    raise ValueError(f'Directory path {path.name!r} must be a directory, not a file.')
     if not missing:
         if not exist_ok:
             raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(path))
@@ -180,8 +206,19 @@ def _mkdir_durable(path: Path, *, exist_ok: bool = True) -> None:
         _fsync_dir(folder.parent)
 
 
+def _unlink_if_exists_durable(path: Path) -> None:
+    """Unlink `path` if present and fsync its parent directory."""
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return
+    _fsync_dir(path.parent)
+
+
 def _atomic_bytes(path: Path, data: bytes) -> None:
     path = Path(path)
+    if path.is_symlink():
+        raise ValueError(f'Target path {path.name!r} cannot be a symbolic link.')
     _mkdir_durable(path.parent, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
     try:
@@ -203,6 +240,7 @@ def _atomic_bytes_no_clobber(path: Path, data: bytes, *, label: str) -> None:
         raise ValueError(f'{label} already exists ({path.name}). Choose a new filename instead of overwriting.')
     _mkdir_durable(path.parent, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
+    linked = False
     try:
         with os.fdopen(fd, 'wb') as stream:
             stream.write(data)
@@ -210,10 +248,28 @@ def _atomic_bytes_no_clobber(path: Path, data: bytes, *, label: str) -> None:
             os.fsync(stream.fileno())
         try:
             os.link(temp_name, path)
+            linked = True
         except FileExistsError:
             raise ValueError(
                 f'{label} already exists ({path.name}). Choose a new filename instead of overwriting.'
             ) from None
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
+                raise
+            try:
+                _atomic_rename_no_clobber(temp_name, path)
+            except FileExistsError:
+                raise ValueError(
+                    f'{label} already exists ({path.name}). Choose a new filename instead of overwriting.'
+                ) from None
+            except OSError as rename_exc:
+                if rename_exc.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.EINVAL, errno.ENOSYS):
+                    raise ValueError(
+                        f'Cannot atomically write {label} without overwriting on this filesystem ({path.name}).'
+                    ) from None
+                raise
+        if linked:
+            os.unlink(temp_name)
         _fsync_dir(path.parent)
     finally:
         if os.path.exists(temp_name):
@@ -320,10 +376,13 @@ def _parse_iso_timestamp(value: Any, label: str = 'Timestamp') -> str:
 
 def _check_no_symlinks_under(anchor: Path, rel: Path, label: str) -> Path:
     current = anchor
-    for part in rel.parts:
+    parts = rel.parts
+    for idx, part in enumerate(parts):
         current = current / part
         if current.is_symlink():
             raise ValueError(f'{label} cannot traverse or reference a symbolic link.')
+        if idx < len(parts) - 1 and current.exists() and not current.is_dir():
+            raise ValueError(f'{label} parent {part!r} must be a directory, not a file.')
     return current
 
 
@@ -346,29 +405,33 @@ def _check_state_dir(lib) -> None:
     history_path = mig_dir / HISTORY_FILENAME
     if history_path.is_symlink() or (history_path.exists() and not history_path.is_file()):
         raise ValueError('Migration history log must be an ordinary regular file.')
+    pending_rb_path = mig_dir / PENDING_ROLLBACK_FILENAME
+    if pending_rb_path.is_symlink() or (pending_rb_path.exists() and not pending_rb_path.is_file()):
+        raise ValueError('Pending migration rollback state must be an ordinary regular file.')
 
 
 def _load_projects_store_strict(lib) -> dict[str, Any]:
-    """Read and strictly validate `projects.json`, failing closed on JSON `null`, symlinks, or surrogates."""
+    """Read and strictly validate `projects.json` in memory, failing closed on JSON `null`, symlinks, or surrogates."""
     projects_path = lib.state / PROJECTS_STORE_FILENAME
     raw_bytes = _read_regular_bytes_nofollow(
         projects_path,
         label=f'Private projects store ({PROJECTS_STORE_FILENAME})',
         allow_missing=True,
     )
-    if raw_bytes is not None:
-        try:
-            text = raw_bytes.decode('utf-8')
-        except UnicodeDecodeError:
-            raise ValueError('The private projects store must be valid UTF-8 text.') from None
-        try:
-            parsed = json.loads(text)
-        except ValueError as exc:
-            raise ValueError(f'The private projects store contains invalid JSON: {exc.msg}.') from None
-        if not isinstance(parsed, dict):
-            raise ValueError('The private projects store must be a JSON object.')
-        _check_no_surrogates_recursive(parsed, 'Private projects store')
-    return load_store(lib)
+    if raw_bytes is None:
+        return _empty_projects_store()
+    try:
+        text = raw_bytes.decode('utf-8')
+    except UnicodeDecodeError:
+        raise ValueError('The private projects store must be valid UTF-8 text.') from None
+    try:
+        parsed = json.loads(text)
+    except ValueError as exc:
+        raise ValueError(f'The private projects store contains invalid JSON: {exc.msg}.') from None
+    if not isinstance(parsed, dict):
+        raise ValueError('The private projects store must be a JSON object.')
+    _check_no_surrogates_recursive(parsed, 'Private projects store')
+    return validate_projects_store_data(parsed)
 
 
 def _flush_all_pending_work_records_locked(lib, store: dict[str, Any]) -> bool:
@@ -396,6 +459,7 @@ def _resolve_plan_path(lib, raw_plan: str | Path, *, for_write: bool = False, la
         raise ValueError(f'{label} must be a path or migration ID.')
     if not raw_text.strip():
         raise ValueError(f'{label} is required.')
+    _check_utf8_text(raw_text, label)
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_text):
         raise ValueError(f'{label} cannot contain control characters.')
 
@@ -416,7 +480,7 @@ def _resolve_plan_path(lib, raw_plan: str | Path, *, for_write: bool = False, la
         parts = candidate_input.parts
         if len(parts) == 1:
             name = parts[0]
-            if not name.endswith('.json'):
+            if not name.lower().endswith('.json'):
                 if not _ID_RE.fullmatch(name):
                     raise ValueError(f'{label} must be a valid migration ID or .json filename.')
                 name = f'{name}-plan.json'
@@ -435,8 +499,12 @@ def _resolve_plan_path(lib, raw_plan: str | Path, *, for_write: bool = False, la
     if for_write:
         if rel.parts[0] != MIGRATIONS_DIRNAME:
             raise ValueError(f'{label} must write inside .library/{MIGRATIONS_DIRNAME}.')
-        if rel.name == HISTORY_FILENAME or (len(rel.parts) >= 2 and rel.parts[1] == BACKUPS_DIRNAME):
-            raise ValueError(f'{label} cannot overwrite migration history or backup snapshots.')
+        if (
+            rel.name.casefold() in {HISTORY_FILENAME.casefold(), PENDING_ROLLBACK_FILENAME.casefold()}
+            or rel.name.startswith('.')
+            or (len(rel.parts) >= 2 and rel.parts[1].casefold() == BACKUPS_DIRNAME.casefold())
+        ):
+            raise ValueError(f'{label} cannot overwrite migration history, internal state, or backup snapshots.')
     if rel.suffix.lower() != '.json':
         raise ValueError(f'{label} must refer to a .json file.')
 
@@ -1646,14 +1714,107 @@ def _render_review_markdown(plan: dict[str, Any], plan_rel_path: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# History & backup helpers
+# History, backup validation & crash recovery helpers
 # ---------------------------------------------------------------------------
 
-def _read_history_strict(lib) -> list[dict[str, Any]]:
-    path = lib.state / MIGRATIONS_DIRNAME / HISTORY_FILENAME
-    raw_bytes = _read_regular_bytes_nofollow(path, label='Migration history log', allow_missing=True)
-    if raw_bytes is None:
-        return []
+def _bytes_digest_info(data: bytes | None) -> dict[str, Any]:
+    if data is None:
+        return {'existed': False, 'sha256': None, 'size': 0}
+    return {'existed': True, 'sha256': _sha256_bytes(data), 'size': len(data)}
+
+
+def _file_digest_info(path: Path) -> dict[str, Any]:
+    data = _read_regular_bytes_nofollow(path, label=path.name, allow_missing=True)
+    return _bytes_digest_info(data)
+
+
+def _digest_matches(actual: dict[str, Any], expected: dict[str, Any]) -> bool:
+    if actual.get('existed') != expected.get('existed'):
+        return False
+    if actual.get('sha256') != expected.get('sha256'):
+        return False
+    if expected.get('existed') and 'size' in expected and actual.get('size') != expected.get('size'):
+        return False
+    return True
+
+
+def _validate_file_digest_spec(spec: Any, *, label: str) -> dict[str, Any]:
+    if not isinstance(spec, dict) or not isinstance(spec.get('existed'), bool):
+        raise ValueError(f'{label} must be an object with a boolean existed field.')
+    existed = spec['existed']
+    if existed:
+        expected_hash = spec.get('sha256')
+        if not isinstance(expected_hash, str) or not _SHA256_RE.fullmatch(expected_hash):
+            raise ValueError(f'{label} has an invalid SHA-256 digest.')
+        size = spec.get('size')
+        if not _is_non_bool_int(size) or size < 0:
+            raise ValueError(f'{label} has an invalid file size.')
+        return {'existed': True, 'sha256': expected_hash, 'size': size}
+    if spec.get('sha256') is not None:
+        raise ValueError(f'{label} must have sha256 set to null when existed is false.')
+    size = spec.get('size', 0)
+    if not _is_non_bool_int(size) or size != 0:
+        raise ValueError(f'{label} must have size 0 when existed is false.')
+    return {'existed': False, 'sha256': None, 'size': 0}
+
+
+def _validate_backup_manifest(manifest: Any, *, expected_backup_id: str) -> dict[str, Any]:
+    if not isinstance(manifest, dict):
+        raise ValueError('Backup manifest must be a JSON object.')
+    if not _is_non_bool_int(manifest.get('schema_version')) or manifest.get('schema_version') != BACKUP_SCHEMA_VERSION:
+        raise ValueError('Backup manifest is invalid or uses an unsupported schema version.')
+    if manifest.get('backup_id') != expected_backup_id:
+        raise ValueError('Backup manifest backup_id does not match the requested backup.')
+    migration_id = manifest.get('migration_id')
+    if not isinstance(migration_id, str) or not _ID_RE.fullmatch(migration_id):
+        raise ValueError('Backup manifest migration_id is invalid.')
+    _parse_iso_timestamp(manifest.get('created_at'), 'Backup manifest created_at')
+    status = manifest.get('status')
+    if not isinstance(status, str) or status not in VALID_BACKUP_STATUSES:
+        raise ValueError('Backup manifest status is invalid.')
+    plan_sha256 = manifest.get('plan_sha256')
+    if not isinstance(plan_sha256, str) or not _SHA256_RE.fullmatch(plan_sha256):
+        raise ValueError('Backup manifest plan_sha256 is invalid.')
+    files_spec = manifest.get('files')
+    if not isinstance(files_spec, dict):
+        raise ValueError('Backup manifest is missing file records.')
+    for filename in (USAGE_FILENAME, PROJECTS_STORE_FILENAME):
+        _validate_file_digest_spec(files_spec.get(filename), label=f'Backup manifest entry for {filename!r}')
+    post_apply = manifest.get('post_apply_files')
+    if post_apply is not None:
+        if not isinstance(post_apply, dict):
+            raise ValueError('Backup manifest post_apply_files must be an object or null.')
+        for filename in (USAGE_FILENAME, PROJECTS_STORE_FILENAME):
+            _validate_file_digest_spec(post_apply.get(filename), label=f'Backup manifest post_apply entry for {filename!r}')
+    return manifest
+
+
+def _validate_history_entry(item: Any, *, label: str) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        raise ValueError(f'{label} must be a JSON object.')
+    _check_no_surrogates_recursive(item, label)
+    action = item.get('action')
+    if action not in ('apply', 'rollback'):
+        raise ValueError(f"{label} action must be 'apply' or 'rollback'.")
+    backup_id = item.get('backup_id')
+    if not isinstance(backup_id, str) or backup_id != backup_id.strip() or not _ID_RE.fullmatch(backup_id):
+        raise ValueError(f'{label} backup_id is invalid.')
+    plan_sha256 = item.get('plan_sha256')
+    if not isinstance(plan_sha256, str) or not _SHA256_RE.fullmatch(plan_sha256):
+        raise ValueError(f'{label} plan_sha256 is invalid.')
+    if 'receipt_id' in item:
+        receipt_id = item['receipt_id']
+        if not isinstance(receipt_id, str) or not receipt_id.strip():
+            raise ValueError(f'{label} receipt_id must be a non-empty string.')
+    if action == 'apply':
+        for field in ('created_series_ids', 'reused_series_ids', 'created_project_ids', 'reused_project_ids'):
+            values = item.get(field)
+            if not isinstance(values, list) or not all(isinstance(elem, str) and bool(elem) for elem in values):
+                raise ValueError(f'{label} field {field!r} must be a list of non-empty strings.')
+    return item
+
+
+def _parse_history_bytes(raw_bytes: bytes) -> list[dict[str, Any]]:
     try:
         text = raw_bytes.decode('utf-8')
     except UnicodeDecodeError:
@@ -1666,15 +1827,39 @@ def _read_history_strict(lib) -> list[dict[str, Any]]:
             item = json.loads(line)
         except ValueError as exc:
             raise ValueError(f'Migration history line {lineno} contains invalid JSON ({exc.msg}).') from None
-        if not isinstance(item, dict):
-            raise ValueError(f'Migration history line {lineno} must be a JSON object.')
-        _check_no_surrogates_recursive(item, f'Migration history line {lineno}')
-        records.append(item)
+        records.append(_validate_history_entry(item, label=f'Migration history line {lineno}'))
     return records
 
 
-def _latest_active_apply_for_plan(history: list[dict[str, Any]], plan_sha256: str) -> dict[str, Any] | None:
-    """Return the latest active apply receipt for `plan_sha256`, invalidating applies undone by any rollback."""
+def _read_history_strict(lib) -> list[dict[str, Any]]:
+    path = lib.state / MIGRATIONS_DIRNAME / HISTORY_FILENAME
+    raw_bytes = _read_regular_bytes_nofollow(path, label='Migration history log', allow_missing=True)
+    if raw_bytes is None:
+        return []
+    return _parse_history_bytes(raw_bytes)
+
+
+def _append_history_atomic(lib, record: dict[str, Any], *, dedup: bool = False) -> None:
+    """Atomically append a validated migration receipt to `history.jsonl` without torn lines."""
+    _validate_history_entry(record, label='Migration history record')
+    mig_dir = lib.state / MIGRATIONS_DIRNAME
+    _mkdir_durable(mig_dir, exist_ok=True, stop_at=lib.state)
+    history_path = mig_dir / HISTORY_FILENAME
+    existing_bytes = _read_regular_bytes_nofollow(history_path, label='Migration history log', allow_missing=True)
+    if existing_bytes is not None:
+        existing_records = _parse_history_bytes(existing_bytes)
+        receipt_id = record.get('receipt_id')
+        if dedup and receipt_id and any(entry.get('receipt_id') == receipt_id for entry in existing_records):
+            return
+        prefix = existing_bytes if (not existing_bytes or existing_bytes.endswith(b'\n')) else existing_bytes + b'\n'
+    else:
+        prefix = b''
+    line_bytes = (json.dumps(record, ensure_ascii=False) + '\n').encode('utf-8')
+    _atomic_bytes(history_path, prefix + line_bytes)
+
+
+def _active_apply_stack(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return currently active apply receipts in chronological order, pruning applies undone by rollbacks."""
     active_applies: list[dict[str, Any]] = []
     for entry in history:
         action = entry.get('action')
@@ -1696,7 +1881,12 @@ def _latest_active_apply_for_plan(history: list[dict[str, Any]], plan_sha256: st
                 del active_applies[idx:]
             else:
                 active_applies.clear()
-    for entry in reversed(active_applies):
+    return active_applies
+
+
+def _latest_active_apply_for_plan(history: list[dict[str, Any]], plan_sha256: str) -> dict[str, Any] | None:
+    """Return the latest active apply receipt for `plan_sha256`, invalidating applies undone by any rollback."""
+    for entry in reversed(_active_apply_stack(history)):
         if entry.get('plan_sha256') == plan_sha256:
             return entry
     return None
@@ -1714,8 +1904,8 @@ def _active_already_applied_receipt(
     if active_receipt is None:
         return None
     receipt_projects = (
-        list(active_receipt.get('created_project_ids', []))
-        + list(active_receipt.get('reused_project_ids', []))
+        list(active_receipt['created_project_ids'])
+        + list(active_receipt['reused_project_ids'])
     )
     if any(pid not in store['projects'] for pid in receipt_projects):
         return None
@@ -1735,11 +1925,174 @@ def _active_already_applied_receipt(
     return active_receipt
 
 
-def _file_digest_info(path: Path) -> dict[str, Any]:
-    data = _read_regular_bytes_nofollow(path, label=path.name, allow_missing=True)
-    if data is None:
-        return {'existed': False, 'sha256': None, 'size': 0}
-    return {'existed': True, 'sha256': _sha256_bytes(data), 'size': len(data)}
+def _restore_file(target: Path, payload: bytes | None) -> None:
+    if payload is None:
+        _unlink_if_exists_durable(target)
+    else:
+        _atomic_bytes(target, payload)
+
+
+def _load_and_verify_backup(lib, backup_id: str) -> tuple[Path, dict[str, Any], dict[str, bytes | None]]:
+    """Load a backup manifest and verify every backed-up file via O_NOFOLLOW + SHA-256."""
+    rel_backup_dir = Path(MIGRATIONS_DIRNAME) / BACKUPS_DIRNAME / backup_id
+    backup_dir = _check_no_symlinks_under(lib.state, rel_backup_dir, 'Migration backup')
+    if not backup_dir.exists() or not backup_dir.is_dir():
+        raise ValueError(f'Migration backup {backup_id!r} was not found.')
+
+    manifest_path = _check_no_symlinks_under(lib.state, rel_backup_dir / 'manifest.json', 'Backup manifest')
+    _, raw_manifest = _read_bounded_json_file(manifest_path, max_bytes=MAX_PLAN_BYTES, label='Backup manifest')
+    manifest = _validate_backup_manifest(raw_manifest, expected_backup_id=backup_id)
+
+    files_spec = manifest['files']
+    backup_payloads: dict[str, bytes | None] = {}
+    for filename in (USAGE_FILENAME, PROJECTS_STORE_FILENAME):
+        spec = files_spec[filename]
+        if spec['existed']:
+            src = _check_no_symlinks_under(lib.state, rel_backup_dir / filename, f'Backup file {filename}')
+            data = _read_regular_bytes_nofollow(src, label=f'Backup file {filename}')
+            assert data is not None
+            if _sha256_bytes(data) != spec['sha256']:
+                raise ValueError(
+                    f'Backup file {filename!r} failed SHA-256 integrity verification; refusing rollback.'
+                )
+            backup_payloads[filename] = data
+        else:
+            backup_payloads[filename] = None
+    return backup_dir, manifest, backup_payloads
+
+
+def _recover_pending_migrations_locked(lib, *, allow_diverged_backup_id: str | None = None) -> None:
+    """Finalize or cleanly revert any interrupted apply/rollback (caller holds writer(lib.state))."""
+    usage_path = lib.state / USAGE_FILENAME
+    projects_path = lib.state / PROJECTS_STORE_FILENAME
+    mig_dir = lib.state / MIGRATIONS_DIRNAME
+    if not mig_dir.is_dir():
+        return
+
+    # 1. Recover interrupted rollback marker (.pending-rollback.json), if present.
+    pending_rb_path = mig_dir / PENDING_ROLLBACK_FILENAME
+    if pending_rb_path.exists():
+        _, pending_rb = _read_bounded_json_file(
+            pending_rb_path,
+            max_bytes=MAX_PLAN_BYTES,
+            label='Pending migration rollback state',
+        )
+        if (
+            not isinstance(pending_rb, dict)
+            or not _is_non_bool_int(pending_rb.get('schema_version'))
+            or pending_rb.get('schema_version') != BACKUP_SCHEMA_VERSION
+        ):
+            raise ValueError('Pending migration rollback state is invalid.')
+        pending_backup_id = pending_rb.get('backup_id')
+        if not isinstance(pending_backup_id, str) or not _ID_RE.fullmatch(pending_backup_id):
+            raise ValueError('Pending migration rollback state has an invalid backup_id.')
+        exp_files = pending_rb.get('expected_restored_files')
+        pre_files = pending_rb.get('live_before_files')
+        if not isinstance(exp_files, dict) or not isinstance(pre_files, dict):
+            raise ValueError('Pending migration rollback state is missing file digests.')
+        exp_usage = _validate_file_digest_spec(exp_files.get(USAGE_FILENAME), label='Pending rollback expected usage')
+        exp_projects = _validate_file_digest_spec(
+            exp_files.get(PROJECTS_STORE_FILENAME),
+            label='Pending rollback expected projects',
+        )
+        pre_usage = _validate_file_digest_spec(pre_files.get(USAGE_FILENAME), label='Pending rollback pre usage')
+        pre_projects = _validate_file_digest_spec(
+            pre_files.get(PROJECTS_STORE_FILENAME),
+            label='Pending rollback pre projects',
+        )
+        pending_receipt = _validate_history_entry(
+            pending_rb.get('pending_receipt'),
+            label='Pending rollback receipt',
+        )
+        if pending_receipt['action'] != 'rollback' or pending_receipt['backup_id'] != pending_backup_id:
+            raise ValueError('Pending rollback receipt does not match backup_id.')
+
+        live_usage = _file_digest_info(usage_path)
+        live_projects = _file_digest_info(projects_path)
+        if _digest_matches(live_usage, exp_usage) and _digest_matches(live_projects, exp_projects):
+            _append_history_atomic(lib, pending_receipt, dedup=True)
+            _unlink_if_exists_durable(pending_rb_path)
+        elif _digest_matches(live_usage, pre_usage) and _digest_matches(live_projects, pre_projects):
+            _unlink_if_exists_durable(pending_rb_path)
+        elif _digest_matches(live_projects, exp_projects) and _digest_matches(live_usage, pre_usage):
+            _, manifest, backup_payloads = _load_and_verify_backup(lib, pending_backup_id)
+            if not _digest_matches(manifest['files'][USAGE_FILENAME], exp_usage):
+                raise ValueError('Pending rollback backup usage digest does not match expected state.')
+            _restore_file(usage_path, backup_payloads[USAGE_FILENAME])
+            _append_history_atomic(lib, pending_receipt, dedup=True)
+            _unlink_if_exists_durable(pending_rb_path)
+        elif allow_diverged_backup_id != pending_backup_id:
+            raise ValueError(
+                f'Found an interrupted rollback marker ({PENDING_ROLLBACK_FILENAME}) for backup '
+                f'{pending_backup_id!r} whose live files diverged; pass --backup {pending_backup_id} --force to restore it.'
+            )
+
+    # 2. Recover any interrupted apply backups (manifest status == 'applying').
+    backups_dir = mig_dir / BACKUPS_DIRNAME
+    if not backups_dir.is_dir():
+        return
+    with os.scandir(backups_dir) as entries:
+        backup_entries = sorted(entries, key=lambda item: item.name)
+    for child in backup_entries:
+        if child.is_symlink() or not child.is_dir(follow_symlinks=False):
+            continue
+        manifest_path = Path(child.path) / 'manifest.json'
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            continue
+        try:
+            _, raw_manifest = _read_bounded_json_file(
+                manifest_path,
+                max_bytes=MAX_PLAN_BYTES,
+                label=f'Backup manifest {child.name}',
+            )
+        except ValueError:
+            continue
+        if not isinstance(raw_manifest, dict) or raw_manifest.get('status') != 'applying':
+            continue
+
+        manifest = _validate_backup_manifest(raw_manifest, expected_backup_id=child.name)
+        post_files = manifest.get('post_apply_files')
+        if post_files is None:
+            raise ValueError(f'Incomplete migration backup {child.name!r} is missing post_apply_files.')
+        pending_receipt = _validate_history_entry(
+            manifest.get('pending_receipt'),
+            label=f'Backup {child.name} pending_receipt',
+        )
+        if pending_receipt['action'] != 'apply' or pending_receipt['backup_id'] != child.name:
+            raise ValueError(f'Incomplete migration backup {child.name!r} pending_receipt does not match backup_id.')
+
+        pre_files = manifest['files']
+        live_usage = _file_digest_info(usage_path)
+        live_projects = _file_digest_info(projects_path)
+
+        if _digest_matches(live_usage, post_files[USAGE_FILENAME]) and _digest_matches(
+            live_projects, post_files[PROJECTS_STORE_FILENAME]
+        ):
+            _append_history_atomic(lib, pending_receipt, dedup=True)
+            manifest['status'] = 'applied'
+            manifest.pop('pending_receipt', None)
+            _atomic_json_fsync(manifest_path, manifest)
+        elif _digest_matches(live_usage, pre_files[USAGE_FILENAME]) and _digest_matches(
+            live_projects, pre_files[PROJECTS_STORE_FILENAME]
+        ):
+            manifest['status'] = 'failed_reverted'
+            manifest['post_apply_files'] = None
+            manifest.pop('pending_receipt', None)
+            _atomic_json_fsync(manifest_path, manifest)
+        elif _digest_matches(live_usage, pre_files[USAGE_FILENAME]) and _digest_matches(
+            live_projects, post_files[PROJECTS_STORE_FILENAME]
+        ):
+            _, _, backup_payloads = _load_and_verify_backup(lib, child.name)
+            _restore_file(projects_path, backup_payloads[PROJECTS_STORE_FILENAME])
+            manifest['status'] = 'failed_reverted'
+            manifest['post_apply_files'] = None
+            manifest.pop('pending_receipt', None)
+            _atomic_json_fsync(manifest_path, manifest)
+        elif allow_diverged_backup_id != child.name:
+            raise ValueError(
+                f"Found an incomplete migration backup {child.name!r} (status='applying') whose live files diverged; "
+                f'inspect .library/{MIGRATIONS_DIRNAME} or pass --backup {child.name} --force to restore it.'
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -2204,7 +2557,12 @@ def usage_migration_status(lib) -> dict[str, Any]:
             plans = sorted(
                 f'{MIGRATIONS_DIRNAME}/{entry.name}'
                 for entry in entries
-                if not entry.is_symlink() and entry.is_file(follow_symlinks=False) and entry.name.endswith('.json')
+                if (
+                    not entry.is_symlink()
+                    and entry.is_file(follow_symlinks=False)
+                    and not entry.name.startswith('.')
+                    and entry.name.lower().endswith('.json')
+                )
             )
         history = _read_history_strict(lib)
         backups_dir = mig_dir / BACKUPS_DIRNAME
@@ -2219,22 +2577,20 @@ def usage_migration_status(lib) -> dict[str, Any]:
                     backups.append({'backup_id': child.name, 'valid': False})
                     continue
                 try:
-                    _, manifest = _read_bounded_json_file(
+                    _, raw_manifest = _read_bounded_json_file(
                         manifest_path,
                         max_bytes=MAX_PLAN_BYTES,
                         label=f'Backup manifest {child.name}',
                     )
+                    manifest = _validate_backup_manifest(raw_manifest, expected_backup_id=child.name)
                 except ValueError:
                     backups.append({'backup_id': child.name, 'valid': False})
                     continue
-                if not isinstance(manifest, dict):
-                    backups.append({'backup_id': child.name, 'valid': False})
-                    continue
                 backups.append({
-                    'backup_id': manifest.get('backup_id', child.name),
-                    'migration_id': manifest.get('migration_id'),
-                    'created_at': manifest.get('created_at'),
-                    'status': manifest.get('status'),
+                    'backup_id': manifest['backup_id'],
+                    'migration_id': manifest['migration_id'],
+                    'created_at': manifest['created_at'],
+                    'status': manifest['status'],
                     'valid': True,
                 })
 
@@ -2318,7 +2674,7 @@ def propose_usage_migration(
     rel_plan = plan_path.relative_to(lib.state).as_posix()
     md_name = (
         plan_path.name[:-len('-plan.json')] + '-review.md'
-        if plan_path.name.endswith('-plan.json')
+        if plan_path.name.lower().endswith('-plan.json')
         else plan_path.stem + '-review.md'
     )
     md_path = plan_path.with_name(md_name)
@@ -2367,8 +2723,7 @@ def propose_usage_migration(
         _atomic_bytes_no_clobber(md_path, md_bytes, label='Review Markdown destination')
     except Exception:
         try:
-            plan_path.unlink()
-            _fsync_dir(plan_path.parent)
+            _unlink_if_exists_durable(plan_path)
         except OSError:
             pass
         raise
@@ -2451,11 +2806,15 @@ def apply_usage_migration(
         'confirmation_note',
     )
 
-    # Check state dir & writer.lock BEFORE opening writer(lib.state).
+    # Check state dir, writer.lock, and plan readability BEFORE opening writer(lib.state).
     plan_path = _resolve_plan_path(lib, plan, for_write=False, label='Migration plan')
+    if not lib.state.is_dir():
+        raise ValueError('Migration plan does not exist or is not a readable regular file.')
+    _read_bounded_json_file(plan_path, max_bytes=MAX_PLAN_BYTES, label='Migration plan')
 
     with writer(lib.state):
         _check_state_dir(lib)
+        _recover_pending_migrations_locked(lib)
         plan_path = _resolve_plan_path(lib, plan, for_write=False, label='Migration plan')
         raw_bytes, parsed = _read_bounded_json_file(plan_path, max_bytes=MAX_PLAN_BYTES, label='Migration plan')
         plan_sha256 = _sha256_bytes(raw_bytes)
@@ -2665,9 +3024,9 @@ def apply_usage_migration(
         # Create automatic verified pre-migration backup snapshot (no-clobber) BEFORE mutating live files.
         backup_id = uid('bak')
         backups_root = lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME
-        _mkdir_durable(backups_root, exist_ok=True)
+        _mkdir_durable(backups_root, exist_ok=True, stop_at=lib.state)
         backup_dir = backups_root / backup_id
-        _mkdir_durable(backup_dir, exist_ok=False)
+        _mkdir_durable(backup_dir, exist_ok=False, stop_at=lib.state)
 
         projects_path = lib.state / PROJECTS_STORE_FILENAME
         usage_path = lib.state / USAGE_FILENAME
@@ -2678,16 +3037,8 @@ def apply_usage_migration(
         )
 
         files_before = {
-            USAGE_FILENAME: (
-                {'existed': True, 'sha256': _sha256_bytes(usage_before_bytes), 'size': len(usage_before_bytes)}
-                if usage_before_bytes is not None
-                else {'existed': False, 'sha256': None, 'size': 0}
-            ),
-            PROJECTS_STORE_FILENAME: (
-                {'existed': True, 'sha256': _sha256_bytes(projects_before_bytes), 'size': len(projects_before_bytes)}
-                if projects_before_bytes is not None
-                else {'existed': False, 'sha256': None, 'size': 0}
-            ),
+            USAGE_FILENAME: _bytes_digest_info(usage_before_bytes),
+            PROJECTS_STORE_FILENAME: _bytes_digest_info(projects_before_bytes),
         }
         if usage_before_bytes is not None:
             _atomic_bytes_no_clobber(backup_dir / USAGE_FILENAME, usage_before_bytes, label=f'Backup {USAGE_FILENAME}')
@@ -2699,76 +3050,23 @@ def apply_usage_migration(
             )
         _atomic_bytes_no_clobber(backup_dir / 'confirmed-plan.json', raw_bytes, label='Backup confirmed-plan.json')
 
-        manifest = {
-            'schema_version': BACKUP_SCHEMA_VERSION,
-            'backup_id': backup_id,
-            'migration_id': migration_id,
-            'created_at': stamp,
-            'status': 'pre_apply',
-            'plan_relative_path': rel_plan,
-            'plan_sha256': plan_sha256,
-            'files': files_before,
-            'post_apply_files': None,
-        }
-        _atomic_json_fsync(backup_dir / 'manifest.json', manifest)
-
-        # Initialize opening work-record governance entries for newly created projects that inherit
-        # work_record_enabled=True (Course projects or enabled Series) BEFORE publishing projects.json,
-        # strictly honoring writer(lib.state) -> WorkRecordStore lock order.
+        # Pre-serialize target live payloads and stage full recovery metadata BEFORE mutating live files.
         projects_changed = bool(created_series_ids or created_project_ids)
-        projects_written = False
+        if projects_changed:
+            new_store['schema_version'] = PROJECTS_SCHEMA_VERSION
+            new_store['updated_at'] = stamp
+            projects_after_bytes: bytes | None = (
+                json.dumps(new_store, ensure_ascii=False, indent=2) + '\n'
+            ).encode('utf-8')
+            projects_after_info = _bytes_digest_info(projects_after_bytes)
+        else:
+            projects_after_bytes = None
+            projects_after_info = files_before[PROJECTS_STORE_FILENAME]
         usage_payload = ''.join(json.dumps(ev, ensure_ascii=False) + '\n' for ev in new_events).encode('utf-8')
-        try:
-            if work_record_init_projects:
-                from .work_record import Actor
-                from .work_records import work_record_store
-                wr_store = work_record_store(lib)
-                for decorated_proj in work_record_init_projects:
-                    wr_store.append(
-                        decorated_proj['id'],
-                        actor=Actor.user(),
-                        entry_type='work_record_enabled',
-                        category='record_event',
-                        producer='reading_room',
-                        summary='Enabled Project work record.',
-                        details={
-                            'enabled': True,
-                            'source': decorated_proj.get('work_record_source', 'default'),
-                        },
-                    )
-            if projects_changed:
-                new_store['schema_version'] = PROJECTS_SCHEMA_VERSION
-                new_store['updated_at'] = stamp
-                _atomic_json_fsync(projects_path, new_store)
-                projects_written = True
-            _atomic_bytes(usage_path, usage_payload)
-        except Exception:
-            # Best-effort immediate rollback of projects.json only if this apply already wrote it.
-            revert_ok = True
-            if projects_written:
-                try:
-                    if projects_before_bytes is not None:
-                        _atomic_bytes(projects_path, projects_before_bytes)
-                    elif projects_path.exists():
-                        projects_path.unlink()
-                        _fsync_dir(projects_path.parent)
-                except Exception:
-                    revert_ok = False
-            try:
-                manifest['status'] = 'failed_reverted' if revert_ok else 'failed_revert_error'
-                _atomic_json_fsync(backup_dir / 'manifest.json', manifest)
-            except Exception:
-                pass
-            raise
-
         files_after = {
-            USAGE_FILENAME: _file_digest_info(usage_path),
-            PROJECTS_STORE_FILENAME: _file_digest_info(projects_path),
+            USAGE_FILENAME: _bytes_digest_info(usage_payload),
+            PROJECTS_STORE_FILENAME: projects_after_info,
         }
-        manifest['status'] = 'applied'
-        manifest['post_apply_files'] = files_after
-        _atomic_json_fsync(backup_dir / 'manifest.json', manifest)
-
         receipt = {
             'receipt_id': uid('receipt'),
             'action': 'apply',
@@ -2796,8 +3094,70 @@ def apply_usage_migration(
             'files_before': files_before,
             'files_after': files_after,
         }
-        append_jsonl(lib.state / MIGRATIONS_DIRNAME / HISTORY_FILENAME, receipt)
-        _fsync_dir(lib.state / MIGRATIONS_DIRNAME)
+        manifest = {
+            'schema_version': BACKUP_SCHEMA_VERSION,
+            'backup_id': backup_id,
+            'migration_id': migration_id,
+            'created_at': stamp,
+            'status': 'applying',
+            'plan_relative_path': rel_plan,
+            'plan_sha256': plan_sha256,
+            'files': files_before,
+            'post_apply_files': files_after,
+            'pending_receipt': receipt,
+        }
+        _atomic_json_fsync(backup_dir / 'manifest.json', manifest)
+
+        # Initialize opening work-record governance entries for newly created projects that inherit
+        # work_record_enabled=True (Course projects or enabled Series) BEFORE publishing projects.json,
+        # strictly honoring writer(lib.state) -> WorkRecordStore lock order.
+        projects_written = False
+        try:
+            if work_record_init_projects:
+                from .work_record import Actor
+                from .work_records import work_record_store
+                wr_store = work_record_store(lib)
+                for decorated_proj in work_record_init_projects:
+                    wr_store.append(
+                        decorated_proj['id'],
+                        actor=Actor.user(),
+                        entry_type='work_record_enabled',
+                        category='record_event',
+                        producer='reading_room',
+                        summary='Enabled Project work record.',
+                        details={
+                            'enabled': True,
+                            'source': decorated_proj.get('work_record_source', 'default'),
+                        },
+                    )
+            if projects_changed:
+                assert projects_after_bytes is not None
+                _atomic_bytes(projects_path, projects_after_bytes)
+                projects_written = True
+            _atomic_bytes(usage_path, usage_payload)
+        except Exception:
+            # Best-effort immediate rollback of projects.json only if this apply already wrote it.
+            revert_ok = True
+            if projects_written:
+                try:
+                    _restore_file(projects_path, projects_before_bytes)
+                except Exception:
+                    revert_ok = False
+            try:
+                manifest['status'] = 'failed_reverted' if revert_ok else 'failed_revert_error'
+                manifest['post_apply_files'] = None
+                manifest.pop('pending_receipt', None)
+                _atomic_json_fsync(backup_dir / 'manifest.json', manifest)
+            except Exception:
+                pass
+            raise
+
+        # Both live files are now durably committed at `files_after`; finalize history & manifest.
+        # Any crash here is finalized cleanly on the next apply or rollback via `_recover_pending_migrations_locked`.
+        _append_history_atomic(lib, receipt, dedup=True)
+        manifest['status'] = 'applied'
+        manifest.pop('pending_receipt', None)
+        _atomic_json_fsync(backup_dir / 'manifest.json', manifest)
 
         return {
             'applied': True,
@@ -2824,64 +3184,109 @@ def rollback_usage_migration(
             raise ValueError('Invalid backup identifier.')
         backup_id = _clean_id(backup_id, 'backup')
 
-    # Reject symlinked .library / writer.lock BEFORE acquiring writer(lib.state).
+    # Reject symlinked .library / writer.lock and missing state/backup BEFORE acquiring writer(lib.state).
     _check_state_dir(lib)
+    if not lib.state.is_dir():
+        if backup_id is not None:
+            raise ValueError(f'Migration backup {backup_id!r} was not found.')
+        raise ValueError('No active applied migration backup is available to roll back.')
+    mig_dir = lib.state / MIGRATIONS_DIRNAME
+    if not mig_dir.is_dir():
+        if backup_id is not None:
+            raise ValueError(f'Migration backup {backup_id!r} was not found.')
+        raise ValueError('No active applied migration backup is available to roll back.')
+    if backup_id is not None:
+        rel_precheck = Path(MIGRATIONS_DIRNAME) / BACKUPS_DIRNAME / backup_id
+        precheck_dir = _check_no_symlinks_under(lib.state, rel_precheck, 'Migration backup')
+        if not precheck_dir.exists() or not precheck_dir.is_dir():
+            raise ValueError(f'Migration backup {backup_id!r} was not found.')
+    else:
+        has_history = (mig_dir / HISTORY_FILENAME).exists()
+        has_pending_rb = (mig_dir / PENDING_ROLLBACK_FILENAME).exists()
+        has_backups_dir = (mig_dir / BACKUPS_DIRNAME).is_dir()
+        if not has_history and not has_pending_rb and not has_backups_dir:
+            raise ValueError('No active applied migration backup is available to roll back.')
 
     with writer(lib.state):
         _check_state_dir(lib)
+        _recover_pending_migrations_locked(
+            lib,
+            allow_diverged_backup_id=backup_id if force else None,
+        )
         history = _read_history_strict(lib)
+        usage_path = lib.state / USAGE_FILENAME
+        projects_path = lib.state / PROJECTS_STORE_FILENAME
 
         chosen_id = backup_id
         if chosen_id is None:
-            for entry in reversed(history):
-                if entry.get('action') == 'apply' and isinstance(entry.get('backup_id'), str):
-                    chosen_id = _clean_id(entry['backup_id'], 'backup')
-                    break
-            if chosen_id is None:
-                raise ValueError('No applied migration backup is available to roll back.')
+            active_stack = _active_apply_stack(history)
+            if not active_stack:
+                if history and history[-1].get('action') == 'rollback':
+                    last_rb = history[-1]
+                    last_rb_id = last_rb['backup_id']
+                    _, last_manifest, _ = _load_and_verify_backup(lib, last_rb_id)
+                    current_state = {
+                        USAGE_FILENAME: _file_digest_info(usage_path),
+                        PROJECTS_STORE_FILENAME: _file_digest_info(projects_path),
+                    }
+                    last_files = last_manifest['files']
+                    if all(
+                        _digest_matches(current_state[name], last_files[name])
+                        for name in (USAGE_FILENAME, PROJECTS_STORE_FILENAME)
+                    ):
+                        return {
+                            'rolled_back': False,
+                            'already_rolled_back': True,
+                            'no_op': True,
+                            'backup_id': last_rb_id,
+                            'migration_id': last_manifest.get('migration_id'),
+                            'receipt': last_rb,
+                        }
+                raise ValueError('No active applied migration backup is available to roll back.')
+            chosen_id = active_stack[-1]['backup_id']
 
-        rel_backup_dir = Path(MIGRATIONS_DIRNAME) / BACKUPS_DIRNAME / chosen_id
-        backup_dir = _check_no_symlinks_under(lib.state, rel_backup_dir, 'Migration backup')
-        if not backup_dir.exists() or not backup_dir.is_dir():
-            raise ValueError(f'Migration backup {chosen_id!r} was not found.')
+        backup_dir, manifest, backup_payloads = _load_and_verify_backup(lib, chosen_id)
+        files_spec = manifest['files']
 
-        manifest_path = _check_no_symlinks_under(lib.state, rel_backup_dir / 'manifest.json', 'Backup manifest')
-        _, manifest = _read_bounded_json_file(manifest_path, max_bytes=MAX_PLAN_BYTES, label='Backup manifest')
+        current_state = {
+            USAGE_FILENAME: _file_digest_info(usage_path),
+            PROJECTS_STORE_FILENAME: _file_digest_info(projects_path),
+        }
+
+        # Read-only idempotent rollback check BEFORE flushing or mutating anything:
+        # for an explicit backup_id, require live files to match the backup AND the latest
+        # action for `chosen_id` to be a rollback with NO newer 'apply' after it in history.
+        already_matches_backup = all(
+            _digest_matches(current_state[name], files_spec[name])
+            for name in (USAGE_FILENAME, PROJECTS_STORE_FILENAME)
+        )
+        latest_idx_for_backup = next(
+            (i for i in range(len(history) - 1, -1, -1) if history[i].get('backup_id') == chosen_id),
+            None,
+        )
         if (
-            not isinstance(manifest, dict)
-            or not _is_non_bool_int(manifest.get('schema_version'))
-            or manifest.get('schema_version') != BACKUP_SCHEMA_VERSION
+            already_matches_backup
+            and latest_idx_for_backup is not None
+            and history[latest_idx_for_backup].get('action') == 'rollback'
+            and not any(entry.get('action') == 'apply' for entry in history[latest_idx_for_backup + 1:])
         ):
-            raise ValueError('Backup manifest is invalid or uses an unsupported schema version.')
-        if manifest.get('backup_id') != chosen_id:
-            raise ValueError('Backup manifest backup_id does not match the requested backup.')
-        files_spec = manifest.get('files')
-        if not isinstance(files_spec, dict):
-            raise ValueError('Backup manifest is missing file records.')
+            return {
+                'rolled_back': False,
+                'already_rolled_back': True,
+                'no_op': True,
+                'backup_id': chosen_id,
+                'migration_id': manifest.get('migration_id'),
+                'receipt': history[latest_idx_for_backup],
+            }
 
-        # Verify every backed-up file via O_NOFOLLOW before mutating anything.
-        backup_payloads: dict[str, bytes | None] = {}
-        for filename in (USAGE_FILENAME, PROJECTS_STORE_FILENAME):
-            spec = files_spec.get(filename)
-            if not isinstance(spec, dict) or not isinstance(spec.get('existed'), bool):
-                raise ValueError(f'Backup manifest entry for {filename!r} is invalid.')
-            if spec['existed']:
-                expected_hash = spec.get('sha256')
-                if not isinstance(expected_hash, str) or not _SHA256_RE.fullmatch(expected_hash):
-                    raise ValueError(f'Backup manifest digest for {filename!r} is invalid.')
-                src = _check_no_symlinks_under(lib.state, rel_backup_dir / filename, f'Backup file {filename}')
-                data = _read_regular_bytes_nofollow(src, label=f'Backup file {filename}')
-                assert data is not None
-                if _sha256_bytes(data) != expected_hash:
-                    raise ValueError(
-                        f'Backup file {filename!r} failed SHA-256 integrity verification; refusing rollback.'
-                    )
-                backup_payloads[filename] = data
-            else:
-                backup_payloads[filename] = None
-
-        usage_path = lib.state / USAGE_FILENAME
-        projects_path = lib.state / PROJECTS_STORE_FILENAME
+        # Reject incomplete backups BEFORE flushing any pending work-record governance events.
+        post_apply = manifest.get('post_apply_files')
+        if not force:
+            if manifest.get('status') != 'applied' or post_apply is None:
+                raise ValueError(
+                    f"Backup {chosen_id!r} does not record a completed post-apply snapshot (status={manifest.get('status')!r}). "
+                    'Pass --force to restore this backup anyway.'
+                )
 
         # Flush any staged work-record governance events on live projects.json before checking
         # divergence or overwriting projects.json so audit entries are never silently lost.
@@ -2891,53 +3296,19 @@ def rollback_usage_migration(
             if not force:
                 raise
             live_store = None
-        if live_store is not None:
-            _flush_all_pending_work_records_locked(lib, live_store)
-
-        current_state = {
-            USAGE_FILENAME: _file_digest_info(usage_path),
-            PROJECTS_STORE_FILENAME: _file_digest_info(projects_path),
-        }
-
-        # Idempotent rollback check: if live files already match the backup and latest action for this backup is rollback.
-        already_matches_backup = all(
-            current_state[name]['existed'] == files_spec[name]['existed']
-            and current_state[name]['sha256'] == files_spec[name].get('sha256')
-            for name in (USAGE_FILENAME, PROJECTS_STORE_FILENAME)
-        )
-        latest_for_backup = next(
-            (entry for entry in reversed(history) if entry.get('backup_id') == chosen_id),
-            None,
-        )
-        if already_matches_backup and latest_for_backup and latest_for_backup.get('action') == 'rollback':
-            return {
-                'rolled_back': False,
-                'already_rolled_back': True,
-                'no_op': True,
-                'backup_id': chosen_id,
-                'migration_id': manifest.get('migration_id'),
-                'receipt': latest_for_backup,
+        if live_store is not None and _flush_all_pending_work_records_locked(lib, live_store):
+            current_state = {
+                USAGE_FILENAME: _file_digest_info(usage_path),
+                PROJECTS_STORE_FILENAME: _file_digest_info(projects_path),
             }
 
         # Guard against silently discarding post-migration edits unless --force was requested.
-        post_apply = manifest.get('post_apply_files')
         if not force:
-            if (
-                manifest.get('status') != 'applied'
-                or not isinstance(post_apply, dict)
-                or not all(isinstance(post_apply.get(name), dict) for name in (USAGE_FILENAME, PROJECTS_STORE_FILENAME))
-            ):
-                raise ValueError(
-                    f"Backup {chosen_id!r} does not record a completed post-apply snapshot (status={manifest.get('status')!r}). "
-                    'Pass --force to restore this backup anyway.'
-                )
+            assert post_apply is not None
             diverged = [
                 name
                 for name in (USAGE_FILENAME, PROJECTS_STORE_FILENAME)
-                if (
-                    current_state[name]['existed'] != post_apply[name].get('existed')
-                    or current_state[name]['sha256'] != post_apply[name].get('sha256')
-                )
+                if not _digest_matches(current_state[name], post_apply[name])
             ]
             if diverged:
                 raise ValueError(
@@ -2945,7 +3316,7 @@ def rollback_usage_migration(
                     'Pass --force to restore the backup snapshot anyway (post-migration edits would be reverted).'
                 )
 
-        # Save live bytes in memory via O_NOFOLLOW so a partial rollback failure can recover cleanly.
+        # Save live bytes in memory via O_NOFOLLOW and stage crash-recovery marker before mutating live files.
         live_before = {
             USAGE_FILENAME: _read_regular_bytes_nofollow(usage_path, label=USAGE_FILENAME, allow_missing=True),
             PROJECTS_STORE_FILENAME: _read_regular_bytes_nofollow(
@@ -2954,31 +3325,16 @@ def rollback_usage_migration(
                 allow_missing=True,
             ),
         }
-
-        def _restore_file(target: Path, payload: bytes | None) -> None:
-            if payload is None:
-                if target.exists():
-                    target.unlink()
-                    _fsync_dir(target.parent)
-            else:
-                _atomic_bytes(target, payload)
-
-        try:
-            _restore_file(projects_path, backup_payloads[PROJECTS_STORE_FILENAME])
-            _restore_file(usage_path, backup_payloads[USAGE_FILENAME])
-        except Exception:
-            try:
-                _restore_file(projects_path, live_before[PROJECTS_STORE_FILENAME])
-                _restore_file(usage_path, live_before[USAGE_FILENAME])
-            except Exception:
-                pass
-            raise
+        live_before_files = {
+            USAGE_FILENAME: _bytes_digest_info(live_before[USAGE_FILENAME]),
+            PROJECTS_STORE_FILENAME: _bytes_digest_info(live_before[PROJECTS_STORE_FILENAME]),
+        }
+        expected_restored_files = {
+            USAGE_FILENAME: _bytes_digest_info(backup_payloads[USAGE_FILENAME]),
+            PROJECTS_STORE_FILENAME: _bytes_digest_info(backup_payloads[PROJECTS_STORE_FILENAME]),
+        }
 
         stamp = now()
-        restored_state = {
-            USAGE_FILENAME: _file_digest_info(usage_path),
-            PROJECTS_STORE_FILENAME: _file_digest_info(projects_path),
-        }
         receipt = {
             'receipt_id': uid('receipt'),
             'action': 'rollback',
@@ -2987,10 +3343,62 @@ def rollback_usage_migration(
             'plan_sha256': manifest.get('plan_sha256'),
             'rolled_back_at': stamp,
             'forced': bool(force),
-            'restored_files': restored_state,
+            'restored_files': expected_restored_files,
         }
-        append_jsonl(lib.state / MIGRATIONS_DIRNAME / HISTORY_FILENAME, receipt)
-        _fsync_dir(lib.state / MIGRATIONS_DIRNAME)
+        pending_rb_path = lib.state / MIGRATIONS_DIRNAME / PENDING_ROLLBACK_FILENAME
+        _atomic_json_fsync(
+            pending_rb_path,
+            {
+                'schema_version': BACKUP_SCHEMA_VERSION,
+                'backup_id': chosen_id,
+                'created_at': stamp,
+                'expected_restored_files': expected_restored_files,
+                'live_before_files': live_before_files,
+                'pending_receipt': receipt,
+            },
+        )
+
+        projects_restored = False
+        try:
+            _restore_file(projects_path, backup_payloads[PROJECTS_STORE_FILENAME])
+            projects_restored = True
+            _restore_file(usage_path, backup_payloads[USAGE_FILENAME])
+        except Exception:
+            revert_ok = True
+            if projects_restored:
+                try:
+                    _restore_file(projects_path, live_before[PROJECTS_STORE_FILENAME])
+                except Exception:
+                    revert_ok = False
+                # Only restore usage_path if its state actually diverged (e.g. unlink succeeded before dir fsync).
+                try:
+                    if not _digest_matches(_file_digest_info(usage_path), live_before_files[USAGE_FILENAME]):
+                        _restore_file(usage_path, live_before[USAGE_FILENAME])
+                except Exception:
+                    revert_ok = False
+            else:
+                # projects_path failed before usage_path was touched; never rewrite usage_path!
+                try:
+                    if not _digest_matches(_file_digest_info(projects_path), live_before_files[PROJECTS_STORE_FILENAME]):
+                        _restore_file(projects_path, live_before[PROJECTS_STORE_FILENAME])
+                except Exception:
+                    revert_ok = False
+            if revert_ok:
+                try:
+                    _unlink_if_exists_durable(pending_rb_path)
+                except Exception:
+                    pass
+            raise
+
+        # Both live files are now durably restored; append history atomically and remove pending marker.
+        # Any crash here is finalized cleanly on the next apply or rollback via `_recover_pending_migrations_locked`.
+        _append_history_atomic(lib, receipt, dedup=True)
+        _unlink_if_exists_durable(pending_rb_path)
+        if manifest.get('status') == 'applying':
+            manifest['status'] = 'failed_reverted'
+            manifest['post_apply_files'] = None
+            manifest.pop('pending_receipt', None)
+            _atomic_json_fsync(backup_dir / 'manifest.json', manifest)
 
         return {
             'rolled_back': True,

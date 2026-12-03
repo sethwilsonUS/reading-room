@@ -343,12 +343,10 @@ def _validate_mapping(container: Any, key: str) -> dict[str, dict[str, Any]]:
     return result
 
 
-def load_store(lib) -> dict[str, Any]:
-    """Read and validate the private projects store without creating files on disk."""
-    assert_ordinary_path(lib.state, 'Library state directory', expect_dir=True)
-    raw = read_strict_json_object(_store_path(lib), 'The private projects store')
-    if raw is None:
-        return _empty_store()
+def validate_store_data(raw: Any) -> dict[str, Any]:
+    """Validate a parsed private projects store object in memory."""
+    if not isinstance(raw, dict):
+        raise PolicyConfigurationError('The private projects store must be a JSON object.')
     if 'schema_version' in raw:
         schema_version = raw['schema_version']
         if not is_strict_int(schema_version) or schema_version != SCHEMA_VERSION:
@@ -398,6 +396,15 @@ def load_store(lib) -> dict[str, Any]:
         'projects': projects_map,
         'updated_at': raw.get('updated_at'),
     }
+
+
+def load_store(lib) -> dict[str, Any]:
+    """Read and validate the private projects store without creating files on disk."""
+    assert_ordinary_path(lib.state, 'Library state directory', expect_dir=True)
+    raw = read_strict_json_object(_store_path(lib), 'The private projects store')
+    if raw is None:
+        return _empty_store()
+    return validate_store_data(raw)
 
 
 def _save_store(lib, store: dict[str, Any]) -> None:
