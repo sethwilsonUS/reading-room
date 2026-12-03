@@ -1909,3 +1909,137 @@ def test_cli_forbid_rejects_empty_confirmed_by_note_and_unsupported_limit(tmp_pa
     assert applied['applied'] is True
     assert applied['receipt']['confirmed_by'] == 'user'
     assert applied['receipt']['confirmation_note'] == ''
+
+
+def test_post_replace_dir_fsync_failure_unassigned_replay_and_boundary_guards(tmp_path, monkeypatch):
+    from book_library import usage_migration as um
+
+    # 1. Post-os.replace _fsync_dir failure on projects.json or usage.jsonl reverts both files cleanly.
+    for fail_on_call_number, folder in ((1, 'fsync_after_projects'), (2, 'fsync_after_usage')):
+        lib = Library(tmp_path / folder)
+        _seed_events(lib, [
+            {'id': 'fs1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
+        ])
+        usage_before = (lib.state / USAGE_FILENAME).read_bytes()
+        prop = lib.propose_usage_migration(out='plan.json')
+
+        real_fsync_dir = um._fsync_dir
+        state_fsync_count = 0
+        observed_replaced_on_failure = False
+
+        def fail_once_on_state_dir(path: Path, _target=fail_on_call_number, _lib=lib, _usage_before=usage_before) -> None:
+            nonlocal state_fsync_count, observed_replaced_on_failure
+            if path == _lib.state:
+                state_fsync_count += 1
+                if state_fsync_count == _target:
+                    if _target == 1:
+                        observed_replaced_on_failure = (_lib.state / PROJECTS_STORE_FILENAME).is_file()
+                    else:
+                        observed_replaced_on_failure = (
+                            (_lib.state / PROJECTS_STORE_FILENAME).is_file()
+                            and (_lib.state / USAGE_FILENAME).read_bytes() != _usage_before
+                        )
+                    raise OSError('Simulated directory fsync failure after os.replace')
+            real_fsync_dir(path)
+
+        monkeypatch.setattr(um, '_fsync_dir', fail_once_on_state_dir)
+        with pytest.raises(OSError, match='Simulated directory fsync failure'):
+            lib.apply_usage_migration(prop['plan_path'], confirm=True)
+        monkeypatch.setattr(um, '_fsync_dir', real_fsync_dir)
+
+        assert observed_replaced_on_failure is True
+        assert state_fsync_count >= fail_on_call_number
+        assert (lib.state / USAGE_FILENAME).read_bytes() == usage_before
+        assert not (lib.state / PROJECTS_STORE_FILENAME).exists()
+        baks = list((lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME).iterdir())
+        assert len(baks) == 1
+        manifest = json.loads((baks[0] / 'manifest.json').read_text(encoding='utf-8'))
+        assert manifest['status'] == 'failed_reverted'
+
+    # 2. Re-applying an include_unassigned plan that keeps unassigned events unassigned is idempotent.
+    lib_u = Library(tmp_path / 'unassigned_replay')
+    _seed_events(lib_u, [
+        {'id': 'ur1', 'kind': 'inspected', 'evidence': 'Unlabeled event'},
+    ])
+    p_init = lib_u.propose_usage_migration(out='init.json')
+    lib_u.apply_usage_migration(p_init['plan_path'], confirm=True)
+    pre_revisit_usage = (lib_u.state / USAGE_FILENAME).read_bytes()
+
+    p_revisit = lib_u.propose_usage_migration(out='revisit.json', include_unassigned=True)
+    revisit_path = Path(p_revisit['plan_path'])
+    revisit_data = json.loads(revisit_path.read_text(encoding='utf-8'))
+    revisit_data['mappings'][0]['reason'] = 'Confirmed scratch note.'
+    revisit_path.write_text(json.dumps(revisit_data, indent=2) + '\n', encoding='utf-8')
+
+    first_revisit = lib_u.apply_usage_migration(revisit_path, confirm=True)
+    assert first_revisit['applied'] is True
+    usage_after_revisit = (lib_u.state / USAGE_FILENAME).read_bytes()
+    backups_after_first = sorted((lib_u.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME).iterdir())
+    history_count_first = len(lib_u.usage_migration_status()['history'])
+
+    assert lib_u.validate_usage_migration(revisit_path)['already_applied'] is True
+    second_revisit = lib_u.apply_usage_migration(revisit_path, confirm=True)
+    assert second_revisit['applied'] is False
+    assert second_revisit['already_applied'] is True
+    assert second_revisit['no_op'] is True
+    assert (lib_u.state / USAGE_FILENAME).read_bytes() == usage_after_revisit
+    assert sorted((lib_u.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME).iterdir()) == backups_after_first
+    assert len(lib_u.usage_migration_status()['history']) == history_count_first
+
+    # External restore of usage.jsonl to pre-revisit bytes clears already_applied so re-apply works.
+    (lib_u.state / USAGE_FILENAME).write_bytes(pre_revisit_usage)
+    assert lib_u.validate_usage_migration(revisit_path)['already_applied'] is False
+    reapplied = lib_u.apply_usage_migration(revisit_path, confirm=True)
+    assert reapplied['applied'] is True
+
+    # 3. Tampered backup manifest size (even with valid SHA-256) fails integrity check on rollback.
+    bak_id = reapplied['backup_id']
+    manifest_path = lib_u.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME / bak_id / 'manifest.json'
+    orig_manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    tampered_manifest = json.loads(json.dumps(orig_manifest))
+    tampered_manifest['files'][USAGE_FILENAME]['size'] += 1
+    manifest_path.write_text(json.dumps(tampered_manifest, indent=2) + '\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='SHA-256 integrity'):
+        lib_u.rollback_usage_migration(bak_id)
+    manifest_path.write_text(json.dumps(orig_manifest, indent=2) + '\n', encoding='utf-8')
+
+    # 4. Platform ENOTSUP on os.link / fallback rename and non-string API inputs fail cleanly.
+    enotsup = getattr(errno, 'ENOTSUP', errno.EOPNOTSUPP)
+    real_link = um.os.link
+    real_rename_nc = um._atomic_rename_no_clobber
+    monkeypatch.setattr(um.os, 'link', lambda _s, _d: (_ for _ in ()).throw(OSError(enotsup, 'Not supported')))
+    enotsup_dir = tmp_path / 'enotsup_dir'
+    enotsup_dir.mkdir()
+    monkeypatch.setattr(um, '_atomic_rename_no_clobber', lambda src, dst: os.replace(src, dst))
+    enotsup_ok = enotsup_dir / 'ok.bin'
+    um._atomic_bytes_no_clobber(enotsup_ok, b'fallback\n', label='Output')
+    assert enotsup_ok.read_bytes() == b'fallback\n'
+    monkeypatch.setattr(um, '_atomic_rename_no_clobber', lambda _s, _d: (_ for _ in ()).throw(OSError(enotsup, 'Not supported')))
+    unsup_path = enotsup_dir / 'enotsup-out.bin'
+    with pytest.raises(ValueError, match='Cannot atomically write'):
+        um._atomic_bytes_no_clobber(unsup_path, b'data\n', label='Output')
+    assert not unsup_path.exists()
+    assert not any(p.name.startswith('.enotsup-out.bin.') for p in enotsup_dir.iterdir())
+    monkeypatch.setattr(um.os, 'link', real_link)
+    monkeypatch.setattr(um, '_atomic_rename_no_clobber', real_rename_nc)
+
+    with pytest.raises(ValueError, match='Invalid backup identifier'):
+        lib_u.rollback_usage_migration(123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match='confirmed_by must be text'):
+        lib_u.apply_usage_migration(revisit_path, confirm=True, confirmed_by=0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match='confirmation_note must be text'):
+        lib_u.apply_usage_migration(revisit_path, confirm=True, confirmation_note=False)  # type: ignore[arg-type]
+
+    # 5. Unreadable backup manifest in usage_migration_status degrades that entry to valid=False.
+    real_read_bounded = um._read_bounded_json_file
+
+    def fail_manifest_oserror(path: Path, **kwargs):
+        if path == manifest_path:
+            raise PermissionError(errno.EACCES, 'Permission denied', str(path))
+        return real_read_bounded(path, **kwargs)
+
+    monkeypatch.setattr(um, '_read_bounded_json_file', fail_manifest_oserror)
+    status = lib_u.usage_migration_status()
+    monkeypatch.setattr(um, '_read_bounded_json_file', real_read_bounded)
+    by_bak = {b['backup_id']: b for b in status['backups']}
+    assert by_bak[bak_id] == {'backup_id': bak_id, 'valid': False}
