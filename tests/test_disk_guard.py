@@ -1770,9 +1770,14 @@ def test_sharded_manifest_budget_scales_with_authorized_files_and_counts_both_co
     enable_openai_semantic(lib)
     fake_openai(monkeypatch, lib.state)
 
-    sem.build_index(lib)
+    first_info = sem.build_index(lib)
+    sem_root = lib.state / 'semantic'
+    one_file_actual_manifests = (
+        (sem_root / first_info['manifest_file']).stat().st_size
+        + (sem_root / 'current.json').stat().st_size
+    )
     one_file_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
-    assert one_file_peak == (2048 + 768 * 1 + 256 * 1) * 2
+    assert one_file_peak >= one_file_actual_manifests
 
     # Add a second file into the SAME work so work count stays 1 while authorized file count rises to 2.
     work_id = lib.books()[0]['id']
@@ -1787,10 +1792,14 @@ def test_sharded_manifest_budget_scales_with_authorized_files_and_counts_both_co
         cat['works'].pop(old_w, None)
         cat_path.write_text(json.dumps(cat, indent=2))
         lib.sync(rebuild=True, semantic=False)
-    sem.build_index(lib)
+    second_info = sem.build_index(lib)
     assert len(lib.books()) == 1
+    two_file_actual_manifests = (
+        (sem_root / second_info['manifest_file']).stat().st_size
+        + (sem_root / 'current.json').stat().st_size
+    )
     two_file_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
-    assert two_file_peak == (2048 + 768 * 1 + 256 * 2) * 2
+    assert two_file_peak >= two_file_actual_manifests
     assert two_file_peak > one_file_peak
     assert p1.exists() and p2.exists()
 
@@ -1849,3 +1858,60 @@ def test_sharded_multi_file_work_rebuilds_all_work_files_while_excluding_unchang
     shrink_force_peak = disk_space_report(lib, force=True)['estimates']['semantic_peak_bytes']
     assert shrink_peak >= multi_initial_bytes
     assert shrink_peak < shrink_force_peak
+
+
+def test_sharded_same_size_corrupted_shard_budgets_replacement_under_tight_space(tmp_path, monkeypatch):
+    import os
+
+    root = tmp_path / 'books'
+    make_distinct_book(root / 'Alpha' / 'Alpha.docx', chapters=12, words_per_para=30, seed='alder')
+    make_distinct_book(root / 'Beta' / 'Beta.docx', chapters=12, words_per_para=30, seed='birch')
+    space = [50_000_000_000]
+    lib = Library(root, free_space=lambda _p: space[0])
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    openai_calls = fake_openai(monkeypatch, lib.state)
+
+    initial = sem.build_index(lib)
+    healthy_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+    sem_root = lib.state / 'semantic'
+    damaged_wid, healthy_wid = list(initial['works'])
+    damaged_entry = initial['works'][damaged_wid]
+    damaged_bytes = damaged_entry['index_bytes'] + damaged_entry['windows_bytes']
+
+    # Corrupt Alpha's SQLite shard in-place with the EXACT same byte size and preserved mtime_ns.
+    win_path = sem_root / damaged_entry['windows_file']
+    orig_st = win_path.lstat()
+    same_len_corrupt = b'SQLite format 3\x00' + b'\x00' * (orig_st.st_size - 16)
+    assert len(same_len_corrupt) == orig_st.st_size
+    win_path.write_bytes(same_len_corrupt)
+    os.utime(win_path, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+
+    damaged_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+    force_peak = disk_space_report(lib, force=True)['estimates']['semantic_peak_bytes']
+    # Damaged shard MUST budget replacement bytes while keeping healthy Beta's reuse credit.
+    assert damaged_peak > healthy_peak
+    assert damaged_peak >= damaged_bytes
+    assert damaged_peak < force_peak
+
+    # Constrained space that only fits the healthy manifest peak refuses before writing or charging.
+    calls_before = len(openai_calls)
+    before_refusal = tree_snapshot(lib.state)
+    space[0] = DEFAULT_SAFETY_MARGIN_BYTES + healthy_peak + 10_000
+    assert space[0] - DEFAULT_SAFETY_MARGIN_BYTES < damaged_peak
+    with pytest.raises(InsufficientDiskSpace, match='semantic index build'):
+        sem.build_index(lib)
+    assert tree_snapshot(lib.state) == before_refusal
+    assert len(openai_calls) == calls_before
+
+    # Tight space fitting the single-shard replacement (still below full 2-book force rebuild) succeeds.
+    space[0] = DEFAULT_SAFETY_MARGIN_BYTES + damaged_peak + 10_000
+    assert space[0] - DEFAULT_SAFETY_MARGIN_BYTES < force_peak
+    healed = sem.build_index(lib)
+    assert healed['changed'] is True
+    assert healed['rebuilt_works'] == 1
+    assert healed['reused_works'] == 1
+    assert healed['embedded_windows'] == 0
+    assert len(openai_calls) == calls_before
+    assert healed['works'][healthy_wid]['shard_id'] == initial['works'][healthy_wid]['shard_id']
+    assert healed['peak_disk_bytes'] <= damaged_peak

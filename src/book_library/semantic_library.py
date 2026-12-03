@@ -260,6 +260,36 @@ def _shard_entry_intact(
     return True
 
 
+def _generation_manifest_committed(root: Path, info: Any) -> bool:
+    """Return True iff ``info`` matches a committed generation manifest on disk.
+
+    Independent of shard payload integrity so durable OpenAI initial-build
+    completion survives later shard damage and never re-opens initial scope.
+    """
+    if not isinstance(info, dict):
+        return False
+    gen = info.get('generation')
+    if not isinstance(gen, str) or not GENERATION.fullmatch(gen):
+        return False
+    if root.is_symlink() or not _plain(root, directory=True):
+        return False
+    try:
+        manifest = _safe_path(root, f'generations/{gen}/generation.json')
+        if _plain(manifest):
+            on_disk = read_json(manifest, {})
+            if not isinstance(on_disk, dict) or on_disk.get('generation') != gen:
+                return False
+            if is_sharded_generation(info):
+                validate_sharded_manifest(info, expected_gen=gen)
+                validate_sharded_manifest(on_disk, expected_gen=gen)
+            return True
+        if not is_sharded_generation(info):
+            return all(_plain(_safe_path(root, info.get(key))) for key in ('index_file', 'windows_file'))
+        return False
+    except (ValueError, OSError, KeyError, TypeError):
+        return False
+
+
 def _generation_ready(root: Path, info: Any) -> bool:
     """Return True iff every artifact referenced by ``info`` (sharded or legacy) is intact."""
     if not isinstance(info, dict) or not info.get('generation'):
@@ -451,7 +481,7 @@ def _build_settings(lib, engine, current):
     if (engine != 'openai' or settings.get('openai_initial_complete')
             or current.get('engine') != 'openai' or not completed_initial):
         return settings
-    published = _generation_ready(_root(lib), current)
+    published = _generation_manifest_committed(_root(lib), current)
     if published:
         with writer(lib.state):
             _approved(lib, engine)
@@ -1344,8 +1374,10 @@ def estimate_update_disk(
 
     removed_works = len(set(prev_works) - target_work_ids) if sharded_current else 0
     total_target_works = reusable_works + rebuild_works
-    total_target_files = sum(len(work_auth_files.get(wid, ())) for wid in target_work_ids)
-    est_manifest_bytes = 2048 + 768 * total_target_works + 256 * total_target_files
+    # Count every authorized file binding that build_index serializes into the manifest,
+    # including bindings whose work has no non-boilerplate passages or shards.
+    total_target_files = len(authorized_files)
+    est_manifest_bytes = 4096 + 768 * total_target_works + 256 * total_target_files
     estimated_written_bytes = est_new_shards_bytes + est_manifest_bytes
     shard_build_peak = est_new_shards_bytes + est_cache_growth_bytes + max_single_shard_db_bytes * 2
     publish_peak = est_new_shards_bytes + est_cache_growth_bytes + est_manifest_bytes * 2
@@ -2007,6 +2039,13 @@ def _search_sharded(lib, root: Path, info: dict[str, Any], engine: str, config: 
             with open_sqlite(win_path.as_uri() + '?mode=ro&immutable=1', uri=True) as wdb:
                 if wdb.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                     raise ValueError('Corrupt semantic windows shard.')
+                meta_rows = dict(wdb.execute('SELECT key, value FROM metadata').fetchall())
+                if (
+                    meta_rows.get('shard_id') != entry['shard_id']
+                    or meta_rows.get('work_id') != wid
+                    or meta_rows.get('windows') != str(entry['windows'])
+                ):
+                    raise ValueError('Semantic windows shard metadata mismatch.')
                 row_count, min_ord, max_ord = wdb.execute(
                     'SELECT count(*), min(ordinal), max(ordinal) FROM windows'
                 ).fetchone()
@@ -2341,7 +2380,7 @@ def rollback_semantic_generation(lib, target_generation: str | None = None) -> d
                         and active.get('source_scope', 'whole_library') == 'whole_library'
                     )
                 )
-                and _generation_ready(root, active)
+                and _generation_manifest_committed(root, active)
             )
             if outgoing_completed_initial:
                 cfg = read_json(lib.state / 'config.json', {})

@@ -953,9 +953,13 @@ def test_many_books_bounded_open_fds_during_sharded_search(tmp_path, monkeypatch
 
     def tracked_open(database, **kwargs):
         nonlocal open_now, peak_open, total_shard_opens
+        from urllib.parse import unquote, urlparse
+
         conn = real_open_sqlite(database, **kwargs)
         db_str = str(database)
-        if shards_dir in db_str and '.sqlite3' in db_str:
+        parsed = urlparse(db_str)
+        resolved_path = unquote(parsed.path) if parsed.scheme == 'file' else db_str
+        if shards_dir in resolved_path and resolved_path.endswith('.sqlite3'):
             open_now += 1
             total_shard_opens += 1
             peak_open = max(peak_open, open_now)
@@ -1750,3 +1754,132 @@ def test_storage_reports_deferred_disk_estimate_without_losing_compaction_result
     assert compacted['semantic']['applied'] is True
     assert 'disk_estimate_deferred' in compacted['semantic']
     assert 'OSError' in compacted['semantic']['disk_estimate_deferred']
+
+
+def test_damaged_shard_still_recovers_openai_initial_complete_on_build_and_rollback(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    first = docx(root / 'First' / 'First.docx', [('Heading1', 'One'), 'First synthetic copper chronicle.'])
+    docx(root / 'Second' / 'Second.docx', [('Heading1', 'Two'), 'Second synthetic amber ledger.'])
+    lib = Library(root)
+    _enable_openai(lib)
+    calls = _install_fake_openai(monkeypatch, lib.state)
+
+    # 1. Intake build for First only (does not complete initial scope).
+    lib.intake(first.parent)
+    for _ in range(30):
+        if not intake.run_next(lib):
+            break
+    gen_intake = sem._current(lib)
+    assert not read_json(lib.state / 'config.json')['semantic'].get('openai_initial_complete')
+
+    # 2. Whole-library initial build completes, then simulate lost flag AND damaged shard payload.
+    lib.sync(semantic=False)
+    gen_whole = sem.build_index(lib)
+    assert gen_whole['budget_scope'] == 'initial' and gen_whole['initial_build_completed'] is True
+    sem_root = sem._root(lib)
+    damaged_wid = next(iter(gen_whole['works']))
+    win_path = sem_root / gen_whole['works'][damaged_wid]['windows_file']
+    orig_win = win_path.read_bytes()
+    orig_st = win_path.lstat()
+
+    cfg = read_json(lib.state / 'config.json')
+    cfg['semantic'].pop('openai_initial_complete', None)
+    atomic_json(lib.state / 'config.json', cfg)
+    win_path.write_bytes(b'SQLite format 3\x00' + b'\x00' * (len(orig_win) - 16))
+    os.utime(win_path, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+
+    # Rollback MUST still restore openai_initial_complete from the committed manifest despite shard damage.
+    rolled = sem.rollback_semantic_generation(lib, target_generation=gen_intake['generation'])
+    assert rolled['generation'] == gen_intake['generation']
+    assert read_json(lib.state / 'config.json')['semantic'].get('openai_initial_complete') is True
+
+    # 3. Also verify _build_settings during build_index recovers openai_initial_complete despite shard damage!
+    atomic_json(sem_root / 'current.json', gen_whole)
+    cfg = read_json(lib.state / 'config.json')
+    cfg['semantic'].pop('openai_initial_complete', None)
+    atomic_json(lib.state / 'config.json', cfg)
+    calls.clear()
+    healed = sem.build_index(lib)
+    assert healed['changed'] is True
+    assert healed['budget_scope'] == 'monthly'
+    assert read_json(lib.state / 'config.json')['semantic'].get('openai_initial_complete') is True
+    assert healed['embedded_windows'] == 0 and calls == []
+
+
+def test_estimate_update_disk_counts_empty_work_authorized_files(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    p_normal = docx(root / 'Normal' / 'Normal.docx', [('Heading1', 'One'), 'Substantive botanical field notes.'])
+    p_empty = docx(root / 'Blank' / 'Blank.docx', [])
+    lib = seed(root, [
+        {'title': 'Normal Volume', 'paths': [p_normal]},
+        {'title': 'Blank Volume', 'paths': [p_empty]},
+    ])
+    _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    cat = lib._catalog()
+    normal_fid = next(fid for fid, rec in cat['files'].items() if rec['path'].endswith('Normal.docx'))
+    empty_fid = next(fid for fid, rec in cat['files'].items() if rec['path'].endswith('Blank.docx'))
+    assert cat['files'][empty_fid]['state'] == 'ready' and cat['files'][empty_fid]['available']
+
+    # Before building, compare whole-library vs normal-only authorization (identical shards,
+    # differing only in the extra empty-work authorized_files binding).
+    est_all = sem.estimate_update_disk(lib)
+    est_normal_only = sem.estimate_update_disk(
+        lib,
+        allowed_file_ids=[normal_fid],
+        source_bindings={normal_fid: {'sha256': cat['files'][normal_fid]['sha256']}},
+    )
+    assert est_all['rebuild_works'] == est_normal_only['rebuild_works'] == 1
+    assert est_all['estimated_written_bytes'] > est_normal_only['estimated_written_bytes']
+
+    # Also verify after building (with a non-semantic notes edit so an update is planned)
+    # that removing the empty file reduces the planned manifest estimate.
+    sem.build_index(lib)
+    annotate(lib, lib.books()[0]['id'], 'Manifest update check.', field='notes')
+    lib.sync(semantic=False)
+    est_with_empty = sem.estimate_update_disk(lib)
+    p_empty.unlink()
+    lib.sync(semantic=False)
+    est_without_empty = sem.estimate_update_disk(lib)
+    assert est_with_empty['reusable_works'] == est_without_empty['reusable_works'] == 1
+    assert est_with_empty['estimated_written_bytes'] > est_without_empty['estimated_written_bytes']
+
+
+def test_search_rejects_mismatched_shard_id_and_work_id_metadata_before_charging(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    lib, paths = _seed_five_books(root)
+    calls = _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    gen1 = sem.build_index(lib)
+    sem_root = sem._root(lib)
+    wid = next(iter(gen1['works']))
+    win_path = sem_root / gen1['works'][wid]['windows_file']
+    saved = win_path.read_bytes()
+
+    for bad_key, bad_value in (('shard_id', 'semshard_deadbeefdeadbeef0000'), ('work_id', 'work_wrong_identity')):
+        with open_sqlite(win_path) as sdb:
+            sdb.execute('UPDATE metadata SET value=? WHERE key=?', (bad_value, bad_key))
+            sdb.commit()
+        cur = json.loads((sem_root / 'current.json').read_text())
+        cur['works'][wid]['windows_bytes'] = win_path.stat().st_size
+        atomic_json(sem_root / 'current.json', cur)
+        calls.clear()
+        try:
+            with pytest.raises(ValueError, match='does not match'):
+                sem.search(lib, f'uncached query hitting bad {bad_key}')
+            assert calls == []
+        finally:
+            win_path.write_bytes(saved)
+            atomic_json(sem_root / 'current.json', gen1)
+
+    # Empty generation preserves early no-charge return.
+    for p in paths.values():
+        p.unlink()
+    lib.sync(semantic=False)
+    empty_gen = sem.build_index(lib)
+    assert empty_gen['windows'] == 0
+    calls.clear()
+    assert sem.search(lib, 'uncached query on empty generation') == []
+    assert calls == []

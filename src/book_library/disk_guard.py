@@ -1392,7 +1392,7 @@ def _estimate_artifacts_with_context(
     if has_published_semantic and engine_matches:
         base_snapshot = current_snapshot_bytes if current_snapshot_bytes > 0 else math.ceil(current_index_bytes * 0.3)
         published_cache = _published_semantic_cache_bytes(lib.state / 'semantic', sem_current) or current_index_bytes
-        single_manifest_bytes = 2048 + 768 * len(target_works) + 256 * len(target_fids)
+        single_manifest_bytes = 4096 + 768 * len(target_works) + 256 * len(target_fids)
         # Publication writes generation.json and replaces current.json alongside it.
         manifest_bytes = (single_manifest_bytes * 2) if is_sharded_sem else 0
 
@@ -1469,7 +1469,14 @@ def _estimate_artifacts_with_context(
 
             if incremental_sharded:
                 # Determine shard reuse per work: a work reuses its existing shard in place
-                # only when its entire authorized file set and embedding inputs are unchanged.
+                # only when its entire authorized file set, embedding inputs, and on-disk shard
+                # artifacts pass the same integrity/eligibility checks that build_index enforces.
+                from .semantic_library import _can_reuse_semantic_shard, _expected_dimensions
+                from .semantic_retention import _operations
+
+                sem_root = lib.state / 'semantic'
+                active_ops, _ = _operations(sem_root)
+                expected_dims = _expected_dimensions(sem_current)
                 sem_works = sem_current.get('works', {}) if isinstance(sem_current.get('works'), dict) else {}
                 stale_works = {
                     catalog_files[fid].get('work_id')
@@ -1496,7 +1503,9 @@ def _estimate_artifacts_with_context(
                             if isinstance(catalog_files.get(fid), dict) and catalog_files[fid].get('work_id') == wid
                         }
                     target_w_auth = {fid: {'sha256': ready_files[fid].get('sha256')} for fid in w_fids}
-                    if target_w_auth == pub_w_auth:
+                    if target_w_auth == pub_w_auth and _can_reuse_semantic_shard(
+                        sem_root, wid, w_entry, active_ops, expected_dims=expected_dims
+                    ):
                         reusable_works.add(wid)
 
                 rebuilt_covered_fids = {
