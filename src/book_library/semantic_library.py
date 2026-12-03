@@ -31,6 +31,7 @@ from .semantic_retention import (
     GENERATION_FORMAT,
     SHARD,
     SHARD_SCHEMA_VERSION,
+    SNAPSHOT,
     _generation_info,
     _operation_path,
     _operations,
@@ -196,6 +197,27 @@ def _validate_semantic_root_path(lib, *, must_exist: bool = False) -> Path:
     return root
 
 
+def _file_sha256(path: Path) -> str:
+    """Return lowercase 64-hex SHA-256 of ``path`` streamed in 64 KiB chunks."""
+    hasher = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(65536), b''):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _require_valid_operations(root: Path) -> dict[tuple[str, str], dict[str, Any]]:
+    """Inspect ``semantic/operations`` and fail closed on symlinks or unreadable/malformed journals."""
+    if not root.exists() and not root.is_symlink():
+        return {}
+    if not _plain(root, directory=True):
+        raise ValueError('Semantic state requires an ordinary directory.')
+    active_ops, skipped_ops = _operations(root)
+    if skipped_ops:
+        raise ValueError('Semantic operation journals contain unreadable or invalid entries.')
+    return active_ops
+
+
 def _estimate_sharded_manifest_bytes(
     work_count: int,
     sharded_fids,
@@ -210,7 +232,7 @@ def _estimate_sharded_manifest_bytes(
     """
     sharded_bytes = sum(512 + 6 * len(str(fid)) for fid in sharded_fids)
     empty_bytes = sum(256 + 2 * len(str(fid)) for fid in empty_fids)
-    return 4096 + 768 * int(work_count) + sharded_bytes + empty_bytes
+    return 4096 + 896 * int(work_count) + sharded_bytes + empty_bytes
 
 
 def _indicates_openai_initial_complete(record: Any) -> bool:
@@ -263,6 +285,9 @@ def _verify_shard_entry(
     expected_count = entry.get('windows')
     if type(expected_count) is not int or expected_count <= 0:
         raise ValueError(f'{label} window count is invalid: {shard_id}')
+    expected_sha = entry.get('index_sha256')
+    if not isinstance(expected_sha, str) or not SNAPSHOT.fullmatch(expected_sha):
+        raise ValueError(f'{label} index checksum metadata is invalid: {shard_id}')
     try:
         with win_path.open('rb') as stream:
             if stream.read(16) != b'SQLite format 3\x00':
@@ -275,6 +300,7 @@ def _verify_shard_entry(
                 meta.get('shard_id') != shard_id
                 or meta.get('work_id') != wid
                 or meta.get('windows') != str(expected_count)
+                or meta.get('index_sha256') != expected_sha
             ):
                 raise ValueError(f'{label} metadata mismatch: {shard_id}')
             row_count, min_ord, max_ord = sdb.execute(
@@ -282,6 +308,8 @@ def _verify_shard_entry(
             ).fetchone()
             if row_count != expected_count or min_ord != 0 or max_ord != expected_count - 1:
                 raise ValueError(f'{label} windows mapping incomplete: {shard_id}')
+        if _file_sha256(idx_path) != expected_sha:
+            raise ValueError(f'{label} index checksum mismatch: {shard_id}')
         from usearch.index import Index
 
         idx_meta = Index.metadata(str(idx_path))
@@ -784,8 +812,8 @@ def _plan_sharded_snapshot(
         if wid:
             work_auth_files.setdefault(wid, {})[fid] = binding
 
+    active_ops = _require_valid_operations(root)
     prev_reusable_works: dict[str, dict[str, Any]] = {}
-    active_ops: dict[tuple[str, str], dict[str, Any]] = {}
     if (
         not force
         and is_sharded_generation(previous)
@@ -794,8 +822,6 @@ def _plan_sharded_snapshot(
     ):
         try:
             validate_sharded_manifest(previous)
-            if root.exists() and _plain(root, directory=True):
-                active_ops, _ = _operations(root)
             prev_reusable_works = previous.get('works', {})
         except (ValueError, OSError):
             prev_reusable_works = {}
@@ -1266,12 +1292,7 @@ def estimate_update_disk(
         current_ready = current.get('engine') == selected_engine and _generation_ready(root, current)
         sharded_current = current_ready and is_sharded_generation(current)
         prev_works: dict[str, dict[str, Any]] = current.get('works', {}) if sharded_current else {}
-        active_ops: dict[tuple[str, str], dict[str, Any]] = {}
-        if sharded_current and root.exists() and _plain(root, directory=True):
-            try:
-                active_ops, _ = _operations(root)
-            except (ValueError, OSError):
-                active_ops = {}
+        active_ops = _require_valid_operations(root)
 
     if allowed_file_ids is not None or source_bindings is not None:
         allowed_file_ids, source_bindings = _merge_intake_scope(
@@ -1600,35 +1621,6 @@ def _build_semantic_shard(
     windows = plan['windows']
     wid = plan['work_id']
 
-    db = open_sqlite(pending_db)
-    try:
-        db.executescript(SHARD_WINDOW_SCHEMA)
-        db.executemany(
-            'INSERT INTO windows VALUES(?,?,?,?,?,?,?,?,?)',
-            [
-                (row[0], row[1], row[2], row[3], row[4], row[5], json.dumps(row[7]), row[8], row[9])
-                for row in windows
-            ],
-        )
-        db.executemany(
-            'INSERT INTO metadata VALUES(?,?)',
-            [
-                ('shard_id', shard_id),
-                ('work_id', wid),
-                ('work_signature', plan['work_signature']),
-                ('config_hash', config_hash),
-                ('windows', str(len(windows))),
-                ('dimensions', str(dims)),
-            ],
-        )
-        db.commit()
-        db.execute('PRAGMA optimize')
-        db.execute('VACUUM')
-    finally:
-        db.close()
-    os.replace(pending_db, final_db)
-    win_st = final_db.lstat()
-
     from usearch.index import Index
     index = Index(ndim=dims, metric='cos', dtype='f32', connectivity=16, expansion_add=128, expansion_search=128)
     try:
@@ -1652,11 +1644,43 @@ def _build_semantic_shard(
         index.reset()
     os.replace(pending_idx, final_idx)
     idx_st = final_idx.lstat()
+    index_sha256 = _file_sha256(final_idx)
+
+    db = open_sqlite(pending_db)
+    try:
+        db.executescript(SHARD_WINDOW_SCHEMA)
+        db.executemany(
+            'INSERT INTO windows VALUES(?,?,?,?,?,?,?,?,?)',
+            [
+                (row[0], row[1], row[2], row[3], row[4], row[5], json.dumps(row[7]), row[8], row[9])
+                for row in windows
+            ],
+        )
+        db.executemany(
+            'INSERT INTO metadata VALUES(?,?)',
+            [
+                ('shard_id', shard_id),
+                ('work_id', wid),
+                ('work_signature', plan['work_signature']),
+                ('config_hash', config_hash),
+                ('windows', str(len(windows))),
+                ('dimensions', str(dims)),
+                ('index_sha256', index_sha256),
+            ],
+        )
+        db.commit()
+        db.execute('PRAGMA optimize')
+        db.execute('VACUUM')
+    finally:
+        db.close()
+    os.replace(pending_db, final_db)
+    win_st = final_db.lstat()
 
     entry = {
         'shard_id': shard_id,
         'index_file': f'shards/{shard_id}.usearch',
         'windows_file': f'shards/{shard_id}.sqlite3',
+        'index_sha256': index_sha256,
         'work_signature': plan['work_signature'],
         'exact_shard_id': plan.get('exact_shard_id'),
         'exact_work_signature': plan.get('exact_work_signature'),
@@ -1700,6 +1724,7 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
         pointer = root / 'current.json'
         if (pointer.exists() or pointer.is_symlink()) and not _plain(pointer):
             raise ValueError('Semantic current pointer must be an ordinary file.')
+        _require_valid_operations(root)
         for attempt in range(2):
             current = _current(lib)
             allowed_file_ids, source_bindings = _merge_intake_scope(
@@ -2077,7 +2102,7 @@ def _search_sharded(lib, root: Path, info: dict[str, Any], engine: str, config: 
 
     from usearch.index import Index
 
-    # Validate EVERY shard file and USearch header BEFORE spending any query embedding call.
+    # Validate EVERY shard file, checksum, SQLite windows map, and USearch header BEFORE spending any query embedding call.
     shard_specs: list[tuple[str, Path, Path, int]] = []
     for wid in work_order:
         entry = works[wid]
@@ -2089,36 +2114,15 @@ def _search_sharded(lib, root: Path, info: dict[str, Any], engine: str, config: 
         if not _plain(idx_path) or not _plain(win_path):
             raise ValueError('The semantic index is unavailable; rebuild it. Exact search remains available.')
         try:
-            idx_st = idx_path.lstat()
-            win_st = win_path.lstat()
-            if 'index_bytes' in entry and idx_st.st_size != entry['index_bytes']:
-                raise ValueError('Semantic shard index size mismatch.')
-            if 'windows_bytes' in entry and win_st.st_size != entry['windows_bytes']:
-                raise ValueError('Semantic shard windows size mismatch.')
-            with win_path.open('rb') as stream:
-                if stream.read(16) != b'SQLite format 3\x00':
-                    raise ValueError('Corrupt semantic windows shard.')
-            with open_sqlite(win_path.as_uri() + '?mode=ro&immutable=1', uri=True) as wdb:
-                if wdb.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
-                    raise ValueError('Corrupt semantic windows shard.')
-                meta_rows = dict(wdb.execute('SELECT key, value FROM metadata').fetchall())
-                if (
-                    meta_rows.get('shard_id') != entry['shard_id']
-                    or meta_rows.get('work_id') != wid
-                    or meta_rows.get('windows') != str(entry['windows'])
-                ):
-                    raise ValueError('Semantic windows shard metadata mismatch.')
-                row_count, min_ord, max_ord = wdb.execute(
-                    'SELECT count(*), min(ordinal), max(ordinal) FROM windows'
-                ).fetchone()
-                expected_count = int(entry['windows'])
-                if row_count != expected_count or min_ord != 0 or max_ord != expected_count - 1:
-                    raise ValueError('Semantic windows shard mapping is incomplete.')
-            meta = Index.metadata(str(idx_path))
-        except (ValueError, OSError, RuntimeError, sqlite3.Error):
+            _verify_shard_entry(
+                root,
+                wid,
+                entry,
+                expected_dims=expected_dimensions,
+                label='Semantic shard',
+            )
+        except ValueError:
             raise ValueError('The semantic index does not match its published generation; rebuild it.') from None
-        if meta.get('dimensions') != expected_dimensions or meta.get('count_present') != entry['windows']:
-            raise ValueError('The semantic index does not match its published generation; rebuild it.')
         shard_specs.append((wid, idx_path, win_path, int(entry['windows'])))
 
     q_vec = _query_vector(lib, root, engine, config, expected_dimensions, query)

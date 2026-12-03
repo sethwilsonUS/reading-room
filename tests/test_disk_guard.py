@@ -1737,6 +1737,7 @@ def test_sharded_fallback_sizing_order_independent(tmp_path):
                     'shard_id': shard_id,
                     'index_file': f'shards/{shard_id}.usearch',
                     'windows_file': f'shards/{shard_id}.sqlite3',
+                    'index_sha256': '1' * 64,
                     'windows': 1,
                     'index_bytes': idx_size,
                     'windows_bytes': win_size,
@@ -2011,6 +2012,7 @@ def test_sharded_manifest_budget_covers_long_file_ids_and_empty_vs_sharded_works
                 'shard_id': 'semshard_' + '2' * 20,
                 'index_file': 'shards/semshard_' + '2' * 20 + '.usearch',
                 'windows_file': 'shards/semshard_' + '2' * 20 + '.sqlite3',
+                'index_sha256': 'd' * 64,
                 'windows': 4,
                 'index_bytes': 123456,
                 'windows_bytes': 12345,
@@ -2023,3 +2025,91 @@ def test_sharded_manifest_budget_covers_long_file_ids_and_empty_vs_sharded_works
     }
     actual_bytes = len((json.dumps(sample_manifest, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
     assert est_long >= actual_bytes
+
+
+def test_disk_guard_and_build_refuse_symlinked_and_malformed_journals_across_first_forced_and_incremental_builds(tmp_path, monkeypatch):
+    # 1. First-time semantic build (no published generation yet): both symlinked operations/
+    # and a malformed journal file inside ordinary operations/ block semantic builds without paid calls.
+    first_root = tmp_path / 'first'
+    make_book(first_root / 'Alpha' / 'Alpha.docx', chapters=2, repeats=2)
+    first_lib = Library(first_root, free_space=lambda _p: 50_000_000_000)
+    first_lib.sync(semantic=False)
+    enable_openai_semantic(first_lib)
+    first_calls = fake_openai(monkeypatch, first_lib.state)
+
+    sem_root = first_lib.state / 'semantic'
+    ops_dir = sem_root / 'operations'
+    outside = tmp_path / 'outside-first-ops'
+    outside.mkdir()
+    sem_root.mkdir(parents=True)
+    ops_dir.symlink_to(outside)
+    try:
+        rep = disk_space_report(first_lib)
+        assert rep['estimates']['exact_peak_bytes'] > 0
+        assert rep['estimates']['exact_fits'] is True
+        assert rep['estimates']['semantic_peak_bytes'] is None
+        assert rep['estimates']['semantic_error']
+        assert check_build_space(first_lib, 'exact')['fits'] is True
+        with pytest.raises(ValueError, match='operation journals'):
+            check_build_space(first_lib, 'semantic')
+        with pytest.raises(ValueError, match='operation journals'):
+            check_build_space(first_lib, 'combined')
+        with pytest.raises(ValueError, match='operation journals'):
+            sem.build_index(first_lib)
+        assert first_calls == []
+    finally:
+        ops_dir.unlink()
+
+    ops_dir.mkdir(parents=True)
+    bad_journal = ops_dir / 'shard-corrupt.json'
+    bad_journal.write_text('{broken-json')
+    try:
+        rep_bad = disk_space_report(first_lib)
+        assert rep_bad['estimates']['exact_peak_bytes'] > 0
+        assert rep_bad['estimates']['semantic_peak_bytes'] is None
+        assert rep_bad['estimates']['semantic_error']
+        assert check_build_space(first_lib, 'exact')['fits'] is True
+        with pytest.raises(ValueError, match='unreadable or invalid'):
+            check_build_space(first_lib, 'semantic')
+        with pytest.raises(ValueError, match='unreadable or invalid'):
+            sem.build_index(first_lib)
+        assert first_calls == []
+    finally:
+        bad_journal.unlink()
+
+    # 2. Published library: forced (force=True) and incremental builds both fail closed on
+    # malformed journals AND symlinked operations/ without spending paid calls.
+    sem.build_index(first_lib)
+    calls_after_build = len(first_calls)
+    make_book(first_root / 'Beta' / 'Beta.docx', chapters=1, repeats=1)
+    first_lib.sync(semantic=False)
+
+    bad_journal.write_text('{malformed')
+    try:
+        for is_force in (False, True):
+            rep_pub = disk_space_report(first_lib, force=is_force)
+            assert rep_pub['estimates']['exact_peak_bytes'] > 0
+            assert rep_pub['estimates']['semantic_peak_bytes'] is None
+            assert rep_pub['estimates']['semantic_error']
+            with pytest.raises(ValueError, match='unreadable or invalid'):
+                check_build_space(first_lib, 'semantic', force=is_force)
+            with pytest.raises(ValueError, match='unreadable or invalid'):
+                sem.build_index(first_lib, force=is_force)
+        assert check_build_space(first_lib, 'exact')['fits'] is True
+        assert len(first_calls) == calls_after_build
+    finally:
+        bad_journal.unlink()
+
+    shutil.rmtree(ops_dir)
+    ops_dir.symlink_to(outside)
+    try:
+        rep_force = disk_space_report(first_lib, force=True)
+        assert rep_force['estimates']['exact_peak_bytes'] > 0
+        assert rep_force['estimates']['semantic_peak_bytes'] is None
+        with pytest.raises(ValueError, match='operation journals'):
+            check_build_space(first_lib, 'semantic', force=True)
+        with pytest.raises(ValueError, match='operation journals'):
+            sem.build_index(first_lib, force=True)
+        assert len(first_calls) == calls_after_build
+    finally:
+        ops_dir.unlink()

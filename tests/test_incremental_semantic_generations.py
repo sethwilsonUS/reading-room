@@ -829,6 +829,7 @@ def test_sharded_manifest_strict_boundary_validation():
         'shard_id': 'semshard_' + 'a' * 20,
         'index_file': 'shards/semshard_' + 'a' * 20 + '.usearch',
         'windows_file': 'shards/semshard_' + 'a' * 20 + '.sqlite3',
+        'index_sha256': 'd' * 64,
         'work_signature': 'b' * 64,
         'windows': 3,
         'unique_text_hashes': 3,
@@ -858,6 +859,9 @@ def test_sharded_manifest_strict_boundary_validation():
         {**valid, 'works': {'work_1': {**base_shard, 'windows': 0}}},
         {**valid, 'works': {'work_1': {**base_shard, 'index_file': '../escape.usearch'}}},
         {**valid, 'works': {'work_1': {**base_shard, 'windows_file': 'snapshots/bad.sqlite3'}}},
+        {**valid, 'works': {'work_1': {k: v for k, v in base_shard.items() if k != 'index_sha256'}}},
+        {**valid, 'works': {'work_1': {**base_shard, 'index_sha256': 'D' * 64}}},
+        {**valid, 'works': {'work_1': {**base_shard, 'index_sha256': 'not-a-sha256'}}},
         {**valid, 'works': {'work_1': {**base_shard, 'files': ['not-a-dict']}}},
         {**valid, 'works': {'work_1': {**base_shard, 'files': {'f1': {'sha256': 123}}}}},
         {**valid, 'windows': 6, 'work_order': ['work_1', 'work_2'], 'works': {'work_1': base_shard, 'work_2': base_shard}},  # duplicate shard_id
@@ -1964,3 +1968,80 @@ def test_backup_restored_mtime_changed_shard_passes_both_rollback_and_readiness(
     assert reused_build['reused_works'] == 5
     assert reused_build['rebuilt_works'] == 0
     assert calls == []
+
+
+def test_swapped_same_size_usearch_shard_rejected_across_search_readiness_reuse_and_rollback(tmp_path, monkeypatch):
+    from book_library.disk_guard import disk_space_report
+
+    root = tmp_path / 'books'
+    p_alpha = docx(
+        root / 'Alpha' / 'Alpha.docx',
+        [('Heading1', 'Glass'), 'Borosilicate furnace glasswork cools inside annealed kiln chambers.'],
+    )
+    p_beta = docx(
+        root / 'Beta' / 'Beta.docx',
+        [('Heading1', 'Harbor'), 'Granite breakwater stones shelter coastal lighthouses during winter tides.'],
+    )
+    lib = seed(root, [
+        {'title': 'Alpha Treatise', 'paths': [p_alpha]},
+        {'title': 'Beta Treatise', 'paths': [p_beta]},
+    ])
+    calls = _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    gen1 = sem.build_index(lib)
+    sem_root = sem._root(lib)
+    alpha_wid, beta_wid = sorted(gen1['works'])
+    alpha_entry = gen1['works'][alpha_wid]
+    beta_entry = gen1['works'][beta_wid]
+    alpha_idx = sem_root / alpha_entry['index_file']
+    beta_idx = sem_root / beta_entry['index_file']
+    alpha_bytes = alpha_idx.read_bytes()
+    beta_bytes = beta_idx.read_bytes()
+
+    # Identical 1-window shards produce identical .usearch byte length, dims, and count_present,
+    # but distinct SHA-256 content hashes.
+    assert len(alpha_bytes) == len(beta_bytes)
+    assert alpha_entry['index_sha256'] != beta_entry['index_sha256']
+    assert alpha_entry['index_sha256'] == hashlib.sha256(alpha_bytes).hexdigest()
+
+    healthy_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+
+    # Swap Beta's valid .usearch file into Alpha's path (keeping exact size & mtime_ns!).
+    orig_st = alpha_idx.lstat()
+    alpha_idx.write_bytes(beta_bytes)
+    os.utime(alpha_idx, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+
+    # 1. Search rejects swapped .usearch BEFORE spending a paid query call!
+    calls.clear()
+    with pytest.raises(ValueError, match='does not match'):
+        sem.search(lib, 'brand new uncached query against swapped shard')
+    assert calls == []
+
+    # 2. Readiness rejects swapped .usearch and disk_guard budgets Alpha's replacement (not reusing Alpha).
+    assert sem._generation_ready(sem_root, gen1) is False
+    swapped_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+    assert swapped_peak > healthy_peak
+
+    # 3. build_index refuses to reuse Alpha's swapped shard and self-heals ONLY Alpha from cache (0 API calls).
+    healed = sem.build_index(lib)
+    assert healed['changed'] is True
+    assert healed['rebuilt_works'] == 1
+    assert healed['reused_works'] == 1
+    assert healed['embedded_windows'] == 0
+    assert calls == []
+    assert healed['works'][beta_wid]['shard_id'] == beta_entry['shard_id']
+    assert healed['works'][alpha_wid]['shard_id'] != alpha_entry['shard_id']
+
+    # 4. Rollback to gen1 (which still references the swapped alpha_idx) rejects on index checksum mismatch!
+    with pytest.raises(ValueError, match='index checksum mismatch'):
+        sem.rollback_semantic_generation(lib, target_generation=gen1['generation'])
+
+    # 5. Restoring Alpha's original bytes with a shifted mtime_ns passes rollback, readiness, search, and reuse!
+    alpha_idx.write_bytes(alpha_bytes)
+    os.utime(alpha_idx, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns + 5_000_000_000))
+    rolled = sem.rollback_semantic_generation(lib, target_generation=gen1['generation'])
+    assert rolled['generation'] == gen1['generation']
+    assert sem._generation_ready(sem_root, rolled) is True
+    assert sem.search(lib, 'borosilicate furnace glasswork', limit=2)
+    assert sem.build_index(lib)['changed'] is False

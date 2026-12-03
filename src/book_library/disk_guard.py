@@ -1385,10 +1385,27 @@ def _estimate_artifacts_with_context(
     )
 
     from .semantic_library import _estimate_sharded_manifest_bytes, is_sharded_generation
+    from .semantic_retention import _operations
 
     is_sharded_sem = is_sharded_generation(sem_current)
     incremental_sharded = bool(is_sharded_sem and not force)
+    sem_root = lib.state / 'semantic'
+    active_ops: dict | None = {}
     semantic_journal_error: str | None = None
+    if sem_root.exists() or sem_root.is_symlink():
+        if not _plain_dir(sem_root):
+            active_ops = None
+            semantic_journal_error = 'Semantic state directory could not be verified.'
+        else:
+            try:
+                active_ops, skipped_ops = _operations(sem_root)
+            except (ValueError, OSError) as exc:
+                active_ops = None
+                semantic_journal_error = f'Semantic operation journals could not be verified ({type(exc).__name__}).'
+            else:
+                if skipped_ops:
+                    active_ops = None
+                    semantic_journal_error = 'Semantic operation journals contain unreadable or invalid entries.'
 
     if has_published_semantic and engine_matches:
         base_snapshot = current_snapshot_bytes if current_snapshot_bytes > 0 else math.ceil(current_index_bytes * 0.3)
@@ -1497,14 +1514,7 @@ def _estimate_artifacts_with_context(
                 # only when its entire authorized file set, embedding inputs, and on-disk shard
                 # artifacts pass the same integrity/eligibility checks that build_index enforces.
                 from .semantic_library import _can_reuse_semantic_shard, _expected_dimensions
-                from .semantic_retention import _operations
 
-                sem_root = lib.state / 'semantic'
-                try:
-                    active_ops, _ = _operations(sem_root)
-                except (ValueError, OSError) as exc:
-                    active_ops = None
-                    semantic_journal_error = f'Semantic operation journals could not be verified ({type(exc).__name__}).'
                 expected_dims = _expected_dimensions(sem_current)
                 sem_works = sem_current.get('works', {}) if isinstance(sem_current.get('works'), dict) else {}
                 stale_works = {

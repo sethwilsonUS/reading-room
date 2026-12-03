@@ -250,6 +250,9 @@ def validate_sharded_manifest(info: Any, expected_gen: str | None = None) -> dic
         work_sig = entry.get('work_signature')
         if not isinstance(work_sig, str) or not SNAPSHOT.fullmatch(work_sig):
             raise ValueError('Invalid work signature in semantic generation manifest.')
+        idx_sha = entry.get('index_sha256')
+        if not isinstance(idx_sha, str) or not SNAPSHOT.fullmatch(idx_sha):
+            raise ValueError('Invalid shard index_sha256 in semantic generation manifest.')
         w_count = entry.get('windows')
         if not _is_strict_int(w_count) or w_count <= 0:
             raise ValueError('Invalid work window count in semantic generation manifest.')
