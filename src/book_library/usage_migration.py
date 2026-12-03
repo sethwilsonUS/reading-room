@@ -1792,6 +1792,10 @@ def _validate_backup_manifest(manifest: Any, *, expected_backup_id: str) -> dict
             raise ValueError('Backup manifest post_apply_files must be an object or null.')
         for filename in (USAGE_FILENAME, PROJECTS_STORE_FILENAME):
             _validate_file_digest_spec(post_apply.get(filename), label=f'Backup manifest post_apply entry for {filename!r}')
+    if 'prior_active_backup_id' in manifest and manifest['prior_active_backup_id'] is not None:
+        prior_id = manifest['prior_active_backup_id']
+        if not isinstance(prior_id, str) or prior_id != prior_id.strip() or not _ID_RE.fullmatch(prior_id):
+            raise ValueError('Backup manifest prior_active_backup_id is invalid.')
     return manifest
 
 
@@ -1812,6 +1816,10 @@ def _validate_history_entry(item: Any, *, label: str) -> dict[str, Any]:
         receipt_id = item['receipt_id']
         if not isinstance(receipt_id, str) or not receipt_id.strip():
             raise ValueError(f'{label} receipt_id must be a non-empty string.')
+    if 'prior_active_backup_id' in item and item['prior_active_backup_id'] is not None:
+        prior_id = item['prior_active_backup_id']
+        if not isinstance(prior_id, str) or prior_id != prior_id.strip() or not _ID_RE.fullmatch(prior_id):
+            raise ValueError(f'{label} prior_active_backup_id is invalid.')
     if action == 'apply':
         for field in ('created_series_ids', 'reused_series_ids', 'created_project_ids', 'reused_project_ids'):
             values = item.get(field)
@@ -1886,7 +1894,19 @@ def _active_apply_stack(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 # invalidating that apply and every later apply recorded prior to the rollback.
                 del active_applies[idx:]
             else:
-                active_applies.clear()
+                prior_backup = entry.get('prior_active_backup_id')
+                p_idx = next(
+                    (
+                        i
+                        for i in range(len(active_applies) - 1, -1, -1)
+                        if isinstance(prior_backup, str) and active_applies[i].get('backup_id') == prior_backup
+                    ),
+                    None,
+                )
+                if p_idx is not None:
+                    del active_applies[p_idx + 1:]
+                else:
+                    active_applies.clear()
     return active_applies
 
 
@@ -1923,14 +1943,12 @@ def _active_already_applied_receipt(
         return None
     if isinstance(parsed, dict) and isinstance(parsed.get('source_snapshot'), dict):
         snap = parsed['source_snapshot']
-        target_events = snap.get('target_events')
         include_unassigned = snap.get('include_unassigned')
         expected_fp = snap.get('unmigrated_events_sha256')
         if (
-            _is_non_bool_int(target_events)
-            and target_events > 0
-            and isinstance(include_unassigned, bool)
+            isinstance(include_unassigned, bool)
             and isinstance(expected_fp, str)
+            and expected_fp != _target_events_fingerprint([], include_unassigned=include_unassigned)
             and _target_events_fingerprint(events, include_unassigned=include_unassigned) == expected_fp
         ):
             return None
@@ -2062,13 +2080,24 @@ def _recover_pending_migrations_locked(lib, *, allow_diverged_backup_id: str | N
                 if 'apply' not in actions_by_backup[pending_backup_id]:
                     rolled_back_only_backups.add(pending_backup_id)
                 _unlink_if_exists_durable(pending_rb_path)
+            elif _digest_matches(live_usage, exp_usage) and _digest_matches(live_projects, pre_projects):
+                _, manifest, backup_payloads = _load_and_verify_backup(lib, pending_backup_id)
+                if not _digest_matches(manifest['files'][PROJECTS_STORE_FILENAME], exp_projects):
+                    raise ValueError('Pending rollback backup projects digest does not match expected state.')
+                _restore_file(projects_path, backup_payloads[PROJECTS_STORE_FILENAME])
+                _append_history_atomic(lib, pending_receipt, dedup=True)
+                committed_receipt_ids.add(pending_rb_receipt_id)
+                actions_by_backup[pending_backup_id].append('rollback')
+                if 'apply' not in actions_by_backup[pending_backup_id]:
+                    rolled_back_only_backups.add(pending_backup_id)
+                _unlink_if_exists_durable(pending_rb_path)
             elif allow_diverged_backup_id != pending_backup_id:
                 raise ValueError(
                     f'Found an interrupted rollback marker ({PENDING_ROLLBACK_FILENAME}) for backup '
                     f'{pending_backup_id!r} whose live files diverged; pass --backup {pending_backup_id} --force to restore it.'
                 )
 
-    # 2. Recover any interrupted apply backups (manifest status == 'applying').
+    # 2. Recover any interrupted apply backups (manifest status in {'applying', 'failed_revert_error'}).
     backups_dir = mig_dir / BACKUPS_DIRNAME
     if not backups_dir.is_dir():
         return
@@ -2088,7 +2117,7 @@ def _recover_pending_migrations_locked(lib, *, allow_diverged_backup_id: str | N
             )
         except ValueError:
             continue
-        if not isinstance(raw_manifest, dict) or raw_manifest.get('status') != 'applying':
+        if not isinstance(raw_manifest, dict) or raw_manifest.get('status') not in ('applying', 'failed_revert_error'):
             continue
 
         manifest = _validate_backup_manifest(raw_manifest, expected_backup_id=child.name)
@@ -2144,9 +2173,18 @@ def _recover_pending_migrations_locked(lib, *, allow_diverged_backup_id: str | N
             manifest['post_apply_files'] = None
             manifest.pop('pending_receipt', None)
             _atomic_json_fsync(manifest_path, manifest)
+        elif _digest_matches(live_usage, post_files[USAGE_FILENAME]) and _digest_matches(
+            live_projects, pre_files[PROJECTS_STORE_FILENAME]
+        ):
+            _, _, backup_payloads = _load_and_verify_backup(lib, child.name)
+            _restore_file(usage_path, backup_payloads[USAGE_FILENAME])
+            manifest['status'] = 'failed_reverted'
+            manifest['post_apply_files'] = None
+            manifest.pop('pending_receipt', None)
+            _atomic_json_fsync(manifest_path, manifest)
         elif allow_diverged_backup_id != child.name:
             raise ValueError(
-                f"Found an incomplete migration backup {child.name!r} (status='applying') whose live files diverged; "
+                f"Found an incomplete migration backup {child.name!r} (status={manifest['status']!r}) whose live files diverged; "
                 f'inspect .library/{MIGRATIONS_DIRNAME} or pass --backup {child.name} --force to restore it.'
             )
 
@@ -2564,6 +2602,14 @@ def _validate_plan_document(
             're-run migrate-propose so your review matches the current library history.'
         )
 
+    live_target_events = sum(live_labels.values())
+    live_target_labels = len(live_labels)
+    if snapshot['target_events'] != live_target_events or snapshot['target_labels'] != live_target_labels:
+        raise ValueError(
+            'Migration plan source_snapshot counts (target_events/target_labels) do not match the current target events in usage.jsonl; '
+            're-run migrate-propose so your review matches the current library history.'
+        )
+
     return {
         'migration_id': migration_id,
         'created_at': created_at,
@@ -2572,7 +2618,7 @@ def _validate_plan_document(
         'unmigrated_events_sha256': expected_fp,
         'mappings': validated_mappings,
         'live_label_counts': dict(live_labels),
-        'live_target_events': sum(live_labels.values()),
+        'live_target_events': live_target_events,
     }
 
 
@@ -3154,9 +3200,12 @@ def apply_usage_migration(
             'files_before': files_before,
             'files_after': files_after,
         }
+        active_stack = _active_apply_stack(history)
+        prior_active_backup_id = active_stack[-1]['backup_id'] if active_stack else None
         manifest = {
             'schema_version': BACKUP_SCHEMA_VERSION,
             'backup_id': backup_id,
+            'prior_active_backup_id': prior_active_backup_id,
             'migration_id': migration_id,
             'created_at': stamp,
             'status': 'applying',
@@ -3214,9 +3263,12 @@ def apply_usage_migration(
             except Exception:
                 revert_ok = False
             try:
-                manifest['status'] = 'failed_reverted' if revert_ok else 'failed_revert_error'
-                manifest['post_apply_files'] = None
-                manifest.pop('pending_receipt', None)
+                if revert_ok:
+                    manifest['status'] = 'failed_reverted'
+                    manifest['post_apply_files'] = None
+                    manifest.pop('pending_receipt', None)
+                else:
+                    manifest['status'] = 'failed_revert_error'
                 _atomic_json_fsync(backup_dir / 'manifest.json', manifest)
             except Exception:
                 pass
@@ -3416,6 +3468,7 @@ def rollback_usage_migration(
             'action': 'rollback',
             'migration_id': manifest.get('migration_id'),
             'backup_id': chosen_id,
+            'prior_active_backup_id': manifest.get('prior_active_backup_id'),
             'plan_sha256': manifest.get('plan_sha256'),
             'rolled_back_at': stamp,
             'forced': bool(force),
@@ -3470,7 +3523,7 @@ def rollback_usage_migration(
         # Any crash here is finalized cleanly on the next apply or rollback via `_recover_pending_migrations_locked`.
         _append_history_atomic(lib, receipt, dedup=True)
         _unlink_if_exists_durable(pending_rb_path)
-        if manifest.get('status') == 'applying':
+        if manifest.get('status') in ('applying', 'failed_revert_error'):
             manifest['status'] = 'failed_reverted'
             manifest['post_apply_files'] = None
             manifest.pop('pending_receipt', None)

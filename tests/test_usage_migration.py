@@ -2043,3 +2043,288 @@ def test_post_replace_dir_fsync_failure_unassigned_replay_and_boundary_guards(tm
     monkeypatch.setattr(um, '_read_bounded_json_file', real_read_bounded)
     by_bak = {b['backup_id']: b for b in status['backups']}
     assert by_bak[bak_id] == {'backup_id': bak_id, 'valid': False}
+
+
+def test_failed_revert_error_recovery_prior_active_stack_and_snapshot_counts(tmp_path, monkeypatch):
+    from book_library import usage_migration as um
+
+    real_atomic_bytes = um._atomic_bytes
+    real_fsync_dir = um._fsync_dir
+
+    # 1A. failed_revert_error in (pre_usage, post_projects) with pre-existing projects.json recovers cleanly.
+    lib_a = Library(tmp_path / 'failed_revert_pre_usage_post_projects')
+    existing_series = lib_a.create_series(title='Preexisting Series')
+    _seed_events(lib_a, [
+        {'id': 'fra1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
+    ])
+    p_a = lib_a.propose_usage_migration(out='pa.json')
+    proj_writes = 0
+
+    def fail_usage_and_proj_revert(path: Path, data: bytes) -> None:
+        nonlocal proj_writes
+        if path == lib_a.state / PROJECTS_STORE_FILENAME:
+            proj_writes += 1
+            if proj_writes >= 2:
+                raise OSError('Simulated projects revert failure')
+            real_atomic_bytes(path, data)
+            return
+        if path == lib_a.state / USAGE_FILENAME:
+            raise OSError('Simulated usage failure')
+        real_atomic_bytes(path, data)
+
+    monkeypatch.setattr(um, '_atomic_bytes', fail_usage_and_proj_revert)
+    with pytest.raises(OSError, match='Simulated usage failure'):
+        lib_a.apply_usage_migration(p_a['plan_path'], confirm=True)
+    monkeypatch.setattr(um, '_atomic_bytes', real_atomic_bytes)
+
+    bak_a_dir = next((lib_a.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME).iterdir())
+    bak_a_manifest = json.loads((bak_a_dir / 'manifest.json').read_text(encoding='utf-8'))
+    assert bak_a_manifest['status'] == 'failed_revert_error'
+    assert bak_a_manifest['post_apply_files'] is not None
+    assert bak_a_manifest['pending_receipt']['backup_id'] == bak_a_dir.name
+
+    # Subsequent apply recovers orphaned projects.json first, marks bak_a failed_reverted, then applies once.
+    recovered_a = lib_a.apply_usage_migration(p_a['plan_path'], confirm=True)
+    assert recovered_a['applied'] is True
+    assert json.loads((bak_a_dir / 'manifest.json').read_text(encoding='utf-8'))['status'] == 'failed_reverted'
+    assert {s['id'] for s in lib_a.list_series()} >= {existing_series['id']}
+    assert len(lib_a.list_series()) == 2
+    assert len(lib_a.list_projects()) == 1
+    assert lib_a.usage_migration_status()['events']['dangling_project'] == 0
+
+    # 1B. failed_revert_error in (post_usage, pre_projects) with dangling project_id recovers cleanly.
+    lib_b = Library(tmp_path / 'failed_revert_post_usage_pre_projects')
+    _seed_events(lib_b, [
+        {'id': 'frb1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
+    ])
+    p_b = lib_b.propose_usage_migration(out='pb.json')
+    state_fsyncs_b = 0
+    usage_writes_b = 0
+
+    def fail_usage_fsync_b(path: Path) -> None:
+        nonlocal state_fsyncs_b
+        if path == lib_b.state:
+            state_fsyncs_b += 1
+            if state_fsyncs_b == 2:
+                raise OSError('Simulated usage dir fsync failure')
+        real_fsync_dir(path)
+
+    def fail_usage_revert_b(path: Path, data: bytes) -> None:
+        nonlocal usage_writes_b
+        if path == lib_b.state / USAGE_FILENAME:
+            usage_writes_b += 1
+            if usage_writes_b >= 2:
+                raise OSError('Simulated usage revert failure')
+        real_atomic_bytes(path, data)
+
+    monkeypatch.setattr(um, '_fsync_dir', fail_usage_fsync_b)
+    monkeypatch.setattr(um, '_atomic_bytes', fail_usage_revert_b)
+    with pytest.raises(OSError, match='Simulated usage dir fsync failure'):
+        lib_b.apply_usage_migration(p_b['plan_path'], confirm=True)
+    monkeypatch.setattr(um, '_fsync_dir', real_fsync_dir)
+    monkeypatch.setattr(um, '_atomic_bytes', real_atomic_bytes)
+
+    # Disk is left split-brain: usage.jsonl migrated (dangling project_id), projects.json absent.
+    assert not (lib_b.state / PROJECTS_STORE_FILENAME).exists()
+    assert lib_b.usage_migration_status()['events']['dangling_project'] == 1
+    bak_b_dir = next((lib_b.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME).iterdir())
+    assert json.loads((bak_b_dir / 'manifest.json').read_text(encoding='utf-8'))['status'] == 'failed_revert_error'
+
+    # Next apply restores usage.jsonl from backup, marks bak_b failed_reverted, then cleanly applies.
+    recovered_b = lib_b.apply_usage_migration(p_b['plan_path'], confirm=True)
+    assert recovered_b['applied'] is True
+    assert recovered_b['no_op'] is False
+    assert json.loads((bak_b_dir / 'manifest.json').read_text(encoding='utf-8'))['status'] == 'failed_reverted'
+    assert lib_b.usage_migration_status()['events']['dangling_project'] == 0
+    assert lib_b.usage_migration_status()['events']['unmigrated'] == 0
+    assert len(lib_b.list_projects()) == 1
+
+    # 1C. failed_revert_error in (post_usage, post_projects) finalizes pending_receipt on next apply.
+    lib_c = Library(tmp_path / 'failed_revert_both_post')
+    _seed_events(lib_c, [
+        {'id': 'frc1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
+    ])
+    p_c = lib_c.propose_usage_migration(out='pc.json')
+    state_fsyncs_c = 0
+    real_restore_file = um._restore_file
+
+    def fail_usage_fsync_c(path: Path) -> None:
+        nonlocal state_fsyncs_c
+        if path == lib_c.state:
+            state_fsyncs_c += 1
+            if state_fsyncs_c == 2:
+                raise OSError('Simulated usage dir fsync failure both')
+        real_fsync_dir(path)
+
+    def fail_all_restores(target: Path, payload: bytes | None) -> None:
+        raise OSError('Simulated total revert failure')
+
+    monkeypatch.setattr(um, '_fsync_dir', fail_usage_fsync_c)
+    monkeypatch.setattr(um, '_restore_file', fail_all_restores)
+    with pytest.raises(OSError, match='Simulated usage dir fsync failure both'):
+        lib_c.apply_usage_migration(p_c['plan_path'], confirm=True)
+    monkeypatch.setattr(um, '_fsync_dir', real_fsync_dir)
+    monkeypatch.setattr(um, '_restore_file', real_restore_file)
+
+    bak_c_dir = next((lib_c.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME).iterdir())
+    assert json.loads((bak_c_dir / 'manifest.json').read_text(encoding='utf-8'))['status'] == 'failed_revert_error'
+    finalized_c = lib_c.apply_usage_migration(p_c['plan_path'], confirm=True)
+    assert finalized_c['already_applied'] is True
+    assert finalized_c['no_op'] is True
+    assert json.loads((bak_c_dir / 'manifest.json').read_text(encoding='utf-8'))['status'] == 'applied'
+    assert len(lib_c.usage_migration_status()['history']) == 1
+
+    # 1D. Interrupted rollback leaving (live_usage == exp_usage, live_projects == pre_projects) finishes cleanly.
+    pre_usage_c = (bak_c_dir / USAGE_FILENAME).read_bytes()
+    rb_fsyncs = 0
+    rb_usage_writes = 0
+
+    def fail_rb_usage_fsync(path: Path) -> None:
+        nonlocal rb_fsyncs
+        if path == lib_c.state:
+            rb_fsyncs += 1
+            if rb_fsyncs == 2:
+                raise OSError('Simulated rollback usage dir fsync failure')
+        real_fsync_dir(path)
+
+    def fail_rb_usage_revert(path: Path, data: bytes) -> None:
+        nonlocal rb_usage_writes
+        if path == lib_c.state / USAGE_FILENAME:
+            rb_usage_writes += 1
+            if rb_usage_writes >= 2:
+                raise OSError('Simulated rollback usage revert failure')
+        real_atomic_bytes(path, data)
+
+    monkeypatch.setattr(um, '_fsync_dir', fail_rb_usage_fsync)
+    monkeypatch.setattr(um, '_atomic_bytes', fail_rb_usage_revert)
+    with pytest.raises(OSError, match='Simulated rollback usage dir fsync failure'):
+        lib_c.rollback_usage_migration(bak_c_dir.name)
+    monkeypatch.setattr(um, '_fsync_dir', real_fsync_dir)
+    monkeypatch.setattr(um, '_atomic_bytes', real_atomic_bytes)
+
+    assert (lib_c.state / MIGRATIONS_DIRNAME / PENDING_ROLLBACK_FILENAME).exists()
+    assert (lib_c.state / PROJECTS_STORE_FILENAME).is_file()
+    assert (lib_c.state / USAGE_FILENAME).read_bytes() == pre_usage_c
+    rb_c_done = lib_c.rollback_usage_migration(bak_c_dir.name)
+    assert rb_c_done['already_rolled_back'] is True
+    assert not (lib_c.state / PROJECTS_STORE_FILENAME).exists()
+    assert not (lib_c.state / MIGRATIONS_DIRNAME / PENDING_ROLLBACK_FILENAME).exists()
+
+    # 2A. Rolling back a crashed/failed backup taken after an active apply preserves the earlier active apply.
+    lib_s = Library(tmp_path / 'prior_active_stack')
+    _seed_events(lib_s, [
+        {'id': 'ps1', 'kind': 'used', 'project': 'alpha-work', 'evidence': 'E1'},
+    ])
+    orig_usage_s = (lib_s.state / USAGE_FILENAME).read_bytes()
+    p1 = lib_s.propose_usage_migration(out='p1.json')
+    app1 = lib_s.apply_usage_migration(p1['plan_path'], confirm=True)
+    bak1_id = app1['backup_id']
+
+    _seed_events(lib_s, [
+        {'id': 'ps2', 'kind': 'used', 'project': 'beta-work', 'evidence': 'E2'},
+    ])
+    p2 = lib_s.propose_usage_migration(out='p2.json')
+
+    def crash_mid_p2(path: Path, data: bytes) -> None:
+        if path == lib_s.state / USAGE_FILENAME:
+            raise BaseException('Simulated mid-apply crash on plan 2')
+        real_atomic_bytes(path, data)
+
+    monkeypatch.setattr(um, '_atomic_bytes', crash_mid_p2)
+    with pytest.raises(BaseException, match='Simulated mid-apply crash on plan 2'):
+        lib_s.apply_usage_migration(p2['plan_path'], confirm=True)
+    monkeypatch.setattr(um, '_atomic_bytes', real_atomic_bytes)
+
+    bak2_id = next(
+        p.name for p in (lib_s.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME).iterdir() if p.name != bak1_id
+    )
+    bak2_manifest = json.loads(
+        (lib_s.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME / bak2_id / 'manifest.json').read_text(encoding='utf-8')
+    )
+    assert bak2_manifest['prior_active_backup_id'] == bak1_id
+
+    # Diverge live files so bak2 requires --force rollback.
+    lib_s.record_usage({'kind': 'used', 'project': 'diverged-note', 'evidence': 'E_div'})
+    rb2 = lib_s.rollback_usage_migration(bak2_id, force=True)
+    assert rb2['rolled_back'] is True
+    assert rb2['receipt']['prior_active_backup_id'] == bak1_id
+    assert json.loads(
+        (lib_s.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME / bak2_id / 'manifest.json').read_text(encoding='utf-8')
+    )['status'] == 'failed_reverted'
+
+    # Plan 1 remains active: validate reports already_applied=True and default rollback targets bak1!
+    val_p1 = lib_s.validate_usage_migration(p1['plan_path'])
+    assert val_p1['valid'] is True
+    assert val_p1['already_applied'] is True
+    rb_default = lib_s.rollback_usage_migration(force=True)
+    assert rb_default['rolled_back'] is True
+    assert rb_default['backup_id'] == bak1_id
+    assert (lib_s.state / USAGE_FILENAME).read_bytes() == orig_usage_s
+    assert not (lib_s.state / PROJECTS_STORE_FILENAME).exists()
+
+    # 2B. Rolling back an older pre-active backup (prior_active_backup_id=None) still clears later active applies.
+    app_old = lib_s.apply_usage_migration(p1['plan_path'], confirm=True)
+    bak_old = app_old['backup_id']
+    lib_s.rollback_usage_migration(bak_old)
+    app_new = lib_s.apply_usage_migration(p1['plan_path'], confirm=True)
+    assert app_new['applied'] is True
+    rb_to_old = lib_s.rollback_usage_migration(bak_old, force=True)
+    assert rb_to_old['rolled_back'] is True
+    assert rb_to_old['receipt']['prior_active_backup_id'] is None
+    assert lib_s.validate_usage_migration(p1['plan_path'])['already_applied'] is False
+    # After mutating usage.jsonl, default rollback refuses rather than resurrecting app_new.
+    _seed_events(lib_s, [{'id': 'ps3', 'kind': 'used', 'project': 'gamma-work', 'evidence': 'E3'}])
+    with pytest.raises(ValueError, match='No active applied migration backup'):
+        lib_s.rollback_usage_migration(force=True)
+
+    # Invalid prior_active_backup_id in manifest or history is rejected cleanly.
+    bad_manifest_path = lib_s.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME / bak_old / 'manifest.json'
+    good_manifest = json.loads(bad_manifest_path.read_text(encoding='utf-8'))
+    bad_manifest_path.write_text(
+        json.dumps({**good_manifest, 'prior_active_backup_id': '../escape'}, indent=2) + '\n',
+        encoding='utf-8',
+    )
+    with pytest.raises(ValueError, match='prior_active_backup_id'):
+        lib_s.rollback_usage_migration(bak_old, force=True)
+    bad_manifest_path.write_text(json.dumps(good_manifest, indent=2) + '\n', encoding='utf-8')
+
+    # 3. Hand-edited source_snapshot target_events/target_labels are rejected, and external restore defeats tampered target_events=0.
+    lib_t = Library(tmp_path / 'snapshot_count_validation')
+    _seed_events(lib_t, [
+        {'id': 'sc1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
+    ])
+    pre_usage_t = (lib_t.state / USAGE_FILENAME).read_bytes()
+    p_t = lib_t.propose_usage_migration(out='pt.json')
+    p_t_path = Path(p_t['plan_path'])
+    p_t_orig = json.loads(p_t_path.read_text(encoding='utf-8'))
+
+    bad_events_path = lib_t.state / MIGRATIONS_DIRNAME / 'bad-target-events.json'
+    bad_events_data = json.loads(json.dumps(p_t_orig))
+    bad_events_data['source_snapshot']['target_events'] = 0
+    bad_events_path.write_text(json.dumps(bad_events_data, indent=2) + '\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='source_snapshot counts'):
+        lib_t.validate_usage_migration(bad_events_path)
+    with pytest.raises(ValueError, match='source_snapshot counts'):
+        lib_t.apply_usage_migration(bad_events_path, confirm=True)
+
+    bad_labels_path = lib_t.state / MIGRATIONS_DIRNAME / 'bad-target-labels.json'
+    bad_labels_data = json.loads(json.dumps(p_t_orig))
+    bad_labels_data['source_snapshot']['target_labels'] = 99
+    bad_labels_path.write_text(json.dumps(bad_labels_data, indent=2) + '\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='source_snapshot counts'):
+        lib_t.validate_usage_migration(bad_labels_path)
+
+    # Even if an existing active receipt's parsed plan carries target_events=0, external restore still invalidates already_applied.
+    app_t = lib_t.apply_usage_migration(p_t_path, confirm=True)
+    assert app_t['applied'] is True
+    (lib_t.state / USAGE_FILENAME).write_bytes(pre_usage_t)
+    history_t = um._read_history_strict(lib_t)
+    store_t = um._load_projects_store_strict(lib_t)
+    events_t, _ = um._read_usage_events_strict(lib_t)
+    assert um._active_already_applied_receipt(
+        history_t,
+        app_t['plan_sha256'],
+        bad_events_data,
+        store_t,
+        events_t,
+    ) is None
