@@ -2388,15 +2388,52 @@ def test_estimate_update_disk_budgets_replacement_shard_when_manifest_sizes_omit
     generic_idx = est_windows * (int(dims * 4 * 1.35) + 128) + 4096
     generic_win = max(8192, est_windows * 512 + 4096)
 
-    # Case A1: no-op path (intact generation, matching exact_generation) still measures Alpha's shared bytes on disk.
+    # Case A1: no-op path (intact generation, matching exact_generation) still measures Alpha's shared bytes on disk
+    # consistently in BOTH estimate_update_disk AND build_index(changed=False)!
     est_noop = sem.estimate_update_disk(lib)
     assert est_noop['rebuild_works'] == 0
     assert est_noop['shared_bytes'] == idx_size + win_size + beta_size
+    build_noop = sem.build_index(lib)
+    assert build_noop['changed'] is False
+    assert build_noop['shared_bytes'] == idx_size + win_size + beta_size
 
     # Case A2: forced rebuild with intact on-disk artifacts budgets Alpha from measured/generic sizes (never 0).
     est_force = sem.estimate_update_disk(lib, force=True)
     assert est_force['rebuild_works'] == 2
     assert est_force['estimated_written_bytes'] >= max(idx_size, generic_idx) + max(win_size, generic_win) + beta_size
+
+    # Case A3: disproved positive manifest sizes (index_bytes=1, windows_bytes=1 on larger intact files)
+    # MUST NOT budget 2 bytes — both estimate_update_disk and disk_space_report fall back to max(measured, generic).
+    from book_library.disk_guard import disk_space_report
+
+    disproved = json.loads((sem_root / 'current.json').read_text())
+    disproved['works'][alpha_wid]['index_bytes'] = 1
+    disproved['works'][alpha_wid]['windows_bytes'] = 1
+    (sem_root / gen1['manifest_file']).write_text(json.dumps(disproved))
+    (sem_root / 'current.json').write_text(json.dumps(disproved))
+    est_disproved = sem.estimate_update_disk(lib)
+    assert est_disproved['rebuild_works'] == 1
+    assert est_disproved['reusable_works'] == 1
+    assert est_disproved['estimated_written_bytes'] >= max(idx_size, generic_idx) + max(win_size, generic_win)
+    assert est_disproved['estimated_peak_disk_bytes'] >= max(idx_size, generic_idx) + max(win_size, generic_win)
+    guard_disproved = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+    assert guard_disproved >= max(idx_size, generic_idx) + max(win_size, generic_win)
+
+    # Case A4: matching-but-implausible manifest and file size (index_bytes=1 on a 1-byte file)
+    # MUST NOT bypass the generic floor in either estimator.
+    alpha_idx.write_bytes(b'x')
+    try:
+        est_implausible = sem.estimate_update_disk(lib)
+        assert est_implausible['rebuild_works'] == 1
+        assert est_implausible['estimated_written_bytes'] >= generic_idx + max(win_size, generic_win)
+        guard_implausible = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+        assert guard_implausible >= generic_idx + max(win_size, generic_win)
+    finally:
+        alpha_idx.write_bytes(saved_idx)
+
+    # Restore omitted-size manifest for Cases B and C.
+    (sem_root / gen1['manifest_file']).write_text(json.dumps(stripped))
+    (sem_root / 'current.json').write_text(json.dumps(stripped))
 
     # Case B: on-disk .usearch truncated to 10 bytes -> non-forced repair runs, does NOT trust
     # truncated 10 bytes, and uses the generic index floor while reusing Beta!
@@ -2428,3 +2465,161 @@ def test_estimate_update_disk_budgets_replacement_shard_when_manifest_sizes_omit
             alpha_idx.write_bytes(saved_idx)
         if not alpha_win.exists():
             alpha_win.write_bytes(saved_win)
+
+
+def test_sharded_planning_and_estimate_stream_without_retaining_window_text(tmp_path, monkeypatch):
+    books = tmp_path / 'books'
+    shared_para = 'Shared masonry arch geometry repeats identically across companion volumes.'
+    alpha_doc = docx(
+        books / 'Alpha' / 'Alpha.docx',
+        [
+            ('Heading1', 'Arch'),
+            shared_para,
+            ('Heading1', 'Kiln'),
+            'Alpha kiln clay composition stays unique to volume one.',
+        ],
+    )
+    beta_doc = docx(
+        books / 'Beta' / 'Beta.docx',
+        [
+            ('Heading1', 'Arch'),
+            shared_para,
+            ('Heading1', 'Foundry'),
+            'Beta bronze foundry alloy stays unique to volume two.',
+        ],
+    )
+    lib = seed(books, [{'title': 'Shared Title', 'paths': [alpha_doc]}, {'title': 'Shared Title', 'paths': [beta_doc]}])
+    _enable_openai(lib)
+    calls = _install_fake_openai(monkeypatch, lib.state)
+
+    # 1. _plan_sharded_snapshot streams rebuilt windows via callback without retaining window lists in work_plans.
+    cfg = sem._build_config('openai', lib)
+    cache = sem._cache(sem._root(lib), cfg)
+    streamed_count = [0]
+    try:
+        meta, plans = sem._plan_sharded_snapshot(
+            lib,
+            cfg,
+            cache,
+            on_rebuilt_window=lambda _row: streamed_count.__setitem__(0, streamed_count[0] + 1),
+        )
+    finally:
+        cache.close()
+    assert len(plans) == 2
+    assert all(p['action'] == 'rebuild' for p in plans)
+    assert all('windows' not in p for p in plans)
+    assert streamed_count[0] == meta['windows'] == 4
+
+    # 2. estimate_index deduplicates identical window text across works via seen_hashes (3 unique out of 4).
+    est1 = sem.estimate_index(lib, engine='openai')
+    assert est1['windows'] == 4
+    assert est1['uncached_unique_windows'] == 3
+    assert est1['uncached_tokens'] > 0
+    assert calls == []
+
+    # 3. Build generation 1, then add a 3rd book: estimate_index skips unchanged shards from segmentation.
+    gen1 = sem.build_index(lib)
+    assert gen1['windows'] == 4
+    assert len(calls) == 1
+    assert len(calls[0]['texts']) == 3  # deduplicated cross-work!
+
+    gamma_doc = _add_catalog_book(
+        books,
+        'Gamma Notes',
+        'Gamma',
+        [('Heading1', 'Stone'), 'Gamma quarry slate cleavage planes are wholly new.'],
+    )
+    assert gamma_doc.is_file()
+    lib.sync(semantic=False)
+
+    segmented_titles: list[str] = []
+    real_seg = sem._segment_passage
+
+    def spy_seg(c, conf, tbox, title, heading, text):
+        segmented_titles.append(title)
+        return real_seg(c, conf, tbox, title, heading, text)
+
+    monkeypatch.setattr(sem, '_segment_passage', spy_seg)
+    est2 = sem.estimate_index(lib, engine='openai')
+    assert est2['windows'] == 5
+    assert est2['uncached_unique_windows'] == 1
+    assert segmented_titles == ['Gamma Notes']
+
+    # Incremental build reuses Alpha & Beta shards and builds only Gamma with streaming phases.
+    calls.clear()
+    gen2 = sem.build_index(lib)
+    assert gen2['reused_works'] == 2
+    assert gen2['rebuilt_works'] == 1
+    assert len(calls) == 1
+    assert len(calls[0]['texts']) == 1
+    assert sem.search(lib, 'quarry slate cleavage', limit=2)
+
+
+def test_legacy_intake_estimate_does_not_credit_newly_included_work_files(tmp_path, monkeypatch):
+    books = tmp_path / 'books'
+    part_a = docx(
+        books / 'Compiled' / 'PartA.docx',
+        [('Heading1', 'Part A'), 'Part A botanical herbarium monograph covers alpine mosses.'],
+    )
+    part_b = docx(
+        books / 'Compiled' / 'PartB.docx',
+        [
+            ('Heading1', 'Part B1'),
+            'Part B coastal lighthouse optics catalog describes fresnel prism rings.',
+            ('Heading1', 'Part B2'),
+            'Part B maritime barometer calibration tables track winter storm fronts.',
+        ],
+    )
+    lib = seed(books, [{'title': 'Compiled Volume', 'paths': [part_a, part_b]}])
+    _enable_openai(lib)
+    _install_fake_openai(monkeypatch, lib.state)
+
+    cat = lib._catalog()
+    fid_a = next(fid for fid, rec in cat['files'].items() if rec['path'].endswith('PartA.docx'))
+    fid_b = next(fid for fid, rec in cat['files'].items() if rec['path'].endswith('PartB.docx'))
+    assert cat['files'][fid_a]['work_id'] == cat['files'][fid_b]['work_id']
+    wid = cat['files'][fid_a]['work_id']
+
+    # Build a sharded intake generation for Part A ONLY so Part A's vectors are cached in content.sqlite3,
+    # then convert that published generation into a valid legacy monolithic intake generation covering ONLY Part A.
+    intake_gen = sem.build_index(lib, allowed_file_ids=[fid_a])
+    sem_root = lib.state / 'semantic'
+    entry_a = intake_gen['works'][wid]
+    legacy_id = 'sem_' + '6' * 20
+    legacy_dir = sem_root / 'generations' / legacy_id
+    legacy_dir.mkdir(parents=True)
+    shutil.copyfile(sem_root / entry_a['index_file'], legacy_dir / 'index.usearch')
+    snap_dir = sem_root / 'snapshots'
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    snap_id = '6' * 64
+    shutil.copyfile(sem_root / entry_a['windows_file'], snap_dir / f'{snap_id}.sqlite3')
+
+    legacy_meta = {
+        'schema_version': 1,
+        'generation': legacy_id,
+        'snapshot_id': snap_id,
+        'exact_generation': intake_gen['exact_generation'],
+        'engine': 'openai',
+        'config': intake_gen['config'],
+        'index_file': f'generations/{legacy_id}/index.usearch',
+        'windows_file': f'snapshots/{snap_id}.sqlite3',
+        'windows': entry_a['windows'],
+        'work_ids': [wid],
+        'coverage_books': 1,
+        'allowed_file_ids': [fid_a],
+        'files': {fid_a: {'sha256': cat['files'][fid_a]['sha256']}},
+        'authorized_files': {fid_a: {'sha256': cat['files'][fid_a]['sha256']}},
+        'built_at': intake_gen['built_at'],
+    }
+    (legacy_dir / 'generation.json').write_text(json.dumps(legacy_meta))
+    (sem_root / 'current.json').write_text(json.dumps(legacy_meta))
+
+    # Whole-library estimate expands the work to include uncached Part B -> MUST NOT grant 0 cache growth!
+    whole_est = sem.estimate_update_disk(lib)
+    assert whole_est['rebuild_works'] == 1
+    assert whole_est['estimated_cache_growth_bytes'] > 0
+
+    # Positive control: forced rebuild scoped ONLY to already-covered Part A keeps 0 cache growth.
+    same_scope_est = sem.estimate_update_disk(lib, force=True, allowed_file_ids=[fid_a])
+    assert same_scope_est['rebuild_works'] == 1
+    assert same_scope_est['estimated_cache_growth_bytes'] == 0

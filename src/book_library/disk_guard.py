@@ -945,20 +945,44 @@ def _matching_cached_semantic_reuse(
                 matched_snap_db = snap_db
                 break
 
+    from .semantic_library import _has_sqlite_sidecar, _read_ordinary_header_and_size
+    from .semantic_retention import SHARD
+
     snap_bytes = 0
     total_rows = 0
     target_hashes: set[str] = set()
     if matched_meta is not None and matched_snap_db is not None:
-        snap_bytes = _plain_file_size(matched_snap_db)
+        if _has_sqlite_sidecar(matched_snap_db):
+            return 0, 0, 0, 0, 0
+        expected_snap_windows = matched_meta.get('windows')
+        if type(expected_snap_windows) is not int or expected_snap_windows < 0:
+            return 0, 0, 0, 0, 0
         try:
-            with open_sqlite(matched_snap_db.as_uri() + '?mode=ro', uri=True) as sdb:
-                total_rows = int(sdb.execute('SELECT COUNT(*) FROM windows').fetchone()[0])
-                target_hashes = {
-                    row[0]
-                    for row in sdb.execute('SELECT DISTINCT text_hash FROM windows')
-                    if isinstance(row[0], str)
-                }
-        except (OSError, sqlite3.Error):
+            header, snap_bytes = _read_ordinary_header_and_size(matched_snap_db, 16)
+            if header != b'SQLite format 3\x00' or snap_bytes <= 0:
+                return 0, 0, 0, 0, 0
+            if expected_snap_windows == 0:
+                return snap_bytes, 0, 0, 0, 0
+            with open_sqlite(matched_snap_db.as_uri() + '?mode=ro&immutable=1', uri=True) as sdb:
+                row_count, distinct_ord, min_ord, max_ord, valid_ord = sdb.execute(
+                    "SELECT count(*), count(DISTINCT ordinal), min(ordinal), max(ordinal), "
+                    "sum(CASE WHEN typeof(ordinal)='integer' THEN 1 ELSE 0 END) FROM windows"
+                ).fetchone()
+                if (
+                    row_count != expected_snap_windows
+                    or distinct_ord != expected_snap_windows
+                    or min_ord != 0
+                    or max_ord != expected_snap_windows - 1
+                    or valid_ord != expected_snap_windows
+                ):
+                    return 0, 0, 0, 0, 0
+                total_rows = int(row_count)
+                for row in sdb.execute('SELECT DISTINCT text_hash FROM windows'):
+                    val = row[0]
+                    if not isinstance(val, str) or not val:
+                        return 0, 0, 0, 0, 0
+                    target_hashes.add(val)
+        except (OSError, ValueError, sqlite3.Error):
             return 0, 0, 0, 0, 0
     elif has_shards_dir:
         active_ref = _exact_generation_ref(lib, active_gen, exact_current)
@@ -988,34 +1012,62 @@ def _matching_cached_semantic_reuse(
             return 0, 0, 0, 0, 0
         matched_shards: dict[str, tuple[int, int, set[str]]] = {}
         for item in shard_entries:
-            if item.suffix != '.sqlite3' or item.name.endswith('.pending.sqlite3') or not _is_plain_file(item):
-                continue
-            shard_wal = Path(f'{item}-wal')
-            if shard_wal.exists() or shard_wal.is_symlink():
-                continue
-            sz = _plain_file_size(item)
-            if sz <= 0:
+            if (
+                item.suffix != '.sqlite3'
+                or item.name.endswith('.pending.sqlite3')
+                or not SHARD.fullmatch(item.stem)
+                or not _is_plain_file(item)
+                or _has_sqlite_sidecar(item)
+            ):
                 continue
             try:
+                header, sz = _read_ordinary_header_and_size(item, 16)
+                if header != b'SQLite format 3\x00' or sz <= 0:
+                    continue
                 with open_sqlite(item.as_uri() + '?mode=ro&immutable=1', uri=True) as sdb:
                     meta_rows = dict(sdb.execute('SELECT key, value FROM metadata').fetchall())
                     wid = meta_rows.get('work_id')
                     wsig = meta_rows.get('work_signature')
                     cfgh = meta_rows.get('config_hash')
+                    raw_win_count = meta_rows.get('windows')
                     if (
-                        cfgh == expected_cfg_hash
+                        meta_rows.get('shard_id') == item.stem
+                        and cfgh == expected_cfg_hash
                         and isinstance(wid, str)
                         and wid in required_sigs
                         and wid not in matched_shards
                         and wsig == required_sigs[wid]
+                        and isinstance(raw_win_count, str)
+                        and raw_win_count.isdigit()
                     ):
-                        w_rows = int(sdb.execute('SELECT COUNT(*) FROM windows').fetchone()[0])
-                        w_hashes = {
-                            row[0]
-                            for row in sdb.execute('SELECT DISTINCT text_hash FROM windows')
-                            if isinstance(row[0], str)
-                        }
-                        matched_shards[wid] = (sz, w_rows, w_hashes)
+                        expected_count = int(raw_win_count)
+                        if expected_count <= 0:
+                            continue
+                        row_count, distinct_ord, min_ord, max_ord, valid_ord_work = sdb.execute(
+                            "SELECT count(*), count(DISTINCT ordinal), min(ordinal), max(ordinal), "
+                            "sum(CASE WHEN typeof(ordinal)='integer' AND work_id=? THEN 1 ELSE 0 END) "
+                            "FROM windows",
+                            (wid,),
+                        ).fetchone()
+                        if (
+                            row_count != expected_count
+                            or distinct_ord != expected_count
+                            or min_ord != 0
+                            or max_ord != expected_count - 1
+                            or valid_ord_work != expected_count
+                        ):
+                            continue
+                        w_hashes: set[str] = set()
+                        invalid_hash = False
+                        for row in sdb.execute('SELECT DISTINCT text_hash FROM windows'):
+                            val = row[0]
+                            if not isinstance(val, str) or not val:
+                                invalid_hash = True
+                                break
+                            w_hashes.add(val)
+                        if invalid_hash or not w_hashes:
+                            continue
+                        matched_shards[wid] = (sz, int(row_count), w_hashes)
             except (OSError, sqlite3.Error, ValueError, TypeError):
                 continue
             if len(matched_shards) == len(required_sigs):
@@ -1040,19 +1092,30 @@ def _matching_cached_semantic_reuse(
     if cache_dir is None:
         return snap_bytes, 0, total_windows, total_rows, 0
     cache_db = _safe_child(cache_dir, 'content.sqlite3')
-    wal_path = cache_dir / 'content.sqlite3-wal'
-    if cache_db is None or _plain_file_size(cache_db) == 0 or wal_path.exists() or wal_path.is_symlink():
+    if cache_db is None or _plain_file_size(cache_db) == 0 or _has_sqlite_sidecar(cache_db):
+        return snap_bytes, 0, total_windows, total_rows, 0
+
+    expected_dims = expected_cfg.get('dimensions')
+    if type(expected_dims) is not int or expected_dims <= 0:
         return snap_bytes, 0, total_windows, total_rows, 0
 
     matched_windows = 0
     matched_vector_bytes = 0
     try:
+        header, cache_sz = _read_ordinary_header_and_size(cache_db, 16)
+        if header != b'SQLite format 3\x00' or cache_sz <= 0:
+            return snap_bytes, 0, total_windows, total_rows, 0
         with open_sqlite(cache_db.as_uri() + '?mode=ro&immutable=1', uri=True) as cdb:
-            for key, vec_len in cdb.execute('SELECT text_hash, length(vector) FROM vectors'):
+            for key, vec_len in cdb.execute(
+                "SELECT text_hash, length(vector) FROM vectors "
+                "WHERE typeof(dimensions)='integer' AND dimensions=? "
+                "AND typeof(vector)='blob' AND length(vector)=?",
+                (expected_dims, expected_dims * 4),
+            ):
                 if key in target_hashes:
                     matched_windows += 1
                     matched_vector_bytes += int(vec_len or 0)
-    except (OSError, sqlite3.Error):
+    except (OSError, ValueError, sqlite3.Error):
         return snap_bytes, 0, total_windows, total_rows, 0
 
     return snap_bytes, matched_windows, total_windows, total_rows, matched_vector_bytes
@@ -1586,19 +1649,33 @@ def _estimate_artifacts_with_context(
                             else 1
                         )
                         raw_idx = w_entry.get('index_bytes')
-                        if type(raw_idx) is int and raw_idx > 0:
-                            exact_shard_idx += raw_idx
+                        idx_p = _safe_child(sem_root, w_entry.get('index_file'))
+                        measured_idx = _plain_file_size(idx_p) if idx_p is not None else 0
+                        rec_idx = raw_idx if (type(raw_idx) is int and raw_idx > 0) else None
+                        generic_idx = w_windows * rebuilt_bytes_per_win_idx + 4096
+                        if (
+                            rec_idx is not None
+                            and measured_idx > 0
+                            and rec_idx == measured_idx
+                            and rec_idx >= w_windows * rebuilt_dims * 4
+                        ):
+                            exact_shard_idx += rec_idx
                         else:
-                            idx_p = _safe_child(sem_root, w_entry.get('index_file'))
-                            measured_idx = _plain_file_size(idx_p) if idx_p is not None else 0
-                            exact_shard_idx += max(measured_idx, w_windows * rebuilt_bytes_per_win_idx + 4096)
+                            exact_shard_idx += max(rec_idx or 0, measured_idx, generic_idx)
                         raw_win = w_entry.get('windows_bytes')
-                        if type(raw_win) is int and raw_win > 0:
-                            exact_shard_win += raw_win
+                        win_p = _safe_child(sem_root, w_entry.get('windows_file'))
+                        measured_win = _plain_file_size(win_p) if win_p is not None else 0
+                        rec_win = raw_win if (type(raw_win) is int and raw_win > 0) else None
+                        generic_win = max(8192, w_windows * rebuilt_bytes_per_win_map + 4096)
+                        if (
+                            rec_win is not None
+                            and measured_win > 0
+                            and rec_win == measured_win
+                            and rec_win >= 4096
+                        ):
+                            exact_shard_win += rec_win
                         else:
-                            win_p = _safe_child(sem_root, w_entry.get('windows_file'))
-                            measured_win = _plain_file_size(win_p) if win_p is not None else 0
-                            exact_shard_win += max(measured_win, max(8192, w_windows * rebuilt_bytes_per_win_map + 4096))
+                            exact_shard_win += max(rec_win or 0, measured_win, generic_win)
                     rebuilt_covered_index = max(rebuilt_covered_index, exact_shard_idx)
                     rebuilt_covered_snapshot = max(rebuilt_covered_snapshot, exact_shard_win)
                 else:
@@ -2100,7 +2177,9 @@ def check_build_space(
         lib, engine=engine, scope=scope, allowed_file_ids=allowed_file_ids, force=force
     )
     if build in {'semantic', 'semantic_snapshot', 'combined'} and context.get('semantic_journal_error'):
-        raise ValueError(context['semantic_journal_error'])
+        from .semantic_retention import SemanticJournalError
+
+        raise SemanticJournalError(context['semantic_journal_error'])
     free = free_space_bytes(lib, target=target, free_space=free_space)
     peak_key = {
         'exact': 'exact_peak_bytes',

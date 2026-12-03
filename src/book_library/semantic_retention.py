@@ -30,6 +30,10 @@ _STAGING_JOURNAL_RE = re.compile(
 )
 
 
+class SemanticJournalError(ValueError):
+    """Raised when semantic operation journals or staging directories fail verification."""
+
+
 def _is_strict_int(value: Any) -> bool:
     return type(value) is int
 
@@ -115,7 +119,7 @@ def _validate_staging_dir(root: Path) -> Path:
     staging = root / _STAGING_DIR_NAME
     if staging.exists() or staging.is_symlink():
         if not _plain(staging, directory=True):
-            raise ValueError('Semantic operation staging requires an ordinary directory.')
+            raise SemanticJournalError('Semantic operation staging requires an ordinary directory.')
         for child in sorted(staging.iterdir()):
             try:
                 st = child.lstat()
@@ -123,7 +127,7 @@ def _validate_staging_dir(root: Path) -> Path:
                 # Ignore staging files concurrently renamed out into operations/.
                 continue
             if not stat.S_ISREG(st.st_mode):
-                raise ValueError('Semantic operation staging must contain only ordinary files.')
+                raise SemanticJournalError('Semantic operation staging must contain only ordinary files.')
     return staging
 
 
@@ -154,10 +158,10 @@ def begin_operation(
     elif kind == 'shard':
         operation['scope'] = scope if scope is not None else ('all' if action == 'build' else 'final')
     if (root.exists() or root.is_symlink()) and not _plain(root, directory=True):
-        raise ValueError('Semantic operations require an ordinary state directory.')
+        raise SemanticJournalError('Semantic operations require an ordinary state directory.')
     folder = root / 'operations'
     if (folder.exists() or folder.is_symlink()) and not _plain(folder, directory=True):
-        raise ValueError('Semantic operations require an ordinary directory.')
+        raise SemanticJournalError('Semantic operations require an ordinary directory.')
     staging = _validate_staging_dir(root)
     root.mkdir(parents=True, exist_ok=True)
     created_subdirs = not folder.exists() or not staging.exists()
@@ -167,7 +171,7 @@ def begin_operation(
         _fsync_dir(root)
     path = _operation_path(root, kind, identity)
     if path.is_symlink():
-        raise ValueError('Semantic operation journal must not be a symlink.')
+        raise SemanticJournalError('Semantic operation journal must not be a symlink.')
     # Stage journal writes in a dedicated sibling directory on the same filesystem so
     # an abandoned pre-rename temp file never lands inside operations/ or blocks retries.
     fd, tmp_name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=staging)
@@ -199,7 +203,7 @@ def begin_operation(
 def finish_operation(root: Path, kind: str, identity: str) -> None:
     path = _operation_path(root, kind, identity)
     if path.is_symlink():
-        raise ValueError('Semantic operation journal must not be a symlink.')
+        raise SemanticJournalError('Semantic operation journal must not be a symlink.')
     try:
         path.unlink()
     except FileNotFoundError:
@@ -214,7 +218,7 @@ def _operations(root: Path) -> tuple[dict[tuple[str, str], dict[str, Any]], list
     if not folder.exists() and not folder.is_symlink():
         return {}, []
     if not _plain(folder, directory=True):
-        raise ValueError('Semantic operations require an ordinary directory.')
+        raise SemanticJournalError('Semantic operations require an ordinary directory.')
     operations: dict[tuple[str, str], dict[str, Any]] = {}
     skipped: list[str] = []
     for path in sorted(folder.iterdir()):

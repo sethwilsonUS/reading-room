@@ -521,31 +521,43 @@ def test_prune_locked_fsyncs_deleted_target_dirs_before_finish_operation_and_pro
     assert shard_journal.is_file()
     assert not (shards_dir / f'{obsolete_shard}.usearch').exists()
 
-    # 2. Retry succeeds and records strict directory-fsync ordering before finish_operation!
-    events: list[str] = []
-    real_finish = ret.finish_operation
-
-    def traced_fsync(fd):
-        st = os.fstat(fd)
-        ident = (st.st_dev, st.st_ino)
-        if ident == gen_dir_ident:
-            events.append('fsync:generations')
-        elif ident == shards_dir_ident:
-            events.append('fsync:shards')
-        elif ident == snap_dir_ident:
-            events.append('fsync:snapshots')
-        return real_fsync(fd)
-
-    def traced_finish(r, kind, identity):
-        events.append(f'finish:{kind}:{identity}')
-        return real_finish(r, kind, identity)
-
-    # Also plant one more obsolete generation dir (owned via journal) so all three kinds finish in one pass.
+    # 2. Retry succeeds and records strict deletion -> directory-fsync -> finish_operation ordering!
+    # Also plant one fresh obsolete generation dir and one fresh obsolete shard pair (owned via journals)
+    # so this pass genuinely unlinks all three target kinds before syncing each target directory.
     extra_gen = 'sem_' + 'e' * 20
     begin_operation(root, 'generation', extra_gen, snapshot_id='e' * 64, action='delete')
     extra_folder = gen_dir / extra_gen
     extra_folder.mkdir()
     (extra_folder / 'generation.json').write_text('{}')
+
+    extra_shard = 'semshard_' + 'b' * 20
+    begin_operation(root, 'shard', extra_shard, action='delete', scope='final')
+    extra_shard_idx = shards_dir / f'{extra_shard}.usearch'
+    extra_shard_win = shards_dir / f'{extra_shard}.sqlite3'
+    extra_shard_idx.write_bytes(b'obsolete-extra-shard-index')
+    extra_shard_win.write_bytes(b'obsolete-extra-shard-windows')
+
+    events: list[str] = []
+    real_finish = ret.finish_operation
+
+    def traced_fsync(fd):
+        res = real_fsync(fd)
+        st = os.fstat(fd)
+        ident = (st.st_dev, st.st_ino)
+        if ident == gen_dir_ident and not extra_folder.exists():
+            events.append(f'fsync:generations:absent:{extra_gen}')
+        elif ident == shards_dir_ident:
+            if not (shards_dir / f'{obsolete_shard}.usearch').exists():
+                events.append(f'fsync:shards:absent:{obsolete_shard}')
+            if not extra_shard_idx.exists() and not extra_shard_win.exists():
+                events.append(f'fsync:shards:absent:{extra_shard}')
+        elif ident == snap_dir_ident and not (snap_dir / f'{obsolete_snap}.sqlite3').exists() and not (snap_dir / f'{obsolete_snap}.json').exists():
+            events.append(f'fsync:snapshots:absent:{obsolete_snap}')
+        return res
+
+    def traced_finish(r, kind, identity):
+        events.append(f'finish:{kind}:{identity}')
+        return real_finish(r, kind, identity)
 
     with monkeypatch.context() as patch:
         patch.setattr(os, 'fsync', traced_fsync)
@@ -555,17 +567,21 @@ def test_prune_locked_fsyncs_deleted_target_dirs_before_finish_operation_and_pro
     assert not result['skipped_paths']
     assert not shard_journal.exists()
     assert not extra_folder.exists()
+    assert not extra_shard_idx.exists() and not extra_shard_win.exists()
     assert not (snap_dir / f'{obsolete_snap}.sqlite3').exists()
     assert f'finish:generation:{extra_gen}' in events
     assert f'finish:shard:{obsolete_shard}' in events
+    assert f'finish:shard:{extra_shard}' in events
     assert f'finish:snapshot:{obsolete_snap}' in events
-    # Every finish_operation must be preceded by an fsync of its corresponding target directory.
+    # Every finish_operation must be preceded by a successful real fsync observing target absence.
     gen_fin_idx = events.index(f'finish:generation:{extra_gen}')
     shard_fin_idx = events.index(f'finish:shard:{obsolete_shard}')
+    extra_shard_fin_idx = events.index(f'finish:shard:{extra_shard}')
     snap_fin_idx = events.index(f'finish:snapshot:{obsolete_snap}')
-    assert 'fsync:generations' in events[:gen_fin_idx]
-    assert 'fsync:shards' in events[:shard_fin_idx]
-    assert 'fsync:snapshots' in events[:snap_fin_idx]
+    assert f'fsync:generations:absent:{extra_gen}' in events[:gen_fin_idx]
+    assert f'fsync:shards:absent:{obsolete_shard}' in events[:shard_fin_idx]
+    assert f'fsync:shards:absent:{extra_shard}' in events[:extra_shard_fin_idx]
+    assert f'fsync:snapshots:absent:{obsolete_snap}' in events[:snap_fin_idx]
 
     # 3. Sibling _cleanup_uncommitted_build must ALSO keep shard build journal when shards/ fsync fails.
     uncommitted_sid = 'semshard_' + 'c' * 20
@@ -573,9 +589,12 @@ def test_prune_locked_fsyncs_deleted_target_dirs_before_finish_operation_and_pro
     pending_file = shards_dir / f'{uncommitted_sid}.pending.usearch'
     pending_file.write_bytes(b'uncommitted-shard')
 
+    cleanup_fsync_injected = [False]
+
     def always_fail_shards_fsync(fd):
         st = os.fstat(fd)
         if (st.st_dev, st.st_ino) == shards_dir_ident:
+            cleanup_fsync_injected[0] = True
             raise OSError(errno.EIO, 'synthetic cleanup shards fsync failure')
         return real_fsync(fd)
 
@@ -583,6 +602,7 @@ def test_prune_locked_fsyncs_deleted_target_dirs_before_finish_operation_and_pro
         patch.setattr(os, 'fsync', always_fail_shards_fsync)
         sem._cleanup_uncommitted_build(root, None, [uncommitted_sid])
 
+    assert cleanup_fsync_injected[0] is True
     assert not pending_file.exists()
     assert (root / 'operations' / f'shard-{uncommitted_sid}.json').is_file()
     # Maintenance cleans up the retained journal once fsync succeeds again.

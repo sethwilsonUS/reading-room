@@ -2630,25 +2630,32 @@ def test_missing_cached_windows_rejects_partial_window_map_while_crediting_intac
             beta_wid: (0, initial['works'][beta_wid]['windows']),
         }
         assert sem.estimate_update_disk(lib)['estimated_cache_growth_bytes'] == 0
-        damaged_idx_only_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
 
-        # 2. Partial sharded window map (1 row deleted; even with windows_bytes omitted so size doesn't mask it):
-        # must mark Alpha unverifiable (1, 1) and budget full cache growth in both estimators!
-        alpha_idx.write_bytes(saved_idx)
-        with open_sqlite(alpha_win) as wdb:
-            wdb.execute('DELETE FROM windows WHERE ordinal = ?', (alpha_entry['windows'] - 1,))
-            wdb.commit()
+        # 2. Partial sharded window map (1 row deleted; hold replacement artifact estimate constant by
+        # stripping windows_bytes and keeping the same damaged .usearch in both baseline and partial runs):
+        # must mark Alpha unverifiable (1, 1) and budget Alpha's full vector cache floor in BOTH estimators!
         no_win_size = json.loads(saved_cur)
         no_win_size['works'][alpha_wid].pop('windows_bytes', None)
         (sem_root / 'current.json').write_text(json.dumps(no_win_size))
         gen_manifest_path.write_text(json.dumps(no_win_size))
 
+        dims = initial['config']['dimensions']
+        alpha_full_cache_floor = alpha_entry['windows'] * (int(dims * 4 * 1.6) + 1024)
+        assert alpha_entry['windows'] >= 4
+        assert sem.estimate_update_disk(lib)['estimated_cache_growth_bytes'] == 0
+        intact_map_baseline_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+
+        with open_sqlite(alpha_win) as wdb:
+            wdb.execute('DELETE FROM windows WHERE ordinal = ?', (alpha_entry['windows'] - 1,))
+            wdb.commit()
+
         res_partial = sem._missing_cached_windows_by_work(sem_root, no_win_size, {alpha_wid, beta_wid})
         assert res_partial[alpha_wid] == (1, 1)
         assert res_partial[beta_wid] == (0, initial['works'][beta_wid]['windows'])
-        assert sem.estimate_update_disk(lib)['estimated_cache_growth_bytes'] > 0
+        assert sem.estimate_update_disk(lib)['estimated_cache_growth_bytes'] == alpha_full_cache_floor
         partial_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
-        assert partial_peak > damaged_idx_only_peak
+        assert partial_peak - intact_map_baseline_peak >= alpha_full_cache_floor
+        alpha_idx.write_bytes(saved_idx)
 
         # 3. Same row count as manifest but shifted ordinal range (1..N instead of 0..N-1) -> (1, 1).
         alpha_win.write_bytes(saved_win)
@@ -2690,3 +2697,113 @@ def test_missing_cached_windows_rejects_partial_window_map_while_crediting_intac
         alpha_win.write_bytes(saved_win)
         (sem_root / 'current.json').write_text(saved_cur)
         gen_manifest_path.write_text(saved_gen_manifest)
+
+
+def test_missing_current_pointer_rejects_partial_retained_shard_cache_credit_while_crediting_complete_map(
+    tmp_path, monkeypatch
+):
+    from book_library.storage import open_sqlite
+
+    root = tmp_path / 'books'
+    make_distinct_book(root / 'Alpha' / 'Alpha.docx', chapters=10, words_per_para=30, seed='larch')
+    lib = Library(root, free_space=lambda _p: 50_000_000_000)
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    fake_openai(monkeypatch, lib.state)
+
+    initial = sem.build_index(lib)
+    sem_root = lib.state / 'semantic'
+    alpha_wid = next(iter(initial['works']))
+    alpha_entry = initial['works'][alpha_wid]
+    assert alpha_entry['windows'] >= 4
+    alpha_idx = sem_root / alpha_entry['index_file']
+    alpha_win = sem_root / alpha_entry['windows_file']
+    saved_win = alpha_win.read_bytes()
+
+    # Remove current.json AND delete the .usearch index while keeping the complete windows.sqlite3
+    # and content.sqlite3 cache (crash-resume scenario where index must be rebuilt).
+    (sem_root / 'current.json').unlink()
+    shutil.rmtree(sem_root / 'generations')
+    alpha_idx.unlink()
+
+    # Baseline without any retained shard or cache credit (full initial peak).
+    alpha_win.unlink()
+    uncached_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+    alpha_win.write_bytes(saved_win)
+
+    # 1. Complete retained window map keeps cache credit even when .usearch is missing.
+    credited_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+    assert credited_peak < uncached_peak
+
+    # 2. Partial retained window map (1 row deleted; remaining hashes still in content.sqlite3)
+    # MUST NOT be credited as a complete cache hit -> falls back to full uncached peak.
+    with open_sqlite(alpha_win) as wdb:
+        wdb.execute('DELETE FROM windows WHERE ordinal = ?', (alpha_entry['windows'] - 1,))
+        wdb.commit()
+    partial_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+    assert partial_peak == uncached_peak
+
+    # 3. Same row count as metadata but shifted ordinal range (1..N) MUST NOT be credited.
+    alpha_win.write_bytes(saved_win)
+    with open_sqlite(alpha_win) as wdb:
+        for old_ord in range(alpha_entry['windows'] - 1, -1, -1):
+            wdb.execute('UPDATE windows SET ordinal = ? WHERE ordinal = ?', (old_ord + 1, old_ord))
+        wdb.commit()
+    shifted_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+    assert shifted_peak == uncached_peak
+
+    # 4. NULL text_hash row inside retained shard MUST NOT be credited.
+    alpha_win.write_bytes(saved_win)
+    with open_sqlite(alpha_win) as wdb:
+        wdb.execute('UPDATE windows SET text_hash = NULL WHERE ordinal = 0')
+        wdb.commit()
+    null_hash_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+    assert null_hash_peak == uncached_peak
+
+
+def test_intake_semantic_malformed_journal_pauses_with_journal_reason_not_provider(tmp_path, monkeypatch):
+    from book_library.semantic_retention import SemanticJournalError
+
+    root = tmp_path / 'books'
+    make_book(root / 'Alpha' / 'Alpha.docx', chapters=1, repeats=1)
+    lib = Library(root, free_space=lambda _p: 50_000_000_000)
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    openai_calls = fake_openai(monkeypatch, lib.state)
+    sem.build_index(lib)
+
+    incoming = make_distinct_book(root / 'Incoming' / 'Incoming.docx', chapters=3, words_per_para=20, seed='hazel')
+    job = intake.enqueue_intake(lib, incoming.parent, {'provider': 'local', 'metadata': {'title': 'Incoming'}})
+    assert intake.run_next(lib) is True
+    assert intake.intake_status(lib, job['id'])['stage'] == 'semantic'
+
+    # Plant a malformed semantic operation journal before the semantic intake stage runs.
+    ops_dir = lib.state / 'semantic' / 'operations'
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    bad_journal = ops_dir / 'shard-corrupt.json'
+    bad_journal.write_text('{not-json')
+
+    calls_before = len(openai_calls)
+    assert intake.run_next(lib) is True
+    paused = intake.intake_status(lib, job['id'])
+    assert paused['status'] == 'paused'
+    assert paused['reason_code'] == 'semantic_journal'
+    assert paused['reason_code'] != 'provider'
+    assert paused['reason_code'] != 'budget'
+    assert 'journal' in paused['reason'].lower()
+    assert 'budget' not in paused['reason'].lower()
+    assert 'provider' not in paused['reason'].lower()
+    assert str(lib.state) not in paused['reason']
+    assert str(lib.state) not in paused.get('semantic_reason', '')
+    assert len(openai_calls) == calls_before
+
+    # Resuming while the malformed journal remains on disk raises SemanticJournalError (a ValueError).
+    with pytest.raises(SemanticJournalError, match='unreadable or invalid'):
+        intake.resume_intake(lib, job['id'], paused['version'])
+
+    # Once repaired, resuming and running completes the semantic intake stage cleanly.
+    bad_journal.unlink()
+    intake.resume_intake(lib, job['id'], paused['version'])
+    assert intake.run_next(lib) is True
+    after_resume = intake.intake_status(lib, job['id'])
+    assert after_resume['readiness']['semantic'] == 'ready'
