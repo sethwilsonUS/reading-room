@@ -1772,12 +1772,13 @@ def test_damaged_shard_still_recovers_openai_initial_complete_on_build_and_rollb
     gen_intake = sem._current(lib)
     assert not read_json(lib.state / 'config.json')['semantic'].get('openai_initial_complete')
 
-    # 2. Whole-library initial build completes, then simulate lost flag AND damaged shard payload.
+    # 2. Whole-library initial build completes, then simulate lost flag AND damaged shard payload
+    # on a work exclusive to gen_whole (not shared with gen_intake).
     lib.sync(semantic=False)
     gen_whole = sem.build_index(lib)
     assert gen_whole['budget_scope'] == 'initial' and gen_whole['initial_build_completed'] is True
     sem_root = sem._root(lib)
-    damaged_wid = next(iter(gen_whole['works']))
+    damaged_wid = next(w for w in gen_whole['works'] if w not in gen_intake['works'])
     win_path = sem_root / gen_whole['works'][damaged_wid]['windows_file']
     orig_win = win_path.read_bytes()
     orig_st = win_path.lstat()
@@ -1804,6 +1805,11 @@ def test_damaged_shard_still_recovers_openai_initial_complete_on_build_and_rollb
     assert healed['budget_scope'] == 'monthly'
     assert read_json(lib.state / 'config.json')['semantic'].get('openai_initial_complete') is True
     assert healed['embedded_windows'] == 0 and calls == []
+
+    # 4. Corrupt SQLite on the retained rollback target (gen_whole) raises a clean ValueError
+    # rather than leaking raw sqlite3.DatabaseError.
+    with pytest.raises(ValueError, match='failed integrity check'):
+        sem.rollback_semantic_generation(lib, target_generation=gen_whole['generation'])
 
 
 def test_estimate_update_disk_counts_empty_work_authorized_files(tmp_path, monkeypatch):

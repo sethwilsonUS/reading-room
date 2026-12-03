@@ -2264,23 +2264,26 @@ def _verify_rollback_target(
                 raise ValueError(f"Rollback semantic shard index size mismatch: {entry['shard_id']}")
             if 'windows_bytes' in entry and win_st.st_size != entry['windows_bytes']:
                 raise ValueError(f"Rollback semantic shard windows size mismatch: {entry['shard_id']}")
-            with open_sqlite(win_path.as_uri() + '?mode=ro', uri=True) as sdb:
-                if sdb.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
-                    raise ValueError(f"Rollback semantic shard failed integrity check: {entry['shard_id']}")
-                meta = dict(sdb.execute('SELECT key, value FROM metadata').fetchall())
-                if (
-                    meta.get('shard_id') != entry['shard_id']
-                    or meta.get('work_id') != wid
-                    or meta.get('windows') != str(entry['windows'])
-                ):
-                    raise ValueError(f"Rollback semantic shard metadata mismatch: {entry['shard_id']}")
-                row_count, min_ord, max_ord = sdb.execute(
-                    'SELECT count(*), min(ordinal), max(ordinal) FROM windows'
-                ).fetchone()
-                expected_count = entry['windows']
-                if row_count != expected_count or min_ord != 0 or max_ord != expected_count - 1:
-                    raise ValueError(f"Rollback semantic shard windows mapping incomplete: {entry['shard_id']}")
-            idx_meta = Index.metadata(str(idx_path))
+            try:
+                with open_sqlite(win_path.as_uri() + '?mode=ro&immutable=1', uri=True) as sdb:
+                    if sdb.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+                        raise ValueError(f"Rollback semantic shard failed integrity check: {entry['shard_id']}")
+                    meta = dict(sdb.execute('SELECT key, value FROM metadata').fetchall())
+                    if (
+                        meta.get('shard_id') != entry['shard_id']
+                        or meta.get('work_id') != wid
+                        or meta.get('windows') != str(entry['windows'])
+                    ):
+                        raise ValueError(f"Rollback semantic shard metadata mismatch: {entry['shard_id']}")
+                    row_count, min_ord, max_ord = sdb.execute(
+                        'SELECT count(*), min(ordinal), max(ordinal) FROM windows'
+                    ).fetchone()
+                    expected_count = entry['windows']
+                    if row_count != expected_count or min_ord != 0 or max_ord != expected_count - 1:
+                        raise ValueError(f"Rollback semantic shard windows mapping incomplete: {entry['shard_id']}")
+                idx_meta = Index.metadata(str(idx_path))
+            except (sqlite3.Error, RuntimeError, OSError):
+                raise ValueError(f"Rollback semantic shard failed integrity check: {entry['shard_id']}") from None
             if idx_meta.get('count_present') != entry['windows']:
                 raise ValueError(f"Rollback semantic shard index count mismatch: {entry['shard_id']}")
             if expected_dims is not None and idx_meta.get('dimensions') != expected_dims:
@@ -2293,19 +2296,25 @@ def _verify_rollback_target(
         raise ValueError(f"Rollback semantic generation files are missing: {info.get('generation')}")
     win_count = info.get('windows')
     if type(win_count) is int and win_count > 0:
-        idx_meta = Index.metadata(str(idx_path))
+        try:
+            idx_meta = Index.metadata(str(idx_path))
+        except (RuntimeError, OSError):
+            raise ValueError(f"Rollback semantic index failed integrity check: {info.get('generation')}") from None
         if idx_meta.get('count_present') != win_count:
             raise ValueError(f"Rollback semantic index count mismatch: {info.get('generation')}")
         if expected_dims is not None and idx_meta.get('dimensions') != expected_dims:
             raise ValueError(f"Rollback semantic index dimensions mismatch: {info.get('generation')}")
-        with open_sqlite(win_path.as_uri() + '?mode=ro', uri=True) as wdb:
-            if wdb.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
-                raise ValueError(f"Rollback semantic windows map failed integrity check: {info.get('generation')}")
-            row_count, min_ord, max_ord = wdb.execute(
-                'SELECT count(*), min(ordinal), max(ordinal) FROM windows'
-            ).fetchone()
-            if row_count != win_count or min_ord != 0 or max_ord != win_count - 1:
-                raise ValueError(f"Rollback semantic windows mapping incomplete: {info.get('generation')}")
+        try:
+            with open_sqlite(win_path.as_uri() + '?mode=ro&immutable=1', uri=True) as wdb:
+                if wdb.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+                    raise ValueError(f"Rollback semantic windows map failed integrity check: {info.get('generation')}")
+                row_count, min_ord, max_ord = wdb.execute(
+                    'SELECT count(*), min(ordinal), max(ordinal) FROM windows'
+                ).fetchone()
+                if row_count != win_count or min_ord != 0 or max_ord != win_count - 1:
+                    raise ValueError(f"Rollback semantic windows mapping incomplete: {info.get('generation')}")
+        except (sqlite3.Error, OSError):
+            raise ValueError(f"Rollback semantic windows map failed integrity check: {info.get('generation')}") from None
 
 
 def rollback_semantic_generation(lib, target_generation: str | None = None) -> dict[str, Any]:
