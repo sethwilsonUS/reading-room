@@ -150,21 +150,34 @@ def test_estimates_derive_from_actual_artifact_sizes_and_appear_in_storage_and_s
     large_pre = disk_space_report(Library(large_root, free_space=lambda _p: 8_000_000_000))
     assert large_pre['estimates']['exact_peak_bytes'] > small_pre['estimates']['exact_peak_bytes']
 
-    # Post-exact sync: exact estimate tracks actual generation DB size on disk.
+    # Post-exact sync: exact estimate tracks actual generation size on disk.
+    from book_library import exact_index
+
+    def _active_exact_bytes(library: Library) -> int:
+        active = library._active()
+        gen_root = library.state / 'generations'
+        if exact_index.is_sharded_active(active):
+            manifest = exact_index.load_active_manifest(library, active)
+            total = (gen_root / active['manifest']).stat().st_size
+            for entry in manifest['works'].values():
+                total += (gen_root / entry['shard_file']).stat().st_size
+            return total
+        return (gen_root / active['database']).stat().st_size
+
     lib = Library(small_root, free_space=lambda _p: 20_000_000_000)
     lib.sync(semantic=False)
-    gen_path = lib.state / 'generations' / lib._active()['database']
+    first_gen_bytes = _active_exact_bytes(lib)
     first_report = lib.status()['disk']
     first_storage = storage(lib)['disk']
     assert first_report == first_storage
-    assert first_report['estimates']['basis']['current_exact_generation_bytes'] == gen_path.stat().st_size
+    assert first_report['estimates']['basis']['current_exact_generation_bytes'] == first_gen_bytes
 
     make_book(small_root / 'Extra' / 'Extra.docx', chapters=14, repeats=20)
     lib.sync(semantic=False)
-    bigger_gen_path = lib.state / 'generations' / lib._active()['database']
-    assert bigger_gen_path.stat().st_size > gen_path.stat().st_size
+    bigger_gen_bytes = _active_exact_bytes(lib)
+    assert bigger_gen_bytes > first_gen_bytes
     second_report = lib.status()['disk']
-    assert second_report['estimates']['basis']['current_exact_generation_bytes'] == bigger_gen_path.stat().st_size
+    assert second_report['estimates']['basis']['current_exact_generation_bytes'] == bigger_gen_bytes
     assert second_report['estimates']['exact_peak_bytes'] > first_report['estimates']['exact_peak_bytes']
 
     # Semantic build: semantic estimate tracks actual index.usearch and snapshot DB sizes.
@@ -609,8 +622,18 @@ def test_corrupt_pointers_symlink_traversal_and_engine_scaling(tmp_path):
     local_est = disk_space_report(lib, engine='local')['estimates']['semantic_peak_bytes']
     assert openai_est > local_est
 
-    # Corrupt current.json falls back cleanly to scanning generations/*.sqlite3.
-    gen_size = (lib.state / 'generations' / lib._active()['database']).stat().st_size
+    # Corrupt current.json falls back cleanly to scanning retained generations on disk.
+    from book_library import exact_index
+
+    active = lib._active()
+    gen_root = lib.state / 'generations'
+    if exact_index.is_sharded_active(active):
+        manifest = exact_index.load_active_manifest(lib, active)
+        gen_size = (gen_root / active['manifest']).stat().st_size + sum(
+            (gen_root / entry['shard_file']).stat().st_size for entry in manifest['works'].values()
+        )
+    else:
+        gen_size = (gen_root / active['database']).stat().st_size
     (lib.state / 'current.json').write_text('{corrupt')
     fallback = disk_space_report(lib)
     assert fallback['estimates']['basis']['current_exact_generation_bytes'] == gen_size
@@ -1015,11 +1038,13 @@ def test_retitled_book_after_exact_sync_budgets_vector_cache_growth(tmp_path, mo
     lib.sync(semantic=False)
     assert disk_space_report(lib)['estimates']['semantic_peak_bytes'] == covered_peak
 
-    # Re-publish semantic on the current exact generation so the published exact DB is retained
+    # Re-publish semantic on the current exact generation so the published exact generation is retained
     # alongside the post-retitle exact generation, allowing a real Path A vs Path B comparison.
     baseline_sem = sem.build_index(lib)
-    baseline_exact_db = lib.state / 'generations' / f"{baseline_sem['exact_generation']}.sqlite3"
-    assert baseline_exact_db.is_file()
+    baseline_exact_dir = lib.state / 'generations' / baseline_sem['exact_generation']
+    baseline_exact_file = lib.state / 'generations' / f"{baseline_sem['exact_generation']}.sqlite3"
+    baseline_exact_artifact = baseline_exact_dir if baseline_exact_dir.is_dir() else baseline_exact_file
+    assert baseline_exact_artifact.exists()
     covered_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
 
     # Retitling Beta changes window headers -> detected before exact sync (pending curation)
@@ -1029,17 +1054,20 @@ def test_retitled_book_after_exact_sync_budgets_vector_cache_growth(tmp_path, mo
     assert pending_retitle_peak > covered_peak
 
     lib.sync(semantic=False)
-    # Path A: previous exact generation DB is still present on disk and compared directly.
-    assert baseline_exact_db.is_file()
+    # Path A: previous exact generation is still present on disk and compared directly.
+    assert baseline_exact_artifact.exists()
     retitled_report = disk_space_report(lib)['estimates']
     assert retitled_report['basis']['pending_source_bytes'] == 0
     retitled_peak = retitled_report['semantic_peak_bytes']
     assert retitled_peak > covered_peak
 
-    # Path B: remove the retained baseline exact DB (without missing_ok) and confirm
+    # Path B: remove the retained baseline exact generation and confirm
     # published snapshot header comparison independently detects the same retitle.
-    baseline_exact_db.unlink()
-    assert not baseline_exact_db.exists()
+    if baseline_exact_artifact.is_dir():
+        shutil.rmtree(baseline_exact_artifact)
+    else:
+        baseline_exact_artifact.unlink()
+    assert not baseline_exact_artifact.exists()
     assert disk_space_report(lib)['estimates']['semantic_peak_bytes'] == retitled_peak
 
     # Space that only held the old covered peak refuses the semantic build before writing or reserving.

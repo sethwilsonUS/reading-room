@@ -119,23 +119,50 @@ def save_structure_cache(state, signature, record):
 
 def _references(lib):
     """Protect references from every remaining exact generation, including rollback."""
+    from .exact_index import GENERATION_FORMAT, _sharded_generation_info, is_sharded_active
     generations = lib.state / 'generations'
     current_path = lib.state / 'current.json'
     if not _ordinary(generations, directory=True) or not _ordinary(current_path):
         raise ValueError('Published exact generations are unavailable; structure retention deferred.')
     current = read_json(current_path)
     active = current.get('generation') if isinstance(current, dict) else None
-    if (not isinstance(active, str) or not GENERATION.fullmatch(active)
-            or current.get('database') != active + '.sqlite3'):
+    if not isinstance(active, str) or not GENERATION.fullmatch(active):
+        raise ValueError('Exact generation identity is inconsistent; structure retention deferred.')
+    if is_sharded_active(current):
+        if current.get('format') != GENERATION_FORMAT or current.get('manifest') != f'{active}/generation.json':
+            raise ValueError('Exact generation identity is inconsistent; structure retention deferred.')
+    elif current.get('database') != active + '.sqlite3':
         raise ValueError('Exact generation identity is inconsistent; structure retention deferred.')
     references = set()
     seen = set()
     for path in generations.iterdir():
-        if path.name == '.DS_Store' and _ordinary(path):
+        if path.name in ('.DS_Store', 'readers.lock') and _ordinary(path):
+            continue
+        if path.name in ('shards', 'operations') and _ordinary(path, directory=True):
+            continue
+        if _ordinary(path, directory=True) and GENERATION.fullmatch(path.name):
+            if path.name in seen:
+                raise ValueError('Conflicting exact generation representations; structure retention deferred.')
+            manifest, _ = _sharded_generation_info(generations, path)
+            for work_id, entry in manifest['works'].items():
+                shard_path = generations / entry['shard_file']
+                with connect(shard_path) as db:
+                    rows = db.execute('SELECT data FROM works WHERE id=?', (work_id,)).fetchall()
+                    if len(rows) != 1:
+                        raise ValueError('Exact generation shard metadata is incomplete; structure retention deferred.')
+                    work = json.loads(rows[0][0])
+                    report = work.get('structure', {}) if isinstance(work, dict) else {}
+                    signature = report.get('source_signature') if isinstance(report, dict) else None
+                    if not isinstance(signature, str) or not SIGNATURE.fullmatch(signature):
+                        raise ValueError('Exact generation structure references are incomplete; retention deferred.')
+                    references.add(signature)
+            seen.add(path.name)
             continue
         if (not _ordinary(path) or path.suffix != '.sqlite3'
                 or not GENERATION.fullmatch(path.stem)):
             raise ValueError('Unrecognized exact generation state; structure retention deferred.')
+        if path.stem in seen:
+            raise ValueError('Conflicting exact generation representations; structure retention deferred.')
         with connect(path) as db:
             identity = db.execute("SELECT value FROM metadata WHERE key='generation'").fetchone()
             if not identity or identity[0] != path.stem:

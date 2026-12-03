@@ -140,11 +140,26 @@ def refresh_acquisition_statuses(lib, cat, *, published=None):
             # Read the exact index, never the original archives. An absent vector
             # is excused only when that file has no searchable passage content.
             with lib._db() as db:
-                readable = {row[0] for row in db.execute("""
-                    SELECT DISTINCT source.value FROM passages p,
-                    json_each(p.data, '$.file_ids') AS source
-                    WHERE p.boilerplate=0 AND length(trim(p.text))>0
-                """)}
+                if getattr(db, 'is_sharded', False):
+                    candidate_works = {
+                        cat['files'][fid]['work_id']
+                        for fid in candidates
+                        if fid in cat.get('files', {}) and cat['files'][fid].get('work_id') in db.manifest['works']
+                    }
+                    readable = set()
+                    for _wid, shard_db in db.iter_work_shards(sorted(candidate_works)):
+                        for row in shard_db.execute("""
+                            SELECT DISTINCT source.value FROM passages p,
+                            json_each(p.data, '$.file_ids') AS source
+                            WHERE p.boilerplate=0 AND length(trim(p.text))>0
+                        """):
+                            readable.add(row[0])
+                else:
+                    readable = {row[0] for row in db.execute("""
+                        SELECT DISTINCT source.value FROM passages p,
+                        json_each(p.data, '$.file_ids') AS source
+                        WHERE p.boilerplate=0 AND length(trim(p.text))>0
+                    """)}
             empty = candidates - readable
             if active.get('allowed_file_ids') is not None:
                 empty &= set(active['allowed_file_ids'])
@@ -332,12 +347,24 @@ def _snapshot(lib, config, cache, *, allowed_file_ids=None, source_bindings=None
         raise ValueError('Build the exact-text index before semantic indexing.')
     if expected_generation is not None and generation != expected_generation:
         raise ExactGenerationChanged('The exact index changed before semantic indexing started; retry to check disk space against the current exact index.')
-    database = active.get('database')
-    if not isinstance(database, str) or not database or '/' in database or '\\' in database or database in ('.', '..'):
-        raise ValueError('Build the exact-text index before semantic indexing.')
-    db_path = lib.state / 'generations' / database
-    if db_path.is_symlink() or not db_path.is_file():
-        raise ValueError('Build the exact-text index before semantic indexing.')
+    from . import exact_index
+    if exact_index.is_sharded_active(active):
+        try:
+            manifest = exact_index.load_active_manifest(lib, active)
+            gen_root = exact_index.generations_root(lib)
+            for work_entry in manifest['works'].values():
+                sp = gen_root / work_entry['shard_file']
+                if sp.is_symlink() or not sp.is_file():
+                    raise ValueError('Build the exact-text index before semantic indexing.')
+        except (ValueError, KeyError, TypeError, OSError):
+            raise ValueError('Build the exact-text index before semantic indexing.') from None
+    else:
+        database = active.get('database')
+        if not isinstance(database, str) or not database or '/' in database or '\\' in database or database in ('.', '..'):
+            raise ValueError('Build the exact-text index before semantic indexing.')
+        db_path = lib.state / 'generations' / database
+        if db_path.is_symlink() or not db_path.is_file():
+            raise ValueError('Build the exact-text index before semantic indexing.')
     cat = lib._catalog()
     identity = {'exact_generation': generation, 'config': config,
                 'windowing': 2 if config.get('window_tokenizer') == openai_windowing.TOKENIZER else 1}
@@ -391,8 +418,24 @@ def _snapshot(lib, config, cache, *, allowed_file_ids=None, source_bindings=None
         works = set()
         files = set()
         counter = 0
-        with connect(db_path) as source:
-            for p in source.execute('SELECT p.*, w.title FROM passages p JOIN works w ON w.id=p.work_id WHERE p.boilerplate=0 ORDER BY p.work_id,p.ordinal'):
+        with lib._db() as source:
+            if getattr(source, 'is_sharded', False):
+                if expected_generation is not None and source.generation != expected_generation:
+                    raise ExactGenerationChanged('The exact index changed before semantic indexing started; retry to check disk space against the current exact index.')
+                def _iter_passages():
+                    for _wid, shard_db in source.iter_work_shards(sorted(source.work_order)):
+                        yield from shard_db.execute(
+                            'SELECT p.*, w.title FROM passages p JOIN works w ON w.id=p.work_id '
+                            'WHERE p.boilerplate=0 ORDER BY p.ordinal'
+                        )
+                passage_iter = _iter_passages()
+            else:
+                if expected_generation is not None:
+                    gen_row = source.execute("SELECT value FROM metadata WHERE key='generation'").fetchone()
+                    if not gen_row or gen_row[0] != expected_generation:
+                        raise ExactGenerationChanged('The exact index changed before semantic indexing started; retry to check disk space against the current exact index.')
+                passage_iter = source.execute('SELECT p.*, w.title FROM passages p JOIN works w ON w.id=p.work_id WHERE p.boilerplate=0 ORDER BY p.work_id,p.ordinal')
+            for p in passage_iter:
                 data = json.loads(p['data'])
                 file_ids = data['file_ids']
                 if allowed is not None and not set(file_ids).issubset(allowed):

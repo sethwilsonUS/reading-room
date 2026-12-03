@@ -1,7 +1,7 @@
 from __future__ import annotations
 import collections, copy, gzip, hashlib, json, os, re, sqlite3, time, unicodedata
 from pathlib import Path
-from . import block_records
+from . import block_records, exact_index
 from .storage import now, uid, stable, digest, read_json, atomic_json, writer, append_jsonl, jsonl, SCHEMA, connect
 from .defaults import FOCUSES, TAXONOMY
 from .install_defaults import default_library_root
@@ -9,7 +9,7 @@ from .install_defaults import default_library_root
 FACETS = {'subjects','disciplines','themes','motifs','questions','forms','people','places','works','artworks','biblical_references','periods','cultures','traditions','media','approaches'}
 STOP = set('a an the of for to in on with and or is are was were how what which who why when does do can about from by into as that this me find show passages passage book books discuss discussion'.split())
 EXTRACT_VERSION = '2'
-INDEX_VERSION = '7'  # Normalized single-fact block storage.
+INDEX_VERSION = '8'  # Per-book incremental exact shards.
 
 
 def norm(text):
@@ -71,9 +71,7 @@ class Library:
     def _curation(self): return jsonl(self.state/'curation.jsonl')
     def _active(self): return read_json(self.state/'current.json',{})
     def _db(self):
-        active=self._active()
-        if not active: raise ValueError('No index yet. Run library sync.')
-        return connect(self.state/'generations'/active['database'])
+        return exact_index.open_exact_db(self)
 
     def _initialize(self):
         from .public_config import initialize, is_existing_library
@@ -310,7 +308,28 @@ class Library:
             if exact_build_needed(self,rebuild=rebuild):
                 _check_exact_space()
                 checked_exact=True
-            self._initialize(); cat=self._catalog(); bootstrapped=self._bootstrap(cat)
+            def _work_file_fingerprints(catalog):
+                by_work=collections.defaultdict(list)
+                for item in catalog.get('files',{}).values():
+                    wid=item.get('work_id')
+                    if wid:
+                        by_work[wid].append((
+                            item.get('id'),
+                            item.get('sequence'),
+                            item.get('sha256'),
+                            bool(item.get('available')),
+                            item.get('state'),
+                            item.get('extract_version'),
+                        ))
+                return {
+                    wid:tuple(sorted(entries,key=lambda e:(e[1] if e[1] is not None else -1,str(e[0]))))
+                    for wid,entries in by_work.items()
+                }
+            self._initialize(); cat=self._catalog()
+            old_catalog_signature=catalog_signature(cat)
+            old_file_fingerprints=_work_file_fingerprints(cat)
+            old_work_records=copy.deepcopy(cat.get('works',{}))
+            bootstrapped=self._bootstrap(cat)
             inventory=self._inventory()  # Complete scan must succeed before missing-file tombstones.
             bypath={f['path']:f for f in cat['files'].values()}
             missing=[f for f in cat['files'].values() if f['path'] not in inventory]
@@ -371,71 +390,167 @@ class Library:
             from .structure import ANALYZER_VERSION
             curation_hash=digest(self.state/'curation.jsonl') if (self.state/'curation.jsonl').exists() else ''
             source_signature=catalog_signature(cat)
-            if not changed and not rebuild and current and current.get('index_version')==INDEX_VERSION and current.get('structure_version')==ANALYZER_VERSION and current.get('curation_hash')==curation_hash and current.get('source_signature')==source_signature:
+            if not changed and not rebuild and current and current.get('format')==exact_index.GENERATION_FORMAT and current.get('index_version')==INDEX_VERSION and current.get('structure_version')==ANALYZER_VERSION and current.get('curation_hash')==curation_hash and current.get('source_signature')==source_signature and exact_index.active_shards_intact(self,current):
                 from .semantic_library import refresh_acquisition_statuses
                 if refresh_acquisition_statuses(self,cat):
                     atomic_json(self.state/'catalog.json',cat)
-                from .storage_maintenance import maintain_structure_caches
+                from .storage_maintenance import maintain_exact_generations, maintain_structure_caches
+                exact_retention=maintain_exact_generations(self)
                 retention=maintain_structure_caches(self)
-                return {'changed':False,'extracted':0,'generation':current['generation'],'seconds':round(time.perf_counter()-start,3),'errors':errors,'structure_retention':retention}
+                return {'changed':False,'extracted':0,'generation':current['generation'],'seconds':round(time.perf_counter()-start,3),'errors':errors,'exact_retention':exact_retention,'structure_retention':retention}
             if not checked_exact:
                 _check_exact_space(post_init=True)
-            cat['updated_at']=now(); atomic_json(self.state/'catalog.json',cat)
-            # Extraction caches are disposable. Before publishing a new generation,
-            # repair missing/corrupt derived data from its intact source. A damaged
-            # cache must not disable healthy books or require another download.
-            for f in cat['files'].values():
-                if not f.get('available') or f.get('state')!='ready': continue
-                cache=self.state/'extractions'/f['cache']
-                try:
-                    with gzip.open(cache,'rt',encoding='utf-8') as inp: cached=json.load(inp)
-                    if not isinstance(cached,dict) or not isinstance(cached.get('blocks'),list):
-                        raise ValueError('Invalid extraction cache structure')
-                    if any(not isinstance(b,dict) or b.get('ordinal')!=i or not isinstance(b.get('kind'),str) or not isinstance(b.get('text'),str) or not isinstance(b.get('locator'),dict) for i,b in enumerate(cached['blocks'])):
-                        raise ValueError('Invalid extraction cache block')
-                except (OSError,EOFError,ValueError,TypeError,zlib.error):
-                    try:
-                        cached=extract_file(Path(f['path']));tmp=cache.with_suffix('.repair.tmp')
-                        with gzip.open(tmp,'wt',encoding='utf-8') as out: json.dump(cached,out,ensure_ascii=False)
-                        os.replace(tmp,cache);extracted+=1
-                        f['error']=None
-                    except Exception as exc:
-                        f.update(state='failed',error=f'{type(exc).__name__}: {exc}')
-                        errors.append({'path':f['path'],'error':f['error']})
-            source_signature=catalog_signature(cat)
-            atomic_json(self.state/'catalog.json',cat)
-            gen=uid('gen'); dbfile=self.state/'generations'/(gen+'.sqlite3'); db=sqlite3.connect(dbfile)
-            try:
-                from .passage_history import snapshot
-                snapshot(self)
-                from .structure import STRUCTURE_SCHEMA
-                db.executescript(SCHEMA)
-                db.executescript(STRUCTURE_SCHEMA)
-                self._prepare_section_registry()
-                works,edits=self._effective(cat)
+            cat['updated_at']=now()
+
+            self._prepare_section_registry()
+            works,edits=self._effective(cat)
+            old_manifest=None
+            reused_works={}
+            to_build=[]
+            old_work_ids=set()
+            from contextlib import nullcontext
+            with (self._db() if current else nullcontext()) as old_conn:
+                if not rebuild and getattr(old_conn,'is_sharded',False):
+                    old_manifest=old_conn.manifest
+                if old_conn is not None:
+                    if getattr(old_conn,'is_sharded',False):
+                        old_work_ids=set(old_conn.work_order)
+                    else:
+                        old_work_ids={r[0] for r in old_conn.execute('SELECT id FROM works')}
+                unreadable_edit_works=set()
+                edits_by_work=exact_index.resolve_edit_owners(
+                    self,old_conn,edits,cat,self._section_registry,
+                    unreadable_works=unreadable_edit_works,
+                )
+                work_files={}
+                work_sigs={}
                 for workid,w in works.items():
                     files=sorted([f for f in cat['files'].values() if f['work_id']==workid],key=lambda f:(f['sequence'],f['path']))
+                    work_files[workid]=files
+                    work_sig=exact_index.compute_work_signature(
+                        workid,w,files,edits_by_work.get(workid,()),self.state,
+                        index_version=INDEX_VERSION,extract_version=EXTRACT_VERSION,
+                        structure_version=ANALYZER_VERSION,block_format=block_records.BLOCK_FORMAT,
+                    )
+                    work_sigs[workid]=work_sig
+                    old_entry=old_manifest['works'].get(workid) if old_manifest else None
+                    if not rebuild and workid not in unreadable_edit_works and exact_index.can_reuse_shard(self,workid,old_entry,work_sig):
+                        reused_works[workid]=old_entry
+                    else:
+                        to_build.append(workid)
+
+                # Extraction caches are disposable. Before rebuilding affected works,
+                # repair missing/corrupt derived data from its intact source without
+                # reopening untouched books' caches.
+                repaired_works=set()
+                for workid in to_build:
+                    for f in work_files[workid]:
+                        if not f.get('available') or f.get('state')!='ready': continue
+                        cache=self.state/'extractions'/f['cache']
+                        try:
+                            with gzip.open(cache,'rt',encoding='utf-8') as inp: cached=json.load(inp)
+                            if not isinstance(cached,dict) or not isinstance(cached.get('blocks'),list):
+                                raise ValueError('Invalid extraction cache structure')
+                            if any(not isinstance(b,dict) or b.get('ordinal')!=i or not isinstance(b.get('kind'),str) or not isinstance(b.get('text'),str) or not isinstance(b.get('locator'),dict) for i,b in enumerate(cached['blocks'])):
+                                raise ValueError('Invalid extraction cache block')
+                        except (OSError,EOFError,ValueError,TypeError,zlib.error):
+                            try:
+                                cached=extract_file(Path(f['path']));tmp=cache.with_suffix('.repair.tmp')
+                                with gzip.open(tmp,'wt',encoding='utf-8') as out: json.dump(cached,out,ensure_ascii=False)
+                                os.replace(tmp,cache);extracted+=1
+                                f['error']=None
+                            except Exception as exc:
+                                f.update(state='failed',error=f'{type(exc).__name__}: {exc}')
+                                errors.append({'path':f['path'],'error':f['error']})
+                            repaired_works.add(workid)
+
+                for workid in repaired_works:
+                    work_sigs[workid]=exact_index.compute_work_signature(
+                        workid,works[workid],work_files[workid],edits_by_work.get(workid,()),self.state,
+                        index_version=INDEX_VERSION,extract_version=EXTRACT_VERSION,
+                        structure_version=ANALYZER_VERSION,block_format=block_records.BLOCK_FORMAT,
+                    )
+
+                affected_old_work_ids=(set(to_build) & old_work_ids) | (old_work_ids - set(works))
+                repairable_unchanged_works=set()
+                if (
+                    old_conn is not None
+                    and getattr(old_conn,'is_sharded',False)
+                    and isinstance(current,dict)
+                    and old_catalog_signature==current.get('source_signature')
+                    and curation_hash==current.get('curation_hash','')
+                    and old_conn.manifest.get('index_version')==INDEX_VERSION
+                    and old_conn.manifest.get('extract_version')==EXTRACT_VERSION
+                    and old_conn.manifest.get('structure_version')==ANALYZER_VERSION
+                    and old_conn.manifest.get('block_format')==block_records.BLOCK_FORMAT
+                ):
+                    new_file_fingerprints=_work_file_fingerprints(cat)
+                    for wid in affected_old_work_ids:
+                        if (
+                            wid in works
+                            and old_file_fingerprints.get(wid)==new_file_fingerprints.get(wid)
+                            and old_work_records.get(wid)==cat.get('works',{}).get(wid)
+                            and all(f.get('state')!='failed' for f in work_files.get(wid,()))
+                        ):
+                            repairable_unchanged_works.add(wid)
+                if old_conn is not None and affected_old_work_ids:
+                    from .passage_history import snapshot
+                    snapshot(
+                        self,
+                        work_ids=affected_old_work_ids,
+                        old_db=old_conn,
+                        allow_unreadable_work_ids=repairable_unchanged_works,
+                    )
+
+            source_signature=catalog_signature(cat)
+            atomic_json(self.state/'catalog.json',cat)
+            gen_root=exact_index.generations_root(self)
+            prev_gen=current.get('generation') if isinstance(current,dict) and exact_index.GENERATION_RE.fullmatch(str(current.get('generation',''))) else None
+            gen=uid('gen')
+            exact_index.begin_operation(gen_root,'generation',gen,action='build')
+            new_shards=[]
+            try:
+                works_entries={}
+                work_order=list(works.keys())
+                for workid in work_order:
+                    if workid in reused_works:
+                        works_entries[workid]=dict(reused_works[workid])
+                        continue
+                    w=works[workid]
+                    files=work_files[workid]
                     w['files']=files; w['available']=any(f['available'] and f['state']=='ready' for f in files)
-                    self._index_work(db,w,files,edits)
-                    db.execute('INSERT INTO works VALUES(?,?,?,?)',(workid,w['title'],w['author'],compact(w)))
-                db.execute("INSERT INTO passage_fts(passage_fts) VALUES('rebuild')")
-                db.execute('INSERT INTO metadata VALUES(?,?)',('generation',gen))
-                db.execute('INSERT INTO metadata VALUES(?,?)',('block_format',block_records.BLOCK_FORMAT))
-                db.commit()
-                db.execute('PRAGMA optimize'); db.close()
-                atomic_json(self.state/'section-identities.json',self._section_registry)
-                atomic_json(self.state/'current.json',{'generation':gen,'database':dbfile.name,'built_at':now(),'curation_hash':curation_hash,'source_signature':source_signature,'extract_version':EXTRACT_VERSION,'index_version':INDEX_VERSION,'structure_version':ANALYZER_VERSION})
+                    shard_id,entry=exact_index.build_work_shard(
+                        self,workid,w,files,edits,work_sigs[workid],
+                        index_version=INDEX_VERSION,structure_version=ANALYZER_VERSION,
+                        extract_version=EXTRACT_VERSION,section_registry=self._section_registry,
+                    )
+                    new_shards.append(shard_id)
+                    works_entries[workid]=entry
+                exact_index.publish_generation(
+                    self,
+                    previous_generation=prev_gen,
+                    works_entries=works_entries,
+                    work_order=work_order,
+                    new_shards=new_shards,
+                    curation_hash=curation_hash,
+                    source_signature=source_signature,
+                    extract_version=EXTRACT_VERSION,
+                    index_version=INDEX_VERSION,
+                    structure_version=ANALYZER_VERSION,
+                    section_registry=self._section_registry,
+                    gen_id=gen,
+                )
             except BaseException:
-                db.close(); dbfile.unlink(missing_ok=True); raise
+                if self._active().get('generation')!=gen:
+                    exact_index._cleanup_failed_build(gen_root,gen,new_shards)
+                raise
             from .semantic_library import refresh_acquisition_statuses
             refresh_acquisition_statuses(self,cat)
             atomic_json(self.state/'catalog.json',cat)
-            # Retain previous generation for recovery. In-flight readers retain an open file descriptor.
-            generations=sorted((self.state/'generations').glob('*.sqlite3'),key=lambda p:p.stat().st_mtime,reverse=True)
-            for obsolete in generations[2:]: obsolete.unlink(missing_ok=True)
-            from .storage_maintenance import maintain_structure_caches
+            from .storage_maintenance import maintain_exact_generations, maintain_structure_caches
+            exact_retention=maintain_exact_generations(self)
             retention=maintain_structure_caches(self)
-            return {'changed':True,'extracted':extracted,'generation':gen,'seconds':round(time.perf_counter()-start,3),'errors':errors,'structure_retention':retention}
+            return {'changed':True,'extracted':extracted,'generation':gen,'rebuilt_works':len(new_shards),'reused_works':len(reused_works),'seconds':round(time.perf_counter()-start,3),'errors':errors,'exact_retention':exact_retention,'structure_retention':retention}
 
     @staticmethod
     def _section_evidence(file,block,following=''):
@@ -712,13 +827,23 @@ class Library:
         result['curation_pending']=(digest(self.state/'curation.jsonl') if (self.state/'curation.jsonl').exists() else '')!=current.get('curation_hash','')
         if current:
             with self._db() as db:
-                result['passages']=db.execute('SELECT count(*) FROM passages WHERE boilerplate=0').fetchone()[0]
-                result['sections']=db.execute('SELECT count(*) FROM sections').fetchone()[0]
-                active_sections={r[0] for r in db.execute('SELECT id FROM sections')}
                 curated_targets={e['target_id'] for e in self._curation()}
                 passage_targets={target for target in curated_targets if target.startswith('passage_')}
-                active_passages={r[0] for r in db.execute('SELECT id FROM passages')} if passage_targets else set()
-                orphaned={target for target in curated_targets if (target.startswith('section_') and target not in active_sections) or (target.startswith('passage_') and target not in active_passages)}
+                if getattr(db,'is_sharded',False):
+                    result['passages']=db.manifest['totals']['nonboilerplate_passages']
+                    result['sections']=db.manifest['totals']['sections']
+                    orphaned=set()
+                    for target in curated_targets:
+                        if target.startswith('section_') and db.find_owner('section',target) is None:
+                            orphaned.add(target)
+                        elif target.startswith('passage_') and db.find_owner('passage',target) is None:
+                            orphaned.add(target)
+                else:
+                    result['passages']=db.execute('SELECT count(*) FROM passages WHERE boilerplate=0').fetchone()[0]
+                    result['sections']=db.execute('SELECT count(*) FROM sections').fetchone()[0]
+                    active_sections={r[0] for r in db.execute('SELECT id FROM sections')}
+                    active_passages={r[0] for r in db.execute('SELECT id FROM passages')} if passage_targets else set()
+                    orphaned={target for target in curated_targets if (target.startswith('section_') and target not in active_sections) or (target.startswith('passage_') and target not in active_passages)}
                 from .passage_history import resolve
                 retained={target for target in orphaned if target.startswith('passage_') and resolve(self,target,db)}
                 orphaned-=retained
@@ -874,7 +999,10 @@ class Library:
 
     def _catalog_books(self,query='',facet=None,*,structured_creators=False):
         with self._db() as db:
-            rows=db.execute('SELECT data FROM works ORDER BY title').fetchall()
+            if getattr(db,'is_sharded',False):
+                rows=sorted(db.execute('SELECT title,data FROM works').fetchall(),key=lambda r:r['title'])
+            else:
+                rows=db.execute('SELECT data FROM works ORDER BY title').fetchall()
         books=[json.loads(r['data']) for r in rows]
         if structured_creators:
             # Match form suggestions, which expose saved book bibliography
@@ -954,19 +1082,31 @@ class Library:
             if filters.get('scripture'):
                 eligibility=[k for k in eligibility if self._covers(ws[k],filters['scripture'])]
             exact=[]; candidates={}; connection_candidates={}; ranks=[]
-            sql='SELECT p.*,bm25(passage_fts,1,2,1) rank FROM passage_fts JOIN passages p ON p.rowid=passage_fts.rowid WHERE passage_fts MATCH ? AND p.boilerplate=0'
-            facet_args=[]
-            if filters.get('text_type'):
-                sql+=" AND (COALESCE(json_extract(p.data,'$.text_type'),'unknown')=? OR EXISTS (SELECT 1 FROM json_each(p.data,'$.text_types') WHERE value=?))"
-                facet_args.extend([filters['text_type'],filters['text_type']])
-            for key in ('subject','form'):
-                if filters.get(key):
-                    sql+=' AND EXISTS (SELECT 1 FROM facets f WHERE f.target_id IN (p.work_id,p.section_id) AND f.facet=? AND f.value=? COLLATE NOCASE)'
-                    facet_args.extend([key+'s',filters[key]])
-            if len(eligibility)!=len(ws):
-                sql+=' AND p.work_id IN ('+','.join('?'*len(eligibility))+')'
-            condition= '"'+query.strip()[1:-1].replace('"','""')+'"' if query.startswith('"') and query.endswith('"') else ' OR '.join('"'+t+'"' for t in ts)
-            rows=db.execute(sql+' ORDER BY rank LIMIT 400',[condition]+facet_args+(eligibility if len(eligibility)!=len(ws) else [])).fetchall()
+            is_sharded=getattr(db,'is_sharded',False)
+            if is_sharded:
+                phrases=['"'+query.strip()[1:-1].replace('"','""')+'"'] if query.startswith('"') and query.endswith('"') else ['"'+t+'"' for t in ts]
+                rows=db.search_passages_fts(
+                    phrases,
+                    eligible_works=eligibility if len(eligibility)!=len(ws) else None,
+                    text_type=filters.get('text_type'),
+                    subject=filters.get('subject'),
+                    form=filters.get('form'),
+                    limit=400,
+                )
+            else:
+                sql='SELECT p.*,bm25(passage_fts,1,2,1) rank FROM passage_fts JOIN passages p ON p.rowid=passage_fts.rowid WHERE passage_fts MATCH ? AND p.boilerplate=0'
+                facet_args=[]
+                if filters.get('text_type'):
+                    sql+=" AND (COALESCE(json_extract(p.data,'$.text_type'),'unknown')=? OR EXISTS (SELECT 1 FROM json_each(p.data,'$.text_types') WHERE value=?))"
+                    facet_args.extend([filters['text_type'],filters['text_type']])
+                for key in ('subject','form'):
+                    if filters.get(key):
+                        sql+=' AND EXISTS (SELECT 1 FROM facets f WHERE f.target_id IN (p.work_id,p.section_id) AND f.facet=? AND f.value=? COLLATE NOCASE)'
+                        facet_args.extend([key+'s',filters[key]])
+                if len(eligibility)!=len(ws):
+                    sql+=' AND p.work_id IN ('+','.join('?'*len(eligibility))+')'
+                condition= '"'+query.strip()[1:-1].replace('"','""')+'"' if query.startswith('"') and query.endswith('"') else ' OR '.join('"'+t+'"' for t in ts)
+                rows=db.execute(sql+' ORDER BY rank LIMIT 400',[condition]+facet_args+(eligibility if len(eligibility)!=len(ws) else [])).fetchall()
             for i,r in enumerate(rows):
                 w=ws[r['work_id']]
                 if not self._current_files(json.loads(r['data']),w): continue
@@ -989,8 +1129,20 @@ class Library:
                         target=next((x for x in taxonomy['terms'] if x['id']==rel),None)
                         if target: related.append((term['label'],target['label']))
             if related:
-                expr=' OR '.join('"'+label+'"' for _,label in related[:6])
-                for r in db.execute(sql+' ORDER BY rank LIMIT 100',[expr]+facet_args+(eligibility if len(eligibility)!=len(ws) else [])):
+                if is_sharded:
+                    rel_phrases=['"'+label.replace('"','""')+'"' for _,label in related[:6]]
+                    rel_rows=db.search_passages_fts(
+                        rel_phrases,
+                        eligible_works=eligibility if len(eligibility)!=len(ws) else None,
+                        text_type=filters.get('text_type'),
+                        subject=filters.get('subject'),
+                        form=filters.get('form'),
+                        limit=100,
+                    )
+                else:
+                    expr=' OR '.join('"'+label+'"' for _,label in related[:6])
+                    rel_rows=db.execute(sql+' ORDER BY rank LIMIT 100',[expr]+facet_args+(eligibility if len(eligibility)!=len(ws) else []))
+                for r in rel_rows:
                     if filters.get('author') and norm(filters['author']) not in norm(r['attribution']) and norm(filters['author']) not in norm(ws[r['work_id']]['author']): continue
                     if re.search(r'contributors|bibliograph|index|contents|copyright|acknowledg',r['heading'],re.I): continue
                     lines=[line for line in r['text'].splitlines() if line.strip()]

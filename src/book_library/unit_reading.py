@@ -255,19 +255,23 @@ def read_unit(lib, unit_id, anchor=None, cursor=0, max_chars=200000, match=None,
 
 def attach_search_targets(lib, result):
     """Attach source coordinates, not a client-side quotation text search."""
+    from .exact_index import resolve_work_db
     with lib._db() as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='reading_units'").fetchone():
             return result
         for hit in result.get('direct', []) + result.get('connections', []):
-            p = db.execute('SELECT * FROM passages WHERE id=?', (hit['id'],)).fetchone()
+            target_db = resolve_work_db(db, hit['work_id']) if hit.get('work_id') else db
+            if target_db is None:
+                continue
+            p = target_db.execute('SELECT * FROM passages WHERE id=?', (hit['id'],)).fetchone()
             if not p:
                 continue
             start = max(0, int(hit.get('excerpt_start', hit.get('read_offset', 0))))
             end = min(len(p['text']), int(hit.get('excerpt_end', start+700)))
-            ranges = _passage_ranges(db, p, start, end) if start < end else []
+            ranges = _passage_ranges(target_db, p, start, end) if start < end else []
             if not ranges:
                 continue
-            owner = db.execute('SELECT ru.id,ru.data FROM unit_blocks ub JOIN reading_units ru ON ru.id=ub.unit_id WHERE ub.block_id=? ORDER BY ru.ordinal LIMIT 1', (ranges[0]['block_id'],)).fetchone()
+            owner = target_db.execute('SELECT ru.id,ru.data FROM unit_blocks ub JOIN reading_units ru ON ru.id=ub.unit_id WHERE ub.block_id=? ORDER BY ru.ordinal LIMIT 1', (ranges[0]['block_id'],)).fetchone()
             if owner and json.loads(owner['data']).get('structure_status') != 'needs_review':
                 hit['unit_id'] = owner['id']; hit['source_ranges'] = ranges
                 hit['read_url'] = '/units/'+owner['id']+'?'+urlencode({'anchor': ranges[0]['block_id'], 'match': p['id'], 'start': start, 'end': end})+'#'+ranges[0]['block_id']

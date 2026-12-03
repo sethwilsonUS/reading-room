@@ -1,0 +1,2650 @@
+"""Per-book sharded exact index with shared rollback generations and ADR 0009 retention.
+
+Each book's indexed tables (works, sections, normalized blocks and lookup tables,
+passages, FTS5 index, facets, outline nodes, reading units, and unit blocks) live
+in an immutable per-book SQLite shard under ``.library/generations/shards/``.
+Each published exact generation under ``.library/generations/<gen_id>/`` holds a
+lightweight ``generation.json`` manifest referencing the shards for that snapshot.
+
+Unchanged books reuse their existing immutable shards across syncs, so adding,
+changing, or removing a book rewrites only affected books and the retained
+rollback copy shares unchanged shards without duplicating them. Pre-sharded
+single-database generations remain readable until replaced by a normal sync.
+"""
+from __future__ import annotations
+
+from collections import OrderedDict
+from collections.abc import Iterator, Mapping, Sequence
+import datetime as dt
+import fcntl
+import hashlib
+import heapq
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import threading
+from typing import Any
+
+from .storage import (
+    ClosingConnection,
+    atomic_json,
+    connect,
+    now,
+    open_sqlite,
+    read_json,
+    uid,
+    writer,
+)
+
+GENERATION_FORMAT = 'sharded_v1'
+MANIFEST_VERSION = 1
+GENERATION_RE = re.compile(r'gen_[0-9a-f]{20}')
+SHARD_RE = re.compile(r'shard_[0-9a-f]{20}')
+SHA256_RE = re.compile(r'[0-9a-f]{64}')
+MAX_OPEN_SHARDS = 16
+_ROUTING_CACHE_MAX = 4096
+
+# Per-book shards hold a single work each, so WITHOUT ROWID on compact
+# primary-key tables, single-work ordinal indexes, and 2 KiB pages keep shard
+# overhead tiny while preserving exact relational and FTS5 semantics.
+SHARD_SCHEMA = '''
+PRAGMA page_size=2048;
+PRAGMA journal_mode=DELETE;
+PRAGMA synchronous=FULL;
+CREATE TABLE works(id TEXT PRIMARY KEY,title TEXT,author TEXT,data TEXT) WITHOUT ROWID;
+CREATE TABLE sections(id TEXT PRIMARY KEY,work_id TEXT,title TEXT,ordinal INTEGER,data TEXT) WITHOUT ROWID;
+CREATE TABLE blocks(id TEXT PRIMARY KEY,work_id TEXT,section_id TEXT,ordinal INTEGER,file_id TEXT,text TEXT,data TEXT);
+CREATE INDEX blocks_ordinal ON blocks(ordinal);
+CREATE INDEX blocks_section ON blocks(section_id,ordinal);
+CREATE TABLE block_files(file_id TEXT PRIMARY KEY,work_id TEXT,path TEXT,warnings TEXT) WITHOUT ROWID;
+CREATE TABLE block_sections(section_id TEXT PRIMARY KEY,work_id TEXT,attribution TEXT,heading_path_id INTEGER,member_id INTEGER,text_type TEXT,default_flags INTEGER) WITHOUT ROWID;
+CREATE TABLE block_heading_paths(work_id TEXT,path_id INTEGER,headings TEXT,PRIMARY KEY(work_id,path_id)) WITHOUT ROWID;
+CREATE TABLE block_members(work_id TEXT,member_id INTEGER,member TEXT,PRIMARY KEY(work_id,member_id)) WITHOUT ROWID;
+CREATE TABLE passages(id TEXT PRIMARY KEY,work_id TEXT,section_id TEXT,ordinal INTEGER,first_ordinal INTEGER,last_ordinal INTEGER,text TEXT,heading TEXT,attribution TEXT,boilerplate INTEGER,data TEXT);
+CREATE INDEX passages_ordinal ON passages(ordinal);
+CREATE INDEX passages_section ON passages(section_id,ordinal);
+CREATE VIRTUAL TABLE passage_fts USING fts5(text,heading,attribution,content='passages',content_rowid='rowid',tokenize='unicode61 remove_diacritics 2');
+CREATE TABLE facets(target_id TEXT,work_id TEXT,facet TEXT,value TEXT,origin TEXT,status TEXT,evidence TEXT);
+CREATE INDEX facets_lookup ON facets(facet,value);
+CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT) WITHOUT ROWID;
+CREATE TABLE outline_nodes(id TEXT PRIMARY KEY,work_id TEXT,parent_id TEXT,ordinal INTEGER,depth INTEGER,title TEXT,unit_id TEXT,data TEXT) WITHOUT ROWID;
+CREATE TABLE reading_units(id TEXT PRIMARY KEY,work_id TEXT,node_id TEXT,title TEXT,ordinal INTEGER,data TEXT) WITHOUT ROWID;
+CREATE TABLE unit_blocks(unit_id TEXT,block_id TEXT,ordinal INTEGER,role TEXT,PRIMARY KEY(unit_id,block_id)) WITHOUT ROWID;
+CREATE INDEX unit_blocks_block ON unit_blocks(block_id);
+'''
+
+_EXACT_TABLES = (
+    'works',
+    'sections',
+    'blocks',
+    'block_files',
+    'block_sections',
+    'block_heading_paths',
+    'block_members',
+    'passages',
+    'facets',
+    'outline_nodes',
+    'reading_units',
+    'unit_blocks',
+)
+_KNOWN_GEN_DIRS = frozenset({'shards', 'operations'})
+_KNOWN_GEN_FILES = frozenset({'.DS_Store', 'readers.lock'})
+_TRANSIENT_WORK_KEYS = frozenset({'files', 'available', 'contributor_detection', 'structure'})
+_INDEXED_FILE_INPUT_KEYS = (
+    'id',
+    'work_id',
+    'edition_id',
+    'path',
+    'previous_paths',
+    'versions',
+    'sequence',
+    'catalog_metadata',
+    'acquisition_id',
+    'available',
+    'state',
+    'sha256',
+    'size',
+    'mtime_ns',
+    'extract_version',
+    'cache',
+    'error',
+)
+
+_ROUTING_LOCK = threading.RLock()
+_ROUTING_CACHE: OrderedDict[tuple[str, str, str, str], str] = OrderedDict()
+
+_WORK_ID_CONJUNCT_RE = re.compile(r'^(?:[a-z_][a-z0-9_]*\.)?work_id\s*=\s*\?$', re.I)
+_ID_CONJUNCT_RE = re.compile(r'^(?:([a-z_][a-z0-9_]*)\.)?id\s*=\s*\?$', re.I)
+_SECTION_ID_CONJUNCT_RE = re.compile(r'^(?:[a-z_][a-z0-9_]*\.)?section_id\s*=\s*\?$', re.I)
+_UNIT_ID_CONJUNCT_RE = re.compile(r'^(?:[a-z_][a-z0-9_]*\.)?unit_id\s*=\s*\?$', re.I)
+_FILE_ID_CONJUNCT_RE = re.compile(r'^(?:[a-z_][a-z0-9_]*\.)?file_id\s*=\s*\?$', re.I)
+_BLOCK_ID_CONJUNCT_RE = re.compile(r'^(?:[a-z_][a-z0-9_]*\.)?block_id\s*=\s*\?$', re.I)
+_TABLE_REF_RE = re.compile(
+    r'\b(?:from|join)\s+([a-z_][a-z0-9_]*)(?:\s+(?:as\s+)?([a-z_][a-z0-9_]*))?',
+    re.I,
+)
+_SQL_KEYWORDS = frozenset({
+    'where', 'join', 'inner', 'left', 'right', 'outer', 'cross', 'on',
+    'group', 'order', 'limit', 'having', 'union', 'set', 'values',
+})
+_SINGLE_AGG_RE = re.compile(
+    r'^select\s+(count|sum)\s*\(([^()]+|\([^()]*\))+\)\s*(?:as\s+[a-z_][a-z0-9_]*)?\s+from\b',
+    re.I,
+)
+_AGG_FUNC_RE = re.compile(r'\b(?:count|sum|avg|min|max|total|group_concat)\s*\(', re.I)
+_WINDOW_RE = re.compile(r'\bover\s*\(', re.I)
+_SUBQUERY_RE = re.compile(r'\(\s*select\b', re.I)
+_COMPLEX_CLAUSE_RE = re.compile(r'\b(?:group\s+by|order\s+by|limit|having|union|except|intersect)\b', re.I)
+_COMPOUND_KEYWORDS = ('union', 'except', 'intersect')
+
+
+def _is_strict_int(value: Any) -> bool:
+    return type(value) is int
+
+
+def _plain(path: Path, *, directory: bool = False) -> bool:
+    return not path.is_symlink() and (path.is_dir() if directory else path.is_file())
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+
+
+def _timestamp(value: Any) -> dt.datetime:
+    if not isinstance(value, str):
+        raise ValueError('Exact generation timestamp must be an ISO-8601 string.')
+    parsed = dt.datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        raise ValueError('Exact generation timestamp needs a timezone.')
+    return parsed
+
+
+def generations_root(lib) -> Path:
+    return lib.state / 'generations'
+
+
+def shards_dir(lib) -> Path:
+    return generations_root(lib) / 'shards'
+
+
+def operations_dir(lib) -> Path:
+    return generations_root(lib) / 'operations'
+
+
+def is_sharded_active(active: Mapping[str, Any] | None) -> bool:
+    return isinstance(active, Mapping) and (
+        active.get('format') == GENERATION_FORMAT or 'manifest' in active
+    )
+
+
+def _record(path: Path) -> dict[str, Any]:
+    if not _plain(path):
+        raise ValueError(f'Expected an ordinary JSON file: {path.name}')
+    value = read_json(path, None)
+    if not isinstance(value, dict):
+        raise ValueError(f'Invalid exact generation metadata in {path.name}.')
+    return value
+
+
+def _validate_work_entry(work_id: Any, entry: Any) -> dict[str, Any]:
+    if not isinstance(work_id, str) or not work_id or not isinstance(entry, dict):
+        raise ValueError('Invalid work entry in exact generation manifest.')
+    shard_id = entry.get('shard_id')
+    if not isinstance(shard_id, str) or not SHARD_RE.fullmatch(shard_id):
+        raise ValueError('Invalid shard identity in exact generation manifest.')
+    if entry.get('shard_file') != f'shards/{shard_id}.sqlite3':
+        raise ValueError('Invalid shard file binding in exact generation manifest.')
+    work_sig = entry.get('work_signature')
+    if not isinstance(work_sig, str) or not SHA256_RE.fullmatch(work_sig):
+        raise ValueError('Invalid work signature in exact generation manifest.')
+    struct_sig = entry.get('structure_signature')
+    if struct_sig is not None and (not isinstance(struct_sig, str) or not SHA256_RE.fullmatch(struct_sig)):
+        raise ValueError('Invalid structure signature in exact generation manifest.')
+    for key in ('passages', 'nonboilerplate_passages', 'sections', 'fts_total_tokens'):
+        val = entry.get(key)
+        if not _is_strict_int(val) or val < 0:
+            raise ValueError(f'Invalid integer field {key!r} in exact generation manifest.')
+    if not isinstance(entry.get('title'), str) or not isinstance(entry.get('author'), str):
+        raise ValueError('Invalid work title or author in exact generation manifest.')
+    if type(entry.get('available')) is not bool:
+        raise ValueError('Invalid work availability flag in exact generation manifest.')
+    if 'has_facets' in entry and type(entry['has_facets']) is not bool:
+        raise ValueError('Invalid work facet flag in exact generation manifest.')
+    if 'shard_bytes' in entry and (not _is_strict_int(entry['shard_bytes']) or entry['shard_bytes'] < 0):
+        raise ValueError('Invalid shard byte count in exact generation manifest.')
+    if 'shard_mtime_ns' in entry and (not _is_strict_int(entry['shard_mtime_ns']) or entry['shard_mtime_ns'] < 0):
+        raise ValueError('Invalid shard mtime in exact generation manifest.')
+    return entry
+
+
+def validate_manifest(info: Any, expected_gen: str | None = None) -> dict[str, Any]:
+    """Validate every required field and invariant on a sharded generation manifest."""
+    if not isinstance(info, dict):
+        raise ValueError('Exact generation manifest must be a JSON object.')
+    if info.get('version') != MANIFEST_VERSION or info.get('format') != GENERATION_FORMAT:
+        raise ValueError('Unsupported exact generation manifest version or format.')
+    gen = info.get('generation')
+    if not isinstance(gen, str) or not GENERATION_RE.fullmatch(gen):
+        raise ValueError('Invalid generation identity in exact generation manifest.')
+    if expected_gen is not None and gen != expected_gen:
+        raise ValueError('Exact generation directory does not match its manifest identity.')
+    prev = info.get('previous_generation')
+    if prev is not None and (not isinstance(prev, str) or not GENERATION_RE.fullmatch(prev)):
+        raise ValueError('Invalid previous generation identity in exact generation manifest.')
+    _timestamp(info.get('built_at'))
+    totals = info.get('totals')
+    if not isinstance(totals, dict):
+        raise ValueError('Missing totals in exact generation manifest.')
+    for key in ('works', 'passages', 'nonboilerplate_passages', 'sections', 'fts_total_tokens'):
+        val = totals.get(key)
+        if not _is_strict_int(val) or val < 0:
+            raise ValueError(f'Invalid total {key!r} in exact generation manifest.')
+    works = info.get('works')
+    if not isinstance(works, dict):
+        raise ValueError('Missing works mapping in exact generation manifest.')
+    seen_shards: set[str] = set()
+    for work_id, entry in works.items():
+        validated = _validate_work_entry(work_id, entry)
+        sid = validated['shard_id']
+        if sid in seen_shards:
+            raise ValueError(f'Duplicate shard identity {sid!r} in exact generation manifest.')
+        seen_shards.add(sid)
+    work_order = info.get('work_order')
+    if work_order is not None:
+        if (
+            not isinstance(work_order, list)
+            or not all(isinstance(wid, str) for wid in work_order)
+            or len(work_order) != len(works)
+            or set(work_order) != set(works)
+        ):
+            raise ValueError('Invalid work_order in exact generation manifest.')
+    if totals['works'] != len(works):
+        raise ValueError('Work count total does not match manifest entries.')
+    return info
+
+
+def load_manifest(lib, generation_id: str) -> dict[str, Any]:
+    if not isinstance(generation_id, str) or not GENERATION_RE.fullmatch(generation_id):
+        raise ValueError('Invalid exact generation identity.')
+    folder = generations_root(lib) / generation_id
+    if not _plain(folder, directory=True):
+        raise ValueError(f'Exact generation directory is missing: {generation_id}')
+    manifest_path = folder / 'generation.json'
+    return validate_manifest(_record(manifest_path), expected_gen=generation_id)
+
+
+def load_active_manifest(lib, active: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    current = lib._active() if active is None else active
+    if not is_sharded_active(current):
+        raise ValueError('Active exact generation is not sharded.')
+    gen = current.get('generation')
+    manifest_rel = current.get('manifest')
+    if not isinstance(gen, str) or not GENERATION_RE.fullmatch(gen) or manifest_rel != f'{gen}/generation.json':
+        raise ValueError('Active exact generation manifest pointer is inconsistent.')
+    return load_manifest(lib, gen)
+
+
+def work_shard_path(lib, work_id: str) -> Path:
+    """Return the SQLite database path holding ``work_id`` in the active generation."""
+    active = lib._active()
+    if not active:
+        raise ValueError('No index yet. Run library sync.')
+    if not is_sharded_active(active):
+        return generations_root(lib) / active['database']
+    manifest = load_active_manifest(lib, active)
+    entry = manifest['works'].get(work_id)
+    if entry is None:
+        raise ValueError(f'Unknown book in exact generation: {work_id}')
+    return generations_root(lib) / entry['shard_file']
+
+
+# ---------------------------------------------------------------------------
+# ADR 0009 ownership journals for exact generations and shards
+# ---------------------------------------------------------------------------
+
+def _operation_path(gen_root: Path, kind: str, identity: str) -> Path:
+    return gen_root / 'operations' / f'{kind}-{identity}.json'
+
+
+def begin_operation(gen_root: Path, kind: str, identity: str, *, action: str = 'build') -> dict[str, Any]:
+    """Record ownership before creating temporary files or deleting obsolete ones."""
+    pattern = GENERATION_RE if kind == 'generation' else SHARD_RE if kind == 'shard' else None
+    if pattern is None or not isinstance(identity, str) or not pattern.fullmatch(identity) or action not in {'build', 'delete'}:
+        raise ValueError('Invalid exact operation identity.')
+    folder = gen_root / 'operations'
+    if folder.exists() and not _plain(folder, directory=True):
+        raise ValueError('Exact operations require an ordinary directory.')
+    path = _operation_path(gen_root, kind, identity)
+    if path.is_symlink():
+        raise ValueError('Exact operation journal must not be a symlink.')
+    operation = {'version': 1, 'kind': kind, 'identity': identity, 'action': action}
+    atomic_json(path, operation)
+    return operation
+
+
+def finish_operation(gen_root: Path, kind: str, identity: str) -> None:
+    _operation_path(gen_root, kind, identity).unlink(missing_ok=True)
+
+
+def _operations(gen_root: Path) -> tuple[dict[tuple[str, str], dict[str, Any]], list[str]]:
+    folder = gen_root / 'operations'
+    if not folder.exists() and not folder.is_symlink():
+        return {}, []
+    if not _plain(folder, directory=True):
+        raise ValueError('Exact operations require an ordinary directory.')
+    operations: dict[tuple[str, str], dict[str, Any]] = {}
+    skipped: list[str] = []
+    for path in sorted(folder.iterdir()):
+        if path.name == '.DS_Store' and _plain(path):
+            continue
+        try:
+            info = _record(path)
+            kind, identity = info['kind'], info['identity']
+            pattern = GENERATION_RE if kind == 'generation' else SHARD_RE if kind == 'shard' else None
+            if (
+                info.get('version') != 1
+                or pattern is None
+                or not isinstance(identity, str)
+                or not pattern.fullmatch(identity)
+                or info.get('action') not in {'build', 'delete'}
+                or path != _operation_path(gen_root, kind, identity)
+            ):
+                raise ValueError('Invalid exact operation journal.')
+            operations[(kind, identity)] = info
+        except (ValueError, KeyError, TypeError, OSError):
+            skipped.append(str(path))
+    return operations, skipped
+
+
+def _shard_files(gen_root: Path, shard_id: str) -> list[Path]:
+    folder = gen_root / 'shards'
+    return [
+        folder / f'{shard_id}{suffix}'
+        for suffix in ('.pending.sqlite3-journal', '.pending.sqlite3', '.sqlite3-journal', '.sqlite3')
+    ]
+
+
+def _remove_generation_dir(folder: Path) -> bool:
+    if not folder.exists():
+        return False
+    for child in list(folder.iterdir()):
+        if not _plain(child):
+            raise ValueError(f'Refusing to remove non-ordinary generation entry: {child}')
+        child.unlink()
+    folder.rmdir()
+    return True
+
+
+def _cleanup_failed_build(gen_root: Path, gen_id: str, new_shards: Sequence[str]) -> None:
+    """Clean up only uncommitted artifacts from an interrupted build."""
+    folder = gen_root / gen_id
+    if folder.exists() and _plain(folder, directory=True):
+        for child in list(folder.iterdir()):
+            if _plain(child):
+                child.unlink(missing_ok=True)
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
+    for shard_id in new_shards:
+        for path in _shard_files(gen_root, shard_id):
+            if path.exists() and _plain(path):
+                path.unlink(missing_ok=True)
+        finish_operation(gen_root, 'shard', shard_id)
+    finish_operation(gen_root, 'generation', gen_id)
+
+
+# ---------------------------------------------------------------------------
+# Per-work signature, shard creation, and FTS5 token helpers
+# ---------------------------------------------------------------------------
+
+def decode_docsize_tokens(blob: bytes | memoryview) -> int:
+    """Decode SQLite FTS5 ``_docsize.sz`` big-endian varints and return total tokens."""
+    data = bytes(blob)
+    total = 0
+    idx = 0
+    length = len(data)
+    while idx < length:
+        value = 0
+        for step in range(9):
+            if idx >= length:
+                raise ValueError('Truncated FTS5 docsize varint.')
+            byte = data[idx]
+            idx += 1
+            if step < 8:
+                value = (value << 7) | (byte & 0x7F)
+                if not (byte & 0x80):
+                    break
+            else:
+                value = (value << 8) | byte
+        total += value
+    return total
+
+
+def _file_cache_stamp(state: Path, file_record: Mapping[str, Any]) -> list[int] | None:
+    if not file_record.get('available') or file_record.get('state') != 'ready' or not file_record.get('cache'):
+        return None
+    cache = state / 'extractions' / str(file_record['cache'])
+    try:
+        info = cache.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return [info.st_size, info.st_mtime_ns]
+
+
+def compute_work_signature(
+    work_id: str,
+    effective_work: Mapping[str, Any],
+    files: Sequence[Mapping[str, Any]],
+    work_edits: Sequence[tuple[str, str, Mapping[str, Any]]],
+    state: Path,
+    *,
+    index_version: str,
+    extract_version: str,
+    structure_version: str,
+    block_format: str,
+) -> str:
+    """Compute a deterministic hash covering every input to one work's exact shard."""
+    work_payload = {
+        key: value
+        for key, value in effective_work.items()
+        if key not in _TRANSIENT_WORK_KEYS
+    }
+    file_payloads = [
+        {
+            **{key: f.get(key) for key in _INDEXED_FILE_INPUT_KEYS},
+            '_cache_stamp': _file_cache_stamp(state, f),
+        }
+        for f in files
+    ]
+    sorted_edits = sorted(work_edits, key=lambda item: (item[0], item[1]))
+    payload = {
+        'work_id': work_id,
+        'index_version': index_version,
+        'extract_version': extract_version,
+        'structure_version': structure_version,
+        'block_format': block_format,
+        'work': work_payload,
+        'files': file_payloads,
+        'edits': sorted_edits,
+    }
+    return hashlib.sha256(_canonical_json(payload).encode('utf-8')).hexdigest()
+
+
+def resolve_edit_owners(
+    lib,
+    old_conn,
+    edits: Mapping[tuple[str, str], Mapping[str, Any]],
+    cat: Mapping[str, Any],
+    section_registry: Mapping[str, Any] | None = None,
+    *,
+    unreadable_works: set[str] | None = None,
+) -> dict[str, list[tuple[str, str, Mapping[str, Any]]]]:
+    """Group active curation edits by owning ``work_id`` for per-work signatures.
+
+    When ``unreadable_works`` is provided, any sharded work whose old shard was
+    missing or raised a read error during owner lookup is recorded in it so the
+    caller forces a rebuild of that work rather than reusing a potentially stale
+    shard under an updated ``curation_hash``.
+    """
+    by_work: dict[str, list[tuple[str, str, Mapping[str, Any]]]] = {}
+    if not edits:
+        return by_work
+    known_works = set(cat.get('works', ()))
+    reg_records = (section_registry or {}).get('records', {})
+    unresolved_sections: set[str] = set()
+    unresolved_passages: set[str] = set()
+    for (target_id, field), event in edits.items():
+        if target_id in known_works:
+            by_work.setdefault(target_id, []).append((target_id, field, event))
+            continue
+        if target_id in reg_records and isinstance(reg_records[target_id], Mapping):
+            wid = reg_records[target_id].get('work_id')
+            if isinstance(wid, str) and wid in known_works:
+                by_work.setdefault(wid, []).append((target_id, field, event))
+                continue
+        if target_id.startswith('section_'):
+            unresolved_sections.add(target_id)
+        elif target_id.startswith('passage_'):
+            unresolved_passages.add(target_id)
+
+    if old_conn is not None and (unresolved_sections or unresolved_passages):
+        owner_map: dict[str, str] = {}
+        if getattr(old_conn, 'is_sharded', False):
+            for wid in old_conn.work_order:
+                if not unresolved_sections and not unresolved_passages:
+                    break
+                if wid not in known_works:
+                    continue
+                if not _plain(old_conn.shard_path(wid)):
+                    if unreadable_works is not None:
+                        unreadable_works.add(wid)
+                    continue
+                try:
+                    shard_db = old_conn.shard_for_work(wid)
+                    if unresolved_sections:
+                        ordered = sorted(unresolved_sections)
+                        for offset in range(0, len(ordered), 500):
+                            batch = ordered[offset:offset + 500]
+                            placeholders = ','.join('?' * len(batch))
+                            for row in shard_db.execute(
+                                f'SELECT id, work_id FROM sections WHERE id IN ({placeholders})',
+                                batch,
+                            ):
+                                if row[1] in known_works:
+                                    owner_map[row[0]] = row[1]
+                                    unresolved_sections.discard(row[0])
+                    if unresolved_passages:
+                        ordered = sorted(unresolved_passages)
+                        for offset in range(0, len(ordered), 500):
+                            batch = ordered[offset:offset + 500]
+                            placeholders = ','.join('?' * len(batch))
+                            for row in shard_db.execute(
+                                f'SELECT id, work_id FROM passages WHERE id IN ({placeholders})',
+                                batch,
+                            ):
+                                if row[1] in known_works:
+                                    owner_map[row[0]] = row[1]
+                                    unresolved_passages.discard(row[0])
+                except (ValueError, OSError, sqlite3.Error):
+                    if unreadable_works is not None:
+                        unreadable_works.add(wid)
+                    continue
+        else:
+            for table, pending in (('sections', unresolved_sections), ('passages', unresolved_passages)):
+                ordered = sorted(pending)
+                for offset in range(0, len(ordered), 500):
+                    batch = ordered[offset:offset + 500]
+                    placeholders = ','.join('?' * len(batch))
+                    for row in old_conn.execute(
+                        f'SELECT id, work_id FROM {table} WHERE id IN ({placeholders})',
+                        batch,
+                    ):
+                        if row[1] in known_works:
+                            owner_map[row[0]] = row[1]
+        for (target_id, field), event in edits.items():
+            owner = owner_map.get(target_id)
+            if owner is not None:
+                by_work.setdefault(owner, []).append((target_id, field, event))
+    return by_work
+
+
+def active_shards_intact(lib, active: Mapping[str, Any] | None = None) -> bool:
+    """Return True iff the active sharded manifest validates and every shard is an ordinary non-empty file."""
+    pointer = active if active is not None else lib._active()
+    if not is_sharded_active(pointer):
+        return False
+    try:
+        manifest = load_active_manifest(lib, pointer)
+    except (ValueError, KeyError, TypeError, OSError):
+        return False
+    gen_root = generations_root(lib)
+    for work_entry in manifest['works'].values():
+        shard_path = gen_root / work_entry['shard_file']
+        if not _plain(shard_path):
+            return False
+        try:
+            st = shard_path.lstat()
+        except OSError:
+            return False
+        if st.st_size <= 0:
+            return False
+        if 'shard_bytes' in work_entry and st.st_size != work_entry['shard_bytes']:
+            return False
+    return True
+
+
+def can_reuse_shard(
+    lib,
+    work_id: str,
+    old_entry: Mapping[str, Any] | None,
+    work_signature: str,
+) -> bool:
+    """Return True when ``old_entry`` references an intact, identical immutable shard."""
+    if not isinstance(old_entry, Mapping):
+        return False
+    if old_entry.get('work_signature') != work_signature:
+        return False
+    shard_id = old_entry.get('shard_id')
+    if not isinstance(shard_id, str) or not SHARD_RE.fullmatch(shard_id):
+        return False
+    shard_path = shards_dir(lib) / f'{shard_id}.sqlite3'
+    if not _plain(shard_path):
+        return False
+    try:
+        info = shard_path.lstat()
+    except OSError:
+        return False
+    if info.st_size <= 0:
+        return False
+    if 'shard_bytes' in old_entry and info.st_size != old_entry['shard_bytes']:
+        return False
+    if 'shard_mtime_ns' in old_entry and info.st_mtime_ns != old_entry['shard_mtime_ns']:
+        return False
+    return True
+
+
+def build_work_shard(
+    lib,
+    work_id: str,
+    w: dict[str, Any],
+    files: list[dict[str, Any]],
+    edits: dict[tuple[str, str], dict[str, Any]],
+    work_signature: str,
+    *,
+    index_version: str,
+    structure_version: str,
+    extract_version: str | None = None,
+    section_registry: Mapping[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Index one work into a brand-new immutable SQLite shard under an ADR 0009 journal."""
+    from . import block_records
+    from .service import EXTRACT_VERSION, compact
+
+    resolved_extract_version = EXTRACT_VERSION if extract_version is None else extract_version
+    gen_root = generations_root(lib)
+    if (gen_root.exists() or gen_root.is_symlink()) and not _plain(gen_root, directory=True):
+        raise ValueError('Exact generations require an ordinary directory.')
+    folder = shards_dir(lib)
+    if (folder.exists() or folder.is_symlink()) and not _plain(folder, directory=True):
+        raise ValueError('Exact shards require an ordinary directory.')
+    folder.mkdir(parents=True, exist_ok=True)
+    shard_id = uid('shard')
+    begin_operation(gen_root, 'shard', shard_id, action='build')
+    pending = folder / f'{shard_id}.pending.sqlite3'
+    final = folder / f'{shard_id}.sqlite3'
+    pending.unlink(missing_ok=True)
+    db = open_sqlite(pending)
+    actual_work_signature = work_signature
+    try:
+        db.executescript(SHARD_SCHEMA)
+        lib._index_work(db, w, files, edits)
+        # Derive the persisted work signature from the exact work, section, and passage
+        # targets materialized in this rebuilt shard (plus section_registry owners) so
+        # restored passage/section edits after a tombstone round-trip are always hashed.
+        shard_targets: set[str] = {work_id}
+        shard_targets.update(row[0] for row in db.execute('SELECT id FROM sections'))
+        shard_targets.update(row[0] for row in db.execute('SELECT id FROM passages'))
+        reg_records = (section_registry or {}).get('records', {})
+        if isinstance(reg_records, Mapping):
+            for tid, rec in reg_records.items():
+                if isinstance(tid, str) and isinstance(rec, Mapping) and rec.get('work_id') == work_id:
+                    shard_targets.add(tid)
+        applied_work_edits = [
+            (target_id, field, event)
+            for (target_id, field), event in edits.items()
+            if target_id in shard_targets
+        ]
+        actual_work_signature = compute_work_signature(
+            work_id,
+            w,
+            files,
+            applied_work_edits,
+            lib.state,
+            index_version=index_version,
+            extract_version=resolved_extract_version,
+            structure_version=structure_version,
+            block_format=block_records.BLOCK_FORMAT,
+        )
+        db.execute(
+            'INSERT INTO works VALUES(?,?,?,?)',
+            (work_id, w['title'], w['author'], compact(w)),
+        )
+        db.execute("INSERT INTO passage_fts(passage_fts) VALUES('rebuild')")
+        passages_total = int(db.execute('SELECT count(*) FROM passages').fetchone()[0])
+        nonboilerplate_total = int(
+            db.execute('SELECT count(*) FROM passages WHERE boilerplate=0').fetchone()[0]
+        )
+        sections_total = int(db.execute('SELECT count(*) FROM sections').fetchone()[0])
+        fts_total_tokens = sum(
+            decode_docsize_tokens(row[0])
+            for row in db.execute('SELECT sz FROM passage_fts_docsize')
+        )
+        has_facets = bool(db.execute('SELECT 1 FROM facets LIMIT 1').fetchone())
+        structure_info = w.get('structure', {}) if isinstance(w.get('structure'), dict) else {}
+        structure_signature = structure_info.get('source_signature')
+        if not isinstance(structure_signature, str) or not SHA256_RE.fullmatch(structure_signature):
+            structure_signature = None
+        db.executemany(
+            'INSERT INTO metadata VALUES(?,?)',
+            [
+                ('shard_id', shard_id),
+                ('work_id', work_id),
+                ('work_signature', actual_work_signature),
+                ('block_format', block_records.BLOCK_FORMAT),
+                ('index_version', index_version),
+                ('structure_version', structure_version),
+                ('passages', str(passages_total)),
+                ('fts_total_tokens', str(fts_total_tokens)),
+            ],
+        )
+        db.commit()
+        db.execute('PRAGMA optimize')
+        db.execute('VACUUM')
+        db.close()
+        os.replace(pending, final)
+    except BaseException:
+        db.close()
+        pending.unlink(missing_ok=True)
+        Path(str(pending) + '-journal').unlink(missing_ok=True)
+        final.unlink(missing_ok=True)
+        finish_operation(gen_root, 'shard', shard_id)
+        raise
+
+    st = final.lstat()
+    entry = {
+        'shard_id': shard_id,
+        'shard_file': f'shards/{shard_id}.sqlite3',
+        'work_signature': actual_work_signature,
+        'structure_signature': structure_signature,
+        'title': str(w.get('title', '')),
+        'author': str(w.get('author', '')),
+        'available': bool(w.get('available', False)),
+        'passages': passages_total,
+        'nonboilerplate_passages': nonboilerplate_total,
+        'sections': sections_total,
+        'fts_total_tokens': fts_total_tokens,
+        'has_facets': has_facets,
+        'shard_bytes': st.st_size,
+        'shard_mtime_ns': st.st_mtime_ns,
+    }
+    return shard_id, entry
+
+
+def publish_generation(
+    lib,
+    *,
+    previous_generation: str | None,
+    works_entries: dict[str, dict[str, Any]],
+    work_order: list[str],
+    new_shards: list[str],
+    curation_hash: str,
+    source_signature: str,
+    extract_version: str,
+    index_version: str,
+    structure_version: str,
+    section_registry: dict[str, Any],
+    gen_id: str,
+) -> dict[str, Any]:
+    """Write ``generation.json`` and atomically switch ``current.json`` to ``gen_id``."""
+    from . import block_records
+
+    gen_root = generations_root(lib)
+    built_at = now()
+    totals = {
+        'works': len(works_entries),
+        'passages': sum(entry['passages'] for entry in works_entries.values()),
+        'nonboilerplate_passages': sum(
+            entry['nonboilerplate_passages'] for entry in works_entries.values()
+        ),
+        'sections': sum(entry['sections'] for entry in works_entries.values()),
+        'fts_total_tokens': sum(entry['fts_total_tokens'] for entry in works_entries.values()),
+    }
+    manifest = {
+        'version': MANIFEST_VERSION,
+        'format': GENERATION_FORMAT,
+        'generation': gen_id,
+        'previous_generation': previous_generation,
+        'built_at': built_at,
+        'curation_hash': curation_hash,
+        'source_signature': source_signature,
+        'extract_version': extract_version,
+        'index_version': index_version,
+        'structure_version': structure_version,
+        'block_format': block_records.BLOCK_FORMAT,
+        'totals': totals,
+        'work_order': work_order,
+        'works': works_entries,
+    }
+    gen_folder = gen_root / gen_id
+    if (gen_folder.exists() or gen_folder.is_symlink()) and not _plain(gen_folder, directory=True):
+        raise ValueError('Exact generation path must be an ordinary directory.')
+    gen_folder.mkdir(parents=True, exist_ok=True)
+    atomic_json(gen_folder / 'generation.json', manifest)
+    atomic_json(lib.state / 'section-identities.json', section_registry)
+    # Ensure readers.lock exists before readers open the published sharded generation.
+    readers_lock = gen_root / 'readers.lock'
+    if (readers_lock.exists() or readers_lock.is_symlink()) and not _plain(readers_lock):
+        raise ValueError('Exact readers lock must be an ordinary file.')
+    if not readers_lock.exists():
+        readers_lock.touch()
+    current = {
+        'format': GENERATION_FORMAT,
+        'generation': gen_id,
+        'previous_generation': previous_generation,
+        'manifest': f'{gen_id}/generation.json',
+        'built_at': built_at,
+        'curation_hash': curation_hash,
+        'source_signature': source_signature,
+        'extract_version': extract_version,
+        'index_version': index_version,
+        'structure_version': structure_version,
+        'block_format': block_records.BLOCK_FORMAT,
+    }
+    atomic_json(lib.state / 'current.json', current)
+    # Atomic pointer replacement is the publication commit point. Clearing build
+    # ownership journals is best-effort afterward: leave any un-unlinked journal
+    # for maintenance rather than failing or deleting the published generation.
+    try:
+        finish_operation(gen_root, 'generation', gen_id)
+    except OSError:
+        pass
+    for shard_id in new_shards:
+        try:
+            finish_operation(gen_root, 'shard', shard_id)
+        except OSError:
+            pass
+    return current
+
+
+# ---------------------------------------------------------------------------
+# Exact generation rollback
+# ---------------------------------------------------------------------------
+
+def _legacy_generation_info(db_path: Path) -> tuple[dict[str, Any], dt.datetime]:
+    if not _plain(db_path) or db_path.suffix != '.sqlite3' or not GENERATION_RE.fullmatch(db_path.stem):
+        raise ValueError('Not a recognized legacy exact generation.')
+    with connect(db_path) as db:
+        row = db.execute("SELECT value FROM metadata WHERE key='generation'").fetchone()
+        if not row or row[0] != db_path.stem:
+            raise ValueError('Legacy exact generation metadata is incomplete.')
+        block_fmt = db.execute("SELECT value FROM metadata WHERE key='block_format'").fetchone()
+    st = db_path.lstat()
+    stamp = dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc)
+    info = {
+        'format': 'legacy_sqlite',
+        'generation': db_path.stem,
+        'database': db_path.name,
+        'built_at': stamp.isoformat(),
+        'block_format': block_fmt[0] if block_fmt else None,
+    }
+    return info, stamp
+
+
+def _sharded_generation_info(gen_root: Path, folder: Path) -> tuple[dict[str, Any], dt.datetime]:
+    if not _plain(folder, directory=True) or not GENERATION_RE.fullmatch(folder.name):
+        raise ValueError('Not a recognized sharded exact generation.')
+    entries = {p.name for p in folder.iterdir() if not (p.name == '.DS_Store' and _plain(p))}
+    if entries != {'generation.json'}:
+        raise ValueError('Incomplete or unexpected files in exact generation directory.')
+    info = validate_manifest(_record(folder / 'generation.json'), expected_gen=folder.name)
+    for work_entry in info['works'].values():
+        shard_path = gen_root / work_entry['shard_file']
+        if not _plain(shard_path):
+            raise ValueError(f"Referenced exact shard is missing: {work_entry['shard_id']}")
+    return info, _timestamp(info['built_at'])
+
+
+def _active_shard_operation(
+    manifest: Mapping[str, Any],
+    operations: Mapping[tuple[str, str], Mapping[str, Any]],
+) -> str | None:
+    for work_entry in manifest.get('works', {}).values():
+        sid = work_entry.get('shard_id')
+        if isinstance(sid, str) and ('shard', sid) in operations:
+            return sid
+    return None
+
+
+def rollback_exact_generation(lib, target_generation: str | None = None) -> dict[str, Any]:
+    """Atomically switch ``current.json`` back to the retained rollback generation."""
+    gen_root = generations_root(lib)
+    with writer(lib.state):
+        if not _plain(gen_root, directory=True):
+            raise ValueError('Exact generations directory is unavailable.')
+        active = lib._active()
+        active_id = active.get('generation') if isinstance(active, dict) else None
+        operations, _ = _operations(gen_root)
+        target = target_generation
+        if target is None:
+            prev = active.get('previous_generation') if isinstance(active, dict) else None
+            prev_usable = False
+            if (
+                isinstance(prev, str)
+                and GENERATION_RE.fullmatch(prev)
+                and prev != active_id
+                and ('generation', prev) not in operations
+            ):
+                prev_folder = gen_root / prev
+                prev_legacy = gen_root / f'{prev}.sqlite3'
+                has_folder = prev_folder.exists() or prev_folder.is_symlink()
+                has_legacy = prev_legacy.exists() or prev_legacy.is_symlink()
+                try:
+                    if has_folder and has_legacy:
+                        prev_usable = False
+                    elif has_folder:
+                        prev_manifest, _ = _sharded_generation_info(gen_root, prev_folder)
+                        prev_usable = _active_shard_operation(prev_manifest, operations) is None
+                    elif has_legacy:
+                        _legacy_generation_info(prev_legacy)
+                        prev_usable = True
+                except (ValueError, KeyError, TypeError, OSError, sqlite3.Error):
+                    prev_usable = False
+            if prev_usable:
+                target = prev
+            else:
+                # Fall back to the newest valid non-active retained generation on disk.
+                candidates: list[tuple[dt.datetime, str]] = []
+                for item in gen_root.iterdir():
+                    if item.name in _KNOWN_GEN_DIRS or item.name in _KNOWN_GEN_FILES:
+                        continue
+                    try:
+                        if item.is_dir():
+                            alt = gen_root / f'{item.name}.sqlite3'
+                            if alt.exists() or alt.is_symlink():
+                                continue
+                            info, stamp = _sharded_generation_info(gen_root, item)
+                            if _active_shard_operation(info, operations) is not None:
+                                continue
+                        else:
+                            alt = gen_root / item.stem
+                            if item.suffix == '.sqlite3' and (alt.exists() or alt.is_symlink()):
+                                continue
+                            info, stamp = _legacy_generation_info(item)
+                        if info['generation'] != active_id and ('generation', info['generation']) not in operations:
+                            candidates.append((stamp, info['generation']))
+                    except (ValueError, KeyError, TypeError, OSError, sqlite3.Error):
+                        continue
+                if not candidates:
+                    raise ValueError('No retained rollback exact generation is available.')
+                candidates.sort(reverse=True)
+                target = candidates[0][1]
+        if not isinstance(target, str) or not GENERATION_RE.fullmatch(target):
+            raise ValueError('Invalid rollback exact generation identity.')
+        if ('generation', target) in operations:
+            raise ValueError(f'Rollback target {target} has an incomplete operation journal.')
+
+        folder = gen_root / target
+        legacy = gen_root / f'{target}.sqlite3'
+        has_folder = folder.exists() or folder.is_symlink()
+        has_legacy = legacy.exists() or legacy.is_symlink()
+        if has_folder and has_legacy:
+            raise ValueError(f'Rollback target {target} has conflicting generation representations.')
+        if has_folder:
+            manifest, _ = _sharded_generation_info(gen_root, folder)
+            blocked_shard = _active_shard_operation(manifest, operations)
+            if blocked_shard is not None:
+                raise ValueError(
+                    f'Rollback target {target} references shard {blocked_shard} with an incomplete operation journal.'
+                )
+            # Quick-check every referenced shard can open and serve reads before switching.
+            for work_id, work_entry in manifest['works'].items():
+                with connect(gen_root / work_entry['shard_file']) as shard_db:
+                    meta = dict(shard_db.execute('SELECT key, value FROM metadata').fetchall())
+                    if meta.get('shard_id') != work_entry['shard_id'] or meta.get('work_id') != work_id:
+                        raise ValueError(f"Rollback shard metadata mismatch: {work_entry['shard_id']}")
+                    shard_db.execute('SELECT 1 FROM passages LIMIT 1').fetchall()
+                    shard_db.execute(
+                        "SELECT 1 FROM passage_fts WHERE passage_fts MATCH 'probe' LIMIT 1"
+                    ).fetchall()
+                    shard_db.execute('SELECT 1 FROM passage_fts_docsize LIMIT 1').fetchall()
+            readers_lock = gen_root / 'readers.lock'
+            if (readers_lock.exists() or readers_lock.is_symlink()) and not _plain(readers_lock):
+                raise ValueError('Exact readers lock must be an ordinary file.')
+            if not readers_lock.exists():
+                readers_lock.touch()
+            pointer = {
+                'format': GENERATION_FORMAT,
+                'generation': manifest['generation'],
+                'previous_generation': manifest.get('previous_generation'),
+                'manifest': f"{manifest['generation']}/generation.json",
+                'built_at': manifest['built_at'],
+                'curation_hash': manifest.get('curation_hash', ''),
+                'source_signature': manifest.get('source_signature', ''),
+                'extract_version': manifest.get('extract_version'),
+                'index_version': manifest.get('index_version'),
+                'structure_version': manifest.get('structure_version'),
+                'block_format': manifest.get('block_format'),
+            }
+        elif has_legacy:
+            info, _ = _legacy_generation_info(legacy)
+            with connect(legacy) as legacy_db:
+                legacy_db.execute('SELECT 1 FROM passages LIMIT 1').fetchall()
+                legacy_db.execute(
+                    "SELECT 1 FROM passage_fts WHERE passage_fts MATCH 'probe' LIMIT 1"
+                ).fetchall()
+                legacy_db.execute('SELECT 1 FROM passage_fts_docsize LIMIT 1').fetchall()
+            pointer = {
+                'generation': info['generation'],
+                'database': info['database'],
+                'built_at': info['built_at'],
+                'curation_hash': '',
+                'source_signature': '',
+                'index_version': '7' if info.get('block_format') else '6',
+            }
+        else:
+            raise ValueError(f'Rollback exact generation is missing: {target}')
+
+        atomic_json(lib.state / 'current.json', pointer)
+        return pointer
+
+
+# ---------------------------------------------------------------------------
+# ADR 0009 exact retention planner and safe compaction
+# ---------------------------------------------------------------------------
+
+def _file_sizes(path: Path) -> tuple[int, int]:
+    st = path.lstat()
+    return st.st_size, st.st_blocks * 512
+
+
+def _dir_sizes(folder: Path) -> tuple[int, int]:
+    logical = 0
+    allocated = 0
+    for child in folder.iterdir():
+        if _plain(child):
+            l_bytes, a_bytes = _file_sizes(child)
+            logical += l_bytes
+            allocated += a_bytes
+    return logical, allocated
+
+
+def plan_exact_retention(lib) -> dict[str, Any]:
+    """Read-only, advisory retention plan for exact generations and shared shards."""
+    gen_root = generations_root(lib)
+    if not gen_root.exists() and not gen_root.is_symlink():
+        return {'applied': False, 'state': 'not_initialized', 'reclaimable_bytes': 0}
+    if not _plain(gen_root, directory=True):
+        raise ValueError('Exact retention requires an ordinary generations directory.')
+    for subdir in (gen_root / 'shards', gen_root / 'operations'):
+        if (subdir.exists() or subdir.is_symlink()) and not _plain(subdir, directory=True):
+            raise ValueError('Exact retention requires ordinary state subdirectories.')
+    readers_lock = gen_root / 'readers.lock'
+    if (readers_lock.exists() or readers_lock.is_symlink()) and not _plain(readers_lock):
+        raise ValueError('Exact readers lock must be an ordinary file.')
+
+    pointer = lib.state / 'current.json'
+    if pointer.exists() or pointer.is_symlink():
+        if not _plain(pointer):
+            raise ValueError('Exact retention requires an ordinary current pointer.')
+        current = _record(pointer)
+        active = current.get('generation', '')
+        if not isinstance(active, str) or not GENERATION_RE.fullmatch(active):
+            raise ValueError('Invalid current exact generation identity.')
+        prev = current.get('previous_generation')
+        if prev is not None and (not isinstance(prev, str) or not GENERATION_RE.fullmatch(prev)):
+            raise ValueError('Invalid previous exact generation identity.')
+    else:
+        current, active = {}, None
+
+    operations, skipped = _operations(gen_root)
+    records: dict[str, tuple[str, dict[str, Any], dt.datetime, Path]] = {}
+    cleanup: dict[tuple[str, str], dict[str, Any]] = {}
+    uncertain_generation = bool(skipped)
+    protected = {active, current.get('previous_generation')}
+
+    collided_ids: set[str] = set()
+    for item in sorted(gen_root.iterdir()):
+        if item.name in _KNOWN_GEN_DIRS or item.name in _KNOWN_GEN_FILES:
+            continue
+        if _plain(item, directory=True) and GENERATION_RE.fullmatch(item.name):
+            op = operations.get(('generation', item.name))
+            owned = bool(
+                op
+                and all(_plain(child) for child in item.iterdir())
+                and all(
+                    child.name == 'generation.json'
+                    or child.name == '.DS_Store'
+                    or child.name.startswith('.generation.json')
+                    for child in item.iterdir()
+                )
+            )
+            if owned and item.name not in protected:
+                cleanup[('generation', item.name)] = op
+                continue
+            if item.name in records or item.name in collided_ids:
+                existing = records.pop(item.name, None)
+                if existing is not None:
+                    skipped.append(str(existing[3]))
+                skipped.append(str(item))
+                collided_ids.add(item.name)
+                uncertain_generation = True
+                continue
+            try:
+                info, stamp = _sharded_generation_info(gen_root, item)
+                records[item.name] = ('sharded', info, stamp, item)
+            except (ValueError, KeyError, TypeError, OSError, sqlite3.Error):
+                skipped.append(str(item))
+                uncertain_generation = True
+        elif _plain(item) and item.suffix == '.sqlite3' and GENERATION_RE.fullmatch(item.stem):
+            op = operations.get(('generation', item.stem))
+            if op and item.stem not in protected:
+                cleanup[('generation', item.stem)] = op
+                continue
+            if item.stem in records or item.stem in collided_ids:
+                existing = records.pop(item.stem, None)
+                if existing is not None:
+                    skipped.append(str(existing[3]))
+                skipped.append(str(item))
+                collided_ids.add(item.stem)
+                uncertain_generation = True
+                continue
+            try:
+                info, stamp = _legacy_generation_info(item)
+                records[item.stem] = ('legacy', info, stamp, item)
+            except (ValueError, KeyError, TypeError, OSError, sqlite3.Error):
+                skipped.append(str(item))
+                uncertain_generation = True
+        else:
+            skipped.append(str(item))
+            uncertain_generation = True
+
+    if active:
+        if active not in records:
+            raise ValueError('Current exact generation is missing or incomplete; nothing pruned.')
+        active_kind, active_info, active_time, _ = records[active]
+        if active_kind == 'sharded':
+            if (
+                current.get('format') != GENERATION_FORMAT
+                or current.get('manifest') != f'{active}/generation.json'
+                or (current.get('built_at') and current.get('built_at') != active_info.get('built_at'))
+            ):
+                raise ValueError('Current exact generation manifest pointer is inconsistent; nothing pruned.')
+        else:
+            if current.get('database') != f'{active}.sqlite3':
+                raise ValueError('Current exact generation database pointer is inconsistent; nothing pruned.')
+    else:
+        active_time = None
+
+    older = sorted(
+        (
+            key
+            for key, (_, _, stamp, _) in records.items()
+            if active and key != active and stamp <= active_time
+        ),
+        key=lambda key: (records[key][2], key),
+        reverse=True,
+    )
+    previous = current.get('previous_generation')
+    if previous not in older:
+        previous = older[0] if older else None
+    keep = {active} if active else set(records)
+    if previous:
+        keep.add(previous)
+    # Protect complete unjournaled generations newer than active (e.g. right after rollback).
+    keep.update(
+        key
+        for key, (_, _, stamp, _) in records.items()
+        if active and stamp > active_time
+    )
+
+    for key in older:
+        if key not in keep:
+            kind_str = records[key][0]
+            cleanup[('generation', key)] = {
+                'kind': 'generation',
+                'identity': key,
+                'storage_kind': kind_str,
+            }
+
+    # Count how many distinct retained generations reference each shard ID.
+    shard_ref_counts: dict[str, int] = {}
+    for key in keep:
+        kind_str, info, _, _ = records[key]
+        if kind_str == 'sharded':
+            for sid in {work_entry['shard_id'] for work_entry in info['works'].values()}:
+                shard_ref_counts[sid] = shard_ref_counts.get(sid, 0) + 1
+    retained_shards = set(shard_ref_counts)
+
+    discard_journals: list[Path] = []
+    for key, op in operations.items():
+        if op['kind'] != 'generation':
+            continue
+        ident = op['identity']
+        folder = gen_root / ident
+        legacy = gen_root / f'{ident}.sqlite3'
+        if ident in keep and op['action'] == 'build':
+            discard_journals.append(_operation_path(gen_root, *key))
+        elif (
+            not folder.exists()
+            and not folder.is_symlink()
+            and not legacy.exists()
+            and not legacy.is_symlink()
+            and ident not in protected
+        ):
+            cleanup[key] = op
+
+    sdir = gen_root / 'shards'
+    if sdir.exists():
+        for path in sorted(sdir.iterdir()):
+            if path.name == '.DS_Store' and _plain(path):
+                continue
+            match = re.fullmatch(
+                r'(shard_[0-9a-f]{20})(\.pending\.sqlite3-journal|\.pending\.sqlite3|\.sqlite3-journal|\.sqlite3)',
+                path.name,
+            )
+            if not match or not _plain(path):
+                skipped.append(str(path))
+                continue
+            if uncertain_generation:
+                continue
+            sid, suffix = match.group(1), match.group(2)
+            if sid in retained_shards:
+                continue
+            op = operations.get(('shard', sid))
+            if op is not None:
+                if any((p.exists() or p.is_symlink()) and not _plain(p) for p in _shard_files(gen_root, sid)):
+                    skipped.append(str(path))
+                    continue
+                cleanup[('shard', sid)] = op
+            elif suffix == '.sqlite3' and active is not None:
+                if any((p.exists() or p.is_symlink()) and not _plain(p) for p in _shard_files(gen_root, sid)):
+                    skipped.append(str(path))
+                    continue
+                cleanup[('shard', sid)] = {'kind': 'shard', 'identity': sid}
+            else:
+                if suffix != '.sqlite3':
+                    skipped.append(str(path))
+
+    if not uncertain_generation:
+        for key, op in operations.items():
+            if op['kind'] != 'shard':
+                continue
+            sid = op['identity']
+            paths = _shard_files(gen_root, sid)
+            if any((p.exists() or p.is_symlink()) and not _plain(p) for p in paths):
+                skipped.append(str(_operation_path(gen_root, *key)))
+                continue
+            if sid in retained_shards:
+                if op['action'] == 'build' and _plain(sdir / f'{sid}.sqlite3'):
+                    discard_journals.append(_operation_path(gen_root, *key))
+                continue
+            cleanup[key] = op
+
+    # Compute accurate shared vs unique usage across retained generations without double-counting.
+    shared_shard_ids = sorted(sid for sid, count in shard_ref_counts.items() if count >= 2)
+    unique_shard_ids = sorted(sid for sid, count in shard_ref_counts.items() if count == 1)
+    shared_bytes = 0
+    shared_allocated = 0
+    unique_bytes = 0
+    unique_allocated = 0
+    seen_inodes: set[tuple[int, int]] = set()
+
+    def _count_once(path: Path) -> tuple[int, int]:
+        st = path.lstat()
+        ident = (st.st_dev, st.st_ino)
+        if ident in seen_inodes:
+            return 0, 0
+        seen_inodes.add(ident)
+        return st.st_size, st.st_blocks * 512
+
+    for sid in shared_shard_ids:
+        sp = sdir / f'{sid}.sqlite3'
+        if _plain(sp):
+            lb, ab = _count_once(sp)
+            shared_bytes += lb
+            shared_allocated += ab
+    for sid in unique_shard_ids:
+        sp = sdir / f'{sid}.sqlite3'
+        if _plain(sp):
+            lb, ab = _count_once(sp)
+            unique_bytes += lb
+            unique_allocated += ab
+    for key in sorted(keep):
+        kind_str, _, _, path = records[key]
+        if kind_str == 'sharded':
+            manifest_file = path / 'generation.json'
+            if _plain(manifest_file):
+                lb, ab = _count_once(manifest_file)
+                unique_bytes += lb
+                unique_allocated += ab
+        elif _plain(path):
+            lb, ab = _count_once(path)
+            unique_bytes += lb
+            unique_allocated += ab
+
+    generation_paths: list[Path] = []
+    shard_paths: list[Path] = []
+    reclaimable = 0
+    for (kind, identity), _op in sorted(cleanup.items()):
+        if kind == 'generation':
+            folder = gen_root / identity
+            legacy = gen_root / f'{identity}.sqlite3'
+            if folder.exists() and _plain(folder, directory=True):
+                generation_paths.append(folder)
+                _, ab = _dir_sizes(folder)
+                reclaimable += ab
+            elif legacy.exists() and _plain(legacy):
+                generation_paths.append(legacy)
+                _, ab = _file_sizes(legacy)
+                reclaimable += ab
+        else:
+            for sp in _shard_files(gen_root, identity):
+                if sp.exists() and _plain(sp):
+                    shard_paths.append(sp)
+                    _, ab = _file_sizes(sp)
+                    reclaimable += ab
+
+    return {
+        'current_generation': active,
+        'retained_generations': sorted(keep),
+        'retained_shard_ids': sorted(retained_shards),
+        'shared_shard_ids': shared_shard_ids,
+        'unique_shard_ids': unique_shard_ids,
+        'shared_bytes': shared_bytes,
+        'shared_allocated_bytes': shared_allocated,
+        'unique_bytes': unique_bytes,
+        'unique_allocated_bytes': unique_allocated,
+        'skipped_paths': sorted(set(skipped)),
+        'generation_paths': [str(p) for p in sorted(generation_paths)],
+        'shard_paths': [str(p) for p in sorted(shard_paths)],
+        'operation_paths': [str(_operation_path(gen_root, *key)) for key in sorted(cleanup)],
+        'completed_operation_paths': [str(p) for p in sorted(discard_journals)],
+        'operations': [cleanup[key] for key in sorted(cleanup)],
+        'reclaimable_bytes': reclaimable,
+    }
+
+
+def prune_exact_locked(lib, *, apply: bool = False) -> dict[str, Any]:
+    """Plan or prune obsolete exact generations and unreferenced shards.
+
+    Caller holds ``writer(lib.state)``. Active exact readers defer deletion cleanly.
+    """
+    gen_root = generations_root(lib)
+    if not gen_root.exists() and not gen_root.is_symlink():
+        return {'applied': False, 'state': 'not_initialized', 'reclaimable_bytes': 0}
+    if not _plain(gen_root, directory=True):
+        raise ValueError('Exact retention requires an ordinary generations directory.')
+    readers_lock_path = gen_root / 'readers.lock'
+    if (readers_lock_path.exists() or readers_lock_path.is_symlink()) and not _plain(readers_lock_path):
+        raise ValueError('Exact readers lock must be an ordinary file.')
+
+    if not apply:
+        return {**plan_exact_retention(lib), 'applied': False}
+
+    with readers_lock_path.open('a+') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {'applied': False, 'deferred': 'Exact index readers are active.'}
+        try:
+            plan = plan_exact_retention(lib)
+            removed: list[str] = []
+            # Delete obsolete generations first, then unreferenced shards.
+            gen_ops = [op for op in plan['operations'] if op['kind'] == 'generation']
+            shard_ops = [op for op in plan['operations'] if op['kind'] == 'shard']
+            for operation in gen_ops:
+                identity = operation['identity']
+                begin_operation(gen_root, 'generation', identity, action='delete')
+                folder = gen_root / identity
+                legacy = gen_root / f'{identity}.sqlite3'
+                if folder.exists() and _plain(folder, directory=True):
+                    if _remove_generation_dir(folder):
+                        removed.append(str(folder))
+                elif legacy.exists() and _plain(legacy):
+                    legacy.unlink()
+                    removed.append(str(legacy))
+                finish_operation(gen_root, 'generation', identity)
+            for operation in shard_ops:
+                identity = operation['identity']
+                if identity in plan['retained_shard_ids']:
+                    continue
+                begin_operation(gen_root, 'shard', identity, action='delete')
+                for sp in _shard_files(gen_root, identity):
+                    if sp.exists() and _plain(sp):
+                        sp.unlink()
+                        removed.append(str(sp))
+                finish_operation(gen_root, 'shard', identity)
+            for path_str in plan['completed_operation_paths']:
+                Path(path_str).unlink(missing_ok=True)
+            return {**plan, 'applied': True, 'removed_paths': removed}
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+# ---------------------------------------------------------------------------
+# Sharded exact reader and exact corpus-wide FTS5 BM25
+# ---------------------------------------------------------------------------
+
+def _fts5_idf(total_docs: int, hit_docs: int) -> float:
+    idf = math.log((total_docs - hit_docs + 0.5) / (hit_docs + 0.5))
+    return idf if idf > 0.0 else 1e-6
+
+
+def _invert_bm25_freq(score: float, idf: float, doc_len: int, avgdl: float) -> float:
+    if score >= 0.0 or idf <= 0.0:
+        return 0.0
+    ratio = -score / idf
+    denom = 2.2 - ratio
+    if denom <= 1e-12:
+        return 1e6
+    k_term = 1.2 * (0.25 + 0.75 * doc_len / avgdl)
+    raw = ratio * k_term / denom
+    rounded = round(raw)
+    return float(rounded) if rounded >= 1 and abs(raw - rounded) < 1e-3 else max(0.0, raw)
+
+
+def _split_top_level_and(clause: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_quote: str | None = None
+    i = 0
+    n = len(clause)
+    while i < n:
+        ch = clause[i]
+        if in_quote is not None:
+            buf.append(ch)
+            if ch == in_quote:
+                if i + 1 < n and clause[i + 1] == in_quote:
+                    buf.append(clause[i + 1])
+                    i += 2
+                    continue
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '(':
+            depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ')':
+            depth = max(0, depth - 1)
+            buf.append(ch)
+            i += 1
+            continue
+        if (
+            depth == 0
+            and clause[i:i + 3].lower() == 'and'
+            and (i == 0 or not (clause[i - 1].isalnum() or clause[i - 1] == '_'))
+            and (i + 3 == n or not (clause[i + 3].isalnum() or clause[i + 3] == '_'))
+        ):
+            parts.append(''.join(buf).strip())
+            buf.clear()
+            i += 3
+            continue
+        buf.append(ch)
+        i += 1
+    tail = ''.join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _count_qmarks(text: str) -> int:
+    count = 0
+    in_quote: str | None = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_quote is not None:
+            if ch == in_quote:
+                if i + 1 < n and text[i + 1] == in_quote:
+                    i += 2
+                    continue
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+        elif ch == '?':
+            count += 1
+        i += 1
+    return count
+
+
+def _has_top_level_or(clause: str) -> bool:
+    depth = 0
+    in_quote: str | None = None
+    i = 0
+    n = len(clause)
+    while i < n:
+        ch = clause[i]
+        if in_quote is not None:
+            if ch == in_quote:
+                if i + 1 < n and clause[i + 1] == in_quote:
+                    i += 2
+                    continue
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+        elif ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth = max(0, depth - 1)
+        elif (
+            depth == 0
+            and clause[i:i + 2].lower() == 'or'
+            and (i == 0 or not (clause[i - 1].isalnum() or clause[i - 1] == '_'))
+            and (i + 2 == n or not (clause[i + 2].isalnum() or clause[i + 2] == '_'))
+        ):
+            return True
+        i += 1
+    return False
+
+
+def _strip_sql_quotes(sql: str) -> str:
+    """Replace quoted literal contents with spaces for keyword/function scanning."""
+    out: list[str] = []
+    in_quote: str | None = None
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if in_quote is not None:
+            if ch == in_quote:
+                if i + 1 < n and sql[i + 1] == in_quote:
+                    out.append('  ')
+                    i += 2
+                    continue
+                in_quote = None
+            out.append(' ')
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            out.append(' ')
+        else:
+            out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def _has_top_level_compound(sql: str) -> bool:
+    """Return True if ``sql`` has a top-level UNION, EXCEPT, or INTERSECT operator."""
+    depth = 0
+    in_quote: str | None = None
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if in_quote is not None:
+            if ch == in_quote:
+                if i + 1 < n and sql[i + 1] == in_quote:
+                    i += 2
+                    continue
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            i += 1
+            continue
+        if ch == '(':
+            depth += 1
+            i += 1
+            continue
+        if ch == ')':
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == '_')):
+            rem = sql[i:].lower()
+            for kw in _COMPOUND_KEYWORDS:
+                klen = len(kw)
+                if rem.startswith(kw) and (
+                    i + klen == n or not (sql[i + klen].isalnum() or sql[i + klen] == '_')
+                ):
+                    return True
+        i += 1
+    return False
+
+
+def _has_aggregate_func(sql: str) -> bool:
+    return bool(_AGG_FUNC_RE.search(_strip_sql_quotes(sql)))
+
+
+def _extract_where_span(sql: str) -> tuple[int, int] | None:
+    """Return ``(start, end)`` character offsets of the outermost WHERE body."""
+    depth = 0
+    in_quote: str | None = None
+    i = 0
+    n = len(sql)
+    where_start = None
+    while i < n:
+        ch = sql[i]
+        if in_quote is not None:
+            if ch == in_quote:
+                if i + 1 < n and sql[i + 1] == in_quote:
+                    i += 2
+                    continue
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            i += 1
+            continue
+        if ch == '(':
+            depth += 1
+            i += 1
+            continue
+        if ch == ')':
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0:
+            rem = sql[i:].lower()
+            if where_start is None and rem.startswith('where') and (i == 0 or sql[i - 1].isspace()) and (
+                i + 5 < n and sql[i + 5].isspace()
+            ):
+                where_start = i + 6
+                i += 6
+                continue
+            if where_start is not None:
+                for stopper in ('group by', 'order by', 'limit ', 'having ', 'union ', 'except ', 'intersect '):
+                    if rem.startswith(stopper) and sql[i - 1].isspace():
+                        return where_start, i
+        i += 1
+    return (where_start, n) if where_start is not None else None
+
+
+_COL_EQ_COL_RE = re.compile(
+    r'^(?:([a-z_][a-z0-9_]*)\.)?([a-z_][a-z0-9_]*)\s*=\s*(?:([a-z_][a-z0-9_]*)\.)?([a-z_][a-z0-9_]*)$',
+    re.I,
+)
+_SHARD_LOCAL_KEY_TABLES = {
+    'work_id': 'works',
+    'section_id': 'sections',
+    'passage_id': 'passages',
+    'unit_id': 'reading_units',
+    'block_id': 'blocks',
+    'file_id': 'block_files',
+}
+
+
+def _extract_outer_and_subqueries(sql: str) -> tuple[str, list[str]]:
+    """Return depth-0 outer SQL (with parenthesized bodies blanked) and all ``(SELECT ...)`` bodies."""
+    outer_chars: list[str] = []
+    subqueries: list[str] = []
+    paren_stack: list[tuple[int, bool]] = []
+    in_quote: str | None = None
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if in_quote is not None:
+            if not paren_stack:
+                outer_chars.append(ch)
+            if ch == in_quote:
+                if i + 1 < n and sql[i + 1] == in_quote:
+                    if not paren_stack:
+                        outer_chars.append(sql[i + 1])
+                    i += 2
+                    continue
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            if not paren_stack:
+                outer_chars.append(ch)
+            i += 1
+            continue
+        if ch == '(':
+            if not paren_stack:
+                outer_chars.append(' ')
+            j = i + 1
+            while j < n and sql[j].isspace():
+                j += 1
+            is_select = (
+                sql[j:j + 6].lower() == 'select'
+                and (j + 6 == n or not (sql[j + 6].isalnum() or sql[j + 6] == '_'))
+            )
+            paren_stack.append((i + 1, is_select))
+            i += 1
+            continue
+        if ch == ')':
+            if paren_stack:
+                start_idx, is_select = paren_stack.pop()
+                if is_select:
+                    subqueries.append(sql[start_idx:i].strip())
+            else:
+                outer_chars.append(ch)
+            i += 1
+            continue
+        if not paren_stack:
+            outer_chars.append(ch)
+        i += 1
+    return ''.join(outer_chars), subqueries
+
+
+def _subqueries_are_shard_local(norm: str) -> tuple[bool, list[tuple[str, str]]]:
+    """Return ``(all_local, outer_table_pairs)`` proving every subquery is shard-local."""
+    outer_sql, subqueries = _extract_outer_and_subqueries(norm)
+    outer_pairs, _ = _referenced_tables(outer_sql)
+    if not subqueries:
+        return True, outer_pairs
+    outer_aliases: dict[str, str] = {}
+    for table, alias in outer_pairs:
+        outer_aliases[table] = table
+        if alias:
+            outer_aliases[alias] = table
+    if not outer_aliases:
+        return False, outer_pairs
+
+    for sub in subqueries:
+        sub_stripped = _strip_sql_quotes(sub)
+        if _has_top_level_compound(sub) or _SUBQUERY_RE.search(sub_stripped):
+            return False, outer_pairs
+        sub_pairs, sub_tables = _referenced_tables(sub)
+        if not sub_tables or sub_tables <= {'json_each'}:
+            continue
+        if not _tables_proven_shard_local(sub, sub_pairs):
+            return False, outer_pairs
+        span = _extract_where_span(sub)
+        if span is None:
+            return False, outer_pairs
+        sub_where = sub[span[0]:span[1]]
+        if _has_top_level_or(sub_where):
+            return False, outer_pairs
+        inner_aliases: dict[str, str] = {}
+        for table, alias in sub_pairs:
+            inner_aliases[table] = table
+            if alias:
+                inner_aliases[alias] = table
+        correlated = False
+        for conjunct in _split_top_level_and(sub_where):
+            m = _COL_EQ_COL_RE.fullmatch(conjunct.strip())
+            if not m:
+                continue
+            q1, c1, q2, c2 = (g.lower() if g else '' for g in m.groups())
+            for inner_q, inner_c, outer_q, outer_c in ((q1, c1, q2, c2), (q2, c2, q1, c1)):
+                if not outer_q or outer_q not in outer_aliases or outer_q in inner_aliases:
+                    continue
+                if inner_q and inner_q not in inner_aliases:
+                    continue
+                outer_table = outer_aliases[outer_q]
+                expected_table = _SHARD_LOCAL_KEY_TABLES.get(inner_c)
+                if expected_table is None:
+                    continue
+                if outer_c == inner_c:
+                    correlated = True
+                    break
+                if expected_table == 'block_files' and outer_table == 'block_files' and outer_c == 'file_id':
+                    correlated = True
+                    break
+                if outer_table == expected_table and outer_c == 'id':
+                    correlated = True
+                    break
+            if correlated:
+                break
+        if not correlated:
+            return False, outer_pairs
+    return True, outer_pairs
+
+
+_COMMA_JOIN_RE = re.compile(
+    r'\bfrom\s+[a-z_][a-z0-9_]*(?:\s+(?:as\s+)?[a-z_][a-z0-9_]*)?\s*,',
+    re.I,
+)
+_UNSAFE_JOIN_RE = re.compile(r'\b(?:cross|left|right|full|natural)\s+(?:outer\s+)?join\b', re.I)
+_BETWEEN_RE = re.compile(r'\bbetween\b', re.I)
+_JOIN_EQ_RE = re.compile(
+    r'([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\s*=\s*([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)',
+    re.I,
+)
+
+
+def _is_shard_local_column_pair(table1: str, col1: str, table2: str, col2: str) -> bool:
+    for ta, ca, tb, cb in ((table1, col1, table2, col2), (table2, col2, table1, col1)):
+        expected = _SHARD_LOCAL_KEY_TABLES.get(ca)
+        if expected is None:
+            continue
+        if cb == ca:
+            return True
+        if expected == 'block_files' and tb == 'block_files' and cb == 'file_id':
+            return True
+        if tb == expected and cb == 'id':
+            return True
+    return False
+
+
+def _tables_proven_shard_local(norm: str, table_pairs: list[tuple[str, str]]) -> bool:
+    """Return True iff every outer table reference is proven local to the same work shard."""
+    outer_sql, _ = _extract_outer_and_subqueries(norm)
+    stripped_outer = _strip_sql_quotes(outer_sql)
+    if _COMMA_JOIN_RE.search(stripped_outer):
+        return False
+    outer_pairs, _ = _referenced_tables(outer_sql)
+    if len(outer_pairs) <= 1:
+        return True
+    if _UNSAFE_JOIN_RE.search(stripped_outer):
+        return False
+    # Map each unique alias/table identifier to its node index; duplicate unqualified names fail closed.
+    alias_to_node: dict[str, int] = {}
+    node_tables: list[str] = []
+    for idx, (table, alias) in enumerate(outer_pairs):
+        ident = alias or table
+        if ident in alias_to_node:
+            return False
+        alias_to_node[ident] = idx
+        node_tables.append(table)
+    # Extract ON clauses and top-level WHERE AND conjuncts to verify shard-key connectivity.
+    parent = list(range(len(outer_pairs)))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[ra] = rb
+
+    clauses: list[str] = []
+    # Collect ON ... spans between JOIN and the next JOIN/WHERE/GROUP/ORDER/LIMIT/HAVING.
+    for match in re.finditer(
+        r'\bon\s+(.*?)(?=\b(?:inner\s+join|join|where|group\s+by|order\s+by|limit|having)\b|$)',
+        stripped_outer,
+        re.I,
+    ):
+        body = match.group(1).strip()
+        if not body or _has_top_level_or(body) or _BETWEEN_RE.search(body):
+            return False
+        clauses.extend(_split_top_level_and(body))
+    wspan = _extract_where_span(stripped_outer)
+    if wspan is not None:
+        wbody = stripped_outer[wspan[0]:wspan[1]]
+        if _BETWEEN_RE.search(wbody):
+            return False
+        if not _has_top_level_or(wbody):
+            clauses.extend(_split_top_level_and(wbody))
+
+    for part in clauses:
+        eq = _JOIN_EQ_RE.fullmatch(part.strip())
+        if not eq:
+            continue
+        q1, c1, q2, c2 = (g.lower() for g in eq.groups())
+        n1 = alias_to_node.get(q1)
+        n2 = alias_to_node.get(q2)
+        if n1 is None or n2 is None or n1 == n2:
+            continue
+        if _is_shard_local_column_pair(node_tables[n1], c1, node_tables[n2], c2):
+            _union(n1, n2)
+
+    roots = {_find(i) for i in range(len(outer_pairs))}
+    return len(roots) == 1
+
+
+def _referenced_tables(sql: str) -> tuple[list[tuple[str, str]], set[str]]:
+    pairs: list[tuple[str, str]] = []
+    names: set[str] = set()
+    for match in _TABLE_REF_RE.finditer(sql):
+        table = match.group(1).lower()
+        alias = (match.group(2) or '').lower()
+        if alias in _SQL_KEYWORDS:
+            alias = ''
+        pairs.append((table, alias))
+        names.add(table)
+    return pairs, names
+
+
+class _StaticCursor:
+    """Minimal cursor wrapper yielding already-fetched rows (``sqlite3.Row``)."""
+
+    __slots__ = ('_rows', '_index', 'description')
+
+    def __init__(self, rows: Sequence[Any], description: Any = None) -> None:
+        self._rows = list(rows)
+        self._index = 0
+        self.description = description
+
+    def fetchone(self):
+        if self._index >= len(self._rows):
+            return None
+        row = self._rows[self._index]
+        self._index += 1
+        return row
+
+    def fetchall(self):
+        rest = self._rows[self._index:]
+        self._index = len(self._rows)
+        return rest
+
+    def fetchmany(self, size: int = 1):
+        end = min(len(self._rows), self._index + max(0, size))
+        chunk = self._rows[self._index:end]
+        self._index = end
+        return chunk
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        row = self.fetchone()
+        if row is None:
+            raise StopIteration
+        return row
+
+    def close(self) -> None:
+        self._rows.clear()
+
+
+def _make_single_value_row(col_name: str, value: Any) -> sqlite3.Row:
+    escaped = col_name.replace('"', '""')
+    with open_sqlite(':memory:') as mem:
+        mem.row_factory = sqlite3.Row
+        return mem.execute(f'SELECT ? AS "{escaped}"', (value,)).fetchone()
+
+
+def _acquire_reader_lock(gen_root: Path):
+    """Acquire shared ``LOCK_SH`` on ``readers.lock`` if present; refuse symlinks."""
+    if gen_root.is_symlink():
+        raise ValueError('Exact generations directory must be an ordinary directory.')
+    lock_path = gen_root / 'readers.lock'
+    if lock_path.is_symlink() or (lock_path.exists() and not _plain(lock_path)):
+        raise ValueError('Exact readers lock must be an ordinary file.')
+    if not lock_path.exists():
+        return None
+    lock_file = lock_path.open('rb')
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_SH)
+    except BaseException:
+        lock_file.close()
+        raise
+    return lock_file
+
+
+def _release_reader_lock(lock_file) -> None:
+    if lock_file is None or lock_file.closed:
+        return
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_UN)
+    finally:
+        lock_file.close()
+
+
+class ShardedConnection:
+    """Read-only connection facade over a sharded exact generation.
+
+    Holds a shared ``LOCK_SH`` on ``generations/readers.lock`` (opened read-only
+    when present) so concurrent sync or compaction never deletes a shard referenced
+    by this generation while the connection is open. Open SQLite shard handles are
+    bounded by an LRU of ``MAX_OPEN_SHARDS`` to stay well below OS FD limits.
+    """
+
+    is_sharded = True
+
+    def __init__(self, lib, active: Mapping[str, Any], *, _lock_file=None) -> None:
+        self._lib = lib
+        self._gen_root = generations_root(lib)
+        self._state_key = str(Path(lib.state).resolve())
+        self._lock_file = _lock_file
+        self._closed = False
+        self.row_factory = sqlite3.Row
+        self._shards: OrderedDict[str, ClosingConnection] = OrderedDict()
+        self._empty_db: ClosingConnection | None = None
+        self._metadata_db: ClosingConnection | None = None
+
+        if self._lock_file is None:
+            self._lock_file = _acquire_reader_lock(self._gen_root)
+
+        try:
+            self.manifest = load_active_manifest(lib, active)
+        except BaseException:
+            self.close()
+            raise
+
+        self.generation: str = self.manifest['generation']
+        self._works: dict[str, dict[str, Any]] = self.manifest['works']
+        self.work_order: tuple[str, ...] = tuple(
+            self.manifest.get('work_order') or list(self._works.keys())
+        )
+
+    @property
+    def work_ids(self) -> tuple[str, ...]:
+        return self.work_order
+
+    def __enter__(self) -> ShardedConnection:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        while self._shards:
+            _, conn = self._shards.popitem(last=False)
+            conn.close()
+        if self._empty_db is not None:
+            self._empty_db.close()
+            self._empty_db = None
+        if self._metadata_db is not None:
+            self._metadata_db.close()
+            self._metadata_db = None
+        _release_reader_lock(self._lock_file)
+        self._lock_file = None
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise sqlite3.ProgrammingError('Cannot operate on a closed exact index connection.')
+
+    def shard_path(self, work_id: str) -> Path:
+        entry = self._works.get(work_id)
+        if entry is None:
+            raise KeyError(f'Unknown work_id in generation {self.generation}: {work_id!r}')
+        return self._gen_root / entry['shard_file']
+
+    def shard_for_work(self, work_id: str) -> ClosingConnection:
+        """Return a read-only SQLite connection for ``work_id`` using the bounded LRU."""
+        self._ensure_open()
+        cached = self._shards.get(work_id)
+        if cached is not None:
+            self._shards.move_to_end(work_id)
+            return cached
+        path = self.shard_path(work_id)
+        if not _plain(path):
+            raise ValueError(f'Exact shard is missing or not an ordinary file: {path.name}')
+        conn = connect(path)
+        self._shards[work_id] = conn
+        self._shards.move_to_end(work_id)
+        while len(self._shards) > MAX_OPEN_SHARDS:
+            _, evicted = self._shards.popitem(last=False)
+            evicted.close()
+        return conn
+
+    def open_standalone_shard(self, work_id: str) -> ClosingConnection:
+        """Open a dedicated read-only shard connection (e.g. for TEMP views in HistoricalLibrary)."""
+        self._ensure_open()
+        path = self.shard_path(work_id)
+        if not _plain(path):
+            raise ValueError(f'Exact shard is missing or not an ordinary file: {path.name}')
+        return connect(path)
+
+    def iter_work_shards(
+        self,
+        work_ids: Sequence[str] | None = None,
+    ) -> Iterator[tuple[str, ClosingConnection]]:
+        self._ensure_open()
+        targets = self.work_order if work_ids is None else tuple(wid for wid in work_ids if wid in self._works)
+        for work_id in targets:
+            yield work_id, self.shard_for_work(work_id)
+
+    def _get_empty_db(self) -> ClosingConnection:
+        self._ensure_open()
+        if self._empty_db is None:
+            conn = open_sqlite(':memory:')
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.executescript(SHARD_SCHEMA)
+                self._populate_metadata(conn)
+            except BaseException:
+                conn.close()
+                raise
+            self._empty_db = conn
+        return self._empty_db
+
+    def _populate_metadata(self, conn: sqlite3.Connection) -> None:
+        rows = [
+            ('generation', self.generation),
+            ('format', GENERATION_FORMAT),
+        ]
+        for key in ('block_format', 'index_version', 'structure_version'):
+            val = self.manifest.get(key)
+            if val is not None:
+                rows.append((key, str(val)))
+        conn.executemany('INSERT OR REPLACE INTO metadata VALUES(?,?)', rows)
+
+    def _get_metadata_db(self) -> ClosingConnection:
+        self._ensure_open()
+        if self._metadata_db is None:
+            conn = open_sqlite(':memory:')
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute('CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT)')
+                self._populate_metadata(conn)
+            except BaseException:
+                conn.close()
+                raise
+            self._metadata_db = conn
+        return self._metadata_db
+
+    def _cache_owner(self, kind: str, entity_id: str, work_id: str) -> None:
+        key = (self._state_key, self.generation, kind, entity_id)
+        with _ROUTING_LOCK:
+            _ROUTING_CACHE[key] = work_id
+            _ROUTING_CACHE.move_to_end(key)
+            while len(_ROUTING_CACHE) > _ROUTING_CACHE_MAX:
+                _ROUTING_CACHE.popitem(last=False)
+
+    def find_owner(self, kind: str, entity_id: str) -> str | None:
+        """Locate the ``work_id`` owning an entity ID without scanning all tables."""
+        self._ensure_open()
+        if not isinstance(entity_id, str) or not entity_id:
+            return None
+        if kind == 'work':
+            return entity_id if entity_id in self._works else None
+        key = (self._state_key, self.generation, kind, entity_id)
+        with _ROUTING_LOCK:
+            cached = _ROUTING_CACHE.get(key)
+            if cached is not None and cached in self._works:
+                _ROUTING_CACHE.move_to_end(key)
+                return cached
+        if len(self.work_order) == 1:
+            wid = self.work_order[0]
+            if self._probe_shard(wid, kind, entity_id):
+                self._cache_owner(kind, entity_id, wid)
+                return wid
+            return None
+        # Fast hint from catalog.json for file_id and section-identities.json for section_id.
+        hint_wid: str | None = None
+        if kind == 'file':
+            cat_file = self._lib._catalog().get('files', {}).get(entity_id)
+            if isinstance(cat_file, Mapping):
+                candidate = cat_file.get('work_id')
+                if isinstance(candidate, str) and candidate in self._works:
+                    hint_wid = candidate
+        elif kind == 'section':
+            reg = read_json(self._lib.state / 'section-identities.json', {})
+            rec = reg.get('records', {}).get(entity_id) if isinstance(reg, Mapping) else None
+            if isinstance(rec, Mapping):
+                candidate = rec.get('work_id')
+                if isinstance(candidate, str) and candidate in self._works:
+                    hint_wid = candidate
+        if hint_wid is not None and self._probe_shard(hint_wid, kind, entity_id):
+            self._cache_owner(kind, entity_id, hint_wid)
+            return hint_wid
+        for wid in self.work_order:
+            if wid == hint_wid:
+                continue
+            if self._probe_shard(wid, kind, entity_id):
+                self._cache_owner(kind, entity_id, wid)
+                return wid
+        return None
+
+    def _probe_shard(self, work_id: str, kind: str, entity_id: str) -> bool:
+        sdb = self.shard_for_work(work_id)
+        if kind == 'section':
+            sql = 'SELECT 1 FROM sections WHERE id=? LIMIT 1'
+        elif kind == 'passage':
+            sql = 'SELECT 1 FROM passages WHERE id=? LIMIT 1'
+        elif kind == 'unit':
+            sql = 'SELECT 1 FROM reading_units WHERE id=? LIMIT 1'
+        elif kind == 'outline':
+            sql = 'SELECT 1 FROM outline_nodes WHERE id=? LIMIT 1'
+        elif kind == 'file':
+            sql = 'SELECT 1 FROM block_files WHERE file_id=? LIMIT 1'
+        elif kind == 'block':
+            sql = 'SELECT 1 FROM blocks WHERE id=? LIMIT 1'
+        else:
+            return False
+        row = sdb.execute(sql, (entity_id,)).fetchone()
+        if row is not None:
+            return True
+        # Fallback for test fixtures that insert blocks/unit_blocks without block_files or reading_units.
+        if kind == 'file':
+            return sdb.execute('SELECT 1 FROM blocks WHERE file_id=? LIMIT 1', (entity_id,)).fetchone() is not None
+        if kind == 'unit':
+            return sdb.execute('SELECT 1 FROM unit_blocks WHERE unit_id=? LIMIT 1', (entity_id,)).fetchone() is not None
+        if kind == 'block':
+            return sdb.execute('SELECT 1 FROM unit_blocks WHERE block_id=? LIMIT 1', (entity_id,)).fetchone() is not None
+        return False
+
+    def search_passages_fts(
+        self,
+        phrases: Sequence[str],
+        *,
+        eligible_works: Sequence[str] | None = None,
+        text_type: str | None = None,
+        subject: str | None = None,
+        form: str | None = None,
+        limit: int = 400,
+    ) -> list[sqlite3.Row]:
+        """Run FTS5 search across shards with exact corpus-wide BM25 ranking."""
+        self._ensure_open()
+        if not phrases or limit <= 0 or not self.work_order:
+            return []
+        totals = self.manifest['totals']
+        global_n = totals['passages']
+        if global_n <= 0:
+            return []
+        global_tokens = totals['fts_total_tokens']
+        global_avgdl = (global_tokens / global_n) if global_tokens > 0 else 1.0
+        eligible_set = (
+            set(self.work_order)
+            if eligible_works is None
+            else (set(eligible_works) & set(self._works))
+        )
+        if not eligible_set:
+            return []
+
+        full_expr = ' OR '.join(phrases)
+        cand_parts = [
+            'SELECT p.rowid AS _fts_rowid, ds.sz AS _fts_sz '
+            'FROM passage_fts '
+            'JOIN passages p ON p.rowid = passage_fts.rowid '
+            'JOIN passage_fts_docsize ds ON ds.id = p.rowid '
+            'WHERE passage_fts MATCH ? AND p.boilerplate=0'
+        ]
+        filter_args: list[Any] = []
+        if text_type:
+            cand_parts.append(
+                " AND (COALESCE(json_extract(p.data,'$.text_type'),'unknown')=?"
+                " OR EXISTS (SELECT 1 FROM json_each(p.data,'$.text_types') WHERE value=?))"
+            )
+            filter_args.extend([text_type, text_type])
+        if subject:
+            cand_parts.append(
+                ' AND EXISTS (SELECT 1 FROM facets f '
+                'WHERE f.target_id IN (p.work_id,p.section_id) '
+                'AND f.facet=? AND f.value=? COLLATE NOCASE)'
+            )
+            filter_args.extend(['subjects', subject])
+        if form:
+            cand_parts.append(
+                ' AND EXISTS (SELECT 1 FROM facets f '
+                'WHERE f.target_id IN (p.work_id,p.section_id) '
+                'AND f.facet=? AND f.value=? COLLATE NOCASE)'
+            )
+            filter_args.extend(['forms', form])
+        cand_sql = ''.join(cand_parts)
+
+        multi_phrase = len(phrases) > 1
+        needs_facets = bool(subject or form)
+        global_nhit = [0] * len(phrases)
+        # Keep only compact scoring inputs until global IDF totals are complete;
+        # full passage rows are hydrated only for the final top-`limit` winners.
+        candidates: list[tuple[int, int, int, dict[int, float]]] = []
+
+        for work_index, work_id in enumerate(self.work_order):
+            wmeta = self._works[work_id]
+            n_s = wmeta['passages']
+            if n_s <= 0:
+                continue
+            can_return = work_id in eligible_set and (
+                not needs_facets or wmeta.get('has_facets', True)
+            )
+            # For single-phrase queries, global IDF is a single positive scalar across all hits,
+            # so ineligible shards cannot alter relative ranking order.
+            if not multi_phrase and not can_return:
+                continue
+
+            sdb = self.shard_for_work(work_id)
+            if sdb.execute(
+                'SELECT 1 FROM passage_fts WHERE passage_fts MATCH ? LIMIT 1',
+                (full_expr,),
+            ).fetchone() is None:
+                continue
+
+            if not can_return:
+                for pi, phrase in enumerate(phrases):
+                    global_nhit[pi] += int(
+                        sdb.execute(
+                            'SELECT count(*) FROM passage_fts WHERE passage_fts MATCH ?',
+                            (phrase,),
+                        ).fetchone()[0]
+                    )
+                continue
+
+            tokens_s = wmeta['fts_total_tokens']
+            avgdl_s = (tokens_s / n_s) if tokens_s > 0 else 1.0
+            cand_dl: dict[int, int] = {
+                int(row[0]): decode_docsize_tokens(row[1])
+                for row in sdb.execute(cand_sql, [full_expr, *filter_args])
+            }
+            freqs_by_doc: dict[int, dict[int, float]] = {}
+
+            for pi, phrase in enumerate(phrases):
+                if not cand_dl:
+                    if multi_phrase:
+                        global_nhit[pi] += int(
+                            sdb.execute(
+                                'SELECT count(*) FROM passage_fts WHERE passage_fts MATCH ?',
+                                (phrase,),
+                            ).fetchone()[0]
+                        )
+                    continue
+                pm = sdb.execute(
+                    'SELECT rowid, bm25(passage_fts, 1, 2, 1) FROM passage_fts WHERE passage_fts MATCH ?',
+                    (phrase,),
+                ).fetchall()
+                nhit_s = len(pm)
+                global_nhit[pi] += nhit_s
+                if nhit_s == 0:
+                    continue
+                idf_s = _fts5_idf(n_s, nhit_s)
+                for rowid_val, score_s in pm:
+                    rid = int(rowid_val)
+                    dl = cand_dl.get(rid)
+                    if dl is not None:
+                        freq = _invert_bm25_freq(float(score_s), idf_s, dl, avgdl_s)
+                        if freq > 0.0:
+                            freqs_by_doc.setdefault(rid, {})[pi] = freq
+
+            for rid, dl in cand_dl.items():
+                pfreqs = freqs_by_doc.get(rid)
+                if pfreqs:
+                    candidates.append((work_index, rid, dl, pfreqs))
+
+        if not candidates:
+            return []
+
+        global_idfs = [_fts5_idf(global_n, nh) if nh > 0 else 0.0 for nh in global_nhit]
+
+        def _scored_items() -> Iterator[tuple[float, int, int]]:
+            for work_index, rid, dl, pfreqs in candidates:
+                k_term = 1.2 * (0.25 + 0.75 * dl / global_avgdl)
+                score = -sum(
+                    global_idfs[pi] * (freq * 2.2) / (freq + k_term)
+                    for pi, freq in pfreqs.items()
+                )
+                yield (score, work_index, rid)
+
+        winners = heapq.nsmallest(limit, _scored_items())
+        rids_by_work: dict[int, list[int]] = {}
+        for _score, work_index, rid in winners:
+            rids_by_work.setdefault(work_index, []).append(rid)
+
+        hydrated: dict[tuple[int, int], sqlite3.Row] = {}
+        for work_index, rids in rids_by_work.items():
+            sdb = self.shard_for_work(self.work_order[work_index])
+            for offset in range(0, len(rids), 500):
+                batch = rids[offset:offset + 500]
+                placeholders = ','.join('?' * len(batch))
+                for row in sdb.execute(
+                    f'SELECT rowid AS _fts_rowid, * FROM passages WHERE rowid IN ({placeholders})',
+                    batch,
+                ):
+                    hydrated[(work_index, int(row['_fts_rowid']))] = row
+
+        return [
+            hydrated[(work_index, rid)]
+            for _score, work_index, rid in winners
+            if (work_index, rid) in hydrated
+        ]
+
+    def _route_single_shard(
+        self,
+        sql: str,
+        params: Sequence[Any],
+        table_pairs: list[tuple[str, str]],
+    ) -> tuple[bool, str | None]:
+        """Return ``(routed, work_id_or_None)`` if ``sql`` targets a single work/entity."""
+        span = _extract_where_span(sql)
+        if span is None:
+            return False, None
+        where_start, where_end = span
+        where_body = sql[where_start:where_end]
+        if _has_top_level_or(where_body):
+            return False, None
+        base_qmarks = _count_qmarks(sql[:where_start])
+        alias_to_table: dict[str, str] = {}
+        primary_table = table_pairs[0][0] if table_pairs else ''
+        for table, alias in table_pairs:
+            alias_to_table[table] = table
+            if alias:
+                alias_to_table[alias] = table
+
+        offset_q = base_qmarks
+        entity_fallback: tuple[str, Any] | None = None
+        for part in _split_top_level_and(where_body):
+            q_in_part = _count_qmarks(part)
+            if q_in_part == 1 and offset_q < len(params):
+                val = params[offset_q]
+                if _WORK_ID_CONJUNCT_RE.fullmatch(part):
+                    return True, val if isinstance(val, str) and val in self._works else None
+                id_match = _ID_CONJUNCT_RE.fullmatch(part)
+                if id_match:
+                    qualifier = (id_match.group(1) or '').lower()
+                    target_table = alias_to_table.get(qualifier, primary_table) if qualifier else primary_table
+                    if target_table == 'works':
+                        return True, val if isinstance(val, str) and val in self._works else None
+                    if entity_fallback is None:
+                        kind_map = {
+                            'sections': 'section',
+                            'passages': 'passage',
+                            'reading_units': 'unit',
+                            'outline_nodes': 'outline',
+                            'blocks': 'block',
+                        }
+                        entity_kind = kind_map.get(target_table)
+                        if entity_kind is not None:
+                            entity_fallback = (entity_kind, val)
+                elif entity_fallback is None:
+                    if _SECTION_ID_CONJUNCT_RE.fullmatch(part):
+                        entity_fallback = ('section', val)
+                    elif _UNIT_ID_CONJUNCT_RE.fullmatch(part):
+                        entity_fallback = ('unit', val)
+                    elif _FILE_ID_CONJUNCT_RE.fullmatch(part):
+                        entity_fallback = ('file', val)
+                    elif _BLOCK_ID_CONJUNCT_RE.fullmatch(part):
+                        entity_fallback = ('block', val)
+            offset_q += q_in_part
+        if entity_fallback is not None:
+            kind, val = entity_fallback
+            return True, self.find_owner(kind, val) if isinstance(val, str) else None
+        return False, None
+
+    def execute(self, sql: str, params: Any = ()):
+        """Execute a read-only SQL query across the sharded exact generation."""
+        self._ensure_open()
+        norm = ' '.join(sql.split())
+        lower = norm.lower()
+        table_pairs, table_names = _referenced_tables(norm)
+
+        if 'sqlite_master' in table_names or 'sqlite_schema' in table_names:
+            target = self.shard_for_work(self.work_order[0]) if self.work_order else self._get_empty_db()
+            return target.execute(sql, params)
+        if table_names == {'metadata'}:
+            return self._get_metadata_db().execute(sql, params)
+        if not self.work_order:
+            return self._get_empty_db().execute(sql, params)
+        if len(self.work_order) == 1:
+            return self.shard_for_work(self.work_order[0]).execute(sql, params)
+
+        stripped = _strip_sql_quotes(norm)
+        stripped_lower = stripped.lower()
+        has_compound = _has_top_level_compound(norm)
+        has_subquery = bool(_SUBQUERY_RE.search(stripped))
+        is_cte = stripped_lower.lstrip().startswith('with ')
+        tables_local = _tables_proven_shard_local(norm, table_pairs)
+        if not has_compound and not is_cte and tables_local and isinstance(params, (tuple, list)):
+            can_route = True
+            routing_tables = table_pairs
+            if has_subquery:
+                can_route, routing_tables = _subqueries_are_shard_local(norm)
+            if can_route:
+                routed, owner = self._route_single_shard(norm, params, routing_tables)
+                if routed:
+                    if owner is None:
+                        return self._get_empty_db().execute(sql, params)
+                    return self.shard_for_work(owner).execute(sql, params)
+
+        # Aggregate COUNT / SUM across all shards without GROUP BY, DISTINCT, LIMIT, subqueries, CTEs, cross-work joins, or compound ops.
+        agg_match = (
+            _SINGLE_AGG_RE.match(norm)
+            if (
+                not has_compound
+                and not has_subquery
+                and not is_cte
+                and tables_local
+                and not _WINDOW_RE.search(stripped)
+            )
+            else None
+        )
+        if (
+            agg_match
+            and not _COMPLEX_CLAUSE_RE.search(stripped)
+            and not re.search(r'\bdistinct\b', stripped[:agg_match.end()], re.I)
+        ):
+            func = agg_match.group(1).lower()
+            total = 0
+            any_non_null = False
+            col_name = func
+            for work_id in self.work_order:
+                cur = self.shard_for_work(work_id).execute(sql, params)
+                if cur.description:
+                    col_name = cur.description[0][0]
+                row = cur.fetchone()
+                if row is not None and row[0] is not None:
+                    total += row[0]
+                    any_non_null = True
+            value = total if (func == 'count' or any_non_null) else None
+            return _StaticCursor([_make_single_value_row(col_name, value)])
+
+        # Simple multi-shard SELECT (no aggregates, windows, subqueries, CTEs, cross-work joins, GROUP/ORDER/LIMIT/HAVING, or compound ops).
+        if (
+            not has_compound
+            and not has_subquery
+            and not is_cte
+            and tables_local
+            and not _has_aggregate_func(norm)
+            and not _WINDOW_RE.search(stripped)
+            and not _COMPLEX_CLAUSE_RE.search(stripped)
+        ):
+            distinct = lower.startswith('select distinct ')
+            rows: list[Any] = []
+            seen: set[tuple[Any, ...]] = set()
+            description = None
+            for work_id in self.work_order:
+                cur = self.shard_for_work(work_id).execute(sql, params)
+                if description is None:
+                    description = cur.description
+                for row in cur.fetchall():
+                    if distinct:
+                        key = tuple(row)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                    rows.append(row)
+            return _StaticCursor(rows, description=description)
+
+        # General multi-shard fallback: copy only referenced tables into an in-memory SQLite DB.
+        needed = [t for t in _EXACT_TABLES if t in table_names]
+        with open_sqlite(':memory:') as mem:
+            mem.row_factory = sqlite3.Row
+            mem.executescript(SHARD_SCHEMA)
+            self._populate_metadata(mem)
+            for table in needed:
+                for work_id in self.work_order:
+                    shard_rows = self.shard_for_work(work_id).execute(f'SELECT * FROM "{table}"').fetchall()
+                    if shard_rows:
+                        placeholders = ','.join('?' for _ in shard_rows[0])
+                        mem.executemany(
+                            f'INSERT INTO "{table}" VALUES({placeholders})',
+                            [tuple(r) for r in shard_rows],
+                        )
+            cur = mem.execute(sql, params)
+            return _StaticCursor(cur.fetchall(), description=cur.description)
+
+
+class _LockedShardConnection:
+    """Read-only single-shard connection that holds ``readers.lock`` until closed."""
+
+    def __init__(self, shard_path: Path, lock_file) -> None:
+        self._lock_file = lock_file
+        try:
+            self._conn = connect(shard_path)
+        except BaseException:
+            _release_reader_lock(self._lock_file)
+            self._lock_file = None
+            raise
+
+    def __getattr__(self, name: str):
+        return getattr(self._conn, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    def close(self) -> None:
+        try:
+            self._conn.close()
+        finally:
+            _release_reader_lock(self._lock_file)
+            self._lock_file = None
+
+
+def _acquire_active_under_reader_lock(lib) -> tuple[dict[str, Any], Any]:
+    """Read ``current.json`` pinned under ``LOCK_SH`` for sharded generations.
+
+    If ``readers.lock`` did not yet exist on the first check (e.g. a concurrent
+    first sharded publish created ``readers.lock`` before switching
+    ``current.json``), acquire ``LOCK_SH`` and re-read ``current.json`` so any
+    sharded pointer is pinned under an active shared lock before opening shards.
+    """
+    gen_root = generations_root(lib)
+    lock_file = _acquire_reader_lock(gen_root)
+    try:
+        active = lib._active()
+        if not active:
+            raise ValueError('No index yet. Run library sync.')
+        if is_sharded_active(active) and lock_file is None:
+            lock_file = _acquire_reader_lock(gen_root)
+            active = lib._active()
+            if not active:
+                raise ValueError('No index yet. Run library sync.')
+        return active, lock_file
+    except BaseException:
+        _release_reader_lock(lock_file)
+        raise
+
+
+def open_work_shard_connection(lib, work_id: str):
+    """Open a read-only SQLite connection scoped to ``work_id`` (safe for TEMP views)."""
+    gen_root = generations_root(lib)
+    active, lock_file = _acquire_active_under_reader_lock(lib)
+    try:
+        if not is_sharded_active(active):
+            conn = connect(gen_root / active['database'])
+            _release_reader_lock(lock_file)
+            return conn
+        manifest = load_active_manifest(lib, active)
+        entry = manifest['works'].get(work_id)
+        if entry is None:
+            raise ValueError(f'Unknown book in exact generation: {work_id}')
+        path = gen_root / entry['shard_file']
+        if not _plain(path):
+            raise ValueError(f'Exact shard is missing or not an ordinary file: {path.name}')
+        # Ownership of lock_file transfers to _LockedShardConnection.
+        return _LockedShardConnection(path, lock_file)
+    except BaseException:
+        _release_reader_lock(lock_file)
+        raise
+
+
+def open_exact_db(lib):
+    """Open the active exact index (sharded or legacy monolithic) read-only.
+
+    Acquires ``LOCK_SH`` on ``generations/readers.lock`` (re-acquiring and
+    re-reading ``current.json`` if a first sharded publish raced with the check)
+    so concurrent retention cannot prune the resolved generation mid-open.
+    """
+    gen_root = generations_root(lib)
+    active, lock_file = _acquire_active_under_reader_lock(lib)
+    try:
+        if is_sharded_active(active):
+            # Ownership of lock_file transfers to ShardedConnection.
+            return ShardedConnection(lib, active, _lock_file=lock_file)
+        conn = connect(gen_root / active['database'])
+        _release_reader_lock(lock_file)
+        return conn
+    except BaseException:
+        _release_reader_lock(lock_file)
+        raise
+
+
+def resolve_work_db(db, work_id: str):
+    """Return the native SQLite connection for ``work_id`` (or ``None`` if absent)."""
+    if isinstance(db, ShardedConnection):
+        return db.shard_for_work(work_id) if work_id in db._works else None
+    return db
+
+
+def resolve_entity_db(db, kind: str, entity_id: str):
+    """Return the native SQLite connection owning ``entity_id`` (or ``None`` if absent)."""
+    if isinstance(db, ShardedConnection):
+        owner = db.find_owner(kind, entity_id)
+        return db.shard_for_work(owner) if owner is not None else None
+    return db

@@ -106,30 +106,37 @@ space or run `library storage compact` (or run `library sync --exact` if only
 text indexing fits), then retry or resume.
 
 `storage compact` takes the publication locks and replans before changing
-anything. It compresses recognized legacy structure caches losslessly and
-removes eligible obsolete structure caches and semantic generations/snapshots.
-Semantic cleanup defers while searches are using its files. Deferred work and
-unknown paths remain visible in the command output; retry after active work
-finishes. Missing or inconsistent ownership information is preserved for review.
-This command neither rebuilds an index nor makes paid requests.
+anything. It removes obsolete exact generations and unreferenced per-book
+shards, compresses recognized legacy structure caches losslessly, and removes
+eligible obsolete structure caches and semantic generations/snapshots. Exact and
+semantic cleanup defer while active searches or readers are using their files.
+Deferred work and unknown paths remain visible in the command output; retry
+after active work finishes. Missing or inconsistent ownership information is
+preserved for review. This command neither rebuilds an index nor makes paid
+requests.
 
-Exact indexing keeps its current and previous generation. Rebuilt exact
-generations store each paragraph block's text once (without duplicating it
-inside per-block metadata) and keep repeated file paths, heading paths, locator
-members, and section defaults once per file, section, or book. Older exact
-generations remain readable until a normal sync replaces them and normal
-generation retention retires the older copy. Structure caches use gzip and retain
-references from the retained exact generations; maintenance also runs after a
-successful or unchanged exact sync. Semantic indexing retains its current and
-previous generation and the snapshots they need. New semantic generations share
-their immutable snapshot lookup database instead of copying its text into
-another database. Older generation-local lookup files remain readable and are
-retired through normal generation retention.
+Exact indexing keeps its current and previous generation using immutable
+per-book shards under `.library/generations/shards/` referenced by lightweight
+generation manifests. Adding, changing, or removing one book updates only that
+book's shard, while the retained rollback generation shares unchanged books
+without duplicating them. Within each shard, paragraph text is stored once
+(without duplicating it inside per-block metadata) and repeated file paths,
+heading paths, locator members, and section defaults live once per file,
+section, or book. Older single-file exact generations remain readable until a
+normal sync replaces them and normal generation retention retires the older
+copy. `storage` reports shared and unique exact usage without double-counting
+shared or hardlinked files. Structure caches use gzip and retain references from
+the retained exact generations; maintenance also runs after a successful or
+unchanged exact sync. Semantic indexing retains its current and previous
+generation and the snapshots they need. New semantic generations share their
+immutable snapshot lookup database instead of copying its text into another
+database. Older generation-local lookup files remain readable and are retired
+through normal generation retention.
 
-Interrupted semantic builds and deletions record their owned temporary files,
-so later maintenance can resume cleanup. Unrecognized legacy leftovers are not
-automatically treated as disposable. Cleanup preserves original books, paid
-embedding and query caches, the frozen pilot, permissions, cost records,
+Interrupted exact and semantic builds and deletions record their owned temporary
+files, so later maintenance can resume cleanup. Unrecognized legacy leftovers
+are not automatically treated as disposable. Cleanup preserves original books,
+paid embedding and query caches, the frozen pilot, permissions, cost records,
 curation, selections, citation history, and research-use records. Extraction
 caches are outside this compaction command's scope.
 

@@ -39,6 +39,26 @@ def _usage(path):
     return result
 
 
+def maintain_exact_generations(lib):
+    """Best-effort post-sync exact generation and shard pruning; caller holds library writer."""
+    from .exact_index import prune_exact_locked
+    try:
+        return prune_exact_locked(lib, apply=True)
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+        return {'applied': False, 'deferred': f'Exact generation maintenance could not safely complete ({type(exc).__name__}).'}
+
+
+def _exact_plan(lib, *, apply=False):
+    from .exact_index import plan_exact_retention, prune_exact_locked
+    root = lib.state / 'generations'
+    if not root.exists() and not root.is_symlink():
+        return {'applied': False, 'state': 'not_initialized', 'reclaimable_bytes': 0}
+    try:
+        return prune_exact_locked(lib, apply=True) if apply else {**plan_exact_retention(lib), 'applied': False}
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+        return {'applied': False, 'deferred': f'Exact generation maintenance could not safely complete ({type(exc).__name__}).'}
+
+
 def maintain_structure_caches(lib):
     """Best-effort post-sync maintenance; caller already holds library writer."""
     from .structure_cache import maintain_structure_cache
@@ -85,6 +105,7 @@ def storage(lib, *, compact=False):
         with writer(semantic) if semantic_locked else nullcontext():
             with writer(lib.state):
                 _check_state(lib)
+                exact_result = _exact_plan(lib, apply=True)
                 structure = maintain_structure_caches(lib)
                 # A first build may create semantic/ while we wait for the
                 # library writer. Never prune that builder's journaled files
@@ -93,6 +114,7 @@ def storage(lib, *, compact=False):
                 if not semantic_locked and semantic.exists():
                     semantic_result['deferred'] = 'Semantic storage was initialized concurrently; retry compaction.'
     else:
+        exact_result = _exact_plan(lib)
         try:
             structure = maintain_structure_cache(lib)
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
@@ -107,5 +129,6 @@ def storage(lib, *, compact=False):
             'usage': _usage(lib.state),
             'disk': disk_space_report(lib),
             'components': {name: _usage(lib.state / name) for name in parts},
+            'exact': exact_result,
             'structure': structure, 'semantic': semantic_result,
             'note': 'Usage is a point-in-time measurement. Paid caches, original books, and durable records are preserved. No indexing or paid requests are performed.'}

@@ -632,10 +632,15 @@ def decode_block_row(
         raise TypeError('Block record must be a database row or mapping.')
     keys = row.keys()
     if 'data' in keys:
-        lookup = _LookupContext(db) if db is not None else None
+        work_id = row['work_id'] if 'work_id' in keys else None
+        resolved_db = db
+        if db is not None and getattr(db, 'is_sharded', False) and isinstance(work_id, str):
+            from .exact_index import resolve_work_db
+            resolved_db = resolve_work_db(db, work_id)
+        lookup = _LookupContext(resolved_db) if resolved_db is not None else None
         return _decode_columns(
             row['id'] if 'id' in keys else None,
-            row['work_id'] if 'work_id' in keys else None,
+            work_id,
             row['section_id'] if 'section_id' in keys else None,
             row['ordinal'] if 'ordinal' in keys else None,
             row['file_id'] if 'file_id' in keys else None,
@@ -963,6 +968,20 @@ class BlockTextView:
         return self._kind
 
 
+def _target_db_for_work(db: Any, work_id: str) -> sqlite3.Connection | None:
+    if getattr(db, 'is_sharded', False):
+        from .exact_index import resolve_work_db
+        return resolve_work_db(db, work_id)
+    return db
+
+
+def _target_db_for_entity(db: Any, kind: str, entity_id: str) -> sqlite3.Connection | None:
+    if getattr(db, 'is_sharded', False):
+        from .exact_index import resolve_entity_db
+        return resolve_entity_db(db, kind, entity_id)
+    return db
+
+
 def iter_block_text_views_in_range(
     db: sqlite3.Connection,
     work_id: str,
@@ -970,7 +989,10 @@ def iter_block_text_views_in_range(
     last_ordinal: int,
 ) -> Iterator[BlockTextView]:
     """Stream lean text views across an inclusive work-ordinal range."""
-    cursor = db.execute(
+    target = _target_db_for_work(db, work_id)
+    if target is None:
+        return
+    cursor = target.execute(
         'SELECT id, text, data FROM blocks '
         'WHERE work_id=? AND ordinal BETWEEN ? AND ? ORDER BY ordinal',
         (work_id, first_ordinal, last_ordinal),
@@ -997,6 +1019,9 @@ def iter_blocks_in_range(
         return
     if allowed_file_ids is not None and not allowed_file_ids:
         return
+    target = _target_db_for_work(db, work_id)
+    if target is None:
+        return
     allowed = (
         allowed_file_ids
         if allowed_file_ids is None or isinstance(allowed_file_ids, (set, frozenset))
@@ -1010,9 +1035,9 @@ def iter_blocks_in_range(
     if checked_limit is not None and allowed is None:
         sql += ' LIMIT ?'
         params.append(checked_limit)
-    lookup = _LookupContext(db)
+    lookup = _LookupContext(target)
     yielded = 0
-    cursor = db.execute(sql, params)
+    cursor = target.execute(sql, params)
     try:
         for block_id, row_work_id, section_id, global_ordinal, file_id, text, raw_data in cursor:
             if allowed is not None and file_id not in allowed:
@@ -1066,13 +1091,16 @@ def iter_blocks_for_work(
     checked_limit = _validate_limit(limit)
     if checked_limit == 0:
         return
+    target = _target_db_for_work(db, work_id)
+    if target is None:
+        return
     sql = f'SELECT {_BLOCK_COLUMNS} FROM blocks WHERE work_id=? ORDER BY ordinal'
     params: list[Any] = [work_id]
     if checked_limit is not None:
         sql += ' LIMIT ?'
         params.append(checked_limit)
-    lookup = _LookupContext(db, preload_work_id=work_id if checked_limit is None else None)
-    cursor = db.execute(sql, params)
+    lookup = _LookupContext(target, preload_work_id=work_id if checked_limit is None else None)
+    cursor = target.execute(sql, params)
     try:
         for block_id, row_work_id, section_id, global_ordinal, file_id, text, raw_data in cursor:
             yield _decode_columns(
@@ -1109,12 +1137,15 @@ def blocks_for_section(
     checked_limit = _validate_limit(limit)
     if checked_limit == 0:
         return []
+    target = _target_db_for_entity(db, 'section', section_id)
+    if target is None:
+        return []
     sql = f'SELECT {_BLOCK_COLUMNS} FROM blocks WHERE section_id=? ORDER BY ordinal'
     params: list[Any] = [section_id]
     if checked_limit is not None:
         sql += ' LIMIT ?'
         params.append(checked_limit)
-    lookup = _LookupContext(db)
+    lookup = _LookupContext(target)
     return [
         _decode_columns(
             block_id,
@@ -1126,7 +1157,7 @@ def blocks_for_section(
             raw_data,
             lookup=lookup,
         )
-        for block_id, work_id, row_section_id, global_ordinal, file_id, text, raw_data in db.execute(sql, params)
+        for block_id, work_id, row_section_id, global_ordinal, file_id, text, raw_data in target.execute(sql, params)
     ]
 
 
@@ -1135,6 +1166,9 @@ def blocks_for_unit(
     unit_id: str,
 ) -> list[dict[str, Any]]:
     """Return decoded block records belonging to a reading unit in unit order."""
+    target = _target_db_for_entity(db, 'unit', unit_id)
+    if target is None:
+        return []
     sql = (
         f'SELECT {_QUALIFIED_BLOCK_COLUMNS}, ub.role '
         'FROM unit_blocks ub '
@@ -1142,7 +1176,7 @@ def blocks_for_unit(
         'WHERE ub.unit_id=? '
         "ORDER BY CASE ub.role WHEN 'note' THEN 1 ELSE 0 END, ub.ordinal, b.id"
     )
-    lookup = _LookupContext(db)
+    lookup = _LookupContext(target)
     return [
         _decode_columns(
             block_id,
@@ -1155,7 +1189,7 @@ def blocks_for_unit(
             role=role,
             lookup=lookup,
         )
-        for block_id, work_id, section_id, global_ordinal, file_id, text, raw_data, role in db.execute(sql, (unit_id,))
+        for block_id, work_id, section_id, global_ordinal, file_id, text, raw_data, role in target.execute(sql, (unit_id,))
     ]
 
 
@@ -1164,8 +1198,11 @@ def blocks_for_file(
     file_id: str,
 ) -> list[dict[str, Any]]:
     """Return decoded block records belonging to one source file in reading order."""
+    target = _target_db_for_entity(db, 'file', file_id)
+    if target is None:
+        return []
     sql = f'SELECT {_BLOCK_COLUMNS} FROM blocks WHERE file_id=? ORDER BY ordinal'
-    lookup = _LookupContext(db)
+    lookup = _LookupContext(target)
     return [
         _decode_columns(
             block_id,
@@ -1177,7 +1214,7 @@ def blocks_for_file(
             raw_data,
             lookup=lookup,
         )
-        for block_id, work_id, section_id, global_ordinal, row_file_id, text, raw_data in db.execute(sql, (file_id,))
+        for block_id, work_id, section_id, global_ordinal, row_file_id, text, raw_data in target.execute(sql, (file_id,))
     ]
 
 
@@ -1196,6 +1233,9 @@ def blocks_matching_text(
     checked_limit = _validate_limit(limit)
     if checked_limit == 0 or not substrings:
         return []
+    target = _target_db_for_work(db, work_id)
+    if target is None:
+        return []
     patterns: list[str] = []
     for token in substrings:
         if not isinstance(token, str) or not token:
@@ -1207,7 +1247,7 @@ def blocks_matching_text(
     if checked_limit is not None:
         sql += ' LIMIT ?'
         params.append(checked_limit)
-    lookup = _LookupContext(db)
+    lookup = _LookupContext(target)
     return [
         _decode_columns(
             block_id,
@@ -1219,27 +1259,63 @@ def blocks_matching_text(
             raw_data,
             lookup=lookup,
         )
-        for block_id, row_work_id, section_id, global_ordinal, file_id, text, raw_data in db.execute(sql, params)
+        for block_id, row_work_id, section_id, global_ordinal, file_id, text, raw_data in target.execute(sql, params)
     ]
 
 
 def block_ordinal(db: sqlite3.Connection, work_id: str, block_id: str) -> int | None:
     """Return the work-wide ordinal for a block ID, or None if not present."""
-    row = db.execute(
+    target = _target_db_for_work(db, work_id)
+    if target is None:
+        return None
+    row = target.execute(
         'SELECT ordinal FROM blocks WHERE id=? AND work_id=?',
         (block_id, work_id),
     ).fetchone()
     return int(row[0]) if row is not None else None
 
 
-def passage_boundary_rows(db: sqlite3.Connection) -> sqlite3.Cursor:
+def passage_boundary_rows(
+    db: sqlite3.Connection,
+    *,
+    work_ids: Collection[str] | None = None,
+) -> Iterator[sqlite3.Row]:
     """Stream passage rows joined with their first and last block IDs."""
-    return db.execute(
+    sql = (
         'SELECT p.*, a.id AS first_block_id, z.id AS last_block_id '
         'FROM passages p '
         'JOIN blocks a ON a.work_id=p.work_id AND a.ordinal=p.first_ordinal '
         'JOIN blocks z ON z.work_id=p.work_id AND z.ordinal=p.last_ordinal'
     )
+    if getattr(db, 'is_sharded', False):
+        if work_ids is not None and not work_ids:
+            return
+        targets = None if work_ids is None else [wid for wid in db.work_order if wid in work_ids]
+        for _wid, shard_db in db.iter_work_shards(targets):
+            cursor = shard_db.execute(sql)
+            try:
+                yield from cursor.fetchall()
+            finally:
+                cursor.close()
+        return
+    if work_ids is not None:
+        ordered = sorted(work_ids)
+        if not ordered:
+            return
+        for offset in range(0, len(ordered), 500):
+            batch = ordered[offset:offset + 500]
+            placeholders = ','.join('?' for _ in batch)
+            cursor = db.execute(f'{sql} WHERE p.work_id IN ({placeholders})', batch)
+            try:
+                yield from cursor.fetchall()
+            finally:
+                cursor.close()
+        return
+    cursor = db.execute(sql)
+    try:
+        yield from cursor
+    finally:
+        cursor.close()
 
 
 def create_memory_blocks(
