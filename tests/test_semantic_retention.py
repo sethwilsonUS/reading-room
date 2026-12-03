@@ -520,6 +520,7 @@ def test_prune_locked_fsyncs_deleted_target_dirs_before_finish_operation_and_pro
     shard_journal = root / 'operations' / f'shard-{obsolete_shard}.json'
     assert shard_journal.is_file()
     assert not (shards_dir / f'{obsolete_shard}.usearch').exists()
+    assert not (shards_dir / f'{obsolete_shard}.sqlite3').exists()
 
     # 2. Retry succeeds and records strict deletion -> directory-fsync -> finish_operation ordering!
     # Also plant one fresh obsolete generation dir and one fresh obsolete shard pair (owned via journals)
@@ -547,7 +548,7 @@ def test_prune_locked_fsyncs_deleted_target_dirs_before_finish_operation_and_pro
         if ident == gen_dir_ident and not extra_folder.exists():
             events.append(f'fsync:generations:absent:{extra_gen}')
         elif ident == shards_dir_ident:
-            if not (shards_dir / f'{obsolete_shard}.usearch').exists():
+            if not (shards_dir / f'{obsolete_shard}.usearch').exists() and not (shards_dir / f'{obsolete_shard}.sqlite3').exists():
                 events.append(f'fsync:shards:absent:{obsolete_shard}')
             if not extra_shard_idx.exists() and not extra_shard_win.exists():
                 events.append(f'fsync:shards:absent:{extra_shard}')

@@ -2492,23 +2492,47 @@ def test_sharded_planning_and_estimate_stream_without_retaining_window_text(tmp_
     _enable_openai(lib)
     calls = _install_fake_openai(monkeypatch, lib.state)
 
-    # 1. _plan_sharded_snapshot streams rebuilt windows via callback without retaining window lists in work_plans.
+    # 1. _plan_sharded_snapshot streams rebuilt windows via callback before loading the next rebuilt work,
+    # without retaining window lists in work_plans.
     cfg = sem._build_config('openai', lib)
     cache = sem._cache(sem._root(lib), cfg)
     streamed_count = [0]
+    plan_events: list[tuple[str, str]] = []
+    real_load = sem._load_eligible_work_passages
+
+    def spy_load(source, is_sharded_exact, cat, wid, allowed):
+        plan_events.append(('load', wid))
+        return real_load(source, is_sharded_exact, cat, wid, allowed)
+
+    def on_window(row):
+        streamed_count[0] += 1
+        plan_events.append(('window', row[2]))
+
     try:
-        meta, plans = sem._plan_sharded_snapshot(
-            lib,
-            cfg,
-            cache,
-            on_rebuilt_window=lambda _row: streamed_count.__setitem__(0, streamed_count[0] + 1),
-        )
+        with monkeypatch.context() as patch:
+            patch.setattr(sem, '_load_eligible_work_passages', spy_load)
+            meta, plans = sem._plan_sharded_snapshot(
+                lib,
+                cfg,
+                cache,
+                on_rebuilt_window=on_window,
+            )
     finally:
         cache.close()
     assert len(plans) == 2
     assert all(p['action'] == 'rebuild' for p in plans)
     assert all('windows' not in p for p in plans)
     assert streamed_count[0] == meta['windows'] == 4
+    first_wid = plans[0]['work_id']
+    second_wid = plans[1]['work_id']
+    first_load_idx = plan_events.index(('load', first_wid))
+    second_load_idx = plan_events.index(('load', second_wid))
+    first_win_idxs = [i for i, ev in enumerate(plan_events) if ev == ('window', first_wid)]
+    second_win_idxs = [i for i, ev in enumerate(plan_events) if ev == ('window', second_wid)]
+    assert len(first_win_idxs) == plans[0]['windows_count'] == 2
+    assert len(second_win_idxs) == plans[1]['windows_count'] == 2
+    assert first_load_idx < min(first_win_idxs)
+    assert max(first_win_idxs) < second_load_idx < min(second_win_idxs)
 
     # 2. estimate_index deduplicates identical window text across works via seen_hashes (3 unique out of 4).
     est1 = sem.estimate_index(lib, engine='openai')
@@ -2517,8 +2541,22 @@ def test_sharded_planning_and_estimate_stream_without_retaining_window_text(tmp_
     assert est1['uncached_tokens'] > 0
     assert calls == []
 
-    # 3. Build generation 1, then add a 3rd book: estimate_index skips unchanged shards from segmentation.
-    gen1 = sem.build_index(lib)
+    # 3. Build generation 1, reusing one pinned exact reader per pass across rebuilt works, then add a 3rd book:
+    # estimate_index skips unchanged shards from segmentation.
+    loaded_sources: list[int | None] = []
+    real_verified_load = sem._load_verified_rebuilt_work_passages
+
+    def spy_verified_load(l_arg, snap, plan, conf, allowed, *, source=None, cat=None):
+        loaded_sources.append(None if source is None else id(source))
+        return real_verified_load(l_arg, snap, plan, conf, allowed, source=source, cat=cat)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sem, '_load_verified_rebuilt_work_passages', spy_verified_load)
+        gen1 = sem.build_index(lib)
+    assert len(loaded_sources) == 4  # 2 rebuilt works x 2 build passes
+    assert all(sid is not None for sid in loaded_sources)
+    assert loaded_sources[0] == loaded_sources[1]  # Phase 2 shares one pinned exact reader
+    assert loaded_sources[2] == loaded_sources[3]  # Phase 3 shares one pinned exact reader
     assert gen1['windows'] == 4
     assert len(calls) == 1
     assert len(calls[0]['texts']) == 3  # deduplicated cross-work!
@@ -2623,3 +2661,77 @@ def test_legacy_intake_estimate_does_not_credit_newly_included_work_files(tmp_pa
     same_scope_est = sem.estimate_update_disk(lib, force=True, allowed_file_ids=[fid_a])
     assert same_scope_est['rebuild_works'] == 1
     assert same_scope_est['estimated_cache_growth_bytes'] == 0
+
+
+def test_build_index_cleans_up_uncommitted_artifacts_and_propagates_error_when_pending_progress_fails(
+    tmp_path, monkeypatch
+):
+    import errno
+
+    books = tmp_path / 'books'
+    alpha_doc = docx(
+        books / 'Alpha' / 'Alpha.docx',
+        [('Heading1', 'One'), 'Alpha limestone quarry strata preserve fossil shells cleanly.'],
+    )
+    beta_doc = docx(
+        books / 'Beta' / 'Beta.docx',
+        [('Heading1', 'Two'), 'Beta granite headland beacon guides vessels through coastal fog.'],
+    )
+    lib = seed(books, [{'title': 'Alpha Book', 'paths': [alpha_doc]}, {'title': 'Beta Book', 'paths': [beta_doc]}])
+    _enable_openai(lib)
+    _install_fake_openai(monkeypatch, lib.state)
+
+    sem_root = sem._root(lib)
+    real_build_shard = sem._build_semantic_shard
+    real_progress = sem._progress
+    built_shards: list[str] = []
+    pending_progress_failed = [False]
+
+    def fail_second_shard(root, shard_id, plan, windows, cache, config):
+        if len(built_shards) == 1:
+            raise RuntimeError('synthetic shard build failure')
+        built_shards.append(shard_id)
+        return real_build_shard(root, shard_id, plan, windows, cache, config)
+
+    def fail_pending_progress(l_arg, engine, status, **kwargs):
+        if status == 'pending':
+            pending_progress_failed[0] = True
+            raise OSError(errno.ENOSPC, 'synthetic disk full during pending progress write')
+        return real_progress(l_arg, engine, status, **kwargs)
+
+    # 1. Pre-publication build failure: pending progress OSError MUST NOT skip cleanup or mask original error.
+    with monkeypatch.context() as patch:
+        patch.setattr(sem, '_build_semantic_shard', fail_second_shard)
+        patch.setattr(sem, '_progress', fail_pending_progress)
+        with pytest.raises(RuntimeError, match='synthetic shard build failure'):
+            sem.build_index(lib)
+
+    assert len(built_shards) == 1
+    assert pending_progress_failed[0] is True
+    assert not (sem_root / 'current.json').exists()
+    assert not list((sem_root / 'generations').glob('sem_*'))
+    assert not list((sem_root / 'shards').glob(f'{built_shards[0]}*'))
+    assert not list((sem_root / 'operations').glob('*.json'))
+
+    # 2. Post-publication failure: published guard preserves active generation and shards even if pending progress fails.
+    real_atomic_json = sem.atomic_json
+    pending_progress_failed[0] = False
+
+    def fail_after_publish(path, data):
+        if path.name == 'semantic.json':
+            raise RuntimeError('synthetic post-publish failure')
+        return real_atomic_json(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sem, 'atomic_json', fail_after_publish)
+        patch.setattr(sem, '_progress', fail_pending_progress)
+        with pytest.raises(RuntimeError, match='synthetic post-publish failure'):
+            sem.build_index(lib)
+
+    assert pending_progress_failed[0] is True
+    active = json.loads((sem_root / 'current.json').read_text())
+    assert (sem_root / active['manifest_file']).is_file()
+    for entry in active['works'].values():
+        assert (sem_root / entry['index_file']).is_file()
+        assert (sem_root / entry['windows_file']).is_file()
+    assert sem.search(lib, 'coastal fog', limit=2)

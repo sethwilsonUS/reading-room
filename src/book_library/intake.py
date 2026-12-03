@@ -580,8 +580,8 @@ def _semantic(lib, intake_id):
                 job['semantic_retry_required'] = True
                 safe_reason = (
                     'Semantic indexing paused because semantic operation journals could not be verified. '
-                    'Existing text remains available and no paid requests were started. '
-                    'Inspect or repair semantic state and resume explicitly.'
+                    'Existing text remains available. Inspect or repair semantic state and resume explicitly; '
+                    'uncertain provider charges remain reserved.'
                 )
                 job['semantic_reason'] = safe_reason
                 _pause(job, 'semantic_journal', safe_reason)

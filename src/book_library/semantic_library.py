@@ -11,6 +11,7 @@ module. All API requests go through the same persistent budget ledger as the pil
 from __future__ import annotations
 
 from collections import OrderedDict
+import contextlib
 import errno
 import hashlib
 import heapq
@@ -1316,16 +1317,28 @@ def _load_verified_rebuilt_work_passages(
     plan: dict[str, Any],
     config: dict[str, Any],
     allowed: set[str] | None,
+    *,
+    source=None,
+    cat: dict[str, Any] | None = None,
 ) -> list[tuple[str, str, int, str, str, str, list[str]]]:
     """Load one rebuilt work's passages from the pinned exact generation and verify its signature."""
     wid = plan['work_id']
     config_hash = provider.canonical_hash(config)
     windowing_ver = 2 if config.get('window_tokenizer') == openai_windowing.TOKENIZER else 1
-    cat = lib._catalog()
-    with lib._db() as source:
+    active_cat = lib._catalog() if cat is None else cat
+    if source is None:
+        with lib._db() as opened_source:
+            _assert_source_exact_generation(opened_source, snapshot['exact_generation'], during_processing=True)
+            is_sharded_exact = bool(getattr(opened_source, 'is_sharded', False))
+            eligible_passages, _ = _load_eligible_work_passages(
+                opened_source, is_sharded_exact, active_cat, wid, allowed
+            )
+    else:
         _assert_source_exact_generation(source, snapshot['exact_generation'], during_processing=True)
         is_sharded_exact = bool(getattr(source, 'is_sharded', False))
-        eligible_passages, _ = _load_eligible_work_passages(source, is_sharded_exact, cat, wid, allowed)
+        eligible_passages, _ = _load_eligible_work_passages(
+            source, is_sharded_exact, active_cat, wid, allowed
+        )
     work_sig = _compute_work_semantic_signature(config_hash, windowing_ver, wid, eligible_passages)
     if work_sig != plan['work_signature']:
         raise ValueError(
@@ -2545,44 +2558,56 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
             tokenizer_box: list[Any] = [None]
             seen_rebuilt_hashes: set[str] = set()
             pending = []
-            for plan in rebuilt_plans:
-                eligible_passages = _load_verified_rebuilt_work_passages(
-                    lib, snapshot, plan, config, allowed_set
-                )
-                for row in _iter_work_windows(
-                    plan['work_id'],
-                    eligible_passages,
-                    cache,
-                    config,
-                    tokenizer_box,
-                    include_text=True,
-                ):
-                    key, text, fids = row[5], row[6], row[7]
-                    if key in seen_rebuilt_hashes:
-                        continue
-                    seen_rebuilt_hashes.add(key)
-                    if _get_vector(cache, key, config['dimensions']) is not None:
-                        cached += 1
-                        continue
-                    pending.append((key, text, fids))
-                    if len(pending) >= batch_size:
-                        _embed_batch(lib, engine, snapshot, cache, config, pending, scope, should_continue=should_continue)
-                        embedded += len(pending)
-                        batches += 1
-                        pending = []
-                        completed = min(snapshot['windows'], embedded + cached)
-                        update = _progress(
+            if rebuilt_plans:
+                with lib._db() as phase2_source:
+                    _assert_source_exact_generation(
+                        phase2_source, snapshot['exact_generation'], during_processing=True
+                    )
+                    phase2_cat = lib._catalog()
+                    for plan in rebuilt_plans:
+                        eligible_passages = _load_verified_rebuilt_work_passages(
                             lib,
-                            engine,
-                            'embedding',
-                            completed_windows=completed,
-                            total_windows=snapshot['windows'],
-                            embedded_windows=embedded,
-                            cached_windows=cached,
-                            budget_scope=scope,
+                            snapshot,
+                            plan,
+                            config,
+                            allowed_set,
+                            source=phase2_source,
+                            cat=phase2_cat,
                         )
-                        if progress:
-                            progress(update)
+                        for row in _iter_work_windows(
+                            plan['work_id'],
+                            eligible_passages,
+                            cache,
+                            config,
+                            tokenizer_box,
+                            include_text=True,
+                        ):
+                            key, text, fids = row[5], row[6], row[7]
+                            if key in seen_rebuilt_hashes:
+                                continue
+                            seen_rebuilt_hashes.add(key)
+                            if _get_vector(cache, key, config['dimensions']) is not None:
+                                cached += 1
+                                continue
+                            pending.append((key, text, fids))
+                            if len(pending) >= batch_size:
+                                _embed_batch(lib, engine, snapshot, cache, config, pending, scope, should_continue=should_continue)
+                                embedded += len(pending)
+                                batches += 1
+                                pending = []
+                                completed = min(snapshot['windows'], embedded + cached)
+                                update = _progress(
+                                    lib,
+                                    engine,
+                                    'embedding',
+                                    completed_windows=completed,
+                                    total_windows=snapshot['windows'],
+                                    embedded_windows=embedded,
+                                    cached_windows=cached,
+                                    budget_scope=scope,
+                                )
+                                if progress:
+                                    progress(update)
             if pending:
                 _embed_batch(lib, engine, snapshot, cache, config, pending, scope, should_continue=should_continue)
                 embedded += len(pending)
@@ -2605,39 +2630,54 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
             reused_windows = 0
             rebuilt_windows = 0
 
-            for plan in work_plans:
-                wid = plan['work_id']
-                work_order.append(wid)
-                if plan['action'] == 'reuse':
-                    entry = plan['entry']
-                    works_entries[wid] = entry
-                    shared_bytes += _existing_shard_bytes(root, entry)
-                    reused_windows += int(entry['windows'])
-                else:
-                    eligible_passages = _load_verified_rebuilt_work_passages(
-                        lib, snapshot, plan, config, allowed_set
+            with contextlib.ExitStack() as phase3_stack:
+                phase3_source = None
+                phase3_cat = None
+                if rebuilt_plans:
+                    phase3_source = phase3_stack.enter_context(lib._db())
+                    _assert_source_exact_generation(
+                        phase3_source, snapshot['exact_generation'], during_processing=True
                     )
-                    shard_windows = list(
-                        _iter_work_windows(
-                            wid,
-                            eligible_passages,
-                            cache,
+                    phase3_cat = lib._catalog()
+                for plan in work_plans:
+                    wid = plan['work_id']
+                    work_order.append(wid)
+                    if plan['action'] == 'reuse':
+                        entry = plan['entry']
+                        works_entries[wid] = entry
+                        shared_bytes += _existing_shard_bytes(root, entry)
+                        reused_windows += int(entry['windows'])
+                    else:
+                        eligible_passages = _load_verified_rebuilt_work_passages(
+                            lib,
+                            snapshot,
+                            plan,
                             config,
-                            tokenizer_box,
-                            include_text=False,
+                            allowed_set,
+                            source=phase3_source,
+                            cat=phase3_cat,
                         )
-                    )
-                    if len(shard_windows) != plan['windows_count']:
-                        raise ValueError(
-                            'The exact index changed during semantic processing. Cached vectors are safe; resume to publish a current index.'
+                        shard_windows = list(
+                            _iter_work_windows(
+                                wid,
+                                eligible_passages,
+                                cache,
+                                config,
+                                tokenizer_box,
+                                include_text=False,
+                            )
                         )
-                    shard_id = uid('semshard')
-                    created_shards.append(shard_id)
-                    entry, transient = _build_semantic_shard(root, shard_id, plan, shard_windows, cache, config)
-                    works_entries[wid] = entry
-                    written_shards_bytes += int(entry['index_bytes']) + int(entry['windows_bytes'])
-                    max_transient_bytes = max(max_transient_bytes, transient)
-                    rebuilt_windows += int(entry['windows'])
+                        if len(shard_windows) != plan['windows_count']:
+                            raise ValueError(
+                                'The exact index changed during semantic processing. Cached vectors are safe; resume to publish a current index.'
+                            )
+                        shard_id = uid('semshard')
+                        created_shards.append(shard_id)
+                        entry, transient = _build_semantic_shard(root, shard_id, plan, shard_windows, cache, config)
+                        works_entries[wid] = entry
+                        written_shards_bytes += int(entry['index_bytes']) + int(entry['windows_bytes'])
+                        max_transient_bytes = max(max_transient_bytes, transient)
+                        rebuilt_windows += int(entry['windows'])
 
             prev_work_ids = set(current.get('works', ())) if is_sharded_generation(current) else set(current.get('work_ids', ()))
             removed_works = len(prev_work_ids - set(works_entries))
@@ -2726,14 +2766,17 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
             _progress(lib, engine, 'complete', completed_windows=snapshot['windows'], total_windows=snapshot['windows'])
             return {**info, 'changed': True, 'retention': retention}
         except Exception as exc:
-            # Controlled messages from the provider never contain credentials or
-            # submitted text. Unexpected errors expose only their class.
-            safe = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
-            _progress(lib, engine, 'pending', completed_windows=embedded + cached, error=safe[:800])
             # Only clean up unpublished artifacts; once current.json is published
             # the new active generation and its shards must remain intact.
             if not published:
                 _cleanup_uncommitted_build(root, generation, created_shards)
+            # Controlled messages from the provider never contain credentials or
+            # submitted text. Unexpected errors expose only their class.
+            safe = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
+            try:
+                _progress(lib, engine, 'pending', completed_windows=embedded + cached, error=safe[:800])
+            except OSError:
+                pass
             with writer(lib.state):
                 _retain_generations(lib)
             raise

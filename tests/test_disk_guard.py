@@ -2791,8 +2791,10 @@ def test_intake_semantic_malformed_journal_pauses_with_journal_reason_not_provid
     assert paused['reason_code'] != 'provider'
     assert paused['reason_code'] != 'budget'
     assert 'journal' in paused['reason'].lower()
+    assert 'existing text remains available' in paused['reason'].lower()
+    assert 'uncertain provider charges remain reserved' in paused['reason'].lower()
+    assert 'no paid requests were started' not in paused['reason'].lower()
     assert 'budget' not in paused['reason'].lower()
-    assert 'provider' not in paused['reason'].lower()
     assert str(lib.state) not in paused['reason']
     assert str(lib.state) not in paused.get('semantic_reason', '')
     assert len(openai_calls) == calls_before
