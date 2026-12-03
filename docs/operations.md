@@ -136,7 +136,10 @@ duplicating passage text) referenced by lightweight generation manifests.
 Adding, editing, retitling, or removing a book embeds only new or changed
 windows (reusing cached paid vectors without repeating paid requests) and
 updates only the affected book's shard while the retained rollback generation
-shares unchanged books without duplicating them. Non-semantic metadata edits
+shares unchanged books without duplicating them. The pre-build free-space guard
+likewise budgets only new or changed shards (plus manifest and cache growth)
+for incremental sharded updates, while forced full rebuilds budget all target
+shards. Non-semantic metadata edits
 and verified renames reuse unchanged semantic shards directly. `storage`
 reports shared and unique semantic usage without double-counting shared or
 hardlinked files along with a pre-build incremental peak disk estimate

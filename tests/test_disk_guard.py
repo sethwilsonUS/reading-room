@@ -180,20 +180,39 @@ def test_estimates_derive_from_actual_artifact_sizes_and_appear_in_storage_and_s
     assert second_report['estimates']['basis']['current_exact_generation_bytes'] == bigger_gen_bytes
     assert second_report['estimates']['exact_peak_bytes'] > first_report['estimates']['exact_peak_bytes']
 
-    # Semantic build: semantic estimate tracks actual index.usearch and snapshot DB sizes.
+    # Semantic build: semantic estimate tracks actual index and window-map artifact sizes.
     enable_openai_semantic(lib)
     fake_openai(monkeypatch, lib.state)
     sem_info = sem.build_index(lib)
     sem_root = lib.state / 'semantic'
-    idx_size = (sem_root / sem_info['index_file']).stat().st_size
-    win_size = (sem_root / sem_info['windows_file']).stat().st_size
+
+    def _active_semantic_sizes(info: dict) -> tuple[int, int]:
+        if sem.is_sharded_generation(info):
+            return (
+                sum((sem_root / entry['index_file']).stat().st_size for entry in info['works'].values()),
+                sum((sem_root / entry['windows_file']).stat().st_size for entry in info['works'].values()),
+            )
+        return (
+            (sem_root / info['index_file']).stat().st_size,
+            (sem_root / info['windows_file']).stat().st_size,
+        )
+
+    idx_size, win_size = _active_semantic_sizes(sem_info)
     sem_report_1 = storage(lib)['disk']
     assert sem_report_1['estimates']['basis']['current_semantic_index_bytes'] == idx_size
     assert sem_report_1['estimates']['basis']['current_semantic_snapshot_bytes'] == win_size
-    assert sem_report_1['estimates']['semantic_peak_bytes'] >= idx_size + win_size
+    if sem.is_sharded_generation(sem_info):
+        # Incremental sharded generations reuse unchanged shards instead of budgeting full duplication;
+        # force=True still budgets the full rebuild.
+        assert sem_report_1['estimates']['semantic_peak_bytes'] < idx_size + win_size
+        assert disk_space_report(lib, force=True)['estimates']['semantic_peak_bytes'] >= idx_size + win_size
+    else:
+        assert sem_report_1['estimates']['semantic_peak_bytes'] >= idx_size + win_size
 
     # Adding more books grows actual semantic artifacts and raises the reported estimate.
     make_book(small_root / 'Third' / 'Third.docx', chapters=15, repeats=20)
+    pending_report = lib.status()['disk']
+    assert pending_report['estimates']['semantic_peak_bytes'] > sem_report_1['estimates']['semantic_peak_bytes']
     lib.sync(semantic=True)
     sem_report_2 = lib.status()['disk']
     assert sem_report_2['estimates']['basis']['current_semantic_index_bytes'] > idx_size
@@ -1603,4 +1622,85 @@ def test_sync_preserves_semantic_stage_reassurance_when_exact_published(tmp_path
     assert lock_calls == []
 
 
+def test_sharded_semantic_incremental_update_fits_tight_disk_while_force_rebuild_refuses(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    for idx in range(6):
+        make_distinct_book(root / f'Vol{idx}' / f'Vol{idx}.docx', chapters=10, words_per_para=30, seed=f'pine{idx}')
+    space = [50_000_000_000]
+    lib = Library(root, free_space=lambda _p: space[0])
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    openai_calls = fake_openai(monkeypatch, lib.state)
 
+    initial = sem.build_index(lib)
+    assert initial['format'] == 'sharded_v1'
+    assert initial['coverage_books'] == 6
+    calls_after_initial = len(openai_calls)
+    assert calls_after_initial > 0
+
+    # Add 1 small book and exact-sync; only this 1 book needs new semantic shards.
+    make_distinct_book(root / 'Seventh' / 'Seventh.docx', chapters=1, words_per_para=15, seed='clover')
+    lib.sync(semantic=False)
+
+    inc_report = disk_space_report(lib)['estimates']
+    force_report = disk_space_report(lib, force=True)['estimates']
+    inc_peak = inc_report['semantic_peak_bytes']
+    force_peak = force_report['semantic_peak_bytes']
+    assert inc_peak < force_peak * 0.5
+
+    # Tight free space fits the incremental +1 book update but NOT a full force rebuild.
+    space[0] = DEFAULT_SAFETY_MARGIN_BYTES + inc_peak + 10_000
+    assert space[0] - DEFAULT_SAFETY_MARGIN_BYTES < force_peak
+    before_force = tree_snapshot(lib.state)
+    with pytest.raises(InsufficientDiskSpace, match='semantic index build'):
+        sem.build_index(lib, force=True)
+    assert tree_snapshot(lib.state) == before_force
+    assert len(openai_calls) == calls_after_initial
+
+    # Normal incremental build succeeds on the same tight space, reusing all 6 unchanged shards.
+    updated = sem.build_index(lib)
+    assert updated['changed'] is True
+    assert updated['reused_works'] == 6
+    assert updated['rebuilt_works'] == 1
+    assert updated['reused_windows'] == initial['windows']
+    assert updated['embedded_windows'] == updated['rebuilt_windows']
+    assert updated['peak_disk_bytes'] <= inc_peak
+
+
+def test_sharded_semantic_disk_guard_rejects_symlinked_shard_and_corrupt_size(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    make_book(root / 'Alpha' / 'Alpha.docx', chapters=2, repeats=2)
+    lib = Library(root, free_space=lambda _p: 50_000_000_000)
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    fake_openai(monkeypatch, lib.state)
+
+    info = sem.build_index(lib)
+    sem_root = lib.state / 'semantic'
+    entry = next(iter(info['works'].values()))
+    idx_path = sem_root / entry['index_file']
+    original_bytes = idx_path.read_bytes()
+
+    # Healthy sharded generation is recognized as published and up to date.
+    assert disk_guard.semantic_build_needed(lib) is False
+    idx_b, win_b, _cache_b, _cur, has_pub = disk_guard._current_semantic_artifact_bytes(lib)
+    assert has_pub is True
+    assert idx_b == len(original_bytes)
+    assert win_b > 0
+
+    # Corrupt/truncated shard size fails closed (not treated as published or ready).
+    idx_path.write_bytes(original_bytes[:-4])
+    assert disk_guard.semantic_build_needed(lib) is True
+    idx_b, _win_b, _cache_b, _cur, has_pub = disk_guard._current_semantic_artifact_bytes(lib)
+    assert has_pub is False
+    assert idx_b == 0
+
+    # Symlinked shard fails closed without following the target outside semantic/.
+    outside = tmp_path / 'outside.usearch'
+    outside.write_bytes(original_bytes)
+    idx_path.unlink()
+    idx_path.symlink_to(outside)
+    assert disk_guard.semantic_build_needed(lib) is True
+    idx_b, _win_b, _cache_b, _cur, has_pub = disk_guard._current_semantic_artifact_bytes(lib)
+    assert has_pub is False
+    assert idx_b == 0

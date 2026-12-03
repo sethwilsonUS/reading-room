@@ -1523,7 +1523,7 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
     from .disk_guard import InsufficientDiskSpace, check_build_space, reword_refusal, semantic_build_needed
     scope_kind = 'intake' if allowed_file_ids is not None else 'whole_library'
     if semantic_build_needed(lib, force=force, allowed_file_ids=allowed_file_ids, source_bindings=source_bindings):
-        check_build_space(lib, 'semantic', engine=engine, scope=scope_kind, allowed_file_ids=allowed_file_ids)
+        check_build_space(lib, 'semantic', engine=engine, scope=scope_kind, allowed_file_ids=allowed_file_ids, force=force)
     orig_allowed_file_ids = allowed_file_ids
     orig_source_bindings = source_bindings
     had_prior_prep = False
@@ -1580,7 +1580,14 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                         _build_settings(lib, engine, current)
                         return unchanged_result
             try:
-                space_check = check_build_space(lib, 'semantic', engine=engine, scope=scope_kind, allowed_file_ids=allowed_file_ids)
+                space_check = check_build_space(
+                    lib,
+                    'semantic',
+                    engine=engine,
+                    scope=scope_kind,
+                    allowed_file_ids=allowed_file_ids,
+                    force=force,
+                )
             except InsufficientDiskSpace as exc:
                 if had_prior_prep:
                     raise reword_refusal(

@@ -279,6 +279,55 @@ def _current_exact_generation_bytes(lib) -> tuple[int, dict]:
     return 0, current
 
 
+def _sharded_semantic_sizes(
+    sem_root: Path,
+    meta: dict,
+    *,
+    expected_gen: str | None = None,
+) -> tuple[int, int] | None:
+    """Validate a sharded semantic generation manifest and return ``(index_bytes, windows_bytes)``."""
+    from .semantic_library import is_sharded_generation, validate_sharded_manifest
+
+    if not is_sharded_generation(meta):
+        return None
+    try:
+        validated = validate_sharded_manifest(meta, expected_gen=expected_gen)
+    except (ValueError, TypeError, KeyError):
+        return None
+    gen_id = validated.get('generation')
+    if not isinstance(gen_id, str) or not gen_id:
+        return None
+    manifest_path = _safe_child(sem_root, f'generations/{gen_id}/generation.json')
+    if manifest_path is None or _plain_file_size(manifest_path) <= 0:
+        return None
+    index_bytes = 0
+    windows_bytes = 0
+    seen_idx: set[str] = set()
+    seen_win: set[str] = set()
+    for entry in validated['works'].values():
+        idx_rel = entry['index_file']
+        win_rel = entry['windows_file']
+        idx_path = _safe_child(sem_root, idx_rel)
+        win_path = _safe_child(sem_root, win_rel)
+        if idx_path is None or win_path is None:
+            return None
+        idx_size = _plain_file_size(idx_path)
+        win_size = _plain_file_size(win_path)
+        if idx_size <= 0 or win_size <= 0:
+            return None
+        if 'index_bytes' in entry and idx_size != entry['index_bytes']:
+            return None
+        if 'windows_bytes' in entry and win_size != entry['windows_bytes']:
+            return None
+        if idx_rel not in seen_idx:
+            seen_idx.add(idx_rel)
+            index_bytes += idx_size
+        if win_rel not in seen_win:
+            seen_win.add(win_rel)
+            windows_bytes += win_size
+    return index_bytes, windows_bytes
+
+
 def _current_semantic_artifact_bytes(lib) -> tuple[int, int, int, dict, bool]:
     sem_root = lib.state / 'semantic'
     if not _plain_dir(sem_root):
@@ -286,24 +335,34 @@ def _current_semantic_artifact_bytes(lib) -> tuple[int, int, int, dict, bool]:
     current = _safe_json_dict(sem_root / 'current.json')
     index_bytes = 0
     snapshot_bytes = 0
-    active_index = _safe_child(sem_root, current.get('index_file'))
-    if active_index is not None:
-        index_bytes = _plain_file_size(active_index)
-    active_windows = _safe_child(sem_root, current.get('windows_file'))
-    if active_windows is not None:
-        snapshot_bytes = _plain_file_size(active_windows)
+    sharded_sizes = _sharded_semantic_sizes(sem_root, current)
+    if sharded_sizes is not None:
+        index_bytes, snapshot_bytes = sharded_sizes
+    else:
+        active_index = _safe_child(sem_root, current.get('index_file'))
+        if active_index is not None:
+            index_bytes = _plain_file_size(active_index)
+        active_windows = _safe_child(sem_root, current.get('windows_file'))
+        if active_windows is not None:
+            snapshot_bytes = _plain_file_size(active_windows)
     has_published = bool(current.get('generation') and index_bytes > 0)
     if index_bytes == 0 and _plain_dir(sem_root / 'generations'):
         try:
             for folder in (sem_root / 'generations').iterdir():
                 if _plain_dir(folder):
+                    gen_meta = _safe_json_dict(folder / 'generation.json')
+                    sharded_gen = _sharded_semantic_sizes(sem_root, gen_meta, expected_gen=folder.name)
+                    if sharded_gen is not None and sharded_gen[0] > index_bytes:
+                        index_bytes = sharded_gen[0]
+                        snapshot_bytes = max(snapshot_bytes, sharded_gen[1])
+                        if not current.get('engine') and gen_meta.get('engine'):
+                            current = {**current, 'engine': gen_meta['engine']}
+                        continue
                     size = _plain_file_size(folder / 'index.usearch')
                     if size > index_bytes:
                         index_bytes = size
-                        if not current.get('engine'):
-                            gen_meta = _safe_json_dict(folder / 'generation.json')
-                            if gen_meta.get('engine'):
-                                current = {**current, 'engine': gen_meta['engine']}
+                        if not current.get('engine') and gen_meta.get('engine'):
+                            current = {**current, 'engine': gen_meta['engine']}
         except OSError:
             pass
     if snapshot_bytes == 0 and _plain_dir(sem_root / 'snapshots'):
@@ -640,8 +699,107 @@ def _embedding_inputs_changed_works(
             )
         )
     else:
-        changed.update(remaining)
+        from .semantic_library import is_sharded_generation
+
+        sem_cfg = sem_current.get('config')
+        if is_sharded_generation(sem_current) and isinstance(sem_cfg, dict) and sem_cfg:
+            sem_works = sem_current.get('works', {})
+            to_check = remaining
+            if active_ref[0] == 'sharded':
+                act_works = active_ref[2]['works']
+                to_check = {
+                    wid
+                    for wid in remaining
+                    if not (
+                        isinstance(sem_works.get(wid), dict)
+                        and sem_works[wid].get('exact_shard_id') == act_works.get(wid, {}).get('shard_id')
+                        and sem_works[wid].get('exact_work_signature') == act_works.get(wid, {}).get('work_signature')
+                    )
+                }
+            if to_check:
+                sigs = _readonly_work_semantic_signatures(
+                    active_ref,
+                    sem_cfg,
+                    to_check,
+                    allowed_file_ids=sem_current.get('allowed_file_ids'),
+                    ready_files=ready_files,
+                )
+                if sigs is None:
+                    changed.update(to_check)
+                else:
+                    for wid in to_check:
+                        entry = sem_works.get(wid)
+                        prev_sig = entry.get('work_signature') if isinstance(entry, dict) else None
+                        if (sigs.get(wid) or '') != (prev_sig or ''):
+                            changed.add(wid)
+        else:
+            changed.update(remaining)
     return changed, curation_pending
+
+
+def _readonly_work_semantic_signatures(
+    active_ref,
+    config: dict,
+    work_ids: set[str],
+    *,
+    allowed_file_ids=None,
+    ready_files: dict[str, dict] | None = None,
+) -> dict[str, str] | None:
+    """Compute per-work semantic input signatures read-only from ``active_ref``."""
+    from . import openai_windowing
+    from .semantic_library import _compute_work_semantic_signature
+
+    if not work_ids:
+        return {}
+    try:
+        config_hash = _canonical_hash(config)
+    except (TypeError, ValueError):
+        return None
+    windowing_ver = 2 if config.get('window_tokenizer') == openai_windowing.TOKENIZER else 1
+    allowed = set(allowed_file_ids) if isinstance(allowed_file_ids, list) else None
+    result: dict[str, str] = {}
+
+    def _extract_work(db, wid: str) -> str:
+        eligible: list[tuple[str, str, int, str, str, str, list[str]]] = []
+        for pid, sec_id, ordinal, title, heading, text, raw_data in db.execute(
+            'SELECT p.id, p.section_id, p.ordinal, w.title, p.heading, p.text, p.data '
+            'FROM passages p JOIN works w ON w.id=p.work_id '
+            'WHERE p.work_id=? AND p.boilerplate=0 ORDER BY p.ordinal',
+            (wid,),
+        ):
+            data = json.loads(raw_data)
+            file_ids = data['file_ids']
+            if not isinstance(file_ids, list):
+                continue
+            if allowed is not None and not set(file_ids).issubset(allowed):
+                continue
+            if ready_files is not None and any(fid not in ready_files for fid in file_ids):
+                continue
+            eligible.append((pid, sec_id, int(ordinal), title, heading, text, file_ids))
+        if not eligible:
+            return ''
+        return _compute_work_semantic_signature(config_hash, windowing_ver, wid, eligible)
+
+    try:
+        if active_ref[0] == 'sharded':
+            _, gen_root, manifest = active_ref
+            for wid in work_ids:
+                entry = manifest['works'].get(wid)
+                if entry is None:
+                    result[wid] = ''
+                    continue
+                shard_path = _safe_child(gen_root, entry['shard_file'])
+                if shard_path is None or _plain_file_size(shard_path) <= 0:
+                    return None
+                with open_sqlite(shard_path.as_uri() + '?mode=ro', uri=True) as adb:
+                    result[wid] = _extract_work(adb, wid)
+        else:
+            with open_sqlite(active_ref[1].as_uri() + '?mode=ro', uri=True) as adb:
+                for wid in work_ids:
+                    result[wid] = _extract_work(adb, wid)
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return None
+    return result
 
 
 def _expected_build_config_readonly(sem_root: Path, resolved_engine: str, sem_current: dict) -> dict | None:
@@ -733,7 +891,10 @@ def _matching_cached_semantic_reuse(
         return 0, 0, 0, 0, 0
     sem_root = lib.state / 'semantic'
     snapshots_dir = sem_root / 'snapshots'
-    if not _plain_dir(snapshots_dir):
+    shards_dir = sem_root / 'shards'
+    has_snapshots_dir = _plain_dir(snapshots_dir)
+    has_shards_dir = _plain_dir(shards_dir)
+    if not has_snapshots_dir and not has_shards_dir:
         return 0, 0, 0, 0, 0
 
     expected_cfg = _expected_build_config_readonly(sem_root, resolved_engine, sem_current)
@@ -742,52 +903,122 @@ def _matching_cached_semantic_reuse(
 
     matched_meta = None
     matched_snap_db = None
-    try:
-        entries = sorted(snapshots_dir.iterdir(), key=lambda p: p.name)
-    except OSError:
-        return 0, 0, 0, 0, 0
+    if has_snapshots_dir:
+        try:
+            entries = sorted(snapshots_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            entries = []
 
-    for item in entries:
-        if item.suffix != '.json' or not _is_plain_file(item):
-            continue
-        meta = _safe_json_dict(item)
-        cfg = meta.get('config')
-        if not isinstance(cfg, dict) or cfg != expected_cfg:
-            continue
-        if meta.get('exact_generation') != active_gen:
-            continue
-        auth = meta.get('authorized_files')
-        if not isinstance(auth, dict):
-            auth = meta.get('files')
-        if not isinstance(auth, dict) or set(auth.keys()) != target_fids:
-            continue
-        if any(
-            not isinstance(auth.get(fid), dict) or auth[fid].get('sha256') != ready_files[fid].get('sha256')
+        for item in entries:
+            if item.suffix != '.json' or not _is_plain_file(item):
+                continue
+            meta = _safe_json_dict(item)
+            cfg = meta.get('config')
+            if not isinstance(cfg, dict) or cfg != expected_cfg:
+                continue
+            if meta.get('exact_generation') != active_gen:
+                continue
+            auth = meta.get('authorized_files')
+            if not isinstance(auth, dict):
+                auth = meta.get('files')
+            if not isinstance(auth, dict) or set(auth.keys()) != target_fids:
+                continue
+            if any(
+                not isinstance(auth.get(fid), dict) or auth[fid].get('sha256') != ready_files[fid].get('sha256')
+                for fid in target_fids
+            ):
+                continue
+            snap_id = meta.get('snapshot_id')
+            if not isinstance(snap_id, str) or not snap_id or '/' in snap_id or '\\' in snap_id or snap_id in ('.', '..'):
+                continue
+            snap_db = _safe_child(snapshots_dir, f'{snap_id}.sqlite3')
+            if snap_db is not None and _plain_file_size(snap_db) > 0:
+                matched_meta = meta
+                matched_snap_db = snap_db
+                break
+
+    snap_bytes = 0
+    total_rows = 0
+    target_hashes: set[str] = set()
+    if matched_meta is not None and matched_snap_db is not None:
+        snap_bytes = _plain_file_size(matched_snap_db)
+        try:
+            with open_sqlite(matched_snap_db.as_uri() + '?mode=ro', uri=True) as sdb:
+                total_rows = int(sdb.execute('SELECT COUNT(*) FROM windows').fetchone()[0])
+                target_hashes = {
+                    row[0]
+                    for row in sdb.execute('SELECT DISTINCT text_hash FROM windows')
+                    if isinstance(row[0], str)
+                }
+        except (OSError, sqlite3.Error):
+            return 0, 0, 0, 0, 0
+    elif has_shards_dir:
+        active_ref = _exact_generation_ref(lib, active_gen, exact_current)
+        if active_ref is None:
+            return 0, 0, 0, 0, 0
+        target_work_ids = {
+            ready_files[fid].get('work_id')
             for fid in target_fids
-        ):
-            continue
-        snap_id = meta.get('snapshot_id')
-        if not isinstance(snap_id, str) or not snap_id or '/' in snap_id or '\\' in snap_id or snap_id in ('.', '..'):
-            continue
-        snap_db = _safe_child(snapshots_dir, f'{snap_id}.sqlite3')
-        if snap_db is not None and _plain_file_size(snap_db) > 0:
-            matched_meta = meta
-            matched_snap_db = snap_db
-            break
-
-    if matched_meta is None or matched_snap_db is None:
-        return 0, 0, 0, 0, 0
-
-    snap_bytes = _plain_file_size(matched_snap_db)
-    try:
-        with open_sqlite(matched_snap_db.as_uri() + '?mode=ro', uri=True) as sdb:
-            total_rows = int(sdb.execute('SELECT COUNT(*) FROM windows').fetchone()[0])
-            target_hashes = {
-                row[0]
-                for row in sdb.execute('SELECT DISTINCT text_hash FROM windows')
-                if isinstance(row[0], str)
-            }
-    except (OSError, sqlite3.Error):
+            if isinstance(ready_files[fid].get('work_id'), str) and ready_files[fid].get('work_id')
+        }
+        expected_sigs = _readonly_work_semantic_signatures(
+            active_ref,
+            expected_cfg,
+            target_work_ids,
+            allowed_file_ids=sorted(target_fids),
+            ready_files=ready_files,
+        )
+        if not expected_sigs:
+            return 0, 0, 0, 0, 0
+        required_sigs = {wid: sig for wid, sig in expected_sigs.items() if sig}
+        if not required_sigs:
+            return 0, 0, 0, 0, 0
+        try:
+            expected_cfg_hash = _canonical_hash(expected_cfg)
+            shard_entries = sorted(shards_dir.iterdir(), key=lambda p: p.name)
+        except (OSError, TypeError, ValueError):
+            return 0, 0, 0, 0, 0
+        matched_shards: dict[str, tuple[int, int, set[str]]] = {}
+        for item in shard_entries:
+            if item.suffix != '.sqlite3' or item.name.endswith('.pending.sqlite3') or not _is_plain_file(item):
+                continue
+            shard_wal = Path(f'{item}-wal')
+            if shard_wal.exists() or shard_wal.is_symlink():
+                continue
+            sz = _plain_file_size(item)
+            if sz <= 0:
+                continue
+            try:
+                with open_sqlite(item.as_uri() + '?mode=ro&immutable=1', uri=True) as sdb:
+                    meta_rows = dict(sdb.execute('SELECT key, value FROM metadata').fetchall())
+                    wid = meta_rows.get('work_id')
+                    wsig = meta_rows.get('work_signature')
+                    cfgh = meta_rows.get('config_hash')
+                    if (
+                        cfgh == expected_cfg_hash
+                        and isinstance(wid, str)
+                        and wid in required_sigs
+                        and wid not in matched_shards
+                        and wsig == required_sigs[wid]
+                    ):
+                        w_rows = int(sdb.execute('SELECT COUNT(*) FROM windows').fetchone()[0])
+                        w_hashes = {
+                            row[0]
+                            for row in sdb.execute('SELECT DISTINCT text_hash FROM windows')
+                            if isinstance(row[0], str)
+                        }
+                        matched_shards[wid] = (sz, w_rows, w_hashes)
+            except (OSError, sqlite3.Error, ValueError, TypeError):
+                continue
+            if len(matched_shards) == len(required_sigs):
+                break
+        if len(matched_shards) != len(required_sigs):
+            return 0, 0, 0, 0, 0
+        for sz, w_rows, w_hashes in matched_shards.values():
+            snap_bytes += sz
+            total_rows += w_rows
+            target_hashes.update(w_hashes)
+    else:
         return 0, 0, 0, 0, 0
 
     total_windows = len(target_hashes)
@@ -1043,6 +1274,7 @@ def _estimate_artifacts_with_context(
     engine: str | None = None,
     scope: str = 'whole_library',
     allowed_file_ids=None,
+    force: bool = False,
 ) -> tuple[dict, dict]:
     config = _safe_json_dict(lib.state / 'config.json')
     semantic_cfg = config.get('semantic', {}) if isinstance(config.get('semantic'), dict) else {}
@@ -1144,9 +1376,15 @@ def _estimate_artifacts_with_context(
         lib, catalog, _exact_current, sem_current, hash_covered_ready_works, ready_files
     )
 
+    from .semantic_library import is_sharded_generation
+
+    is_sharded_sem = is_sharded_generation(sem_current)
+    incremental_sharded = bool(is_sharded_sem and not force)
+
     if has_published_semantic and engine_matches:
         base_snapshot = current_snapshot_bytes if current_snapshot_bytes > 0 else math.ceil(current_index_bytes * 0.3)
         published_cache = _published_semantic_cache_bytes(lib.state / 'semantic', sem_current) or current_index_bytes
+        manifest_bytes = (2048 + 768 * len(target_works)) if is_sharded_sem else 0
 
         if published_bindings is not None:
             covered_fids = {
@@ -1219,8 +1457,14 @@ def _estimate_artifacts_with_context(
                     pending_snapshot = max(pending_snapshot, math.ceil(base_snapshot * pending_ratio))
                     pending_cache = max(pending_cache, math.ceil(published_cache * pending_ratio))
 
-            projected_index_bytes = reused_index + uncovered_index + pending_index
-            projected_snapshot_bytes = reused_snapshot + uncovered_snapshot + pending_snapshot
+            if incremental_sharded:
+                # Sharded semantic generations reuse unchanged per-work shards in place
+                # without rewriting their .usearch or .sqlite3 files.
+                projected_index_bytes = uncovered_index + pending_index
+                projected_snapshot_bytes = uncovered_snapshot + pending_snapshot
+            else:
+                projected_index_bytes = reused_index + uncovered_index + pending_index
+                projected_snapshot_bytes = reused_snapshot + uncovered_snapshot + pending_snapshot
             expansion_cache = uncovered_cache + pending_cache
             seg_cache_growth = uncovered_snapshot + pending_snapshot
         else:
@@ -1241,17 +1485,36 @@ def _estimate_artifacts_with_context(
 
         pilot_import = _pilot_import_bytes(lib, resolved_engine, sem_current)
         snapshot_db_peak = math.ceil(projected_snapshot_bytes * SEMANTIC_SNAPSHOT_PEAK_MULTIPLIER)
-        if snapshot_db_peak == 0:
-            snapshot_db_peak = EMPTY_SEMANTIC_SNAPSHOT_BYTES
-        semantic_snapshot_peak_bytes = snapshot_db_peak + seg_cache_growth + pilot_import
-        semantic_peak_bytes = (
-            math.ceil(projected_index_bytes * SEMANTIC_INDEX_PEAK_MULTIPLIER)
-            + snapshot_db_peak
-            + max(expansion_cache, seg_cache_growth)
-            + pilot_import
-        )
-        if projected_index_bytes == 0 and projected_snapshot_bytes == 0 and expansion_cache == 0 and pilot_import == 0:
-            semantic_peak_bytes = max(semantic_peak_bytes, EMPTY_EXACT_SCHEMA_BYTES)
+        if incremental_sharded:
+            snap_floor = snapshot_db_peak if snapshot_db_peak > 0 else EMPTY_SEMANTIC_SNAPSHOT_BYTES
+            semantic_snapshot_peak_bytes = snap_floor + seg_cache_growth + pilot_import
+            if projected_index_bytes == 0 and projected_snapshot_bytes == 0 and expansion_cache == 0 and pilot_import == 0:
+                semantic_peak_bytes = (
+                    max(manifest_bytes, EMPTY_SEMANTIC_SNAPSHOT_BYTES)
+                    if not target_works
+                    else manifest_bytes
+                )
+            else:
+                semantic_peak_bytes = (
+                    math.ceil(projected_index_bytes * SEMANTIC_INDEX_PEAK_MULTIPLIER)
+                    + snapshot_db_peak
+                    + manifest_bytes
+                    + max(expansion_cache, seg_cache_growth)
+                    + pilot_import
+                )
+        else:
+            if snapshot_db_peak == 0:
+                snapshot_db_peak = EMPTY_SEMANTIC_SNAPSHOT_BYTES
+            semantic_snapshot_peak_bytes = snapshot_db_peak + seg_cache_growth + pilot_import
+            semantic_peak_bytes = (
+                math.ceil(projected_index_bytes * SEMANTIC_INDEX_PEAK_MULTIPLIER)
+                + snapshot_db_peak
+                + manifest_bytes
+                + max(expansion_cache, seg_cache_growth)
+                + pilot_import
+            )
+            if projected_index_bytes == 0 and projected_snapshot_bytes == 0 and expansion_cache == 0 and pilot_import == 0:
+                semantic_peak_bytes = max(semantic_peak_bytes, EMPTY_EXACT_SCHEMA_BYTES)
     else:
         if allowed_file_ids is not None:
             target_weight = sum(ready_w[fid] for fid in target_fids if fid in ready_w)
@@ -1333,9 +1596,10 @@ def _estimate_artifacts(
     engine: str | None = None,
     scope: str = 'whole_library',
     allowed_file_ids=None,
+    force: bool = False,
 ) -> dict:
     estimates, _ = _estimate_artifacts_with_context(
-        lib, engine=engine, scope=scope, allowed_file_ids=allowed_file_ids
+        lib, engine=engine, scope=scope, allowed_file_ids=allowed_file_ids, force=force
     )
     return estimates
 
@@ -1354,12 +1618,15 @@ def disk_space_report(
     engine: str | None = None,
     scope: str = 'whole_library',
     allowed_file_ids=None,
+    force: bool = False,
     margin_bytes: int | None = None,
     free_space=None,
 ) -> dict:
     """Read-only report of current free space, safety margin, and build peaks."""
     margin = _validate_margin(margin_bytes)
-    estimates = _estimate_artifacts(lib, engine=engine, scope=scope, allowed_file_ids=allowed_file_ids)
+    estimates = _estimate_artifacts(
+        lib, engine=engine, scope=scope, allowed_file_ids=allowed_file_ids, force=force
+    )
     probe_error = None
     try:
         free = free_space_bytes(lib, free_space=free_space)
@@ -1446,7 +1713,7 @@ def semantic_build_needed(lib, *, force: bool = False, allowed_file_ids=None, so
     """Read-only check for whether build_index would write a new semantic index."""
     if force:
         return True
-    from .semantic_library import _approved, _current, _merge_intake_scope, _root, _safe_path
+    from .semantic_library import _approved, _current, _generation_ready, _merge_intake_scope, _root
 
     engine, _ = _approved(lib)
     current = _current(lib)
@@ -1460,11 +1727,8 @@ def semantic_build_needed(lib, *, force: bool = False, allowed_file_ids=None, so
         and (merged_ids is None or current.get('authorized_files') == merged_bindings)
     ):
         root = _root(lib)
-        try:
-            if all(_safe_path(root, current.get(key)).is_file() for key in ('index_file', 'windows_file')):
-                return False
-        except (ValueError, OSError):
-            return True
+        if _generation_ready(root, current):
+            return False
     return True
 
 
@@ -1518,6 +1782,7 @@ def check_build_space(
     engine: str | None = None,
     scope: str = 'whole_library',
     allowed_file_ids=None,
+    force: bool = False,
     margin_bytes: int | None = None,
     free_space=None,
 ) -> dict:
@@ -1530,7 +1795,7 @@ def check_build_space(
     margin = _validate_margin(margin_bytes)
     target = (lib.state / 'semantic') if build in {'semantic', 'semantic_snapshot'} else lib.state
     estimates, context = _estimate_artifacts_with_context(
-        lib, engine=engine, scope=scope, allowed_file_ids=allowed_file_ids
+        lib, engine=engine, scope=scope, allowed_file_ids=allowed_file_ids, force=force
     )
     free = free_space_bytes(lib, target=target, free_space=free_space)
     peak_key = {
