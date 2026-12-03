@@ -7,10 +7,15 @@ description: "Search a local Reading Room book library for passages, context, an
 
 Prefer usable local sources in the configured library. Resolve the absolute
 path of [scripts/library](scripts/library) relative to this SKILL.md's location
-provided by the agent host. Invoke that launcher; every `library` command below
-is shorthand for its absolute path, not a command assumed to be on PATH. It
-finds the checkout and virtual environment even through installed skill symlinks.
-For the other two sibling skills, use `../library-search/scripts/library`.
+provided by the agent host (Antigravity, Codex, or Claude Code). Invoke that
+launcher; every `library` command below is shorthand for its absolute path, not
+a command assumed to be on PATH. It finds the checkout and virtual environment
+even through installed skill symlinks. For the other two sibling skills, use
+`../library-search/scripts/library`.
+
+There is **no local or remote MCP server** in this release. Do not look for a
+`library mcp` command or MCP host configuration; the zero-dependency Agent CLI
+(`scripts/library`) is the supported host-agnostic interface.
 
 Run `library doctor --json` to confirm the configured root and setup. Root
 precedence is explicit `--root` before the command, `LIBRARY_ROOT`, the checkout's
@@ -25,35 +30,98 @@ reuse an existing one, or start `library serve` (browser) or `library app`
 Search, reading, citations, and corrections work without it. Neither skill
 invocation nor an available key authorizes AI setup.
 
+## Agent CLI session workflow
+
+Follow this workflow in Antigravity (Gemini), Codex, Claude Code, and any other
+local agent host:
+
+1. **Start every project-backed session read-only:** run
+   `library agent context --project PROJECT_ID --agent-name HOST_NAME --json`
+   (using a clear host identity such as `antigravity`, `codex`, or `claude-code`).
+   `agent context` creates no work-record directories or entries and returns active
+   project metadata, inherited and effective Course/Project AI policy restrictions,
+   active author overrides, `local_only_excerpt_bounds`, work-record status and
+   verification state, and `agent_defaults`.
+2. **Keep `--project` / `LIBRARY_PROJECT` and `--agent-name` / `LIBRARY_AGENT_NAME`
+   active on every library command:** export `LIBRARY_PROJECT` and
+   `LIBRARY_AGENT_NAME` in the session environment or pass `--project PROJECT_ID`
+   and `--agent-name HOST_NAME` on `search`, `read`, `contents`, `read-unit`,
+   `cite`, `cite-unit`, `cite-selection`, `create-selection`, `selection`,
+   `usage record`, and `usage list`. Exporting `LIBRARY_PROJECT` and
+   `LIBRARY_AGENT_NAME` also binds `books`, `browse`, `book`, and author-only
+   governance guards to the active session. Explicit flags override environment
+   variables when both are supplied.
+3. **Exact-by-default agent search:** when `--agent-name` or `LIBRARY_AGENT_NAME`
+   is set, `library search` defaults to wholly local exact-text search (`--exact`)
+   with zero paid API calls, even when semantic search is enabled for the library.
+   Pass `--semantic` or `--engine openai` only when the user explicitly requests
+   semantic search, the library has authorized it, and Project AI policy allows it.
+4. **Honor `local_only` bounded excerpts and `policy_refused` errors — never
+   bypass:**
+   - Sources with `local_only` AI processing permission (and projects with
+     narrowing Project AI policy caps) return `bounded: true` with `bound_reason`,
+     `bound_scope`, and `source_permission`, capped to `max_excerpt_chars` and
+     `max_excerpt_blocks` (default 600 characters / 3 blocks), with continuation
+     (`--offset`, `--cursor`, `--anchor`) disabled.
+   - When any command exits with status `1` and `code: "policy_refused"` (printed
+     as JSON on stderr with `--json`), report the `policy_refusal` details
+     (`rule`, `policy_source`, `explanation`, and `override_instructions`) to the
+     user and stop that action. Active Project work records automatically log
+     checkpoint refusals as `agent_policy_refusal` entries.
+   - **Never bypass** bounded excerpts or `policy_refused` errors by reading raw
+     `.epub`, `.docx`, `.library`, or index files directly from disk, stepping
+     around caps, or unsetting/clearing `LIBRARY_AGENT_NAME` or omitting
+     `--agent-name`.
+5. **Respect author-only governance commands:** when `LIBRARY_AGENT_NAME` is set,
+   author-only governance and paid-authorization commands fail closed with
+   `code: "policy_refused"` (`rule: "author_only_governance"`):
+   `agent policy configure`, `project override-add`, `project override-revoke`,
+   `project`/`course`/`series` policy, parent, work-record, and archive mutations,
+   `work-record enable|disable|default|add-manual`, `ai-permission set`,
+   `budget configure`, `semantic enable|disable`, `review enable|disable`,
+   `intake` mutations (`add`, `review`, `pause`, `resume`, `undo`), and `sync`
+   without `--exact`. Only the author runs those directly without
+   `LIBRARY_AGENT_NAME` set.
+
 ## Search a changing shelf
 
-1. Run `library status --json` at the start of a research session. Review
+1. Run `library status --json` at the start of a research session (after
+   `library agent context` when working inside a Project). Review
    freshness, extraction failures, pending metadata, semantic coverage, and
    structural outcomes. Normal sync checks structure automatically;
    `needs_review` indicates uncertain boundaries, not necessarily missing text.
-   Run `library sync --json` when freshness indicates additions, changes,
-   removals, pending curation/index changes, or an absent index. Do not reopen
+   Run `library sync --exact --json` when freshness indicates additions, changes,
+   removals, pending curation/index changes, or an absent index (plain `sync`
+   without `--exact` is author-only when `LIBRARY_AGENT_NAME` is set so agent
+   sessions do not start paid semantic builds). Do not reopen
    every original or read the entire catalog on every query. Synchronization does not require the acquisition
    audit or retained download archives.
 2. Search the actual question using a suitable focus and mode. Begin with
    direct concepts or a precise phrase, then try meaningful synonyms or an
    exploratory question when useful. Use explicit filters only when the user
    or question requires exclusions; focus preferences rank rather than exclude.
-   When explicitly enabled, ordinary search combines exact text with the
-   configured OpenAI large semantic index. Otherwise it uses local exact search.
-   Use `search ... --exact --json` for wholly local retrieval, or when
-   semantic service is unavailable. Check actual indexed coverage; a selected
-   engine does not mean every new or changed book is already embedded.
+   In agent mode (`--agent-name` or `LIBRARY_AGENT_NAME`), `search` defaults to
+   wholly local exact-text search with zero paid requests; opt into authorized
+   semantic retrieval only with explicit `--semantic` or `--engine openai` when
+   the user asks and Project AI policy allows it. Outside agent mode, ordinary
+   search combines exact text with an explicitly enabled OpenAI large semantic
+   index, or uses `--exact` for wholly local retrieval. Check actual indexed
+   coverage; a selected engine does not mean every new or changed book is already
+   embedded.
 3. Prefer `search ... --with-context --json` to get each hit's surrounding
    source text and citation draft in one call (see
    [commands](references/commands.md#search-with-context-in-one-call)).
    Follow a search result’s `read_url` or use `library read-unit UNIT_ID --json`
    for its complete containing unit. Use `library contents WORK_ID --json`
-   for the hierarchy. Follow explicit continuation cursors; one returned page
-   may not contain the whole unit. For unresolved boundaries, use the labeled
-   excerpt through `library read ID --context 3 --json`. Inspect the
-   original when extraction, attribution, pagination, notes, or images remain
-   uncertain. A snippet, generated profile, or similarity score is not evidence.
+   for the hierarchy. Follow explicit continuation cursors on unbounded
+   (`external_allowed`) sources; one returned page may not contain the whole unit.
+   On bounded (`bounded: true`) sources, continuation cursors and offsets are
+   intentionally disabled and must be honored without bypassing. For unresolved
+   boundaries, use the labeled excerpt through `library read ID --context 3 --json`.
+   Inspect the original only for permitted (`external_allowed`) sources when
+   extraction, attribution, pagination, notes, or images remain uncertain and no
+   Project AI policy forbids it. A snippet, generated profile, or similarity score
+   is not evidence.
 
 For newly acquired or explicitly selected existing EPUB/Word books, follow
 [source-neutral intake](references/intake.md). It owns registration, automatic
@@ -155,8 +223,9 @@ ad hoc embedding calls. API failure or a ceiling must leave exact search,
 reading, and citations available. The frozen pilot remains a separate comparison
 record; report live full-library coverage rather than assuming pilot coverage.
 
-Classifications generated by Codex are provisional, supported by inspected
-front matter, contents, and selected passages. For intake, use the shared intake pipeline rather than direct annotations.
+Classifications generated by an agent are provisional, supported by inspected
+front matter, contents, and selected passages (use `--origin codex` in
+`annotate`, the CLI's agent-origin value). For intake, use the shared intake pipeline rather than direct annotations.
 Outside intake, use `annotate` for explicitly requested, evidence-backed
 corrections or additional labels, preserving user corrections and uncertainty.
 `library correction` runs the interface's review workflow; draft freely, but
@@ -169,11 +238,15 @@ Record meaningful research use separately from source content, with an explicit
 `target_scope` of `unit`, `selection`, or legacy `passage`. Opening or highlighting
 text alone does not record use. Use the events
 `inspected`, `offered`, `recommended`, `selected`, and `used` accurately, with
-project and evidence links. A suggestion is not a selection; a selected item
+`--project` / `LIBRARY_PROJECT`, `--agent-name` / `LIBRARY_AGENT_NAME`, and
+evidence links. A suggestion is not a selection; a selected item
 is not proof that it was taught or published. Recent use informs discovery
 without banning worthwhile repetition. Preserve each project's own research
 record and approval gates.
 
-If the command or index is temporarily unavailable, report the material limit,
-use bounded format-aware inspection of promising files, and continue with
-other available sources. Do not claim that an unavailable index was searched.
+If the command or index is temporarily unavailable, report the material limit
+and continue with other available sources. Never fall back to reading raw book
+files to bypass a `policy_refused` error, a `local_only` excerpt bound, or a
+Project AI policy restriction; inspect raw permitted (`external_allowed`) files
+only with bounded format-aware reads when no policy forbids it. Do not claim
+that an unavailable index was searched.

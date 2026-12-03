@@ -2,11 +2,11 @@
 
 A local research library for finding passages, reading them in context, and keeping track of what the sources actually support.
 
-The Reading Room combines a Python indexing service, a browser interface, and Codex skills for finding and downloading authorized Bookshare copies and working with your library. It preserves contributor roles, source locations, uncertain metadata, and your corrections instead of treating every search result as a verified citation.
+The Reading Room combines a Python indexing service, a browser interface, and a zero-dependency **Agent CLI** with bundled skills for Antigravity (Gemini), Codex, and Claude Code. It preserves contributor roles, source locations, uncertain metadata, per-source AI processing permissions, and your corrections instead of treating every search result as a verified citation.
 
-Browse the complete [skills and their reference guides](skills/README.md) directly in the repository. Setup links them for Codex to discover in this project.
+Browse the complete [skills and their reference guides](skills/README.md) directly in the repository. Setup links them under `.agents/skills` for project discovery, and `scripts/manage_skills.py` can install links for user-wide or custom host skill folders. There is **no local or remote MCP server** in this release; the Agent CLI is the supported host-agnostic interface.
 
-**v0.1.0 is a macOS technical preview.** You install it from source. Books and private library records stay outside this repository. No books, Bookshare membership, Codex access, or OpenAI API usage are included.
+**v0.1.0 is a macOS technical preview.** You install it from source. Books and private library records stay outside this repository. No books, Bookshare membership, agent-host access, or OpenAI API usage are included.
 
 ## Try it
 
@@ -33,10 +33,10 @@ The library opens in its own window; closing the window stops the server it star
 
 - Exact-text search, shelves, structured reading, and book contents.
 - Chicago notes-and-bibliography citation drafts, with missing or uncertain information marked for review.
-- An agent-friendly CLI: `library search QUERY --with-context --json` returns the interface's results with surrounding source text and citation drafts.
+- A zero-dependency **Agent CLI** for Antigravity (Gemini), Codex, and Claude Code: read-only `library agent context --project PROJECT_ID --agent-name HOST_NAME --json`, exact-by-default agent search (`--with-context --json` attaches source text and citation drafts), attributed Project work-record capture via `--project`/`LIBRARY_PROJECT` and `--agent-name`/`LIBRARY_AGENT_NAME`, per-source `local_only` bounded excerpts, Course/Project AI policy enforcement, and author-only governance guards. No MCP server or MCP SDK is required or included.
 - Editable metadata, research focuses, classifications, and separate research-use history.
-- Private Courses (term, pasted syllabus Project AI policy, and required/recommended reading list), Series (recurring work without a syllabus), and Projects referenced by stable identity from research-use history.
-- Tamper-evident, append-only Project work records (on by default for Course projects, toggleable for any Project or Series), capturing explicit author actions in enabled projects (unit- or passage-scoped “Mark as read”, source selections, quotation/citation verifications, and notes—never inferred from passive page views), Manual AI entries, whole byte-identical Antigravity and Codex conversation imports linked across one or more projects, visible chained export redactions (global or export-scoped without altering originals), configurable retention dates with explicit confirmed deletion (never auto-deleted), hash-chain verification, and screen-reader-friendly HTML and Markdown timeline exports that present the author's own work first.
+- Private Courses (term, pasted syllabus Project AI policy, machine-readable AI policy restrictions, and required/recommended reading list), Series (recurring work without a syllabus), and Projects referenced by stable identity from research-use history.
+- Tamper-evident, append-only Project work records (on by default for Course projects, toggleable for any Project or Series), capturing explicit author actions in enabled projects (unit- or passage-scoped “Mark as read”, source selections, quotation/citation verifications, and notes—never inferred from passive page views), automatic attributed Agent CLI logging, Manual AI entries, whole byte-identical Antigravity and Codex conversation imports linked across one or more projects, visible chained export redactions (global or export-scoped without altering originals), configurable retention dates with explicit confirmed deletion (never auto-deleted), hash-chain verification, and screen-reader-friendly HTML and Markdown timeline exports that present the author's own work first.
 - Durable source selections and corrections that survive index rebuilds.
 - Local storage reporting and cache compaction without rebuilding indexes or making paid requests.
 
@@ -47,7 +47,7 @@ Optional OpenAI features add **semantic search** and **metadata review**. They h
 | I want to… | Start here |
 | --- | --- |
 | Install and try the app | [Quickstart](docs/quickstart.md) |
-| Use Codex with my library or Bookshare | [Codex and skills](docs/codex.md) |
+| Use Antigravity, Codex, or Claude Code with my library or Bookshare | [Agent CLI and skills](docs/codex.md) |
 | Add a local book or accessible export | [Acquisition and intake](docs/intake.md) |
 | Search, read, cite, and correct information | [Everyday use](docs/using-the-library.md) |
 | Set paths, keys, limits, or ports | [Configuration reference](docs/configuration.md) |
@@ -58,7 +58,7 @@ Optional OpenAI features add **semantic search** and **metadata review**. They h
 
 ## Project status
 
-This is a personal open-source project by Seth Wilson. Issues and contributions are welcome; response times and ongoing support are best effort. The supported preview is macOS, source installation, and Codex-assisted local workflows. Other operating systems, hosted access, and a direct ordinary-ChatGPT connection are outside this release.
+This is a personal open-source project by Seth Wilson. Issues and contributions are welcome; response times and ongoing support are best effort. The supported preview is macOS, source installation, and local Agent CLI workflows across Antigravity, Codex, and Claude Code. Other operating systems, hosted access, a local or remote MCP server, and a direct ordinary-ChatGPT connection are outside this release.
 
 Keyboard and screen-reader access matter here. Exact quotation selection in the UI currently depends on mouse highlighting; passage and whole-section citation routes are available separately. Read the [accessibility limitations](docs/limitations.md#accessibility) rather than assuming a comprehensive conformance claim.
 

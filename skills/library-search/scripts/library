@@ -1,8 +1,35 @@
 #!/bin/sh
 set -eu
-# Resolve directory symlinks physically so this also works from ~/.agents/skills.
-READING_ROOM_SKILL_DIR=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd)
-READING_ROOM_CHECKOUT=$(CDPATH= cd -P -- "$READING_ROOM_SKILL_DIR/../../.." && pwd)
+# Resolve file and directory symlinks physically so this works from ~/.agents/skills and other agent skill roots.
+SCRIPT_PATH=$0
+HOPS=0
+while [ -L "$SCRIPT_PATH" ]; do
+  HOPS=$((HOPS + 1))
+  if [ "$HOPS" -gt 40 ]; then
+    echo 'The Reading Room skill launcher encountered too many symlink levels.' >&2
+    exit 1
+  fi
+  if ! SCRIPT_DIR=$(CDPATH= cd -P -- "$(dirname -- "$SCRIPT_PATH")" 2>/dev/null && pwd); then
+    echo 'The Reading Room skill cannot locate its source checkout. Reinstall the complete skill bundle from the repository.' >&2
+    exit 1
+  fi
+  if ! LINK_TARGET=$(readlink -- "$SCRIPT_PATH" 2>/dev/null); then
+    echo 'The Reading Room skill cannot locate its source checkout. Reinstall the complete skill bundle from the repository.' >&2
+    exit 1
+  fi
+  case "$LINK_TARGET" in
+    /*) SCRIPT_PATH=$LINK_TARGET ;;
+    *) SCRIPT_PATH="$SCRIPT_DIR/$LINK_TARGET" ;;
+  esac
+done
+if ! READING_ROOM_SKILL_DIR=$(CDPATH= cd -P -- "$(dirname -- "$SCRIPT_PATH")" 2>/dev/null && pwd); then
+  echo 'The Reading Room skill cannot locate its source checkout. Reinstall the complete skill bundle from the repository.' >&2
+  exit 1
+fi
+if ! READING_ROOM_CHECKOUT=$(CDPATH= cd -P -- "$READING_ROOM_SKILL_DIR/../../.." 2>/dev/null && pwd); then
+  echo 'The Reading Room skill cannot locate its source checkout. Reinstall the complete skill bundle from the repository.' >&2
+  exit 1
+fi
 if [ ! -f "$READING_ROOM_CHECKOUT/pyproject.toml" ] || [ ! -x "$READING_ROOM_CHECKOUT/bin/library" ]; then
   echo 'The Reading Room skill cannot locate its source checkout. Reinstall the complete skill bundle from the repository.' >&2
   exit 1

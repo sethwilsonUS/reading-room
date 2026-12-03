@@ -95,7 +95,7 @@ If you only need immediate exact indexing, `./bin/library sync --exact` indexes 
 
 ## Next steps
 
-- [Install the Codex skills](codex.md) for agent-assisted research.
+- [Set up the Agent CLI and skills](codex.md) for Antigravity, Codex, or Claude Code.
 - [Enable optional AI features](ai-and-privacy.md) with your own API key and accepted spending limits.
 - [Configure login startup](operations.md#start-at-login) after manual startup works.
 - [Back up your library](operations.md#back-up-and-restore) before making substantial changes.

@@ -8,7 +8,7 @@ This is a source-installed macOS technical preview, maintained as a personal pro
 - Local EPUB, DOCX (including supported split Word exports), and text-layer PDF sources.
 - Exact-text retrieval and optional OpenAI `text-embedding-3-large` semantic retrieval.
 - Optional evidence-backed metadata review, with provisional corrections and manual verification.
-- Native macOS window (`library app` / Reading Room.app), browser UI, and CLI, plus a tested Codex-oriented skill workflow.
+- Native macOS window (`library app` / Reading Room.app), browser UI, and zero-dependency Agent CLI with bundled skills for Antigravity (Gemini), Codex, and Claude Code.
 - The window runs under the Python runtime, so its Dock icon and menu-bar name are Python's rather than the Reading Room's. A packaged, signed application is not part of this preview.
 
 Other operating systems are experimental. Native Windows is not supported: the current locking and launchers use Unix facilities. The older local embedding/pilot paths remain internal compatibility functionality, not a second supported setup route.
@@ -36,7 +36,7 @@ Saved selections and old passage links rely on identifiable source text. Changed
 ## Workflow and integration
 
 - The server is localhost-only, single-user software. There is no hosted deployment, remote sharing, authentication system, or multi-user access control.
-- Ordinary ChatGPT has no direct library connector in this release. Codex needs local file/command access; Bookshare acquisition additionally needs a supported signed-in browser workflow.
+- There is no local or remote MCP server, hosted deployment, or direct ordinary-ChatGPT connector in this release. Local agents (Antigravity, Codex, and Claude Code) use the zero-dependency Agent CLI with local file/command access; Bookshare acquisition additionally needs a supported signed-in browser workflow.
 - Bookshare workflows depend on the site's current UI and the user's account permissions. Manual download followed by local intake is the fallback.
 - Intake progress updates require explicit refresh; automatic polling is deferred.
 - The synthetic demo is read-only and disposable. It cannot be used to test paid review or editing.

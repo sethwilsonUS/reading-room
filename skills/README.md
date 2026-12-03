@@ -6,14 +6,34 @@ Browse the complete skills here, including their reference guides and helper scr
 | --- | --- |
 | [bookshare-find](bookshare-find/SKILL.md) | Finds and compares accessible Bookshare editions before downloading. |
 | [bookshare-download](bookshare-download/SKILL.md) | Guides authorized browser downloads, inspects the actual files, and prepares local intake. |
-| [library-search](library-search/SKILL.md) | Searches the library, reads source passages, checks attribution, and drafts citations. |
+| [library-search](library-search/SKILL.md) | Runs the zero-dependency Agent CLI to inspect active-project policy, search exact text, read bounded or permitted passages, check attribution, and draft citations. |
+
+## Agent CLI workflow (Antigravity, Codex, and Claude Code)
+
+All three skills operate over Reading Room's zero-dependency **Agent CLI** ([`library-search/scripts/library`](library-search/scripts/library)). There is **no local or remote MCP server** in this release; do not configure an MCP host or look for a `library mcp` command.
+
+Every project-backed agent session follows the same host-agnostic protocol:
+
+1. Start read-only with `library agent context --project PROJECT_ID --agent-name HOST_NAME --json` (for example `antigravity`, `codex`, or `claude-code`). This creates no work-record directory or entries and returns active project metadata, Course/Project AI policy restrictions, `local_only_excerpt_bounds`, work-record status, and `agent_defaults`.
+2. Pass `--project` / `LIBRARY_PROJECT` and `--agent-name` / `LIBRARY_AGENT_NAME` on every library command (`search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`, `cite-selection`, `create-selection`, `selection`, `usage record`, `usage list`). Exporting both environment variables also covers `books`, `browse`, `book`, and author-only governance guards.
+3. Rely on exact-by-default agent search (zero paid API calls unless explicitly opted into with `--semantic` or `--engine openai` when authorized and permitted).
+4. Honor `local_only` bounded excerpts (`bounded: true`, `bound_reason`) and `policy_refused` errors (exit `1`) without bypassing via raw book/index file reads or clearing `LIBRARY_AGENT_NAME`.
+5. Keep quotation verification and attribution strict: never invent printed pages, conflate volume editors with essay/poem authors, or treat possible connections as direct evidence.
+
+## Installing skill links
 
 `./bin/setup` creates project discovery links under `.agents/skills/`, pointing to these folders. Those generated links stay outside Git and source packages. Edit the files here; there is no second copy to keep in sync.
 
-For use from other projects, the optional installer creates user-level links:
+For use across projects (Antigravity, Codex, or another `.agents/skills`-aware host), install user-level links into `~/.agents/skills`:
 
 ```sh
 .venv/bin/python scripts/manage_skills.py install
 ```
 
-Both installers preserve customized skills and report conflicts. See [Codex setup](../docs/codex.md) for discovery, installation/removal, browser sign-in, and example prompts. The skills use the checkout's application environment and library configuration; copying one skill folder alone does not install the backend.
+For Claude Code or another explicit skills directory, pass `--destination`:
+
+```sh
+.venv/bin/python scripts/manage_skills.py install --destination "$HOME/.claude/skills"
+```
+
+Both installers preserve customized skills and report conflicts. See [Agent CLI and skills](../docs/codex.md) for host setup, discovery, installation/removal, browser sign-in, and example prompts. The skills use the checkout's application environment and library configuration; copying one skill folder alone does not install the backend.
