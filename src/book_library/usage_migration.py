@@ -171,18 +171,43 @@ def _fsync_dir(path: Path) -> None:
         os.close(dir_fd)
 
 
+def _lstat_optional(path: Path, *, label: str) -> os.stat_result | None:
+    """Return `os.lstat(path)`, or `None` if absent, mapping other OS errors to `ValueError`."""
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        detail = exc.strerror or str(exc)
+        raise ValueError(f'{label} cannot be accessed safely ({detail}).') from None
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f'non-standard JSON constant {token!r} is not allowed')
+
+
 def _mkdir_durable(path: Path, *, exist_ok: bool = True, stop_at: Path | None = None) -> None:
     """Create a directory (and any missing parents) and fsync newly created parent directories."""
     path = Path(path)
-    if path.is_symlink():
-        raise ValueError(f'Directory path {path.name!r} cannot be a symbolic link.')
     missing: list[Path] = []
     cur = path
     while True:
-        if cur.is_symlink():
-            raise ValueError(f'Directory path {cur.name!r} cannot be a symbolic link.')
-        if cur.exists():
-            if not cur.is_dir():
+        try:
+            cur_st = os.lstat(cur)
+        except FileNotFoundError:
+            cur_st = None
+        except NotADirectoryError:
+            if cur.parent == cur:
+                raise ValueError(f'Directory path {cur.name!r} must be a directory, not a file.') from None
+            cur = cur.parent
+            continue
+        except OSError as exc:
+            detail = exc.strerror or str(exc)
+            raise ValueError(f'Directory path {cur.name!r} cannot be accessed safely ({detail}).') from None
+        if cur_st is not None:
+            if stat.S_ISLNK(cur_st.st_mode):
+                raise ValueError(f'Directory path {cur.name!r} cannot be a symbolic link.')
+            if not stat.S_ISDIR(cur_st.st_mode):
                 raise ValueError(f'Directory path {cur.name!r} must be a directory, not a file.')
             break
         missing.append(cur)
@@ -195,7 +220,8 @@ def _mkdir_durable(path: Path, *, exist_ok: bool = True, stop_at: Path | None = 
             rel = path.relative_to(stop_path)
             if rel.parts:
                 _check_no_symlinks_under(stop_path, rel, f'Directory path {path.name!r}')
-                if path.exists() and not path.is_dir():
+                leaf_st = _lstat_optional(path, label=f'Directory path {path.name!r}')
+                if leaf_st is not None and not stat.S_ISDIR(leaf_st.st_mode):
                     raise ValueError(f'Directory path {path.name!r} must be a directory, not a file.')
     if not missing:
         if not exist_ok:
@@ -217,7 +243,8 @@ def _unlink_if_exists_durable(path: Path) -> None:
 
 def _atomic_bytes(path: Path, data: bytes) -> None:
     path = Path(path)
-    if path.is_symlink():
+    st = _lstat_optional(path, label=f'Target path {path.name!r}')
+    if st is not None and stat.S_ISLNK(st.st_mode):
         raise ValueError(f'Target path {path.name!r} cannot be a symbolic link.')
     _mkdir_durable(path.parent, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
@@ -236,7 +263,7 @@ def _atomic_bytes(path: Path, data: bytes) -> None:
 def _atomic_bytes_no_clobber(path: Path, data: bytes, *, label: str) -> None:
     """Atomically create `path` without overwriting any existing file or symlink."""
     path = Path(path)
-    if path.is_symlink() or path.exists():
+    if _lstat_optional(path, label=label) is not None:
         raise ValueError(f'{label} already exists ({path.name}). Choose a new filename instead of overwriting.')
     _mkdir_durable(path.parent, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
@@ -278,7 +305,7 @@ def _atomic_bytes_no_clobber(path: Path, data: bytes, *, label: str) -> None:
 
 
 def _atomic_json_fsync(path: Path, data: Any) -> None:
-    payload = (json.dumps(data, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    payload = (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8')
     _atomic_bytes(path, payload)
 
 
@@ -380,34 +407,48 @@ def _check_no_symlinks_under(anchor: Path, rel: Path, label: str) -> Path:
     parts = rel.parts
     for idx, part in enumerate(parts):
         current = current / part
-        if current.is_symlink():
+        st = _lstat_optional(current, label=label)
+        if st is None:
+            continue
+        if stat.S_ISLNK(st.st_mode):
             raise ValueError(f'{label} cannot traverse or reference a symbolic link.')
-        if idx < len(parts) - 1 and current.exists() and not current.is_dir():
+        if idx < len(parts) - 1 and not stat.S_ISDIR(st.st_mode):
             raise ValueError(f'{label} parent {part!r} must be a directory, not a file.')
     return current
 
 
 def _check_state_dir(lib) -> None:
-    if lib.state.is_symlink() or (lib.state.exists() and not lib.state.is_dir()):
+    state_st = _lstat_optional(lib.state, label='Private library directory (.library)')
+    if state_st is None:
+        return
+    if stat.S_ISLNK(state_st.st_mode) or not stat.S_ISDIR(state_st.st_mode):
         raise ValueError('Research-use migration requires an ordinary .library directory.')
     for filename in ('writer.lock', USAGE_FILENAME, PROJECTS_STORE_FILENAME):
         path = lib.state / filename
-        if path.is_symlink() or (path.exists() and not path.is_file()):
+        st = _lstat_optional(path, label=f'Private library file {filename!r}')
+        if st is not None and (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode)):
             raise ValueError(f'Private library file {filename!r} must be an ordinary regular file.')
     work_records_dir = lib.state / 'work-records'
-    if work_records_dir.is_symlink() or (work_records_dir.exists() and not work_records_dir.is_dir()):
+    wr_st = _lstat_optional(work_records_dir, label="Private directory 'work-records'")
+    if wr_st is not None and (stat.S_ISLNK(wr_st.st_mode) or not stat.S_ISDIR(wr_st.st_mode)):
         raise ValueError("Private directory 'work-records' must be an ordinary directory.")
     mig_dir = lib.state / MIGRATIONS_DIRNAME
-    if mig_dir.is_symlink() or (mig_dir.exists() and not mig_dir.is_dir()):
+    mig_st = _lstat_optional(mig_dir, label=f'Private directory {MIGRATIONS_DIRNAME!r}')
+    if mig_st is None:
+        return
+    if stat.S_ISLNK(mig_st.st_mode) or not stat.S_ISDIR(mig_st.st_mode):
         raise ValueError(f'Private directory {MIGRATIONS_DIRNAME!r} must be an ordinary directory.')
     backups_dir = mig_dir / BACKUPS_DIRNAME
-    if backups_dir.is_symlink() or (backups_dir.exists() and not backups_dir.is_dir()):
+    bak_st = _lstat_optional(backups_dir, label='Migration backups directory')
+    if bak_st is not None and (stat.S_ISLNK(bak_st.st_mode) or not stat.S_ISDIR(bak_st.st_mode)):
         raise ValueError('Migration backups directory must be an ordinary directory.')
     history_path = mig_dir / HISTORY_FILENAME
-    if history_path.is_symlink() or (history_path.exists() and not history_path.is_file()):
+    hist_st = _lstat_optional(history_path, label='Migration history log')
+    if hist_st is not None and (stat.S_ISLNK(hist_st.st_mode) or not stat.S_ISREG(hist_st.st_mode)):
         raise ValueError('Migration history log must be an ordinary regular file.')
     pending_rb_path = mig_dir / PENDING_ROLLBACK_FILENAME
-    if pending_rb_path.is_symlink() or (pending_rb_path.exists() and not pending_rb_path.is_file()):
+    rb_st = _lstat_optional(pending_rb_path, label='Pending migration rollback state')
+    if rb_st is not None and (stat.S_ISLNK(rb_st.st_mode) or not stat.S_ISREG(rb_st.st_mode)):
         raise ValueError('Pending migration rollback state must be an ordinary regular file.')
 
 
@@ -426,9 +467,11 @@ def _load_projects_store_strict(lib) -> dict[str, Any]:
     except UnicodeDecodeError:
         raise ValueError('The private projects store must be valid UTF-8 text.') from None
     try:
-        parsed = json.loads(text)
-    except ValueError as exc:
+        parsed = json.loads(text, parse_constant=_reject_json_constant)
+    except json.JSONDecodeError as exc:
         raise ValueError(f'The private projects store contains invalid JSON: {exc.msg}.') from None
+    except ValueError as exc:
+        raise ValueError(f'The private projects store contains invalid JSON: {exc}.') from None
     if not isinstance(parsed, dict):
         raise ValueError('The private projects store must be a JSON object.')
     _check_no_surrogates_recursive(parsed, 'Private projects store')
@@ -510,8 +553,9 @@ def _resolve_plan_path(lib, raw_plan: str | Path, *, for_write: bool = False, la
         raise ValueError(f'{label} must refer to a .json file.')
 
     target = _check_no_symlinks_under(lib.state, rel, label)
-    if target.exists():
-        if not target.is_file():
+    target_st = _lstat_optional(target, label=label)
+    if target_st is not None:
+        if not stat.S_ISREG(target_st.st_mode):
             raise ValueError(f'{label} must refer to a regular file.')
         if not target.resolve().is_relative_to(state_resolved):
             raise ValueError(f'{label} must stay inside the library private .library directory.')
@@ -523,8 +567,10 @@ def _resolve_plan_path(lib, raw_plan: str | Path, *, for_write: bool = False, la
 
 
 def _read_bounded_json_file(path: Path, *, max_bytes: int, label: str, reject_symlink: bool = True) -> tuple[bytes, Any]:
-    if reject_symlink and path.is_symlink():
-        raise ValueError(f'{label} cannot be a symbolic link.')
+    if reject_symlink:
+        st = _lstat_optional(path, label=label)
+        if st is not None and stat.S_ISLNK(st.st_mode):
+            raise ValueError(f'{label} cannot be a symbolic link.')
     raw_bytes = _read_regular_bytes_nofollow(path, max_bytes=max_bytes, label=label)
     assert raw_bytes is not None
     try:
@@ -532,9 +578,11 @@ def _read_bounded_json_file(path: Path, *, max_bytes: int, label: str, reject_sy
     except UnicodeDecodeError:
         raise ValueError(f'{label} must be valid UTF-8 text.') from None
     try:
-        parsed = json.loads(text)
-    except ValueError as exc:
+        parsed = json.loads(text, parse_constant=_reject_json_constant)
+    except json.JSONDecodeError as exc:
         raise ValueError(f'{label} contains invalid JSON: {exc.msg}.') from None
+    except ValueError as exc:
+        raise ValueError(f'{label} contains invalid JSON: {exc}.') from None
     _check_no_surrogates_recursive(parsed, label)
     return raw_bytes, parsed
 
@@ -544,7 +592,8 @@ def _load_rules_file(path: Path) -> dict[str, Any]:
     _check_utf8_text(raw_path_text, 'Rules file path')
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path_text):
         raise ValueError('Rules file path cannot contain control characters.')
-    if path.is_symlink():
+    st = _lstat_optional(path, label='Rules file')
+    if st is not None and stat.S_ISLNK(st.st_mode):
         raise ValueError('Rules file cannot be a symbolic link.')
     _, parsed = _read_bounded_json_file(path, max_bytes=MAX_RULES_BYTES, label='Migration rules file')
     if parsed is None:
@@ -642,10 +691,14 @@ def _read_usage_events_strict(lib) -> tuple[list[dict[str, Any]], bytes | None]:
         if not line.strip():
             continue
         try:
-            obj = json.loads(line)
-        except ValueError as exc:
+            obj = json.loads(line, parse_constant=_reject_json_constant)
+        except json.JSONDecodeError as exc:
             raise ValueError(
                 f'usage.jsonl line {lineno} contains invalid JSON ({exc.msg}); repair before migrating.'
+            ) from None
+        except ValueError as exc:
+            raise ValueError(
+                f'usage.jsonl line {lineno} contains invalid JSON ({exc}); repair before migrating.'
             ) from None
         if not isinstance(obj, dict):
             raise ValueError(f'usage.jsonl line {lineno} must be a JSON object.')
@@ -712,7 +765,7 @@ def _target_events_fingerprint(events: list[dict[str, Any]], *, include_unassign
                 mig_plan_sha,
                 mig_reason,
             ])
-    payload = json.dumps(rows, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    payload = json.dumps(rows, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
     return _sha256_bytes(payload)
 
 
@@ -1838,9 +1891,11 @@ def _parse_history_bytes(raw_bytes: bytes) -> list[dict[str, Any]]:
         if not line.strip():
             continue
         try:
-            item = json.loads(line)
-        except ValueError as exc:
+            item = json.loads(line, parse_constant=_reject_json_constant)
+        except json.JSONDecodeError as exc:
             raise ValueError(f'Migration history line {lineno} contains invalid JSON ({exc.msg}).') from None
+        except ValueError as exc:
+            raise ValueError(f'Migration history line {lineno} contains invalid JSON ({exc}).') from None
         records.append(_validate_history_entry(item, label=f'Migration history line {lineno}'))
     return records
 
@@ -1868,7 +1923,7 @@ def _append_history_atomic(lib, record: dict[str, Any], *, dedup: bool = False) 
         prefix = existing_bytes if (not existing_bytes or existing_bytes.endswith(b'\n')) else existing_bytes + b'\n'
     else:
         prefix = b''
-    line_bytes = (json.dumps(record, ensure_ascii=False) + '\n').encode('utf-8')
+    line_bytes = (json.dumps(record, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
     _atomic_bytes(history_path, prefix + line_bytes)
 
 
@@ -2107,7 +2162,8 @@ def _recover_pending_migrations_locked(lib, *, allow_diverged_backup_id: str | N
         if child.is_symlink() or not child.is_dir(follow_symlinks=False):
             continue
         manifest_path = Path(child.path) / 'manifest.json'
-        if manifest_path.is_symlink() or not manifest_path.is_file():
+        manifest_st = _lstat_optional(manifest_path, label=f'Backup manifest {child.name}')
+        if manifest_st is None or stat.S_ISLNK(manifest_st.st_mode) or not stat.S_ISREG(manifest_st.st_mode):
             continue
         try:
             _, raw_manifest = _read_bounded_json_file(
@@ -2675,10 +2731,11 @@ def usage_migration_status(lib) -> dict[str, Any]:
                 if child.is_symlink() or not child.is_dir(follow_symlinks=False):
                     continue
                 manifest_path = Path(child.path) / 'manifest.json'
-                if manifest_path.is_symlink() or not manifest_path.is_file():
-                    backups.append({'backup_id': child.name, 'valid': False})
-                    continue
                 try:
+                    manifest_st = os.lstat(manifest_path)
+                    if stat.S_ISLNK(manifest_st.st_mode) or not stat.S_ISREG(manifest_st.st_mode):
+                        backups.append({'backup_id': child.name, 'valid': False})
+                        continue
                     _, raw_manifest = _read_bounded_json_file(
                         manifest_path,
                         max_bytes=MAX_PLAN_BYTES,
@@ -2780,12 +2837,13 @@ def propose_usage_migration(
         else plan_path.stem + '-review.md'
     )
     md_path = plan_path.with_name(md_name)
-    if md_path.is_symlink() or (md_path.exists() and not md_path.is_file()):
+    md_st = _lstat_optional(md_path, label='Review Markdown path')
+    if md_st is not None and (stat.S_ISLNK(md_st.st_mode) or not stat.S_ISREG(md_st.st_mode)):
         raise ValueError('Review Markdown path must be an ordinary regular file (not a directory or symbolic link).')
-    if plan_path.is_symlink() or plan_path.exists():
+    if _lstat_optional(plan_path, label='Migration plan destination') is not None:
         raise ValueError(f'Migration plan destination already exists ({rel_plan}). Choose a new filename.')
     rel_md = md_path.relative_to(lib.state).as_posix()
-    if md_path.is_symlink() or md_path.exists():
+    if md_st is not None:
         raise ValueError(f'Review Markdown destination already exists ({rel_md}). Choose a new filename.')
 
     plan: dict[str, Any] = {
@@ -2817,7 +2875,7 @@ def propose_usage_migration(
     # Validate our own generated proposal strictly before saving so we never emit an invalid plan.
     _validate_plan_document(plan, store=store, events=events)
 
-    plan_bytes = (json.dumps(plan, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    plan_bytes = (json.dumps(plan, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8')
     md_bytes = _render_review_markdown(plan, rel_plan).encode('utf-8')
 
     _atomic_bytes_no_clobber(plan_path, plan_bytes, label='Migration plan destination')
@@ -3162,13 +3220,13 @@ def apply_usage_migration(
             new_store['schema_version'] = PROJECTS_SCHEMA_VERSION
             new_store['updated_at'] = stamp
             projects_after_bytes: bytes | None = (
-                json.dumps(new_store, ensure_ascii=False, indent=2) + '\n'
+                json.dumps(new_store, ensure_ascii=False, indent=2, allow_nan=False) + '\n'
             ).encode('utf-8')
             projects_after_info = _bytes_digest_info(projects_after_bytes)
         else:
             projects_after_bytes = None
             projects_after_info = files_before[PROJECTS_STORE_FILENAME]
-        usage_payload = ''.join(json.dumps(ev, ensure_ascii=False) + '\n' for ev in new_events).encode('utf-8')
+        usage_payload = ''.join(json.dumps(ev, ensure_ascii=False, allow_nan=False) + '\n' for ev in new_events).encode('utf-8')
         files_after = {
             USAGE_FILENAME: _bytes_digest_info(usage_payload),
             PROJECTS_STORE_FILENAME: projects_after_info,

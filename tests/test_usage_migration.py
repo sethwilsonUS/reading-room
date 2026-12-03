@@ -2328,3 +2328,135 @@ def test_failed_revert_error_recovery_prior_active_stack_and_snapshot_counts(tmp
         store_t,
         events_t,
     ) is None
+
+
+def test_non_finite_json_constants_and_unreadable_state_dirs_fail_closed(tmp_path):
+    from book_library import usage_migration as um
+
+    # 1. Non-standard JSON constants (NaN / Infinity) are rejected across all JSON inputs and writers.
+    lib = Library(tmp_path / 'nan_checks')
+    _seed_events(lib, [
+        {'id': 'n1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
+    ])
+    prop = lib.propose_usage_migration(out='valid-plan.json')
+    applied = lib.apply_usage_migration(prop['plan_path'], confirm=True)
+    bak_id = applied['backup_id']
+    usage_path = lib.state / USAGE_FILENAME
+    projects_path = lib.state / PROJECTS_STORE_FILENAME
+    history_path = lib.state / MIGRATIONS_DIRNAME / HISTORY_FILENAME
+    manifest_path = lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME / bak_id / 'manifest.json'
+
+    saved_usage = usage_path.read_bytes()
+    saved_projects = projects_path.read_bytes()
+    saved_history = history_path.read_bytes()
+    saved_manifest = manifest_path.read_bytes()
+
+    # 1a. usage.jsonl containing NaN / Infinity fails closed (never rewrites invalid JSON).
+    for token in ('NaN', 'Infinity', '-Infinity'):
+        usage_path.write_text(
+            f'{{"id":"n_bad","kind":"used","project":"harbor-journal:2026-03-14","score":{token},"evidence":"E"}}\n',
+            encoding='utf-8',
+        )
+        with pytest.raises(ValueError, match='non-standard JSON constant'):
+            lib.usage_migration_status()
+        with pytest.raises(ValueError, match='non-standard JSON constant'):
+            lib.propose_usage_migration()
+        with pytest.raises(ValueError, match='non-standard JSON constant'):
+            lib.apply_usage_migration(prop['plan_path'], confirm=True)
+    usage_path.write_bytes(saved_usage)
+
+    # 1b. projects.json containing NaN fails closed.
+    projects_path.write_text('{"schema_version": 1, "courses": {}, "series": {}, "projects": {}, "bad": NaN}\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='non-standard JSON constant'):
+        lib.usage_migration_status()
+    with pytest.raises(ValueError, match='non-standard JSON constant'):
+        lib.propose_usage_migration()
+    projects_path.write_bytes(saved_projects)
+
+    # 1c. Plan file and rules file containing NaN / Infinity fail closed.
+    bad_plan = lib.state / MIGRATIONS_DIRNAME / 'nan-plan.json'
+    bad_plan.write_text('{"schema_version": 1, "bad": Infinity}\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='non-standard JSON constant'):
+        lib.validate_usage_migration(bad_plan)
+    with pytest.raises(ValueError, match='non-standard JSON constant'):
+        lib.apply_usage_migration(bad_plan, confirm=True)
+
+    bad_rules = tmp_path / 'nan-rules.json'
+    bad_rules.write_text('{"series_aliases": {}, "extra": NaN}\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='non-standard JSON constant'):
+        lib.propose_usage_migration(rules_path=bad_rules)
+
+    # 1d. history.jsonl containing NaN fails closed.
+    history_path.write_text(saved_history.decode('utf-8').replace('"confirmed": true', '"confirmed": NaN'), encoding='utf-8')
+    with pytest.raises(ValueError, match='non-standard JSON constant'):
+        lib.usage_migration_status()
+    with pytest.raises(ValueError, match='non-standard JSON constant'):
+        lib.validate_usage_migration(prop['plan_path'])
+    with pytest.raises(ValueError, match='non-standard JSON constant'):
+        lib.rollback_usage_migration()
+    history_path.write_bytes(saved_history)
+
+    # 1e. Backup manifest containing NaN degrades to valid=False in status and fails rollback cleanly.
+    manifest_path.write_text(saved_manifest.decode('utf-8').replace('"schema_version": 1', '"schema_version": NaN'), encoding='utf-8')
+    by_bak = {b['backup_id']: b for b in lib.usage_migration_status()['backups']}
+    assert by_bak[bak_id] == {'backup_id': bak_id, 'valid': False}
+    with pytest.raises(ValueError, match='non-standard JSON constant'):
+        lib.rollback_usage_migration(bak_id)
+    manifest_path.write_bytes(saved_manifest)
+
+    # 1f. Serialization refuses non-finite floats via allow_nan=False.
+    with pytest.raises(ValueError):
+        um._atomic_json_fsync(tmp_path / 'out-nan.json', {'bad': float('nan')})
+    with pytest.raises(ValueError):
+        um._atomic_json_fsync(tmp_path / 'out-inf.json', {'bad': float('inf')})
+    assert not (tmp_path / 'out-nan.json').exists()
+    assert not (tmp_path / 'out-inf.json').exists()
+
+    # 2. Unreadable 0o000 directories map OSError to clean ValueError (never raw PermissionError).
+    if hasattr(os, 'geteuid') and os.geteuid() != 0:
+        # 2a. Unreadable .library directory in _check_state_dir and all public entry points.
+        os.chmod(lib.state, 0o000)
+        try:
+            with pytest.raises(ValueError, match='cannot be accessed safely'):
+                um._check_state_dir(lib)
+            with pytest.raises(ValueError, match='cannot be accessed safely'):
+                lib.usage_migration_status()
+            with pytest.raises(ValueError, match='cannot be accessed safely'):
+                lib.propose_usage_migration()
+            with pytest.raises(ValueError, match='cannot be accessed safely'):
+                lib.validate_usage_migration(prop['plan_relative_path'])
+            with pytest.raises(ValueError, match='cannot be accessed safely'):
+                lib.apply_usage_migration(prop['plan_relative_path'], confirm=True)
+            with pytest.raises(ValueError, match='cannot be accessed safely'):
+                lib.rollback_usage_migration()
+        finally:
+            os.chmod(lib.state, 0o755)
+
+        # 2b. Unreadable subdirectory inside usage-migrations in _check_no_symlinks_under.
+        locked_sub = lib.state / MIGRATIONS_DIRNAME / 'locked_sub'
+        locked_sub.mkdir(parents=True, exist_ok=True)
+        (locked_sub / 'hidden-plan.json').write_text('{}\n', encoding='utf-8')
+        os.chmod(locked_sub, 0o000)
+        try:
+            with pytest.raises(ValueError, match='cannot be accessed safely'):
+                um._check_no_symlinks_under(
+                    lib.state,
+                    Path(MIGRATIONS_DIRNAME) / 'locked_sub' / 'hidden-plan.json',
+                    'Migration plan',
+                )
+            with pytest.raises(ValueError, match='cannot be accessed safely'):
+                lib.validate_usage_migration('usage-migrations/locked_sub/hidden-plan.json')
+            with pytest.raises(ValueError, match='cannot be accessed safely'):
+                lib.propose_usage_migration(out='usage-migrations/locked_sub/new-plan.json')
+        finally:
+            os.chmod(locked_sub, 0o755)
+
+        # 2c. Unreadable individual backup directory degrades to valid=False in status without raising PermissionError.
+        bak_dir = lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME / bak_id
+        os.chmod(bak_dir, 0o000)
+        try:
+            status_locked_bak = lib.usage_migration_status()
+            by_bak_locked = {b['backup_id']: b for b in status_locked_bak['backups']}
+            assert by_bak_locked[bak_id] == {'backup_id': bak_id, 'valid': False}
+        finally:
+            os.chmod(bak_dir, 0o755)
