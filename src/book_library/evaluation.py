@@ -2602,7 +2602,7 @@ def _make_local_dense_runner(candidate_id: str) -> Callable[[Any, str, int, dict
         spec = le.get_candidate(candidate_id)
         started = time.perf_counter()
         raw = le.search_local_candidate(lib, query, candidate_id=spec.id, limit=max(top_k, 10))
-        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        elapsed_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
         section_map = _passage_metadata(lib, [item['passage_id'] for item in raw[:top_k]])
         hits: list[RetrievalHit] = []
         for item in raw[:top_k]:
@@ -2653,6 +2653,7 @@ def _make_local_hybrid_runner(candidate_id: str, *, rerank: bool) -> Callable[[A
             'local_candidate': spec.id,
             'hybrid': True,
             'rerank': rerank,
+            '_require_semantic': True,
         }
         if options.get('rrf_k') is not None:
             search_kwargs['rrf_k'] = options['rrf_k']
@@ -2665,7 +2666,7 @@ def _make_local_hybrid_runner(candidate_id: str, *, rerank: bool) -> Callable[[A
                 search_kwargs['rerank_top_n'] = options['rerank_top_n']
         started = time.perf_counter()
         result = lib.search(query, **search_kwargs)
-        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        elapsed_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
         warnings = [str(w) for w in result.get('warnings', [])]
         for warning in warnings:
             lower = warning.lower()
@@ -2774,7 +2775,7 @@ def _collect_engine_index_metrics(lib, spec: EngineSpec) -> dict[str, Any] | Non
         cid = name.split(':', 1)[1]
         try:
             st = le.local_candidate_status(lib, cid, include_disk_estimate=False, check_download=False)
-        except ValueError:
+        except (OSError, ValueError):
             return None
         metrics = st.get('metrics') if isinstance(st.get('metrics'), dict) else {}
         return {
@@ -2819,7 +2820,7 @@ def _collect_engine_index_metrics(lib, spec: EngineSpec) -> dict[str, Any] | Non
             return None
         try:
             current = le._read_json_strict_dict(sem_root / 'current.json')
-        except ValueError:
+        except (OSError, ValueError):
             return None
         if not current:
             return None
@@ -2833,8 +2834,18 @@ def _collect_engine_index_metrics(lib, spec: EngineSpec) -> dict[str, Any] | Non
                     wb = entry.get('windows_bytes')
                     if type(ib) is int and ib > 0:
                         index_bytes += ib
+                    elif isinstance(entry.get('index_file'), str) and entry['index_file']:
+                        try:
+                            index_bytes += le._plain_file_size(le._safe_rel_path(sem_root, entry['index_file']))
+                        except ValueError:
+                            pass
                     if type(wb) is int and wb > 0:
                         index_bytes += wb
+                    elif isinstance(entry.get('windows_file'), str) and entry['windows_file']:
+                        try:
+                            index_bytes += le._plain_file_size(le._safe_rel_path(sem_root, entry['windows_file']))
+                        except ValueError:
+                            pass
         else:
             for key in ('index_file', 'windows_file'):
                 rel = current.get(key)
@@ -2865,16 +2876,20 @@ def _collect_engine_index_metrics(lib, spec: EngineSpec) -> dict[str, Any] | Non
         }
 
     if name == 'exact':
-        from . import local_embeddings as le
+        from . import disk_guard, exact_index
 
-        active = lib._active() if hasattr(lib, '_active') else {}
-        db_name = active.get('database')
-        size_bytes = 0
-        if isinstance(db_name, str) and db_name and '/' not in db_name and '\\' not in db_name and db_name not in ('.', '..'):
-            size_bytes = le._plain_file_size(Path(lib.state) / 'generations' / db_name)
+        try:
+            size_bytes, active = disk_guard._current_exact_generation_bytes(lib)
+        except (OSError, ValueError):
+            active = lib._active() if hasattr(lib, '_active') else {}
+            size_bytes = 0
+        if not isinstance(active, dict):
+            active = {}
+        storage_layout = exact_index.GENERATION_FORMAT if exact_index.is_sharded_active(active) else 'monolithic'
         return {
             'engine_kind': 'exact',
             'local_only': True,
+            'storage_layout': storage_layout,
             'index_size_bytes': size_bytes,
             'exact_generation': active.get('generation'),
         }
@@ -3785,6 +3800,9 @@ def compare_plan_configurations(
         for cid in local_candidates:
             if not isinstance(cid, str) or not cid.strip():
                 raise ValueError('Each local candidate ID must be a non-empty string.')
+            _ensure_utf8_text(cid, 'local candidate ID')
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in cid):
+                raise ValueError('Local candidate ID cannot contain control characters.')
             cleaned_cids.append(cid.strip())
         resolved = [le.get_candidate(cid).id for cid in dict.fromkeys(cleaned_cids)]
         if not resolved:

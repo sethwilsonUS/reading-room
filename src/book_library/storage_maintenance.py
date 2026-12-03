@@ -143,8 +143,9 @@ def storage(lib, *, compact=False):
         # Compact local candidates outside writer(lib.state) to preserve the global
         # lock hierarchy (cand_root -> lib.state) and prevent lock inversion.
         local_candidates_result = _local_candidates_plan(lib, apply=local_candidates_present)
-        if not local_candidates_present and local_candidates_dir.exists():
-            local_candidates_result['retention']['deferred'] = 'Local candidate storage was initialized concurrently; retry compaction.'
+        if not local_candidates_present and local_candidates_dir.exists() and not local_candidates_dir.is_symlink():
+            if 'deferred' not in local_candidates_result['retention']:
+                local_candidates_result['retention']['deferred'] = 'Local candidate storage was initialized concurrently; retry compaction.'
     else:
         exact_result = _exact_plan(lib)
         try:

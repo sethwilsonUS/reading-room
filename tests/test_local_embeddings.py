@@ -1,4 +1,4 @@
-"""Synthetic tests for Ticket 25: modern local embedding candidates, per-work shards, disk guard, and 3-config harness.
+"""Synthetic tests for modern local embedding candidates, per-work shards, disk guard, and 3-config harness.
 
 All tests use invented sources in tmp_path, fake OpenAI providers, and deterministic
 fake local encoders. Zero real library files, zero network calls, zero model weight
@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import errno
 import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import socket
-import sqlite3
+import stat
 import sys
 from types import ModuleType
 import urllib.request
@@ -30,6 +32,7 @@ from book_library import semantic as provider
 from book_library import semantic_library as sem
 from book_library import storage_maintenance
 from book_library.cli import main as cli_main, parser, run as cli_run
+from book_library.storage import open_sqlite
 from test_hybrid_rerank import _synthetic_benchmark_library
 from test_service import docx, seed
 
@@ -443,7 +446,7 @@ def test_per_work_incremental_shards_work_subset_and_storage_compaction(tmp_path
     hits = le.search_local_candidate(lib, 'starlight observatory', candidate_id='qwen3-embedding-0.6b', encoder=enc, limit=3)
     assert hits and 'Observatory' in lib.read(hits[0]['passage_id'])['passage']['heading']
 
-    # Work-ID subset indexing (foundation for Ticket 27 local-only sources) covers only requested works.
+    # Work-ID subset indexing (supporting restricted local-only subsets) covers only requested works.
     work_ids = sorted(lib._catalog()['works'])
     subset_enc = FakeLocalEncoder(le.get_candidate('arctic-embed-l-v2'))
     subset_built = le.build_local_candidate_index(lib, 'arctic-embed-l-v2', encoder=subset_enc, work_ids=[work_ids[0]])
@@ -489,12 +492,11 @@ def test_disk_guard_refuses_before_writing_and_corrupt_symlink_guards(tmp_path, 
     assert not (lib.state / 'semantic').exists()
     assert enc.passage_calls == []
 
-    # CLI returns exit code 1 with structured Ticket-03-compatible JSON error payload!
+    # CLI returns exit code 1 with structured insufficient_disk_space JSON error payload!
     monkeypatch.setattr(le, 'free_space_bytes', lambda *_a, **_kw: tight_free)
     monkeypatch.setattr(sys, 'argv', ['library', '--root', str(lib.root), 'local-embed', 'build', 'qwen3-embedding-0.6b', '--json'])
     with le.use_local_encoder('qwen3-embedding-0.6b', enc):
         # Capture stderr to verify exact JSON contract.
-        import io
         buf = io.StringIO()
         monkeypatch.setattr(sys, 'stderr', buf)
         rc = cli_main()
@@ -1115,7 +1117,7 @@ def test_nan_inf_zero_norm_vectors_rejected_before_writes(tmp_path, monkeypatch)
         assert not shards_dir.exists() or list(shards_dir.iterdir()) == []
         cache_db = cand_root / 'cache' / 'content.sqlite3'
         if cache_db.exists():
-            with sqlite3.connect(cache_db) as db:
+            with open_sqlite(cache_db) as db:
                 assert db.execute('SELECT COUNT(*) FROM vectors').fetchone()[0] == 0
 
     # Build cleanly with a valid encoder, then verify bad query vectors never write to queries/!
@@ -1153,7 +1155,7 @@ def test_shard_integrity_checksum_corrupt_sqlite_swapped_usearch_and_mtime_toler
 
     # Verify index_sha256 is recorded in both manifest and SQLite shard metadata.
     assert len(entry_a['index_sha256']) == 64
-    with sqlite3.connect(cand_root / entry_a['windows_file']) as wdb:
+    with open_sqlite(cand_root / entry_a['windows_file']) as wdb:
         meta = dict(wdb.execute('SELECT key, value FROM metadata').fetchall())
         assert meta['index_sha256'] == entry_a['index_sha256']
 
@@ -1505,4 +1507,235 @@ def test_multi_work_manifest_disk_estimate_partial_eval_report_and_surrogates(tm
     assert 'Local + fusion + rerank (local_hybrid_rerank:qwen3-embedding-0.6b) (failed: local_hybrid_rerank:arctic-embed-l-v2)' in text_out
 
 
+def test_fsync_dir_errnos_private_file_modes_and_fifo_rejection(tmp_path, monkeypatch):
+    _install_socket_guard(monkeypatch)
+    target_dir = tmp_path / 'fsync-dir'
+    target_dir.mkdir()
 
+    # 1. _fsync_dir ignores unsupported-fsync errnos (including ENOTSUP & EOPNOTSUPP separately on macOS)
+    #    while NEVER swallowing EIO, ENOSPC, ELOOP, or ENOTDIR!
+    for ignorable_name in ('EINVAL', 'EBADF', 'EROFS', 'EOPNOTSUPP', 'ENOTSUP'):
+        err_no = getattr(errno, ignorable_name, None)
+        if err_no is None:
+            continue
+        monkeypatch.setattr(os, 'fsync', lambda _fd, code=err_no: (_ for _ in ()).throw(OSError(code, ignorable_name)))
+        le._fsync_dir(target_dir)
+
+    for fatal_code in (errno.EIO, errno.ENOSPC):
+        monkeypatch.setattr(os, 'fsync', lambda _fd, code=fatal_code: (_ for _ in ()).throw(OSError(code, 'fatal')))
+        with pytest.raises(OSError) as exc_info:
+            le._fsync_dir(target_dir)
+        assert exc_info.value.errno == fatal_code
+    monkeypatch.undo()
+    _install_socket_guard(monkeypatch)
+
+    symlink_dir = tmp_path / 'dir-link'
+    symlink_dir.symlink_to(target_dir, target_is_directory=True)
+    with pytest.raises(ValueError, match='ordinary directory'):
+        le._fsync_dir(symlink_dir)
+
+    plain_file = tmp_path / 'not-a-dir.txt'
+    plain_file.write_text('hello', encoding='utf-8')
+    with pytest.raises(ValueError, match='ordinary directory'):
+        le._fsync_dir(plain_file)
+
+    # 2. Every newly created private file under local-candidates/<id> has strict 0o600 permissions!
+    root = tmp_path / 'mode-books'
+    b1 = docx(root / 'B1' / 'B1.docx', [('Heading1', 'River'), 'Copper birds beside the quiet river.'])
+    lib = seed(root, [{'title': 'Mode Book', 'author': 'A. Example', 'paths': [b1]}])
+    spec = le.get_candidate('qwen3-embedding-0.6b')
+    enc = FakeLocalEncoder(spec)
+    le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc)
+    assert le.search_local_candidate(lib, 'copper birds', candidate_id='qwen3-embedding-0.6b', encoder=enc)
+
+    cand_root = lib.state / 'semantic' / 'local-candidates' / 'qwen3-embedding-0.6b'
+    checked_files: list[str] = []
+    for item in sorted(cand_root.rglob('*')):
+        if item.is_file() and not item.is_symlink():
+            mode = stat.S_IMODE(item.lstat().st_mode)
+            assert mode == 0o600, f'Expected 0o600 on {item.relative_to(cand_root)}, got {oct(mode)}'
+            checked_files.append(item.name)
+    assert 'writer.lock' in checked_files
+    assert 'readers.lock' in checked_files
+    assert 'content.sqlite3' in checked_files
+    assert 'current.json' in checked_files
+    assert 'generation.json' in checked_files
+    assert any(name.endswith('.usearch') for name in checked_files)
+    assert any(name.endswith('.windows.sqlite3') for name in checked_files)
+    assert any(name.endswith('.npy') for name in checked_files)
+
+    # 3. FIFO at current.json or writer.lock is rejected immediately via O_NOFOLLOW|O_NONBLOCK + S_ISREG (no hang!).
+    fifo_path = tmp_path / 'pipe-node'
+    os.mkfifo(fifo_path)
+    with pytest.raises(ValueError, match='ordinary regular file'):
+        le._read_json_strict_dict(fifo_path)
+    with pytest.raises(ValueError, match='ordinary regular file'):
+        le._open_regular_nofollow(fifo_path, os.O_WRONLY)
+
+
+def test_control_chars_malformed_journals_usearch_keys_and_fsync_before_journal_delete(tmp_path, monkeypatch):
+    _install_socket_guard(monkeypatch)
+    root = tmp_path / 'hardened-books'
+    b1 = docx(root / 'B1' / 'B1.docx', [('Heading1', 'River'), 'Copper birds gather beside the river.'])
+    lib = seed(root, [{'title': 'Hardened Book', 'author': 'A. Example', 'paths': [b1]}])
+    spec = le.get_candidate('qwen3-embedding-0.6b')
+    enc = FakeLocalEncoder(spec)
+    built = le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc)
+    cand_root = lib.state / 'semantic' / 'local-candidates' / 'qwen3-embedding-0.6b'
+    wid = sorted(built['works'])[0]
+
+    # 1. Control characters (< 32 and DEL 127) rejected across IDs, specs, encoders, queries, work_ids, device, and eval.
+    for bad_id in ('qwen3\x00bad', 'qwen3\x7fbad', 'qwen3\nbad', 'a..b'):
+        with pytest.raises(ValueError):
+            le.get_candidate(bad_id)
+    for bad_model in ('Qwen/Bad\x07Model', 'Qwen/Bad\x7fModel', '\nQwen/GoodModel'):
+        with pytest.raises(ValueError):
+            le._validate_model_id(bad_model)
+    with pytest.raises(ValueError, match='control characters'):
+        le._validate_spec(le.LocalCandidateSpec(**{**spec.__dict__, 'license': 'Apache\x7f2.0'}))
+    with pytest.raises(ValueError, match='control characters'):
+        le.search_local_candidate(lib, 'copper\x00birds', candidate_id='qwen3-embedding-0.6b', encoder=enc)
+    with pytest.raises(ValueError, match='control characters'):
+        le.search_local_candidate(lib, 'copper\x7fbirds', candidate_id='qwen3-embedding-0.6b', encoder=enc)
+    with pytest.raises(ValueError, match='control characters'):
+        le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc, work_ids=[f'{wid}\x07'])
+    with pytest.raises(ValueError, match='control characters'):
+        le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc, device='cpu\x7f')
+    with pytest.raises(ValueError, match='control characters'):
+        ev.compare_plan_configurations(lib, local_candidates=['qwen3-embedding-0.6b\n'], save=False)
+
+    bad_dev_enc = FakeLocalEncoder(spec)
+    bad_dev_enc.device = 'cpu\x00bad'
+    with pytest.raises(ValueError, match='control characters'):
+        le._validate_encoder_for_spec(bad_dev_enc, spec)
+
+    # 2. Malformed journal inside operations/ fails closed in BOTH estimate and build (including force=True)!
+    ops_dir = cand_root / 'operations'
+    ops_dir.mkdir(exist_ok=True)
+    bad_journal = ops_dir / 'corrupt-journal.json'
+    bad_journal.write_text('{not json', encoding='utf-8')
+    with pytest.raises(ValueError, match='invalid or unreadable journals'):
+        le.estimate_local_candidate_disk(lib, 'qwen3-embedding-0.6b')
+    with pytest.raises(ValueError, match='invalid or unreadable journals'):
+        le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc, force=True)
+    bad_journal.unlink()
+
+    # 3. Tampered USearch index with shifted keys (key 99 instead of 0) and matching SHA-256 fails _verify_shard_integrity!
+    from usearch.index import Index
+
+    entry = dict(built['works'][wid])
+    idx_path = cand_root / entry['index_file']
+    win_path = cand_root / entry['windows_file']
+    orig_idx_bytes = idx_path.read_bytes()
+    shifted = Index(ndim=spec.dimensions, metric='cos', dtype='f32')
+    shifted.add(np.array([99], dtype=np.uint64), np.ones((1, spec.dimensions), dtype=np.float32) / np.sqrt(spec.dimensions))
+    shifted.save(str(idx_path))
+    shifted.reset()
+    shifted_sha = le._sha256_file(idx_path)
+    shifted_entry = {**entry, 'index_bytes': idx_path.stat().st_size, 'index_sha256': shifted_sha}
+    with open_sqlite(win_path) as wdb:
+        orig_meta_sha = wdb.execute("SELECT value FROM metadata WHERE key='index_sha256'").fetchone()[0]
+        wdb.execute("UPDATE metadata SET value=? WHERE key='index_sha256'", (shifted_sha,))
+        wdb.commit()
+    ok_keys, key_err = le._verify_shard_integrity(cand_root, shifted_entry, work_id=wid, spec=spec, config_hash=built['config_hash'])
+    assert ok_keys is False and 'ordinal range' in (key_err or '')
+    # Restore intact shard bytes and SQLite metadata.
+    idx_path.write_bytes(orig_idx_bytes)
+    with open_sqlite(win_path) as wdb:
+        wdb.execute("UPDATE metadata SET value=? WHERE key='index_sha256'", (orig_meta_sha,))
+        wdb.commit()
+    # Non-canonical shard path in manifest is also rejected!
+    noncanon = {**entry, 'index_file': 'shards/other.usearch'}
+    ok_canon, canon_err = le._verify_shard_integrity(cand_root, noncanon, work_id=wid, spec=spec, config_hash=built['config_hash'])
+    assert ok_canon is False and 'disagree with shard_id' in (canon_err or '')
+
+    # 4. Compaction calls _fsync_dir on gens_dir and shards_dir BEFORE removing deletion journals,
+    #    and skips traversal-like directory names (a..b) under local-candidates/.
+    le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc, force=True)
+    le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc, force=True)
+    traversal_dir = lib.state / 'semantic' / 'local-candidates' / 'a..b'
+    traversal_dir.mkdir(exist_ok=True)
+    events: list[tuple[str, str]] = []
+    real_fsync_dir = le._fsync_dir
+    real_finish = le._finish_local_op
+
+    def spy_fsync_dir(path: Path) -> None:
+        events.append(('fsync_dir', path.name))
+        real_fsync_dir(path)
+
+    def spy_finish(root_p: Path, kind: str, identity: str) -> None:
+        events.append(('finish_op', kind))
+        real_finish(root_p, kind, identity)
+
+    monkeypatch.setattr(le, '_fsync_dir', spy_fsync_dir)
+    monkeypatch.setattr(le, '_finish_local_op', spy_finish)
+    comp = le.compact_local_candidates(lib, apply=True)
+    assert comp['applied'] is True
+    assert comp['candidates']['a..b'] == {'applied': False, 'skipped': True}
+    gen_finish_idx = events.index(('finish_op', 'generation'))
+    shard_finish_idx = events.index(('finish_op', 'shard'))
+    assert ('fsync_dir', 'generations') in events[:gen_finish_idx]
+    assert ('fsync_dir', 'shards') in events[:shard_finish_idx]
+    traversal_dir.rmdir()
+
+
+def test_local_candidate_hybrid_fusion_truthfulness_sharded_exact_metrics_and_cli_flags(tmp_path, monkeypatch):
+    _install_socket_guard(monkeypatch)
+    root = tmp_path / 'truth-books'
+    b1 = docx(root / 'B1' / 'B1.docx', [('Heading1', 'River'), 'Copper birds gather beside the river at dawn.'])
+    lib = seed(root, [{'title': 'Truth Book', 'author': 'A. Example', 'paths': [b1]}])
+
+    # 1. Unbuilt --local-candidate with hybrid=True falls back to exact-only AND reports hybrid_fusion=False!
+    res_unbuilt = lib.search('copper birds', local_candidate='qwen3-embedding-0.6b', hybrid=True, rerank=True, reranker='lexical')
+    assert res_unbuilt['hybrid']['enabled'] is True
+    assert res_unbuilt['hybrid']['hybrid_fusion'] is False
+    assert res_unbuilt['coverage']['semantic']['candidate_id'] == 'qwen3-embedding-0.6b'
+    assert any('Semantic search unavailable' in w for w in res_unbuilt['warnings'])
+
+    # CLI text output prints "Exact-only rank fusion" on unbuilt fallback.
+    monkeypatch.setattr(
+        sys,
+        'argv',
+        ['library', '--root', str(lib.root), 'search', 'copper birds', '--local-candidate', 'qwen3-embedding-0.6b', '--hybrid'],
+    )
+    out_buf = io.StringIO()
+    monkeypatch.setattr(sys, 'stdout', out_buf)
+    assert cli_main() == 0
+    assert 'Exact-only rank fusion' in out_buf.getvalue()
+
+    # With _require_semantic=True, unbuilt local candidate raises directly without silent fallback!
+    with pytest.raises(ValueError, match='has not been built'):
+        lib.search('copper birds', local_candidate='qwen3-embedding-0.6b', hybrid=True, _require_semantic=True)
+
+    # 2. Build local candidate -> hybrid_fusion=True on normal query, False on punctuation-only query, omitted when hybrid=False.
+    spec = le.get_candidate('qwen3-embedding-0.6b')
+    enc = FakeLocalEncoder(spec)
+    le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc)
+    with le.use_local_encoder('qwen3-embedding-0.6b', enc):
+        res_built = lib.search('copper birds', local_candidate='qwen3-embedding-0.6b', hybrid=True, rerank=True, reranker='lexical')
+        assert res_built['hybrid']['enabled'] is True
+        assert res_built['hybrid']['hybrid_fusion'] is True
+
+        res_punct = lib.search('??? !!!', local_candidate='qwen3-embedding-0.6b', hybrid=True, rerank=True, reranker='lexical')
+        assert res_punct['hybrid']['enabled'] is True
+        assert res_punct['hybrid']['hybrid_fusion'] is False
+
+        res_no_hybrid = lib.search('copper birds', local_candidate='qwen3-embedding-0.6b', hybrid=False)
+        assert 'hybrid' not in res_no_hybrid
+
+    # 3. Sharded exact index reports non-zero index_size_bytes in evaluation index_metrics!
+    exact_spec = next(s for s in ev._resolve_engines(['exact'], None))
+    exact_metrics = ev._collect_engine_index_metrics(lib, exact_spec)
+    assert exact_metrics is not None
+    assert exact_metrics['storage_layout'] == 'sharded_v1'
+    assert exact_metrics['index_size_bytes'] > 0
+
+    # 4. local-embed CLI rejects inapplicable flags across read-only & download actions.
+    for bad_argv in (
+        ['--root', str(lib.root), 'local-embed', 'candidates', '--device', 'cpu'],
+        ['--root', str(lib.root), 'local-embed', 'status', '--batch-size', '8'],
+        ['--root', str(lib.root), 'local-embed', 'estimate', 'qwen3-embedding-0.6b', '--batch-size', '8'],
+        ['--root', str(lib.root), 'local-embed', 'download', 'qwen3-embedding-0.6b', '--confirm-download', '--device', 'cpu'],
+    ):
+        with pytest.raises(ValueError):
+            cli_run(parser().parse_args(bad_argv))

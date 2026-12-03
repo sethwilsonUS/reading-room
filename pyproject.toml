@@ -18,7 +18,7 @@ pilot = ["sentence-transformers>=5,<6", "sentencepiece>=0.2,<1"]
 legacy-tokenizer = ["transformers>=5,<6", "sentencepiece>=0.2,<1"]
 local-embeddings = ["sentence-transformers>=5,<6; python_version < '3.15'", "huggingface-hub>=0.30,<3; python_version < '3.15'"]
 rerank = ["fastembed>=0.7,<1; python_version < '3.15'"]
-rerank-cross-encoder = ["sentence-transformers>=5,<6; python_version < '3.15'"]
+rerank-cross-encoder = ["sentence-transformers>=5,<6"]
 test = ["pytest>=8,<10", "pytest-xdist>=3.5,<4"]
 dev = ["build>=1,<2", "hatchling>=1.27,<2", "packaging>=24,<27"]
 

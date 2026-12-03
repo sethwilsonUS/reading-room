@@ -337,19 +337,21 @@ def format_report_text(report: dict[str, Any]) -> str:
     ]
     plan_cfg = report.get('plan_configurations')
     if isinstance(plan_cfg, dict) and plan_cfg.get('complete'):
-        local_cfg = plan_cfg.get('local_hybrid_rerank', {})
-        requested_local = list(local_cfg.get('engines') or [])
+        openai_only_cfg = plan_cfg.get('openai_only') if isinstance(plan_cfg.get('openai_only'), dict) else {}
+        openai_hr_cfg = plan_cfg.get('openai_hybrid_rerank') if isinstance(plan_cfg.get('openai_hybrid_rerank'), dict) else {}
+        local_cfg = plan_cfg.get('local_hybrid_rerank') if isinstance(plan_cfg.get('local_hybrid_rerank'), dict) else {}
+        requested_local = list(local_cfg.get('engines') or []) if isinstance(local_cfg.get('engines'), list) else []
         succeeded_local = (
             list(local_cfg.get('succeeded_engines') or [])
-            if 'succeeded_engines' in local_cfg
+            if isinstance(local_cfg.get('succeeded_engines'), list)
             else requested_local
         )
         failed_local = [e for e in requested_local if e not in succeeded_local]
-        local_list = ', '.join(succeeded_local)
-        failed_note = f' (failed: {", ".join(failed_local)})' if failed_local else ''
+        local_list = ', '.join(str(e) for e in succeeded_local)
+        failed_note = f' (failed: {", ".join(str(e) for e in failed_local)})' if failed_local else ''
         lines.append(
-            f'Plan configurations: OpenAI-only ({plan_cfg["openai_only"]["engine"]}), '
-            f'OpenAI + fusion + rerank ({plan_cfg["openai_hybrid_rerank"]["engine"]}), '
+            f'Plan configurations: OpenAI-only ({openai_only_cfg.get("engine")}), '
+            f'OpenAI + fusion + rerank ({openai_hr_cfg.get("engine")}), '
             f'Local + fusion + rerank ({local_list}){failed_note}'
         )
     cfg = report.get('config') if isinstance(report.get('config'), dict) else {}

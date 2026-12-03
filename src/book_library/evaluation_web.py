@@ -87,7 +87,7 @@ def _compact_report(report: dict[str, Any] | None) -> dict[str, Any] | None:
         'no_support_query_count': report.get('no_support_query_count', 0),
         'paid_requests_made': report.get('paid_requests_made', 0),
         'config': cfg,
-        'plan_configurations': report.get('plan_configurations'),
+        'plan_configurations': report.get('plan_configurations') if isinstance(report.get('plan_configurations'), dict) else None,
         'warnings': report.get('warnings', []) if isinstance(report.get('warnings'), list) else [],
         'engines': report.get('engines', {}) if isinstance(report.get('engines'), dict) else {},
         'comparisons': report.get('comparisons', []) if isinstance(report.get('comparisons'), list) else [],

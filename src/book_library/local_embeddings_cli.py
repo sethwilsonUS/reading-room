@@ -39,7 +39,7 @@ def add_parser(subparsers):
     command.add_argument(
         '--batch-size',
         type=int,
-        default=32,
+        default=None,
         help='build: passages encoded per batch (1–512, default 32)',
     )
     command.add_argument(
@@ -59,8 +59,15 @@ def add_parser(subparsers):
 def run(lib, args) -> dict[str, Any]:
     action = args.action
     if action == 'candidates':
-        if args.confirm_download or args.force or args.work_id:
-            raise ValueError('`local-embed candidates` is read-only; do not combine with build or download flags.')
+        if (
+            args.candidate_id
+            or args.confirm_download
+            or args.force
+            or args.work_id
+            or args.device is not None
+            or args.batch_size is not None
+        ):
+            raise ValueError('`local-embed candidates` is read-only; do not combine with candidate ID, build, or download flags.')
         reg = le.candidate_registry()
         return {
             'schema_version': reg['schema_version'],
@@ -69,7 +76,13 @@ def run(lib, args) -> dict[str, Any]:
             'candidates': le.list_candidates(lib, cache_dir=args.cache_dir),
         }
     if action == 'status':
-        if args.confirm_download or args.force or args.work_id:
+        if (
+            args.confirm_download
+            or args.force
+            or args.work_id
+            or args.device is not None
+            or args.batch_size is not None
+        ):
             raise ValueError('`local-embed status` is read-only; do not combine with build or download flags.')
         if args.candidate_id:
             return le.local_candidate_status(lib, args.candidate_id, cache_dir=args.cache_dir)
@@ -82,8 +95,13 @@ def run(lib, args) -> dict[str, Any]:
     if action == 'estimate':
         if not args.candidate_id:
             raise ValueError('Provide a candidate ID from `library local-embed candidates`.')
-        if args.confirm_download:
-            raise ValueError('`local-embed estimate` is read-only and never downloads models.')
+        if (
+            args.confirm_download
+            or args.device is not None
+            or args.batch_size is not None
+            or args.cache_dir is not None
+        ):
+            raise ValueError('`local-embed estimate` is read-only and accepts only `--force` and `--work-id`.')
         return le.estimate_local_candidate_disk(
             lib,
             args.candidate_id,
@@ -93,7 +111,7 @@ def run(lib, args) -> dict[str, Any]:
     if action == 'download':
         if not args.candidate_id:
             raise ValueError('Provide a candidate ID from `library local-embed candidates`.')
-        if args.force or args.work_id:
+        if args.force or args.work_id or args.device is not None or args.batch_size is not None:
             raise ValueError('`local-embed download` accepts only the candidate ID, `--confirm-download`, and optional `--cache-dir`.')
         return le.download_candidate_model(
             args.candidate_id,
@@ -114,7 +132,7 @@ def run(lib, args) -> dict[str, Any]:
             device=args.device,
             cache_dir=args.cache_dir,
             force=args.force,
-            batch_size=args.batch_size,
+            batch_size=32 if args.batch_size is None else args.batch_size,
             work_ids=args.work_id or None,
         )
     raise ValueError(f'Unknown local-embed action: {action}')
