@@ -1398,14 +1398,17 @@ def test_first_publish_lock_sh_race_and_retention_hardlinks_crash_recovery(tmp_p
     g4 = le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc, force=True)
     assert g4['changed'] is True
     orig_rmdir = Path.rmdir
+    rmdir_injected = [False]
 
     def failing_rmdir(self: Path):
         if self.name == g2['generation']:
+            rmdir_injected[0] = True
             raise OSError('simulated rmdir failure')
         return orig_rmdir(self)
 
     monkeypatch.setattr(Path, 'rmdir', failing_rmdir)
     res_rmdir = le.compact_local_candidates(lib, apply=True)
+    assert rmdir_injected[0] is True
     assert res_rmdir['applied'] is False
     assert le._local_op_path(cand_root, 'generation', g2['generation']).is_file()
     monkeypatch.setattr(Path, 'rmdir', orig_rmdir)
@@ -1649,22 +1652,39 @@ def test_control_chars_malformed_journals_usearch_keys_and_fsync_before_journal_
     ok_canon, canon_err = le._verify_shard_integrity(cand_root, noncanon, work_id=wid, spec=spec, config_hash=built['config_hash'])
     assert ok_canon is False and 'disagree with shard_id' in (canon_err or '')
 
-    # 4. Compaction calls _fsync_dir on gens_dir and shards_dir BEFORE removing deletion journals,
+    # 4. Compaction calls _fsync_dir on gens_dir and shards_dir AFTER removing the obsolete gen dir
+    #    and ALL paired shard files (.usearch, .windows.sqlite3, .json) and BEFORE removing deletion journals,
     #    and skips traversal-like directory names (a..b) under local-candidates/.
     le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc, force=True)
     le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc, force=True)
+    obsolete_gid = built['generation']
+    obsolete_sid = built['works'][wid]['shard_id']
+    obsolete_gen_dir = cand_root / 'generations' / obsolete_gid
+    obsolete_shard_files = (
+        cand_root / 'shards' / f'{obsolete_sid}.usearch',
+        cand_root / 'shards' / f'{obsolete_sid}.windows.sqlite3',
+        cand_root / 'shards' / f'{obsolete_sid}.json',
+    )
+    assert obsolete_gen_dir.is_dir()
+    assert all(p.is_file() for p in obsolete_shard_files)
+
     traversal_dir = lib.state / 'semantic' / 'local-candidates' / 'a..b'
     traversal_dir.mkdir(exist_ok=True)
-    events: list[tuple[str, str]] = []
+    events: list[tuple[str, str, bool | str]] = []
     real_fsync_dir = le._fsync_dir
     real_finish = le._finish_local_op
 
     def spy_fsync_dir(path: Path) -> None:
-        events.append(('fsync_dir', path.name))
         real_fsync_dir(path)
+        if path == cand_root / 'generations':
+            events.append(('fsync_dir', 'generations', not obsolete_gen_dir.exists()))
+        elif path == cand_root / 'shards':
+            events.append(('fsync_dir', 'shards', all(not p.exists() for p in obsolete_shard_files)))
+        else:
+            events.append(('fsync_dir', path.name, True))
 
     def spy_finish(root_p: Path, kind: str, identity: str) -> None:
-        events.append(('finish_op', kind))
+        events.append(('finish_op', kind, identity))
         real_finish(root_p, kind, identity)
 
     monkeypatch.setattr(le, '_fsync_dir', spy_fsync_dir)
@@ -1672,10 +1692,10 @@ def test_control_chars_malformed_journals_usearch_keys_and_fsync_before_journal_
     comp = le.compact_local_candidates(lib, apply=True)
     assert comp['applied'] is True
     assert comp['candidates']['a..b'] == {'applied': False, 'skipped': True}
-    gen_finish_idx = events.index(('finish_op', 'generation'))
-    shard_finish_idx = events.index(('finish_op', 'shard'))
-    assert ('fsync_dir', 'generations') in events[:gen_finish_idx]
-    assert ('fsync_dir', 'shards') in events[:shard_finish_idx]
+    gen_finish_idx = events.index(('finish_op', 'generation', obsolete_gid))
+    shard_finish_idx = events.index(('finish_op', 'shard', obsolete_sid))
+    assert ('fsync_dir', 'generations', True) in events[:gen_finish_idx]
+    assert ('fsync_dir', 'shards', True) in events[:shard_finish_idx]
     traversal_dir.rmdir()
 
 
@@ -1885,3 +1905,152 @@ def test_manifest_config_parity_shard_entry_bindings_and_nested_symlink_cache_di
             free_space=lambda _p: 50_000_000_000,
         )
     assert hub_called['count'] == 0
+
+
+def test_unreadable_dir_no_permission_leak_tampered_shard_sizes_and_streaming_strict_json(tmp_path, monkeypatch):
+    _install_socket_guard(monkeypatch)
+    root = tmp_path / 'delta-books'
+    b1 = docx(root / 'B1' / 'B1.docx', [('Heading1', 'River'), 'Copper birds gather beside the river at dawn.'])
+    b2 = docx(root / 'B2' / 'B2.docx', [('Heading1', 'Liturgy'), 'Repeated liturgy trains shared attention through silence.'])
+    lib = seed(root, [
+        {'title': 'Delta One', 'author': 'A. Example', 'paths': [b1]},
+        {'title': 'Delta Two', 'author': 'B. Example', 'paths': [b2]},
+    ])
+    spec = le.get_candidate('qwen3-embedding-0.6b')
+    enc = FakeLocalEncoder(spec)
+    built = le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc)
+    cand_root = lib.state / 'semantic' / 'local-candidates' / 'qwen3-embedding-0.6b'
+    wid = sorted(built['works'])[0]
+
+    # 1. chmod 0o000 on cand_root MUST NOT leak raw PermissionError from coverage, status, search, or estimate!
+    if os.geteuid() != 0:
+        os.chmod(cand_root, 0o000)
+        try:
+            cov_unreadable = le.local_candidate_coverage(lib, 'qwen3-embedding-0.6b')
+            assert cov_unreadable['state'] == 'error' and cov_unreadable['error']
+            st_unreadable = le.local_candidate_status(lib, 'qwen3-embedding-0.6b', check_download=False)
+            assert st_unreadable['state'] == 'error' and st_unreadable['error']
+            with pytest.raises(ValueError):
+                le.search_local_candidate(lib, 'copper birds', candidate_id='qwen3-embedding-0.6b', encoder=enc)
+            with pytest.raises(ValueError):
+                le.estimate_local_candidate_disk(lib, 'qwen3-embedding-0.6b')
+        finally:
+            os.chmod(cand_root, 0o700)
+
+    # 2. Tampering manifest index_bytes=1, windows_bytes=1 on a large (~2 MB) on-disk shard MUST NOT
+    #    shrink estimate_local_candidate_disk below actual on-disk empirical size!
+    idx_path = cand_root / built['works'][wid]['index_file']
+    orig_idx_bytes = idx_path.read_bytes()
+    curr_path = cand_root / 'current.json'
+    orig_curr_text = curr_path.read_text(encoding='utf-8')
+    try:
+        # Pad the on-disk shard to ~2 MB and compare honest manifest estimate vs tampered tiny manifest.
+        padded_bytes = orig_idx_bytes + b'\x00' * (2_000_000 - len(orig_idx_bytes))
+        idx_path.write_bytes(padded_bytes)
+        honest_manifest = json.loads(orig_curr_text)
+        honest_manifest['works'][wid]['index_bytes'] = len(padded_bytes)
+        curr_path.write_text(json.dumps(honest_manifest), encoding='utf-8')
+        est_honest = le.estimate_local_candidate_disk(lib, 'qwen3-embedding-0.6b', force=True)
+
+        tampered_manifest = json.loads(orig_curr_text)
+        tampered_manifest['works'][wid]['index_bytes'] = 1
+        tampered_manifest['works'][wid]['windows_bytes'] = 1
+        curr_path.write_text(json.dumps(tampered_manifest), encoding='utf-8')
+        est_tampered = le.estimate_local_candidate_disk(lib, 'qwen3-embedding-0.6b', force=True)
+        assert est_tampered['estimated_shard_bytes'] == est_honest['estimated_shard_bytes']
+        assert est_tampered['estimated_shard_bytes'] >= 2_000_000
+    finally:
+        idx_path.write_bytes(orig_idx_bytes)
+        curr_path.write_text(orig_curr_text, encoding='utf-8')
+
+    # 3. Streaming cursor (zero .fetchall()), text-free estimate inputs, and strict non-finite JSON checks!
+    _, text_free_works, _ = le._collect_work_inputs(lib, include_text=False, window_max_tokens=spec.window_max_tokens)
+    _, full_text_works, _ = le._collect_work_inputs(lib, include_text=True, window_max_tokens=spec.window_max_tokens)
+    assert set(text_free_works) == set(full_text_works)
+    for w_key in text_free_works:
+        assert 'passages' not in text_free_works[w_key]
+        assert text_free_works[w_key]['fingerprint'] == full_text_works[w_key]['fingerprint']
+        assert text_free_works[w_key]['estimated_windows'] >= 1
+
+    # Verify estimate_local_candidate_disk and build_local_candidate_index NEVER call cursor.fetchall().
+    orig_db_fn = lib._db
+
+    class NoFetchAllCursor:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __iter__(self):
+            return iter(self._inner)
+
+        def fetchall(self):
+            raise AssertionError('Local embedding collection/build must stream cursor rows without fetchall()!')
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    class NoFetchAllDb:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+        def execute(self, sql, params=()):
+            return NoFetchAllCursor(self._inner.execute(sql, params))
+
+    monkeypatch.setattr(lib, '_db', lambda: NoFetchAllDb(orig_db_fn()))
+    est_stream = le.estimate_local_candidate_disk(lib, 'qwen3-embedding-0.6b', force=True)
+    assert est_stream['rebuilt_works'] == 2
+    built_stream = le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc, force=True)
+    assert built_stream['changed'] is True and built_stream['rebuilt_works'] == 2
+    monkeypatch.setattr(lib, '_db', orig_db_fn)
+
+    # Non-finite JSON (NaN) in cached segmentation row is rejected cleanly by _window_passage!
+    cache = le._open_local_cache(cand_root)
+    try:
+        title = 'Delta One'
+        heading = 'River'
+        text = 'Copper birds gather beside the river at dawn.'
+        sig = provider.canonical_hash({
+            'title': title,
+            'heading': heading,
+            'text': text,
+            'window_max_tokens': spec.window_max_tokens,
+            'window_overlap_tokens': spec.window_overlap_tokens,
+            'passage_prefix': spec.passage_prefix,
+            'tokenizer': le.openai_windowing.REVISION,
+        })
+        cache.execute('INSERT OR REPLACE INTO segmentation VALUES(?, ?)', (sig, '[{"char_start": NaN}]'))
+        cache.commit()
+        with pytest.raises(ValueError, match='Non-finite JSON constant'):
+            le._window_passage(cache, spec, enc, title, heading, text)
+    finally:
+        cache.close()
+
+    # Non-finite JSON (Infinity) in passage row['data'] is rejected cleanly by _collect_work_inputs!
+    class NaNPassageDb:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, _sql, _params=()):
+            return iter([{
+                'id': 'p_bad',
+                'work_id': wid,
+                'section_id': 's_bad',
+                'heading': 'Bad',
+                'text': 'Some text',
+                'data': '{"file_ids": [], "score": Infinity}',
+                'title': 'Bad Title',
+            }])
+
+    monkeypatch.setattr(lib, '_db', lambda: NaNPassageDb())
+    with pytest.raises(ValueError, match='Non-finite JSON constant'):
+        le._collect_work_inputs(lib, include_text=False)
+    monkeypatch.setattr(lib, '_db', orig_db_fn)

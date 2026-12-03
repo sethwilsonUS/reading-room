@@ -38,7 +38,7 @@ import sys
 import threading
 import time
 import tracemalloc
-from typing import Any, Callable, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Iterator, Protocol, Sequence, runtime_checkable
 import uuid
 
 import numpy as np
@@ -289,17 +289,51 @@ def _validate_device(device: Any) -> str | None:
     return cleaned
 
 
+def _lstat_or_none(path: Path, *, context: str) -> os.stat_result | None:
+    """Return os.lstat(path), None if missing, or raise ValueError on non-dir/permission/I/O errors."""
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except NotADirectoryError:
+        raise ValueError(f'{context} must be an ordinary directory, not a file or symbolic link.') from None
+    except OSError as exc:
+        raise ValueError(f'{context} is unreadable ({path.name}): {exc.strerror or type(exc).__name__}') from None
+
+
+def _require_ordinary_dir_or_missing(path: Path, message: str) -> bool:
+    """Return True if `path` exists as an ordinary directory, False if missing; raise ValueError otherwise."""
+    st = _lstat_or_none(path, context=message)
+    if st is None:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError(message)
+    return True
+
+
+def _require_ordinary_file_or_missing(path: Path, message: str) -> bool:
+    """Return True if `path` exists as an ordinary regular file, False if missing; raise ValueError otherwise."""
+    st = _lstat_or_none(path, context=message)
+    if st is None:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(message)
+    return True
+
+
 def _check_ordinary_cache_path(target: Path) -> Path:
     """Validate that `target` (or its deepest existing ancestor) is an ordinary directory."""
     cur = target
-    while not cur.exists() and not cur.is_symlink():
+    while True:
+        st = _lstat_or_none(cur, context='Model cache directory')
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise ValueError('Model cache directory must be an ordinary directory, not a file or symbolic link.')
+            return cur
         parent = cur.parent
         if parent == cur:
-            break
+            raise ValueError('Model cache directory must be an ordinary directory, not a file or symbolic link.')
         cur = parent
-    if cur.is_symlink() or not _plain(cur, directory=True):
-        raise ValueError('Model cache directory must be an ordinary directory, not a file or symbolic link.')
-    return cur
 
 
 def _validate_cache_dir(cache_dir: str | Path | None) -> Path | None:
@@ -998,20 +1032,16 @@ def _dir_logical_bytes(path: Path) -> int:
 def _ensure_ordinary_hierarchy(lib, candidate_id: str | None = None) -> Path:
     """Validate that state directories along the local-candidates path are not symlinks."""
     state = Path(lib.state)
-    if state.is_symlink() or (state.exists() and not _plain(state, directory=True)):
-        raise ValueError('Local semantic storage requires an ordinary .library directory.')
+    _require_ordinary_dir_or_missing(state, 'Local semantic storage requires an ordinary .library directory.')
     semantic = state / 'semantic'
-    if semantic.is_symlink() or (semantic.exists() and not _plain(semantic, directory=True)):
-        raise ValueError('Local semantic storage requires an ordinary semantic directory.')
+    _require_ordinary_dir_or_missing(semantic, 'Local semantic storage requires an ordinary semantic directory.')
     base = semantic / 'local-candidates'
-    if base.is_symlink() or (base.exists() and not _plain(base, directory=True)):
-        raise ValueError('Local semantic storage requires an ordinary local-candidates directory.')
+    _require_ordinary_dir_or_missing(base, 'Local semantic storage requires an ordinary local-candidates directory.')
     if candidate_id is None:
         return base
     cid = _validate_candidate_id(candidate_id)
     target = base / cid
-    if target.is_symlink() or (target.exists() and not _plain(target, directory=True)):
-        raise ValueError(f'Local semantic storage for "{cid}" must be an ordinary directory.')
+    _require_ordinary_dir_or_missing(target, f'Local semantic storage for "{cid}" must be an ordinary directory.')
     return target
 
 
@@ -1026,7 +1056,8 @@ def _safe_rel_path(root: Path, relative: Any) -> Path:
         if part in ('', '.', '..'):
             raise ValueError('Local semantic artifact path contains invalid traversal segments.')
         probe = probe / part
-        if probe.is_symlink():
+        st = _lstat_or_none(probe, context='Local semantic artifact path')
+        if st is not None and stat.S_ISLNK(st.st_mode):
             raise ValueError('Local semantic artifact path must not be a symbolic link.')
     resolved = (root / rel).resolve()
     if root.resolve() not in resolved.parents:
@@ -1044,6 +1075,8 @@ def _open_regular_nofollow(path: Path, flags: int, mode: int = 0o600) -> int:
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
             raise ValueError(f'Local semantic path must be an ordinary regular file: {path.name}') from None
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            raise ValueError(f'Local semantic path is unreadable ({path.name}): {exc.strerror or type(exc).__name__}') from None
         raise
     try:
         st = os.fstat(fd)
@@ -1095,14 +1128,17 @@ def _mkdir_ordinary_chain(path: Path) -> bool:
     """Create `path` and missing parents as ordinary dirs, fsyncing every newly created level."""
     missing: list[Path] = []
     cur = path
-    while not cur.exists() and not cur.is_symlink():
+    while True:
+        st = _lstat_or_none(cur, context='Local semantic directory')
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise ValueError(f'Local semantic directory must be an ordinary directory: {cur.name}')
+            break
         missing.append(cur)
         parent = cur.parent
         if parent == cur:
-            break
+            raise ValueError(f'Local semantic directory must be an ordinary directory: {cur.name}')
         cur = parent
-    if cur.is_symlink() or not _plain(cur, directory=True):
-        raise ValueError(f'Local semantic directory must be an ordinary directory: {cur.name}')
     if not missing:
         return False
     for folder in reversed(missing):
@@ -1149,19 +1185,24 @@ def _candidate_reader(cand_root: Path, *, create: bool = False):
     Callers MUST NOT read `current.json` or shards when `False` is yielded; if `cand_root`
     appeared concurrently, callers must re-enter `_candidate_reader` to acquire `LOCK_SH`.
     """
-    if cand_root.is_symlink() or (cand_root.exists() and not _plain(cand_root, directory=True)):
-        raise ValueError('Local semantic candidate directory must be an ordinary directory.')
-    if not cand_root.exists():
+    exists = _require_ordinary_dir_or_missing(
+        cand_root, 'Local semantic candidate directory must be an ordinary directory.'
+    )
+    if not exists:
         if not create:
             yield False
             return
         _mkdir_ordinary_chain(cand_root)
     lock_path = cand_root / 'readers.lock'
-    existed_lock = lock_path.exists()
+    existed_lock = _require_ordinary_file_or_missing(
+        lock_path, 'Local semantic path must be an ordinary regular file: readers.lock'
+    )
     try:
         fd = _open_regular_nofollow(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     except FileNotFoundError:
-        if not create and not cand_root.exists():
+        if not create and not _require_ordinary_dir_or_missing(
+            cand_root, 'Local semantic candidate directory must be an ordinary directory.'
+        ):
             yield False
             return
         raise
@@ -1184,12 +1225,15 @@ def _candidate_reader(cand_root: Path, *, create: bool = False):
 @contextlib.contextmanager
 def _candidate_writer(folder: Path):
     """Exclusive writer lock on an ordinary `writer.lock` without following symlinks."""
-    if folder.is_symlink() or (folder.exists() and not _plain(folder, directory=True)):
-        raise ValueError(f'Local semantic directory must be an ordinary directory: {folder.name}')
-    if not folder.exists():
+    exists = _require_ordinary_dir_or_missing(
+        folder, f'Local semantic directory must be an ordinary directory: {folder.name}'
+    )
+    if not exists:
         _mkdir_ordinary_chain(folder)
     lock_path = folder / 'writer.lock'
-    existed_lock = lock_path.exists()
+    existed_lock = _require_ordinary_file_or_missing(
+        lock_path, 'Local semantic path must be an ordinary regular file: writer.lock'
+    )
     fd = _open_regular_nofollow(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     if not existed_lock:
         try:
@@ -1210,7 +1254,9 @@ def _candidate_writer(folder: Path):
 def _ensure_readers_lock_file(cand_root: Path) -> None:
     """Create the ordinary `readers.lock` sentinel inside an existing candidate directory."""
     lock_path = cand_root / 'readers.lock'
-    existed = lock_path.exists()
+    existed = _require_ordinary_file_or_missing(
+        lock_path, 'Local semantic path must be an ordinary regular file: readers.lock'
+    )
     fd = _open_regular_nofollow(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         if not existed:
@@ -1279,13 +1325,15 @@ def _finish_local_op(cand_root: Path, kind: str, identity: str) -> None:
 
 def _read_local_ops(cand_root: Path) -> tuple[dict[tuple[str, str], dict[str, Any]], list[str]]:
     folder = cand_root / 'operations'
-    if not folder.exists() and not folder.is_symlink():
+    if not _require_ordinary_dir_or_missing(folder, 'Local semantic operations require an ordinary directory.'):
         return {}, []
-    if folder.is_symlink() or not _plain(folder, directory=True):
-        raise ValueError('Local semantic operations require an ordinary directory.')
     ops: dict[tuple[str, str], dict[str, Any]] = {}
     skipped: list[str] = []
-    with os.scandir(folder) as entries:
+    try:
+        entries_cm = os.scandir(folder)
+    except OSError as exc:
+        raise ValueError(f'Local semantic operations directory is unreadable: {exc.strerror or type(exc).__name__}') from None
+    with entries_cm as entries:
         for entry in entries:
             path = Path(entry.path)
             try:
@@ -1467,7 +1515,7 @@ def _window_passage(
     })
     saved = cache.execute('SELECT segments FROM segmentation WHERE signature=?', (signature,)).fetchone()
     if saved:
-        return json.loads(saved[0])
+        return json.loads(saved[0], parse_constant=_reject_non_finite_json_constant)
 
     if has_custom_tok:
         count_fn = encoder.count_tokens
@@ -1530,12 +1578,62 @@ def _window_passage(
 # Per-work fingerprint, shard inspection, and read-only disk estimation
 # ---------------------------------------------------------------------------
 
+def _compute_work_fingerprint(
+    work_id: str,
+    title: str,
+    file_hashes: dict[str, str],
+    passages_sha256: str,
+) -> str:
+    hasher = hashlib.sha256()
+    hasher.update(json.dumps({'work_id': work_id, 'title': title}, sort_keys=True).encode('utf-8'))
+    for fid in sorted(file_hashes):
+        hasher.update(f'\0file:{fid}:{file_hashes[fid]}'.encode('utf-8'))
+    hasher.update(b'\0passages_sha256:')
+    hasher.update(passages_sha256.encode('ascii'))
+    return hasher.hexdigest()
+
+
+def _stream_work_passages(
+    db,
+    work_id: str,
+    files_cat: dict[str, Any],
+) -> Iterator[dict[str, Any]]:
+    """Stream eligible passages for one work without materializing the full corpus."""
+    cursor = db.execute(
+        'SELECT id, section_id, heading, text, data '
+        'FROM passages '
+        'WHERE work_id = ? AND boilerplate = 0 AND length(trim(text)) > 0 '
+        'ORDER BY ordinal',
+        (work_id,),
+    )
+    for row in cursor:
+        data = json.loads(row['data'], parse_constant=_reject_non_finite_json_constant)
+        fids = [str(fid) for fid in data.get('file_ids') or []]
+        if not fids:
+            continue
+        if any(
+            not files_cat.get(fid, {}).get('available')
+            or files_cat.get(fid, {}).get('state') != 'ready'
+            for fid in fids
+        ):
+            continue
+        yield {
+            'id': str(row['id']),
+            'section_id': str(row['section_id']),
+            'heading': str(row['heading'] or ''),
+            'text': str(row['text']),
+            'file_ids': fids,
+        }
+
+
 def _collect_work_inputs(
     lib,
     *,
     work_ids: Sequence[str] | None = None,
+    include_text: bool = True,
+    window_max_tokens: int | None = None,
 ) -> tuple[str, dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Read eligible per-work passages and source bindings strictly read-only from the exact index."""
+    """Stream eligible per-work metadata/passages and source bindings strictly read-only from the exact index."""
     active = lib._active()
     exact_gen = active.get('generation')
     if not isinstance(exact_gen, str) or not exact_gen:
@@ -1552,21 +1650,22 @@ def _collect_work_inputs(
             raise ValueError(f'Unknown work ID for local semantic indexing: {", ".join(sorted(unknown))}.')
         wanted_works = set(normalized_work_ids)
 
+    chars_per_window = max(256, int(window_max_tokens * 3.2)) if window_max_tokens is not None else None
     works_passages: dict[str, dict[str, Any]] = {}
     used_files: dict[str, dict[str, Any]] = {}
 
     with lib._db() as db:
-        rows = db.execute(
+        cursor = db.execute(
             'SELECT p.id, p.work_id, p.section_id, p.heading, p.text, p.data, w.title '
             'FROM passages p JOIN works w ON w.id = p.work_id '
             'WHERE p.boilerplate = 0 AND length(trim(p.text)) > 0 '
             'ORDER BY p.work_id, p.ordinal'
-        ).fetchall()
-        for row in rows:
+        )
+        for row in cursor:
             wid = str(row['work_id'])
             if wanted_works is not None and wid not in wanted_works:
                 continue
-            data = json.loads(row['data'])
+            data = json.loads(row['data'], parse_constant=_reject_non_finite_json_constant)
             fids = [str(fid) for fid in data.get('file_ids') or []]
             if not fids:
                 continue
@@ -1576,40 +1675,50 @@ def _collect_work_inputs(
                 for fid in fids
             ):
                 continue
-            bucket = works_passages.setdefault(
-                wid,
-                {
+            bucket = works_passages.get(wid)
+            if bucket is None:
+                bucket = {
                     'work_id': wid,
                     'title': str(row['title'] or ''),
-                    'passages': [],
                     'file_hashes': {},
                     'text_bytes': 0,
-                },
-            )
+                    'passage_count': 0,
+                    '_passage_hasher': hashlib.sha256(),
+                }
+                if include_text:
+                    bucket['passages'] = []
+                if chars_per_window is not None:
+                    bucket['estimated_windows'] = 0
+                works_passages[wid] = bucket
+            pid = str(row['id'])
+            sec_id = str(row['section_id'])
+            heading = str(row['heading'] or '')
             text_str = str(row['text'])
-            bucket['passages'].append({
-                'id': str(row['id']),
-                'section_id': str(row['section_id']),
-                'heading': str(row['heading'] or ''),
-                'text': text_str,
-                'file_ids': fids,
-            })
+            bucket['_passage_hasher'].update(
+                f'\0p:{pid}:{sec_id}:{heading}\0{text_str}'.encode('utf-8')
+            )
             bucket['text_bytes'] += len(text_str.encode('utf-8'))
+            bucket['passage_count'] += 1
+            if chars_per_window is not None:
+                bucket['estimated_windows'] += max(1, int(math.ceil(len(text_str) / chars_per_window)))
+            if include_text:
+                bucket['passages'].append({
+                    'id': pid,
+                    'section_id': sec_id,
+                    'heading': heading,
+                    'text': text_str,
+                    'file_ids': fids,
+                })
             for fid in fids:
                 sha = str(files_cat[fid].get('sha256') or '')
                 bucket['file_hashes'][fid] = sha
                 used_files[fid] = {'sha256': sha}
 
     for wid, bucket in works_passages.items():
-        hasher = hashlib.sha256()
-        hasher.update(json.dumps({'work_id': wid, 'title': bucket['title']}, sort_keys=True).encode('utf-8'))
-        for fid in sorted(bucket['file_hashes']):
-            hasher.update(f'\0file:{fid}:{bucket["file_hashes"][fid]}'.encode('utf-8'))
-        for p in bucket['passages']:
-            hasher.update(
-                f'\0p:{p["id"]}:{p["section_id"]}:{p["heading"]}\0{p["text"]}'.encode('utf-8')
-            )
-        bucket['fingerprint'] = hasher.hexdigest()
+        passages_sha256 = bucket.pop('_passage_hasher').hexdigest()
+        bucket['fingerprint'] = _compute_work_fingerprint(
+            wid, bucket['title'], bucket['file_hashes'], passages_sha256
+        )
 
     return exact_gen, works_passages, used_files
 
@@ -1832,6 +1941,8 @@ def _fresh_shard_id(shards_dir: Path, deterministic_id: str, *, force: bool) -> 
 
 
 def _estimate_work_windows(bucket: dict[str, Any], window_max_tokens: int) -> int:
+    if 'estimated_windows' in bucket:
+        return int(bucket['estimated_windows'])
     # Conservative ~3.2 chars/token average; guarantees at least 1 window per passage.
     chars_per_window = max(256, int(window_max_tokens * 3.2))
     total = 0
@@ -1860,23 +1971,31 @@ def estimate_local_candidate_disk(
     margin = _validate_margin(margin_bytes)
     scope_work_ids = _normalize_work_ids(work_ids)
     cand_root = _ensure_ordinary_hierarchy(lib, spec.id)
-    exact_gen, works_passages, used_files = _collect_work_inputs(lib, work_ids=scope_work_ids)
+    exact_gen, works_passages, used_files = _collect_work_inputs(
+        lib,
+        work_ids=scope_work_ids,
+        include_text=False,
+        window_max_tokens=spec.window_max_tokens,
+    )
     config = candidate_config(spec)
     config_hash = provider.canonical_hash(config)
 
-    prev = _read_json_strict_dict(cand_root / 'current.json') if cand_root.exists() else None
+    cand_exists = _require_ordinary_dir_or_missing(
+        cand_root, f'Local semantic storage for "{spec.id}" must be an ordinary directory.'
+    )
+    prev = _read_json_strict_dict(cand_root / 'current.json') if cand_exists else None
     if prev is not None and not isinstance(prev.get('works'), dict):
         raise ValueError(f'Corrupt local semantic manifest for "{spec.id}" (works must be a JSON object).')
     prev_works = prev['works'] if prev is not None else {}
-    active_ops, skipped_ops = _read_local_ops(cand_root) if cand_root.exists() else ({}, [])
+    active_ops, skipped_ops = _read_local_ops(cand_root) if cand_exists else ({}, [])
     if skipped_ops:
         raise ValueError(
             f'Local semantic operations directory for "{spec.id}" contains invalid or unreadable journals; '
             'inspect before estimating or rebuilding.'
         )
 
-    # Compute observed bytes per window from any valid existing shards for conservative scaling.
-    # Fall back to measuring intact on-disk shard bytes whenever manifest byte fields are missing/zero.
+    # Compute observed bytes per window from intact on-disk shards, verifying recorded
+    # manifest byte sizes against actual disk sizes so tampered manifest sizes never shrink estimates.
     observed_idx_per_win = 0.0
     observed_win_per_win = 0.0
     if prev_works:
@@ -1887,22 +2006,24 @@ def estimate_local_candidate_disk(
             wc = entry.get('window_count')
             if not (_is_strict_int(wc) and wc > 0):
                 continue
-            ib = entry.get('index_bytes')
-            wb = entry.get('windows_bytes')
-            if not (_is_strict_int(ib) and ib > 0):
-                try:
-                    ib = _plain_file_size(_safe_rel_path(cand_root, entry.get('index_file')))
-                except ValueError:
-                    ib = 0
-            if not (_is_strict_int(wb) and wb > 0):
-                try:
-                    wb = _plain_file_size(_safe_rel_path(cand_root, entry.get('windows_file')))
-                except ValueError:
-                    wb = 0
-            if _is_strict_int(ib) and ib > 0 and _is_strict_int(wb) and wb > 0:
+            try:
+                measured_idx = _plain_file_size(_safe_rel_path(cand_root, entry.get('index_file')))
+            except ValueError:
+                measured_idx = 0
+            try:
+                measured_win = _plain_file_size(_safe_rel_path(cand_root, entry.get('windows_file')))
+            except ValueError:
+                measured_win = 0
+            rec_idx = entry.get('index_bytes')
+            rec_win = entry.get('windows_bytes')
+            rec_idx_ok = _is_strict_int(rec_idx) and rec_idx > 0
+            rec_win_ok = _is_strict_int(rec_win) and rec_win > 0
+            if measured_idx > 0 and measured_win > 0:
+                eff_idx = measured_idx if (not rec_idx_ok or rec_idx == measured_idx) else max(rec_idx, measured_idx)
+                eff_win = measured_win if (not rec_win_ok or rec_win == measured_win) else max(rec_win, measured_win)
                 tot_w += wc
-                tot_idx += ib
-                tot_win += wb
+                tot_idx += eff_idx
+                tot_win += eff_win
         if tot_w > 0:
             observed_idx_per_win = tot_idx / tot_w
             observed_win_per_win = tot_win / tot_w
@@ -2274,8 +2395,14 @@ def build_local_candidate_index(
             free_space=free_space,
             post_lock=True,
         )
-        exact_gen, works_passages, used_files = _collect_work_inputs(lib, work_ids=scope_work_ids)
+        exact_gen, works_passages, used_files = _collect_work_inputs(
+            lib,
+            work_ids=scope_work_ids,
+            include_text=False,
+            window_max_tokens=spec.window_max_tokens,
+        )
         _validate_work_source_files(lib, used_files)
+        files_cat = lib._catalog().get('files', {})
 
         prev = _read_json_strict_dict(cand_root / 'current.json')
         if prev is not None and not isinstance(prev.get('works'), dict):
@@ -2305,9 +2432,11 @@ def build_local_candidate_index(
 
         cache = _open_local_cache(cand_root)
         shards_dir = cand_root / 'shards'
-        if shards_dir.is_symlink() or (shards_dir.exists() and not _plain(shards_dir, directory=True)):
+        try:
+            _require_ordinary_dir_or_missing(shards_dir, 'Local semantic shards directory must be an ordinary directory.')
+        except Exception:
             cache.close()
-            raise ValueError('Local semantic shards directory must be an ordinary directory.')
+            raise
 
         new_works: dict[str, dict[str, Any]] = {}
         reused_works = 0
@@ -2318,7 +2447,7 @@ def build_local_candidate_index(
         shared_bytes = 0
 
         try:
-            with measure_memory() as mem:
+            with measure_memory() as mem, lib._db() as exact_db:
                 for wid, bucket in sorted(works_passages.items()):
                     if should_continue is not None and not should_continue():
                         raise RuntimeError('Local semantic indexing paused before finishing; cached local vectors are retained.')
@@ -2340,10 +2469,17 @@ def build_local_candidate_index(
                     deterministic_id = stable('locshard', wid, bucket['fingerprint'], config_hash)
                     shard_id = _fresh_shard_id(shards_dir, deterministic_id, force=force)
 
-                    # Build passage windows for this work.
+                    # Stream passages for this single work and verify fingerprint against the pinned snapshot.
                     t0 = time.perf_counter()
                     work_windows: list[dict[str, Any]] = []
-                    for p in bucket['passages']:
+                    stream_hasher = hashlib.sha256()
+                    stream_files: dict[str, str] = {}
+                    for p in _stream_work_passages(exact_db, wid, files_cat):
+                        stream_hasher.update(
+                            f'\0p:{p["id"]}:{p["section_id"]}:{p["heading"]}\0{p["text"]}'.encode('utf-8')
+                        )
+                        for fid in p['file_ids']:
+                            stream_files[fid] = str(files_cat[fid].get('sha256') or '')
                         segs = _window_passage(cache, spec, resolved_encoder, bucket['title'], p['heading'], p['text'])
                         for seg in segs:
                             work_windows.append({
@@ -2355,6 +2491,13 @@ def build_local_candidate_index(
                                 'char_start': seg['char_start'],
                                 'char_end': seg['char_end'],
                             })
+                    if _compute_work_fingerprint(
+                        wid, bucket['title'], stream_files, stream_hasher.hexdigest()
+                    ) != bucket['fingerprint']:
+                        raise ValueError(
+                            'The exact index changed during local semantic indexing. '
+                            'Cached local vectors and shards are safe; rerun build to publish.'
+                        )
                     cache.commit()
                     windowing_seconds += time.perf_counter() - t0
                     if not work_windows:
@@ -2549,7 +2692,7 @@ def search_local_candidate(
     for _attempt in range(3):
         with _candidate_reader(cand_root, create=False) as locked:
             if not locked:
-                if cand_root.exists() or cand_root.is_symlink():
+                if _lstat_or_none(cand_root, context=f'Local semantic storage for "{spec.id}"') is not None:
                     cand_root = _ensure_ordinary_hierarchy(lib, spec.id)
                     continue
                 raise ValueError(
@@ -2587,16 +2730,13 @@ def search_local_candidate(
                     raise ValueError(reason or f'Local semantic shard "{wid}" failed integrity verification; rebuild "{spec.id}".')
 
             q_root = cand_root / 'queries'
-            if q_root.is_symlink() or (q_root.exists() and not _plain(q_root, directory=True)):
-                raise ValueError('Local semantic query cache directory must be an ordinary directory.')
+            _require_ordinary_dir_or_missing(q_root, 'Local semantic query cache directory must be an ordinary directory.')
             q_cache_dir = q_root / config_hash
-            if q_cache_dir.is_symlink() or (q_cache_dir.exists() and not _plain(q_cache_dir, directory=True)):
-                raise ValueError('Local semantic query cache directory must be an ordinary directory.')
+            _require_ordinary_dir_or_missing(q_cache_dir, 'Local semantic query cache directory must be an ordinary directory.')
             q_stem = provider.canonical_hash({'query': query, 'kind': 'query', 'config': config})
             q_path = q_cache_dir / f'{q_stem}.npy'
 
-            if q_path.is_symlink() or (q_path.exists() and not _plain(q_path)):
-                raise ValueError('Local semantic query cache file must be an ordinary regular file.')
+            _require_ordinary_file_or_missing(q_path, 'Local semantic query cache file must be an ordinary regular file.')
             q_vec: np.ndarray | None = None
             try:
                 q_fd = _open_regular_nofollow(q_path, os.O_RDONLY)
@@ -2853,13 +2993,13 @@ def local_candidate_coverage(lib, candidate_id: str) -> dict[str, Any]:
     ready = False
 
     for _attempt in range(3):
-        with _candidate_reader(cand_root, create=False) as locked:
-            if not locked:
-                if cand_root.exists() or cand_root.is_symlink():
-                    cand_root = _ensure_ordinary_hierarchy(lib, spec.id)
-                    continue
-                break
-            try:
+        try:
+            with _candidate_reader(cand_root, create=False) as locked:
+                if not locked:
+                    if _lstat_or_none(cand_root, context=f'Local semantic storage for "{spec.id}"') is not None:
+                        cand_root = _ensure_ordinary_hierarchy(lib, spec.id)
+                        continue
+                    break
                 raw = _read_json_strict_dict(cand_root / 'current.json')
                 if raw is not None:
                     info = _validate_generation_manifest(cand_root, raw, spec=spec)
@@ -2877,9 +3017,10 @@ def local_candidate_coverage(lib, candidate_id: str) -> dict[str, Any]:
                             ready = False
                             corrupt_error = reason or f'Local semantic shard "{wid}" failed integrity verification.'
                             break
-            except ValueError as exc:
-                corrupt_error = str(exc)
-            break
+        except (ValueError, OSError) as exc:
+            ready = False
+            corrupt_error = str(exc)
+        break
 
     pending = (not ready) or (active_gen is not None and (info or {}).get('exact_generation') != active_gen)
     state_label = (
@@ -2934,10 +3075,10 @@ def local_candidate_status(
     cov = local_candidate_coverage(lib, spec.id)
     cand_root = _ensure_ordinary_hierarchy(lib, spec.id)
 
-    if include_storage_scan and cand_root.exists():
+    if include_storage_scan and _plain(cand_root, directory=True):
         storage_bytes = _dir_logical_bytes(cand_root)
-        cache_bytes = _dir_logical_bytes(cand_root / 'cache') if (cand_root / 'cache').exists() else 0
-        shards_bytes = _dir_logical_bytes(cand_root / 'shards') if (cand_root / 'shards').exists() else 0
+        cache_bytes = _dir_logical_bytes(cand_root / 'cache') if _plain(cand_root / 'cache', directory=True) else 0
+        shards_bytes = _dir_logical_bytes(cand_root / 'shards') if _plain(cand_root / 'shards', directory=True) else 0
     else:
         storage_bytes = 0
         cache_bytes = 0
