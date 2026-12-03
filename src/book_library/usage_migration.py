@@ -1969,6 +1969,21 @@ def _recover_pending_migrations_locked(lib, *, allow_diverged_backup_id: str | N
     if not mig_dir.is_dir():
         return
 
+    history_entries = _read_history_strict(lib)
+    committed_receipt_ids = {
+        entry['receipt_id']
+        for entry in history_entries
+        if isinstance(entry.get('receipt_id'), str) and entry['receipt_id'].strip()
+    }
+    actions_by_backup: dict[str, list[str]] = defaultdict(list)
+    for entry in history_entries:
+        actions_by_backup[entry['backup_id']].append(entry['action'])
+    rolled_back_only_backups = {
+        bid
+        for bid, actions in actions_by_backup.items()
+        if actions[-1] == 'rollback' and 'apply' not in actions
+    }
+
     # 1. Recover interrupted rollback marker (.pending-rollback.json), if present.
     pending_rb_path = mig_dir / PENDING_ROLLBACK_FILENAME
     if pending_rb_path.exists():
@@ -2006,26 +2021,40 @@ def _recover_pending_migrations_locked(lib, *, allow_diverged_backup_id: str | N
         )
         if pending_receipt['action'] != 'rollback' or pending_receipt['backup_id'] != pending_backup_id:
             raise ValueError('Pending rollback receipt does not match backup_id.')
+        pending_rb_receipt_id = pending_receipt.get('receipt_id')
+        if not isinstance(pending_rb_receipt_id, str) or not pending_rb_receipt_id.strip():
+            raise ValueError('Pending rollback receipt must include a non-empty receipt_id.')
 
-        live_usage = _file_digest_info(usage_path)
-        live_projects = _file_digest_info(projects_path)
-        if _digest_matches(live_usage, exp_usage) and _digest_matches(live_projects, exp_projects):
-            _append_history_atomic(lib, pending_receipt, dedup=True)
+        if pending_rb_receipt_id in committed_receipt_ids:
             _unlink_if_exists_durable(pending_rb_path)
-        elif _digest_matches(live_usage, pre_usage) and _digest_matches(live_projects, pre_projects):
-            _unlink_if_exists_durable(pending_rb_path)
-        elif _digest_matches(live_projects, exp_projects) and _digest_matches(live_usage, pre_usage):
-            _, manifest, backup_payloads = _load_and_verify_backup(lib, pending_backup_id)
-            if not _digest_matches(manifest['files'][USAGE_FILENAME], exp_usage):
-                raise ValueError('Pending rollback backup usage digest does not match expected state.')
-            _restore_file(usage_path, backup_payloads[USAGE_FILENAME])
-            _append_history_atomic(lib, pending_receipt, dedup=True)
-            _unlink_if_exists_durable(pending_rb_path)
-        elif allow_diverged_backup_id != pending_backup_id:
-            raise ValueError(
-                f'Found an interrupted rollback marker ({PENDING_ROLLBACK_FILENAME}) for backup '
-                f'{pending_backup_id!r} whose live files diverged; pass --backup {pending_backup_id} --force to restore it.'
-            )
+        else:
+            live_usage = _file_digest_info(usage_path)
+            live_projects = _file_digest_info(projects_path)
+            if _digest_matches(live_usage, exp_usage) and _digest_matches(live_projects, exp_projects):
+                _append_history_atomic(lib, pending_receipt, dedup=True)
+                committed_receipt_ids.add(pending_rb_receipt_id)
+                actions_by_backup[pending_backup_id].append('rollback')
+                if 'apply' not in actions_by_backup[pending_backup_id]:
+                    rolled_back_only_backups.add(pending_backup_id)
+                _unlink_if_exists_durable(pending_rb_path)
+            elif _digest_matches(live_usage, pre_usage) and _digest_matches(live_projects, pre_projects):
+                _unlink_if_exists_durable(pending_rb_path)
+            elif _digest_matches(live_projects, exp_projects) and _digest_matches(live_usage, pre_usage):
+                _, manifest, backup_payloads = _load_and_verify_backup(lib, pending_backup_id)
+                if not _digest_matches(manifest['files'][USAGE_FILENAME], exp_usage):
+                    raise ValueError('Pending rollback backup usage digest does not match expected state.')
+                _restore_file(usage_path, backup_payloads[USAGE_FILENAME])
+                _append_history_atomic(lib, pending_receipt, dedup=True)
+                committed_receipt_ids.add(pending_rb_receipt_id)
+                actions_by_backup[pending_backup_id].append('rollback')
+                if 'apply' not in actions_by_backup[pending_backup_id]:
+                    rolled_back_only_backups.add(pending_backup_id)
+                _unlink_if_exists_durable(pending_rb_path)
+            elif allow_diverged_backup_id != pending_backup_id:
+                raise ValueError(
+                    f'Found an interrupted rollback marker ({PENDING_ROLLBACK_FILENAME}) for backup '
+                    f'{pending_backup_id!r} whose live files diverged; pass --backup {pending_backup_id} --force to restore it.'
+                )
 
     # 2. Recover any interrupted apply backups (manifest status == 'applying').
     backups_dir = mig_dir / BACKUPS_DIRNAME
@@ -2060,6 +2089,21 @@ def _recover_pending_migrations_locked(lib, *, allow_diverged_backup_id: str | N
         )
         if pending_receipt['action'] != 'apply' or pending_receipt['backup_id'] != child.name:
             raise ValueError(f'Incomplete migration backup {child.name!r} pending_receipt does not match backup_id.')
+        pending_apply_receipt_id = pending_receipt.get('receipt_id')
+        if not isinstance(pending_apply_receipt_id, str) or not pending_apply_receipt_id.strip():
+            raise ValueError(f'Incomplete migration backup {child.name!r} pending_receipt must include a non-empty receipt_id.')
+
+        if pending_apply_receipt_id in committed_receipt_ids:
+            manifest['status'] = 'applied'
+            manifest.pop('pending_receipt', None)
+            _atomic_json_fsync(manifest_path, manifest)
+            continue
+        if child.name in rolled_back_only_backups:
+            manifest['status'] = 'failed_reverted'
+            manifest['post_apply_files'] = None
+            manifest.pop('pending_receipt', None)
+            _atomic_json_fsync(manifest_path, manifest)
+            continue
 
         pre_files = manifest['files']
         live_usage = _file_digest_info(usage_path)
