@@ -1370,3 +1370,21 @@ def test_recovery_fsyncs_log_before_head_commit_and_recover_locks_existing_recor
     assert recover_calls == [True]
     assert in_write_lock['held'] is False
 
+
+@pytest.mark.parametrize('err_code', ['EBADF', 'EINVAL', 'EOPNOTSUPP'])
+def test_fsync_dir_propagates_fsync_errors_honestly(tmp_path, monkeypatch, err_code):
+    """_fsync_dir must propagate os.fsync OSErrors rather than silently claiming durability."""
+    import errno
+    import os
+    from book_library.work_record.store import _fsync_dir
+
+    code = getattr(errno, err_code)
+
+    def fail_fsync(_fd):
+        raise OSError(code, f'Simulated {err_code}')
+
+    monkeypatch.setattr(os, 'fsync', fail_fsync)
+    with pytest.raises(OSError) as exc_info:
+        _fsync_dir(tmp_path)
+    assert exc_info.value.errno == code
+

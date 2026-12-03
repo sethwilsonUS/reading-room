@@ -6,7 +6,6 @@ Operates on any directory supplied by a caller with zero dependency on
 from __future__ import annotations
 
 import contextlib
-import errno
 import fcntl
 import json
 import os
@@ -54,9 +53,6 @@ def _fsync_dir(path: Path) -> None:
     dir_fd = os.open(path, flags)
     try:
         os.fsync(dir_fd)
-    except OSError as exc:
-        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EOPNOTSUPP):
-            raise
     finally:
         os.close(dir_fd)
 
