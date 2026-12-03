@@ -1501,6 +1501,135 @@ def test_crash_recovery_for_interrupted_apply_and_rollback(tmp_path, monkeypatch
     assert (lib3.state / USAGE_FILENAME).read_bytes() == pre_usage_again
     assert not (lib3.state / MIGRATIONS_DIRNAME / PENDING_ROLLBACK_FILENAME).exists()
 
+    # --- Case 6: Crash between apply `_append_history_atomic` and manifest='applied', followed by normal usage event. ---
+    lib6 = Library(tmp_path / 'books_crash_apply_post_history')
+    _seed_events(lib6, [
+        {'id': 'ph1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
+    ])
+    p6 = lib6.propose_usage_migration(out='p6.json')
+    real_atomic_json_fsync = um._atomic_json_fsync
+
+    def crash_on_manifest_applied(path: Path, data) -> None:
+        if path.name == 'manifest.json' and isinstance(data, dict) and data.get('status') == 'applied':
+            raise OSError('Simulated crash after history commit before manifest applied update')
+        real_atomic_json_fsync(path, data)
+
+    monkeypatch.setattr(um, '_atomic_json_fsync', crash_on_manifest_applied)
+    with pytest.raises(OSError, match='before manifest applied update'):
+        lib6.apply_usage_migration(p6['plan_path'], confirm=True)
+    monkeypatch.setattr(um, '_atomic_json_fsync', real_atomic_json_fsync)
+
+    bak6_dirs = list((lib6.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME).iterdir())
+    assert len(bak6_dirs) == 1
+    assert json.loads((bak6_dirs[0] / 'manifest.json').read_text(encoding='utf-8'))['status'] == 'applying'
+
+    # Legitimately record a post-apply usage event so live usage.jsonl diverges from post_apply_files.
+    lib6.record_usage({'kind': 'used', 'project': 'post-apply-note', 'evidence': 'E_post_apply'})
+
+    # Next apply cleanly finalizes manifest='applied' via committed receipt_id without wedging!
+    p6_replay = lib6.apply_usage_migration(p6['plan_path'], confirm=True)
+    assert p6_replay['already_applied'] is True
+    manifest6 = json.loads((bak6_dirs[0] / 'manifest.json').read_text(encoding='utf-8'))
+    assert manifest6['status'] == 'applied'
+    assert 'pending_receipt' not in manifest6
+    assert any(ev.get('project') == 'post-apply-note' for ev in lib6.usage(limit=50))
+
+    # --- Case 7: Crash between rollback `_append_history_atomic` and unlinking `.pending-rollback.json` + post-event. ---
+    lib7 = Library(tmp_path / 'books_crash_rb_post_history')
+    _seed_events(lib7, [
+        {'id': 'prb1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
+    ])
+    p7 = lib7.propose_usage_migration(out='p7.json')
+    app7 = lib7.apply_usage_migration(p7['plan_path'], confirm=True)
+    real_unlink_durable = um._unlink_if_exists_durable
+
+    def crash_on_unlink_pending_rb(path: Path) -> None:
+        if path.name == PENDING_ROLLBACK_FILENAME:
+            raise OSError('Simulated crash after rollback history commit before unlinking pending marker')
+        real_unlink_durable(path)
+
+    monkeypatch.setattr(um, '_unlink_if_exists_durable', crash_on_unlink_pending_rb)
+    with pytest.raises(OSError, match='before unlinking pending marker'):
+        lib7.rollback_usage_migration(app7['backup_id'])
+    monkeypatch.setattr(um, '_unlink_if_exists_durable', real_unlink_durable)
+    assert (lib7.state / MIGRATIONS_DIRNAME / PENDING_ROLLBACK_FILENAME).exists()
+
+    # Record a post-rollback usage event so live usage.jsonl diverges from expected_restored_files.
+    lib7.record_usage({'kind': 'used', 'project': 'post-rb-note', 'evidence': 'E_post_rb'})
+
+    # Next proposal + apply unlinks .pending-rollback.json cleanly via committed receipt_id & preserves post-rb event!
+    p7_after = lib7.propose_usage_migration(out='p7-after.json')
+    app7_after = lib7.apply_usage_migration(p7_after['plan_path'], confirm=True)
+    assert app7_after['applied'] is True
+    assert not (lib7.state / MIGRATIONS_DIRNAME / PENDING_ROLLBACK_FILENAME).exists()
+    assert any(ev.get('project') == 'post-rb-note' for ev in lib7.usage(limit=50))
+
+    # --- Case 8: Forced rollback of diverged 'applying' backup crashes before flipping manifest + post-event. ---
+    lib8 = Library(tmp_path / 'books_crash_force_rb_applying')
+    _seed_events(lib8, [
+        {'id': 'frb1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
+    ])
+    p8 = lib8.propose_usage_migration(out='p8.json')
+
+    def crash_mid_apply_8(path: Path, data: bytes) -> None:
+        if path == lib8.state / USAGE_FILENAME:
+            raise BaseException('Simulated mid-apply crash')
+        real_atomic_bytes(path, data)
+
+    monkeypatch.setattr(um, '_atomic_bytes', crash_mid_apply_8)
+    with pytest.raises(BaseException, match='Simulated mid-apply crash'):
+        lib8.apply_usage_migration(p8['plan_path'], confirm=True)
+    monkeypatch.setattr(um, '_atomic_bytes', real_atomic_bytes)
+
+    bak8_dir = next((lib8.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME).iterdir())
+    # Edit usage.jsonl so bak8 is a diverged 'applying' backup requiring --force rollback.
+    lib8.record_usage({'kind': 'used', 'project': 'diverged-edit', 'evidence': 'E_div'})
+
+    def crash_on_manifest_failed_reverted(path: Path, data) -> None:
+        if path.name == 'manifest.json' and isinstance(data, dict) and data.get('status') == 'failed_reverted':
+            raise OSError('Simulated crash before flipping applying manifest to failed_reverted')
+        real_atomic_json_fsync(path, data)
+
+    monkeypatch.setattr(um, '_atomic_json_fsync', crash_on_manifest_failed_reverted)
+    with pytest.raises(OSError, match='flipping applying manifest'):
+        lib8.rollback_usage_migration(bak8_dir.name, force=True)
+    monkeypatch.setattr(um, '_atomic_json_fsync', real_atomic_json_fsync)
+    assert json.loads((bak8_dir / 'manifest.json').read_text(encoding='utf-8'))['status'] == 'applying'
+
+    # Record a post-rollback event, then verify next apply flips bak8 via rolled_back_only_backups cleanly!
+    lib8.record_usage({'kind': 'used', 'project': 'post-force-rb', 'evidence': 'E_post_frb'})
+    p8_after = lib8.propose_usage_migration(out='p8-after.json')
+    app8_after = lib8.apply_usage_migration(p8_after['plan_path'], confirm=True)
+    assert app8_after['applied'] is True
+    assert json.loads((bak8_dir / 'manifest.json').read_text(encoding='utf-8'))['status'] == 'failed_reverted'
+    assert any(ev.get('project') == 'post-force-rb' for ev in lib8.usage(limit=50))
+
+    # --- Case 9: Staged pending_receipt missing receipt_id fails closed with ValueError. ---
+    pending_path = lib8.state / MIGRATIONS_DIRNAME / PENDING_ROLLBACK_FILENAME
+    pending_path.write_text(
+        json.dumps({
+            'schema_version': 1,
+            'backup_id': bak8_dir.name,
+            'created_at': '2026-12-01T12:00:00+00:00',
+            'expected_restored_files': {
+                USAGE_FILENAME: {'existed': False, 'sha256': None, 'size': 0},
+                PROJECTS_STORE_FILENAME: {'existed': False, 'sha256': None, 'size': 0},
+            },
+            'live_before_files': {
+                USAGE_FILENAME: {'existed': False, 'sha256': None, 'size': 0},
+                PROJECTS_STORE_FILENAME: {'existed': False, 'sha256': None, 'size': 0},
+            },
+            'pending_receipt': {
+                'action': 'rollback',
+                'backup_id': bak8_dir.name,
+                'plan_sha256': 'a' * 64,
+            },
+        }) + '\n',
+        encoding='utf-8',
+    )
+    with pytest.raises(ValueError, match='non-empty receipt_id'):
+        lib8.rollback_usage_migration()
+
 
 def test_multi_plan_default_rollback_stack_and_explicit_backup_after_newer_apply(tmp_path):
     lib = Library(tmp_path / 'books')
