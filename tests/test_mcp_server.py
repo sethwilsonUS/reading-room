@@ -11,10 +11,10 @@ import warnings
 
 import anyio
 import jsonschema
+from mcp import types
 from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.shared.exceptions import MCPDeprecationWarning, MCPError
-import mcp_types as types
 import pytest
 
 from book_library.cli import main as cli_main, parser as cli_parser, run as cli_run
@@ -355,8 +355,17 @@ def test_stdio_only_no_network_listener_and_no_deprecation_warnings(tmp_path, mo
     assert caps.resources is None
     assert caps.prompts is None
 
-    # Confirm our MCP server package itself never imports HTTP/SSE transport modules.
-    forbidden_prefixes = ('uvicorn', 'fastapi', 'starlette', 'sse_starlette', 'mcp.server.sse', 'mcp.server.streamable_http')
+    # Confirm our MCP server package never imports HTTP/SSE transports or undeclared mcp_types directly,
+    # and avoids Path.glob() in favor of fail-closed os.scandir().
+    forbidden_prefixes = (
+        'uvicorn',
+        'fastapi',
+        'starlette',
+        'sse_starlette',
+        'mcp.server.sse',
+        'mcp.server.streamable_http',
+        'mcp_types',
+    )
     for py_file in (REPO_ROOT / 'src' / 'book_library' / 'mcp_server').glob('*.py'):
         tree = ast.parse(py_file.read_text(encoding='utf-8'), filename=str(py_file))
         for node in ast.walk(tree):
@@ -365,6 +374,8 @@ def test_stdio_only_no_network_listener_and_no_deprecation_warnings(tmp_path, mo
                     assert not alias.name.startswith(forbidden_prefixes), f'{py_file.name} imports {alias.name}'
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert not node.module.startswith(forbidden_prefixes), f'{py_file.name} imports from {node.module}'
+            elif isinstance(node, ast.Attribute) and node.attr in ('glob', 'rglob'):
+                raise AssertionError(f'{py_file.name} uses .{node.attr}() instead of os.scandir()')
 
 
 def test_search_cli_parity_and_stateless_cross_process_continuation(tmp_path):
@@ -1176,3 +1187,213 @@ def test_verifier_regressions_symlinks_corrupt_snapshots_and_eviction(tmp_path, 
     )
     assert (cont_dir / f'{newest}.json').is_file()
     assert len(list(cont_dir.glob('*.json'))) == MAX_CONTINUATION_SNAPSHOTS
+
+
+def test_coderabbit_preemption_surrogates_pending_governance_locks_and_corrupt_store(tmp_path):
+    """Verify unpaired surrogates, pending governance/work-record crash recovery, lock symlinks, and corrupt store isolation."""
+    from book_library.mcp_server.handles import CONTINUATIONS_LOCK_FILENAME, SIGNING_LOCK_FILENAME
+    from book_library.projects import STORE_FILENAME
+    from book_library.work_record.chain import build_entry, build_pending, canonical_json
+    from book_library.work_record.models import Actor
+    from book_library.work_record.store import PENDING_FILENAME
+
+    root = tmp_path / 'books'
+    lib = _seed_synthetic_library(root)
+    course = lib.create_course(term='Spring 2027', title='Recovery Seminar')
+    course_proj = lib.create_project(title='Pending Pause Project', course_id=course['id'])
+    standalone_proj = lib.create_project(title='Pending Enable Project')
+    pending_log_proj = lib.create_project(title='Pending Crash Log Project', course_id=course['id'])
+
+    server = create_mcp_server(lib)
+    projects_path = lib.state / STORE_FILENAME
+
+    async def exercise_preemption() -> None:
+        async with Client(
+            server,
+            client_info=types.Implementation(name='PreemptAgent', version='1.0'),
+            mode='auto',
+        ) as client:
+            await client.list_tools()
+
+            # 1. Unpaired UTF-16 surrogates rejected cleanly at tool input boundary.
+            bad_agent = await client.call_tool(
+                'open_project',
+                {'project_id': course_proj['id'], 'agent_name': 'Bad\ud800Agent'},
+            )
+            assert bad_agent.is_error is True
+            assert bad_agent.structured_content['error']['code'] == 'invalid_arguments'
+
+            h_course = (
+                await client.call_tool('open_project', {'project_id': course_proj['id']})
+            ).structured_content['project_handle']
+            h_standalone = (
+                await client.call_tool('open_project', {'project_id': standalone_proj['id']})
+            ).structured_content['project_handle']
+            h_pending_log = (
+                await client.call_tool('open_project', {'project_id': pending_log_proj['id']})
+            ).structured_content['project_handle']
+
+            bad_query = await client.call_tool(
+                'search',
+                {'project_handle': h_course, 'query': 'copper \ud800 birds'},
+            )
+            assert bad_query.is_error is True
+            assert bad_query.structured_content['error']['code'] == 'invalid_arguments'
+
+            # Snapshot with unpaired surrogate inside warnings/holdings_gap fails cleanly as continuation_expired.
+            paged = await client.call_tool(
+                'search',
+                {'project_handle': h_standalone, 'query': 'copper birds', 'page_size': 1},
+            )
+            assert not paged.is_error
+            cont = paged.structured_content['continuation']
+            cont_dir = lib.state / MCP_STATE_DIRNAME / CONTINUATIONS_DIRNAME
+            snap_path = next(cont_dir.glob('*.json'))
+            raw_snap = json.loads(snap_path.read_text(encoding='utf-8'))
+            raw_snap['search_payload']['warnings'] = ['bad\ud800warning']
+            snap_path.write_text(json.dumps(raw_snap, ensure_ascii=True), encoding='utf-8')
+            bad_snap = await client.call_tool(
+                'continue_search',
+                {'project_handle': h_standalone, 'continuation': cont},
+            )
+            assert bad_snap.is_error is True
+            assert bad_snap.structured_content['error']['code'] == 'continuation_expired'
+
+            # 2. Pending governance event (False -> True) on standalone_proj flushes before search & records!
+            store_data = json.loads(projects_path.read_text(encoding='utf-8'))
+            store_data['projects'][standalone_proj['id']]['work_record_pending_event'] = {
+                'entry_id': 'wre_pendingenable0001',
+                'entry_type': 'work_record_enabled',
+                'producer': 'reading_room',
+                'summary': 'Enabled Project work record.',
+                'details': {'enabled': True, 'source': 'project'},
+                'target_updates': {'work_record_enabled': True},
+            }
+            projects_path.write_text(json.dumps(store_data), encoding='utf-8')
+
+            res_en = await client.call_tool(
+                'search',
+                {'project_handle': h_standalone, 'query': 'copper birds'},
+            )
+            assert not res_en.is_error, res_en.content
+            assert res_en.structured_content['work_record_recorded'] is True
+            wr_en = lib.project_work_record(standalone_proj['id'])
+            assert wr_en['enabled'] is True
+            assert wr_en['verification']['valid'] is True
+            assert [e['entry_type'] for e in wr_en['entries']] == ['work_record_enabled', 'agent_search']
+
+            # 3. Pending governance event (True -> False) on course_proj flushes cleanly; search succeeds without recording!
+            store_data = json.loads(projects_path.read_text(encoding='utf-8'))
+            store_data['projects'][course_proj['id']]['work_record_pending_event'] = {
+                'entry_id': 'wre_pendingpause0001',
+                'entry_type': 'work_record_disabled',
+                'producer': 'reading_room',
+                'summary': 'Paused Project work record. Existing entries remain intact.',
+                'details': {'enabled': False, 'retained': True},
+                'target_updates': {'work_record_enabled': False},
+            }
+            projects_path.write_text(json.dumps(store_data), encoding='utf-8')
+
+            res_dis = await client.call_tool(
+                'search',
+                {'project_handle': h_course, 'query': 'copper birds'},
+            )
+            assert not res_dis.is_error, res_dis.content
+            assert res_dis.structured_content['work_record_recorded'] is False
+            assert res_dis.structured_content['work_record_entry_id'] is None
+            wr_dis = lib.project_work_record(course_proj['id'])
+            assert wr_dis['enabled'] is False
+            assert wr_dis['verification']['valid'] is True
+            assert wr_dis['entries'][-1]['entry_type'] == 'work_record_disabled'
+
+            # 4. Staged crash-recovery pending.json in work-records/ recovers cleanly during MCP search!
+            rec_dir = lib.state / WORK_RECORDS_DIRNAME / pending_log_proj['id']
+            existing = lib.project_work_record(pending_log_proj['id'])['entries']
+            assert len(existing) == 1
+            staged_entry = build_entry(
+                record_id=pending_log_proj['id'],
+                seq=2,
+                prev_hash=existing[-1]['content_hash'],
+                actor=Actor.user(),
+                entry_type='author_note',
+                category='author_work',
+                producer='reading_room',
+                attestation='system_recorded',
+                summary='Staged before simulated crash.',
+                details={},
+                entry_id='wre_stagedbeforemcp01',
+            )
+            pending_payload = build_pending(
+                record_id=pending_log_proj['id'],
+                expected_entry_count=1,
+                expected_head_seq=1,
+                expected_head_hash=existing[-1]['content_hash'],
+                entry=staged_entry,
+            )
+            (rec_dir / PENDING_FILENAME).write_text(json.dumps(pending_payload), encoding='utf-8')
+            with (rec_dir / LOG_FILENAME).open('ab') as log_f:
+                log_f.write((canonical_json(staged_entry.to_dict()) + '\n').encode('utf-8'))
+
+            res_rec = await client.call_tool(
+                'search',
+                {'project_handle': h_pending_log, 'query': 'copper birds'},
+            )
+            assert not res_rec.is_error, res_rec.content
+            assert res_rec.structured_content['work_record_recorded'] is True
+            wr_rec = lib.project_work_record(pending_log_proj['id'])
+            assert wr_rec['verification']['valid'] is True
+            assert [e['entry_type'] for e in wr_rec['entries']] == [
+                'work_record_enabled',
+                'author_note',
+                'agent_search',
+            ]
+            assert not (rec_dir / PENDING_FILENAME).exists()
+
+            # 5. Corrupt projects.json reports tool_error (not invalid_arguments misblaming project_id),
+            # while core Library.search remains unaffected.
+            saved_projects = projects_path.read_text(encoding='utf-8')
+            projects_path.write_text('{"corrupt": true, "projects": "not-an-object"}', encoding='utf-8')
+            try:
+                corrupt_open = await client.call_tool('open_project', {'project_id': course_proj['id']})
+                assert corrupt_open.is_error is True
+                assert corrupt_open.structured_content['error']['code'] == 'tool_error'
+                corrupt_list = await client.call_tool('list_projects', {})
+                assert corrupt_list.is_error is True
+                assert corrupt_list.structured_content['error']['code'] == 'tool_error'
+                assert len(lib.search('copper birds', engine='exact')['direct']) >= 4
+            finally:
+                projects_path.write_text(saved_projects, encoding='utf-8')
+
+            # 6. Symlinked lock files inside .library/mcp/ are refused without following.
+            mcp_dir = lib.state / MCP_STATE_DIRNAME
+            outside_target = tmp_path / 'outside-lock.txt'
+            outside_target.write_text('do-not-touch', encoding='utf-8')
+
+            cont_lock = mcp_dir / CONTINUATIONS_LOCK_FILENAME
+            if cont_lock.exists():
+                cont_lock.unlink()
+            cont_lock.symlink_to(outside_target)
+            try:
+                lock_refused = await client.call_tool(
+                    'search',
+                    {'project_handle': h_pending_log, 'query': 'copper birds', 'page_size': 1},
+                )
+                assert lock_refused.is_error is True
+                assert 'ordinary file' in lock_refused.structured_content['error']['message']
+            finally:
+                cont_lock.unlink()
+
+            sign_lock = mcp_dir / SIGNING_LOCK_FILENAME
+            if sign_lock.exists():
+                sign_lock.unlink()
+            sign_lock.symlink_to(outside_target)
+            try:
+                sign_refused = await client.call_tool('open_project', {'project_id': pending_log_proj['id']})
+                assert sign_refused.is_error is True
+                assert 'ordinary file' in sign_refused.structured_content['error']['message']
+            finally:
+                sign_lock.unlink()
+
+            assert outside_target.read_text(encoding='utf-8') == 'do-not-touch'
+
+    anyio.run(exercise_preemption)

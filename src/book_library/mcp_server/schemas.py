@@ -31,7 +31,16 @@ class MCPToolError(Exception):
         return {'error': error}
 
 
+def _assert_utf8_encodable(value: str, label: str) -> str:
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        raise ValueError(f'{label} must contain valid Unicode text without unpaired surrogates.') from None
+    return value
+
+
 def _reject_line_control_chars(value: str, label: str) -> str:
+    _assert_utf8_encodable(value, label)
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise ValueError(f'{label} cannot contain control characters or line breaks.')
     cleaned = value.strip()
@@ -41,12 +50,14 @@ def _reject_line_control_chars(value: str, label: str) -> str:
 
 
 def _reject_token_control_or_space(value: str, label: str) -> str:
+    _assert_utf8_encodable(value, label)
     if any(ord(ch) <= 32 or ord(ch) == 127 for ch in value):
         raise ValueError(f'{label} cannot contain whitespace or control characters.')
     return value
 
 
 def _validate_query_text(value: str) -> str:
+    _assert_utf8_encodable(value, 'Query')
     normalized = value.replace('\r\n', '\n').replace('\r', '\n')
     if any((ord(ch) < 32 and ch not in ('\n', '\t')) or ord(ch) == 127 for ch in normalized):
         raise ValueError('Query cannot contain control characters.')

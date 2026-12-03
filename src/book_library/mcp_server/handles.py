@@ -9,6 +9,7 @@ import base64
 import contextlib
 from dataclasses import dataclass
 import datetime as dt
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -18,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import tempfile
 import time
 from typing import Any, Iterator
@@ -33,6 +35,7 @@ from .schemas import (
     MIN_PAGE_CHARS,
     MCPToolError,
     SearchFiltersInput,
+    _assert_utf8_encodable,
     _reject_line_control_chars,
     _validate_query_text,
     search_hit_from_service,
@@ -91,6 +94,36 @@ def _assert_ordinary_file(path: Path, label: str) -> None:
         raise ValueError(f'{label} must be an ordinary file.')
 
 
+def _fsync_dir(path: Path) -> None:
+    """Flush directory entry changes (mkdir, rename, unlink) to stable storage."""
+    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
+    dir_fd = os.open(path, flags)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _open_regular_nofollow(path: Path, flags: int, label: str, *, mode: int = 0o600) -> int:
+    """Open an ordinary file without following symlinks and verify `S_ISREG` on the fd."""
+    _assert_ordinary_file(path, label)
+    open_flags = flags | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(path, open_flags, mode)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise ValueError(f'{label} must be an ordinary file.') from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f'{label} must be an ordinary file.')
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
 def _mcp_dir(lib) -> Path:
     _assert_ordinary_dir(lib.state, 'Library state directory')
     folder = lib.state / MCP_STATE_DIRNAME
@@ -100,11 +133,17 @@ def _mcp_dir(lib) -> Path:
 
 def _ensure_mcp_dir(lib) -> Path:
     _assert_ordinary_dir(lib.state, 'Library state directory')
+    state_existed = lib.state.exists()
     lib.state.mkdir(parents=True, exist_ok=True)
+    if not state_existed:
+        _fsync_dir(lib.state.parent)
     folder = lib.state / MCP_STATE_DIRNAME
     _assert_ordinary_dir(folder, 'MCP state directory')
+    folder_existed = folder.exists()
     folder.mkdir(mode=0o700, exist_ok=True)
     _assert_ordinary_dir(folder, 'MCP state directory')
+    if not folder_existed:
+        _fsync_dir(lib.state)
     return folder
 
 
@@ -138,26 +177,31 @@ def _canonical_json_bytes(payload: dict[str, Any]) -> bytes:
 def _load_or_create_signing_key(lib) -> bytes:
     folder = _ensure_mcp_dir(lib)
     lock_path = folder / SIGNING_LOCK_FILENAME
-    _assert_ordinary_file(lock_path, 'MCP signing lock')
-    with lock_path.open('a+b') as lock_file:
+    lock_fd = _open_regular_nofollow(lock_path, os.O_RDWR | os.O_CREAT, 'MCP signing lock', mode=0o600)
+    with os.fdopen(lock_fd, 'r+b') as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
             key_path = folder / SIGNING_KEY_FILENAME
-            _assert_ordinary_file(key_path, 'MCP signing key')
-            if key_path.exists():
-                raw = key_path.read_bytes()
+            try:
+                key_fd = _open_regular_nofollow(key_path, os.O_RDONLY, 'MCP signing key')
+            except FileNotFoundError:
+                key_fd = None
+            if key_fd is not None:
+                with os.fdopen(key_fd, 'rb') as key_stream:
+                    raw = key_stream.read()
                 if len(raw) == SIGNING_KEY_BYTES:
                     return raw
                 raise ValueError('Private MCP signing key is corrupted; remove .library/mcp/signing.key to regenerate handles.')
             secret = secrets.token_bytes(SIGNING_KEY_BYTES)
             fd, temp_name = tempfile.mkstemp(prefix='.signing.key.', dir=folder)
             try:
-                os.chmod(temp_name, 0o600)
+                os.fchmod(fd, 0o600)
                 with os.fdopen(fd, 'wb') as stream:
                     stream.write(secret)
                     stream.flush()
                     os.fsync(stream.fileno())
                 os.replace(temp_name, key_path)
+                _fsync_dir(folder)
             finally:
                 if os.path.exists(temp_name):
                     os.unlink(temp_name)
@@ -169,10 +213,12 @@ def _load_or_create_signing_key(lib) -> bytes:
 def _read_existing_signing_key(lib) -> bytes | None:
     folder = _mcp_dir(lib)
     key_path = folder / SIGNING_KEY_FILENAME
-    if not key_path.exists() and not key_path.is_symlink():
+    try:
+        key_fd = _open_regular_nofollow(key_path, os.O_RDONLY, 'MCP signing key')
+    except FileNotFoundError:
         return None
-    _assert_ordinary_file(key_path, 'MCP signing key')
-    raw = key_path.read_bytes()
+    with os.fdopen(key_fd, 'rb') as key_stream:
+        raw = key_stream.read()
     if len(raw) != SIGNING_KEY_BYTES:
         raise ValueError('Private MCP signing key is corrupted; remove .library/mcp/signing.key to regenerate handles.')
     return raw
@@ -288,11 +334,14 @@ def _continuations_lock(lib, *, exclusive: bool) -> Iterator[Path]:
     cont_dir = folder / CONTINUATIONS_DIRNAME
     if exclusive:
         _assert_ordinary_dir(cont_dir, 'MCP continuations directory')
+        cont_existed = cont_dir.exists()
         cont_dir.mkdir(mode=0o700, exist_ok=True)
         _assert_ordinary_dir(cont_dir, 'MCP continuations directory')
+        if not cont_existed:
+            _fsync_dir(folder)
         lock_path = folder / CONTINUATIONS_LOCK_FILENAME
-        _assert_ordinary_file(lock_path, 'MCP continuations lock')
-        with lock_path.open('a+b') as lock_file:
+        lock_fd = _open_regular_nofollow(lock_path, os.O_RDWR | os.O_CREAT, 'MCP continuations lock', mode=0o600)
+        with os.fdopen(lock_fd, 'r+b') as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
                 yield cont_dir
@@ -302,14 +351,12 @@ def _continuations_lock(lib, *, exclusive: bool) -> Iterator[Path]:
 
     _assert_ordinary_dir(cont_dir, 'MCP continuations directory')
     lock_path = folder / CONTINUATIONS_LOCK_FILENAME
-    if lock_path.is_symlink():
-        raise ValueError('MCP continuations lock must be an ordinary file.')
-    if not lock_path.exists():
+    try:
+        lock_fd = _open_regular_nofollow(lock_path, os.O_RDONLY, 'MCP continuations lock')
+    except FileNotFoundError:
         yield cont_dir
         return
-    if not lock_path.is_file():
-        raise ValueError('MCP continuations lock must be an ordinary file.')
-    with lock_path.open('rb') as lock_file:
+    with os.fdopen(lock_fd, 'rb') as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH)
         try:
             yield cont_dir
@@ -325,42 +372,50 @@ def _prune_snapshots_unlocked(
 ) -> None:
     evictable: list[tuple[float, int, Path]] = []
     keep_present = False
-    for child in cont_dir.iterdir():
-        if child.name.startswith('.') or child.is_symlink() or not child.is_file() or child.suffix != '.json':
-            continue
-        if keep_name is not None and child.name == keep_name:
-            keep_present = True
-            continue
-        try:
-            stat_info = child.stat()
-            raw = json.loads(child.read_text(encoding='utf-8'))
-            raw_exp = raw.get('expires_at') if isinstance(raw, dict) else None
-            if (
-                not isinstance(raw_exp, (int, float))
-                or isinstance(raw_exp, bool)
-                or not math.isfinite(float(raw_exp))
-            ):
-                expires_at = 0.0
+    with os.scandir(cont_dir) as entries:
+        for entry in entries:
+            name = entry.name
+            if name.startswith('.') or not name.endswith('.json') or entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                continue
+            if keep_name is not None and name == keep_name:
+                keep_present = True
+                continue
+            child = Path(entry.path)
+            try:
+                snap_fd = _open_regular_nofollow(child, os.O_RDONLY, 'MCP continuation snapshot')
+                with os.fdopen(snap_fd, 'rb') as stream:
+                    stat_info = os.fstat(stream.fileno())
+                    raw_text = stream.read().decode('utf-8')
+                raw = json.loads(raw_text)
+                raw_exp = raw.get('expires_at') if isinstance(raw, dict) else None
+                if (
+                    not isinstance(raw_exp, (int, float))
+                    or isinstance(raw_exp, bool)
+                    or not math.isfinite(float(raw_exp))
+                ):
+                    expires_at = 0.0
+                else:
+                    expires_at = float(raw_exp)
+                raw_created = raw.get('created_at') if isinstance(raw, dict) else None
+                if (
+                    isinstance(raw_created, (int, float))
+                    and not isinstance(raw_created, bool)
+                    and math.isfinite(float(raw_created))
+                ):
+                    created_at = float(raw_created)
+                else:
+                    created_at = 0.0
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, TypeError):
+                with contextlib.suppress(OSError):
+                    child.unlink()
+                continue
+            if expires_at <= now_ts:
+                with contextlib.suppress(OSError):
+                    child.unlink()
             else:
-                expires_at = float(raw_exp)
-            raw_created = raw.get('created_at') if isinstance(raw, dict) else None
-            if (
-                isinstance(raw_created, (int, float))
-                and not isinstance(raw_created, bool)
-                and math.isfinite(float(raw_created))
-            ):
-                created_at = float(raw_created)
-            else:
-                created_at = 0.0
-        except (OSError, ValueError, TypeError):
-            with contextlib.suppress(OSError):
-                child.unlink()
-            continue
-        if expires_at <= now_ts:
-            with contextlib.suppress(OSError):
-                child.unlink()
-        else:
-            evictable.append((created_at, stat_info.st_mtime_ns, child))
+                evictable.append((created_at, stat_info.st_mtime_ns, child))
     max_others = max(0, MAX_CONTINUATION_SNAPSHOTS - (1 if keep_present else 0))
     if len(evictable) > max_others:
         evictable.sort(key=lambda item: (item[0], item[1], item[2].name))
@@ -397,7 +452,7 @@ def save_search_snapshot(
         target = cont_dir / f'{snapshot_id}.json'
         fd, temp_name = tempfile.mkstemp(prefix='.snap.', dir=cont_dir)
         try:
-            os.chmod(temp_name, 0o600)
+            os.fchmod(fd, 0o600)
             with os.fdopen(fd, 'wb') as stream:
                 stream.write(raw_bytes)
                 stream.flush()
@@ -539,14 +594,22 @@ def _validate_snapshot_search_payload(search_payload: Any) -> tuple[list[dict[st
         raise MCPToolError('continuation_expired', corrupt_msg)
 
     holdings_gap = search_payload.get('holdings_gap')
-    if holdings_gap is not None and (
-        not isinstance(holdings_gap, str) or _has_illegal_multiline_control_chars(holdings_gap)
-    ):
-        raise MCPToolError('continuation_expired', corrupt_msg)
+    if holdings_gap is not None:
+        if not isinstance(holdings_gap, str) or _has_illegal_multiline_control_chars(holdings_gap):
+            raise MCPToolError('continuation_expired', corrupt_msg)
+        try:
+            _assert_utf8_encodable(holdings_gap, 'Holdings gap')
+        except ValueError:
+            raise MCPToolError('continuation_expired', corrupt_msg) from None
 
     warnings_val = search_payload.get('warnings', [])
     if not isinstance(warnings_val, list) or not all(isinstance(item, str) for item in warnings_val):
         raise MCPToolError('continuation_expired', corrupt_msg)
+    try:
+        for item in warnings_val:
+            _assert_utf8_encodable(item, 'Warning')
+    except ValueError:
+        raise MCPToolError('continuation_expired', corrupt_msg) from None
 
     coverage = search_payload.get('coverage', {})
     if not isinstance(coverage, dict):
@@ -615,15 +678,18 @@ def load_search_snapshot(
         target = raw_target.resolve()
         if target.parent != resolved_dir:
             raise MCPToolError('invalid_continuation', 'Invalid continuation snapshot path.')
-        _assert_ordinary_file(target, 'MCP continuation snapshot')
-        if not target.exists():
+        try:
+            snap_fd = _open_regular_nofollow(raw_target, os.O_RDONLY, 'MCP continuation snapshot')
+        except FileNotFoundError:
             raise MCPToolError(
                 'continuation_expired',
                 'That search continuation has expired or is no longer available. Run search again.',
-            )
+            ) from None
         try:
-            raw = json.loads(target.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
+            with os.fdopen(snap_fd, 'rb') as stream:
+                raw_text = stream.read().decode('utf-8')
+            raw = json.loads(raw_text)
+        except (UnicodeDecodeError, ValueError):
             raise MCPToolError(
                 'continuation_expired',
                 'That search continuation could not be read. Run search again.',
@@ -638,8 +704,13 @@ def load_search_snapshot(
     ):
         raise MCPToolError('continuation_scope_mismatch', 'That continuation snapshot does not match the project handle.')
     index_gen = raw.get('index_generation')
-    if index_gen is not None and not isinstance(index_gen, str):
-        raise MCPToolError('continuation_expired', 'That search continuation is corrupted. Run search again.')
+    if index_gen is not None:
+        if not isinstance(index_gen, str):
+            raise MCPToolError('continuation_expired', 'That search continuation is corrupted. Run search again.')
+        try:
+            _assert_utf8_encodable(index_gen, 'Index generation')
+        except ValueError:
+            raise MCPToolError('continuation_expired', 'That search continuation is corrupted. Run search again.') from None
     expires_at = raw.get('expires_at')
     if (
         not isinstance(expires_at, (int, float))

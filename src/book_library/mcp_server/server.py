@@ -28,17 +28,18 @@ import sys
 from typing import Any
 
 import anyio
+from mcp import types
 from mcp.server.caching import CacheHint
 from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import MCPError
-import mcp_types as types
 from pydantic import BaseModel, ValidationError
 
-from ..projects import ProjectNotFoundError
+from ..projects import ProjectNotFoundError, _clean_id as validate_project_store_id
 from ..work_record import Actor, WorkRecordIntegrityError
 from ..work_record.models import MAX_ACTOR_NAME
+from ..work_records import prepare_project_work_record, record_project_entry_if_enabled
 from .handles import (
     VerifiedProjectHandle,
     issue_project_handle,
@@ -154,7 +155,7 @@ def _resolve_actor(
 
 def _resolve_live_project(lib, handle: VerifiedProjectHandle) -> dict[str, Any]:
     try:
-        project = lib.project(handle.project_id)
+        project = prepare_project_work_record(lib, handle.project_id)
     except ProjectNotFoundError:
         raise MCPToolError(
             'project_not_found',
@@ -170,8 +171,10 @@ def _resolve_live_project(lib, handle: VerifiedProjectHandle) -> dict[str, Any]:
 
 def _current_index_generation(lib) -> str | None:
     active = lib._active()
-    if isinstance(active, dict) and isinstance(active.get('generation'), str):
-        return active['generation']
+    if isinstance(active, dict):
+        gen = active.get('generation')
+        if isinstance(gen, str) and gen.strip():
+            return gen
     return None
 
 
@@ -273,8 +276,6 @@ def _record_search_action(
     protocol_version: str,
     client_meta: dict[str, str | None],
 ) -> tuple[bool, str | None]:
-    if not project.get('work_record_enabled'):
-        return False, None
     query_preview = _single_line_query_summary(query)
     if tool_name == 'continue_search':
         summary = (
@@ -311,16 +312,32 @@ def _record_search_action(
         details['client_name'] = client_meta['client_name']
     if client_meta.get('client_version'):
         details['client_version'] = client_meta['client_version']
-    entry = lib.record_work_entry(
-        project['id'],
-        actor=handle.actor,
-        entry_type='agent_search',
-        category='ai_assistance',
-        producer=MCP_PRODUCER,
-        attestation='system_recorded',
-        summary=summary,
-        details=details,
-    )
+    try:
+        entry = record_project_entry_if_enabled(
+            lib,
+            project['id'],
+            actor=handle.actor,
+            entry_type='agent_search',
+            category='ai_assistance',
+            producer=MCP_PRODUCER,
+            attestation='system_recorded',
+            summary=summary,
+            details=details,
+        )
+    except ProjectNotFoundError:
+        raise MCPToolError(
+            'project_not_found',
+            'The project referenced by project_handle is no longer in this library. Call list_projects and open_project again.',
+        ) from None
+    except ValueError as exc:
+        if 'archived project' in str(exc).lower():
+            raise MCPToolError(
+                'project_archived',
+                'The project referenced by project_handle is archived. Restore it or call open_project on an active project.',
+            ) from None
+        raise
+    if entry is None:
+        return False, None
     return True, str(entry['entry_id'])
 
 
@@ -459,15 +476,22 @@ def create_mcp_server(
         args: ListProjectsInput,
     ) -> tuple[ListProjectsOutput, str]:
         del ctx
-        try:
-            all_projects = lib.list_projects(
-                include_archived=args.include_archived,
-                course_id=args.course_id,
-                series_id=args.series_id,
-                standalone=args.standalone,
-            )
-        except ValueError as exc:
-            raise MCPToolError('invalid_arguments', str(exc)) from None
+        if args.course_id is not None:
+            try:
+                validate_project_store_id(args.course_id, 'course')
+            except ValueError as exc:
+                raise MCPToolError('invalid_arguments', str(exc), fields=['course_id']) from None
+        if args.series_id is not None:
+            try:
+                validate_project_store_id(args.series_id, 'series')
+            except ValueError as exc:
+                raise MCPToolError('invalid_arguments', str(exc), fields=['series_id']) from None
+        all_projects = lib.list_projects(
+            include_archived=args.include_archived,
+            course_id=args.course_id,
+            series_id=args.series_id,
+            standalone=args.standalone,
+        )
         sliced = all_projects[args.offset : args.offset + args.limit]
         output = ListProjectsOutput(
             projects=[project_summary_from_record(item) for item in sliced],
@@ -483,15 +507,17 @@ def create_mcp_server(
         args: OpenProjectInput,
     ) -> tuple[OpenProjectOutput, str]:
         try:
-            project = lib.project(args.project_id)
+            validate_project_store_id(args.project_id, 'project')
+        except ValueError as exc:
+            raise MCPToolError('invalid_arguments', str(exc), fields=['project_id']) from None
+        try:
+            project = prepare_project_work_record(lib, args.project_id)
         except ProjectNotFoundError:
             raise MCPToolError(
                 'project_not_found',
                 f'Project {args.project_id!r} was not found in this library. Call list_projects first.',
                 fields=['project_id'],
             ) from None
-        except ValueError as exc:
-            raise MCPToolError('invalid_arguments', str(exc), fields=['project_id']) from None
         if project.get('archived'):
             raise MCPToolError(
                 'project_archived',
@@ -861,7 +887,7 @@ def create_mcp_server(
         except WorkRecordIntegrityError as exc:
             logger.warning('Work record integrity failure during tool %r: %s', params.name, exc)
             return _error_result(MCPToolError('work_record_integrity_error', str(exc)))
-        except ValidationError:
+        except (ValidationError, UnicodeEncodeError):
             logger.exception('Internal output validation failure executing MCP tool %r', params.name)
             return _error_result(
                 MCPToolError('internal_error', f'Unexpected internal error executing {params.name}.')

@@ -391,6 +391,25 @@ def _prepare_writable_work_record_locked(
     return decorated
 
 
+def prepare_project_work_record(lib, project_id: str) -> dict[str, Any]:
+    """Return a live project record after flushing any pending work-record governance event.
+
+    Stays read-only (never acquires ``writer(lib.state)``) on the normal path when no
+    interrupted ``work_record_pending_event`` exists.
+    """
+    project = get_project(lib, project_id)
+    if project.get('archived') or not project.get('work_record_pending_event'):
+        return project
+    cleaned_id = _clean_id(project_id, 'project')
+    wr_store = work_record_store(lib)
+    with writer(lib.state):
+        store = load_store(lib)
+        raw_project = _require_project(store, cleaned_id)
+        if not raw_project.get('archived') and raw_project.get('work_record_pending_event'):
+            _flush_pending_governance_locked(lib, store, raw_project, wr_store)
+        return _decorate_project(store, raw_project)
+
+
 def record_project_entry(
     lib,
     project_id: str,
@@ -410,6 +429,51 @@ def record_project_entry(
         project = _prepare_writable_work_record_locked(lib, project_id, wr_store)
         entry = wr_store.append(
             project['id'],
+            actor=actor,
+            entry_type=entry_type,
+            summary=summary,
+            category=category,
+            details=details,
+            producer=producer,
+            attestation=attestation,
+            timestamp=timestamp,
+        )
+        return entry.to_dict()
+
+
+def record_project_entry_if_enabled(
+    lib,
+    project_id: str,
+    *,
+    actor: Actor | dict[str, Any],
+    entry_type: str,
+    summary: str,
+    category: str | None = None,
+    details: dict[str, Any] | None = None,
+    producer: str = 'reading_room',
+    attestation: str = 'system_recorded',
+    timestamp: str | None = None,
+) -> dict[str, Any] | None:
+    """Append an entry under the canonical ``writer(lib.state) -> WorkRecordStore`` lock when enabled.
+
+    Returns ``None`` (without creating work-record files) if the project's work record is
+    disabled after flushing any pending governance event. Raises ``ProjectNotFoundError``
+    if missing, ``ValueError`` if archived, or ``WorkRecordIntegrityError`` if tampered.
+    """
+    cleaned_id = _clean_id(project_id, 'project')
+    wr_store = work_record_store(lib)
+    with writer(lib.state):
+        store = load_store(lib)
+        raw_project = _require_project(store, cleaned_id)
+        if raw_project.get('archived'):
+            raise ValueError('Cannot add work-record entries to an archived project. Restore the project first.')
+        if raw_project.get('work_record_pending_event'):
+            _flush_pending_governance_locked(lib, store, raw_project, wr_store)
+        decorated = _decorate_project(store, raw_project)
+        if not decorated.get('work_record_enabled'):
+            return None
+        entry = wr_store.append(
+            decorated['id'],
             actor=actor,
             entry_type=entry_type,
             summary=summary,
