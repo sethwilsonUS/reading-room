@@ -225,10 +225,21 @@ def _query_key(text: str) -> str:
     return ' '.join(text.split()).casefold()
 
 
+def _is_valid_identifier(value: Any) -> bool:
+    return isinstance(value, str) and bool(_ID_RE.fullmatch(value)) and '..' not in value
+
+
 def _validate_identifier(value: str, label: str = 'identifier') -> str:
-    if not isinstance(value, str) or not _ID_RE.fullmatch(value) or '..' in value:
+    if not _is_valid_identifier(value):
         raise ValueError(f'Invalid {label}.')
     return value
+
+
+def _optional_engine_name(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned if _is_valid_identifier(cleaned) else None
 
 
 def _is_real_int(value: Any) -> bool:
@@ -245,16 +256,22 @@ def _validate_seed(seed: Any) -> int:
     return int(seed)
 
 
+_UNSUPPORTED_DIR_FSYNC_ERRNOS = frozenset(
+    err
+    for name in ('EINVAL', 'EBADF', 'EROFS', 'EOPNOTSUPP', 'ENOTSUP')
+    if (err := getattr(errno, name, None)) is not None
+)
+
+
 def _fsync_dir(path: Path) -> None:
     flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(path, flags)
     try:
-        fd = os.open(path, flags)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in _UNSUPPORTED_DIR_FSYNC_ERRNOS:
+                raise
     finally:
         os.close(fd)
 
@@ -880,7 +897,7 @@ def _iter_cached_query_records(lib) -> tuple[list[dict[str, Any]], dict[str, int
                         'query_type': item.get('query_type'),
                         'source': 'semantic_query_cache',
                         'source_detail': f'semantic/queries/{config_hash}',
-                        'engine': item.get('engine'),
+                        'engine': _optional_engine_name(item.get('engine')),
                         'cached_at': item.get('cached_at'),
                         'has_vector': has_vector,
                     })
@@ -917,7 +934,7 @@ def _iter_cached_query_records(lib) -> tuple[list[dict[str, Any]], dict[str, int
                             'query_type': entry_obj.get('query_type'),
                             'source': 'semantic_query_cache',
                             'source_detail': f'semantic/queries/{config_hash}/{child.name}',
-                            'engine': entry_obj.get('engine'),
+                            'engine': _optional_engine_name(entry_obj.get('engine')),
                         })
         stats['unindexed_cached_vectors'] += len(npy_stems - indexed_stems)
 
@@ -1275,8 +1292,9 @@ def extract_candidates(
             continue
         key = _query_key(query_text)
         cached_engines = find_cached_embedding_engines(lib, query_text, configs=configs)
-        if item.get('has_vector') and item.get('engine') and str(raw_query) == query_text and str(item['engine']) not in cached_engines:
-            cached_engines = sorted({*cached_engines, str(item['engine'])})
+        sidecar_engine = _optional_engine_name(item.get('engine'))
+        if item.get('has_vector') and sidecar_engine and str(raw_query) == query_text and sidecar_engine not in cached_engines:
+            cached_engines = sorted({*cached_engines, sidecar_engine})
         qtype = item.get('query_type')
         if qtype not in QUERY_TYPES:
             qtype = classify_query_type(query_text)
@@ -1525,10 +1543,16 @@ def add_query(
                 candidates.append(_normalize_candidate({**meta_map[pid], 'candidate_engines': ['manual']}))
         derived_sections = list(dict.fromkeys([
             *rel_sections,
-            *(meta_map[pid]['section_id'] for pid in rel_passages if pid in meta_map and meta_map[pid].get('section_id')),
+            *(
+                meta_map[pid]['section_id']
+                for pid in rel_passages
+                if pid in meta_map and _is_valid_identifier(meta_map[pid].get('section_id'))
+            ),
         ]))
         derived_works = list(dict.fromkeys(
-            meta_map[pid]['work_id'] for pid in rel_passages if pid in meta_map and meta_map[pid].get('work_id')
+            meta_map[pid]['work_id']
+            for pid in rel_passages
+            if pid in meta_map and _is_valid_identifier(meta_map[pid].get('work_id'))
         ))
         cached_engines = find_cached_embedding_engines(lib, cleaned)
         stamp = now()
@@ -1658,10 +1682,10 @@ def update_judgment(
             final_works: list[str] = []
         else:
             final_sections = list(dict.fromkeys(
-                s for s in [*explicit_sections, *derived_sections] if _ID_RE.fullmatch(s)
+                s for s in [*explicit_sections, *derived_sections] if _is_valid_identifier(s)
             ))
             final_works = list(dict.fromkeys(
-                w for w in derived_works if _ID_RE.fullmatch(w)
+                w for w in derived_works if _is_valid_identifier(w)
             ))
 
         if next_status == 'approved' and next_type != 'no_support' and not (rel or final_sections):

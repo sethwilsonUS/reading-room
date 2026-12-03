@@ -1180,3 +1180,89 @@ def test_strict_identifier_control_chars_schema_sharded_batch_and_symlink_cache_
         sem.search(lib, 'another query blocked by symlink lock')
     lock_file.unlink()
 
+
+def test_fsync_dir_propagation_sidecar_engine_validation_and_derived_dotdot_filtering(synthetic_library, tmp_path, monkeypatch):
+    import errno as errno_mod
+    import os as os_mod
+
+    lib, passages = synthetic_library
+    p_water = passages['Water and memory']['id']
+
+    # _fsync_dir propagates ELOOP on symlink directories and real EIO errors, while ignoring EINVAL.
+    real_dir = tmp_path / 'real-dir'
+    real_dir.mkdir()
+    link_dir = tmp_path / 'link-dir'
+    link_dir.symlink_to(real_dir)
+    with pytest.raises(OSError) as exc_info:
+        ev._fsync_dir(link_dir)
+    assert exc_info.value.errno in (errno_mod.ELOOP, errno_mod.ENOTDIR)
+
+    def fail_eio(_fd):
+        raise OSError(errno_mod.EIO, 'Simulated disk I/O error')
+
+    monkeypatch.setattr(os_mod, 'fsync', fail_eio)
+    with pytest.raises(OSError) as eio_info:
+        ev._fsync_dir(real_dir)
+    assert eio_info.value.errno == errno_mod.EIO
+
+    def fail_einval(_fd):
+        raise OSError(errno_mod.EINVAL, 'Directory fsync unsupported')
+
+    monkeypatch.setattr(os_mod, 'fsync', fail_einval)
+    ev._fsync_dir(real_dir)
+    monkeypatch.undo()
+
+    # Malformed engine fields in cached-query sidecars neither crash nor pollute cached_embedding_engines.
+    qcache = lib.state / 'semantic' / 'queries' / 'cfg_sidecar_test'
+    qcache.mkdir(parents=True, exist_ok=True)
+    cases = [
+        ('1' * 64, {'query': 'blank engine query', 'engine': '   '}),
+        ('2' * 64, {'query': 'list engine query', 'engine': ['openai']}),
+        ('3' * 64, {'query': 'dotdot engine query', 'engine': 'bad..engine'}),
+        ('4' * 64, {'query': 'trimmed valid engine query', 'engine': ' local '}),
+    ]
+    for stem, payload in cases:
+        (qcache / f'{stem}.npy').write_bytes(b'vec')
+        (qcache / f'{stem}.json').write_text(json.dumps(payload), encoding='utf-8')
+    extracted = ev.extract_candidates(lib, populate_candidates=False)
+    assert extracted['added'] == 4
+    by_q = {q['query']: q for q in ev.list_queries(lib, status='all')['queries']}
+    assert by_q['blank engine query']['cached_embedding_engines'] == []
+    assert by_q['list engine query']['cached_embedding_engines'] == []
+    assert by_q['dotdot engine query']['cached_embedding_engines'] == []
+    assert by_q['trimmed valid engine query']['cached_embedding_engines'] == ['local']
+
+    # Derived section/work IDs containing '..' on candidates are filtered out cleanly in update_judgment.
+    gs_path = lib.state / 'evaluation' / 'golden-set.json'
+    gs = ev.load_golden_set(lib)
+    target_id = 'evalq_dotdot_cand'
+    gs['queries'].append({
+        'id': target_id,
+        'query': 'candidate dotdot section test',
+        'query_type': 'direct',
+        'status': 'pending',
+        'relevant_passage_ids': [],
+        'not_relevant_passage_ids': [],
+        'explicit_relevant_section_ids': [],
+        'relevant_section_ids': [],
+        'relevant_work_ids': [],
+        'candidates': [{
+            'passage_id': 'passage_synthetic_only',
+            'work_id': 'work..bad',
+            'section_id': 'sec..1',
+            'title': 'Synthetic',
+            'attribution': 'Author',
+            'heading': 'Heading',
+            'location': 'Loc',
+            'excerpt': 'Synthetic text.',
+            'candidate_engines': ['exact'],
+            'candidate_rank': 1,
+        }],
+        'notes': '',
+    })
+    gs_path.write_text(json.dumps(gs), encoding='utf-8')
+    updated = ev.update_judgment(lib, target_id, add_relevant=['passage_synthetic_only'], status='approved')
+    assert updated['query']['relevant_passage_ids'] == ['passage_synthetic_only']
+    assert updated['query']['relevant_section_ids'] == []
+    assert updated['query']['relevant_work_ids'] == []
+    assert p_water not in updated['query']['relevant_passage_ids']

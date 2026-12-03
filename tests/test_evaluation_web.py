@@ -374,5 +374,3 @@ def test_evaluation_web_corrupt_sidecars_extra_not_relevant_and_concurrent_edge_
     imp_err = _page_data(failed_imp, status=400)
     assert 'could not read the frozen pilot' in imp_err['error'].lower()
     assert '/private/secret' not in imp_err['error']
-
-
