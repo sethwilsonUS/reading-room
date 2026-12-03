@@ -176,9 +176,17 @@ def validate_hex64(value: Any, label: str) -> str:
     return value
 
 
+def _assert_utf8_encodable(value: str, label: str) -> None:
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        raise ValueError(f'{label} cannot contain unpaired Unicode surrogate characters.') from None
+
+
 def validate_line(value: Any, label: str, *, maximum: int, required: bool = False) -> str:
     if not isinstance(value, str):
         raise ValueError(f'{label} must be text.')
+    _assert_utf8_encodable(value, label)
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise ValueError(f'{label} cannot contain control characters or line breaks.')
     cleaned = value.strip()
@@ -192,6 +200,7 @@ def validate_line(value: Any, label: str, *, maximum: int, required: bool = Fals
 def validate_multiline(value: Any, label: str, *, maximum: int, required: bool = False) -> str:
     if not isinstance(value, str):
         raise ValueError(f'{label} must be text.')
+    _assert_utf8_encodable(value, label)
     normalized = value.replace('\r\n', '\n').replace('\r', '\n')
     if any((ord(ch) < 32 and ch not in ('\n', '\t')) or ord(ch) == 127 for ch in normalized):
         raise ValueError(f'{label} cannot contain control characters.')
@@ -241,6 +250,7 @@ def _validate_json_value(value: Any, *, depth: int) -> Any:
             raise ValueError('Entry details cannot contain NaN or infinite numbers.')
         return value
     if isinstance(value, str):
+        _assert_utf8_encodable(value, 'Entry details text')
         normalized = value.replace('\r\n', '\n').replace('\r', '\n')
         if any((ord(ch) < 32 and ch not in ('\n', '\t')) or ord(ch) == 127 for ch in normalized):
             raise ValueError('Entry details text cannot contain control characters.')
@@ -252,6 +262,7 @@ def _validate_json_value(value: Any, *, depth: int) -> Any:
         for key, item in value.items():
             if not isinstance(key, str) or not key.strip() or len(key) > MAX_DETAIL_KEY:
                 raise ValueError('Entry details keys must be non-empty strings.')
+            _assert_utf8_encodable(key, 'Entry details keys')
             if any(ord(ch) < 32 or ord(ch) == 127 for ch in key):
                 raise ValueError('Entry details keys cannot contain control characters.')
             result[key] = _validate_json_value(item, depth=depth + 1)

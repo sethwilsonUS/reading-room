@@ -440,20 +440,51 @@ def test_update_project_routes_work_record_toggle_and_preserves_quiet_metadata_u
     assert renamed['title'] == 'Renamed Essay'
     assert lib.project_work_record(project['id'])['verification']['entry_count'] == 0
 
+    # Parent change that does NOT alter effective recording state (standalone OFF -> Series OFF) emits ZERO events.
+    series_off = lib.create_series(title='Quiet Reading Group', work_record_enabled=False)
+    moved_off = lib.update_project(project['id'], series_id=series_off['id'])
+    assert moved_off['work_record_enabled'] is False
+    assert lib.project_work_record(project['id'])['verification']['entry_count'] == 0
+
+    # Parent change that flips effective recording state (Series OFF -> Course ON) appends work_record_enabled atomically.
+    course = lib.create_course(term='Spring 2027', title='Ethics Seminar')
+    moved_to_course = lib.update_project(project['id'], course_id=course['id'])
+    assert moved_to_course['work_record_enabled'] is True
+    assert moved_to_course['work_record_source'] == 'course_default'
+    wr_course = lib.project_work_record(project['id'])
+    assert wr_course['verification']['valid'] is True
+    assert [e['entry_type'] for e in wr_course['entries']] == ['work_record_enabled']
+
+    # Parent change back to standalone (Course ON -> standalone OFF) appends work_record_disabled atomically.
+    moved_standalone = lib.update_project(project['id'], course_id=None)
+    assert moved_standalone['work_record_enabled'] is False
+    wr_back = lib.project_work_record(project['id'])
+    assert wr_back['verification']['valid'] is True
+    assert [e['entry_type'] for e in wr_back['entries']] == ['work_record_enabled', 'work_record_disabled']
+
     # Explicit work_record_enabled=True via update_project routes through recorded toggle.
     enabled = lib.update_project(project['id'], title='Active Essay', work_record_enabled=True)
     assert enabled['title'] == 'Active Essay'
     assert enabled['work_record_enabled'] is True
     wr_on = lib.project_work_record(project['id'])
     assert wr_on['verification']['valid'] is True
-    assert [e['entry_type'] for e in wr_on['entries']] == ['work_record_enabled']
+    assert [e['entry_type'] for e in wr_on['entries']] == [
+        'work_record_enabled',
+        'work_record_disabled',
+        'work_record_enabled',
+    ]
 
     # Explicit work_record_enabled=False pauses and records work_record_disabled.
     paused = lib.update_project(project['id'], work_record_enabled=False)
     assert paused['work_record_enabled'] is False
     wr_off = lib.project_work_record(project['id'])
     assert wr_off['verification']['valid'] is True
-    assert [e['entry_type'] for e in wr_off['entries']] == ['work_record_enabled', 'work_record_disabled']
+    assert [e['entry_type'] for e in wr_off['entries']] == [
+        'work_record_enabled',
+        'work_record_disabled',
+        'work_record_enabled',
+        'work_record_disabled',
+    ]
 
     # Archived projects refuse work_record_enabled updates via update_project.
     lib.archive_project(project['id'])
@@ -491,8 +522,12 @@ def test_create_project_does_not_leave_orphan_when_work_record_init_fails(tmp_pa
     assert not (lib.state / WORK_RECORDS_DIRNAME / standalone['id']).exists()
 
 
-def test_cli_export_output_refuses_to_overwrite_existing_file(tmp_path):
-    """CLI work-record export --output must fail atomically without overwriting an existing destination."""
+def test_cli_export_output_refuses_to_overwrite_existing_file(tmp_path, monkeypatch):
+    """CLI work-record export --output must publish atomically without overwriting or leaving partial files."""
+    import errno
+    import os
+    from book_library import work_record_cli
+
     root = tmp_path / 'books'
     course = _run_cli(root, 'course', 'create', '--term', 'Spring 2027', '--title', 'Seminar')
     project = _run_cli(root, 'project', 'create', '--title', 'Essay', '--course', course['id'])
@@ -509,9 +544,29 @@ def test_cli_export_output_refuses_to_overwrite_existing_file(tmp_path):
     assert meta['bytes_written'] > 0
     assert fresh.is_file()
 
+    # When hard links are unsupported, atomic no-clobber rename still publishes fresh paths atomically.
+    def no_link(_src, _dst):
+        raise OSError(errno.EOPNOTSUPP, 'Hard links not supported')
+
+    monkeypatch.setattr(os, 'link', no_link)
+    rename_out = tmp_path / 'rename-excl-export.html'
+    meta_rename = _run_cli(root, 'work-record', 'export', project['id'], '--format', 'html', '--output', str(rename_out))
+    assert meta_rename['bytes_written'] > 0
+    assert rename_out.is_file()
+
+    # If neither hard links nor atomic no-clobber rename is supported, fail cleanly with zero destination created.
+    def no_atomic_rename(_src, _dst):
+        raise OSError(errno.EOPNOTSUPP, 'Atomic rename not supported')
+
+    monkeypatch.setattr(work_record_cli, '_atomic_rename_no_clobber', no_atomic_rename)
+    unsupported_out = tmp_path / 'unsupported-export.html'
+    with pytest.raises(ValueError, match='Cannot atomically write export'):
+        _run_cli(root, 'work-record', 'export', project['id'], '--format', 'html', '--output', str(unsupported_out))
+    assert not unsupported_out.exists()
+
 
 def test_web_post_save_refresh_failure_still_returns_200_confirmation(tmp_path, monkeypatch):
-    """If post-save page refresh fails after durable save, return HTTP 200 with confirmation + separate warning."""
+    """If post-save page refresh fails after durable save, return HTTP 200 with confirmation + unavailable verification."""
     lib = Library(tmp_path / 'books')
     course = lib.create_course(term='Spring 2027', title='Ethics')
     project = lib.create_project(title='Draft Essay', course_id=course['id'])
@@ -548,7 +603,11 @@ def test_web_post_save_refresh_failure_still_returns_200_confirmation(tmp_path, 
         assert verified['valid'] is True
         assert verified['entry_count'] == 2
 
-        # Sibling toggle route also returns HTTP 200 with saved message + refresh warning.
+        # When post-save inspect also fails during toggle, still return HTTP 200 with valid=None (never valid=True!).
+        def broken_inspect(*_args, **_kwargs):
+            raise OSError('Simulated post-commit inspect failure')
+
+        monkeypatch.setattr(WorkRecordStore, 'inspect', broken_inspect)
         toggle_resp = client.post(
             f'/api/ui/projects/{project["id"]}/work-record/toggle',
             headers=headers,
@@ -558,18 +617,21 @@ def test_web_post_save_refresh_failure_still_returns_200_confirmation(tmp_path, 
         toggle_data = toggle_resp.json()['data']
         assert 'Paused Project work record' in toggle_data['message']
         assert 'could not refresh' in toggle_data['error'].lower()
+        assert toggle_data['work_record']['verification']['valid'] is None
+        assert toggle_data['work_record']['verification']['status'] == 'unavailable'
+        assert toggle_data['work_record']['enabled'] is False
         assert lib.project(project['id'])['work_record_enabled'] is False
 
 
 def test_toggle_governance_recovery_across_append_and_post_append_failures(tmp_path, monkeypatch):
-    """Interrupted toggle appends recover on retry without duplicating, and preserve serial pause + re-enable order."""
+    """Uncommitted toggles keep last committed state in projects.json and recover idempotently in order."""
     lib = Library(tmp_path / 'books')
     course = lib.create_course(term='Spring 2027', title='Ethics')
     project = lib.create_project(title='Paper 1', course_id=course['id'])
     pid = project['id']
     real_append = WorkRecordStore.append
 
-    # Case 1: Pause fails during append -> retry pause completes single work_record_disabled without duplicating.
+    # Case 1: Pause fails during append -> projects.json keeps last committed enabled=True until retry succeeds.
     should_fail = {'flag': True}
 
     def fail_once_append(self, *args, **kwargs):
@@ -581,9 +643,11 @@ def test_toggle_governance_recovery_across_append_and_post_append_failures(tmp_p
     monkeypatch.setattr(WorkRecordStore, 'append', fail_once_append)
     with pytest.raises(OSError, match='Simulated append failure'):
         lib.set_project_work_record(pid, enabled=False)
-    assert lib.project(pid)['work_record_enabled'] is False
-    # Retry pause recovers pending work_record_disabled cleanly.
+    # Committed project state MUST still reflect True because work_record_disabled is not durable yet.
+    assert lib.project(pid)['work_record_enabled'] is True
+    # Retry pause completes work_record_disabled durably and commits enabled=False cleanly.
     res = lib.set_project_work_record(pid, enabled=False)
+    assert res['project']['work_record_enabled'] is False
     assert res['work_record']['verification']['valid'] is True
     assert [e['entry_type'] for e in res['work_record']['entries']] == [
         'work_record_enabled',
@@ -599,8 +663,8 @@ def test_toggle_governance_recovery_across_append_and_post_append_failures(tmp_p
     # Re-enable so we can test post-append crash & serial pause -> re-enable recovery.
     lib.set_project_work_record(pid, enabled=True)
 
-    # Case 2: Pause succeeds inside append, then clearing work_record_pending_event in projects.json fails.
-    # Retrying pause sees entry_id already in log, clears marker, and emits ZERO duplicate.
+    # Case 2: Pause succeeds inside append, then committing target_updates & clearing pending fails.
+    # Retrying pause sees entry_id already in log, commits enabled=False, clears marker, and emits ZERO duplicate.
     from book_library import work_records as wr_mod
     real_save = wr_mod._save_store
     save_calls = {'count': 0}
@@ -608,15 +672,17 @@ def test_toggle_governance_recovery_across_append_and_post_append_failures(tmp_p
     def fail_second_save(target_lib, store_obj):
         save_calls['count'] += 1
         if save_calls['count'] == 2:
-            raise OSError('Simulated failure clearing pending marker after append')
+            raise OSError('Simulated failure committing target updates after append')
         return real_save(target_lib, store_obj)
 
     monkeypatch.setattr(wr_mod, '_save_store', fail_second_save)
-    with pytest.raises(OSError, match='Simulated failure clearing pending marker'):
+    with pytest.raises(OSError, match='Simulated failure committing target updates'):
         lib.set_project_work_record(pid, enabled=False)
     monkeypatch.setattr(wr_mod, '_save_store', real_save)
+    assert lib.project(pid)['work_record_enabled'] is True
 
     recovered = lib.set_project_work_record(pid, enabled=False)
+    assert recovered['project']['work_record_enabled'] is False
     assert recovered['work_record']['verification']['valid'] is True
     assert [e['entry_type'] for e in recovered['work_record']['entries']] == [
         'work_record_enabled',
@@ -631,6 +697,7 @@ def test_toggle_governance_recovery_across_append_and_post_append_failures(tmp_p
     monkeypatch.setattr(WorkRecordStore, 'append', fail_once_append)
     with pytest.raises(OSError, match='Simulated append failure'):
         lib.set_project_work_record(pid, enabled=False)
+    assert lib.project(pid)['work_record_enabled'] is True
     # Immediate re-enable flushes pending work_record_disabled FIRST, then appends work_record_enabled!
     re_enabled = lib.set_project_work_record(pid, enabled=True)
     assert re_enabled['project']['work_record_enabled'] is True

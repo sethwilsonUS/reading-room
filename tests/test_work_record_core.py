@@ -22,6 +22,7 @@ from book_library.work_record import (
     canonical_json,
     compute_content_hash,
 )
+from book_library.work_record.store import LOCK_FILENAME
 
 
 def test_work_record_package_has_no_library_internal_imports():
@@ -971,4 +972,235 @@ def test_pending_append_tamper_cases_fail_closed(tmp_path):
     res_no_pending = store.verify('rec_chain')
     assert res_no_pending.valid is False
     assert any(i.code == 'entry_count_mismatch' for i in res_no_pending.issues)
+
+
+@pytest.mark.parametrize('initial_count', [0, 2])
+def test_pending_short_write_recovery_and_corrupted_partial_rejection(tmp_path, initial_count):
+    """Strict non-empty byte prefix of staged line recovers cleanly; any differing tail fails closed."""
+    store = WorkRecordStore(tmp_path / f'short_{initial_count}')
+    prev_hash = GENESIS_HASH
+    for idx in range(initial_count):
+        e = store.append(
+            'rec_short',
+            actor=Actor.user(),
+            entry_type='author_note',
+            summary=f'Committed note {idx + 1}.',
+            timestamp=f'2026-12-01T10:0{idx}:00+00:00',
+        )
+        prev_hash = e.content_hash
+
+    rec_dir = tmp_path / f'short_{initial_count}' / 'rec_short'
+    rec_dir.mkdir(parents=True, exist_ok=True)
+    staged = build_entry(
+        record_id='rec_short',
+        seq=initial_count + 1,
+        prev_hash=prev_hash,
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Interrupted halfway through writing JSONL line.',
+        timestamp='2026-12-01T11:00:00+00:00',
+    )
+    pending = build_pending(
+        record_id='rec_short',
+        expected_entry_count=initial_count,
+        expected_head_seq=initial_count,
+        expected_head_hash=prev_hash,
+        entry=staged,
+    )
+    staged_bytes = (canonical_json(staged.to_dict()) + '\n').encode('utf-8')
+    partial_prefix = staged_bytes[: len(staged_bytes) // 2]
+
+    (rec_dir / PENDING_FILENAME).write_text(json.dumps(pending) + '\n', encoding='utf-8')
+    with (rec_dir / LOG_FILENAME).open('ab') as log_f:
+        log_f.write(partial_prefix)
+
+    # Read-only verify/entries see the valid staged recovery; recover() completes remaining bytes & head.json.
+    ver = store.verify('rec_short')
+    assert ver.valid is True
+    assert ver.entry_count == initial_count + 1
+    assert ver.head_hash == staged.content_hash
+
+    recovered = store.recover('rec_short')
+    assert recovered.valid is True
+    assert recovered.entry_count == initial_count + 1
+    assert not (rec_dir / PENDING_FILENAME).exists()
+    assert (rec_dir / HEAD_FILENAME).exists()
+    assert (rec_dir / LOG_FILENAME).read_bytes().endswith(staged_bytes)
+    assert store.verify('rec_short').valid is True
+
+    # Corrupted partial tail (even 1 byte different from staged_bytes) MUST fail closed.
+    bad_store = WorkRecordStore(tmp_path / f'short_bad_{initial_count}')
+    bad_prev = GENESIS_HASH
+    for idx in range(initial_count):
+        e = bad_store.append(
+            'rec_short',
+            actor=Actor.user(),
+            entry_type='author_note',
+            summary=f'Committed note {idx + 1}.',
+            timestamp=f'2026-12-01T10:0{idx}:00+00:00',
+        )
+        bad_prev = e.content_hash
+    bad_dir = tmp_path / f'short_bad_{initial_count}' / 'rec_short'
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    bad_staged = build_entry(
+        record_id='rec_short',
+        seq=initial_count + 1,
+        prev_hash=bad_prev,
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Expected partial write.',
+        timestamp='2026-12-01T11:00:00+00:00',
+    )
+    bad_pending = build_pending(
+        record_id='rec_short',
+        expected_entry_count=initial_count,
+        expected_head_seq=initial_count,
+        expected_head_hash=bad_prev,
+        entry=bad_staged,
+    )
+    bad_line = (canonical_json(bad_staged.to_dict()) + '\n').encode('utf-8')
+    corrupted_partial = bad_line[:20] + b'X' + bad_line[21:40]
+    (bad_dir / PENDING_FILENAME).write_text(json.dumps(bad_pending) + '\n', encoding='utf-8')
+    with (bad_dir / LOG_FILENAME).open('ab') as log_f:
+        log_f.write(corrupted_partial)
+
+    bad_ver = bad_store.verify('rec_short')
+    assert bad_ver.valid is False
+    assert any(i.code == 'invalid_pending' for i in bad_ver.issues)
+    with pytest.raises(WorkRecordIntegrityError):
+        bad_store.recover('rec_short')
+    assert (bad_dir / PENDING_FILENAME).exists()
+
+
+def test_duplicate_entry_id_rejected_in_append_and_pending_recovery(tmp_path):
+    """Caller-supplied duplicate entry_id is rejected before pending.json; recovery rejects duplicate pending IDs."""
+    store = WorkRecordStore(tmp_path / 'records')
+    e1 = store.append(
+        'rec_dup',
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='First entry.',
+        entry_id='wre_fixed_001',
+        timestamp='2026-12-01T10:00:00+00:00',
+    )
+    rec_dir = tmp_path / 'records' / 'rec_dup'
+
+    # 1. append() rejects duplicate caller-supplied entry_id BEFORE creating pending.json.
+    with pytest.raises(ValueError, match='already exists'):
+        store.append(
+            'rec_dup',
+            actor=Actor.user(),
+            entry_type='author_note',
+            summary='Duplicate ID attempt.',
+            entry_id=e1.entry_id,
+        )
+    assert not (rec_dir / PENDING_FILENAME).exists()
+    assert store.verify('rec_dup').entry_count == 1
+
+    # Fresh caller-supplied entry_id succeeds cleanly.
+    e2 = store.append(
+        'rec_dup',
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Second unique ID.',
+        entry_id='wre_fixed_002',
+        timestamp='2026-12-01T10:05:00+00:00',
+    )
+    assert e2.entry_id == 'wre_fixed_002'
+
+    # 2. Staged pending.json reusing an existing entry_id fails verify() and recover() without touching head.json.
+    head_before = (rec_dir / HEAD_FILENAME).read_bytes()
+    dup_staged = build_entry(
+        record_id='rec_dup',
+        seq=3,
+        prev_hash=e2.content_hash,
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Reused entry_id in pending.',
+        entry_id=e1.entry_id,
+        timestamp='2026-12-01T10:10:00+00:00',
+    )
+    dup_pending = build_pending(
+        record_id='rec_dup',
+        expected_entry_count=2,
+        expected_head_seq=2,
+        expected_head_hash=e2.content_hash,
+        entry=dup_staged,
+    )
+    (rec_dir / PENDING_FILENAME).write_text(json.dumps(dup_pending) + '\n', encoding='utf-8')
+    with (rec_dir / LOG_FILENAME).open('ab') as log_f:
+        log_f.write((canonical_json(dup_staged.to_dict()) + '\n').encode('utf-8'))
+
+    res = store.verify('rec_dup')
+    assert res.valid is False
+    codes = {i.code for i in res.issues}
+    assert 'duplicate_entry_id' in codes
+    assert 'invalid_pending' in codes
+    with pytest.raises(WorkRecordIntegrityError):
+        store.recover('rec_dup')
+    assert (rec_dir / HEAD_FILENAME).read_bytes() == head_before
+    assert (rec_dir / PENDING_FILENAME).exists()
+
+
+def test_unpaired_surrogates_rejected_without_crashing_verify_inspect_or_export(tmp_path):
+    """Unpaired UTF-16 surrogates are rejected in builders and reported as invalid_entry on disk without crashing."""
+    store = WorkRecordStore(tmp_path / 'records')
+    with pytest.raises(ValueError, match='surrogate'):
+        store.append('rec_surr', actor=Actor.user(), entry_type='author_note', summary='Bad \ud800 text')
+    with pytest.raises(ValueError, match='surrogate'):
+        store.append('rec_surr', actor=Actor.user(), entry_type='author_note', summary='Ok', details={'k': 'Bad \udfff'})
+
+    # Tampered JSONL containing an escaped unpaired surrogate must NOT crash verify/inspect/export.
+    store.append(
+        'rec_surr',
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Clean entry.',
+        timestamp='2026-12-01T10:00:00+00:00',
+    )
+    log_path = tmp_path / 'records' / 'rec_surr' / LOG_FILENAME
+    raw_line = log_path.read_text(encoding='utf-8').replace('Clean entry.', r'Bad \ud800 entry.')
+    log_path.write_text(raw_line, encoding='utf-8')
+
+    ver = store.verify('rec_surr')
+    assert ver.valid is False
+    assert any(i.code == 'invalid_entry' for i in ver.issues)
+    inspected = store.inspect('rec_surr')
+    assert inspected['verification']['valid'] is False
+    html_out = store.export_html('rec_surr')
+    md_out = store.export_markdown('rec_surr')
+    assert 'Integrity warning:' in html_out
+    assert 'invalid_entry' in md_out
+
+
+def test_synchronized_read_retries_when_first_writer_creates_lock_mid_snapshot(tmp_path, monkeypatch):
+    """An unlocked read discards its snapshot and retries under LOCK_SH if a writer creates .lock mid-read."""
+    store = WorkRecordStore(tmp_path / 'records')
+    store.append(
+        'rec_race',
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Seed entry.',
+        timestamp='2026-12-01T10:00:00+00:00',
+    )
+    rec_dir = tmp_path / 'records' / 'rec_race'
+    lock_path = rec_dir / LOCK_FILENAME
+    lock_path.unlink()  # Simulate pre-lock directory snapshot before first writer creates .lock.
+
+    real_read = WorkRecordStore._read_and_verify_unlocked
+    calls = {'count': 0}
+
+    def racing_read(self, record_id, target_dir):
+        calls['count'] += 1
+        if calls['count'] == 1:
+            # Simulate concurrent first writer creating .lock and removing pending.json mid-read.
+            lock_path.write_bytes(b'')
+            raise FileNotFoundError('Simulated concurrent pending.json unlink')
+        return real_read(self, record_id, target_dir)
+
+    monkeypatch.setattr(WorkRecordStore, '_read_and_verify_unlocked', racing_read)
+    res = store.verify('rec_race')
+    assert res.valid is True
+    assert res.entry_count == 1
+    assert calls['count'] == 2
 

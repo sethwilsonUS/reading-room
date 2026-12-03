@@ -13,7 +13,7 @@ from pathlib import Path
 import tempfile
 from typing import Any, Iterator
 
-from .chain import build_entry, build_head, build_pending, canonical_json, verify_chain
+from .chain import build_entry, build_head, build_pending, canonical_json, parse_pending, verify_chain
 from .export import render_html, render_markdown, safe_export_filename, summarize_entries
 from .models import (
     Actor,
@@ -134,6 +134,26 @@ class WorkRecordStore:
             has_pending_file=has_pending,
         )
 
+    def _read_and_verify_synchronized(self, record_id: str, record_dir: Path) -> tuple[VerificationResult, list[WorkRecordEntry]]:
+        """Read and verify a record safely against concurrent first-append lock creation."""
+        lock_path = record_dir / LOCK_FILENAME
+        for _ in range(5):
+            if lock_path.is_symlink():
+                raise ValueError('Work-record lock file must be an ordinary file.')
+            if lock_path.exists():
+                with self._read_lock(record_dir):
+                    return self._read_and_verify_unlocked(record_id, record_dir)
+            try:
+                snapshot = self._read_and_verify_unlocked(record_id, record_dir)
+            except FileNotFoundError:
+                continue
+            if lock_path.exists():
+                # A writer initialized the lock during our unlocked snapshot; discard and retry under LOCK_SH.
+                continue
+            return snapshot
+        with self._read_lock(record_dir):
+            return self._read_and_verify_unlocked(record_id, record_dir)
+
     def _recover_pending_unlocked(
         self,
         record_id: str,
@@ -153,7 +173,27 @@ class WorkRecordStore:
             head_path = record_dir / HEAD_FILENAME
             _assert_ordinary_file(log_path, 'Work-record log file')
             _assert_ordinary_file(head_path, 'Work-record head checkpoint')
+            pending_obj, _ = parse_pending(record_id, pending_path.read_bytes())
+            pending_line_bytes = (canonical_json(pending_obj['entry']) + '\n').encode('utf-8')
             if verification.entry_count > 0:
+                # If a short write left a strict non-empty byte prefix of the staged line in
+                # entries.jsonl, append only the missing suffix and fsync while pending.json
+                # remains durable on disk.
+                if log_path.exists():
+                    raw_log = log_path.read_bytes()
+                    if not raw_log.endswith(pending_line_bytes):
+                        last_nl = raw_log.rfind(b'\n')
+                        split_at = last_nl + 1 if last_nl != -1 else 0
+                        partial_bytes = raw_log[split_at:]
+                        if (
+                            0 < len(partial_bytes) < len(pending_line_bytes)
+                            and pending_line_bytes.startswith(partial_bytes)
+                        ):
+                            remainder = pending_line_bytes[len(partial_bytes) :]
+                            with log_path.open('ab') as log_stream:
+                                log_stream.write(remainder)
+                                log_stream.flush()
+                                os.fsync(log_stream.fileno())
                 needs_head = True
                 if head_path.exists():
                     try:
@@ -226,9 +266,8 @@ class WorkRecordStore:
                 has_head_file=False,
             )
             return result
-        with self._read_lock(record_dir):
-            result, _ = self._read_and_verify_unlocked(cleaned, record_dir)
-            return result
+        result, _ = self._read_and_verify_synchronized(cleaned, record_dir)
+        return result
 
     def inspect(self, record_id: str) -> dict[str, Any]:
         """Return verification status, summary counts, and structurally readable entries."""
@@ -243,8 +282,7 @@ class WorkRecordStore:
                 has_head_file=False,
             )
         else:
-            with self._read_lock(record_dir):
-                result, parsed = self._read_and_verify_unlocked(cleaned, record_dir)
+            result, parsed = self._read_and_verify_synchronized(cleaned, record_dir)
         return {
             'record_id': cleaned,
             'verification': result.to_dict(),
@@ -258,8 +296,7 @@ class WorkRecordStore:
         record_dir = self._record_dir(cleaned)
         if not record_dir.exists():
             return []
-        with self._read_lock(record_dir):
-            result, parsed = self._read_and_verify_unlocked(cleaned, record_dir)
+        result, parsed = self._read_and_verify_synchronized(cleaned, record_dir)
         if not result.valid:
             first_msg = result.issues[0].message if result.issues else 'Hash-chain verification failed.'
             raise WorkRecordIntegrityError(
@@ -291,7 +328,7 @@ class WorkRecordStore:
         cleaned = validate_identifier(record_id, 'record')
         record_dir = self._record_dir(cleaned)
         with self._write_lock(record_dir):
-            verification, _ = self._recover_pending_unlocked(cleaned, record_dir)
+            verification, parsed = self._recover_pending_unlocked(cleaned, record_dir)
             next_seq = verification.entry_count + 1
             entry = build_entry(
                 record_id=cleaned,
@@ -307,6 +344,10 @@ class WorkRecordStore:
                 timestamp=timestamp,
                 entry_id=entry_id,
             )
+            if any(existing.entry_id == entry.entry_id for existing in parsed):
+                raise ValueError(
+                    f'Work-record entry identifier {entry.entry_id!r} already exists in record {cleaned!r}.'
+                )
             log_path = record_dir / LOG_FILENAME
             head_path = record_dir / HEAD_FILENAME
             pending_path = record_dir / PENDING_FILENAME
@@ -410,8 +451,7 @@ class WorkRecordStore:
                 has_head_file=False,
             )
         else:
-            with self._read_lock(record_dir):
-                verification, parsed = self._read_and_verify_unlocked(cleaned, record_dir)
+            verification, parsed = self._read_and_verify_synchronized(cleaned, record_dir)
 
         ctx = context or ExportContext(project_id=cleaned, generated_at=utc_now())
         if ctx.generated_at is None:

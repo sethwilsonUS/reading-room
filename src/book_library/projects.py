@@ -164,6 +164,7 @@ def _validate_mapping(container: Any, key: str) -> dict[str, dict[str, Any]]:
                 raise ValueError(f'Project {item_id!r} in private projects store has an invalid work_record_enabled flag.')
             if 'work_record_pending_event' in record and record['work_record_pending_event'] is not None:
                 pending_ev = record['work_record_pending_event']
+                target_updates = pending_ev.get('target_updates') if isinstance(pending_ev, dict) else None
                 if (
                     not isinstance(pending_ev, dict)
                     or not isinstance(pending_ev.get('entry_id'), str)
@@ -171,6 +172,7 @@ def _validate_mapping(container: Any, key: str) -> dict[str, dict[str, Any]]:
                     or not isinstance(pending_ev.get('summary'), str)
                     or not isinstance(pending_ev.get('producer'), str)
                     or not isinstance(pending_ev.get('details'), dict)
+                    or (target_updates is not None and not isinstance(target_updates, dict))
                 ):
                     raise ValueError(f'Project {item_id!r} in private projects store has an invalid work_record_pending_event.')
             if record.get('course_id') and record.get('series_id'):
@@ -841,7 +843,7 @@ def update_project(
     work_record_enabled: Any = _UNSET,
     producer: str = 'reading_room',
 ) -> dict[str, Any]:
-    if work_record_enabled is not _UNSET:
+    if work_record_enabled is not _UNSET or course_id is not _UNSET or series_id is not _UNSET:
         from .work_records import update_project_with_work_record
         return update_project_with_work_record(
             lib,

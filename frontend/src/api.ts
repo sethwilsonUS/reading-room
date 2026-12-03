@@ -120,10 +120,17 @@ export function csrfToken(): Promise<string> {
   return token;
 }
 
-async function actionResponse(path: string, fields: Fields): Promise<Response> {
+async function actionResponse(
+  path: string,
+  fields: Fields,
+  signal?: AbortSignal,
+): Promise<Response> {
+  if (signal?.aborted) throw new DOMException('The request was aborted.', 'AbortError');
   const csrf = await csrfToken();
+  if (signal?.aborted) throw new DOMException('The request was aborted.', 'AbortError');
   const response = await fetch(uiUrl(path), {
     method: 'POST',
+    signal,
     credentials: 'same-origin',
     headers: {
       Accept: 'application/json',
@@ -144,9 +151,14 @@ export async function apiAction(path: string, fields: Fields = {}): Promise<Acti
   return response.json() as Promise<ActionResponse>;
 }
 
-export async function apiDownload(path: string, fields: Fields): Promise<void> {
-  const response = await actionResponse(path, fields);
+export async function apiDownload(
+  path: string,
+  fields: Fields,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await actionResponse(path, fields, signal);
   const blob = await response.blob();
+  if (signal?.aborted) throw new DOMException('The download was aborted.', 'AbortError');
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;

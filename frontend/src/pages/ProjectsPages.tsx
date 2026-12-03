@@ -67,6 +67,7 @@ function useProjectsPage() {
   const requestIdRef = useRef(0);
   const busyRef = useRef(false);
   const frameRef = useRef<number | null>(null);
+  const downloadAbortRef = useRef<AbortController | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
@@ -76,6 +77,8 @@ function useProjectsPage() {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      downloadAbortRef.current?.abort();
+      downloadAbortRef.current = null;
       if (frameRef.current !== null) {
         cancelAnimationFrame(frameRef.current);
         frameRef.current = null;
@@ -84,6 +87,8 @@ function useProjectsPage() {
   }, []);
 
   useEffect(() => {
+    downloadAbortRef.current?.abort();
+    downloadAbortRef.current = null;
     setStatusMessage('');
     setErrorMessage('');
   }, [address]);
@@ -182,20 +187,32 @@ function useProjectsPage() {
     }
     const reqId = ++requestIdRef.current;
     const originKey = locationKeyRef.current;
+    const controller = new AbortController();
+    downloadAbortRef.current = controller;
     const stillCurrent = () =>
       mountedRef.current && locationKeyRef.current === originKey && requestIdRef.current === reqId;
     try {
-      await apiDownload(path, fields);
+      await apiDownload(path, fields, controller.signal);
       if (!stillCurrent()) return false;
       setStatusMessage(successMessage);
       return true;
     } catch (caught) {
+      if (
+        controller.signal.aborted ||
+        (caught instanceof DOMException && caught.name === 'AbortError') ||
+        (caught instanceof Error && caught.name === 'AbortError')
+      ) {
+        return false;
+      }
       if (!stillCurrent()) return false;
       setErrorMessage(
         caught instanceof Error ? caught.message : 'The export could not finish. Please try again.',
       );
       return false;
     } finally {
+      if (downloadAbortRef.current === controller) {
+        downloadAbortRef.current = null;
+      }
       if (requestIdRef.current === reqId) {
         busyRef.current = false;
         if (mountedRef.current) setBusy(false);

@@ -91,8 +91,8 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             except Exception:
                 work_record = {
                     'project_id': cleaned_id,
-                    'enabled': True,
-                    'verification': {'valid': True, 'status': 'unavailable', 'issues': []},
+                    'enabled': bool(project_item.get('work_record_enabled', True)),
+                    'verification': {'valid': None, 'status': 'unavailable', 'issues': []},
                     'entries': [saved_entry] if saved_entry is not None else [],
                 }
                 refresh_errors.append('work record entries')

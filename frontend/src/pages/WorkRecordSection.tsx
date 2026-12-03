@@ -107,7 +107,9 @@ export function WorkRecordSection({
   const issues = records(verification.issues);
 
   const verificationStatus = text(verification.status, entries.length > 0 ? 'valid' : 'empty');
-  const valid = verification.valid !== false;
+  const tampered = verification.valid === false;
+  const verificationUnavailable =
+    !tampered && (verificationStatus === 'unavailable' || verification.valid === null);
   const entryCount = number(verification.entry_count, entries.length);
   const headHash = text(verification.head_hash);
 
@@ -134,10 +136,10 @@ export function WorkRecordSection({
         </div>
         <div className="work-record-badges">
           <span className="status-badge">{enabled ? 'Recording on' : 'Recording off'}</span>
-          <span className={`status-badge${!valid ? ' status-badge-error' : ''}`}>
-            {!valid
+          <span className={`status-badge${tampered ? ' status-badge-error' : ''}`}>
+            {tampered
               ? 'Integrity warning — tampering detected'
-              : verificationStatus === 'unavailable'
+              : verificationUnavailable
                 ? 'Refresh needed'
                 : verificationStatus === 'empty'
                   ? 'Empty (intact)'
@@ -146,7 +148,7 @@ export function WorkRecordSection({
         </div>
       </div>
 
-      {!valid && (
+      {tampered && (
         <aside
           className="notice review-error work-record-tamper-alert"
           aria-labelledby="work-record-tamper-heading"
@@ -312,18 +314,23 @@ export function WorkRecordSection({
             className="editor-form"
             onSubmit={(event) => {
               event.preventDefault();
+              const submittedDate = manualDate;
+              const submittedTool = manualTool;
+              const submittedDescription = manualDescription;
               void runAction(
                 `/projects/${encodedId}/work-record/manual-ai`,
                 {
-                  event_date: manualDate,
-                  tool: manualTool,
-                  description: manualDescription,
+                  event_date: submittedDate,
+                  tool: submittedTool,
+                  description: submittedDescription,
                 },
                 {
                   onSuccess: () => {
-                    setManualDate('');
-                    setManualTool('');
-                    setManualDescription('');
+                    setManualDate((current) => (current === submittedDate ? '' : current));
+                    setManualTool((current) => (current === submittedTool ? '' : current));
+                    setManualDescription((current) =>
+                      current === submittedDescription ? '' : current,
+                    );
                   },
                   focusFallback: () => manualSubmitRef.current,
                 },

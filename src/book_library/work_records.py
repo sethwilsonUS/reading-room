@@ -69,6 +69,17 @@ def build_export_context(project: dict[str, Any]) -> ExportContext:
     )
 
 
+_ALLOWED_TARGET_UPDATE_KEYS = frozenset({
+    'title',
+    'description',
+    'ai_policy',
+    'course_id',
+    'series_id',
+    'work_record_enabled',
+    'updated_at',
+})
+
+
 def _flush_pending_governance_locked(
     lib,
     projects_store: dict[str, Any],
@@ -93,6 +104,11 @@ def _flush_pending_governance_locked(
             details=pending['details'],
             entry_id=pending['entry_id'],
         )
+    target_updates = pending.get('target_updates')
+    if isinstance(target_updates, dict):
+        for key, value in target_updates.items():
+            if key in _ALLOWED_TARGET_UPDATE_KEYS:
+                project[key] = value
     project['work_record_pending_event'] = None
     _save_store(lib, projects_store)
 
@@ -175,12 +191,12 @@ def _toggle_and_update_project_locked(
     ai_policy: Any = _UNSET,
     course_id: Any = _UNSET,
     series_id: Any = _UNSET,
-    enabled: bool | None,
+    enabled: Any = _UNSET,
     producer: str = 'reading_room',
     include_work_record: bool = False,
 ) -> dict[str, Any]:
     """Update project fields and execute a recoverable work-record toggle under one writer lock."""
-    if enabled is not None and not isinstance(enabled, bool):
+    if enabled is not _UNSET and enabled is not None and not isinstance(enabled, bool):
         raise ValueError('Project work record setting must be true, false, or null (default).')
     cleaned_producer = validate_producer(producer)
     cleaned_id = _clean_id(project_id, 'project')
@@ -189,25 +205,15 @@ def _toggle_and_update_project_locked(
     with writer(lib.state):
         store = load_store(lib)
         project = _require_project(store, cleaned_id)
-        if project.get('archived'):
-            raise ValueError('Restore this archived project before changing its Project work record setting.')
 
-        # 1. Recover any previously interrupted governance transition before evaluating the new toggle.
-        _flush_pending_governance_locked(lib, store, project, wr_store)
-
-        # 2. Verify chain integrity before changing projects.json.
-        verification = wr_store.verify(cleaned_id)
-        if not verification.valid:
-            first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
-            raise WorkRecordIntegrityError(
-                f'Cannot change recording state on a tampered Project work record: {first_msg}',
-                verification=verification,
-            )
+        # 1. Recover any previously interrupted governance transition before evaluating the new update.
+        if project.get('work_record_pending_event'):
+            _flush_pending_governance_locked(lib, store, project, wr_store)
 
         before_decorated = _decorate_project(store, project)
         effective_before = bool(before_decorated['work_record_enabled'])
 
-        # 3. Validate all requested updates on a copy before mutating the store.
+        # 2. Validate all requested updates on a copy before mutating the store.
         candidate_project = copy.deepcopy(project)
         after_decorated = _apply_project_update_locked(
             store,
@@ -221,6 +227,41 @@ def _toggle_and_update_project_locked(
         )
         effective_after = bool(after_decorated['work_record_enabled'])
 
+        # Parent/metadata updates that neither set work_record_enabled nor change effective
+        # recording state stay non-governing and emit no work-record events.
+        if enabled is _UNSET and effective_before == effective_after:
+            store['projects'][cleaned_id] = candidate_project
+            _save_store(lib, store)
+            decorated = _decorate_project(store, candidate_project)
+            if not include_work_record:
+                return decorated
+            return _with_optional_work_record_snapshot(wr_store, decorated)
+
+        if project.get('archived'):
+            raise ValueError('Restore this archived project before changing its Project work record setting.')
+
+        # 3. Verify chain integrity before changing projects.json.
+        verification = wr_store.verify(cleaned_id)
+        if not verification.valid:
+            first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
+            raise WorkRecordIntegrityError(
+                f'Cannot change recording state on a tampered Project work record: {first_msg}',
+                verification=verification,
+            )
+
+        target_updates: dict[str, Any] = {'updated_at': candidate_project['updated_at']}
+        if title is not _UNSET:
+            target_updates['title'] = candidate_project['title']
+        if description is not _UNSET:
+            target_updates['description'] = candidate_project['description']
+        if ai_policy is not _UNSET:
+            target_updates['ai_policy'] = candidate_project['ai_policy']
+        if course_id is not _UNSET or series_id is not _UNSET:
+            target_updates['course_id'] = candidate_project['course_id']
+            target_updates['series_id'] = candidate_project['series_id']
+        if enabled is not _UNSET:
+            target_updates['work_record_enabled'] = candidate_project['work_record_enabled']
+
         new_event: dict[str, Any] | None = None
         if effective_after and (not effective_before or verification.entry_count == 0):
             new_event = {
@@ -232,6 +273,7 @@ def _toggle_and_update_project_locked(
                     'enabled': True,
                     'source': after_decorated.get('work_record_source', 'project'),
                 },
+                'target_updates': target_updates,
             }
         elif not effective_after and effective_before and verification.entry_count > 0:
             new_event = {
@@ -243,34 +285,48 @@ def _toggle_and_update_project_locked(
                     'enabled': False,
                     'retained': True,
                 },
+                'target_updates': target_updates,
             }
 
-        # 4. Persist projects.json with the pending governance event so any subsequent
-        #    append failure is cleanly completed on retry without losing or duplicating it.
-        candidate_project['work_record_pending_event'] = new_event
-        store['projects'][cleaned_id] = candidate_project
-        _save_store(lib, store)
-
-        # 5. Append the governance event and clear the pending marker.
         if new_event is not None:
-            _flush_pending_governance_locked(lib, store, candidate_project, wr_store)
+            # 4. Stage ONLY the pending governance intent in projects.json while keeping the
+            #    last committed setting intact until the governance entry is durable.
+            project['work_record_pending_event'] = new_event
+            _save_store(lib, store)
 
-        decorated = _decorate_project(store, candidate_project)
+            # 5. Append the durable governance entry, then commit target_updates and clear pending.
+            _flush_pending_governance_locked(lib, store, project, wr_store)
+            committed = project
+        else:
+            candidate_project['work_record_pending_event'] = None
+            store['projects'][cleaned_id] = candidate_project
+            _save_store(lib, store)
+            committed = candidate_project
+
+        decorated = _decorate_project(store, committed)
         if not include_work_record:
             return decorated
+        return _with_optional_work_record_snapshot(wr_store, decorated)
+
+
+def _with_optional_work_record_snapshot(wr_store: WorkRecordStore, decorated: dict[str, Any]) -> dict[str, Any]:
+    """Attach a read-only work-record snapshot without masking an already-committed toggle."""
+    try:
         inspected = wr_store.inspect(decorated['id'])
-        return {
-            'project': decorated,
-            'work_record': {
-                **inspected,
-                'project_id': decorated['id'],
-                'project_title': decorated['title'],
-                'enabled': bool(decorated.get('work_record_enabled')),
-                'override': decorated.get('work_record_override'),
-                'source': decorated.get('work_record_source', 'default'),
-                'archived': bool(decorated.get('archived')),
-            },
-        }
+    except OSError:
+        return {'project': decorated, 'work_record': None}
+    return {
+        'project': decorated,
+        'work_record': {
+            **inspected,
+            'project_id': decorated['id'],
+            'project_title': decorated['title'],
+            'enabled': bool(decorated.get('work_record_enabled')),
+            'override': decorated.get('work_record_override'),
+            'source': decorated.get('work_record_source', 'default'),
+            'archived': bool(decorated.get('archived')),
+        },
+    }
 
 
 def set_project_work_record(
@@ -299,10 +355,10 @@ def update_project_with_work_record(
     ai_policy: Any = _UNSET,
     course_id: Any = _UNSET,
     series_id: Any = _UNSET,
-    work_record_enabled: bool | None,
+    work_record_enabled: Any = _UNSET,
     producer: str = 'reading_room',
 ) -> dict[str, Any]:
-    """Update Project metadata together with a recorded work-record toggle atomically."""
+    """Update Project metadata together with any governed work-record transition atomically."""
     return _toggle_and_update_project_locked(
         lib,
         project_id,

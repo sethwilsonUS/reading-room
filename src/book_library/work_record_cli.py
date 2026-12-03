@@ -1,16 +1,54 @@
 """CLI commands for Project work records (`library work-record`)."""
 from __future__ import annotations
 
+import ctypes
 import errno
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 from typing import Any
 
 from .work_record import ACTOR_KINDS, Actor, CATEGORIES
 
 MAX_TEXT_FILE_BYTES = 200_000
+_DARWIN_RENAME_EXCL = 0x00000004
+_LINUX_AT_FDCWD = -100
+_LINUX_RENAME_NOREPLACE = 1
+
+
+def _atomic_rename_no_clobber(src: str, dst: Path) -> None:
+    """Atomically publish ``src`` to ``dst`` without overwriting, or raise OSError(EOPNOTSUPP)."""
+    src_b = os.fsencode(src)
+    dst_b = os.fsencode(dst)
+    if sys.platform == 'darwin':
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = getattr(libc, 'renamex_np', None)
+        if fn is None:
+            raise OSError(errno.EOPNOTSUPP, 'Atomic no-clobber rename is unavailable.')
+        fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        if fn(src_b, dst_b, _DARWIN_RENAME_EXCL) != 0:
+            err = ctypes.get_errno()
+            if err == errno.EEXIST:
+                raise FileExistsError(err, os.strerror(err), str(dst))
+            raise OSError(err, os.strerror(err))
+        return
+    if sys.platform.startswith('linux'):
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = getattr(libc, 'renameat2', None)
+        if fn is None:
+            raise OSError(errno.EOPNOTSUPP, 'Atomic no-clobber rename is unavailable.')
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        if fn(_LINUX_AT_FDCWD, src_b, _LINUX_AT_FDCWD, dst_b, _LINUX_RENAME_NOREPLACE) != 0:
+            err = ctypes.get_errno()
+            if err == errno.EEXIST:
+                raise FileExistsError(err, os.strerror(err), str(dst))
+            raise OSError(err, os.strerror(err))
+        return
+    raise OSError(errno.EOPNOTSUPP, 'Atomic no-clobber rename is unavailable on this platform.')
 
 
 def _read_text_file(path: Path, *, label: str) -> str:
@@ -49,17 +87,19 @@ def _write_export_file(path: Path, content: str) -> int:
         except OSError as exc:
             if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
                 raise
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
             try:
-                dest_fd = os.open(resolved, flags, 0o600)
+                _atomic_rename_no_clobber(temp_name, resolved)
             except FileExistsError:
                 raise ValueError(
                     f'Export destination already exists ({resolved}). Choose a new file path instead of overwriting an existing file.'
                 ) from None
-            with os.fdopen(dest_fd, 'wb') as dest_stream:
-                dest_stream.write(raw)
-                dest_stream.flush()
-                os.fsync(dest_stream.fileno())
+            except OSError as rename_exc:
+                if rename_exc.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.EINVAL, errno.ENOSYS):
+                    raise ValueError(
+                        f'Cannot atomically write export without overwriting on this filesystem ({resolved}). '
+                        'Choose a local filesystem path or omit --output to write to stdout.'
+                    ) from None
+                raise
     finally:
         if os.path.exists(temp_name):
             os.unlink(temp_name)

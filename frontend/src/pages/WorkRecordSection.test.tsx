@@ -467,7 +467,7 @@ describe('Project work record UI controls', () => {
           error:
             'Your change was saved, but the page could not refresh research history. Reload the page before submitting again.',
           work_record: {
-            verification: { valid: true, status: 'unavailable', issues: [] },
+            verification: { valid: null, status: 'unavailable', issues: [] },
           },
         }),
       ),
@@ -489,8 +489,96 @@ describe('Project work record UI controls', () => {
     );
     expect(screen.getByRole('alert')).toHaveTextContent('could not refresh research history');
     expect(screen.getByText('Refresh needed')).toBeInTheDocument();
+    expect(screen.queryByText('Verified intact')).not.toBeInTheDocument();
+    expect(screen.queryByText('Integrity warning — tampering detected')).not.toBeInTheDocument();
     // Form cleared so the user is not prompted to submit a duplicate attestation.
     expect(screen.getByLabelText('AI tool or platform')).toHaveValue('');
     expect(screen.getByLabelText('Description of AI assistance')).toHaveValue('');
+  });
+
+  it('preserves edits typed while a Manual AI save is in flight and aborts export on unmount', async () => {
+    const initial = makeProjectPage();
+    let resolveSave!: (resp: Response) => void;
+    let exportSignal: AbortSignal | undefined;
+    const createObjectUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/ui/bootstrap') return Promise.resolve(Response.json({ csrf: 'tok' }));
+        if (url.endsWith('/work-record/manual-ai')) {
+          return new Promise<Response>((resolve) => {
+            resolveSave = resolve;
+          });
+        }
+        if (url.endsWith('/work-record/export')) {
+          exportSignal = init?.signal ?? undefined;
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(new DOMException('The request was aborted.', 'AbortError'));
+            });
+          });
+        }
+        return Promise.resolve(Response.json(initial));
+      }),
+    );
+
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { staleTime: Infinity, retry: false },
+        mutations: { retry: false },
+      },
+    });
+    client.setQueryData(pageKey('/projects/project_01'), initial);
+    const router = createMemoryRouter([{ path: '*', element: <ProjectDetailPage /> }], {
+      initialEntries: ['/projects/project_01'],
+    });
+    const view = render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.change(screen.getByLabelText('Date of AI use'), { target: { value: '2026-12-01' } });
+    fireEvent.change(screen.getByLabelText('AI tool or platform'), {
+      target: { value: 'First Tool' },
+    });
+    fireEvent.change(screen.getByLabelText('Description of AI assistance'), {
+      target: { value: 'First description.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Add Manual AI entry' }));
+
+    await waitFor(() => expect(resolveSave).toBeTypeOf('function'));
+    // User starts drafting a second entry in the description field while the first save is in flight.
+    fireEvent.change(screen.getByLabelText('Description of AI assistance'), {
+      target: { value: 'Second draft typed during save.' },
+    });
+
+    resolveSave(
+      Response.json(
+        makeProjectPage({
+          message: 'Added Manual AI entry (attested by author) for First Tool.',
+        }),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Added Manual AI entry (attested by author) for First Tool.',
+      ),
+    );
+    // Unchanged fields cleared; edited field kept intact.
+    expect(screen.getByLabelText('AI tool or platform')).toHaveValue('');
+    expect(screen.getByLabelText('Description of AI assistance')).toHaveValue(
+      'Second draft typed during save.',
+    );
+
+    // Start an export download and unmount before it completes: AbortSignal fires, no blob URL created.
+    fireEvent.click(screen.getByRole('button', { name: 'Export work record' }));
+    await waitFor(() => expect(exportSignal).toBeDefined());
+    expect(exportSignal?.aborted).toBe(false);
+    view.unmount();
+    expect(exportSignal?.aborted).toBe(true);
+    expect(createObjectUrl).not.toHaveBeenCalled();
   });
 });

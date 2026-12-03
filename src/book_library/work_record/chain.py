@@ -37,19 +37,28 @@ def canonical_json(payload: dict[str, Any]) -> str:
     return json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
 
 
+def _canonical_utf8(payload: dict[str, Any]) -> bytes:
+    """Encode canonical JSON as strict UTF-8, rejecting unpaired Unicode surrogates."""
+    raw = canonical_json(payload)
+    try:
+        return raw.encode('utf-8')
+    except UnicodeEncodeError:
+        raise ValueError('Record payload contains invalid unpaired Unicode surrogate characters.') from None
+
+
 def compute_content_hash(payload_without_hash: dict[str, Any]) -> str:
     """Compute the deterministic SHA-256 content & chain hash of a work-record entry."""
-    return hashlib.sha256(canonical_json(payload_without_hash).encode('utf-8')).hexdigest()
+    return hashlib.sha256(_canonical_utf8(payload_without_hash)).hexdigest()
 
 
 def compute_checkpoint_hash(head_without_hash: dict[str, Any]) -> str:
     """Compute the deterministic SHA-256 digest of a head checkpoint record."""
-    return hashlib.sha256(canonical_json(head_without_hash).encode('utf-8')).hexdigest()
+    return hashlib.sha256(_canonical_utf8(head_without_hash)).hexdigest()
 
 
 def compute_pending_hash(pending_without_hash: dict[str, Any]) -> str:
     """Compute the deterministic SHA-256 digest of a staged pending-append record."""
-    return hashlib.sha256(canonical_json(pending_without_hash).encode('utf-8')).hexdigest()
+    return hashlib.sha256(_canonical_utf8(pending_without_hash)).hexdigest()
 
 
 def build_entry(
@@ -326,7 +335,11 @@ def verify_chain(
             has_head_file=has_head_file,
         )
         if base_res.valid:
-            if base_res.entry_count == expected_count and base_res.head_hash == expected_head_hash:
+            if (
+                base_res.entry_count == expected_count
+                and base_res.head_hash == expected_head_hash
+                and not any(existing.entry_id == pending_entry.entry_id for existing in base_entries)
+            ):
                 return base_res, base_entries
             if (
                 base_res.entry_count == expected_count + 1
@@ -336,36 +349,78 @@ def verify_chain(
             ):
                 return base_res, base_entries
 
-        # Case B: Interruption after appending the exact staged pending entry to entries.jsonl,
-        # before head.json was updated. Recover ONLY on exact byte & prior-chain match.
-        if has_log_file and raw_log_bytes is not None and raw_log_bytes.endswith(pending_line_bytes):
-            prefix_bytes = raw_log_bytes[: len(raw_log_bytes) - len(pending_line_bytes)]
-            prefix_has_log = bool(prefix_bytes) if expected_count > 0 else (len(prefix_bytes) > 0)
-            prefix_res, prefix_entries = _verify_log_and_head(
-                cleaned_record_id,
-                raw_log_bytes=prefix_bytes if prefix_has_log else None,
-                raw_head_bytes=raw_head_bytes,
-                has_log_file=prefix_has_log,
-                has_head_file=has_head_file,
-            )
-            if (
-                prefix_res.valid
-                and prefix_res.entry_count == expected_count
-                and prefix_res.head_hash == expected_head_hash
-            ):
-                combined = [*prefix_entries, pending_entry]
-                return (
-                    VerificationResult(
-                        record_id=cleaned_record_id,
-                        valid=True,
-                        status='valid',
-                        entry_count=expected_count + 1,
-                        head_seq=pending_entry.seq,
-                        head_hash=pending_entry.content_hash,
-                        issues=(),
-                    ),
-                    combined,
+        # Case B: Interruption after appending the exact staged pending entry (or a non-empty
+        # strict byte prefix of it during a short write) to entries.jsonl, before head.json was
+        # updated. Recover ONLY on exact byte & prior-chain match and unique entry_id.
+        if has_log_file and raw_log_bytes is not None:
+            prefix_bytes: bytes | None = None
+            if raw_log_bytes.endswith(pending_line_bytes):
+                prefix_bytes = raw_log_bytes[: len(raw_log_bytes) - len(pending_line_bytes)]
+            else:
+                last_nl = raw_log_bytes.rfind(b'\n')
+                split_at = last_nl + 1 if last_nl != -1 else 0
+                partial_bytes = raw_log_bytes[split_at:]
+                if (
+                    0 < len(partial_bytes) < len(pending_line_bytes)
+                    and pending_line_bytes.startswith(partial_bytes)
+                ):
+                    prefix_bytes = raw_log_bytes[:split_at]
+
+            if prefix_bytes is not None:
+                prefix_has_log = len(prefix_bytes) > 0
+                prefix_res, prefix_entries = _verify_log_and_head(
+                    cleaned_record_id,
+                    raw_log_bytes=prefix_bytes if prefix_has_log else None,
+                    raw_head_bytes=raw_head_bytes,
+                    has_log_file=prefix_has_log,
+                    has_head_file=has_head_file,
                 )
+                if (
+                    prefix_res.valid
+                    and prefix_res.entry_count == expected_count
+                    and prefix_res.head_hash == expected_head_hash
+                ):
+                    if any(existing.entry_id == pending_entry.entry_id for existing in prefix_entries):
+                        issues = (
+                            *base_res.issues,
+                            VerificationIssue(
+                                code='duplicate_entry_id',
+                                seq=pending_entry.seq,
+                                message=(
+                                    f'Pending append entry reuses existing entry identifier '
+                                    f'{pending_entry.entry_id!r}.'
+                                ),
+                            ),
+                            VerificationIssue(
+                                code='invalid_pending',
+                                message='Pending append record duplicates an existing entry identifier.',
+                            ),
+                        )
+                        return (
+                            VerificationResult(
+                                record_id=cleaned_record_id,
+                                valid=False,
+                                status='tampered',
+                                entry_count=base_res.entry_count,
+                                head_seq=base_res.head_seq,
+                                head_hash=base_res.head_hash,
+                                issues=issues,
+                            ),
+                            base_entries,
+                        )
+                    combined = [*prefix_entries, pending_entry]
+                    return (
+                        VerificationResult(
+                            record_id=cleaned_record_id,
+                            valid=True,
+                            status='valid',
+                            entry_count=expected_count + 1,
+                            head_seq=pending_entry.seq,
+                            head_hash=pending_entry.content_hash,
+                            issues=(),
+                        ),
+                        combined,
+                    )
 
         # Pending file does not match any valid interruption point: fail closed.
         issues = (
@@ -541,7 +596,16 @@ def _verify_log_and_head(
             ))
 
         payload_without_hash = {k: v for k, v in obj.items() if k != 'content_hash'}
-        expected_content_hash = compute_content_hash(payload_without_hash)
+        try:
+            expected_content_hash = compute_content_hash(payload_without_hash)
+        except ValueError as exc:
+            issues.append(VerificationIssue(
+                code='invalid_entry',
+                line=line_no,
+                seq=entry.seq,
+                message=f'Line {line_no} (seq #{entry.seq}) cannot be canonically encoded: {exc}',
+            ))
+            continue
         if entry.content_hash != expected_content_hash:
             issues.append(VerificationIssue(
                 code='content_hash_mismatch',
