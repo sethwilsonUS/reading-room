@@ -1259,11 +1259,23 @@ def test_synchronized_read_discards_stale_non_raising_snapshot_when_lock_appears
 
 
 def test_recovery_fsyncs_log_before_head_commit_and_recover_locks_existing_records(tmp_path, monkeypatch):
-    """Recovery fsyncs entries.jsonl before head.json even when all bytes exist, and recover() locks existing records."""
+    """Recovery fsyncs entries.jsonl before head.json, _write_lock fsyncs created dirs, and recover() runs inside _write_lock."""
+    import contextlib
     import os
     from book_library.work_record import store as store_mod
 
-    store = WorkRecordStore(tmp_path / 'records')
+    # 1. Verify first directory creation fsyncs both base_dir.parent and base_dir via directory FDs.
+    base_dir = tmp_path / 'records'
+    store = WorkRecordStore(base_dir)
+    fsynced_inodes: list[tuple[int, int]] = []
+    real_fsync = os.fsync
+
+    def record_inode_fsync(fd):
+        st = os.fstat(fd)
+        fsynced_inodes.append((st.st_dev, st.st_ino))
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, 'fsync', record_inode_fsync)
     e1 = store.append(
         'rec_sync',
         actor=Actor.user(),
@@ -1271,7 +1283,13 @@ def test_recovery_fsyncs_log_before_head_commit_and_recover_locks_existing_recor
         summary='Committed entry 1.',
         timestamp='2026-12-01T10:00:00+00:00',
     )
-    rec_dir = tmp_path / 'records' / 'rec_sync'
+    parent_st = os.stat(base_dir.parent)
+    base_st = os.stat(base_dir)
+    assert (parent_st.st_dev, parent_st.st_ino) in fsynced_inodes
+    assert (base_st.st_dev, base_st.st_ino) in fsynced_inodes
+
+    # 2. Verify recovery fsyncs the entries.jsonl FD itself BEFORE writing head.json.
+    rec_dir = base_dir / 'rec_sync'
     staged = build_entry(
         record_id='rec_sync',
         seq=2,
@@ -1292,12 +1310,15 @@ def test_recovery_fsyncs_log_before_head_commit_and_recover_locks_existing_recor
     with (rec_dir / LOG_FILENAME).open('ab') as log_f:
         log_f.write((canonical_json(staged.to_dict()) + '\n').encode('utf-8'))
 
+    log_st = os.stat(rec_dir / LOG_FILENAME)
+    log_inode = (log_st.st_dev, log_st.st_ino)
     events: list[str] = []
-    real_fsync = os.fsync
     real_atomic = store_mod._atomic_write_json
 
     def traced_fsync(fd):
-        events.append('fsync')
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) == log_inode:
+            events.append('fsync:log')
         return real_fsync(fd)
 
     def traced_atomic(path, payload):
@@ -1310,22 +1331,42 @@ def test_recovery_fsyncs_log_before_head_commit_and_recover_locks_existing_recor
     res = store.recover('rec_sync')
     assert res.valid is True
     assert res.entry_count == 2
-    assert 'fsync' in events
+    assert 'fsync:log' in events
     assert f'atomic:{HEAD_FILENAME}' in events
-    assert events.index('fsync') < events.index(f'atomic:{HEAD_FILENAME}')
+    assert events.index('fsync:log') < events.index(f'atomic:{HEAD_FILENAME}')
 
-    # Absent record recover() stays side-effect-free, while existing record recover() acquires _write_lock.
-    assert store.recover('rec_nonexistent').status == 'empty'
-    assert not (tmp_path / 'records' / 'rec_nonexistent').exists()
+    # 3. Absent record recover() returns empty without creating files or delegating to verify().
+    def fail_verify(*_args, **_kwargs):
+        pytest.fail('recover() on an absent record must not delegate to read-only verify()')
 
-    lock_entries: list[str] = []
+    monkeypatch.setattr(WorkRecordStore, 'verify', fail_verify)
+    absent = store.recover('rec_nonexistent')
+    assert absent.valid is True
+    assert absent.status == 'empty'
+    assert not (base_dir / 'rec_nonexistent').exists()
+
+    # 4. Existing record recover() executes _recover_pending_unlocked while _write_lock is actively held.
+    in_write_lock = {'held': False}
+    recover_calls: list[bool] = []
     real_write_lock = WorkRecordStore._write_lock
+    real_recover_unlocked = WorkRecordStore._recover_pending_unlocked
 
+    @contextlib.contextmanager
     def traced_write_lock(self, target_dir):
-        lock_entries.append(target_dir.name)
-        return real_write_lock(self, target_dir)
+        with real_write_lock(self, target_dir):
+            in_write_lock['held'] = True
+            try:
+                yield
+            finally:
+                in_write_lock['held'] = False
+
+    def traced_recover_unlocked(self, record_id, target_dir):
+        recover_calls.append(in_write_lock['held'])
+        return real_recover_unlocked(self, record_id, target_dir)
 
     monkeypatch.setattr(WorkRecordStore, '_write_lock', traced_write_lock)
+    monkeypatch.setattr(WorkRecordStore, '_recover_pending_unlocked', traced_recover_unlocked)
     assert store.recover('rec_sync').valid is True
-    assert lock_entries == ['rec_sync']
+    assert recover_calls == [True]
+    assert in_write_lock['held'] is False
 

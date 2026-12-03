@@ -6,6 +6,7 @@ Operates on any directory supplied by a caller with zero dependency on
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import json
 import os
@@ -47,6 +48,19 @@ def _assert_ordinary_file(path: Path, label: str) -> None:
         raise ValueError(f'{label} must be an ordinary file.')
 
 
+def _fsync_dir(path: Path) -> None:
+    """Flush directory entry changes (mkdir, rename, unlink) to stable storage."""
+    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
+    dir_fd = os.open(path, flags)
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EOPNOTSUPP):
+            raise
+    finally:
+        os.close(dir_fd)
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
@@ -57,6 +71,7 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp_name, path)
+        _fsync_dir(path.parent)
     finally:
         if os.path.exists(temp_name):
             os.unlink(temp_name)
@@ -83,8 +98,15 @@ class WorkRecordStore:
     @contextlib.contextmanager
     def _write_lock(self, record_dir: Path) -> Iterator[None]:
         _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
+        created_parents: list[Path] = []
+        cursor = record_dir
+        while not cursor.exists() and cursor != cursor.parent:
+            created_parents.append(cursor.parent)
+            cursor = cursor.parent
         record_dir.mkdir(parents=True, exist_ok=True)
         _assert_ordinary_dir(record_dir, 'Work-record directory')
+        for parent in reversed(created_parents):
+            _fsync_dir(parent)
         lock_path = record_dir / LOCK_FILENAME
         _assert_ordinary_file(lock_path, 'Work-record lock file')
         with lock_path.open('a+b') as lock_file:
@@ -218,6 +240,7 @@ class WorkRecordStore:
             elif log_path.exists() and log_path.stat().st_size == 0 and not head_path.exists():
                 log_path.unlink()
             pending_path.unlink()
+            _fsync_dir(record_dir)
             verification, parsed = self._read_and_verify_unlocked(record_id, record_dir)
             if not verification.valid:
                 first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
@@ -232,7 +255,14 @@ class WorkRecordStore:
         cleaned = validate_identifier(record_id, 'record')
         record_dir = self._record_dir(cleaned)
         if not record_dir.exists():
-            return self.verify(cleaned)
+            result, _ = verify_chain(
+                cleaned,
+                raw_log_bytes=None,
+                raw_head_bytes=None,
+                has_log_file=False,
+                has_head_file=False,
+            )
+            return result
         with self._write_lock(record_dir):
             verification, _ = self._recover_pending_unlocked(cleaned, record_dir)
             return verification
@@ -373,12 +403,16 @@ class WorkRecordStore:
             )
 
             _atomic_write_json(pending_path, pending_payload)
+            log_created = not log_path.exists()
             with log_path.open('ab') as log_stream:
                 log_stream.write(serialized_line)
                 log_stream.flush()
                 os.fsync(log_stream.fileno())
+            if log_created:
+                _fsync_dir(record_dir)
             _atomic_write_json(head_path, head_payload)
             pending_path.unlink()
+            _fsync_dir(record_dir)
             return entry
 
     def add_manual_ai_entry(
