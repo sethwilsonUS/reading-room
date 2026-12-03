@@ -156,17 +156,22 @@ function makeEvaluationPage(overrides: Record<string, unknown> = {}): UiPage {
         answerable_query_count: 2,
         no_support_query_count: 0,
         paid_requests_made: 0,
+        config: {
+          ks: [1, 5, 10],
+          confidence_level: 0.95,
+          bootstrap_resamples: 2000,
+        },
         warnings: [],
         engines: {
           exact: {
             overall: {
               answerable_queries: 2,
               evaluated_queries: 2,
-              mrr: { mean: 0.75, ci_low: 0.5, ci_high: 1.0, n: 2 },
+              mrr: { mean: 0.75, ci_low: 0.5, ci_high: 1.0, n: 2, resamples: 2000 },
               hit_at: {
-                '1': { mean: 0.5, ci_low: 0.0, ci_high: 1.0, n: 2 },
-                '5': { mean: 1.0, ci_low: 1.0, ci_high: 1.0, n: 2 },
-                '10': { mean: 1.0, ci_low: 1.0, ci_high: 1.0, n: 2 },
+                '1': { mean: 0.5, ci_low: 0.0, ci_high: 1.0, n: 2, resamples: 2000 },
+                '5': { mean: 1.0, ci_low: 1.0, ci_high: 1.0, n: 2, resamples: 2000 },
+                '10': { mean: 1.0, ci_low: 1.0, ci_high: 1.0, n: 2, resamples: 2000 },
               },
               latency_ms: { median: 2.5 },
             },
@@ -447,7 +452,7 @@ describe('EvaluationPage', () => {
     );
   });
 
-  it('moves focus cleanly on approve-next navigation and conflict dismissal', async () => {
+  it('moves focus cleanly on approve-next navigation without refetching the previous URL', async () => {
     const page1 = makeEvaluationPage();
     const page2 = makeEvaluationPage({
       queue_index: 2,
@@ -576,6 +581,7 @@ describe('EvaluationPage', () => {
     await waitFor(() =>
       expect(screen.getByRole('heading', { name: 'Question 2 of 2' })).toHaveFocus(),
     );
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.getByRole('status')).toHaveTextContent(
       'Loaded the newer saved version; previous unsaved edits were discarded.',
     );
@@ -647,5 +653,138 @@ describe('EvaluationPage', () => {
 
     const heading = await screen.findByRole('heading', { name: 'Question 1 of 2' });
     await waitFor(() => expect(heading).toHaveFocus());
+  });
+
+  it('preserves mid-request Add-form edits, round-trips extra not-relevant IDs, deduplicates counts, and renders dynamic report config/CIs', async () => {
+    const base = makeEvaluationPage();
+    const customPage = makeEvaluationPage({
+      current_query: {
+        ...(base.data.current_query as Record<string, unknown>),
+        extra_not_relevant_ids: ['passage_cli_nr'],
+      },
+      latest_report: {
+        report_id: 'eval_custom_config_1234',
+        answerable_query_count: 2,
+        no_support_query_count: 0,
+        paid_requests_made: 0,
+        config: {
+          ks: [2, 4],
+          confidence_level: 0.9,
+          bootstrap_resamples: 500,
+        },
+        warnings: [],
+        engines: {
+          exact: {
+            overall: {
+              answerable_queries: 2,
+              evaluated_queries: 2,
+              mrr: { mean: 0.75, ci_low: 0.75, ci_high: 0.75, n: 2, resamples: 0 },
+              hit_at: {
+                '2': { mean: 0.5, ci_low: 0.25, ci_high: 0.75, n: 2, resamples: 500 },
+                '4': { mean: 1.0, ci_low: 1.0, ci_high: 1.0, n: 1, resamples: 0 },
+              },
+              latency_ms: { median: 2.5 },
+            },
+          },
+        },
+        comparisons: [],
+      },
+    });
+    let resolveAdd!: (resp: Response) => void;
+    const requests: { path: string; fields: Fields }[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/ui/bootstrap')
+          return Promise.resolve(Response.json({ csrf: 'test-csrf' }));
+        if (init?.method === 'POST') {
+          const fields = (JSON.parse(String(init.body)) as { fields: Fields }).fields;
+          requests.push({ path: url, fields });
+          if (url === '/api/ui/evaluation/add') {
+            return new Promise<Response>((resolve) => {
+              resolveAdd = resolve;
+            });
+          }
+          return Promise.resolve(Response.json({ redirect: '/evaluation' }));
+        }
+        return Promise.resolve(Response.json(customPage));
+      }),
+    );
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { staleTime: Infinity, retry: false },
+        mutations: { retry: false },
+      },
+    });
+    client.setQueryData(pageKey('/evaluation'), customPage);
+    const router = createMemoryRouter([{ path: '*', element: <EvaluationPage /> }], {
+      initialEntries: ['/evaluation'],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    // Dynamic report headers from config (90% CI, Hit@2, Hit@4) and CI suppression on resamples=0 / n=1.
+    expect(screen.getByRole('columnheader', { name: 'MRR (90% CI)' })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: 'Hit@2' })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: 'Hit@4' })).toBeInTheDocument();
+    expect(screen.getByText('0.750')).toBeInTheDocument();
+    expect(screen.queryByText('0.750 [0.750, 0.750]')).not.toBeInTheDocument();
+    expect(screen.getByText('50.0% (25.0%–75.0%)')).toBeInTheDocument();
+    expect(screen.getByText('100.0%')).toBeInTheDocument();
+
+    // Deduplicated relevant passage & explicit section counts.
+    const firstGroup = screen.getByRole('group', {
+      name: /Relevance judgment for candidate 1: River Anthology/i,
+    });
+    fireEvent.click(within(firstGroup).getByRole('radio', { name: 'Relevant' }));
+    fireEvent.change(
+      screen.getByLabelText('Additional relevant passage IDs (optional, one per line)'),
+      {
+        target: { value: 'passage_1\npassage_1' },
+      },
+    );
+    fireEvent.change(
+      screen.getByLabelText('Explicit relevant section IDs (optional, one per line)'),
+      {
+        target: { value: 'sec_1\nsec_1' },
+      },
+    );
+    expect(
+      screen.getByText(/Currently marked relevant: 1 passage, 1 explicit section\./i),
+    ).toBeInTheDocument();
+
+    // Non-candidate extra_not_relevant_ids round-trips on web save.
+    expect(
+      screen.getByLabelText('Additional not-relevant passage IDs (optional, one per line)'),
+    ).toHaveValue('passage_cli_nr');
+    fireEvent.click(screen.getByRole('button', { name: 'Save without approving' }));
+    await waitFor(() => expect(requests).toHaveLength(1));
+    expect(requests[0].fields.manual_not_relevant_ids).toBe('passage_cli_nr');
+
+    // Wait for save refetch to finish before testing mid-request Add-form edit preservation.
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Add question' })).toHaveAttribute(
+        'aria-disabled',
+        'false',
+      ),
+    );
+    const addInput = screen.getByLabelText('Research question');
+    fireEvent.change(addInput, { target: { value: 'first question' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add question' }));
+    await waitFor(() => expect(requests).toHaveLength(2));
+    // User starts typing a different question while POST is still in flight.
+    fireEvent.change(addInput, { target: { value: 'newer question typed mid-flight' } });
+    resolveAdd(Response.json(customPage));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Add question' })).toHaveAttribute(
+        'aria-disabled',
+        'false',
+      ),
+    );
+    expect(addInput).toHaveValue('newer question typed mid-flight');
   });
 });

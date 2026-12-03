@@ -611,11 +611,11 @@ def test_combined_fallback_engine_switch_concurrent_budget_and_generation_change
     assert rep_broken['engines']['combined']['overall']['errored_queries'] == 1
     assert rep_broken['paid_requests_made'] == 0
 
-    # Mid-run switch from local -> openai under semantic_reader still blocks uncached OpenAI when allow_paid=False.
+    # paid_queries_allowed(False) overrides allow_paid=True inside semantic_library.search and blocks uncached OpenAI calls.
     sem.build_index(lib, force=True)
     with sem.paid_queries_allowed(False):
         with pytest.raises(sem.CachedQueryMissing):
-            sem.search(lib, 'brand new query after switch', allow_paid=True)
+            sem.search(lib, 'brand new query under guard', allow_paid=True)
 
 
 def test_explicit_sections_preserved_on_import_and_clearable_via_cli_and_review(synthetic_library, tmp_path):
@@ -774,5 +774,272 @@ def test_baseline_validation_symlink_rejection_and_no_support_error_rows(synthet
     assert rep['engines']['uncached_eng']['no_support']['evaluated_queries'] == 0
     assert rep['engines']['uncached_eng']['no_support']['uncached_queries'] == 1
     assert rep['engines']['failing_eng']['no_support']['errored_queries'] == 1
+
+
+def test_custom_engine_paid_guard_nested_tracking_and_runner_edge_cases(synthetic_library, monkeypatch):
+    from book_library.budget import Budget, track_requests
+    from book_library.public_config import accept_budget
+
+    lib, passages = synthetic_library
+    p_water = passages['Water and memory']['id']
+    p_julian = passages['Julian of Norwich']['id']
+
+    # Nested track_requests() increments BOTH outer and inner counters cleanly.
+    accept_budget(lib, initial_usd='10', monthly_usd='10', timezone='America/Chicago', approval_evidence='Test')
+    with track_requests() as outer:
+        with track_requests() as inner:
+            Budget(lib.state).reserve(50, 'monthly')
+    assert inner['requests'] == 1
+    assert outer['requests'] == 1
+
+    # Custom engines running inside evaluate_golden_set(allow_paid=False) have paid_queries_allowed(False) enforced.
+    fake_openai(monkeypatch, lib.state)
+    approve(lib, 'openai')
+    sem.build_index(lib)
+    monkeypatch.setattr(provider, 'embed_openai', lambda *a, **kw: pytest.fail('Custom engine triggered paid OpenAI'))
+
+    ev.add_query(lib, 'brand new uncached custom question', query_type='direct', relevant_passage_ids=[p_water], status='approved', populate_candidates=False)
+    ev.add_query(lib, 'absent topic for default direct count', query_type='no_support', status='approved', populate_candidates=False)
+
+    observed_guard: list[bool] = []
+
+    def custom_semantic_caller(library, query, top_k, options):
+        observed_guard.append(sem._ALLOW_PAID_QUERIES.get())
+        hits = sem.search(library, query, limit=top_k, allow_paid=True)
+        return [item['passage_id'] for item in hits]
+
+    rep_guard = ev.evaluate_golden_set(
+        lib,
+        engines=['custom_sem'],
+        custom_engines={'custom_sem': ev.EngineSpec('custom_sem', 'Custom semantic', custom_semantic_caller, local_only=False)},
+        resamples=20,
+        allow_paid=False,
+        save=False,
+    )
+    assert observed_guard and all(flag is False for flag in observed_guard)
+    assert rep_guard['paid_requests_made'] == 0
+    assert rep_guard['engines']['custom_sem']['overall']['uncached_queries'] == 1
+
+    # Enclosing paid_queries_allowed(False) cannot be weakened by evaluate_golden_set(..., allow_paid=True).
+    observed_nested: list[bool] = []
+    with sem.paid_queries_allowed(False):
+        ev.evaluate_golden_set(
+            lib,
+            engines=['nested_guard'],
+            custom_engines={'nested_guard': ev.EngineSpec('nested_guard', 'Nested guard', lambda _l, _q, _k, opts: (observed_nested.append(sem._ALLOW_PAID_QUERIES.get()), [])[1])},
+            resamples=0,
+            allow_paid=True,
+            save=False,
+        )
+    assert observed_nested and all(flag is False for flag in observed_nested)
+
+    # Default RetrievalResponse(hits=[]) with direct_count=None works on no_support without TypeError.
+    rep_ns = ev.evaluate_golden_set(
+        lib,
+        engines=['default_ns'],
+        custom_engines={'default_ns': ev.EngineSpec('default_ns', 'Default direct_count', lambda _l, _q, _k, _o: ev.RetrievalResponse(hits=[]))},
+        query_types=('no_support',),
+        resamples=0,
+        save=False,
+    )
+    ns_summary = rep_ns['engines']['default_ns']['no_support']
+    assert ns_summary['evaluated_queries'] == 1
+    assert ns_summary['mean_direct_hits'] == pytest.approx(0.0)
+    assert ns_summary['abstain_rate']['mean'] == pytest.approx(1.0)
+
+    # Unjudged pending answerable query must NOT call spec.runner and must raise under strict=True.
+    ev.add_query(lib, 'unjudged pending question', query_type='direct', status='pending', populate_candidates=False)
+    runner_calls = 0
+
+    def counting_runner(_l, _q, _k, _o):
+        nonlocal runner_calls
+        runner_calls += 1
+        return [p_water]
+
+    rep_pending = ev.evaluate_golden_set(
+        lib,
+        engines=['counter'],
+        custom_engines={'counter': ev.EngineSpec('counter', 'Counter', counting_runner)},
+        statuses=('pending',),
+        resamples=0,
+        save=False,
+    )
+    assert runner_calls == 0
+    assert rep_pending['engines']['counter']['overall']['errored_queries'] == 1
+    with pytest.raises(ValueError, match='no relevant passage or section'):
+        ev.evaluate_golden_set(
+            lib,
+            engines=['counter'],
+            custom_engines={'counter': ev.EngineSpec('counter', 'Counter', counting_runner)},
+            statuses=('pending',),
+            strict=True,
+            resamples=0,
+            save=False,
+        )
+    assert runner_calls == 0
+
+    # _run_combined_engine must only classify exact CachedQueryMissing phrasing as uncached, not arbitrary "cached-only" paths.
+    monkeypatch.setattr(
+        lib,
+        'search',
+        lambda *a, **kw: {
+            'direct': [],
+            'connections': [],
+            'warnings': ['Semantic search unavailable: corrupt cache at /tmp/cached-only/index.npy'],
+        },
+    )
+    with pytest.raises(RuntimeError, match='corrupt cache'):
+        ev._run_combined_engine(lib, 'copper birds', 5, {'allow_paid': False})
+
+    # _coerce_response deduplicates passage IDs BEFORE slicing to top_k.
+    coerced = ev._coerce_response([p_water, p_water, p_julian], top_k=2)
+    assert [h.passage_id for h in coerced.hits] == [p_water, p_julian]
+
+    # Non-finite latency_ms or metadata is rejected (never writes NaN/Inf to saved JSON).
+    rep_nan = ev.evaluate_golden_set(
+        lib,
+        engines=['nan_lat', 'inf_meta'],
+        custom_engines={
+            'nan_lat': ev.EngineSpec('nan_lat', 'NaN latency', lambda _l, _q, _k, _o: ev.RetrievalResponse(hits=[], latency_ms=float('nan'))),
+            'inf_meta': ev.EngineSpec('inf_meta', 'Inf metadata', lambda _l, _q, _k, _o: ev.RetrievalResponse(hits=[], metadata={'bad': float('inf')})),
+        },
+        query_types=('direct',),
+        resamples=0,
+        save=True,
+    )
+    assert rep_nan['engines']['nan_lat']['overall']['errored_queries'] == 1
+    assert rep_nan['engines']['inf_meta']['overall']['errored_queries'] == 1
+    # Verify saved JSON contains zero NaN/Infinity tokens.
+    raw_saved = (lib.state / 'evaluation' / 'latest-report.json').read_text(encoding='utf-8')
+    parsed_strict = json.loads(raw_saved, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+    assert parsed_strict['report_id'] == rep_nan['report_id']
+
+    # Negative seed is rejected upfront across all entry points.
+    with pytest.raises(ValueError, match='nonnegative integer'):
+        ev.bootstrap_ci([0.5, 1.0], seed=-1)
+    with pytest.raises(ValueError, match='nonnegative integer'):
+        ev.extract_candidates(lib, seed=-1, populate_candidates=False)
+    with pytest.raises(ValueError, match='nonnegative integer'):
+        ev.evaluate_golden_set(lib, engines=['exact'], seed=-1, save=False)
+    with pytest.raises(ValueError, match='nonnegative integer'):
+        ev.import_pilot_baseline(lib, seed=-1, save=False)
+
+
+def test_corrupt_sidecars_malformed_golden_set_surrogates_symlinks_and_cli_review_recovery(synthetic_library, tmp_path):
+    lib, passages = synthetic_library
+    p_water = passages['Water and memory']['id']
+
+    # extract_candidates(include_pilot=True) must NOT report pilot_queries_available=True when .library/pilot is absent.
+    ext_no_pilot = ev.extract_candidates(lib, include_pilot=True, populate_candidates=False)
+    assert ext_no_pilot['cache_inspection']['pilot_queries_available'] is False
+
+    # Lone UTF-16 surrogates rejected cleanly with ValueError (never raw UnicodeEncodeError).
+    with pytest.raises(ValueError, match='UTF-8'):
+        ev.add_query(lib, 'bad surrogate \ud800 query', populate_candidates=False)
+    added = ev.add_query(lib, 'copper birds beside the river', relevant_passage_ids=[p_water], status='approved', populate_candidates=False)
+    qid = added['query']['id']
+    with pytest.raises(ValueError, match='UTF-8'):
+        ev.update_judgment(lib, qid, notes='bad \ud800 note')
+
+    # Corrupt optional sidecars (truncated baseline-pilot.json, null/missing-report_id/null-config latest-report.json)
+    # raise ValueError on direct load, but evaluation_status / list_reports / evaluate_golden_set do NOT crash.
+    eval_dir = lib.state / 'evaluation'
+    (eval_dir / 'baseline-pilot.json').write_text('{truncated', encoding='utf-8')
+    (eval_dir / 'latest-report.json').write_text('{"config": null}', encoding='utf-8')
+    with pytest.raises(ValueError):
+        ev.load_pilot_baseline(lib)
+    with pytest.raises(ValueError):
+        ev.load_report(lib)
+    status = ev.evaluation_status(lib)
+    assert status['baseline_imported'] is False
+    assert status['baseline_error']
+    assert status['latest_report_summary'] is None
+    assert status['latest_report_error']
+    assert len(status['warnings']) == 2
+
+    # JSON null/[] in optional sidecars also rejected by direct loaders (not silently treated as absent).
+    (eval_dir / 'baseline-pilot.json').write_text('null', encoding='utf-8')
+    (eval_dir / 'latest-report.json').write_text('[]', encoding='utf-8')
+    with pytest.raises(ValueError):
+        ev.load_pilot_baseline(lib)
+    with pytest.raises(ValueError):
+        ev.load_report(lib)
+
+    # evaluate_golden_set(include_baseline=True) degrades with warning on corrupt baseline instead of crashing.
+    rep = ev.evaluate_golden_set(lib, engines=['exact'], resamples=0, include_baseline=True, save=False)
+    assert rep['baseline_reference'] is None
+    assert any('baseline reference' in w.lower() for w in rep['warnings'])
+
+    # format_report_text omits fake [mean, mean] brackets when resamples=0 or n=1.
+    text_no_ci = evaluation_cli.format_report_text(rep)
+    assert '[' not in text_no_ci
+    assert 'MRR=1.000' in text_no_ci
+
+    # Corrupt report inside reports/ with config=null does not crash list_reports.
+    reports_dir = eval_dir / 'reports'
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    (reports_dir / 'eval_aaaaaaaaaaaaaaaaaaaa.json').write_text('{"report_id": "eval_aaaaaaaaaaaaaaaaaaaa", "config": null}', encoding='utf-8')
+    listed = ev.list_reports(lib)
+    assert listed and listed[0]['engines'] == []
+
+    # Invalid UTF-8 .jsonl and traversal query_hash sidecar under semantic/queries/ handled safely.
+    qcache = lib.state / 'semantic' / 'queries' / 'cfg1'
+    qcache.mkdir(parents=True, exist_ok=True)
+    (qcache / 'bad.jsonl').write_bytes(b'\xff\xfe\x00invalid-utf8\n')
+    (lib.state / 'semantic' / 'queries' / 'escape.npy').write_bytes(b'dummy')
+    (qcache / ('a' * 64 + '.json')).write_text(
+        json.dumps({'query': 'traversal check', 'query_hash': '../escape'}),
+        encoding='utf-8',
+    )
+    recs, _ = ev._iter_cached_query_records(lib)
+    trav = [r for r in recs if r['query'] == 'traversal check']
+    assert len(trav) == 1
+    assert trav[0]['has_vector'] is False
+
+    # Symlinked writer.lock rejected before opening.
+    real_lock = tmp_path / 'outside.lock'
+    real_lock.write_text('', encoding='utf-8')
+    lock_path = eval_dir / 'writer.lock'
+    if lock_path.exists():
+        lock_path.unlink()
+    lock_path.symlink_to(real_lock)
+    with pytest.raises(ValueError, match='symbolic link'):
+        ev.update_judgment(lib, qid, notes='blocked by symlink lock')
+    lock_path.unlink()
+
+    # Interactive review recovers cleanly from EvaluationConflictError and rejects empty `r`/`n`.
+    ev.update_judgment(lib, qid, status='pending')
+    ev.refresh_query_candidates(lib, qid)
+    did_conflict = False
+    prompts = iter(['r', 'm first try', 'a'])
+    transcript: list[str] = []
+
+    def scripted_input(_prompt: str) -> str:
+        nonlocal did_conflict
+        cmd = next(prompts)
+        if cmd == 'm first try' and not did_conflict:
+            did_conflict = True
+            # Simulate concurrent edit from another session to force EvaluationConflictError.
+            ev.update_judgment(lib, qid, notes='external edit')
+        return cmd
+
+    summary = evaluation_cli.interactive_review(lib, status='pending', input_fn=scripted_input, output_fn=transcript.append)
+    assert summary['approved'] == 1
+    assert any('Conflict:' in line for line in transcript)
+    assert any('Provide one or more candidate numbers' in line for line in transcript)
+    assert ev.get_query(lib, qid)['query']['status'] == 'approved'
+
+    # Corrupt golden-set.json with null id/query or non-list candidates or null schema_version raises ValueError.
+    gs_path = eval_dir / 'golden-set.json'
+    gs_path.write_text(json.dumps({'schema_version': None, 'version': 1, 'queries': []}), encoding='utf-8')
+    with pytest.raises(ValueError, match='schema_version'):
+        ev.load_golden_set(lib)
+    gs_path.write_text(json.dumps({'schema_version': 1, 'version': 1, 'queries': [{'id': None, 'query': None}]}), encoding='utf-8')
+    with pytest.raises(ValueError, match='Invalid query ID'):
+        ev.load_golden_set(lib)
+    gs_path.write_text(json.dumps({'schema_version': 1, 'version': 1, 'queries': [{'id': 'evalq_1', 'query': 'ok', 'candidates': 'not-a-list'}]}), encoding='utf-8')
+    with pytest.raises(ValueError, match='candidates must be a list'):
+        ev.load_golden_set(lib)
+
 
 

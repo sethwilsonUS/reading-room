@@ -15,12 +15,22 @@ import { ErrorMessage } from '../ui';
 
 type JudgmentValue = 'unjudged' | 'relevant' | 'not_relevant';
 
+function hasBootstrapCi(metric: JsonObject): boolean {
+  return (
+    typeof metric.ci_low === 'number' &&
+    typeof metric.ci_high === 'number' &&
+    number(metric.n) >= 2 &&
+    typeof metric.resamples === 'number' &&
+    metric.resamples > 0
+  );
+}
+
 function formatMetricCi(metric: JsonObject): string {
   const mean = metric.mean;
   if (typeof mean !== 'number') return 'Not available';
-  const low = metric.ci_low;
-  const high = metric.ci_high;
-  if (typeof low === 'number' && typeof high === 'number' && number(metric.n) >= 2) {
+  if (hasBootstrapCi(metric)) {
+    const low = metric.ci_low as number;
+    const high = metric.ci_high as number;
     return `${(mean * 100).toFixed(1)}% (${(low * 100).toFixed(1)}%–${(high * 100).toFixed(1)}%)`;
   }
   return `${(mean * 100).toFixed(1)}%`;
@@ -29,9 +39,9 @@ function formatMetricCi(metric: JsonObject): string {
 function formatMrrCi(metric: JsonObject): string {
   const mean = metric.mean;
   if (typeof mean !== 'number') return 'Not available';
-  const low = metric.ci_low;
-  const high = metric.ci_high;
-  if (typeof low === 'number' && typeof high === 'number' && number(metric.n) >= 2) {
+  if (hasBootstrapCi(metric)) {
+    const low = metric.ci_low as number;
+    const high = metric.ci_high as number;
     return `${mean.toFixed(3)} [${low.toFixed(3)}, ${high.toFixed(3)}]`;
   }
   return mean.toFixed(3);
@@ -41,9 +51,9 @@ function formatDeltaCi(metric: JsonObject): string {
   const mean = metric.mean;
   if (typeof mean !== 'number') return 'Not available';
   const sign = (n: number) => (n >= 0 ? `+${n.toFixed(3)}` : n.toFixed(3));
-  const low = metric.ci_low;
-  const high = metric.ci_high;
-  if (typeof low === 'number' && typeof high === 'number' && number(metric.n) >= 2) {
+  if (hasBootstrapCi(metric)) {
+    const low = metric.ci_low as number;
+    const high = metric.ci_high as number;
     return `${sign(mean)} [${sign(low)}, ${sign(high)}]`;
   }
   return sign(mean);
@@ -75,6 +85,7 @@ export function EvaluationPage() {
   const [queryType, setQueryType] = useState('direct');
   const [notes, setNotes] = useState('');
   const [manualIds, setManualIds] = useState('');
+  const [manualNotRelevantIds, setManualNotRelevantIds] = useState('');
   const [explicitSectionIds, setExplicitSectionIds] = useState('');
   const [judgments, setJudgments] = useState<Record<string, JudgmentValue>>({});
   const [draftBaseVersion, setDraftBaseVersion] = useState<number>(version);
@@ -151,6 +162,7 @@ export function EvaluationPage() {
       setQueryType(text(currentQuery.query_type, 'direct'));
       setNotes(text(currentQuery.notes, ''));
       setManualIds(strings(currentQuery.extra_relevant_ids).join('\n'));
+      setManualNotRelevantIds(strings(currentQuery.extra_not_relevant_ids).join('\n'));
       setExplicitSectionIds(strings(currentQuery.explicit_relevant_section_ids).join('\n'));
       const nextJudgments: Record<string, JudgmentValue> = {};
       for (const cand of records(currentQuery.candidates)) {
@@ -163,6 +175,7 @@ export function EvaluationPage() {
       setQueryType('direct');
       setNotes('');
       setManualIds('');
+      setManualNotRelevantIds('');
       setExplicitSectionIds('');
       setJudgments({});
     }
@@ -214,7 +227,11 @@ export function EvaluationPage() {
   async function runAction(
     path: string,
     fields: Fields,
-    options?: { pendingAnnouncement?: string; focusAfter?: boolean; clearAddForm?: boolean },
+    options?: {
+      pendingAnnouncement?: string;
+      focusAfter?: boolean;
+      submittedAddForm?: { query: string; queryType: string; notes: string };
+    },
   ) {
     if (busyRef.current) return;
     busyRef.current = true;
@@ -226,10 +243,11 @@ export function EvaluationPage() {
     try {
       const response = await mutation.mutateAsync({ path, fields });
       if (!mountedRef.current) return;
-      if (options?.clearAddForm) {
-        setNewQueryText('');
-        setNewQueryType('');
-        setNewQueryNotes('');
+      if (options?.submittedAddForm && stillHere()) {
+        const submitted = options.submittedAddForm;
+        setNewQueryText((prev) => (prev === submitted.query ? '' : prev));
+        setNewQueryType((prev) => (prev === submitted.queryType ? '' : prev));
+        setNewQueryNotes((prev) => (prev === submitted.notes ? '' : prev));
       }
       if ('redirect' in response) {
         const rawRedirect = response.redirect;
@@ -290,7 +308,13 @@ export function EvaluationPage() {
 
   function reloadFromConflict() {
     if (!conflictPage) return;
-    const nextPage = conflictPage;
+    const nextPage = {
+      ...conflictPage,
+      data: {
+        ...conflictPage.data,
+        error: '',
+      },
+    } as UiPage;
     setConflictPage(null);
     setActionError('');
     syncedEntityRef.current = '';
@@ -342,6 +366,7 @@ export function EvaluationPage() {
         relevant_ids: relevantIds.join('\n'),
         not_relevant_ids: notRelevantIds.join('\n'),
         manual_relevant_ids: manualIds,
+        manual_not_relevant_ids: manualNotRelevantIds,
         explicit_section_ids: explicitSectionIds,
         action: actionKind,
         filter_status: filterStatus,
@@ -358,12 +383,17 @@ export function EvaluationPage() {
 
   function handleAddFormSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const submitted = {
+      query: newQueryText,
+      queryType: newQueryType,
+      notes: newQueryNotes,
+    };
     void runAction(
       '/evaluation/add',
       {
-        query: newQueryText,
-        query_type: newQueryType,
-        notes: newQueryNotes,
+        query: submitted.query,
+        query_type: submitted.queryType,
+        notes: submitted.notes,
         query_id: currentQueryId,
         version: String(draftBaseVersion),
         filter_status: filterStatus,
@@ -372,7 +402,7 @@ export function EvaluationPage() {
       {
         pendingAnnouncement: 'Adding question and pooling local candidates…',
         focusAfter: true,
-        clearAddForm: true,
+        submittedAddForm: submitted,
       },
     );
   }
@@ -392,19 +422,40 @@ export function EvaluationPage() {
   const queueIndex = number(data.queue_index);
   const baseline = data.baseline ? object(data.baseline) : null;
   const latestReport = data.latest_report ? object(data.latest_report) : null;
+  const baselineError = text(statusInfo.baseline_error);
+  const latestReportError = text(statusInfo.latest_report_error);
   const serverError = text(data.error);
   const shownError = actionError || serverError;
   const candidates = currentQuery ? records(currentQuery.candidates) : [];
-  const relevantSelectedCount =
-    Object.values(judgments).filter((value) => value === 'relevant').length +
-    manualIds
+  const relevantIdSet = new Set<string>();
+  for (const [pid, state] of Object.entries(judgments)) {
+    if (state === 'relevant') relevantIdSet.add(pid);
+  }
+  for (const rawId of manualIds.split(/[\n,]+/)) {
+    const trimmed = rawId.trim();
+    if (trimmed) relevantIdSet.add(trimmed);
+  }
+  const relevantSelectedCount = relevantIdSet.size;
+  const explicitSectionSelectedCount = new Set(
+    explicitSectionIds
       .split(/[\n,]+/)
       .map((s) => s.trim())
-      .filter(Boolean).length;
-  const explicitSectionSelectedCount = explicitSectionIds
-    .split(/[\n,]+/)
-    .map((s) => s.trim())
-    .filter(Boolean).length;
+      .filter(Boolean),
+  ).size;
+  const reportConfig = latestReport ? object(latestReport.config) : {};
+  const rawConfidence = reportConfig.confidence_level;
+  const confidencePct =
+    typeof rawConfidence === 'number' && rawConfidence >= 0.5 && rawConfidence < 1
+      ? `${Number((rawConfidence * 100).toFixed(1))}%`
+      : '95%';
+  const rawBootstrapResamples = reportConfig.bootstrap_resamples;
+  const showCiLabel = typeof rawBootstrapResamples === 'number' ? rawBootstrapResamples > 0 : true;
+  const rawReportKs = Array.isArray(reportConfig.ks)
+    ? reportConfig.ks.filter(
+        (k): k is number => typeof k === 'number' && Number.isInteger(k) && k > 0,
+      )
+    : [];
+  const reportKs = rawReportKs.length > 0 ? rawReportKs : [1, 5, 10];
 
   return (
     <div className="eval-page" ref={workspaceRef}>
@@ -782,6 +833,21 @@ export function EvaluationPage() {
                         onChange={(event) => setExplicitSectionIds(event.target.value)}
                       />
                     </div>
+                    {(strings(currentQuery.extra_not_relevant_ids).length > 0 ||
+                      manualNotRelevantIds.trim().length > 0) && (
+                      <div>
+                        <label htmlFor="eval-manual-not-relevant">
+                          Additional not-relevant passage IDs (optional, one per line)
+                        </label>
+                        <textarea
+                          id="eval-manual-not-relevant"
+                          name="manual_not_relevant_ids"
+                          rows={2}
+                          value={manualNotRelevantIds}
+                          onChange={(event) => setManualNotRelevantIds(event.target.value)}
+                        />
+                      </div>
+                    )}
                   </div>
                   <p className="hint">
                     Currently marked relevant: {relevantSelectedCount}{' '}
@@ -926,6 +992,7 @@ export function EvaluationPage() {
               </div>
             ) : (
               <div>
+                {baselineError && <p className="notice">{baselineError}</p>}
                 <p>
                   {cacheInfo.pilot_baseline_available
                     ? 'A frozen pilot evaluation report is available locally. Importing copies aggregate metrics read-only without modifying the frozen pilot.'
@@ -977,10 +1044,12 @@ export function EvaluationPage() {
                     <tr>
                       <th scope="col">Engine</th>
                       <th scope="col">Evaluated</th>
-                      <th scope="col">MRR (95% CI)</th>
-                      <th scope="col">Hit@1</th>
-                      <th scope="col">Hit@5</th>
-                      <th scope="col">Hit@10</th>
+                      <th scope="col">{showCiLabel ? `MRR (${confidencePct} CI)` : 'MRR'}</th>
+                      {reportKs.map((k) => (
+                        <th key={k} scope="col">
+                          Hit@{k}
+                        </th>
+                      ))}
                       <th scope="col">Median latency</th>
                     </tr>
                   </thead>
@@ -998,9 +1067,9 @@ export function EvaluationPage() {
                             {number(overall.answerable_queries)}
                           </td>
                           <td>{formatMrrCi(object(overall.mrr))}</td>
-                          <td>{formatMetricCi(object(hitAt['1']))}</td>
-                          <td>{formatMetricCi(object(hitAt['5']))}</td>
-                          <td>{formatMetricCi(object(hitAt['10']))}</td>
+                          {reportKs.map((k) => (
+                            <td key={k}>{formatMetricCi(object(hitAt[String(k)]))}</td>
+                          ))}
                           <td>
                             {typeof latency.median === 'number'
                               ? `${latency.median.toFixed(1)} ms`
@@ -1029,10 +1098,13 @@ export function EvaluationPage() {
                 )}
               </div>
             ) : (
-              <p>
-                No private evaluation report has been generated yet. Once questions are approved,
-                run <code>library eval run</code> from the terminal.
-              </p>
+              <div>
+                {latestReportError && <p className="notice">{latestReportError}</p>}
+                <p>
+                  No private evaluation report has been generated yet. Once questions are approved,
+                  run <code>library eval run</code> from the terminal.
+                </p>
+              </div>
             )}
           </details>
         </>

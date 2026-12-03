@@ -8,12 +8,18 @@ unexpectedly.
 """
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
+import errno
+import fcntl
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
+import stat
+import tempfile
 import time
 from typing import Any, Callable
 
@@ -22,7 +28,7 @@ import numpy as np
 from . import semantic as provider
 from . import semantic_library
 from .budget import track_requests
-from .storage import atomic_json, digest, now, read_json, stable, uid, writer
+from .storage import now, stable, uid
 
 SCHEMA_VERSION = 1
 REPORT_SCHEMA_VERSION = 1
@@ -56,6 +62,10 @@ MAX_CANDIDATES_PER_QUERY = 25
 
 _ID_RE = re.compile(r'[A-Za-z0-9_.:-]{1,160}')
 _REPORT_ID_RE = re.compile(r'eval_[0-9a-f]{20}')
+_QUERY_HASH_RE = re.compile(r'^[0-9a-f]{64}$')
+_MISSING = object()
+_RAISE = object()
+MAX_STATE_FILE_BYTES = 50_000_000
 
 _SCRIPTURE_BOOKS = (
     r'genesis|gen|exodus|exod|ex|leviticus|lev|numbers|num|deuteronomy|deut|dt|'
@@ -122,13 +132,53 @@ class EngineSpec:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f'Non-finite JSON constant "{token}" is not allowed.')
+
+
+def _loads_strict_json(raw_text: str) -> Any:
+    return json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
+
+
+def _ensure_utf8_text(value: Any, label: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f'{label} must be a string.')
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        raise ValueError(f'{label} must contain valid UTF-8 text.') from None
+    return value
+
+
+def _ensure_finite_json_value(value: Any, label: str = 'value') -> Any:
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f'{label} must contain only finite numbers.')
+        return value
+    if isinstance(value, str):
+        return _ensure_utf8_text(value, label)
+    if isinstance(value, (list, tuple)):
+        return [_ensure_finite_json_value(item, label) for item in value]
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            key = _ensure_utf8_text(k, f'{label} key')
+            cleaned[key] = _ensure_finite_json_value(v, f'{label}.{key}')
+        return cleaned
+    raise ValueError(f'{label} must be JSON-serializable.')
+
+
 def _canonical_hash(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False).encode('utf-8')
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _normalize_query(text: str, *, preserve_spacing: bool = False) -> str:
-    if not isinstance(text, str):
-        raise ValueError('Query text must be a string.')
+    _ensure_utf8_text(text, 'Query text')
     cleaned = text if preserve_spacing else ' '.join(text.split())
     if not cleaned.strip() or len(cleaned) > MAX_QUERY_LENGTH:
         raise ValueError(f'Enter a query between 1 and {MAX_QUERY_LENGTH} characters.')
@@ -151,6 +201,158 @@ def _is_real_int(value: Any) -> bool:
 
 def _is_finite_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _validate_seed(seed: Any) -> int:
+    if not _is_real_int(seed) or seed < 0:
+        raise ValueError('Random seed must be a nonnegative integer.')
+    return int(seed)
+
+
+def _fsync_dir(path: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _check_ordinary_dir(path: Path, label: str) -> Path:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return path
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f'{label} must be an ordinary directory.')
+    return path
+
+
+def _mkdir_ordinary(path: Path, label: str) -> Path:
+    _check_ordinary_dir(path, label)
+    if not path.exists():
+        path.mkdir(parents=False, exist_ok=True)
+        _fsync_dir(path.parent)
+        _fsync_dir(path)
+    else:
+        _check_ordinary_dir(path, label)
+    return path
+
+
+def _read_ordinary_bytes(
+    path: Path,
+    *,
+    label: str,
+    max_bytes: int = MAX_SOURCE_FILE_BYTES,
+    missing: Any = _RAISE,
+) -> bytes | Any:
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        if missing is not _RAISE:
+            return missing
+        raise
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise ValueError(f'{label} must be an ordinary file, not a symbolic link or directory.') from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f'{label} must be an ordinary file.')
+        if st.st_size > max_bytes:
+            raise ValueError(f'{label} exceeds {max_bytes:,} bytes.')
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f'{label} exceeds {max_bytes:,} bytes.')
+            chunks.append(chunk)
+        return b''.join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _read_ordinary_json(
+    path: Path,
+    *,
+    label: str,
+    max_bytes: int = MAX_STATE_FILE_BYTES,
+    missing: Any = _RAISE,
+) -> Any:
+    raw_bytes = _read_ordinary_bytes(path, label=label, max_bytes=max_bytes, missing=missing)
+    if missing is not _RAISE and raw_bytes is missing:
+        return missing
+    try:
+        text = raw_bytes.decode('utf-8')
+    except UnicodeDecodeError:
+        raise ValueError(f'{label} is not valid UTF-8.') from None
+    try:
+        return _loads_strict_json(text)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(f'{label} is malformed JSON: {exc}') from None
+
+
+def _atomic_json_strict(path: Path, data: Any, *, label: str = 'Evaluation file') -> None:
+    target = Path(path)
+    _check_ordinary_dir(target.parent, f'{label} directory')
+    _ensure_ordinary_file(target, label)
+    try:
+        payload = (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8')
+    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+        raise ValueError(f'{label} contains non-serializable, non-finite, or invalid UTF-8 data: {exc}') from None
+    fd, name = tempfile.mkstemp(prefix='.' + target.name, dir=target.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, target)
+        _fsync_dir(target.parent)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+@contextlib.contextmanager
+def _eval_writer(lib):
+    state = _check_ordinary_dir(Path(lib.state), 'Private library state')
+    if not state.exists():
+        state.mkdir(parents=True, exist_ok=True)
+        _fsync_dir(state.parent)
+        _fsync_dir(state)
+    root = _mkdir_ordinary(state / 'evaluation', 'Private evaluation storage')
+    lock_path = root / 'writer.lock'
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise ValueError('Private evaluation lock file must be an ordinary file, not a symbolic link.') from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError('Private evaluation lock file must be an ordinary file.')
+    except Exception:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, 'r+b') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield root
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def _dedupe_ids(values: list[str] | tuple[str, ...] | None, label: str) -> list[str]:
@@ -185,17 +387,16 @@ def classify_query_type(query: str) -> str:
 
 
 def _eval_root(lib) -> Path:
-    state = Path(lib.state)
-    if state.is_symlink() or (state.exists() and not state.is_dir()):
-        raise ValueError('Private library state must be an ordinary directory.')
-    root = state / 'evaluation'
-    if root.is_symlink() or (root.exists() and not root.is_dir()):
-        raise ValueError('Private evaluation storage must be an ordinary directory.')
-    return root
+    state = _check_ordinary_dir(Path(lib.state), 'Private library state')
+    return _check_ordinary_dir(state / 'evaluation', 'Private evaluation storage')
 
 
 def _ensure_ordinary_file(path: Path, label: str) -> Path:
-    if path.is_symlink() or (path.exists() and not path.is_file()):
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return path
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise ValueError(f'{label} must be an ordinary file.')
     return path
 
@@ -209,10 +410,7 @@ def _baseline_path(lib) -> Path:
 
 
 def _reports_dir(lib) -> Path:
-    folder = _eval_root(lib) / 'reports'
-    if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
-        raise ValueError('Evaluation reports directory must be an ordinary directory.')
-    return folder
+    return _check_ordinary_dir(_eval_root(lib) / 'reports', 'Evaluation reports directory')
 
 
 def _latest_report_path(lib) -> Path:
@@ -232,21 +430,44 @@ def _empty_golden_set() -> dict[str, Any]:
     }
 
 
+def _optional_utf8_text(value: Any, label: str, *, default: str = '', max_len: int | None = None) -> str:
+    if value is None:
+        result = default
+    elif isinstance(value, str):
+        result = _ensure_utf8_text(value, label)
+    else:
+        raise ValueError(f'{label} must be a string.')
+    return result[:max_len] if max_len is not None else result
+
+
 def _normalize_candidate(raw: dict[str, Any]) -> dict[str, Any]:
-    passage_id = _validate_identifier(str(raw.get('passage_id', '')), 'candidate passage ID')
-    engines = raw.get('candidate_engines')
-    if not isinstance(engines, list):
-        engines = []
+    if not isinstance(raw, dict):
+        raise ValueError('Invalid candidate passage record.')
+    raw_pid = raw.get('passage_id')
+    if not isinstance(raw_pid, str):
+        raise ValueError('Invalid candidate passage ID.')
+    passage_id = _validate_identifier(raw_pid, 'candidate passage ID')
+    raw_engines = raw.get('candidate_engines')
+    if raw_engines is None:
+        engines: list[str] = []
+    elif isinstance(raw_engines, list):
+        engines = [
+            _ensure_utf8_text(e, 'candidate engine')
+            for e in raw_engines
+            if isinstance(e, str) and e
+        ]
+    else:
+        raise ValueError('candidate_engines must be a list of strings.')
     return {
         'passage_id': passage_id,
-        'work_id': str(raw.get('work_id') or ''),
-        'section_id': str(raw.get('section_id') or ''),
-        'title': str(raw.get('title') or '')[:500],
-        'attribution': str(raw.get('attribution') or '')[:500],
-        'heading': str(raw.get('heading') or '')[:500],
-        'location': str(raw.get('location') or '')[:500],
-        'excerpt': str(raw.get('excerpt') or '')[:900],
-        'candidate_engines': list(dict.fromkeys(str(e) for e in engines if isinstance(e, str) and e)),
+        'work_id': _optional_utf8_text(raw.get('work_id'), 'candidate work_id'),
+        'section_id': _optional_utf8_text(raw.get('section_id'), 'candidate section_id'),
+        'title': _optional_utf8_text(raw.get('title'), 'candidate title', max_len=500),
+        'attribution': _optional_utf8_text(raw.get('attribution'), 'candidate attribution', max_len=500),
+        'heading': _optional_utf8_text(raw.get('heading'), 'candidate heading', max_len=500),
+        'location': _optional_utf8_text(raw.get('location'), 'candidate location', max_len=500),
+        'excerpt': _optional_utf8_text(raw.get('excerpt'), 'candidate excerpt', max_len=900),
+        'candidate_engines': list(dict.fromkeys(engines)),
         'candidate_rank': int(raw['candidate_rank']) if _is_real_int(raw.get('candidate_rank')) and raw['candidate_rank'] > 0 else None,
     }
 
@@ -254,28 +475,41 @@ def _normalize_candidate(raw: dict[str, Any]) -> dict[str, Any]:
 def _normalize_query_record(raw: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError('Invalid golden-set query record.')
-    qid = _validate_identifier(str(raw.get('id', '')), 'query ID')
-    query = _normalize_query(str(raw.get('query', '')), preserve_spacing=True)
-    qtype = str(raw.get('query_type', 'direct'))
-    if qtype not in QUERY_TYPES:
-        qtype = 'direct'
-    status = str(raw.get('status', 'pending'))
-    if status not in QUERY_STATUSES:
-        status = 'pending'
-    relevant = _dedupe_ids(raw.get('relevant_passage_ids') or [], 'relevant passage ID')
+    raw_id = raw.get('id')
+    if not isinstance(raw_id, str):
+        raise ValueError('Invalid query ID.')
+    qid = _validate_identifier(raw_id, 'query ID')
+    raw_query = raw.get('query')
+    if not isinstance(raw_query, str):
+        raise ValueError('Query text must be a string.')
+    query = _normalize_query(raw_query, preserve_spacing=True)
+    raw_qtype = raw.get('query_type', 'direct')
+    if raw_qtype is not None and not isinstance(raw_qtype, str):
+        raise ValueError('Query type must be a string.')
+    qtype = raw_qtype if raw_qtype in QUERY_TYPES else 'direct'
+    raw_status = raw.get('status', 'pending')
+    if raw_status is not None and not isinstance(raw_status, str):
+        raise ValueError('Query status must be a string.')
+    status = raw_status if raw_status in QUERY_STATUSES else 'pending'
+    relevant = _dedupe_ids(raw.get('relevant_passage_ids') if raw.get('relevant_passage_ids') is not None else [], 'relevant passage ID')
     not_relevant = [
-        pid for pid in _dedupe_ids(raw.get('not_relevant_passage_ids') or [], 'not-relevant passage ID')
+        pid for pid in _dedupe_ids(raw.get('not_relevant_passage_ids') if raw.get('not_relevant_passage_ids') is not None else [], 'not-relevant passage ID')
         if pid not in relevant
     ]
+    raw_candidates = raw.get('candidates')
+    if raw_candidates is None:
+        raw_candidates = []
+    elif not isinstance(raw_candidates, list):
+        raise ValueError('Golden-set query candidates must be a list.')
     candidates = []
     seen_candidates: set[str] = set()
-    for item in raw.get('candidates') or []:
-        if isinstance(item, dict) and item.get('passage_id'):
+    for item in raw_candidates:
+        if isinstance(item, dict) and isinstance(item.get('passage_id'), str) and item['passage_id']:
             normalized = _normalize_candidate(item)
             if normalized['passage_id'] not in seen_candidates:
                 seen_candidates.add(normalized['passage_id'])
                 candidates.append(normalized)
-    relevant_sections = _dedupe_ids(raw.get('relevant_section_ids') or [], 'relevant section ID')
+    relevant_sections = _dedupe_ids(raw.get('relevant_section_ids') if raw.get('relevant_section_ids') is not None else [], 'relevant section ID')
     if 'explicit_relevant_section_ids' in raw and raw.get('explicit_relevant_section_ids') is not None:
         explicit_sections = _dedupe_ids(raw.get('explicit_relevant_section_ids'), 'explicit relevant section ID')
     else:
@@ -290,19 +524,27 @@ def _normalize_query_record(raw: dict[str, Any]) -> dict[str, Any]:
             if sid not in derived_from_candidates
         ]
     relevant_sections = list(dict.fromkeys([*explicit_sections, *relevant_sections]))
-    relevant_works = _dedupe_ids(raw.get('relevant_work_ids') or [], 'relevant work ID')
+    relevant_works = _dedupe_ids(raw.get('relevant_work_ids') if raw.get('relevant_work_ids') is not None else [], 'relevant work ID')
+    raw_cached_engines = raw.get('cached_embedding_engines')
+    if raw_cached_engines is None:
+        raw_cached_engines = []
+    elif not isinstance(raw_cached_engines, list):
+        raise ValueError('cached_embedding_engines must be a list.')
     cached_engines = [
-        str(e) for e in (raw.get('cached_embedding_engines') or [])
+        _ensure_utf8_text(e, 'cached embedding engine')
+        for e in raw_cached_engines
         if isinstance(e, str) and e.strip()
     ]
-    notes = str(raw.get('notes') or '')[:MAX_NOTES_LENGTH]
+    notes = _optional_utf8_text(raw.get('notes'), 'Notes', max_len=MAX_NOTES_LENGTH)
+    source = _optional_utf8_text(raw.get('source'), 'source', default='manual') or 'manual'
+    source_detail = _optional_utf8_text(raw.get('source_detail'), 'source_detail', max_len=500)
     return {
         'id': qid,
         'query': query,
         'query_type': qtype,
         'status': status,
-        'source': str(raw.get('source') or 'manual'),
-        'source_detail': str(raw.get('source_detail') or '')[:500],
+        'source': source,
+        'source_detail': source_detail,
         'has_cached_embedding': bool(raw.get('has_cached_embedding', bool(cached_engines))),
         'cached_embedding_engines': list(dict.fromkeys(cached_engines)),
         'relevant_passage_ids': relevant,
@@ -312,34 +554,47 @@ def _normalize_query_record(raw: dict[str, Any]) -> dict[str, Any]:
         'not_relevant_passage_ids': not_relevant,
         'candidates': candidates,
         'notes': notes,
-        'created_at': raw.get('created_at'),
-        'updated_at': raw.get('updated_at'),
-        'reviewed_at': raw.get('reviewed_at'),
+        'created_at': raw.get('created_at') if isinstance(raw.get('created_at'), str) else None,
+        'updated_at': raw.get('updated_at') if isinstance(raw.get('updated_at'), str) else None,
+        'reviewed_at': raw.get('reviewed_at') if isinstance(raw.get('reviewed_at'), str) else None,
     }
 
 
-def load_golden_set(lib) -> dict[str, Any]:
-    """Read the private golden set without creating files or mutating library state."""
+def _load_golden_set_with_exists(lib) -> tuple[dict[str, Any], bool]:
+    """Read the private golden set in a single atomic open, returning (data, existed)."""
     path = _golden_set_path(lib)
-    if not path.exists():
-        return _empty_golden_set()
-    raw = read_json(path)
+    raw = _read_ordinary_json(path, label='Golden query set', max_bytes=MAX_STATE_FILE_BYTES, missing=_MISSING)
+    if raw is _MISSING:
+        return _empty_golden_set(), False
     if not isinstance(raw, dict) or not isinstance(raw.get('queries'), list):
         raise ValueError('The private golden query set file is malformed.')
     queries = [_normalize_query_record(item) for item in raw['queries']]
     version = raw.get('version', 1)
-    if not isinstance(version, int) or isinstance(version, bool) or version < 0:
+    if not _is_real_int(version) or version < 0:
         raise ValueError('The private golden query set has an invalid version.')
+    schema_version = raw.get('schema_version', SCHEMA_VERSION)
+    if not _is_real_int(schema_version) or schema_version < 1:
+        raise ValueError('The private golden query set has an invalid schema_version.')
     return {
-        'schema_version': int(raw.get('schema_version', SCHEMA_VERSION)),
-        'name': str(raw.get('name') or 'library-golden-set'),
-        'description': str(raw.get('description') or 'Private retrieval evaluation questions and relevance judgments.'),
-        'created_at': raw.get('created_at'),
-        'updated_at': raw.get('updated_at'),
+        'schema_version': int(schema_version),
+        'name': _optional_utf8_text(raw.get('name'), 'Golden query set name', default='library-golden-set') or 'library-golden-set',
+        'description': _optional_utf8_text(
+            raw.get('description'),
+            'Golden query set description',
+            default='Private retrieval evaluation questions and relevance judgments.',
+        ) or 'Private retrieval evaluation questions and relevance judgments.',
+        'created_at': raw.get('created_at') if isinstance(raw.get('created_at'), str) else None,
+        'updated_at': raw.get('updated_at') if isinstance(raw.get('updated_at'), str) else None,
         'version': version,
         'query_types': list(QUERY_TYPES),
         'queries': queries,
-    }
+    }, True
+
+
+def load_golden_set(lib) -> dict[str, Any]:
+    """Read the private golden set without creating files or mutating library state."""
+    golden, _ = _load_golden_set_with_exists(lib)
+    return golden
 
 
 def _save_golden_set_locked(lib, data: dict[str, Any]) -> dict[str, Any]:
@@ -350,48 +605,86 @@ def _save_golden_set_locked(lib, data: dict[str, Any]) -> dict[str, Any]:
         data['created_at'] = stamp
     data['updated_at'] = stamp
     data['version'] = int(data.get('version', 0)) + 1
-    atomic_json(_golden_set_path(lib), data)
+    _atomic_json_strict(_golden_set_path(lib), data, label='Golden query set')
     return data
+
+
+def _is_ordinary_regular_file(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def _is_ordinary_directory(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode)
 
 
 def _known_semantic_configs(lib) -> list[dict[str, Any]]:
     """Collect known semantic query-cache configs strictly read-only."""
     configs: dict[str, dict[str, Any]] = {}
-    root = Path(lib.state) / 'semantic'
-    if root.is_dir() and not root.is_symlink():
-        candidates = [
+    state = Path(lib.state)
+    if not _is_ordinary_directory(state):
+        return []
+    root = state / 'semantic'
+    if _is_ordinary_directory(root):
+        candidates: list[Path] = [
             root / 'current.json',
             root / 'windowing-openai.json',
         ]
         snapshots = root / 'snapshots'
-        if snapshots.is_dir() and not snapshots.is_symlink():
-            candidates.extend(sorted(snapshots.glob('*.json')))
-        generations = root / 'generations'
-        if generations.is_dir() and not generations.is_symlink():
-            candidates.extend(sorted(generations.glob('*/generation.json')))
-        for path in candidates:
-            if not path.is_file() or path.is_symlink():
-                continue
+        if _is_ordinary_directory(snapshots):
             try:
-                payload = read_json(path, {})
+                with os.scandir(snapshots) as entries:
+                    snap_paths = sorted(
+                        (snapshots / entry.name for entry in entries if entry.name.endswith('.json') and entry.is_file(follow_symlinks=False)),
+                        key=lambda p: p.name,
+                    )
+                candidates.extend(snap_paths)
+            except FileNotFoundError:
+                pass
+        generations = root / 'generations'
+        if _is_ordinary_directory(generations):
+            try:
+                with os.scandir(generations) as entries:
+                    gen_dirs = sorted(
+                        (generations / entry.name for entry in entries if entry.is_dir(follow_symlinks=False)),
+                        key=lambda p: p.name,
+                    )
+                for gen_dir in gen_dirs:
+                    candidates.append(gen_dir / 'generation.json')
+            except FileNotFoundError:
+                pass
+        for path in candidates:
+            try:
+                payload = _read_ordinary_json(path, label=path.name, max_bytes=MAX_SOURCE_FILE_BYTES, missing=_MISSING)
             except (OSError, ValueError):
                 continue
-            if not isinstance(payload, dict):
+            if payload is _MISSING or not isinstance(payload, dict):
                 continue
             cfg = payload.get('config') if isinstance(payload.get('config'), dict) else payload
             if isinstance(cfg, dict) and cfg.get('engine') in ('local', 'openai') and cfg.get('model') and cfg.get('dimensions'):
-                configs[_canonical_hash(cfg)] = cfg
-    pilot = Path(lib.state) / 'pilot'
-    if pilot.is_dir() and not pilot.is_symlink():
+                try:
+                    configs[_canonical_hash(cfg)] = cfg
+                except (TypeError, ValueError):
+                    continue
+    pilot = state / 'pilot'
+    if _is_ordinary_directory(pilot):
         for engine in ('local', 'openai'):
-            info_path = pilot / engine / 'engine.json'
-            if not info_path.is_file() or info_path.is_symlink():
+            engine_dir = pilot / engine
+            if not _is_ordinary_directory(engine_dir):
                 continue
+            info_path = engine_dir / 'engine.json'
             try:
-                info = read_json(info_path, {})
+                info = _read_ordinary_json(info_path, label=info_path.name, max_bytes=MAX_SOURCE_FILE_BYTES, missing=_MISSING)
             except (OSError, ValueError):
                 continue
-            if not isinstance(info, dict):
+            if info is _MISSING or not isinstance(info, dict):
                 continue
             keys = (
                 'cache_version', 'engine', 'model', 'model_revision', 'dimensions',
@@ -400,25 +693,47 @@ def _known_semantic_configs(lib) -> list[dict[str, Any]]:
             )
             if all(k in info for k in keys):
                 cfg = {k: info[k] for k in keys}
-                configs[_canonical_hash(cfg)] = cfg
+                try:
+                    configs[_canonical_hash(cfg)] = cfg
+                except (TypeError, ValueError):
+                    continue
     return list(configs.values())
 
 
 def find_cached_embedding_engines(lib, query: str, *, configs: list[dict[str, Any]] | None = None) -> list[str]:
     """Check read-only whether a query already has a cached semantic query vector on disk."""
+    state = Path(lib.state)
+    if not _is_ordinary_directory(state):
+        return []
     known = configs if configs is not None else _known_semantic_configs(lib)
     engines: set[str] = set()
-    state = Path(lib.state)
+    sem_queries = state / 'semantic' / 'queries'
+    sem_queries_ok = _is_ordinary_directory(state / 'semantic') and _is_ordinary_directory(sem_queries)
+    pilot_dir = state / 'pilot'
+    pilot_ok = _is_ordinary_directory(pilot_dir)
     for cfg in known:
-        engine = str(cfg.get('engine', ''))
-        if not engine:
+        engine = cfg.get('engine')
+        if not isinstance(engine, str) or engine not in ('local', 'openai'):
             continue
-        config_hash = _canonical_hash(cfg)
-        stem = _canonical_hash({'query': query, 'kind': 'query', 'config': cfg})
+        try:
+            config_hash = _canonical_hash(cfg)
+            stem = _canonical_hash({'query': query, 'kind': 'query', 'config': cfg})
+        except (TypeError, ValueError, UnicodeEncodeError):
+            continue
         filename = stem + '.npy'
-        full_path = state / 'semantic' / 'queries' / config_hash / filename
-        pilot_path = state / 'pilot' / engine / 'queries' / config_hash / filename
-        if (full_path.is_file() and not full_path.is_symlink()) or (pilot_path.is_file() and not pilot_path.is_symlink()):
+        found_full = (
+            sem_queries_ok
+            and _is_ordinary_directory(sem_queries / config_hash)
+            and _is_ordinary_regular_file(sem_queries / config_hash / filename)
+        )
+        found_pilot = (
+            pilot_ok
+            and _is_ordinary_directory(pilot_dir / engine)
+            and _is_ordinary_directory(pilot_dir / engine / 'queries')
+            and _is_ordinary_directory(pilot_dir / engine / 'queries' / config_hash)
+            and _is_ordinary_regular_file(pilot_dir / engine / 'queries' / config_hash / filename)
+        )
+        if found_full or found_pilot:
             engines.add(engine)
     return sorted(engines)
 
@@ -432,26 +747,45 @@ def _iter_cached_query_records(lib) -> tuple[list[dict[str, Any]], dict[str, int
         'indexed_query_records': 0,
         'unindexed_cached_vectors': 0,
     }
-    queries_root = Path(lib.state) / 'semantic' / 'queries'
-    if not queries_root.is_dir() or queries_root.is_symlink():
+    state = Path(lib.state)
+    if not _is_ordinary_directory(state) or not _is_ordinary_directory(state / 'semantic'):
+        return records, stats
+    queries_root = state / 'semantic' / 'queries'
+    if not _is_ordinary_directory(queries_root):
         return records, stats
 
     def scan_dir(folder: Path, config_hash: str) -> None:
         indexed_stems: set[str] = set()
         npy_stems: set[str] = set()
-        for child in sorted(folder.iterdir()):
-            if child.is_symlink() or not child.is_file():
+        try:
+            with os.scandir(folder) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except FileNotFoundError:
+            return
+        for entry in entries:
+            if not entry.is_file(follow_symlinks=False):
                 continue
+            child = folder / entry.name
             if child.suffix == '.npy':
                 npy_stems.add(child.stem)
                 stats['cached_vector_files'] += 1
             elif child.suffix == '.json':
                 try:
-                    item = read_json(child)
+                    item = _read_ordinary_json(child, label=child.name, max_bytes=MAX_SOURCE_FILE_BYTES, missing=_MISSING)
                 except (OSError, ValueError):
                     continue
+                if item is _MISSING:
+                    continue
                 if isinstance(item, dict) and isinstance(item.get('query'), str) and item['query'].strip():
-                    indexed_stems.add(str(item.get('query_hash') or child.stem))
+                    raw_hash = item.get('query_hash')
+                    candidate_stem = (
+                        raw_hash
+                        if (isinstance(raw_hash, str) and _QUERY_HASH_RE.fullmatch(raw_hash))
+                        else (child.stem if _QUERY_HASH_RE.fullmatch(child.stem) else '')
+                    )
+                    has_vector = bool(candidate_stem and _is_ordinary_regular_file(folder / f'{candidate_stem}.npy'))
+                    if candidate_stem:
+                        indexed_stems.add(candidate_stem)
                     records.append({
                         'query': item['query'],
                         'query_type': item.get('query_type'),
@@ -459,73 +793,99 @@ def _iter_cached_query_records(lib) -> tuple[list[dict[str, Any]], dict[str, int
                         'source_detail': f'semantic/queries/{config_hash}',
                         'engine': item.get('engine'),
                         'cached_at': item.get('cached_at'),
-                        'has_vector': (folder / f"{item.get('query_hash') or child.stem}.npy").is_file(),
+                        'has_vector': has_vector,
                     })
                 elif isinstance(item, list):
-                    for entry in item:
-                        if isinstance(entry, str) and entry.strip():
-                            records.append({'query': entry, 'source': 'semantic_query_cache', 'source_detail': str(child.name)})
-                        elif isinstance(entry, dict) and isinstance(entry.get('query'), str) and entry['query'].strip():
+                    for entry_item in item:
+                        if isinstance(entry_item, str) and entry_item.strip():
+                            records.append({'query': entry_item, 'source': 'semantic_query_cache', 'source_detail': str(child.name)})
+                        elif isinstance(entry_item, dict) and isinstance(entry_item.get('query'), str) and entry_item['query'].strip():
                             records.append({
-                                'query': entry['query'],
-                                'query_type': entry.get('query_type'),
+                                'query': entry_item['query'],
+                                'query_type': entry_item.get('query_type'),
                                 'source': 'semantic_query_cache',
                                 'source_detail': str(child.name),
                             })
             elif child.suffix == '.jsonl':
                 try:
-                    lines = child.read_text(encoding='utf-8').splitlines()
-                except OSError:
+                    raw_bytes = _read_ordinary_bytes(child, label=child.name, max_bytes=MAX_SOURCE_FILE_BYTES, missing=_MISSING)
+                    if raw_bytes is _MISSING:
+                        continue
+                    lines = raw_bytes.decode('utf-8').splitlines()
+                except (OSError, UnicodeDecodeError, ValueError):
                     continue
                 for line in lines:
                     try:
-                        entry = json.loads(line)
-                    except json.JSONDecodeError:
+                        entry_obj = _loads_strict_json(line)
+                    except (json.JSONDecodeError, ValueError):
                         continue
-                    if isinstance(entry, dict) and isinstance(entry.get('query'), str) and entry['query'].strip():
-                        if entry.get('query_hash'):
-                            indexed_stems.add(str(entry['query_hash']))
+                    if isinstance(entry_obj, dict) and isinstance(entry_obj.get('query'), str) and entry_obj['query'].strip():
+                        qhash = entry_obj.get('query_hash')
+                        if isinstance(qhash, str) and _QUERY_HASH_RE.fullmatch(qhash):
+                            indexed_stems.add(qhash)
                         records.append({
-                            'query': entry['query'],
-                            'query_type': entry.get('query_type'),
+                            'query': entry_obj['query'],
+                            'query_type': entry_obj.get('query_type'),
                             'source': 'semantic_query_cache',
                             'source_detail': f'semantic/queries/{config_hash}/{child.name}',
-                            'engine': entry.get('engine'),
+                            'engine': entry_obj.get('engine'),
                         })
         stats['unindexed_cached_vectors'] += len(npy_stems - indexed_stems)
 
     # Scan top-level files and per-config subdirectories.
     scan_dir(queries_root, 'root')
-    for child in sorted(queries_root.iterdir()):
-        if child.is_dir() and not child.is_symlink():
-            stats['config_dirs'] += 1
-            scan_dir(child, child.name)
+    try:
+        with os.scandir(queries_root) as it:
+            subdirs = sorted((e for e in it if e.is_dir(follow_symlinks=False)), key=lambda e: e.name)
+    except FileNotFoundError:
+        subdirs = []
+    for subdir in subdirs:
+        stats['config_dirs'] += 1
+        scan_dir(queries_root / subdir.name, subdir.name)
     stats['indexed_query_records'] = len(records)
     return records, stats
 
 
 def _read_pilot_queries_readonly(lib) -> list[dict[str, Any]]:
     """Read `.library/pilot/queries.json` strictly read-only without modifying pilot state."""
-    path = Path(lib.state) / 'pilot' / 'queries.json'
-    if not path.is_file() or path.is_symlink():
+    state = Path(lib.state)
+    pilot_dir = state / 'pilot'
+    if not _is_ordinary_directory(state) or not _is_ordinary_directory(pilot_dir):
         return []
-    raw = read_json(path)
-    if not isinstance(raw, list):
+    path = pilot_dir / 'queries.json'
+    try:
+        raw = _read_ordinary_json(path, label='Pilot queries', max_bytes=MAX_SOURCE_FILE_BYTES, missing=_MISSING)
+    except (OSError, ValueError):
+        return []
+    if raw is _MISSING or not isinstance(raw, list):
         return []
     result: list[dict[str, Any]] = []
     for item in raw:
         if not isinstance(item, dict) or not isinstance(item.get('query'), str) or not item['query'].strip():
             continue
-        kind = str(item.get('kind') or 'direct')
-        qtype = kind if kind in QUERY_TYPES else classify_query_type(item['query'])
+        try:
+            _ensure_utf8_text(item['query'], 'Pilot query')
+        except ValueError:
+            continue
+        raw_kind = item.get('kind')
+        kind = raw_kind if isinstance(raw_kind, str) else 'direct'
+        try:
+            qtype = kind if kind in QUERY_TYPES else classify_query_type(item['query'])
+        except ValueError:
+            continue
+        exp_p = item.get('expected_passage_ids')
+        exp_s = item.get('expected_section_ids')
+        work_id = item.get('work_id')
+        item_id = item.get('id')
+        source_id = item_id if isinstance(item_id, str) and item_id.strip() else 'unknown'
         result.append({
             'query': item['query'],
             'query_type': qtype,
             'source': 'pilot',
-            'source_detail': f"pilot:{item.get('id', 'unknown')}",
-            'relevant_passage_ids': list(item.get('expected_passage_ids') or []),
-            'relevant_section_ids': list(item.get('expected_section_ids') or []),
-            'relevant_work_ids': [item['work_id']] if item.get('work_id') else [],
+            'source_detail': f'pilot:{source_id}',
+            'relevant_passage_ids': [p for p in exp_p if isinstance(p, str)] if isinstance(exp_p, list) else [],
+            'relevant_section_ids': [s for s in exp_s if isinstance(s, str)] if isinstance(exp_s, list) else [],
+            'relevant_work_ids': [work_id] if isinstance(work_id, str) and work_id.strip() else [],
             'notes': 'Imported from frozen pilot queries for review; frozen pilot files remain untouched.',
         })
     return result
@@ -534,34 +894,35 @@ def _read_pilot_queries_readonly(lib) -> list[dict[str, Any]]:
 def _read_external_query_source(path: Path) -> list[dict[str, Any]]:
     """Load candidate queries from an explicit local JSON, JSONL, or plain-text file."""
     raw_path = Path(path).expanduser()
-    if raw_path.is_symlink():
-        raise ValueError(f'Candidate query source must be an ordinary file: {raw_path.name}')
-    source_path = raw_path.resolve()
-    if not source_path.is_file():
-        raise ValueError(f'Candidate query source must be an ordinary file: {source_path.name}')
-    if source_path.stat().st_size > MAX_SOURCE_FILE_BYTES:
-        raise ValueError(f'Candidate query source exceeds {MAX_SOURCE_FILE_BYTES:,} bytes.')
-    raw_text = source_path.read_text(encoding='utf-8')
-    suffix = source_path.suffix.lower()
+    try:
+        raw_bytes = _read_ordinary_bytes(raw_path, label=f'Candidate query source {raw_path.name}', max_bytes=MAX_SOURCE_FILE_BYTES)
+    except FileNotFoundError:
+        raise ValueError(f'Candidate query source must be an ordinary file: {raw_path.name}') from None
+    try:
+        raw_text = raw_bytes.decode('utf-8')
+    except UnicodeDecodeError:
+        raise ValueError(f'Candidate query source {raw_path.name} must be valid UTF-8.') from None
+    suffix = raw_path.suffix.lower()
     records: list[dict[str, Any]] = []
 
     def add_entry(entry: Any) -> None:
         if isinstance(entry, str) and entry.strip():
-            records.append({'query': entry, 'source': 'imported_file', 'source_detail': source_path.name})
+            records.append({'query': entry, 'source': 'imported_file', 'source_detail': raw_path.name})
         elif isinstance(entry, dict):
             text = entry.get('query') or entry.get('q') or entry.get('text')
             if isinstance(text, str) and text.strip():
                 qtype = entry.get('query_type') or entry.get('kind')
                 rel_p = entry.get('relevant_passage_ids') or entry.get('expected_passage_ids') or []
                 rel_s = entry.get('relevant_section_ids') or entry.get('expected_section_ids') or []
+                notes_val = entry.get('notes')
                 records.append({
                     'query': text,
-                    'query_type': qtype if qtype in QUERY_TYPES else None,
+                    'query_type': qtype if isinstance(qtype, str) and qtype in QUERY_TYPES else None,
                     'source': 'imported_file',
-                    'source_detail': source_path.name,
-                    'relevant_passage_ids': rel_p if isinstance(rel_p, list) else [],
-                    'relevant_section_ids': rel_s if isinstance(rel_s, list) else [],
-                    'notes': str(entry.get('notes') or ''),
+                    'source_detail': raw_path.name,
+                    'relevant_passage_ids': [p for p in rel_p if isinstance(p, str)] if isinstance(rel_p, list) else [],
+                    'relevant_section_ids': [s for s in rel_s if isinstance(s, str)] if isinstance(rel_s, list) else [],
+                    'notes': notes_val if isinstance(notes_val, str) else '',
                 })
 
     if suffix == '.jsonl':
@@ -570,14 +931,14 @@ def _read_external_query_source(path: Path) -> list[dict[str, Any]]:
             if not stripped:
                 continue
             try:
-                add_entry(json.loads(stripped))
-            except json.JSONDecodeError:
-                raise ValueError(f'Invalid JSONL line in candidate source {source_path.name}.') from None
+                add_entry(_loads_strict_json(stripped))
+            except (json.JSONDecodeError, ValueError):
+                raise ValueError(f'Invalid JSONL line in candidate source {raw_path.name}.') from None
     elif suffix == '.json':
         try:
-            payload = json.loads(raw_text)
-        except json.JSONDecodeError:
-            raise ValueError(f'Invalid JSON in candidate source {source_path.name}.') from None
+            payload = _loads_strict_json(raw_text)
+        except (json.JSONDecodeError, ValueError):
+            raise ValueError(f'Invalid JSON in candidate source {raw_path.name}.') from None
         if isinstance(payload, dict) and isinstance(payload.get('queries'), list):
             items = payload['queries']
         elif isinstance(payload, list):
@@ -598,13 +959,15 @@ def _read_external_query_source(path: Path) -> list[dict[str, Any]]:
 def inspect_query_cache(lib) -> dict[str, Any]:
     """Read-only summary of cached queries and pilot files available inside `.library`."""
     _, stats = _iter_cached_query_records(lib)
-    pilot_dir = Path(lib.state) / 'pilot'
+    state = Path(lib.state)
+    pilot_dir = state / 'pilot'
+    pilot_ok = _is_ordinary_directory(state) and _is_ordinary_directory(pilot_dir)
     pilot_queries_path = pilot_dir / 'queries.json'
     pilot_eval_path = pilot_dir / 'evaluation.json'
     pilot_queries_count = 0
-    if pilot_queries_path.is_file() and not pilot_queries_path.is_symlink():
+    if pilot_ok and _is_ordinary_regular_file(pilot_queries_path):
         try:
-            raw = read_json(pilot_queries_path)
+            raw = _read_ordinary_json(pilot_queries_path, label='Pilot queries', max_bytes=MAX_SOURCE_FILE_BYTES, missing=_MISSING)
             if isinstance(raw, list):
                 pilot_queries_count = len(raw)
         except (OSError, ValueError):
@@ -613,7 +976,7 @@ def inspect_query_cache(lib) -> dict[str, Any]:
         **stats,
         'pilot_queries_available': pilot_queries_count > 0,
         'pilot_queries_count': pilot_queries_count,
-        'pilot_baseline_available': pilot_eval_path.is_file() and not pilot_eval_path.is_symlink(),
+        'pilot_baseline_available': pilot_ok and _is_ordinary_regular_file(pilot_eval_path),
     }
 
 
@@ -707,6 +1070,7 @@ def _select_candidates(
     seed: int,
     balanced: bool,
 ) -> list[dict[str, Any]]:
+    seed = _validate_seed(seed)
     if len(candidates) <= limit:
         return candidates
     rng = np.random.default_rng(seed)
@@ -763,6 +1127,7 @@ def extract_candidates(
     Existing reviewed queries and judgments are preserved when `merge=True`.
     Never modifies `.library/pilot/` and never makes paid API requests.
     """
+    seed = _validate_seed(seed)
     limit = max(1, min(int(limit), 2000))
     raw_items, cache_stats = _iter_cached_query_records(lib)
     if include_pilot:
@@ -796,7 +1161,7 @@ def extract_candidates(
             'relevant_passage_ids': _dedupe_ids(item.get('relevant_passage_ids') or [], 'relevant passage ID'),
             'relevant_section_ids': _dedupe_ids(item.get('relevant_section_ids') or [], 'relevant section ID'),
             'relevant_work_ids': _dedupe_ids(item.get('relevant_work_ids') or [], 'relevant work ID'),
-            'notes': str(item.get('notes') or '')[:MAX_NOTES_LENGTH],
+            'notes': _optional_utf8_text(item.get('notes'), 'Notes', max_len=MAX_NOTES_LENGTH),
         }
         prior = deduped.get(key)
         if prior is None:
@@ -827,8 +1192,7 @@ def extract_candidates(
         pool = [item for item in pool if item['has_cached_embedding']]
     selected = _select_candidates(pool, limit=limit, seed=seed, balanced=balanced)
 
-    root = _eval_root(lib)
-    with writer(root):
+    with _eval_writer(lib):
         prior_golden = load_golden_set(lib)
         if merge:
             golden = prior_golden
@@ -915,7 +1279,7 @@ def extract_candidates(
         'version': saved['version'],
         'status_counts': _status_counts(saved['queries']),
         'query_type_counts': _query_type_counts(saved['queries']),
-        'cache_inspection': {**cache_stats, 'pilot_queries_available': bool(include_pilot or inspect_query_cache(lib)['pilot_queries_available'])},
+        'cache_inspection': {**cache_stats, 'pilot_queries_available': inspect_query_cache(lib)['pilot_queries_available']},
         'golden_set_path': str(_golden_set_path(lib)),
     }
 
@@ -1006,6 +1370,7 @@ def add_query(
         raise ValueError(f'Status must be one of: {", ".join(QUERY_STATUSES)}.')
     if not isinstance(notes, str) or len(notes) > MAX_NOTES_LENGTH:
         raise ValueError(f'Notes must be at most {MAX_NOTES_LENGTH:,} characters.')
+    _ensure_utf8_text(notes, 'Notes')
     rel_passages = _dedupe_ids(relevant_passage_ids or [], 'relevant passage ID')
     rel_sections = _dedupe_ids(relevant_section_ids or [], 'relevant section ID')
     if resolved_type == 'no_support' and (rel_passages or rel_sections):
@@ -1013,8 +1378,7 @@ def add_query(
     if status == 'approved' and resolved_type != 'no_support' and not (rel_passages or rel_sections):
         raise ValueError('Mark at least one relevant passage (or set query_type to no_support) before approving.')
 
-    root = _eval_root(lib)
-    with writer(root):
+    with _eval_writer(lib):
         golden = load_golden_set(lib)
         if expected_version is not None and golden['version'] != expected_version:
             raise EvaluationConflictError('The golden query set changed in another session. Reload before saving.')
@@ -1090,11 +1454,12 @@ def update_judgment(
         raise ValueError(f'Query type must be one of: {", ".join(QUERY_TYPES)}.')
     if status is not None and status not in QUERY_STATUSES:
         raise ValueError(f'Status must be one of: {", ".join(QUERY_STATUSES)}.')
-    if notes is not None and (not isinstance(notes, str) or len(notes) > MAX_NOTES_LENGTH):
-        raise ValueError(f'Notes must be at most {MAX_NOTES_LENGTH:,} characters.')
+    if notes is not None:
+        if not isinstance(notes, str) or len(notes) > MAX_NOTES_LENGTH:
+            raise ValueError(f'Notes must be at most {MAX_NOTES_LENGTH:,} characters.')
+        _ensure_utf8_text(notes, 'Notes')
 
-    root = _eval_root(lib)
-    with writer(root):
+    with _eval_writer(lib):
         golden = load_golden_set(lib)
         if expected_version is not None and golden['version'] != expected_version:
             raise EvaluationConflictError('The golden query set changed in another session. Reload before saving.')
@@ -1206,8 +1571,7 @@ def refresh_query_candidates(
 ) -> dict[str, Any]:
     """Refresh local candidate passages for one query without making paid calls or losing judgments."""
     qid = _validate_identifier(query_id, 'query ID')
-    root = _eval_root(lib)
-    with writer(root):
+    with _eval_writer(lib):
         golden = load_golden_set(lib)
         if expected_version is not None and golden['version'] != expected_version:
             raise EvaluationConflictError('The golden query set changed in another session. Reload before refreshing candidates.')
@@ -1255,8 +1619,7 @@ def bootstrap_ci(
         raise ValueError('Confidence level must be in [0.5, 1.0).')
     if not _is_real_int(resamples) or resamples < 0 or resamples > 50_000:
         raise ValueError('Bootstrap resamples must be between 0 and 50,000.')
-    if not _is_real_int(seed):
-        raise ValueError('Bootstrap seed must be an integer.')
+    seed = _validate_seed(seed)
     n = len(values)
     if n == 0:
         return {
@@ -1308,6 +1671,8 @@ def _latency_summary(latencies: list[float]) -> dict[str, float | None]:
     if not latencies:
         return {'mean': None, 'median': None, 'p95': None}
     arr = np.asarray(latencies, dtype=np.float64)
+    if not np.isfinite(arr).all():
+        raise ValueError('Latency values must be finite numbers.')
     return {
         'mean': round(float(arr.mean()), 3),
         'median': round(float(np.median(arr)), 3),
@@ -1416,37 +1781,46 @@ def import_pilot_baseline(
         raise ValueError('Confidence level must be in [0.5, 1.0).')
     if not _is_real_int(resamples) or resamples < 0 or resamples > 50_000:
         raise ValueError('Bootstrap resamples must be between 0 and 50,000.')
+    seed = _validate_seed(seed)
 
     if source_path is not None:
         raw_path = Path(source_path).expanduser()
-        if raw_path.is_symlink():
-            raise ValueError('Frozen pilot evaluation report must be an ordinary file, not a symbolic link.')
     else:
-        pilot_dir = Path(lib.state) / 'pilot'
+        state = _check_ordinary_dir(Path(lib.state), 'Private library state')
+        pilot_dir = _check_ordinary_dir(state / 'pilot', 'Frozen pilot directory')
         raw_path = pilot_dir / 'evaluation.json'
-        if pilot_dir.is_symlink() or raw_path.is_symlink():
-            raise ValueError('Frozen pilot evaluation report must be an ordinary file, not a symbolic link.')
-    path = raw_path.resolve()
-    if not path.is_file():
+    try:
+        raw_bytes = _read_ordinary_bytes(
+            raw_path,
+            label='Frozen pilot evaluation report',
+            max_bytes=MAX_SOURCE_FILE_BYTES,
+        )
+    except FileNotFoundError:
         raise ValueError(
             'Frozen pilot evaluation report was not found. '
             'Provide an existing pilot evaluation.json or leave baseline reference unset.'
-        )
-    if path.stat().st_size > MAX_SOURCE_FILE_BYTES:
-        raise ValueError(f'Pilot evaluation file exceeds {MAX_SOURCE_FILE_BYTES:,} bytes.')
-    raw = read_json(path)
+        ) from None
+    source_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        raw = _loads_strict_json(raw_bytes.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(f'Pilot evaluation file is malformed JSON: {exc}') from None
     if not isinstance(raw, dict) or not isinstance(raw.get('metrics'), dict) or not raw['metrics']:
         raise ValueError('Pilot evaluation file is missing its metrics object.')
 
     manifest_path = raw_path.parent / 'manifest.json'
-    manifest = {}
-    if not manifest_path.is_symlink() and manifest_path.is_file():
-        try:
-            loaded = read_json(manifest_path, {})
-            if isinstance(loaded, dict):
-                manifest = loaded
-        except (OSError, ValueError):
-            manifest = {}
+    manifest: dict[str, Any] = {}
+    try:
+        loaded = _read_ordinary_json(
+            manifest_path,
+            label='Pilot manifest',
+            max_bytes=MAX_SOURCE_FILE_BYTES,
+            missing=_MISSING,
+        )
+        if loaded is not _MISSING and isinstance(loaded, dict):
+            manifest = loaded
+    except (OSError, ValueError):
+        manifest = {}
 
     details = raw.get('details') if isinstance(raw.get('details'), list) else []
     max_k = max(cleaned_ks)
@@ -1467,13 +1841,14 @@ def import_pilot_baseline(
                 valid_rank = int(rank) if _is_real_int(rank) and rank > 0 else None
                 kind = str(d.get('kind') or 'direct')
                 qtype = kind if kind in QUERY_TYPES else 'direct'
+                lat_val = d.get('latency_ms')
                 synth_rows.append({
                     'query_type': qtype,
                     'status': 'ok',
                     'hits_at': {str(k): 1.0 if (valid_rank is not None and valid_rank <= k) else 0.0 for k in cleaned_ks},
                     'reciprocal_rank': (1.0 / valid_rank) if (valid_rank is not None and valid_rank <= max_k) else 0.0,
                     'section_hits_at': None,
-                    'latency_ms': float(d['latency_ms']) if _is_finite_number(d.get('latency_ms')) else None,
+                    'latency_ms': float(lat_val) if (_is_finite_number(lat_val) and float(lat_val) >= 0.0) else None,
                 })
             derived_overall = _summarize_answerable_rows(
                 synth_rows, ks=cleaned_ks, resamples=resamples, confidence_level=confidence_level,
@@ -1485,19 +1860,20 @@ def import_pilot_baseline(
                     subset, ks=cleaned_ks, resamples=resamples, confidence_level=confidence_level,
                     seed=seed, scope_key=f'pilot:{engine_name}:{qtype}',
                 )
-        engines[str(engine_name)] = {
-            'label': _PILOT_ENGINE_LABELS.get(str(engine_name), str(engine_name)),
+        ename = _ensure_utf8_text(str(engine_name), 'Pilot engine name')
+        engines[ename] = {
+            'label': _PILOT_ENGINE_LABELS.get(ename, ename),
             'reported_metrics': {
-                'mrr_at_10': _validated_pilot_float(reported.get('mrr_at_10'), f'{engine_name}.mrr_at_10'),
-                'known_anchor_hit_at_5': _validated_pilot_float(reported.get('known_anchor_hit_at_5'), f'{engine_name}.known_anchor_hit_at_5'),
-                'known_section_hit_at_5': _validated_pilot_float(reported.get('known_section_hit_at_5'), f'{engine_name}.known_section_hit_at_5'),
-                'answerable_queries': _validated_pilot_int(reported.get('answerable_queries'), f'{engine_name}.answerable_queries'),
-                'no_support_queries': _validated_pilot_int(reported.get('no_support_queries'), f'{engine_name}.no_support_queries'),
-                'caption_queries': _validated_pilot_int(reported.get('caption_queries'), f'{engine_name}.caption_queries'),
-                'caption_anchor_hit_at_5': _validated_pilot_float(reported.get('caption_anchor_hit_at_5'), f'{engine_name}.caption_anchor_hit_at_5'),
-                'illustration_reachable_at_5': _validated_pilot_float(reported.get('illustration_reachable_at_5'), f'{engine_name}.illustration_reachable_at_5'),
-                'query_latency_ms_median': _validated_pilot_float(reported.get('query_latency_ms_median'), f'{engine_name}.query_latency_ms_median'),
-                'query_latency_ms_p95': _validated_pilot_float(reported.get('query_latency_ms_p95'), f'{engine_name}.query_latency_ms_p95'),
+                'mrr_at_10': _validated_pilot_float(reported.get('mrr_at_10'), f'{ename}.mrr_at_10'),
+                'known_anchor_hit_at_5': _validated_pilot_float(reported.get('known_anchor_hit_at_5'), f'{ename}.known_anchor_hit_at_5'),
+                'known_section_hit_at_5': _validated_pilot_float(reported.get('known_section_hit_at_5'), f'{ename}.known_section_hit_at_5'),
+                'answerable_queries': _validated_pilot_int(reported.get('answerable_queries'), f'{ename}.answerable_queries'),
+                'no_support_queries': _validated_pilot_int(reported.get('no_support_queries'), f'{ename}.no_support_queries'),
+                'caption_queries': _validated_pilot_int(reported.get('caption_queries'), f'{ename}.caption_queries'),
+                'caption_anchor_hit_at_5': _validated_pilot_float(reported.get('caption_anchor_hit_at_5'), f'{ename}.caption_anchor_hit_at_5'),
+                'illustration_reachable_at_5': _validated_pilot_float(reported.get('illustration_reachable_at_5'), f'{ename}.illustration_reachable_at_5'),
+                'query_latency_ms_median': _validated_pilot_float(reported.get('query_latency_ms_median'), f'{ename}.query_latency_ms_median'),
+                'query_latency_ms_p95': _validated_pilot_float(reported.get('query_latency_ms_p95'), f'{ename}.query_latency_ms_p95'),
             },
             'derived_overall': derived_overall,
             'by_query_type': by_query_type,
@@ -1505,18 +1881,23 @@ def import_pilot_baseline(
     if not engines:
         raise ValueError('Pilot evaluation file contains no valid engine metric objects.')
 
+    raw_frozen_sha = raw.get('frozen_manifest_sha256')
+    raw_generation = raw.get('generation') or manifest.get('generation')
+    raw_evaluated_at = raw.get('evaluated_at')
+    raw_query_count = manifest.get('query_count')
+    raw_limitations = raw.get('limitations') or manifest.get('judgment_policy') or ''
     baseline = {
         'schema_version': BASELINE_SCHEMA_VERSION,
         'source_kind': 'frozen_pilot',
         'frozen_pilot_untouched': True,
         'imported_at': now(),
-        'source_sha256': digest(path),
-        'frozen_manifest_sha256': raw.get('frozen_manifest_sha256'),
-        'generation': raw.get('generation') or manifest.get('generation'),
-        'evaluated_at': raw.get('evaluated_at'),
+        'source_sha256': source_sha256,
+        'frozen_manifest_sha256': _ensure_utf8_text(raw_frozen_sha, 'frozen_manifest_sha256') if isinstance(raw_frozen_sha, str) else None,
+        'generation': _ensure_utf8_text(raw_generation, 'generation') if isinstance(raw_generation, str) else None,
+        'evaluated_at': _ensure_utf8_text(raw_evaluated_at, 'evaluated_at') if isinstance(raw_evaluated_at, str) else None,
         'coverage_books': len(manifest.get('work_ids', [])) if isinstance(manifest.get('work_ids'), list) else 12,
-        'query_count': manifest.get('query_count'),
-        'limitations': raw.get('limitations') or manifest.get('judgment_policy') or '',
+        'query_count': int(raw_query_count) if (_is_real_int(raw_query_count) and raw_query_count >= 0) else None,
+        'limitations': _ensure_utf8_text(raw_limitations, 'limitations') if isinstance(raw_limitations, str) else '',
         'comparability_note': (
             'Historical reference imported read-only from the frozen 12-book pilot '
             '(22 answerable queries). Compare trends cautiously against full-library '
@@ -1525,18 +1906,20 @@ def import_pilot_baseline(
         'engines': engines,
     }
     if save:
-        with writer(_eval_root(lib)):
-            atomic_json(_baseline_path(lib), baseline)
+        with _eval_writer(lib):
+            _atomic_json_strict(_baseline_path(lib), baseline, label='Pilot baseline reference')
     return baseline
 
 
 def load_pilot_baseline(lib) -> dict[str, Any] | None:
     """Read the previously imported pilot baseline reference without mutating state."""
     path = _baseline_path(lib)
-    if path.is_symlink() or not path.is_file():
+    data = _read_ordinary_json(path, label='Pilot baseline reference', max_bytes=MAX_STATE_FILE_BYTES, missing=_MISSING)
+    if data is _MISSING:
         return None
-    data = read_json(path)
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict) or not isinstance(data.get('engines'), dict):
+        raise ValueError('Pilot baseline reference file is malformed.')
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -1559,7 +1942,7 @@ def _run_exact_engine(lib, query: str, top_k: int, options: dict[str, Any]) -> R
             passage_id=pid,
             work_id=item.get('work_id'),
             section_id=item.get('section_id'),
-            score=float(item['score']) if isinstance(item.get('score'), (int, float)) else None,
+            score=float(item['score']) if _is_finite_number(item.get('score')) else None,
             match_kind='direct',
         ))
     for item in result.get('connections', []):
@@ -1571,7 +1954,7 @@ def _run_exact_engine(lib, query: str, top_k: int, options: dict[str, Any]) -> R
             passage_id=pid,
             work_id=item.get('work_id'),
             section_id=item.get('section_id'),
-            score=float(item['score']) if isinstance(item.get('score'), (int, float)) else None,
+            score=float(item['score']) if _is_finite_number(item.get('score')) else None,
             match_kind='connection',
         ))
     return RetrievalResponse(
@@ -1586,9 +1969,19 @@ def _run_semantic_engine(lib, query: str, top_k: int, options: dict[str, Any]) -
     # Paid-access enforcement runs inside semantic_library._search under its
     # semantic_reader lock using the exact engine resolved there (no TOCTOU gap).
     raw = semantic_library.search(lib, query, limit=max(top_k, 10), allow_paid=allow_paid)
+    deduped_raw: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for item in raw:
+        pid = item.get('passage_id')
+        if not isinstance(pid, str) or pid in seen_ids:
+            continue
+        seen_ids.add(pid)
+        deduped_raw.append(item)
+        if len(deduped_raw) >= top_k:
+            break
     hits: list[RetrievalHit] = []
-    section_map = _passage_metadata(lib, [item['passage_id'] for item in raw[:top_k]])
-    for item in raw[:top_k]:
+    section_map = _passage_metadata(lib, [item['passage_id'] for item in deduped_raw])
+    for item in deduped_raw:
         pid = item['passage_id']
         meta = section_map.get(pid, {})
         distance = item.get('distance')
@@ -1608,7 +2001,7 @@ def _run_semantic_engine(lib, query: str, top_k: int, options: dict[str, Any]) -
 
 
 def _run_combined_engine(lib, query: str, top_k: int, options: dict[str, Any]) -> RetrievalResponse:
-    allow_paid = bool(options.get('allow_paid', False))
+    allow_paid = bool(options.get('allow_paid', False)) and bool(semantic_library._ALLOW_PAID_QUERIES.get())
     limit = min(max(top_k, 12), 30)
     connections = min(max(top_k, 5), 10)
     started = time.perf_counter()
@@ -1620,7 +2013,7 @@ def _run_combined_engine(lib, query: str, top_k: int, options: dict[str, Any]) -
     for warning in warnings:
         lower = warning.lower()
         if 'semantic search unavailable' in lower:
-            if 'cached-only' in lower:
+            if 'cached-only mode makes no provider requests' in lower:
                 raise semantic_library.CachedQueryMissing(warning)
             raise RuntimeError(warning)
         if 'no full-library semantic engine is configured' in lower or 'exact-text search only' in lower:
@@ -1719,22 +2112,89 @@ def list_engines() -> list[dict[str, Any]]:
 
 def _coerce_response(raw: Any, top_k: int) -> RetrievalResponse:
     if isinstance(raw, RetrievalResponse):
-        return raw
+        if raw.direct_count is not None and (not _is_real_int(raw.direct_count) or raw.direct_count < 0):
+            raise ValueError('RetrievalResponse.direct_count must be a nonnegative integer or None.')
+        if raw.latency_ms is not None and (not _is_finite_number(raw.latency_ms) or float(raw.latency_ms) < 0.0):
+            raise ValueError('RetrievalResponse.latency_ms must be a finite nonnegative number or None.')
+        if not isinstance(raw.hits, (list, tuple)):
+            raise ValueError('RetrievalResponse.hits must be a list of RetrievalHit items.')
+        clean_hits: list[RetrievalHit] = []
+        seen_pids: set[str] = set()
+        for item in raw.hits:
+            if not isinstance(item, RetrievalHit):
+                raise ValueError('RetrievalResponse.hits items must be RetrievalHit instances.')
+            pid = _ensure_utf8_text(item.passage_id, 'hit passage_id')
+            if not pid or pid in seen_pids:
+                continue
+            if item.score is not None and not _is_finite_number(item.score):
+                raise ValueError('RetrievalHit.score must be a finite number or None.')
+            seen_pids.add(pid)
+            clean_hits.append(RetrievalHit(
+                passage_id=pid,
+                work_id=_ensure_utf8_text(item.work_id, 'hit work_id') if isinstance(item.work_id, str) else None,
+                section_id=_ensure_utf8_text(item.section_id, 'hit section_id') if isinstance(item.section_id, str) else None,
+                score=float(item.score) if item.score is not None else None,
+                match_kind=_ensure_utf8_text(str(item.match_kind), 'hit match_kind'),
+            ))
+            if len(clean_hits) >= top_k:
+                break
+        clean_metadata = _ensure_finite_json_value(raw.metadata or {}, 'RetrievalResponse.metadata')
+        if not isinstance(clean_metadata, dict):
+            raise ValueError('RetrievalResponse.metadata must be a JSON object.')
+        clean_warnings = tuple(_ensure_utf8_text(str(w), 'RetrievalResponse warning') for w in (raw.warnings or ()))
+        return RetrievalResponse(
+            hits=clean_hits,
+            direct_count=raw.direct_count,
+            latency_ms=float(raw.latency_ms) if raw.latency_ms is not None else None,
+            warnings=clean_warnings,
+            metadata=clean_metadata,
+        )
     if isinstance(raw, list):
         hits: list[RetrievalHit] = []
-        for item in raw[:top_k]:
+        seen: set[str] = set()
+        for item in raw:
             if isinstance(item, RetrievalHit):
-                hits.append(item)
-            elif isinstance(item, str):
-                hits.append(RetrievalHit(passage_id=item))
-            elif isinstance(item, dict) and (item.get('passage_id') or item.get('id')):
+                pid = _ensure_utf8_text(item.passage_id, 'hit passage_id')
+                if not pid or pid in seen:
+                    continue
+                if item.score is not None and not _is_finite_number(item.score):
+                    raise ValueError('RetrievalHit.score must be a finite number or None.')
+                seen.add(pid)
                 hits.append(RetrievalHit(
-                    passage_id=str(item.get('passage_id') or item.get('id')),
-                    work_id=item.get('work_id'),
-                    section_id=item.get('section_id'),
-                    score=float(item['score']) if isinstance(item.get('score'), (int, float)) else None,
-                    match_kind=str(item.get('match_kind', 'direct')),
+                    passage_id=pid,
+                    work_id=_ensure_utf8_text(item.work_id, 'hit work_id') if isinstance(item.work_id, str) else None,
+                    section_id=_ensure_utf8_text(item.section_id, 'hit section_id') if isinstance(item.section_id, str) else None,
+                    score=float(item.score) if item.score is not None else None,
+                    match_kind=_ensure_utf8_text(str(item.match_kind), 'hit match_kind'),
                 ))
+            elif isinstance(item, str):
+                pid = _ensure_utf8_text(item, 'hit passage_id')
+                if not pid or pid in seen:
+                    continue
+                seen.add(pid)
+                hits.append(RetrievalHit(passage_id=pid))
+            elif isinstance(item, dict) and (item.get('passage_id') or item.get('id')):
+                raw_pid = item.get('passage_id') or item.get('id')
+                if not isinstance(raw_pid, str):
+                    continue
+                pid = _ensure_utf8_text(raw_pid, 'hit passage_id')
+                if not pid or pid in seen:
+                    continue
+                raw_score = item.get('score')
+                if raw_score is not None and not _is_finite_number(raw_score):
+                    score_val = None
+                else:
+                    score_val = float(raw_score) if raw_score is not None else None
+                seen.add(pid)
+                hits.append(RetrievalHit(
+                    passage_id=pid,
+                    work_id=_ensure_utf8_text(item['work_id'], 'hit work_id') if isinstance(item.get('work_id'), str) else None,
+                    section_id=_ensure_utf8_text(item['section_id'], 'hit section_id') if isinstance(item.get('section_id'), str) else None,
+                    score=score_val,
+                    match_kind=_ensure_utf8_text(str(item.get('match_kind', 'direct')), 'hit match_kind'),
+                ))
+            if len(hits) >= top_k:
+                break
         return RetrievalResponse(hits=hits, direct_count=len(hits))
     raise ValueError('Engine runner must return a RetrievalResponse or a list of hits.')
 
@@ -1836,6 +2296,7 @@ def evaluate_golden_set(
         raise ValueError('Confidence level must be in [0.5, 1.0).')
     if not _is_real_int(resamples) or resamples < 0 or resamples > 50_000:
         raise ValueError('Bootstrap resamples must be between 0 and 50,000.')
+    seed = _validate_seed(seed)
     for status in statuses:
         if status not in QUERY_STATUSES:
             raise ValueError(f'Unknown query status filter "{status}".')
@@ -1845,6 +2306,8 @@ def evaluate_golden_set(
                 raise ValueError(f'Unknown query type filter "{qtype}".')
 
     loaded = golden_set if golden_set is not None else load_golden_set(lib)
+    if not isinstance(loaded, dict) or not isinstance(loaded.get('queries'), list):
+        raise ValueError('The private golden query set file is malformed.')
     normalized_queries = [_normalize_query_record(q) for q in loaded.get('queries', [])]
     selected = [
         q for q in normalized_queries
@@ -1877,20 +2340,48 @@ def evaluate_golden_set(
             if isinstance(gen, str) and gen and gen not in observed_generations:
                 observed_generations.append(gen)
 
+    effective_allow_paid = bool(allow_paid and semantic_library._ALLOW_PAID_QUERIES.get())
     with track_requests() as paid_counter:
         for spec in specs:
             answerable_rows: list[dict[str, Any]] = []
             no_support_rows: list[dict[str, Any]] = []
-            engine_metadata: dict[str, Any] = dict(spec.metadata)
+            engine_metadata: dict[str, Any] = _ensure_finite_json_value(dict(spec.metadata), f'engine.{spec.name}.metadata')
 
             for q in selected:
+                gold_passages = set(q['relevant_passage_ids'])
+                gold_sections = set(q['relevant_section_ids'])
+                if q['query_type'] != 'no_support' and not gold_passages and not gold_sections:
+                    err = 'Answerable query has no relevant passage or section judgments.'
+                    if strict:
+                        raise ValueError(err)
+                    row = {
+                        'engine': spec.name,
+                        'query_id': q['id'],
+                        'query_type': q['query_type'],
+                        'status': 'error',
+                        'error': err,
+                        'latency_ms': 0.0,
+                        'first_relevant_rank': None,
+                        'first_relevant_section_rank': None,
+                        'hits_at': {str(k): 0.0 for k in cleaned_ks},
+                        'section_hits_at': None,
+                        'reciprocal_rank': 0.0,
+                        'direct_count': 0,
+                        'returned_count': 0,
+                        'top_passage_ids': [],
+                    }
+                    answerable_rows.append(row)
+                    all_details.append(row)
+                    continue
+
                 observe_generation()
                 started = time.perf_counter()
                 status_code = 'ok'
                 error_msg = None
                 response: RetrievalResponse | None = None
                 try:
-                    raw_response = spec.runner(lib, q['query'], max_k, {'allow_paid': allow_paid})
+                    with semantic_library.paid_queries_allowed(effective_allow_paid):
+                        raw_response = spec.runner(lib, q['query'], max_k, {'allow_paid': effective_allow_paid})
                     response = _coerce_response(raw_response, max_k)
                 except semantic_library.CachedQueryMissing as exc:
                     status_code = 'uncached'
@@ -1903,7 +2394,12 @@ def evaluate_golden_set(
                     if strict:
                         raise
                 observe_generation()
-                elapsed_ms = response.latency_ms if (response and response.latency_ms is not None) else (time.perf_counter() - started) * 1000.0
+                measured_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
+                elapsed_ms = (
+                    float(response.latency_ms)
+                    if (response and response.latency_ms is not None and _is_finite_number(response.latency_ms) and float(response.latency_ms) >= 0.0)
+                    else measured_ms
+                )
                 if response and response.metadata:
                     engine_metadata.update(response.metadata)
 
@@ -1920,14 +2416,14 @@ def evaluate_golden_set(
                         if len(ranked_passages) >= max_k:
                             break
 
-                gold_passages = set(q['relevant_passage_ids'])
-                gold_sections = set(q['relevant_section_ids'])
+                resolved_direct_count = (
+                    int(response.direct_count)
+                    if (status_code == 'ok' and response and response.direct_count is not None)
+                    else (len(ranked_passages) if status_code == 'ok' else 0)
+                )
+
                 if q['query_type'] == 'no_support':
-                    abstained = (
-                        ((response.direct_count == 0) if (response and response.direct_count is not None) else (len(ranked_passages) == 0))
-                        if status_code == 'ok'
-                        else None
-                    )
+                    abstained = (resolved_direct_count == 0) if status_code == 'ok' else None
                     row = {
                         'engine': spec.name,
                         'query_id': q['id'],
@@ -1935,7 +2431,7 @@ def evaluate_golden_set(
                         'status': status_code,
                         'error': error_msg,
                         'latency_ms': round(elapsed_ms, 3),
-                        'direct_count': response.direct_count if (status_code == 'ok' and response) else 0,
+                        'direct_count': resolved_direct_count,
                         'returned_count': len(ranked_passages) if status_code == 'ok' else 0,
                         'abstained': abstained,
                         'top_passage_ids': ranked_passages[:max_k] if status_code == 'ok' else [],
@@ -1943,10 +2439,6 @@ def evaluate_golden_set(
                     no_support_rows.append(row)
                     all_details.append(row)
                     continue
-
-                if not gold_passages and not gold_sections:
-                    status_code = 'error'
-                    error_msg = 'Answerable query has no relevant passage or section judgments.'
 
                 first_rank: int | None = None
                 if status_code == 'ok':
@@ -1990,9 +2482,9 @@ def evaluate_golden_set(
                     'hits_at': hits_at,
                     'section_hits_at': section_hits_at,
                     'reciprocal_rank': round(rr, 6),
-                    'direct_count': response.direct_count if response else 0,
-                    'returned_count': len(ranked_passages),
-                    'top_passage_ids': ranked_passages[:max_k],
+                    'direct_count': resolved_direct_count,
+                    'returned_count': len(ranked_passages) if status_code == 'ok' else 0,
+                    'top_passage_ids': ranked_passages[:max_k] if status_code == 'ok' else [],
                 }
                 answerable_rows.append(row)
                 all_details.append(row)
@@ -2080,7 +2572,12 @@ def evaluate_golden_set(
         )
     exact_generation = observed_generations[0] if len(observed_generations) == 1 else None
 
-    baseline_ref = load_pilot_baseline(lib) if include_baseline else None
+    baseline_ref = None
+    if include_baseline:
+        try:
+            baseline_ref = load_pilot_baseline(lib)
+        except (OSError, ValueError) as exc:
+            warnings.append(f'Saved pilot baseline reference could not be loaded ({exc}); continuing without baseline reference.')
     report_id = uid('eval')
     report = {
         'schema_version': REPORT_SCHEMA_VERSION,
@@ -2102,7 +2599,7 @@ def evaluate_golden_set(
             'bootstrap_resamples': resamples,
             'confidence_level': confidence_level,
             'seed': seed,
-            'allow_paid': allow_paid,
+            'allow_paid': effective_allow_paid,
         },
         'paid_requests_made': paid_requests_made,
         'warnings': warnings,
@@ -2112,13 +2609,11 @@ def evaluate_golden_set(
         'details': all_details,
     }
     if save:
-        root = _eval_root(lib)
-        reports_folder = _reports_dir(lib)
-        with writer(root):
-            reports_folder.mkdir(parents=True, exist_ok=True)
-            report_path = reports_folder / f'{report_id}.json'
-            atomic_json(report_path, report)
-            atomic_json(_latest_report_path(lib), report)
+        with _eval_writer(lib):
+            reports_folder = _mkdir_ordinary(_reports_dir(lib), 'Evaluation reports directory')
+            report_path = _ensure_ordinary_file(reports_folder / f'{report_id}.json', 'Evaluation report')
+            _atomic_json_strict(report_path, report, label='Evaluation report')
+            _atomic_json_strict(_latest_report_path(lib), report, label='Latest evaluation report')
         report['report_path'] = str(report_path)
     return report
 
@@ -2130,21 +2625,28 @@ def list_reports(lib, *, limit: int = 25) -> list[dict[str, Any]]:
         return []
     limit = max(1, min(int(limit), 200))
     summaries: list[dict[str, Any]] = []
-    for path in sorted(folder.glob('eval_*.json'), reverse=True):
-        if path.is_symlink() or not path.is_file():
-            continue
+    with os.scandir(folder) as it:
+        entries = sorted(
+            (e for e in it if e.name.startswith('eval_') and e.name.endswith('.json') and e.is_file(follow_symlinks=False)),
+            key=lambda e: e.name,
+            reverse=True,
+        )
+    for entry in entries:
+        path = folder / entry.name
         try:
-            data = read_json(path)
+            data = _read_ordinary_json(path, label=entry.name, max_bytes=MAX_STATE_FILE_BYTES, missing=_MISSING)
         except (OSError, ValueError):
             continue
-        if not isinstance(data, dict) or not data.get('report_id'):
+        if data is _MISSING or not isinstance(data, dict) or not isinstance(data.get('report_id'), str) or not data['report_id']:
             continue
+        cfg = data.get('config') if isinstance(data.get('config'), dict) else {}
+        engines = cfg.get('engines') if isinstance(cfg.get('engines'), list) else []
         summaries.append({
             'report_id': data['report_id'],
             'created_at': data.get('created_at'),
             'query_count': data.get('query_count', 0),
             'answerable_query_count': data.get('answerable_query_count', 0),
-            'engines': data.get('config', {}).get('engines', []),
+            'engines': engines,
             'paid_requests_made': data.get('paid_requests_made', 0),
         })
     summaries.sort(key=lambda item: str(item.get('created_at') or ''), reverse=True)
@@ -2155,34 +2657,86 @@ def load_report(lib, report_id: str | None = None) -> dict[str, Any] | None:
     """Load the latest private evaluation report or one specific report by ID (read-only)."""
     if report_id is None:
         path = _latest_report_path(lib)
-        if path.is_symlink() or not path.is_file():
+        data = _read_ordinary_json(path, label='Latest evaluation report', max_bytes=MAX_STATE_FILE_BYTES, missing=_MISSING)
+        if data is _MISSING:
             return None
-        data = read_json(path)
-        return data if isinstance(data, dict) else None
+        if not isinstance(data, dict) or not isinstance(data.get('report_id'), str) or not data['report_id']:
+            raise ValueError('Latest evaluation report file is malformed.')
+        return data
     if not isinstance(report_id, str) or not _REPORT_ID_RE.fullmatch(report_id):
         raise ValueError('Invalid evaluation report ID.')
     folder = _reports_dir(lib)
     raw_target = folder / f'{report_id}.json'
-    if raw_target.is_symlink() or not raw_target.is_file():
-        raise EvaluationNotFoundError('That evaluation report was not found.')
-    target = raw_target.resolve()
-    if folder.resolve() not in target.parents or not target.is_file():
-        raise EvaluationNotFoundError('That evaluation report was not found.')
-    data = read_json(target)
-    if not isinstance(data, dict):
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(raw_target, flags)
+    except FileNotFoundError:
+        raise EvaluationNotFoundError('That evaluation report was not found.') from None
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise EvaluationNotFoundError('That evaluation report was not found.') from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise EvaluationNotFoundError('That evaluation report was not found.')
+        if st.st_size > MAX_STATE_FILE_BYTES:
+            raise ValueError(f'Evaluation report exceeds {MAX_STATE_FILE_BYTES:,} bytes.')
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_STATE_FILE_BYTES:
+                raise ValueError(f'Evaluation report exceeds {MAX_STATE_FILE_BYTES:,} bytes.')
+            chunks.append(chunk)
+        raw_bytes = b''.join(chunks)
+    finally:
+        os.close(fd)
+    try:
+        data = _loads_strict_json(raw_bytes.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(f'Evaluation report file is malformed: {exc}') from None
+    if not isinstance(data, dict) or not isinstance(data.get('report_id'), str) or not data['report_id']:
         raise ValueError('Evaluation report file is malformed.')
     return data
 
 
-def evaluation_status(lib) -> dict[str, Any]:
-    """Read-only summary of golden-set readiness, cache coverage, pilot baseline, and latest report."""
-    golden = load_golden_set(lib)
+def evaluation_view_snapshot(lib) -> dict[str, Any]:
+    """Read-only single snapshot of golden set, status, baseline, and latest report without torn reads."""
+    golden, golden_exists = _load_golden_set_with_exists(lib)
     queries = golden['queries']
-    baseline = load_pilot_baseline(lib)
-    latest = load_report(lib)
+    warnings: list[str] = []
+    baseline = None
+    baseline_error = ''
+    try:
+        baseline = load_pilot_baseline(lib)
+    except (OSError, ValueError) as exc:
+        baseline_error = f'Pilot baseline reference is unavailable: {exc}'
+        warnings.append(baseline_error)
+    latest = None
+    latest_report_error = ''
+    try:
+        latest = load_report(lib)
+    except (OSError, ValueError) as exc:
+        latest_report_error = f'Latest evaluation report is unavailable: {exc}'
+        warnings.append(latest_report_error)
     cache_info = inspect_query_cache(lib)
-    return {
-        'golden_set_exists': _golden_set_path(lib).exists(),
+    latest_summary = None
+    if isinstance(latest, dict):
+        cfg = latest.get('config') if isinstance(latest.get('config'), dict) else {}
+        engines = cfg.get('engines') if isinstance(cfg.get('engines'), list) else []
+        latest_summary = {
+            'report_id': latest['report_id'],
+            'created_at': latest.get('created_at'),
+            'query_count': latest.get('query_count'),
+            'engines': engines,
+            'paid_requests_made': latest.get('paid_requests_made', 0),
+        }
+    summary = {
+        'golden_set_exists': golden_exists,
         'version': golden['version'],
         'total_queries': len(queries),
         'status_counts': _status_counts(queries),
@@ -2191,16 +2745,19 @@ def evaluation_status(lib) -> dict[str, Any]:
         'cache': cache_info,
         'baseline_imported': baseline is not None,
         'baseline_reference': baseline,
-        'latest_report_summary': (
-            {
-                'report_id': latest['report_id'],
-                'created_at': latest.get('created_at'),
-                'query_count': latest.get('query_count'),
-                'engines': latest.get('config', {}).get('engines', []),
-                'paid_requests_made': latest.get('paid_requests_made', 0),
-            }
-            if latest
-            else None
-        ),
+        'baseline_error': baseline_error,
+        'latest_report_summary': latest_summary,
+        'latest_report_error': latest_report_error,
+        'warnings': warnings,
         'registered_engines': list_engines(),
     }
+    return {
+        'golden': golden,
+        'status': summary,
+        'latest_report': latest,
+    }
+
+
+def evaluation_status(lib) -> dict[str, Any]:
+    """Read-only summary of golden-set readiness, cache coverage, pilot baseline, and latest report."""
+    return evaluation_view_snapshot(lib)['status']

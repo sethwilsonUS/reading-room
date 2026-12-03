@@ -270,3 +270,97 @@ def test_evaluation_web_add_conflict_preserves_query_id_and_clears_explicit_sect
     # Q1 remains untouched.
     assert ev.get_query(lib, q1['id'])['query']['status'] == 'pending'
 
+
+def test_evaluation_web_corrupt_sidecars_extra_not_relevant_and_concurrent_edge_cases(eval_client, monkeypatch):
+    client, lib = eval_client
+    p_first = lib.search('copper birds', engine='exact')['direct'][0]['id']
+    p_second = lib.search('silver bells', engine='exact')['direct'][0]['id']
+    q1 = ev.add_query(lib, 'copper birds beside the river', query_type='direct', populate_candidates=False)['query']
+    # Set a non-candidate not_relevant_passage_id via backend/CLI.
+    ev.update_judgment(lib, q1['id'], add_not_relevant=[p_second])
+    version = ev.load_golden_set(lib)['version']
+
+    # Corrupt optional sidecars must NOT crash GET /api/ui/evaluation (surface warnings instead).
+    (lib.state / 'evaluation' / 'baseline-pilot.json').write_text('{broken', encoding='utf-8')
+    (lib.state / 'evaluation' / 'latest-report.json').write_text('{"config": null}', encoding='utf-8')
+    view = _page_data(client.get('/api/ui/evaluation'))
+    assert view['baseline'] is None
+    assert view['latest_report'] is None
+    assert view['status']['baseline_error']
+    assert view['status']['latest_report_error']
+    assert view['current_query']['extra_not_relevant_ids'] == [p_second]
+
+    # Round-tripping manual_not_relevant_ids preserves non-candidate not-relevant judgments on web save.
+    saved = _post(client, '/evaluation/judge', {
+        'query_id': q1['id'],
+        'version': str(version),
+        'query_type': 'direct',
+        'relevant_ids': '',
+        'not_relevant_ids': '',
+        'manual_relevant_ids': p_first,
+        'manual_not_relevant_ids': p_second,
+        'explicit_section_ids': '',
+        'notes': 'Preserved extra not-relevant ID',
+        'action': 'save',
+        'filter_status': 'pending',
+        'filter_query_type': '',
+    })
+    assert saved.status_code == 200
+    assert ev.get_query(lib, q1['id'])['query']['not_relevant_passage_ids'] == [p_second]
+
+    # Concurrent removal of viewed query_id during a 409 conflict must still return HTTP 409 (not HTTP 404).
+    stale_version = version
+    ev.extract_candidates(lib, merge=False, populate_candidates=False)
+    missing_conflict = _post(client, '/evaluation/judge', {
+        'query_id': q1['id'],
+        'version': str(stale_version),
+        'query_type': 'direct',
+        'relevant_ids': '',
+        'not_relevant_ids': '',
+        'manual_relevant_ids': p_first,
+        'manual_not_relevant_ids': '',
+        'explicit_section_ids': '',
+        'notes': 'Stale edit after concurrent replace',
+        'action': 'save',
+        'filter_status': 'pending',
+        'filter_query_type': '',
+    })
+    conflict_view = _page_data(missing_conflict, status=409)
+    assert conflict_view['current_query'] is None
+    assert 'changed' in conflict_view['error'].lower()
+
+    # Post-commit read failure after update_judgment succeeds must still return a 303/redirect (never 400/500).
+    q_new = ev.add_query(lib, 'silver bells in the morning', query_type='direct', populate_candidates=False)['query']
+    v_new = ev.load_golden_set(lib)['version']
+    real_load = ev.load_golden_set
+    load_calls = 0
+
+    def fail_on_post_commit_load(library):
+        nonlocal load_calls
+        load_calls += 1
+        # Call 1 = before_ids in evaluation_judge, Call 2 = inside update_judgment, Call 3 = post-commit after_ids.
+        if load_calls == 3:
+            raise OSError('Simulated transient post-commit read failure')
+        return real_load(library)
+
+    monkeypatch.setattr(ev, 'load_golden_set', fail_on_post_commit_load)
+    committed = _post(client, '/evaluation/judge', {
+        'query_id': q_new['id'],
+        'version': str(v_new),
+        'query_type': 'direct',
+        'relevant_ids': '',
+        'not_relevant_ids': '',
+        'manual_relevant_ids': p_second,
+        'manual_not_relevant_ids': '',
+        'explicit_section_ids': '',
+        'notes': 'Committed cleanly',
+        'action': 'approve_next',
+        'filter_status': 'pending',
+        'filter_query_type': '',
+    })
+    assert committed.status_code == 200
+    assert 'notice=approved' in committed.json()['redirect']
+    monkeypatch.setattr(ev, 'load_golden_set', real_load)
+    assert ev.get_query(lib, q_new['id'])['query']['status'] == 'approved'
+
+

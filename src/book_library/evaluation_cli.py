@@ -62,6 +62,8 @@ def _parse_ks(raw: str) -> tuple[int, ...]:
 
 
 def _parse_indices(spec: str, maximum: int) -> list[int]:
+    if maximum <= 0:
+        raise ValueError('No candidate passages are available to select; use "f" to refresh or "p <passage_id>".')
     indices: list[int] = []
     for token in spec.replace(',', ' ').split():
         try:
@@ -72,6 +74,8 @@ def _parse_indices(spec: str, maximum: int) -> list[int]:
             raise ValueError(f'Candidate number {num} is out of range (1..{maximum}).')
         if num - 1 not in indices:
             indices.append(num - 1)
+    if not indices:
+        raise ValueError(f'Provide one or more candidate numbers between 1 and {maximum}.')
     return indices
 
 
@@ -98,7 +102,12 @@ def interactive_review(
     pos = 0
     while 0 <= pos < len(queue_ids):
         qid = queue_ids[pos]
-        record = ev.get_query(lib, qid)
+        try:
+            record = ev.get_query(lib, qid)
+        except ev.EvaluationNotFoundError:
+            output_fn(f'Question {qid} is no longer in the golden set; advancing.')
+            pos += 1
+            continue
         item = record['query']
         version = record['version']
         candidates = item['candidates']
@@ -203,11 +212,33 @@ def interactive_review(
                     output_fn('Skipped.')
                     pos += 1
                     break
-                output_fn('Unknown command. Use r, n, p, t, m, f, a, s, next, prev, or q.')
+                output_fn('Unknown command. Use r, n, p, cs, t, m, f, a, s, next, prev, or q.')
+            except ev.EvaluationConflictError as exc:
+                output_fn(f'Conflict: {exc} Reloading latest saved question.')
+                break
             except ValueError as exc:
                 output_fn(f'Error: {exc}')
 
     return {'reviewed': reviewed, 'approved': approved, 'skipped': skipped, 'remaining': 0}
+
+
+def _format_ci_metric(metric: dict[str, Any], *, signed: bool = False) -> str:
+    mean = metric.get('mean')
+    if not isinstance(mean, (int, float)) or isinstance(mean, bool):
+        return 'n/a'
+    fmt = '{:+.3f}' if signed else '{:.3f}'
+    n = metric.get('n', 0)
+    resamples = metric.get('resamples', 0)
+    ci_low = metric.get('ci_low')
+    ci_high = metric.get('ci_high')
+    if (
+        isinstance(n, int) and not isinstance(n, bool) and n >= 2
+        and isinstance(resamples, int) and not isinstance(resamples, bool) and resamples > 0
+        and isinstance(ci_low, (int, float)) and not isinstance(ci_low, bool)
+        and isinstance(ci_high, (int, float)) and not isinstance(ci_high, bool)
+    ):
+        return f'{fmt.format(mean)} [{fmt.format(ci_low)}, {fmt.format(ci_high)}]'
+    return fmt.format(mean)
 
 
 def format_report_text(report: dict[str, Any]) -> str:
@@ -217,28 +248,26 @@ def format_report_text(report: dict[str, Any]) -> str:
         f'Queries: {report.get("query_count", 0)} total ({report.get("answerable_query_count", 0)} answerable, {report.get("no_support_query_count", 0)} no_support)',
         f'Paid requests made: {report.get("paid_requests_made", 0)}',
     ]
-    ks = report.get('config', {}).get('ks', list(ev.DEFAULT_KS))
+    cfg = report.get('config') if isinstance(report.get('config'), dict) else {}
+    ks = cfg.get('ks', list(ev.DEFAULT_KS))
     for name, engine in report.get('engines', {}).items():
         overall = engine['overall']
-        mrr = overall['mrr']
-        mrr_str = f"{mrr['mean']:.3f} [{mrr['ci_low']:.3f}, {mrr['ci_high']:.3f}]" if mrr['mean'] is not None else 'n/a'
+        mrr_str = _format_ci_metric(overall['mrr'])
         hits = []
         for k in ks:
             h = overall['hit_at'].get(str(k), {})
-            if h.get('mean') is not None:
-                hits.append(f"Hit@{k}={h['mean']:.3f} [{h['ci_low']:.3f}, {h['ci_high']:.3f}]")
+            if isinstance(h.get('mean'), (int, float)) and not isinstance(h.get('mean'), bool):
+                hits.append(f'Hit@{k}={_format_ci_metric(h)}')
         lat = overall.get('latency_ms', {})
         lat_str = f"median {lat['median']:.1f} ms, p95 {lat['p95']:.1f} ms" if lat.get('median') is not None else 'n/a'
         lines.append(f'- Engine {name} (evaluated {overall["evaluated_queries"]}/{overall["answerable_queries"]}): MRR={mrr_str}; ' + ', '.join(hits) + f'; latency {lat_str}')
         for qtype, qmetrics in engine.get('by_query_type', {}).items():
-            qmrr = qmetrics['mrr']
-            qmrr_str = f"{qmrr['mean']:.3f} [{qmrr['ci_low']:.3f}, {qmrr['ci_high']:.3f}]" if qmrr['mean'] is not None else 'n/a'
+            qmrr_str = _format_ci_metric(qmetrics['mrr'])
             lines.append(f'    {qtype} (n={qmetrics["evaluated_queries"]}): MRR={qmrr_str}')
     if report.get('comparisons'):
         lines.append('Paired comparisons:')
         for comp in report['comparisons']:
-            delta = comp['mrr_delta']
-            delta_str = f"{delta['mean']:+.3f} [{delta['ci_low']:+.3f}, {delta['ci_high']:+.3f}]" if delta['mean'] is not None else 'n/a'
+            delta_str = _format_ci_metric(comp['mrr_delta'], signed=True)
             lines.append(
                 f'- {comp["candidate_engine"]} vs {comp["reference_engine"]} '
                 f'(n={comp["shared_queries"]}): MRR delta={delta_str} '

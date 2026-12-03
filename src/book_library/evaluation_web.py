@@ -60,6 +60,7 @@ def _split_ids(raw: str) -> list[str]:
 def _compact_report(report: dict[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(report, dict):
         return None
+    cfg = report.get('config') if isinstance(report.get('config'), dict) else {}
     return {
         'report_id': report.get('report_id'),
         'created_at': report.get('created_at'),
@@ -67,10 +68,10 @@ def _compact_report(report: dict[str, Any] | None) -> dict[str, Any] | None:
         'answerable_query_count': report.get('answerable_query_count', 0),
         'no_support_query_count': report.get('no_support_query_count', 0),
         'paid_requests_made': report.get('paid_requests_made', 0),
-        'config': report.get('config', {}),
-        'warnings': report.get('warnings', []),
-        'engines': report.get('engines', {}),
-        'comparisons': report.get('comparisons', []),
+        'config': cfg,
+        'warnings': report.get('warnings', []) if isinstance(report.get('warnings'), list) else [],
+        'engines': report.get('engines', {}) if isinstance(report.get('engines'), dict) else {},
+        'comparisons': report.get('comparisons', []) if isinstance(report.get('comparisons'), list) else [],
     }
 
 
@@ -83,14 +84,17 @@ def _build_view_payload(
     saved: bool = False,
     notice: str = '',
     error: str = '',
+    allow_missing_query_id: bool = False,
 ) -> dict[str, Any]:
     if status != 'all' and status not in ev.QUERY_STATUSES:
         raise HTTPException(400, 'Choose pending, approved, skipped, or all questions.')
     if query_type and query_type not in ev.QUERY_TYPES:
         raise HTTPException(400, 'Choose a supported query type filter.')
 
-    summary = ev.evaluation_status(library)
-    golden = ev.load_golden_set(library)
+    snapshot = ev.evaluation_view_snapshot(library)
+    summary = snapshot['status']
+    golden = snapshot['golden']
+    latest_report = snapshot['latest_report']
     filtered = [
         item for item in golden['queries']
         if (status == 'all' or item['status'] == status)
@@ -107,9 +111,11 @@ def _build_view_payload(
             # Allow opening an explicitly requested query even if it moved out of the current status filter.
             direct = next((q for q in golden['queries'] if q['id'] == query_id), None)
             if direct is None:
-                raise HTTPException(404, 'That evaluation question is not in the golden set.')
-            filtered = [direct, *filtered]
-            selected_index = 0
+                if not allow_missing_query_id:
+                    raise HTTPException(404, 'That evaluation question is not in the golden set.')
+            else:
+                filtered = [direct, *filtered]
+                selected_index = 0
     if selected_index == -1 and filtered:
         selected_index = 0
 
@@ -131,10 +137,12 @@ def _build_view_payload(
             })
         cand_ids = {c['passage_id'] for c in enriched_candidates}
         extra_relevant_ids = [pid for pid in raw_current['relevant_passage_ids'] if pid not in cand_ids]
+        extra_not_relevant_ids = [pid for pid in raw_current['not_relevant_passage_ids'] if pid not in cand_ids]
         current_query = {
             **raw_current,
             'candidates': enriched_candidates,
             'extra_relevant_ids': extra_relevant_ids,
+            'extra_not_relevant_ids': extra_not_relevant_ids,
         }
         if selected_index > 0:
             previous_url = _eval_url(status=status, query_type=query_type, query_id=filtered[selected_index - 1]['id'])
@@ -164,6 +172,9 @@ def _build_view_payload(
             'cached_embedding_queries': summary['cached_embedding_queries'],
             'cache': summary['cache'],
             'baseline_imported': summary['baseline_imported'],
+            'baseline_error': summary.get('baseline_error', ''),
+            'latest_report_error': summary.get('latest_report_error', ''),
+            'warnings': summary.get('warnings', []),
             'registered_engines': summary['registered_engines'],
         },
         'filter_status': status,
@@ -177,7 +188,7 @@ def _build_view_payload(
         'next_url': next_url,
         'version': golden['version'],
         'baseline': summary['baseline_reference'],
-        'latest_report': _compact_report(ev.load_report(library)),
+        'latest_report': _compact_report(latest_report),
         'saved': saved,
         'message': _NOTICES.get(notice, ''),
         'error': error,
@@ -195,6 +206,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
         notice: str = '',
         error: str = '',
         status_code: int = 200,
+        allow_missing_query_id: bool = False,
     ):
         payload = await run_in_threadpool(
             _build_view_payload,
@@ -205,6 +217,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
             saved=saved,
             notice=notice,
             error=error,
+            allow_missing_query_id=allow_missing_query_id,
         )
         return page(
             request,
@@ -253,14 +266,22 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
         query_type = data.get('query_type') or None
         notes = data.get('notes', '')
         relevant_ids = _split_ids(data.get('relevant_ids', '')) + _split_ids(data.get('manual_relevant_ids', ''))
-        not_relevant_ids = _split_ids(data.get('not_relevant_ids', ''))
+        not_relevant_ids = _split_ids(data.get('not_relevant_ids', '')) + _split_ids(data.get('manual_not_relevant_ids', ''))
         explicit_section_ids = _split_ids(data.get('explicit_section_ids', '')) if 'explicit_section_ids' in data else None
 
-        # Compute next item before saving in case this item leaves the current filter.
+        def _filtered_ids(golden_data: dict[str, Any]) -> list[str]:
+            return [
+                item['id']
+                for item in golden_data['queries']
+                if (filter_status == 'all' or item['status'] == filter_status)
+                and (not filter_query_type or item['query_type'] == filter_query_type)
+            ]
+
+        # Compute next item across the full golden set without 500-item truncation,
+        # and isolate post-commit read failures so committed saves always 303-redirect.
         def _save_and_next():
             version = _parse_version(data)
-            before = ev.list_queries(library, status=filter_status, query_type=filter_query_type, limit=500)['queries']
-            before_ids = [item['id'] for item in before]
+            before_ids = _filtered_ids(ev.load_golden_set(library))
             ev.update_judgment(
                 library,
                 query_id,
@@ -274,14 +295,17 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
             )
             if action == 'save':
                 return query_id
-            after = ev.list_queries(library, status=filter_status, query_type=filter_query_type, limit=500)['queries']
-            after_ids = [item['id'] for item in after]
+            try:
+                after_ids = _filtered_ids(ev.load_golden_set(library))
+            except (OSError, ValueError):
+                return ''
             if not after_ids:
                 return ''
+            after_set = set(after_ids)
             if query_id in before_ids:
                 pos = before_ids.index(query_id)
                 for candidate_id in before_ids[pos + 1:]:
-                    if candidate_id in after_ids:
+                    if candidate_id in after_set:
                         return candidate_id
             return after_ids[0]
 
@@ -295,6 +319,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
                 query_id=query_id,
                 error=str(exc),
                 status_code=409,
+                allow_missing_query_id=True,
             )
         except ev.EvaluationNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
@@ -306,6 +331,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
                 query_id=query_id,
                 error=str(exc),
                 status_code=400,
+                allow_missing_query_id=True,
             )
 
         notice = 'approved' if action == 'approve_next' else ('skipped' if action == 'skip_next' else 'saved')
@@ -341,6 +367,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
                 query_id=query_id,
                 error=str(exc),
                 status_code=409,
+                allow_missing_query_id=True,
             )
         except ev.EvaluationNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
@@ -352,6 +379,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
                 query_id=query_id,
                 error=str(exc),
                 status_code=400,
+                allow_missing_query_id=True,
             )
         return RedirectResponse(
             _eval_url(status=filter_status, query_type=filter_query_type, query_id=query_id, notice='refreshed'),
@@ -392,6 +420,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
                 query_id=query_id,
                 error=str(exc),
                 status_code=409,
+                allow_missing_query_id=True,
             )
         except ValueError as exc:
             return await render(
@@ -401,6 +430,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
                 query_id=query_id,
                 error=str(exc),
                 status_code=400,
+                allow_missing_query_id=True,
             )
         return RedirectResponse(
             _eval_url(status='pending', query_type='', query_id=added['query']['id'], saved=True, notice='added'),
@@ -429,6 +459,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
                 query_id=query_id,
                 error=str(exc),
                 status_code=400,
+                allow_missing_query_id=True,
             )
         return RedirectResponse(
             _eval_url(status=filter_status, query_type=filter_query_type, query_id=query_id, saved=True, notice='baseline_imported'),

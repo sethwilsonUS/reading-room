@@ -8,14 +8,18 @@ from zoneinfo import ZoneInfo
 from .storage import writer, jsonl, append_jsonl, now, uid
 from .public_config import budget_settings, require_budget
 
-_PAID_REQUEST_COUNTER: contextvars.ContextVar[dict[str, int] | None] = contextvars.ContextVar('budget_paid_request_counter', default=None)
+_PAID_REQUEST_COUNTER: contextvars.ContextVar[tuple[dict[str, int], ...]] = contextvars.ContextVar(
+    'budget_paid_request_counter',
+    default=(),
+)
 
 
 @contextlib.contextmanager
 def track_requests():
-    """Count paid reservations initiated within this execution context only."""
+    """Count paid reservations initiated within this execution context only (nestable)."""
     counter = {'requests': 0}
-    token = _PAID_REQUEST_COUNTER.set(counter)
+    stack = _PAID_REQUEST_COUNTER.get()
+    token = _PAID_REQUEST_COUNTER.set((*stack, counter))
     try:
         yield counter
     finally:
@@ -23,8 +27,7 @@ def track_requests():
 
 
 def _record_context_request():
-    counter = _PAID_REQUEST_COUNTER.get()
-    if counter is not None:
+    for counter in _PAID_REQUEST_COUNTER.get():
         counter['requests'] += 1
 
 RATE_PER_MILLION=Decimal('0.13')  # text-embedding-3-large; verified 2026-10-30
