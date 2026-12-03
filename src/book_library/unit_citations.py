@@ -399,7 +399,7 @@ def record_target_usage(lib, scope, target_id, event):
         extra = {}
         citation = cite_unit(lib, target_id)
     allowed = {}
-    for key, limit in [('kind', 40), ('purpose', 100), ('project', 1000), ('destination', 1000), ('notes', 20000), ('evidence', 20000)]:
+    for key, limit in [('kind', 40), ('purpose', 100), ('project_id', 160), ('project', 1000), ('destination', 1000), ('notes', 20000), ('evidence', 20000)]:
         if key in event:
             if not isinstance(event[key], str) or len(event[key]) > limit:
                 raise ValueError('Invalid research event ' + key + '.')

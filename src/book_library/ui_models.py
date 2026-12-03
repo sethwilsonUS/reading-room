@@ -126,17 +126,23 @@ class ReadData(Record):
     reading: Reading
     context: int
     saved: bool
+    projects: list[dict[str, JsonValue]] = Field(default_factory=list)
+    projects_error: str = ""
 
 
 class UnitData(Record):
     reading: Reading
     saved: bool
+    projects: list[dict[str, JsonValue]] = Field(default_factory=list)
+    projects_error: str = ""
 
 
 class SelectionData(Record):
     selection: dict[str, JsonValue]
     action: Literal["cite", "record"]
     saved: bool
+    projects: list[dict[str, JsonValue]] = Field(default_factory=list)
+    projects_error: str = ""
 
 
 class CitationData(Record):
@@ -262,6 +268,40 @@ class MetadataData(Record):
 
 class HistoryData(Record):
     entries: list[dict[str, JsonValue]]
+    project_id: str = ""
+    project: dict[str, JsonValue] | None = None
+
+
+class ProjectsData(Record):
+    courses: list[dict[str, JsonValue]] = Field(default_factory=list)
+    series: list[dict[str, JsonValue]] = Field(default_factory=list)
+    projects: list[dict[str, JsonValue]] = Field(default_factory=list)
+    active_courses: list[dict[str, JsonValue]] = Field(default_factory=list)
+    active_series: list[dict[str, JsonValue]] = Field(default_factory=list)
+    show_archived: bool = False
+    message: str = ""
+    error: str = ""
+
+
+class CourseData(Record):
+    course: dict[str, JsonValue]
+    projects: list[dict[str, JsonValue]] = Field(default_factory=list)
+    message: str = ""
+    error: str = ""
+
+
+class SeriesData(Record):
+    series: dict[str, JsonValue]
+    projects: list[dict[str, JsonValue]] = Field(default_factory=list)
+    message: str = ""
+    error: str = ""
+
+
+class ProjectData(Record):
+    project: dict[str, JsonValue]
+    usage_entries: list[dict[str, JsonValue]] = Field(default_factory=list)
+    message: str = ""
+    error: str = ""
 
 
 class StatusData(Record):
@@ -384,6 +424,26 @@ class HistoryPage(Page):
     data: HistoryData
 
 
+class ProjectsPage(Page):
+    page: Literal["projects"]
+    data: ProjectsData
+
+
+class CoursePage(Page):
+    page: Literal["course"]
+    data: CourseData
+
+
+class SeriesPage(Page):
+    page: Literal["series"]
+    data: SeriesData
+
+
+class ProjectPage(Page):
+    page: Literal["project"]
+    data: ProjectData
+
+
 class StatusPage(Page):
     page: Literal["status"]
     data: StatusData
@@ -404,7 +464,8 @@ UiPage = Annotated[Union[
     CitationPage, UnitCitationPage, BibliographyPage, ReviewPage,
     IntakeListPage, IntakeDetailPage, TaxonomyPage, TaxonomyBooksPage,
     TaxonomyTermPage, FocusesPage, FocusPage, FocusBooksPage, MetadataPage,
-    HistoryPage, StatusPage, IllustrationPage, ErrorPage,
+    HistoryPage, ProjectsPage, CoursePage, SeriesPage, ProjectPage,
+    StatusPage, IllustrationPage, ErrorPage,
 ], Field(discriminator="page")]
 PAGE_ADAPTER = TypeAdapter(UiPage)
 

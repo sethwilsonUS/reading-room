@@ -7,6 +7,8 @@ from urllib.parse import quote, urlencode
 from fastapi import HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
 
+from .project_web import optional_project_choices
+
 
 def register_unit_routes(app, library, page, form, call, identifier, reading_tables):
     def clean(value, maximum=4000):
@@ -38,7 +40,8 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
     async def unit_page(request: Request, unit_id: str, anchor: str = Query('', max_length=160), cursor: int = Query(0, ge=0), selection: str = Query('', max_length=160), match: str = Query('', max_length=160), start: int = Query(0, ge=0), end: int | None = Query(None, ge=0), saved: bool = False):
         match_range = {'passage_id': identifier(match), 'start': start, 'end': end} if match else None
         reading = await get_reading(unit_id, anchor or None, cursor, selection or None, match_range)
-        return page(request, 'unit.html', title=reading['unit']['title'], nav='books', reading=reading, saved=saved)
+        projects, projects_error = await optional_project_choices(library, call)
+        return page(request, 'unit.html', title=reading['unit']['title'], nav='books', reading=reading, saved=saved, projects=projects, projects_error=projects_error)
 
     @app.get('/api/contents/{work_id}')
     async def api_contents(work_id: str, offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500)):
@@ -83,7 +86,8 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
         if action not in ('cite', 'record'):
             raise HTTPException(400, 'Choose citation or research use for this selection.')
         selection = await call('selection', identifier(selection_id))
-        return page(request, 'selection.html', title='Review selected text', nav='books', selection=selection, action=action, saved=saved)
+        projects, projects_error = await optional_project_choices(library, call)
+        return page(request, 'selection.html', title='Review selected text', nav='books', selection=selection, action=action, saved=saved, projects=projects, projects_error=projects_error)
 
     async def citation_page(request, scope, target_id, locator=None):
         citation = await call('cite_unit' if scope == 'unit' else 'cite_selection', identifier(target_id), locator=locator)
@@ -130,9 +134,20 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
         purpose, kind = data.get('purpose', 'research'), data.get('kind', 'inspected')
         if purpose not in ('research', 'class-prep', 'substack', 'efm') or kind not in ('inspected', 'offered', 'recommended', 'selected', 'used'):
             raise HTTPException(400, 'Choose a valid research purpose and activity.')
+        project_id = clean(data.get('project_id', ''), 160)
+        if project_id:
+            identifier(project_id)
+        destination = clean(data.get('destination', ''), 1000)
         notes = clean(data.get('notes', ''))
-        event = {'purpose': purpose, 'kind': kind, 'destination': clean(data.get('destination', ''), 1000), 'notes': notes, 'evidence': notes or f'User explicitly recorded this {scope} as {kind} in the Reading Room.'}
-        await call('record_target_usage', scope, target, event)
-        destination = '/units/' if scope == 'unit' else '/selections/'
+        event = {'purpose': purpose, 'kind': kind, 'notes': notes, 'evidence': notes or f'User explicitly recorded this {scope} as {kind} in the Reading Room.'}
+        if project_id:
+            event['project_id'] = project_id
+        if destination:
+            event['destination'] = destination
+        try:
+            await call('record_target_usage', scope, target, event)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        redirect_base = '/units/' if scope == 'unit' else '/selections/'
         suffix = '?saved=true#research-record' if scope == 'unit' else '?action=record&saved=true#research-record'
-        return RedirectResponse(destination + quote(target, safe='') + suffix, status_code=303)
+        return RedirectResponse(redirect_base + quote(target, safe='') + suffix, status_code=303)
