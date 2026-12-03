@@ -446,3 +446,146 @@ def test_failure_after_current_publication_preserves_new_active_generation(libra
         assert (root / entry['index_file']).is_file()
         assert (root / entry['windows_file']).is_file()
     assert sem.search(lib, 'river memory')
+
+
+def test_prune_locked_fsyncs_deleted_target_dirs_before_finish_operation_and_propagates_errors(
+    library, monkeypatch
+):
+    import errno
+    import json
+    import os
+    from book_library import semantic_retention as ret
+    from test_service import docx
+
+    lib, sources, _, _ = library
+    approve(lib)
+    root = lib.state / 'semantic'
+
+    # Build 3 generations, editing the first book each time so gen1 and its unique shard retire.
+    gen1 = sem.build_index(lib)
+    alpha_wid = next(
+        wid for wid, entry in gen1['works'].items()
+        if any(rec.get('path') == str(sources[0]) for fid in entry['file_ids'] for rec in [lib._catalog()['files'].get(fid, {})])
+    )
+    obsolete_shard = gen1['works'][alpha_wid]['shard_id']
+
+    docx(sources[0], [('Heading1', 'Water and memory'), 'Revised harbor lantern passage for generation two.'])
+    lib.sync(semantic=False)
+    sem.build_index(lib)
+    docx(sources[0], [('Heading1', 'Water and memory'), 'Revised harbor lantern passage for generation three.'])
+    lib.sync(semantic=False)
+    # Build gen3 while suppressing automatic prune so we can observe prune_semantic_state directly.
+    with monkeypatch.context() as patch:
+        patch.setattr(sem, '_retain_generations', lambda _lib: {'applied': False})
+        sem.build_index(lib)
+
+    # Plant an obsolete legacy snapshot older than active_time so all three target kinds run in prune_locked.
+    obsolete_snap = 'd' * 64
+    snap_dir = root / 'snapshots'
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    (snap_dir / f'{obsolete_snap}.sqlite3').write_bytes(b'obsolete-snapshot-db')
+    (snap_dir / f'{obsolete_snap}.json').write_text(
+        json.dumps(
+            {
+                'snapshot_id': obsolete_snap,
+                'exact_generation': 'gen_obsolete_older',
+                'created_at': '2020-01-01T00:00:00+00:00',
+            }
+        )
+    )
+    gen_dir = root / 'generations'
+    shards_dir = root / 'shards'
+    gen_dir_ident = (gen_dir.lstat().st_dev, gen_dir.lstat().st_ino)
+    shards_dir_ident = (shards_dir.lstat().st_dev, shards_dir.lstat().st_ino)
+    snap_dir_ident = (snap_dir.lstat().st_dev, snap_dir.lstat().st_ino)
+
+    # 1. Fail-closed propagation: os.fsync error on shards/ must propagate BEFORE finish_operation
+    # so the shard deletion journal stays intact on disk for the next cleanup.
+    real_fsync = os.fsync
+    fail_once = [True]
+
+    def fail_shards_fsync(fd):
+        st = os.fstat(fd)
+        if fail_once[0] and (st.st_dev, st.st_ino) == shards_dir_ident:
+            fail_once[0] = False
+            raise OSError(errno.EIO, 'synthetic shards dir fsync failure')
+        return real_fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'fsync', fail_shards_fsync)
+        with pytest.raises(OSError, match='shards dir fsync failure'):
+            prune_semantic_state(lib, apply=True)
+
+    # Obsolete shard files were unlinked, yet the deletion journal MUST still exist!
+    shard_journal = root / 'operations' / f'shard-{obsolete_shard}.json'
+    assert shard_journal.is_file()
+    assert not (shards_dir / f'{obsolete_shard}.usearch').exists()
+
+    # 2. Retry succeeds and records strict directory-fsync ordering before finish_operation!
+    events: list[str] = []
+    real_finish = ret.finish_operation
+
+    def traced_fsync(fd):
+        st = os.fstat(fd)
+        ident = (st.st_dev, st.st_ino)
+        if ident == gen_dir_ident:
+            events.append('fsync:generations')
+        elif ident == shards_dir_ident:
+            events.append('fsync:shards')
+        elif ident == snap_dir_ident:
+            events.append('fsync:snapshots')
+        return real_fsync(fd)
+
+    def traced_finish(r, kind, identity):
+        events.append(f'finish:{kind}:{identity}')
+        return real_finish(r, kind, identity)
+
+    # Also plant one more obsolete generation dir (owned via journal) so all three kinds finish in one pass.
+    extra_gen = 'sem_' + 'e' * 20
+    begin_operation(root, 'generation', extra_gen, snapshot_id='e' * 64, action='delete')
+    extra_folder = gen_dir / extra_gen
+    extra_folder.mkdir()
+    (extra_folder / 'generation.json').write_text('{}')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'fsync', traced_fsync)
+        patch.setattr(ret, 'finish_operation', traced_finish)
+        result = prune_semantic_state(lib, apply=True)
+
+    assert not result['skipped_paths']
+    assert not shard_journal.exists()
+    assert not extra_folder.exists()
+    assert not (snap_dir / f'{obsolete_snap}.sqlite3').exists()
+    assert f'finish:generation:{extra_gen}' in events
+    assert f'finish:shard:{obsolete_shard}' in events
+    assert f'finish:snapshot:{obsolete_snap}' in events
+    # Every finish_operation must be preceded by an fsync of its corresponding target directory.
+    gen_fin_idx = events.index(f'finish:generation:{extra_gen}')
+    shard_fin_idx = events.index(f'finish:shard:{obsolete_shard}')
+    snap_fin_idx = events.index(f'finish:snapshot:{obsolete_snap}')
+    assert 'fsync:generations' in events[:gen_fin_idx]
+    assert 'fsync:shards' in events[:shard_fin_idx]
+    assert 'fsync:snapshots' in events[:snap_fin_idx]
+
+    # 3. Sibling _cleanup_uncommitted_build must ALSO keep shard build journal when shards/ fsync fails.
+    uncommitted_sid = 'semshard_' + 'c' * 20
+    begin_operation(root, 'shard', uncommitted_sid, action='build')
+    pending_file = shards_dir / f'{uncommitted_sid}.pending.usearch'
+    pending_file.write_bytes(b'uncommitted-shard')
+
+    def always_fail_shards_fsync(fd):
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) == shards_dir_ident:
+            raise OSError(errno.EIO, 'synthetic cleanup shards fsync failure')
+        return real_fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'fsync', always_fail_shards_fsync)
+        sem._cleanup_uncommitted_build(root, None, [uncommitted_sid])
+
+    assert not pending_file.exists()
+    assert (root / 'operations' / f'shard-{uncommitted_sid}.json').is_file()
+    # Maintenance cleans up the retained journal once fsync succeeds again.
+    cleanup_res = prune_semantic_state(lib, apply=True)
+    assert not cleanup_res['skipped_paths']
+    assert not (root / 'operations' / f'shard-{uncommitted_sid}.json').exists()

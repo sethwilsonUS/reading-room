@@ -35,6 +35,7 @@ from .semantic_retention import (
     SHARD,
     SHARD_SCHEMA_VERSION,
     SNAPSHOT,
+    _fsync_dir,
     _generation_info,
     _operation_path,
     _operations,
@@ -200,10 +201,105 @@ def _validate_semantic_root_path(lib, *, must_exist: bool = False) -> Path:
     return root
 
 
+class _ScanResistantDigestCache:
+    """Bounded SHA-256 digest cache resistant to cyclic full-generation scan thrashing.
+
+    Keys by canonical file path and verifies the full ``(dev, ino, size, mtime_ns,
+    ctime_ns)`` stat identity on every lookup so modified files always rehash and
+    overwrite stale path entries in place. Uses deterministic two-chance random
+    eviction so repeated scans exceeding capacity retain most hits instead of
+    suffering LRU thrashing, while new generations still turn over cleanly.
+    """
+
+    _SEED = 0x9E3779B97F4A7C15
+    _MASK64 = (1 << 64) - 1
+
+    def __init__(self) -> None:
+        self._keys: list[str] = []
+        self._refs: list[bool] = []
+        self._entries: dict[str, tuple[int, tuple[int, int, int, int, int], str]] = {}
+        self._rng = self._SEED
+
+    def clear(self) -> None:
+        self._keys.clear()
+        self._refs.clear()
+        self._entries.clear()
+        self._rng = self._SEED
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def _next_rand(self) -> int:
+        s = self._rng
+        s ^= (s >> 12) & self._MASK64
+        s ^= (s << 25) & self._MASK64
+        s ^= (s >> 27) & self._MASK64
+        self._rng = s
+        return ((s * 0x2545F4914F6CDD1D) & self._MASK64) >> 32
+
+    def _evict_one(self) -> None:
+        n = len(self._keys)
+        if n == 0:
+            return
+        victim = self._next_rand() % n
+        if self._refs[victim]:
+            self._refs[victim] = False
+            victim = self._next_rand() % n
+            if self._refs[victim]:
+                self._refs[victim] = False
+        old_path = self._keys[victim]
+        del self._entries[old_path]
+        last_idx = n - 1
+        if victim != last_idx:
+            moved_path = self._keys[last_idx]
+            moved_ref = self._refs[last_idx]
+            _, moved_sig, moved_digest = self._entries[moved_path]
+            self._keys[victim] = moved_path
+            self._refs[victim] = moved_ref
+            self._entries[moved_path] = (victim, moved_sig, moved_digest)
+        self._keys.pop()
+        self._refs.pop()
+
+    def get(self, canonical: str, stat_sig: tuple[int, int, int, int, int]) -> str | None:
+        item = self._entries.get(canonical)
+        if item is None:
+            return None
+        idx, cached_sig, digest_hex = item
+        if cached_sig != stat_sig:
+            return None
+        self._refs[idx] = True
+        return digest_hex
+
+    def put(
+        self,
+        canonical: str,
+        stat_sig: tuple[int, int, int, int, int],
+        digest_hex: str,
+        max_size: int,
+    ) -> None:
+        if max_size <= 0:
+            self.clear()
+            return
+        existing = self._entries.get(canonical)
+        if existing is not None:
+            idx = existing[0]
+            self._entries[canonical] = (idx, stat_sig, digest_hex)
+            self._refs[idx] = False
+            while len(self._keys) > max_size:
+                self._evict_one()
+            return
+        while len(self._keys) >= max_size:
+            self._evict_one()
+        idx = len(self._keys)
+        self._keys.append(canonical)
+        self._refs.append(False)
+        self._entries[canonical] = (idx, stat_sig, digest_hex)
+
+
 _SHA256_CACHE_MAX = 2048
 _SHA256_RACY_WINDOW_NS = 2_000_000_000  # 2 s Git-style racy-clean guard
 _SHA256_CACHE_LOCK = threading.Lock()
-_SHA256_CACHE: OrderedDict[tuple[str, int, int, int, int, int], str] = OrderedDict()
+_SHA256_CACHE = _ScanResistantDigestCache()
 
 
 def _open_ordinary_readonly(path: Path) -> tuple[int, os.stat_result]:
@@ -223,6 +319,23 @@ def _open_ordinary_readonly(path: Path) -> tuple[int, os.stat_result]:
         os.close(fd)
         raise
     return fd, st
+
+
+def _read_ordinary_header_and_size(path: Path, size: int = 16) -> tuple[bytes, int]:
+    """Read up to ``size`` leading bytes and size of ordinary file ``path`` without blocking."""
+    fd, st = _open_ordinary_readonly(path)
+    try:
+        chunks: list[bytes] = []
+        remaining = size
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b''.join(chunks), st.st_size
+    finally:
+        os.close(fd)
 
 
 def _stream_sha256_fd(fd: int) -> str:
@@ -251,7 +364,7 @@ def _verified_file_sha256(path: Path) -> str:
     try:
         # Canonicalize only parent directories; O_NOFOLLOW already guarantees the leaf is not a symlink.
         canonical = os.path.join(os.path.realpath(path.parent), path.name)
-        key = (canonical, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        stat_sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
         now_ns = time.time_ns()
         # Only reuse or populate a cached digest once both ctime and mtime are outside the
         # 2 s racy-clean window (and never under negative clock skew) so same-tick swaps
@@ -261,15 +374,13 @@ def _verified_file_sha256(path: Path) -> str:
             and (now_ns - st.st_mtime_ns) >= _SHA256_RACY_WINDOW_NS
         ):
             with _SHA256_CACHE_LOCK:
-                cached = _SHA256_CACHE.get(key)
+                cached = _SHA256_CACHE.get(canonical, stat_sig)
                 if cached is not None:
-                    _SHA256_CACHE.move_to_end(key)
                     return cached
         digest_hex = _stream_sha256_fd(fd)
         after_st = os.fstat(fd)
         after_now_ns = time.time_ns()
-        after_key = (
-            canonical,
+        after_sig = (
             after_st.st_dev,
             after_st.st_ino,
             after_st.st_size,
@@ -277,15 +388,12 @@ def _verified_file_sha256(path: Path) -> str:
             after_st.st_ctime_ns,
         )
         if (
-            after_key == key
+            after_sig == stat_sig
             and (after_now_ns - after_st.st_ctime_ns) >= _SHA256_RACY_WINDOW_NS
             and (after_now_ns - after_st.st_mtime_ns) >= _SHA256_RACY_WINDOW_NS
         ):
             with _SHA256_CACHE_LOCK:
-                _SHA256_CACHE[key] = digest_hex
-                _SHA256_CACHE.move_to_end(key)
-                while len(_SHA256_CACHE) > _SHA256_CACHE_MAX:
-                    _SHA256_CACHE.popitem(last=False)
+                _SHA256_CACHE.put(canonical, stat_sig, digest_hex, _SHA256_CACHE_MAX)
         return digest_hex
     finally:
         os.close(fd)
@@ -342,6 +450,19 @@ def _missing_cached_windows_by_work(
             if not isinstance(entry, dict):
                 work_hashes[wid] = None
                 continue
+            expected_count = entry.get('windows')
+            shard_id = entry.get('shard_id')
+            expected_sha = entry.get('index_sha256')
+            if (
+                type(expected_count) is not int
+                or expected_count <= 0
+                or not isinstance(shard_id, str)
+                or not SHARD.fullmatch(shard_id)
+                or not isinstance(expected_sha, str)
+                or not SNAPSHOT.fullmatch(expected_sha)
+            ):
+                work_hashes[wid] = None
+                continue
             try:
                 win_path = _safe_path(sem_root, entry.get('windows_file'))
             except ValueError:
@@ -351,7 +472,40 @@ def _missing_cached_windows_by_work(
                 work_hashes[wid] = None
                 continue
             try:
+                header, win_size = _read_ordinary_header_and_size(win_path, 16)
+                if header != b'SQLite format 3\x00' or win_size <= 0:
+                    work_hashes[wid] = None
+                    continue
+                if 'windows_bytes' in entry and (
+                    type(entry['windows_bytes']) is not int or win_size != entry['windows_bytes']
+                ):
+                    work_hashes[wid] = None
+                    continue
                 with open_sqlite(win_path.as_uri() + '?mode=ro&immutable=1', uri=True) as wdb:
+                    meta = dict(wdb.execute('SELECT key, value FROM metadata').fetchall())
+                    if (
+                        meta.get('shard_id') != shard_id
+                        or meta.get('work_id') != wid
+                        or meta.get('windows') != str(expected_count)
+                        or meta.get('index_sha256') != expected_sha
+                    ):
+                        work_hashes[wid] = None
+                        continue
+                    row_count, distinct_ord, min_ord, max_ord, valid_ord_work = wdb.execute(
+                        "SELECT count(*), count(DISTINCT ordinal), min(ordinal), max(ordinal), "
+                        "sum(CASE WHEN typeof(ordinal)='integer' AND work_id=? THEN 1 ELSE 0 END) "
+                        "FROM windows",
+                        (wid,),
+                    ).fetchone()
+                    if (
+                        row_count != expected_count
+                        or distinct_ord != expected_count
+                        or min_ord != 0
+                        or max_ord != expected_count - 1
+                        or valid_ord_work != expected_count
+                    ):
+                        work_hashes[wid] = None
+                        continue
                     hashes: set[str] = set()
                     invalid_row = False
                     for row in wdb.execute('SELECT DISTINCT text_hash FROM windows'):
@@ -360,10 +514,21 @@ def _missing_cached_windows_by_work(
                             invalid_row = True
                             break
                         hashes.add(val)
-                work_hashes[wid] = None if (invalid_row or not hashes) else hashes
-            except (OSError, sqlite3.Error):
+                expected_unique = entry.get('unique_text_hashes')
+                if (
+                    invalid_row
+                    or not hashes
+                    or (type(expected_unique) is int and expected_unique > 0 and len(hashes) != expected_unique)
+                ):
+                    work_hashes[wid] = None
+                else:
+                    work_hashes[wid] = hashes
+            except (OSError, ValueError, sqlite3.Error):
                 work_hashes[wid] = None
     else:
+        expected_total = sem_current.get('windows')
+        if type(expected_total) is not int or expected_total <= 0:
+            return {wid: (1, 1) for wid in work_ids}
         try:
             win_path = _safe_path(sem_root, sem_current.get('windows_file'))
         except ValueError:
@@ -371,7 +536,22 @@ def _missing_cached_windows_by_work(
         if not _plain(win_path) or _has_sqlite_sidecar(win_path):
             return {wid: (1, 1) for wid in work_ids}
         try:
+            header, win_size = _read_ordinary_header_and_size(win_path, 16)
+            if header != b'SQLite format 3\x00' or win_size <= 0:
+                return {wid: (1, 1) for wid in work_ids}
             with open_sqlite(win_path.as_uri() + '?mode=ro&immutable=1', uri=True) as wdb:
+                row_count, distinct_ord, min_ord, max_ord, valid_ord = wdb.execute(
+                    "SELECT count(*), count(DISTINCT ordinal), min(ordinal), max(ordinal), "
+                    "sum(CASE WHEN typeof(ordinal)='integer' THEN 1 ELSE 0 END) FROM windows"
+                ).fetchone()
+                if (
+                    row_count != expected_total
+                    or distinct_ord != expected_total
+                    or min_ord != 0
+                    or max_ord != expected_total - 1
+                    or valid_ord != expected_total
+                ):
+                    return {wid: (1, 1) for wid in work_ids}
                 for wid in work_ids:
                     hashes = set()
                     invalid_row = False
@@ -384,7 +564,7 @@ def _missing_cached_windows_by_work(
                             break
                         hashes.add(val)
                     work_hashes[wid] = None if (invalid_row or not hashes) else hashes
-        except (OSError, sqlite3.Error):
+        except (OSError, ValueError, sqlite3.Error):
             return {wid: (1, 1) for wid in work_ids}
 
     all_hashes = {h for hs in work_hashes.values() if hs for h in hs}
@@ -1305,6 +1485,8 @@ def _snapshot(lib, config, cache, *, allowed_file_ids=None, source_bindings=None
     _validate_files(lib, metadata)
     os.replace(temporary, target)
     atomic_json(meta_path, metadata)
+    if _plain(folder, directory=True):
+        _fsync_dir(folder)
     finish_operation(_root(lib), 'snapshot', snapshot_id)
     return metadata, target
 
@@ -1465,6 +1647,27 @@ def _merge_intake_scope(lib, file_ids, current, engine, source_bindings=None):
     return sorted(bindings), bindings
 
 
+def _recorded_or_measured_shard_size(
+    root: Path,
+    entry: dict[str, Any],
+    size_key: str,
+    file_key: str,
+) -> tuple[int | None, bool]:
+    """Return ``(byte_size, from_manifest)`` for a shard artifact without following symlinks."""
+    raw = entry.get(size_key)
+    if type(raw) is int and raw > 0:
+        return raw, True
+    try:
+        path = _safe_path(root, entry.get(file_key))
+        if _plain(path):
+            measured = path.lstat().st_size
+            if measured > 0:
+                return measured, False
+    except (ValueError, OSError):
+        pass
+    return None, False
+
+
 def estimate_update_disk(
     lib,
     *,
@@ -1533,7 +1736,11 @@ def estimate_update_disk(
         and (allowed_file_ids is None or current.get('authorized_files') == source_bindings)
     ):
         shared_existing = (
-            sum(int(e.get('index_bytes', 0)) + int(e.get('windows_bytes', 0)) for e in prev_works.values())
+            sum(
+                (_recorded_or_measured_shard_size(root, e, 'index_bytes', 'index_file')[0] or 0)
+                + (_recorded_or_measured_shard_size(root, e, 'windows_bytes', 'windows_file')[0] or 0)
+                for e in prev_works.values()
+            )
             if sharded_current
             else 0
         )
@@ -1584,8 +1791,11 @@ def estimate_update_disk(
     measured_passages = 0
     if sharded_current:
         for wid, entry in prev_works.items():
-            measured_bytes += int(entry.get('index_bytes', 0)) + int(entry.get('windows_bytes', 0))
-            measured_passages += max(1, int(exact_works_meta.get(wid, {}).get('nonboilerplate_passages', entry.get('windows', 1))))
+            entry_idx, _ = _recorded_or_measured_shard_size(root, entry, 'index_bytes', 'index_file')
+            entry_win, _ = _recorded_or_measured_shard_size(root, entry, 'windows_bytes', 'windows_file')
+            if entry_idx is not None and entry_win is not None:
+                measured_bytes += entry_idx + entry_win
+                measured_passages += max(1, int(exact_works_meta.get(wid, {}).get('nonboilerplate_passages', entry.get('windows', 1))))
     elif current_ready and not sharded_current:
         try:
             idx_size = _safe_path(root, current.get('index_file')).lstat().st_size
@@ -1645,16 +1855,33 @@ def estimate_update_disk(
             if same_exact:
                 candidate_cached = True
                 est_windows = prev_win
-                est_shard_bytes = int(known_prev.get('index_bytes', 0)) + int(known_prev.get('windows_bytes', 0))
-                est_db_bytes = int(known_prev.get('windows_bytes', 8192))
+                idx_size, idx_from_manifest = _recorded_or_measured_shard_size(
+                    root, known_prev, 'index_bytes', 'index_file'
+                )
+                win_size, win_from_manifest = _recorded_or_measured_shard_size(
+                    root, known_prev, 'windows_bytes', 'windows_file'
+                )
+                generic_idx = est_windows * bytes_per_window_index + 4096
+                generic_win = max(8192, est_windows * bytes_per_window_map + 4096)
+                if idx_size is not None:
+                    est_idx_bytes = idx_size if idx_from_manifest else max(idx_size, generic_idx)
+                else:
+                    est_idx_bytes = generic_idx
+                if win_size is not None:
+                    est_db_bytes = win_size if win_from_manifest else max(win_size, generic_win)
+                else:
+                    est_db_bytes = generic_win
+                est_shard_bytes = est_idx_bytes + est_db_bytes
             else:
                 est_windows = max(nonbp, prev_win, token_windows, shard_windows)
                 scale = est_windows / prev_win
-                prev_total = int(known_prev.get('index_bytes', 0)) + int(known_prev.get('windows_bytes', 0))
+                prev_idx, _ = _recorded_or_measured_shard_size(root, known_prev, 'index_bytes', 'index_file')
+                prev_win_bytes, _ = _recorded_or_measured_shard_size(root, known_prev, 'windows_bytes', 'windows_file')
+                prev_total = (prev_idx or 0) + (prev_win_bytes or 0)
                 floor_bytes = est_windows * (bytes_per_window_index + bytes_per_window_map) + 8192
                 est_shard_bytes = max(int(prev_total * scale), floor_bytes)
                 est_db_bytes = max(
-                    int(int(known_prev.get('windows_bytes', 8192)) * scale),
+                    int((prev_win_bytes or 8192) * scale),
                     est_windows * bytes_per_window_map + 4096,
                 )
         else:
@@ -1824,7 +2051,22 @@ def _cleanup_uncommitted_build(root: Path, generation: str | None, created_shard
             except OSError:
                 pass
         if not folder.exists() and not folder.is_symlink():
-            finish_operation(root, 'generation', generation)
+            gen_dir = root / 'generations'
+            synced = True
+            if gen_dir.exists() or gen_dir.is_symlink():
+                if not _plain(gen_dir, directory=True):
+                    synced = False
+                else:
+                    try:
+                        _fsync_dir(gen_dir)
+                    except OSError:
+                        synced = False
+            if synced:
+                try:
+                    finish_operation(root, 'generation', generation)
+                except (OSError, ValueError):
+                    pass
+    cleaned_shards: list[str] = []
     for shard_id in created_shards:
         removed_all = True
         for path in _shard_files(root, shard_id):
@@ -1836,7 +2078,24 @@ def _cleanup_uncommitted_build(root: Path, generation: str | None, created_shard
             elif path.exists() or path.is_symlink():
                 removed_all = False
         if removed_all:
-            finish_operation(root, 'shard', shard_id)
+            cleaned_shards.append(shard_id)
+    if cleaned_shards:
+        shards_dir = root / 'shards'
+        synced = True
+        if shards_dir.exists() or shards_dir.is_symlink():
+            if not _plain(shards_dir, directory=True):
+                synced = False
+            else:
+                try:
+                    _fsync_dir(shards_dir)
+                except OSError:
+                    synced = False
+        if synced:
+            for shard_id in cleaned_shards:
+                try:
+                    finish_operation(root, 'shard', shard_id)
+                except (OSError, ValueError):
+                    pass
 
 
 def _build_semantic_shard(
@@ -1888,6 +2147,11 @@ def _build_semantic_shard(
         index.save(str(pending_idx))
     finally:
         index.reset()
+    idx_fd = os.open(pending_idx, os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0))
+    try:
+        os.fsync(idx_fd)
+    finally:
+        os.close(idx_fd)
     os.replace(pending_idx, final_idx)
     idx_st = final_idx.lstat()
     index_sha256 = _file_sha256(final_idx)
@@ -2246,9 +2510,17 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                         break
                     info['written_bytes'] = new_written
                     info['peak_disk_bytes'] = new_peak
+                if created_shards and _plain(root / 'shards', directory=True):
+                    _fsync_dir(root / 'shards')
                 atomic_json(manifest_path, info)
+                if _plain(folder, directory=True):
+                    _fsync_dir(folder)
+                if _plain(root / 'generations', directory=True):
+                    _fsync_dir(root / 'generations')
                 atomic_json(root / 'current.json', info)
                 published = True
+                if _plain(root, directory=True):
+                    _fsync_dir(root)
                 finish_operation(root, 'generation', generation)
                 for shard_id in created_shards:
                     finish_operation(root, 'shard', shard_id)

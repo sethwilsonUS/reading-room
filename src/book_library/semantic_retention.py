@@ -790,10 +790,17 @@ def prune_locked(lib, *, apply: bool = False) -> dict[str, Any]:
                     identity = operation['identity']
                     begin_operation(root, 'generation', identity, snapshot_id=operation.get('snapshot_id'), action='delete')
                     folder = root / 'generations' / identity
-                    # Journal persists outside the folder until rmdir succeeds.
+                    # Journal persists outside the folder until rmdir and directory sync succeed.
+                    removed_gen = False
                     if folder.exists():
                         if _remove_owned_generation_dir(folder):
                             removed.append(str(folder))
+                            removed_gen = True
+                    gen_dir = root / 'generations'
+                    if removed_gen or gen_dir.exists() or gen_dir.is_symlink():
+                        if not _plain(gen_dir, directory=True):
+                            raise ValueError('Semantic generations require an ordinary directory.')
+                        _fsync_dir(gen_dir)
                     finish_operation(root, 'generation', identity)
                 for operation in other_ops:
                     kind, identity = operation['kind'], operation['identity']
@@ -804,24 +811,45 @@ def prune_locked(lib, *, apply: bool = False) -> dict[str, Any]:
                     if kind == 'snapshot':
                         begin_operation(root, kind, identity, action='delete')
                         targets = _snapshot_files(root, identity)
+                        target_dir = root / 'snapshots'
                     else:
                         shard_scope = _shard_scope_for_op(operation)
                         begin_operation(root, kind, identity, action='delete', scope=shard_scope)
                         targets = _shard_targets_for_op(root, identity, {'action': 'delete', 'scope': shard_scope})
+                        target_dir = root / 'shards'
+                    sync_dirs: set[Path] = set()
                     for path in targets:
                         if path.exists() and _plain(path):
                             path.unlink()
                             removed.append(str(path))
+                            sync_dirs.add(path.parent)
+                    if target_dir.exists() or target_dir.is_symlink():
+                        if not _plain(target_dir, directory=True):
+                            raise ValueError('Semantic retention requires ordinary state directories.')
+                        sync_dirs.add(target_dir)
+                    for directory in sorted(sync_dirs):
+                        _fsync_dir(directory)
                     finish_operation(root, kind, identity)
+                unlinked_completed = False
                 for path in plan['completed_operation_paths']:
                     p = Path(path)
                     if not p.is_symlink():
-                        p.unlink(missing_ok=True)
+                        try:
+                            p.unlink()
+                            unlinked_completed = True
+                        except FileNotFoundError:
+                            pass
+                if unlinked_completed and _plain(root / 'operations', directory=True):
+                    _fsync_dir(root / 'operations')
+                unlinked_staging = False
                 for path in plan.get('staging_paths', ()):
                     p = Path(path)
                     if p.exists() and _plain(p):
                         p.unlink()
                         removed.append(str(p))
+                        unlinked_staging = True
+                if unlinked_staging and _plain(root / _STAGING_DIR_NAME, directory=True):
+                    _fsync_dir(root / _STAGING_DIR_NAME)
             return {**plan, 'applied': apply, 'removed_paths': removed}
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)

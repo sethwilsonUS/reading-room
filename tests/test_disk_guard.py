@@ -921,8 +921,8 @@ def test_intake_semantic_estimate_includes_newly_authorized_book_and_excludes_un
         from book_library.storage import open_sqlite
 
         with open_sqlite(snap_dir / 'snap_ctrl.sqlite3') as sdb:
-            sdb.execute('CREATE TABLE windows(work_id TEXT, text_hash TEXT)')
-            sdb.execute('INSERT INTO windows VALUES(?, ?)', ('w_alpha', 'hash_alpha_001'))
+            sdb.execute('CREATE TABLE windows(ordinal INTEGER PRIMARY KEY, work_id TEXT, text_hash TEXT)')
+            sdb.execute('INSERT INTO windows VALUES(?, ?, ?)', (0, 'w_alpha', 'hash_alpha_001'))
             sdb.commit()
         with open_sqlite(cache_dir / 'content.sqlite3') as cdb:
             cdb.execute('CREATE TABLE vectors(text_hash TEXT PRIMARY KEY, dimensions INTEGER, vector BLOB, origin TEXT)')
@@ -938,6 +938,7 @@ def test_intake_semantic_estimate_includes_newly_authorized_book_and_excludes_un
                     'config': cfg,
                     'index_file': 'generations/sem_ctrl01/index.usearch',
                     'windows_file': 'snapshots/snap_ctrl.sqlite3',
+                    'windows': 1,
                     'authorized_files': {'f_alpha': {'sha256': 'sha_a'}},
                     'coverage_books': 1,
                 }
@@ -1180,9 +1181,16 @@ def test_unrelated_retained_cache_never_reduces_target_cache_growth(tmp_path, mo
     assert report['basis']['current_semantic_cache_bytes'] > 0
     exact_bytes = report['basis']['current_exact_generation_bytes']
     ratios = disk_guard._INITIAL_SEMANTIC_RATIOS['openai']
+    ready_fids = [
+        fid
+        for fid, rec in lib._catalog()['files'].items()
+        if rec.get('available') and rec.get('state') == 'ready'
+    ]
+    manifest_budget = sem._estimate_sharded_manifest_bytes(1, ready_fids) * 2
     expected_full_peak = (
         math.ceil(math.ceil(exact_bytes * ratios['index']) * disk_guard.SEMANTIC_INDEX_PEAK_MULTIPLIER)
         + math.ceil(math.ceil(exact_bytes * ratios['snapshot']) * disk_guard.SEMANTIC_SNAPSHOT_PEAK_MULTIPLIER)
+        + manifest_budget
         + math.ceil(exact_bytes * ratios['cache'])
     )
     assert report['semantic_peak_bytes'] == expected_full_peak
@@ -2426,3 +2434,259 @@ def test_missing_vector_cache_budgets_cache_growth_for_forced_and_rebuilt_covere
     finally:
         (sem_root / 'current.json').write_text(saved_current_raw)
         cache_dbs[0].write_bytes(saved_cache)
+
+
+def test_initial_and_engine_switch_peak_include_sharded_manifest_bytes(tmp_path):
+    # Initial semantic builds and engine switches always publish generation.json + current.json.
+    # Use a large set of empty-work authorized files so exact_base stays tiny while manifest_bytes
+    # exceeds the 256 KB EMPTY_EXACT_SCHEMA_BYTES floor.
+    root = tmp_path / 'books'
+    root.mkdir()
+    space = [50_000_000_000]
+    lib = Library(root, free_space=lambda _p: space[0])
+    state = lib.state
+    gens = state / 'generations'
+    gens.mkdir(parents=True)
+
+    file_count = 350
+    files_map = {}
+    works_map = {}
+    exact_works = {}
+    for idx in range(file_count):
+        fid = f'file_{idx:024d}'
+        wid = f'work_{idx:020d}'
+        files_map[fid] = {
+            'id': fid,
+            'work_id': wid,
+            'path': str(root / f'Empty_{idx:04d}.docx'),
+            'size': 200,
+            'sha256': f'{idx:064x}',
+            'available': True,
+            'state': 'ready',
+        }
+        works_map[wid] = {'id': wid, 'title': f'Synthetic Work {idx}'}
+        exact_works[wid] = {
+            'shard_id': f'exactshard_{idx:020d}',
+            'shard_file': f'shards/exactshard_{idx:020d}.sqlite3',
+            'nonboilerplate_passages': 0,
+        }
+    (state / 'catalog.json').write_text(json.dumps({'files': files_map, 'works': works_map}))
+
+    # Compute expected manifest bytes for all 350 ready files (exact_works absent -> sharded fids).
+    expected_manifest = sem._estimate_sharded_manifest_bytes(file_count, list(files_map)) * 2
+    assert expected_manifest > disk_guard.EMPTY_EXACT_SCHEMA_BYTES
+
+    initial_est = disk_space_report(lib, engine='openai')['estimates']
+    ratios = disk_guard._INITIAL_SEMANTIC_RATIOS['openai']
+    exact_base = disk_guard.EMPTY_EXACT_SCHEMA_BYTES
+    expected_initial = (
+        math.ceil(math.ceil(exact_base * ratios['index']) * disk_guard.SEMANTIC_INDEX_PEAK_MULTIPLIER)
+        + math.ceil(math.ceil(exact_base * ratios['snapshot']) * disk_guard.SEMANTIC_SNAPSHOT_PEAK_MULTIPLIER)
+        + expected_manifest
+        + math.ceil(exact_base * ratios['cache'])
+    )
+    assert initial_est['semantic_peak_bytes'] == expected_initial
+    assert initial_est['semantic_peak_bytes'] > expected_initial - expected_manifest
+
+    # Space that only covers the non-manifest terms + 256 KB floor must refuse the initial build.
+    space[0] = DEFAULT_SAFETY_MARGIN_BYTES + (expected_initial - expected_manifest)
+    with pytest.raises(InsufficientDiskSpace, match='semantic index build'):
+        check_build_space(lib, 'semantic', engine='openai')
+
+    # Engine switch (published local generation -> requesting openai) takes the same branch and
+    # must include the exact same sharded manifest term.
+    space[0] = 50_000_000_000
+    sem_root = state / 'semantic'
+    local_dir = sem_root / 'generations' / 'sem_0123456789abcdef0123'
+    local_dir.mkdir(parents=True)
+    (local_dir / 'index.usearch').write_bytes(b'x' * 8_192)
+    (sem_root / 'current.json').write_text(
+        json.dumps(
+            {
+                'generation': 'sem_0123456789abcdef0123',
+                'engine': 'local',
+                'index_file': 'generations/sem_0123456789abcdef0123/index.usearch',
+                'coverage_books': 1,
+            }
+        )
+    )
+    switched_est = disk_space_report(lib, engine='openai')['estimates']
+    assert switched_est['semantic_peak_bytes'] == expected_initial
+
+
+def test_no_bindings_fallback_does_not_undercount_asymmetric_missing_windows(tmp_path, monkeypatch):
+    from book_library.storage import open_sqlite
+
+    root = tmp_path / 'books'
+    # One large work (~30 distinct windows) and one tiny work (1-2 distinct windows).
+    make_distinct_book(root / 'Large' / 'Large.docx', chapters=15, words_per_para=30, seed='obsidian')
+    make_distinct_book(root / 'Tiny' / 'Tiny.docx', chapters=1, words_per_para=18, seed='pebble')
+    lib = Library(root, free_space=lambda _p: 50_000_000_000)
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    fake_openai(monkeypatch, lib.state)
+
+    initial = sem.build_index(lib)
+    sem_root = lib.state / 'semantic'
+    works_sorted = sorted(initial['works'].items(), key=lambda item: item[1]['windows'])
+    tiny_wid, tiny_entry = works_sorted[0]
+    large_wid, large_entry = works_sorted[-1]
+    assert large_entry['windows'] >= tiny_entry['windows'] * 10
+
+    # Strip files/authorized_files from current.json to exercise the published_bindings=None fallback.
+    saved_cur = (sem_root / 'current.json').read_text()
+    no_bindings = {k: v for k, v in initial.items() if k not in ('files', 'authorized_files')}
+    (sem_root / 'current.json').write_text(json.dumps(no_bindings))
+
+    cache_dbs = list((sem_root / 'cache').glob('*/content.sqlite3'))
+    assert len(cache_dbs) == 1
+    saved_cache = cache_dbs[0].read_bytes()
+
+    # Baseline: both works fully cached -> 0 missing cache growth added.
+    cached_peak = disk_space_report(lib, force=True)['estimates']['semantic_peak_bytes']
+
+    # Delete ONLY Large's vectors from content.sqlite3 while keeping Tiny fully cached.
+    with open_sqlite(sem_root / large_entry['windows_file']) as wdb:
+        large_hashes = [row[0] for row in wdb.execute('SELECT DISTINCT text_hash FROM windows')]
+    assert len(large_hashes) == large_entry['windows']
+    with open_sqlite(cache_dbs[0]) as cdb:
+        cdb.executemany('DELETE FROM vectors WHERE text_hash=?', [(h,) for h in large_hashes])
+        cdb.commit()
+
+    try:
+        asymmetric_peak = disk_space_report(lib, force=True)['estimates']['semantic_peak_bytes']
+        dims = initial['config']['dimensions']
+        vec_floor_per_win = int(dims * 4 * 1.6) + 1024
+        # Full missing-window floor for Large alone must be budgeted (not averaged down to ~50%).
+        expected_large_floor = large_entry['windows'] * vec_floor_per_win
+        half_averaged_floor = math.ceil(initial['windows'] * 0.5) * vec_floor_per_win
+        assert expected_large_floor > half_averaged_floor
+        assert asymmetric_peak - cached_peak >= expected_large_floor
+
+        # Verify legacy monolithic without bindings AND missing content.sqlite3 STILL budgets all
+        # known_win_total windows instead of collapsing to len(fallback_works) == 2.
+        legacy_id = 'sem_' + '8' * 20
+        legacy_dir = sem_root / 'generations' / legacy_id
+        legacy_dir.mkdir(parents=True)
+        (legacy_dir / 'index.usearch').write_bytes(b'x' * 4_096)
+        snap_dir = sem_root / 'snapshots'
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        (snap_dir / ('8' * 64 + '.sqlite3')).write_bytes(b'not-a-valid-sqlite-db')
+        legacy_no_bindings = {
+            'schema_version': 1,
+            'generation': legacy_id,
+            'snapshot_id': '8' * 64,
+            'exact_generation': initial['exact_generation'],
+            'engine': 'openai',
+            'config': initial['config'],
+            'index_file': f'generations/{legacy_id}/index.usearch',
+            'windows_file': f"snapshots/{'8' * 64}.sqlite3",
+            'windows': initial['windows'],
+            'work_ids': [tiny_wid, large_wid],
+            'coverage_books': 2,
+            'built_at': initial['built_at'],
+        }
+        (sem_root / 'current.json').write_text(json.dumps(legacy_no_bindings))
+        cache_dbs[0].unlink()
+        unverifiable_peak = disk_space_report(lib, force=True)['estimates']['semantic_peak_bytes']
+        assert unverifiable_peak >= initial['windows'] * vec_floor_per_win
+    finally:
+        (sem_root / 'current.json').write_text(saved_cur)
+        cache_dbs[0].write_bytes(saved_cache)
+
+
+def test_missing_cached_windows_rejects_partial_window_map_while_crediting_intact_map_with_damaged_index(
+    tmp_path, monkeypatch
+):
+    from book_library.storage import open_sqlite
+
+    root = tmp_path / 'books'
+    make_distinct_book(root / 'Alpha' / 'Alpha.docx', chapters=6, words_per_para=25, seed='quartz')
+    make_distinct_book(root / 'Beta' / 'Beta.docx', chapters=6, words_per_para=25, seed='flint')
+    lib = Library(root, free_space=lambda _p: 50_000_000_000)
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    fake_openai(monkeypatch, lib.state)
+
+    initial = sem.build_index(lib)
+    sem_root = lib.state / 'semantic'
+    alpha_wid, beta_wid = sorted(initial['works'])
+    alpha_entry = initial['works'][alpha_wid]
+    alpha_idx = sem_root / alpha_entry['index_file']
+    alpha_win = sem_root / alpha_entry['windows_file']
+    saved_idx = alpha_idx.read_bytes()
+    saved_win = alpha_win.read_bytes()
+    saved_cur = (sem_root / 'current.json').read_text()
+    gen_manifest_path = sem_root / initial['manifest_file']
+    saved_gen_manifest = gen_manifest_path.read_text()
+
+    try:
+        # 1. Positive control: damaged .usearch ONLY with complete intact windows.sqlite3 keeps 0 cache growth.
+        flipped = bytearray(saved_idx)
+        flipped[-1] ^= 0xFF
+        alpha_idx.write_bytes(bytes(flipped))
+        assert sem._missing_cached_windows_by_work(sem_root, initial, {alpha_wid, beta_wid}) == {
+            alpha_wid: (0, alpha_entry['windows']),
+            beta_wid: (0, initial['works'][beta_wid]['windows']),
+        }
+        assert sem.estimate_update_disk(lib)['estimated_cache_growth_bytes'] == 0
+        damaged_idx_only_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+
+        # 2. Partial sharded window map (1 row deleted; even with windows_bytes omitted so size doesn't mask it):
+        # must mark Alpha unverifiable (1, 1) and budget full cache growth in both estimators!
+        alpha_idx.write_bytes(saved_idx)
+        with open_sqlite(alpha_win) as wdb:
+            wdb.execute('DELETE FROM windows WHERE ordinal = ?', (alpha_entry['windows'] - 1,))
+            wdb.commit()
+        no_win_size = json.loads(saved_cur)
+        no_win_size['works'][alpha_wid].pop('windows_bytes', None)
+        (sem_root / 'current.json').write_text(json.dumps(no_win_size))
+        gen_manifest_path.write_text(json.dumps(no_win_size))
+
+        res_partial = sem._missing_cached_windows_by_work(sem_root, no_win_size, {alpha_wid, beta_wid})
+        assert res_partial[alpha_wid] == (1, 1)
+        assert res_partial[beta_wid] == (0, initial['works'][beta_wid]['windows'])
+        assert sem.estimate_update_disk(lib)['estimated_cache_growth_bytes'] > 0
+        partial_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+        assert partial_peak > damaged_idx_only_peak
+
+        # 3. Same row count as manifest but shifted ordinal range (1..N instead of 0..N-1) -> (1, 1).
+        alpha_win.write_bytes(saved_win)
+        with open_sqlite(alpha_win) as wdb:
+            # Shift ordinals upward without collision (descending order).
+            for old_ord in range(alpha_entry['windows'] - 1, -1, -1):
+                wdb.execute('UPDATE windows SET ordinal = ? WHERE ordinal = ?', (old_ord + 1, old_ord))
+            wdb.commit()
+        res_shifted = sem._missing_cached_windows_by_work(sem_root, no_win_size, {alpha_wid})
+        assert res_shifted[alpha_wid] == (1, 1)
+
+        # 4. Swapped shard windows DB (mismatched shard_id/work_id metadata) -> (1, 1).
+        alpha_win.write_bytes(saved_win)
+        with open_sqlite(alpha_win) as wdb:
+            wdb.execute("UPDATE metadata SET value = ? WHERE key = 'work_id'", (beta_wid,))
+            wdb.commit()
+        res_swapped = sem._missing_cached_windows_by_work(sem_root, no_win_size, {alpha_wid})
+        assert res_swapped[alpha_wid] == (1, 1)
+
+        # 5. Legacy monolithic partial windows map (1 row deleted) -> (1, 1).
+        alpha_win.write_bytes(saved_win)
+        legacy_win = sem_root / 'snapshots' / ('7' * 64 + '.sqlite3')
+        legacy_win.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(alpha_win, legacy_win)
+        with open_sqlite(legacy_win) as wdb:
+            wdb.execute('DELETE FROM windows WHERE ordinal = ?', (alpha_entry['windows'] - 1,))
+            wdb.commit()
+        legacy_meta = {
+            'schema_version': 1,
+            'generation': 'sem_' + '7' * 20,
+            'engine': 'openai',
+            'config': initial['config'],
+            'windows_file': f"snapshots/{'7' * 64}.sqlite3",
+            'windows': alpha_entry['windows'],
+        }
+        assert sem._missing_cached_windows_by_work(sem_root, legacy_meta, {alpha_wid}) == {alpha_wid: (1, 1)}
+    finally:
+        alpha_idx.write_bytes(saved_idx)
+        alpha_win.write_bytes(saved_win)
+        (sem_root / 'current.json').write_text(saved_cur)
+        gen_manifest_path.write_text(saved_gen_manifest)

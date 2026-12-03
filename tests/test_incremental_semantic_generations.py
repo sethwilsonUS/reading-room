@@ -1,4 +1,4 @@
-"""Comprehensive tests for incremental sharded semantic generations (Ticket 07).
+"""Comprehensive tests for incremental sharded semantic generations.
 
 All fixtures use invented synthetic sources and deterministic fake embedding
 providers. No real books or external APIs are ever touched.
@@ -2257,3 +2257,174 @@ def test_verified_sha256_cache_reuses_settled_digests_and_rehashes_same_size_mti
         sem.search(lib, 'settled query after same-size mtime swap')
     assert alpha_ident in hash_reads
     assert calls == []
+
+
+def test_verified_sha256_cache_preserves_hits_across_oversized_generation_scans(tmp_path, monkeypatch):
+    import time as _time
+
+    shard_dir = tmp_path / 'shards'
+    shard_dir.mkdir()
+    cap = 16
+    files = []
+    for idx in range(cap + 1):
+        p = shard_dir / f'semshard_{idx:020x}.usearch'
+        p.write_bytes(f'synthetic-shard-payload-{idx}-'.encode('utf-8') * 32)
+        files.append(p)
+
+    monkeypatch.setattr(sem, '_SHA256_CACHE_MAX', cap)
+    real_time_ns = _time.time_ns
+    # Advance clock past the 2 s racy-clean settlement window.
+    monkeypatch.setattr(sem.time, 'time_ns', lambda: real_time_ns() + 5_000_000_000)
+
+    with sem._SHA256_CACHE_LOCK:
+        sem._SHA256_CACHE.clear()
+
+    real_stream = sem._stream_sha256_fd
+    hash_reads: list[tuple[int, int]] = []
+
+    def spy_stream(fd: int) -> str:
+        st = os.fstat(fd)
+        hash_reads.append((st.st_dev, st.st_ino))
+        return real_stream(fd)
+
+    monkeypatch.setattr(sem, '_stream_sha256_fd', spy_stream)
+    expected = {p: sem._file_sha256(p) for p in files}
+    hash_reads.clear()
+
+    # Pass 1 over cap+1 settled files hashes all cap+1 and keeps cache bounded at cap.
+    for p in files:
+        assert sem._verified_file_sha256(p) == expected[p]
+    assert len(hash_reads) == cap + 1
+    assert len(sem._SHA256_CACHE) == cap
+
+    # Repeated full-generation scans in the same order MUST retain most digest hits (pure LRU
+    # would suffer cap+1 misses on every single pass).
+    for _pass in range(4):
+        hash_reads.clear()
+        for p in files:
+            assert sem._verified_file_sha256(p) == expected[p]
+        assert len(hash_reads) <= 4
+        assert len(sem._SHA256_CACHE) == cap
+
+    # Working-set turnover: a brand-new generation of cap shards evicts stale entries and
+    # converges to 100% cache hits rather than being pinned out by the previous generation.
+    new_files = []
+    for idx in range(cap):
+        p = shard_dir / f'semshard_b{idx:019x}.usearch'
+        p.write_bytes(f'replacement-shard-payload-{idx}-'.encode('utf-8') * 32)
+        new_files.append(p)
+    new_expected = {p: sem._file_sha256(p) for p in new_files}
+    for _pass in range(20):
+        hash_reads.clear()
+        for p in new_files:
+            assert sem._verified_file_sha256(p) == new_expected[p]
+        if not hash_reads:
+            break
+    assert hash_reads == []
+    assert len(sem._SHA256_CACHE) == cap
+
+    # Modifying a cached file in place (same size, bumped ctime) MUST still rehash and return
+    # the updated digest without reusing the stale cached entry.
+    target = new_files[0]
+    orig_st = target.lstat()
+    updated_bytes = b'Z' * orig_st.st_size
+    assert updated_bytes != target.read_bytes()
+    target.write_bytes(updated_bytes)
+    os.utime(target, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+    for _ in range(20):
+        if target.lstat().st_ctime_ns != orig_st.st_ctime_ns:
+            break
+        _time.sleep(0.01)
+        os.utime(target, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+    updated_expected = sem._file_sha256(target)
+    assert updated_expected != new_expected[target]
+    hash_reads.clear()
+    assert sem._verified_file_sha256(target) == updated_expected
+    assert (target.lstat().st_dev, target.lstat().st_ino) in hash_reads
+
+
+def test_estimate_update_disk_budgets_replacement_shard_when_manifest_sizes_omitted(tmp_path, monkeypatch):
+    books = tmp_path / 'books'
+    alpha_paras: list[str | tuple[str, str]] = []
+    beta_paras: list[str | tuple[str, str]] = []
+    for idx in range(10):
+        alpha_paras.extend([
+            ('Heading1', f'Alpha Section {idx}'),
+            f'Cedar kiln pottery glaze batch {idx} cools slowly inside the brick vault.',
+        ])
+        beta_paras.extend([
+            ('Heading1', f'Beta Section {idx}'),
+            f'Maple timber joinery bench {idx} holds mortise chisels beside planed boards.',
+        ])
+    alpha_doc = docx(books / 'Alpha' / 'Alpha.docx', alpha_paras)
+    beta_doc = docx(books / 'Beta' / 'Beta.docx', beta_paras)
+    lib = seed(books, [{'title': 'Alpha Treatise', 'paths': [alpha_doc]}, {'title': 'Beta Treatise', 'paths': [beta_doc]}])
+    _enable_openai(lib)
+    _install_fake_openai(monkeypatch, lib.state)
+
+    gen1 = sem.build_index(lib)
+    sem_root = lib.state / 'semantic'
+    alpha_wid, beta_wid = sorted(gen1['works'])
+    alpha_entry = gen1['works'][alpha_wid]
+    beta_entry = gen1['works'][beta_wid]
+    alpha_idx = sem_root / alpha_entry['index_file']
+    alpha_win = sem_root / alpha_entry['windows_file']
+    idx_size = alpha_idx.stat().st_size
+    win_size = alpha_win.stat().st_size
+    beta_size = beta_entry['index_bytes'] + beta_entry['windows_bytes']
+    saved_idx = alpha_idx.read_bytes()
+    saved_win = alpha_win.read_bytes()
+
+    # Strip recorded index_bytes and windows_bytes from Alpha in committed manifest + current pointer
+    # so Alpha fails reuse whenever a rebuild runs while same_exact remains True.
+    stripped = json.loads((sem_root / 'current.json').read_text())
+    stripped['works'][alpha_wid].pop('index_bytes', None)
+    stripped['works'][alpha_wid].pop('windows_bytes', None)
+    (sem_root / gen1['manifest_file']).write_text(json.dumps(stripped))
+    (sem_root / 'current.json').write_text(json.dumps(stripped))
+
+    dims = gen1['config']['dimensions']
+    est_windows = alpha_entry['windows']
+    generic_idx = est_windows * (int(dims * 4 * 1.35) + 128) + 4096
+    generic_win = max(8192, est_windows * 512 + 4096)
+
+    # Case A1: no-op path (intact generation, matching exact_generation) still measures Alpha's shared bytes on disk.
+    est_noop = sem.estimate_update_disk(lib)
+    assert est_noop['rebuild_works'] == 0
+    assert est_noop['shared_bytes'] == idx_size + win_size + beta_size
+
+    # Case A2: forced rebuild with intact on-disk artifacts budgets Alpha from measured/generic sizes (never 0).
+    est_force = sem.estimate_update_disk(lib, force=True)
+    assert est_force['rebuild_works'] == 2
+    assert est_force['estimated_written_bytes'] >= max(idx_size, generic_idx) + max(win_size, generic_win) + beta_size
+
+    # Case B: on-disk .usearch truncated to 10 bytes -> non-forced repair runs, does NOT trust
+    # truncated 10 bytes, and uses the generic index floor while reusing Beta!
+    alpha_idx.write_bytes(b'short10byt')
+    try:
+        est_truncated = sem.estimate_update_disk(lib)
+        assert est_truncated['rebuild_works'] == 1
+        assert est_truncated['reusable_works'] == 1
+        assert est_truncated['estimated_written_bytes'] >= generic_idx + max(win_size, generic_win)
+        assert est_truncated['estimated_peak_disk_bytes'] >= generic_idx + max(win_size, generic_win)
+    finally:
+        alpha_idx.write_bytes(saved_idx)
+
+    # Case C: both on-disk shard files absent -> falls back to generic rebuild estimate (not 0 / 8 KiB)
+    # and bounds the actual replacement build.
+    alpha_idx.unlink()
+    alpha_win.unlink()
+    try:
+        est_missing = sem.estimate_update_disk(lib)
+        assert est_missing['rebuild_works'] == 1
+        assert est_missing['reusable_works'] == 1
+        assert est_missing['estimated_written_bytes'] >= generic_idx + generic_win
+        assert est_missing['estimated_peak_disk_bytes'] >= generic_idx + generic_win
+        rebuilt = sem.build_index(lib)
+        assert est_missing['estimated_written_bytes'] >= rebuilt['written_bytes']
+        assert est_missing['estimated_peak_disk_bytes'] >= rebuilt['peak_disk_bytes']
+    finally:
+        if not alpha_idx.exists():
+            alpha_idx.write_bytes(saved_idx)
+        if not alpha_win.exists():
+            alpha_win.write_bytes(saved_win)

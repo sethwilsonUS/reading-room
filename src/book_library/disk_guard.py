@@ -1227,16 +1227,16 @@ def _consistent_file_weights(
     return {fid: 1 for fid in ready_files}, {fid: 1 for fid in pub_items}
 
 
-def _scan_sources(lib, catalog: dict) -> tuple[int, int, set[str], dict[str, int]]:
-    """Return (total_source_bytes, pending_source_bytes, stale_fids, pending_by_fid) without opening books."""
+def _scan_sources(lib, catalog: dict) -> tuple[int, int, set[str], dict[str, int], int]:
+    """Return (total_source_bytes, pending_source_bytes, stale_fids, pending_by_fid, pending_unready_count) without opening books."""
     from .service import EXTRACT_VERSION
 
     if not _plain_dir(lib.root):
-        return 0, 0, set(), {}
+        return 0, 0, set(), {}, 0
     try:
         inventory = lib._inventory()
     except (OSError, ValueError):
-        return 0, 0, set(), {}
+        return 0, 0, set(), {}, 0
     files = catalog.get('files', {}) if isinstance(catalog, dict) else {}
     bypath = {
         f.get('path'): (fid, f)
@@ -1247,6 +1247,7 @@ def _scan_sources(lib, catalog: dict) -> tuple[int, int, set[str], dict[str, int
     pending = 0
     stale_fids: set[str] = set()
     pending_by_fid: dict[str, int] = {}
+    pending_unready_count = 0
     extractions_dir = lib.state / 'extractions'
     for source, info in inventory.items():
         size = int(info.get('size', 0))
@@ -1254,6 +1255,8 @@ def _scan_sources(lib, catalog: dict) -> tuple[int, int, set[str], dict[str, int
         match = bypath.get(source)
         fid = match[0] if match is not None else None
         record = match[1] if match is not None else None
+        if fid is None or not (record and record.get('available') and record.get('state') == 'ready'):
+            pending_unready_count += 1
         same_source = bool(
             record
             and record.get('size') == info.get('size')
@@ -1267,12 +1270,12 @@ def _scan_sources(lib, catalog: dict) -> tuple[int, int, set[str], dict[str, int
             if fid is not None:
                 stale_fids.add(fid)
                 pending_by_fid[fid] = size
-    return total, pending, stale_fids, pending_by_fid
+    return total, pending, stale_fids, pending_by_fid, pending_unready_count
 
 
 def _scan_source_bytes(lib, catalog: dict) -> tuple[int, int]:
     """Return (total_source_bytes, pending_source_bytes) without opening books."""
-    total, pending, _, _ = _scan_sources(lib, catalog)
+    total, pending, _, _, _ = _scan_sources(lib, catalog)
     return total, pending
 
 
@@ -1291,7 +1294,7 @@ def _estimate_artifacts_with_context(
 
     current_exact_bytes, _exact_current = _current_exact_generation_bytes(lib)
     current_index_bytes, current_snapshot_bytes, current_cache_bytes, sem_current, has_published_semantic = _current_semantic_artifact_bytes(lib)
-    total_source_bytes, pending_source_bytes, stale_fids, pending_by_fid = _scan_sources(lib, catalog)
+    total_source_bytes, pending_source_bytes, stale_fids, pending_by_fid, pending_unready_count = _scan_sources(lib, catalog)
 
     resolved_engine = engine or semantic_cfg.get('engine') or sem_current.get('engine') or 'openai'
     if resolved_engine not in _INITIAL_SEMANTIC_RATIOS:
@@ -1407,35 +1410,39 @@ def _estimate_artifacts_with_context(
                     active_ops = None
                     semantic_journal_error = 'Semantic operation journals contain unreadable or invalid entries.'
 
+    # Semantic builds always publish format='sharded_v1' (both generation.json and
+    # current.json), including initial builds, engine switches, and legacy replacements.
+    active_exact_ref = _exact_generation_ref(lib, _exact_current.get('generation'), _exact_current)
+    exact_works = (
+        active_exact_ref[2]['works']
+        if active_exact_ref is not None and active_exact_ref[0] == 'sharded'
+        else None
+    )
+    sharded_manifest_fids = []
+    empty_manifest_fids = []
+    for fid in target_fids:
+        wid = ready_files[fid].get('work_id')
+        if (
+            exact_works is not None
+            and isinstance(wid, str)
+            and wid in exact_works
+            and int(exact_works[wid].get('nonboilerplate_passages', 0)) == 0
+        ):
+            empty_manifest_fids.append(fid)
+        else:
+            sharded_manifest_fids.append(fid)
+    extra_unready = pending_unready_count if allowed_file_ids is None else 0
+    if extra_unready > 0:
+        sharded_manifest_fids.extend(['file_' + '0' * 24] * extra_unready)
+    single_manifest_bytes = _estimate_sharded_manifest_bytes(
+        len(target_works) + extra_unready, sharded_manifest_fids, empty_manifest_fids
+    )
+    manifest_bytes = single_manifest_bytes * 2
+    empty_fid_set = set(empty_manifest_fids)
+
     if has_published_semantic and engine_matches:
         base_snapshot = current_snapshot_bytes if current_snapshot_bytes > 0 else math.ceil(current_index_bytes * 0.3)
         published_cache = _published_semantic_cache_bytes(lib.state / 'semantic', sem_current) or current_index_bytes
-        # Semantic builds always publish format='sharded_v1' (both generation.json and
-        # current.json), even when replacing or force-rebuilding a legacy generation.
-        active_exact_ref = _exact_generation_ref(lib, _exact_current.get('generation'), _exact_current)
-        exact_works = (
-            active_exact_ref[2]['works']
-            if active_exact_ref is not None and active_exact_ref[0] == 'sharded'
-            else None
-        )
-        sharded_manifest_fids = []
-        empty_manifest_fids = []
-        for fid in target_fids:
-            wid = ready_files[fid].get('work_id')
-            if (
-                exact_works is not None
-                and isinstance(wid, str)
-                and wid in exact_works
-                and int(exact_works[wid].get('nonboilerplate_passages', 0)) == 0
-            ):
-                empty_manifest_fids.append(fid)
-            else:
-                sharded_manifest_fids.append(fid)
-        single_manifest_bytes = _estimate_sharded_manifest_bytes(
-            len(target_works), sharded_manifest_fids, empty_manifest_fids
-        )
-        manifest_bytes = single_manifest_bytes * 2
-        empty_fid_set = set(empty_manifest_fids)
 
         if published_bindings is not None:
             covered_fids = {
@@ -1562,25 +1569,36 @@ def _estimate_artifacts_with_context(
                     rebuilt_cov_frac = (rebuilt_cov_weight / total_pub_weight) if total_pub_weight > 0 else 0.0
                     rebuilt_covered_index = math.ceil(current_index_bytes * rebuilt_cov_frac)
                     rebuilt_covered_snapshot = math.ceil(base_snapshot * rebuilt_cov_frac)
-                    # Floor by known or measured on-disk shard sizes for non-reusable works whose files remain covered.
+                    # Floor by known or measured on-disk shard sizes (with generic rebuild floor
+                    # when manifest sizes are omitted and on-disk files are missing/truncated).
                     exact_shard_idx = 0
                     exact_shard_win = 0
+                    rebuilt_dims = expected_dims or (3072 if resolved_engine == 'openai' else 384)
+                    rebuilt_bytes_per_win_idx = int(rebuilt_dims * 4 * 1.35) + 128
+                    rebuilt_bytes_per_win_map = 512
                     for wid in rebuilt_covered_works:
                         w_entry = sem_works.get(wid)
                         if not isinstance(w_entry, dict):
                             continue
+                        w_windows = (
+                            w_entry.get('windows')
+                            if type(w_entry.get('windows')) is int and w_entry.get('windows') > 0
+                            else 1
+                        )
                         raw_idx = w_entry.get('index_bytes')
                         if type(raw_idx) is int and raw_idx > 0:
                             exact_shard_idx += raw_idx
                         else:
                             idx_p = _safe_child(sem_root, w_entry.get('index_file'))
-                            exact_shard_idx += _plain_file_size(idx_p) if idx_p is not None else 0
+                            measured_idx = _plain_file_size(idx_p) if idx_p is not None else 0
+                            exact_shard_idx += max(measured_idx, w_windows * rebuilt_bytes_per_win_idx + 4096)
                         raw_win = w_entry.get('windows_bytes')
                         if type(raw_win) is int and raw_win > 0:
                             exact_shard_win += raw_win
                         else:
                             win_p = _safe_child(sem_root, w_entry.get('windows_file'))
-                            exact_shard_win += _plain_file_size(win_p) if win_p is not None else 0
+                            measured_win = _plain_file_size(win_p) if win_p is not None else 0
+                            exact_shard_win += max(measured_win, max(8192, w_windows * rebuilt_bytes_per_win_map + 4096))
                     rebuilt_covered_index = max(rebuilt_covered_index, exact_shard_idx)
                     rebuilt_covered_snapshot = max(rebuilt_covered_snapshot, exact_shard_win)
                 else:
@@ -1619,13 +1637,14 @@ def _estimate_artifacts_with_context(
                     missing_ready_weight += ready_w.get(fid, 0) * frac
                     missing_pub_weight += pub_w.get(fid, 0) * frac
                     missing_source_bytes += _source_size_for_sha(ready_files[fid]) * frac
+                sem_works_map = sem_current.get('works') if is_sharded_sem and isinstance(sem_current.get('works'), dict) else {}
                 for wid in covered_rebuild_works:
                     missing_cnt, total_cnt = missing_by_work.get(wid, (1, 1))
                     if missing_cnt > 0 and total_cnt > 1:
                         missing_verified_windows += missing_cnt
                     elif missing_cnt > 0 and total_cnt == 1:
                         # Single-window or unverifiable work: floor using manifest window count when known.
-                        w_entry = sem_current.get('works', {}).get(wid) if is_sharded_sem else None
+                        w_entry = sem_works_map.get(wid)
                         w_count = w_entry.get('windows') if isinstance(w_entry, dict) and type(w_entry.get('windows')) is int else 1
                         missing_verified_windows += max(1, w_count)
                 if missing_ready_weight > 0 or missing_pub_weight > 0 or missing_verified_windows > 0:
@@ -1678,27 +1697,72 @@ def _estimate_artifacts_with_context(
             }
             if fallback_works:
                 missing_by_work = _missing_cached_windows_by_work(sem_root, sem_current, fallback_works)
-                missing_fracs = [
-                    (missing_cnt / total_cnt) if total_cnt > 0 else 1.0
-                    for missing_cnt, total_cnt in (missing_by_work.get(wid, (1, 1)) for wid in fallback_works)
-                    if missing_cnt > 0
-                ]
+                sem_works_map = (
+                    sem_current.get('works', {})
+                    if is_sharded_sem and isinstance(sem_current.get('works'), dict)
+                    else {}
+                )
+                per_work_missing_windows = 0
+                per_work_total_windows = 0
+                verified_missing_windows = 0
+                verified_total_windows = 0
+                missing_fracs: list[float] = []
+                has_unmanifested_unverified = False
+                for wid in fallback_works:
+                    missing_cnt, total_cnt = missing_by_work.get(wid, (1, 1))
+                    if missing_cnt > 0:
+                        missing_fracs.append((missing_cnt / total_cnt) if total_cnt > 0 else 1.0)
+                    if missing_cnt > 0 and total_cnt > 1:
+                        per_work_missing_windows += missing_cnt
+                        per_work_total_windows += total_cnt
+                        verified_missing_windows += missing_cnt
+                        verified_total_windows += total_cnt
+                    elif missing_cnt > 0:
+                        w_entry = sem_works_map.get(wid)
+                        w_count = (
+                            w_entry.get('windows')
+                            if isinstance(w_entry, dict)
+                            and type(w_entry.get('windows')) is int
+                            and w_entry.get('windows') > 0
+                            else None
+                        )
+                        if w_count is not None:
+                            per_work_missing_windows += w_count
+                            per_work_total_windows += w_count
+                        else:
+                            has_unmanifested_unverified = True
+                            per_work_missing_windows += 1
+                            per_work_total_windows += 1
+                    else:
+                        verified_cnt = max(1, total_cnt)
+                        per_work_total_windows += verified_cnt
+                        verified_total_windows += verified_cnt
                 if missing_fracs:
                     avg_missing_frac = sum(missing_fracs) / len(fallback_works)
                     dims = _expected_dimensions(sem_current) or (3072 if resolved_engine == 'openai' else 384)
                     known_win_total = sem_current.get('windows')
-                    est_missing_windows = (
-                        math.ceil(known_win_total * avg_missing_frac)
-                        if type(known_win_total) is int and known_win_total > 0
-                        else sum(
-                            missing_cnt
-                            for missing_cnt, _tot in (missing_by_work.get(wid, (1, 1)) for wid in fallback_works)
-                            if missing_cnt > 0
+                    est_missing_windows = per_work_missing_windows
+                    if has_unmanifested_unverified and type(known_win_total) is int and known_win_total > 0:
+                        unaccounted = max(0, known_win_total - verified_total_windows)
+                        est_missing_windows = max(
+                            est_missing_windows,
+                            math.ceil(known_win_total * avg_missing_frac),
+                            verified_missing_windows + unaccounted,
                         )
+                    denom_windows = max(
+                        per_work_total_windows,
+                        known_win_total if (has_unmanifested_unverified and type(known_win_total) is int and known_win_total > 0) else 0,
+                        1,
+                    )
+                    effective_missing_frac = min(
+                        1.0,
+                        max(avg_missing_frac, est_missing_windows / denom_windows)
+                        if has_unmanifested_unverified
+                        else (est_missing_windows / denom_windows),
                     )
                     expansion_cache += max(
-                        math.ceil(published_cache * avg_missing_frac),
-                        math.ceil(current_exact_bytes * ratios['cache'] * avg_missing_frac),
+                        math.ceil(published_cache * effective_missing_frac),
+                        math.ceil(current_exact_bytes * ratios['cache'] * effective_missing_frac),
                         est_missing_windows * (int(dims * 4 * 1.6) + 1024),
                     )
             elif _published_semantic_cache_bytes(sem_root, sem_current) == 0:
@@ -1785,6 +1849,7 @@ def _estimate_artifacts_with_context(
         semantic_peak_bytes = (
             math.ceil(projected_index_bytes * SEMANTIC_INDEX_PEAK_MULTIPLIER)
             + snapshot_db_peak
+            + manifest_bytes
             + max(projected_cache_growth, seg_cache_growth)
             + pilot_import
         )
