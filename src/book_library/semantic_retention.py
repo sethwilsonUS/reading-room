@@ -597,18 +597,21 @@ def _plan(lib) -> dict[str, Any]:
         else:
             shard_paths.extend(p for p in _shard_targets_for_op(root, identity, op) if p.exists() and _plain(p))
     paths = generation_paths + snapshot_paths + shard_paths
-    reclaim_seen: set[tuple[int, int]] = set()
-    size = 0
+    reclaim_links: dict[tuple[int, int], tuple[int, int, int]] = {}
+    seen_reclaim_paths: set[Path] = set()
     for path in paths:
         children = list(path.iterdir()) if path.is_dir() else [path]
         for child in children:
-            if not _plain(child):
+            if child in seen_reclaim_paths or not _plain(child):
                 continue
+            seen_reclaim_paths.add(child)
             st = child.lstat()
             ident = (st.st_dev, st.st_ino)
-            if ident not in reclaim_seen and ident not in seen_inodes:
-                reclaim_seen.add(ident)
-                size += st.st_blocks * 512
+            if ident in seen_inodes:
+                continue
+            prev_count, nlink, alloc = reclaim_links.get(ident, (0, st.st_nlink, st.st_blocks * 512))
+            reclaim_links[ident] = (prev_count + 1, nlink, alloc)
+    size = sum(alloc for removed_count, nlink, alloc in reclaim_links.values() if removed_count >= nlink)
 
     return {
         'current_generation': active,

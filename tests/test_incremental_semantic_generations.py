@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 import sqlite3
 import sys
 from pathlib import Path
@@ -912,10 +914,63 @@ def test_many_books_bounded_open_fds_during_sharded_search(tmp_path, monkeypatch
 
     gen = sem.build_index(lib)
     assert gen['coverage_books'] == 20
-    # Query returns hits from all 20 books (> MAX_OPEN_WINDOW_SHARDS = 16) cleanly.
+    # Track simultaneous open shard window-map SQLite connections during search.
+    shards_dir = str((sem._root(lib) / 'shards').resolve())
+    real_open_sqlite = sem.open_sqlite
+    open_now = 0
+    peak_open = 0
+    total_shard_opens = 0
+
+    class _TrackedConn:
+        def __init__(self, inner):
+            self._inner = inner
+            self._closed = False
+
+        def _mark_closed(self):
+            nonlocal open_now
+            if not self._closed:
+                self._closed = True
+                open_now -= 1
+
+        def close(self):
+            try:
+                return self._inner.close()
+            finally:
+                self._mark_closed()
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            try:
+                return self._inner.__exit__(exc_type, exc, tb)
+            finally:
+                self._mark_closed()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def tracked_open(database, **kwargs):
+        nonlocal open_now, peak_open, total_shard_opens
+        conn = real_open_sqlite(database, **kwargs)
+        db_str = str(database)
+        if shards_dir in db_str and '.sqlite3' in db_str:
+            open_now += 1
+            total_shard_opens += 1
+            peak_open = max(peak_open, open_now)
+            return _TrackedConn(conn)
+        return conn
+
+    monkeypatch.setattr(sem, 'open_sqlite', tracked_open)
+    # Query returns hits from all 20 books (> MAX_OPEN_WINDOW_SHARDS = 16) cleanly
+    # while bounding simultaneously open window-map connections.
     hits = sem.search(lib, 'celestial observatory meridian notes', limit=20)
     assert len(hits) == 20
     assert len({h['work_id'] for h in hits}) == 20
+    assert total_shard_opens >= 20
+    assert 0 < peak_open <= sem.MAX_OPEN_WINDOW_SHARDS
+    assert open_now == 0
 
 
 def test_corrupt_sqlite_shard_refuses_query_before_charging_and_heals_from_cache(tmp_path, monkeypatch):
@@ -1063,7 +1118,17 @@ def test_local_engine_incremental_update_reuses_shards_and_skips_tokenization(tm
     gen1 = sem.build_index(lib)
     assert gen1['rebuilt_works'] == 5 and gen1['embedded_windows'] == 10
     snap1 = _semantic_shard_snapshot(lib)
+    reused_titles = [b['title'] for b in lib.books()]
+    assert len(reused_titles) == 5
     calls.clear()
+    seg_inputs: list[tuple[str, str, str]] = []
+    real_segments = sem._segments
+
+    def spy_segments(cache, tok, title, heading, text):
+        seg_inputs.append((title, heading, text))
+        return real_segments(cache, tok, title, heading, text)
+
+    monkeypatch.setattr(sem, '_segments', spy_segments)
     tok_before = tokenizer.calls
 
     _add_catalog_book(
@@ -1079,6 +1144,9 @@ def test_local_engine_incremental_update_reuses_shards_and_skips_tokenization(tm
     assert len(calls) == 1 and len(calls[0][1]) == 1
     assert 'Acoustics Manual' in calls[0][1][0]
     assert tokenizer.calls > tok_before  # Only the new book needed tokenization
+    segmented_titles = {title for title, _h, _t in seg_inputs}
+    assert segmented_titles == {'Acoustics Manual'}
+    assert not (segmented_titles & set(reused_titles))
     snap2 = _semantic_shard_snapshot(lib)
     for wid, before in snap1.items():
         assert snap2[wid] == before
@@ -1147,15 +1215,18 @@ def test_truncated_sqlite_header_incomplete_reuse_entry_force_cache_growth_and_d
     gen1 = sem.build_index(lib)
     sem_root = sem._root(lib)
 
-    # 1. Truncated SQLite shard keeping its 16-byte header fails BEFORE spending a paid query call.
+    # 1. Same-length damaged SQLite shard keeping its 16-byte header reaches SQLite validation
+    # and fails BEFORE spending a paid query call.
     wid = next(iter(gen1['works']))
     win_path = sem_root / gen1['works'][wid]['windows_file']
     saved_win = win_path.read_bytes()
     calls.clear()
-    win_path.write_bytes(b'SQLite format 3\x00' + b'\x00' * 16)
+    same_len_damaged = b'SQLite format 3\x00' + b'\x00' * (len(saved_win) - 16)
+    assert len(same_len_damaged) == len(saved_win)
+    win_path.write_bytes(same_len_damaged)
     try:
         with pytest.raises(ValueError, match='does not match'):
-            sem.search(lib, 'uncached query hitting truncated sqlite shard')
+            sem.search(lib, 'uncached query hitting same-length damaged sqlite shard')
         assert calls == []
     finally:
         win_path.write_bytes(saved_win)
@@ -1437,3 +1508,245 @@ def test_build_index_refuses_symlinked_current_pointer_and_long_single_paragraph
     finally:
         pointer.unlink()
         pointer.write_bytes(saved)
+
+
+def test_same_length_damaged_shard_heals_on_build_index_without_repeating_paid_calls(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    lib, _ = _seed_five_books(root)
+    calls = _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    gen1 = sem.build_index(lib)
+    snap1 = _semantic_shard_snapshot(lib)
+    sem_root = sem._root(lib)
+    damaged_wid = next(iter(gen1['works']))
+    win_path = sem_root / gen1['works'][damaged_wid]['windows_file']
+    orig_win_st = win_path.lstat()
+
+    # Corrupt SQLite shard in-place keeping the EXACT byte size AND preserving mtime_ns.
+    same_len_corrupt = b'SQLite format 3\x00' + b'\x00' * (orig_win_st.st_size - 16)
+    assert len(same_len_corrupt) == orig_win_st.st_size
+    win_path.write_bytes(same_len_corrupt)
+    os.utime(win_path, ns=(orig_win_st.st_atime_ns, orig_win_st.st_mtime_ns))
+
+    calls.clear()
+    healed = sem.build_index(lib)
+    assert healed['changed'] is True
+    assert healed['rebuilt_works'] == 1
+    assert healed['reused_works'] == 4
+    assert healed['embedded_windows'] == 0
+    assert calls == []
+    snap2 = _semantic_shard_snapshot(lib)
+    for wid, before in snap1.items():
+        if wid != damaged_wid:
+            assert snap2[wid] == before
+        else:
+            assert snap2[wid][0] != before[0]
+
+    # Also test same-length USearch header corruption with preserved mtime_ns.
+    idx_path = sem_root / healed['works'][damaged_wid]['index_file']
+    orig_idx_st = idx_path.lstat()
+    idx_path.write_bytes(b'\x00' * orig_idx_st.st_size)
+    os.utime(idx_path, ns=(orig_idx_st.st_atime_ns, orig_idx_st.st_mtime_ns))
+
+    healed2 = sem.build_index(lib)
+    assert healed2['changed'] is True
+    assert healed2['rebuilt_works'] == 1
+    assert healed2['reused_works'] == 4
+    assert healed2['embedded_windows'] == 0
+    assert calls == []
+    assert sem.search(lib, 'borosilicate amber furnace', limit=5)
+
+
+def test_peak_disk_bytes_includes_publication_manifest_and_current_pointer(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    lib, paths = _seed_five_books(root)
+    _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    gen1 = sem.build_index(lib)
+    assert gen1['peak_disk_bytes'] >= gen1['written_bytes']
+
+    # Remove 1 book -> 0 shards rebuilt (max_transient_bytes == 0); publication still writes
+    # both generation.json and current.json, so peak_disk_bytes >= 2 * manifest_bytes.
+    next(iter(paths.values())).unlink()
+    lib.sync(semantic=False)
+    gen2 = sem.build_index(lib)
+    assert gen2['rebuilt_works'] == 0
+    manifest_bytes = (sem._root(lib) / gen2['manifest_file']).stat().st_size
+    assert gen2['written_bytes'] == manifest_bytes
+    assert gen2['peak_disk_bytes'] >= manifest_bytes * 2
+
+
+def test_search_rejects_incomplete_windows_ordinal_map_before_charging(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    lib, paths = _seed_five_books(root)
+    calls = _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    gen1 = sem.build_index(lib)
+    sem_root = sem._root(lib)
+    wid = next(w for w, e in gen1['works'].items() if e['windows'] >= 2)
+    win_path = sem_root / gen1['works'][wid]['windows_file']
+    saved = win_path.read_bytes()
+
+    # Delete ordinal 1 while keeping ordinal 0 intact -> must fail BEFORE charging for query!
+    with open_sqlite(win_path) as sdb:
+        sdb.execute('DELETE FROM windows WHERE ordinal = 1')
+        sdb.commit()
+    # Keep manifest windows_bytes aligned to ensure ordinal-map validation catches it (not size check).
+    cur = json.loads((sem_root / 'current.json').read_text())
+    cur['works'][wid]['windows_bytes'] = win_path.stat().st_size
+    atomic_json(sem_root / 'current.json', cur)
+    calls.clear()
+    try:
+        with pytest.raises(ValueError, match='does not match'):
+            sem.search(lib, 'uncached query hitting missing ordinal 1')
+        assert calls == []
+    finally:
+        win_path.write_bytes(saved)
+        atomic_json(sem_root / 'current.json', gen1)
+
+    # Empty generation (0 books) still returns [] with zero paid calls.
+    for p in paths.values():
+        p.unlink()
+    lib.sync(semantic=False)
+    empty_gen = sem.build_index(lib)
+    assert empty_gen['windows'] == 0
+    calls.clear()
+    assert sem.search(lib, 'uncached query on empty generation') == []
+    assert calls == []
+
+
+def test_symlinked_semantic_root_and_writer_lock_rejected_before_locking(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    lib, _ = _seed_five_books(root)
+    _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+
+    gen1 = sem.build_index(lib)
+    lib.annotate(lib.books()[0]['id'], {'field': 'notes', 'value': 'v2', 'evidence': 'test', 'origin': 'user', 'status': 'confirmed'})
+    lib.sync(semantic=False)
+    sem.build_index(lib)
+    sem_root = sem._root(lib)
+
+    # 1. Symlinked writer.lock inside semantic/ is refused without touching external target.
+    outside_lock = tmp_path / 'outside-lock.txt'
+    outside_lock.write_text('untouched-lock')
+    lock_path = sem_root / 'writer.lock'
+    lock_path.unlink(missing_ok=True)
+    lock_path.symlink_to(outside_lock)
+    try:
+        with pytest.raises(ValueError, match='ordinary file'):
+            sem.rollback_semantic_generation(lib)
+        assert outside_lock.read_text() == 'untouched-lock'
+    finally:
+        lock_path.unlink()
+
+    # 2. Symlinked semantic/ directory is refused BEFORE writer(root) creates any lock outside!
+    outside_dir = tmp_path / 'outside-semantic-dir'
+    outside_dir.mkdir()
+    backup_dir = tmp_path / 'backup-semantic-dir'
+    shutil.move(str(sem_root), str(backup_dir))
+    sem_root.symlink_to(outside_dir)
+    try:
+        with pytest.raises(ValueError, match='ordinary directory'):
+            sem.rollback_semantic_generation(lib)
+        assert not (outside_dir / 'writer.lock').exists()
+        assert list(outside_dir.iterdir()) == []
+    finally:
+        sem_root.unlink()
+        shutil.move(str(backup_dir), str(sem_root))
+    assert sem._current(lib)['generation'] != gen1['generation']
+
+
+def test_rollback_rejects_engine_mismatch_automatically_and_explicitly(tmp_path, monkeypatch):
+    from test_semantic_library import REV, Tokenizer, approve
+
+    root = tmp_path / 'books'
+    lib, _ = _seed_five_books(root)
+    tokenizer = Tokenizer()
+    monkeypatch.setattr(provider, 'local_model', lambda: SimpleNamespace(tokenizer=tokenizer))
+    monkeypatch.setattr(provider, 'local_revision', lambda: REV)
+    monkeypatch.setattr(provider, 'embed_local', lambda texts, kind='passage': np.vstack([_dense_vector(t, 384) for t in texts]))
+    approve(lib, 'local')
+
+    local_gen = sem.build_index(lib)
+    assert local_gen['engine'] == 'local'
+
+    # Switch approved engine to openai and publish an openai generation (whose previous_generation is local_gen).
+    _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+    openai_gen = sem.build_index(lib)
+    assert openai_gen['engine'] == 'openai'
+    assert openai_gen['previous_generation'] == local_gen['generation']
+
+    cfg_before = read_json(lib.state / 'config.json')
+    # Automatic rollback must NOT silently fall back to the wrong-engine local generation.
+    with pytest.raises(ValueError, match='No retained rollback semantic generation'):
+        sem.rollback_semantic_generation(lib)
+    # Explicit rollback to wrong-engine target is rejected without mutating config.json or current.json.
+    with pytest.raises(ValueError, match='does not match approved engine'):
+        sem.rollback_semantic_generation(lib, target_generation=local_gen['generation'])
+    assert sem._current(lib)['generation'] == openai_gen['generation']
+    assert read_json(lib.state / 'config.json')['semantic']['engine'] == cfg_before['semantic']['engine'] == 'openai'
+
+
+def test_reclaimable_bytes_counts_hardlinked_inodes_only_when_all_links_removed(tmp_path, monkeypatch):
+    from book_library.semantic_retention import _plan, begin_operation
+
+    root = tmp_path / 'books'
+    lib, _ = _seed_five_books(root)
+    _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+    sem.build_index(lib)
+    sem_root = sem._root(lib)
+    shards_dir = sem_root / 'shards'
+
+    # Case 1: obsolete journaled shard file with an external hardlink (st_nlink == 2, only 1 link removed).
+    sid_ext = 'semshard_11111111111111111111'
+    orphan_ext = shards_dir / f'{sid_ext}.pending.usearch'
+    orphan_ext.write_bytes(b'x' * 65536)
+    external_link = tmp_path / 'external-hardlink.usearch'
+    os.link(orphan_ext, external_link)
+    begin_operation(sem_root, 'shard', sid_ext, action='build')
+
+    plan_ext = _plan(lib)
+    assert plan_ext['reclaimable_bytes'] == 0
+
+    # Case 2: two obsolete journaled files sharing one inode (st_nlink == 2, BOTH links removed -> counted once!).
+    external_link.unlink()
+    sid_pair = 'semshard_22222222222222222222'
+    orphan_pair = shards_dir / f'{sid_pair}.pending.usearch'
+    os.link(orphan_ext, orphan_pair)
+    begin_operation(sem_root, 'shard', sid_pair, action='build')
+    expected_alloc = orphan_ext.lstat().st_blocks * 512
+    assert expected_alloc > 0
+    assert orphan_ext.lstat().st_nlink == 2
+
+    plan_pair = _plan(lib)
+    assert plan_pair['reclaimable_bytes'] == expected_alloc
+
+
+def test_storage_reports_deferred_disk_estimate_without_losing_compaction_result(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    lib, _ = _seed_five_books(root)
+    _install_fake_openai(monkeypatch, lib.state)
+    _enable_openai(lib)
+    sem.build_index(lib)
+    sem.build_index(lib, force=True)
+
+    def broken_estimate(_lib, **_kwargs):
+        raise OSError('Simulated disk estimate failure')
+
+    monkeypatch.setattr(sem, 'estimate_update_disk', broken_estimate)
+
+    report = storage(lib)
+    assert 'disk_estimate_deferred' in report['semantic']
+    assert 'OSError' in report['semantic']['disk_estimate_deferred']
+    assert 'estimated_peak_disk_bytes' not in report['semantic']
+
+    compacted = storage(lib, compact=True)
+    assert compacted['semantic']['applied'] is True
+    assert 'disk_estimate_deferred' in compacted['semantic']
+    assert 'OSError' in compacted['semantic']['disk_estimate_deferred']

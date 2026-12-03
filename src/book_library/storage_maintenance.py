@@ -84,8 +84,8 @@ def _semantic_plan(lib, *, apply=False):
         disk_est = estimate_update_disk(lib)
         result['estimated_peak_disk_bytes'] = disk_est['estimated_peak_disk_bytes']
         result['disk_estimate'] = disk_est
-    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
-        pass
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+        result['disk_estimate_deferred'] = f'Semantic peak disk estimate unavailable ({type(exc).__name__}).'
     return result
 
 

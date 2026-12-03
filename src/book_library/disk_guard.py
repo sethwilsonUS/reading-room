@@ -348,21 +348,29 @@ def _current_semantic_artifact_bytes(lib) -> tuple[int, int, int, dict, bool]:
     has_published = bool(current.get('generation') and index_bytes > 0)
     if index_bytes == 0 and _plain_dir(sem_root / 'generations'):
         try:
-            for folder in (sem_root / 'generations').iterdir():
+            best_engine = None
+            best_key = (0, '')
+            for folder in sorted((sem_root / 'generations').iterdir(), key=lambda p: p.name):
                 if _plain_dir(folder):
                     gen_meta = _safe_json_dict(folder / 'generation.json')
                     sharded_gen = _sharded_semantic_sizes(sem_root, gen_meta, expected_gen=folder.name)
-                    if sharded_gen is not None and sharded_gen[0] > index_bytes:
-                        index_bytes = sharded_gen[0]
-                        snapshot_bytes = max(snapshot_bytes, sharded_gen[1])
-                        if not current.get('engine') and gen_meta.get('engine'):
-                            current = {**current, 'engine': gen_meta['engine']}
+                    if sharded_gen is not None:
+                        sh_idx, sh_win = sharded_gen
+                        snapshot_bytes = max(snapshot_bytes, sh_win)
+                        if sh_idx > index_bytes:
+                            index_bytes = sh_idx
+                        if sh_idx > 0 and (sh_idx, folder.name) > best_key and gen_meta.get('engine'):
+                            best_key = (sh_idx, folder.name)
+                            best_engine = gen_meta['engine']
                         continue
                     size = _plain_file_size(folder / 'index.usearch')
                     if size > index_bytes:
                         index_bytes = size
-                        if not current.get('engine') and gen_meta.get('engine'):
-                            current = {**current, 'engine': gen_meta['engine']}
+                    if size > 0 and (size, folder.name) > best_key and gen_meta.get('engine'):
+                        best_key = (size, folder.name)
+                        best_engine = gen_meta['engine']
+            if not current.get('engine') and best_engine:
+                current = {**current, 'engine': best_engine}
         except OSError:
             pass
     if snapshot_bytes == 0 and _plain_dir(sem_root / 'snapshots'):
@@ -1384,7 +1392,9 @@ def _estimate_artifacts_with_context(
     if has_published_semantic and engine_matches:
         base_snapshot = current_snapshot_bytes if current_snapshot_bytes > 0 else math.ceil(current_index_bytes * 0.3)
         published_cache = _published_semantic_cache_bytes(lib.state / 'semantic', sem_current) or current_index_bytes
-        manifest_bytes = (2048 + 768 * len(target_works)) if is_sharded_sem else 0
+        single_manifest_bytes = 2048 + 768 * len(target_works) + 256 * len(target_fids)
+        # Publication writes generation.json and replaces current.json alongside it.
+        manifest_bytes = (single_manifest_bytes * 2) if is_sharded_sem else 0
 
         if published_bindings is not None:
             covered_fids = {
@@ -1458,10 +1468,70 @@ def _estimate_artifacts_with_context(
                     pending_cache = max(pending_cache, math.ceil(published_cache * pending_ratio))
 
             if incremental_sharded:
-                # Sharded semantic generations reuse unchanged per-work shards in place
-                # without rewriting their .usearch or .sqlite3 files.
-                projected_index_bytes = uncovered_index + pending_index
-                projected_snapshot_bytes = uncovered_snapshot + pending_snapshot
+                # Determine shard reuse per work: a work reuses its existing shard in place
+                # only when its entire authorized file set and embedding inputs are unchanged.
+                sem_works = sem_current.get('works', {}) if isinstance(sem_current.get('works'), dict) else {}
+                stale_works = {
+                    catalog_files[fid].get('work_id')
+                    for fid in stale_fids
+                    if isinstance(catalog_files.get(fid), dict) and catalog_files[fid].get('work_id')
+                }
+                target_fids_by_work: dict[str, set[str]] = {}
+                for fid in target_fids:
+                    wid = ready_files[fid].get('work_id')
+                    if isinstance(wid, str) and wid:
+                        target_fids_by_work.setdefault(wid, set()).add(fid)
+                reusable_works: set[str] = set()
+                for wid, w_fids in target_fids_by_work.items():
+                    if wid in changed_embedding_works or wid in stale_works:
+                        continue
+                    w_entry = sem_works.get(wid)
+                    if not isinstance(w_entry, dict):
+                        continue
+                    pub_w_auth = w_entry.get('authorized_work_files')
+                    if not isinstance(pub_w_auth, dict):
+                        pub_w_auth = {
+                            fid: published_bindings[fid]
+                            for fid in published_bindings
+                            if isinstance(catalog_files.get(fid), dict) and catalog_files[fid].get('work_id') == wid
+                        }
+                    target_w_auth = {fid: {'sha256': ready_files[fid].get('sha256')} for fid in w_fids}
+                    if target_w_auth == pub_w_auth:
+                        reusable_works.add(wid)
+
+                rebuilt_covered_fids = {
+                    fid
+                    for fid in covered_fids
+                    if ready_files[fid].get('work_id') not in reusable_works
+                }
+                if rebuilt_covered_fids:
+                    rebuilt_covered_works = {
+                        ready_files[fid].get('work_id')
+                        for fid in rebuilt_covered_fids
+                        if ready_files[fid].get('work_id')
+                    }
+                    rebuilt_cov_weight = sum(pub_w[fid] for fid in rebuilt_covered_fids if fid in pub_w)
+                    rebuilt_cov_frac = (rebuilt_cov_weight / total_pub_weight) if total_pub_weight > 0 else 0.0
+                    rebuilt_covered_index = math.ceil(current_index_bytes * rebuilt_cov_frac)
+                    rebuilt_covered_snapshot = math.ceil(base_snapshot * rebuilt_cov_frac)
+                    # Also floor by known published shard sizes for non-reusable works whose files remain covered.
+                    exact_shard_idx = sum(
+                        int(sem_works[wid].get('index_bytes', 0))
+                        for wid in rebuilt_covered_works
+                        if isinstance(sem_works.get(wid), dict)
+                    )
+                    exact_shard_win = sum(
+                        int(sem_works[wid].get('windows_bytes', 0))
+                        for wid in rebuilt_covered_works
+                        if isinstance(sem_works.get(wid), dict)
+                    )
+                    rebuilt_covered_index = max(rebuilt_covered_index, exact_shard_idx)
+                    rebuilt_covered_snapshot = max(rebuilt_covered_snapshot, exact_shard_win)
+                else:
+                    rebuilt_covered_index = rebuilt_covered_snapshot = 0
+
+                projected_index_bytes = rebuilt_covered_index + uncovered_index + pending_index
+                projected_snapshot_bytes = rebuilt_covered_snapshot + uncovered_snapshot + pending_snapshot
             else:
                 projected_index_bytes = reused_index + uncovered_index + pending_index
                 projected_snapshot_bytes = reused_snapshot + uncovered_snapshot + pending_snapshot

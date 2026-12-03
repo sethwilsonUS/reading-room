@@ -132,12 +132,14 @@ def test_successful_rebuilds_bound_history_without_reembedding(library):
     assert len(calls) == 1
     root = lib.state / 'semantic'
     assert sorted(p.name for p in (root / 'generations').iterdir()) == sorted(row['generation'] for row in built[-2:])
-    expected_shards = {
-        entry['shard_id']
+    expected_shard_files = {
+        Path(entry[key]).name
         for row in built[-2:]
         for entry in row['works'].values()
+        for key in ('index_file', 'windows_file')
     }
-    assert sorted({p.name.split('.')[0] for p in (root / 'shards').iterdir()}) == sorted(expected_shards)
+    actual_shard_files = {p.name for p in (root / 'shards').iterdir()}
+    assert actual_shard_files == expected_shard_files
     assert not (root / 'snapshots').exists() or not list((root / 'snapshots').glob('*.json'))
     assert built[-1]['previous_generation'] == built[-2]['generation']
     assert built[-1]['retention']['applied']
@@ -181,8 +183,14 @@ def test_failed_publication_keeps_prior_generations_snapshots_and_cached_vectors
         for entry in info['works'].values():
             assert (root / entry['index_file']).is_file()
             assert (root / entry['windows_file']).is_file()
-    expected_shards = {entry['shard_id'] for info in built for entry in info['works'].values()}
-    assert {p.name.split('.')[0] for p in (root / 'shards').iterdir()} == expected_shards
+    expected_shard_files = {
+        Path(entry[key]).name
+        for info in built
+        for entry in info['works'].values()
+        for key in ('index_file', 'windows_file')
+    }
+    actual_shard_files = {p.name for p in (root / 'shards').iterdir()}
+    assert actual_shard_files == expected_shard_files
     assert all(path.exists() for path in cached_files)
     assert sem._current(lib)['generation'] == built[-1]['generation']
     assert len(list((root / 'generations').iterdir())) == 2
@@ -397,7 +405,7 @@ def test_failed_snapshot_metadata_publication_cleans_owned_database(library, mon
     assert sem.build_index(lib)['coverage_books'] == 2
 
 
-def test_failed_tokenizer_closes_and_cleans_owned_pending_snapshot(library, monkeypatch):
+def test_failed_tokenizer_cleans_owned_outputs(library, monkeypatch):
     lib, _, calls, _ = library
     approve(lib)
     root = lib.state / 'semantic'

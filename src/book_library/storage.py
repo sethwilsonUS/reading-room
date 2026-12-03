@@ -1,6 +1,6 @@
 """Durable curation and atomic, single-writer index generations."""
 from __future__ import annotations
-import contextlib, datetime as dt, fcntl, hashlib, json, os, sqlite3, tempfile, uuid
+import contextlib, datetime as dt, errno, fcntl, hashlib, json, os, sqlite3, stat, tempfile, uuid
 from pathlib import Path
 
 
@@ -41,8 +41,27 @@ def atomic_json(path, data):
 
 @contextlib.contextmanager
 def writer(state):
+    state = Path(state)
+    if state.is_symlink():
+        raise ValueError(f'State directory must not be a symlink: {state}')
     state.mkdir(parents=True, exist_ok=True)
-    with (state/'writer.lock').open('a+') as lock:
+    lock_path = state / 'writer.lock'
+    if lock_path.is_symlink():
+        raise ValueError(f'Writer lock must be an ordinary file: {lock_path}')
+    flags = os.O_CREAT | os.O_RDWR | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise ValueError(f'Writer lock must be an ordinary file: {lock_path}') from None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f'Writer lock must be an ordinary file: {lock_path}')
+    except Exception:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, 'a+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try: yield
         finally: fcntl.flock(lock, fcntl.LOCK_UN)

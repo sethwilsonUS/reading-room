@@ -1704,3 +1704,148 @@ def test_sharded_semantic_disk_guard_rejects_symlinked_shard_and_corrupt_size(tm
     idx_b, _win_b, _cache_b, _cur, has_pub = disk_guard._current_semantic_artifact_bytes(lib)
     assert has_pub is False
     assert idx_b == 0
+
+
+def test_sharded_fallback_sizing_order_independent(tmp_path):
+    root = tmp_path / 'books'
+    root.mkdir()
+    lib = Library(root, free_space=lambda _p: 50_000_000_000)
+    sem_root = lib.state / 'semantic'
+    shards_dir = sem_root / 'shards'
+    shards_dir.mkdir(parents=True)
+
+    # Gen A: larger index (80 KB), smaller window map (12 KB).
+    # Gen B: smaller index (20 KB), larger window map (60 KB).
+    def write_gen(gen_id: str, shard_id: str, idx_size: int, win_size: int):
+        idx_file = shards_dir / f'{shard_id}.usearch'
+        win_file = shards_dir / f'{shard_id}.sqlite3'
+        idx_file.write_bytes(b'i' * idx_size)
+        win_file.write_bytes(b'w' * win_size)
+        gdir = sem_root / 'generations' / gen_id
+        gdir.mkdir(parents=True)
+        meta = {
+            'format': 'sharded_v1',
+            'schema_version': 2,
+            'generation': gen_id,
+            'snapshot_id': '0' * 64,
+            'built_at': '2026-01-01T00:00:00+00:00',
+            'engine': 'openai',
+            'windows': 1,
+            'work_order': ['work_a'],
+            'works': {
+                'work_a': {
+                    'shard_id': shard_id,
+                    'index_file': f'shards/{shard_id}.usearch',
+                    'windows_file': f'shards/{shard_id}.sqlite3',
+                    'windows': 1,
+                    'index_bytes': idx_size,
+                    'windows_bytes': win_size,
+                    'work_signature': 'a' * 64,
+                },
+            },
+        }
+        (gdir / 'generation.json').write_text(json.dumps(meta))
+
+    # Order 1: larger-index gen sorts BEFORE larger-windows gen.
+    write_gen('sem_00000000000000000001', 'semshard_00000000000000000001', 80_000, 12_000)
+    write_gen('sem_ffffffffffffffffffff', 'semshard_00000000000000000002', 20_000, 60_000)
+    idx_1, win_1, _, _, has_pub_1 = disk_guard._current_semantic_artifact_bytes(lib)
+    assert has_pub_1 is False
+    assert (idx_1, win_1) == (80_000, 60_000)
+
+    # Order 2: swap names so larger-windows gen sorts BEFORE larger-index gen.
+    shutil.rmtree(sem_root / 'generations')
+    write_gen('sem_00000000000000000001', 'semshard_00000000000000000002', 20_000, 60_000)
+    write_gen('sem_ffffffffffffffffffff', 'semshard_00000000000000000001', 80_000, 12_000)
+    idx_2, win_2, _, _, has_pub_2 = disk_guard._current_semantic_artifact_bytes(lib)
+    assert has_pub_2 is False
+    assert (idx_2, win_2) == (80_000, 60_000)
+
+
+def test_sharded_manifest_budget_scales_with_authorized_files_and_counts_both_copies(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    p1 = make_book(root / 'Multi' / 'Part1.docx', chapters=1, repeats=1)
+    lib = Library(root, free_space=lambda _p: 50_000_000_000)
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    fake_openai(monkeypatch, lib.state)
+
+    sem.build_index(lib)
+    one_file_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+    assert one_file_peak == (2048 + 768 * 1 + 256 * 1) * 2
+
+    # Add a second file into the SAME work so work count stays 1 while authorized file count rises to 2.
+    work_id = lib.books()[0]['id']
+    p2 = make_book(root / 'Multi' / 'Part2.docx', chapters=1, repeats=1)
+    lib.sync(semantic=False)
+    cat_path = lib.state / 'catalog.json'
+    cat = json.loads(cat_path.read_text())
+    f2 = next(fid for fid, rec in cat['files'].items() if rec['path'].endswith('Part2.docx'))
+    old_w = cat['files'][f2]['work_id']
+    if old_w != work_id:
+        cat['files'][f2]['work_id'] = work_id
+        cat['works'].pop(old_w, None)
+        cat_path.write_text(json.dumps(cat, indent=2))
+        lib.sync(rebuild=True, semantic=False)
+    sem.build_index(lib)
+    assert len(lib.books()) == 1
+    two_file_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+    assert two_file_peak == (2048 + 768 * 1 + 256 * 2) * 2
+    assert two_file_peak > one_file_peak
+    assert p1.exists() and p2.exists()
+
+
+def test_sharded_multi_file_work_rebuilds_all_work_files_while_excluding_unchanged_works(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    make_distinct_book(root / 'Multi' / 'Part1.docx', chapters=12, words_per_para=30, seed='cedar')
+    make_distinct_book(root / 'Steady' / 'Steady.docx', chapters=16, words_per_para=35, seed='granite')
+    space = [50_000_000_000]
+    lib = Library(root, free_space=lambda _p: space[0])
+    lib.sync(semantic=False)
+    enable_openai_semantic(lib)
+    fake_openai(monkeypatch, lib.state)
+
+    initial = sem.build_index(lib)
+    books_by_title = {b['title']: b['id'] for b in lib.books()}
+    multi_wid = next(wid for title, wid in books_by_title.items() if 'Part1' in title or 'Multi' in title)
+    steady_wid = next(wid for wid in books_by_title.values() if wid != multi_wid)
+    multi_initial_bytes = initial['works'][multi_wid]['index_bytes'] + initial['works'][multi_wid]['windows_bytes']
+
+    # Add a small Part2 into the SAME Multi work while leaving large Steady completely untouched.
+    make_distinct_book(root / 'Multi' / 'Part2.docx', chapters=1, words_per_para=15, seed='clover')
+    lib.sync(semantic=False)
+    cat_path = lib.state / 'catalog.json'
+    cat = json.loads(cat_path.read_text())
+    f2 = next(fid for fid, rec in cat['files'].items() if rec['path'].endswith('Part2.docx'))
+    old_w = cat['files'][f2]['work_id']
+    if old_w != multi_wid:
+        cat['files'][f2]['work_id'] = multi_wid
+        cat['works'].pop(old_w, None)
+        cat_path.write_text(json.dumps(cat, indent=2))
+        lib.sync(rebuild=True, semantic=False)
+
+    inc_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+    force_peak = disk_space_report(lib, force=True)['estimates']['semantic_peak_bytes']
+    # Incremental estimate MUST cover Part1's covered shard bytes (because Multi's shard is rebuilt in full)
+    # while STILL excluding separate unchanged Steady's shard bytes.
+    assert inc_peak >= multi_initial_bytes
+    assert inc_peak < force_peak
+
+    # Build succeeds on tight disk and reuses Steady while rebuilding Multi.
+    space[0] = DEFAULT_SAFETY_MARGIN_BYTES + inc_peak + 10_000
+    assert space[0] - DEFAULT_SAFETY_MARGIN_BYTES < force_peak
+    updated = sem.build_index(lib)
+    assert updated['reused_works'] == 1
+    assert updated['rebuilt_works'] == 1
+    assert updated['works'][steady_wid]['shard_id'] == initial['works'][steady_wid]['shard_id']
+    assert updated['peak_disk_bytes'] <= inc_peak
+
+    # Removing Part2 from Multi still requires rebuilding Multi's shard (Part1 only),
+    # so incremental estimate budgets Multi's covered file while keeping Steady excluded.
+    space[0] = 50_000_000_000
+    (root / 'Multi' / 'Part2.docx').unlink()
+    lib.sync(semantic=False)
+    shrink_peak = disk_space_report(lib)['estimates']['semantic_peak_bytes']
+    shrink_force_peak = disk_space_report(lib, force=True)['estimates']['semantic_peak_bytes']
+    assert shrink_peak >= multi_initial_bytes
+    assert shrink_peak < shrink_force_peak

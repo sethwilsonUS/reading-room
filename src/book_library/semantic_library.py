@@ -168,8 +168,100 @@ def _current(lib) -> dict[str, Any]:
         return {}
 
 
+def _expected_dimensions(info: dict[str, Any]) -> int | None:
+    config = info.get('config', {}) if isinstance(info.get('config'), dict) else {}
+    dims = config.get('dimensions') if isinstance(config.get('dimensions'), int) else info.get('dimensions')
+    if type(dims) is int and dims > 0:
+        return dims
+    engine = info.get('engine')
+    if engine == 'local':
+        return provider.LOCAL_DIMENSIONS
+    if engine == 'openai':
+        return provider.OPENAI_DIMENSIONS
+    return None
+
+
+def _validate_semantic_root_path(lib, *, must_exist: bool = False) -> Path:
+    """Validate library and semantic state directories before opening any lock file."""
+    state = lib.state
+    if state.is_symlink() or (state.exists() and not _plain(state, directory=True)):
+        raise ValueError('Semantic state requires an ordinary directory.')
+    if must_exist and not _plain(state, directory=True):
+        raise ValueError('Semantic state directory is unavailable.')
+    root = _root(lib)
+    if root.is_symlink() or (root.exists() and not _plain(root, directory=True)):
+        raise ValueError('Semantic state requires an ordinary directory.')
+    if must_exist and not _plain(root, directory=True):
+        raise ValueError('Semantic state directory is unavailable.')
+    return root
+
+
+def _shard_entry_intact(
+    root: Path,
+    wid: str,
+    entry: dict[str, Any],
+    *,
+    expected_dims: int | None = None,
+) -> bool:
+    """Validate a semantic shard's files, size/mtime metadata, SQLite windows map, and USearch header."""
+    try:
+        idx_path = _safe_path(root, entry['index_file'])
+        win_path = _safe_path(root, entry['windows_file'])
+    except (ValueError, KeyError, TypeError):
+        return False
+    if not _plain(idx_path) or not _plain(win_path):
+        return False
+    try:
+        idx_st = idx_path.lstat()
+        win_st = win_path.lstat()
+    except OSError:
+        return False
+    if idx_st.st_size <= 0 or win_st.st_size <= 0:
+        return False
+    if 'index_bytes' in entry and idx_st.st_size != entry['index_bytes']:
+        return False
+    if 'windows_bytes' in entry and win_st.st_size != entry['windows_bytes']:
+        return False
+    if 'index_mtime_ns' in entry and idx_st.st_mtime_ns != entry['index_mtime_ns']:
+        return False
+    if 'windows_mtime_ns' in entry and win_st.st_mtime_ns != entry['windows_mtime_ns']:
+        return False
+    expected_count = entry.get('windows')
+    if type(expected_count) is not int or expected_count <= 0:
+        return False
+    try:
+        with win_path.open('rb') as stream:
+            if stream.read(16) != b'SQLite format 3\x00':
+                return False
+        with open_sqlite(win_path.as_uri() + '?mode=ro&immutable=1', uri=True) as sdb:
+            if sdb.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+                return False
+            meta = dict(sdb.execute('SELECT key, value FROM metadata').fetchall())
+            if (
+                meta.get('shard_id') != entry.get('shard_id')
+                or meta.get('work_id') != wid
+                or meta.get('windows') != str(expected_count)
+            ):
+                return False
+            row_count, min_ord, max_ord = sdb.execute(
+                'SELECT count(*), min(ordinal), max(ordinal) FROM windows'
+            ).fetchone()
+            if row_count != expected_count or min_ord != 0 or max_ord != expected_count - 1:
+                return False
+        from usearch.index import Index
+
+        idx_meta = Index.metadata(str(idx_path))
+        if idx_meta.get('count_present') != expected_count:
+            return False
+        if expected_dims is not None and idx_meta.get('dimensions') != expected_dims:
+            return False
+    except (ValueError, OSError, RuntimeError, sqlite3.Error, KeyError, TypeError):
+        return False
+    return True
+
+
 def _generation_ready(root: Path, info: Any) -> bool:
-    """Return True iff every artifact referenced by ``info`` (sharded or legacy) is an ordinary file."""
+    """Return True iff every artifact referenced by ``info`` (sharded or legacy) is intact."""
     if not isinstance(info, dict) or not info.get('generation'):
         return False
     if root.is_symlink() or not _plain(root, directory=True):
@@ -180,18 +272,9 @@ def _generation_ready(root: Path, info: Any) -> bool:
             manifest = _safe_path(root, f"generations/{validated['generation']}/generation.json")
             if not _plain(manifest):
                 return False
-            for entry in validated['works'].values():
-                idx_path = _safe_path(root, entry['index_file'])
-                win_path = _safe_path(root, entry['windows_file'])
-                if not _plain(idx_path) or not _plain(win_path):
-                    return False
-                idx_st = idx_path.lstat()
-                win_st = win_path.lstat()
-                if idx_st.st_size <= 0 or win_st.st_size <= 0:
-                    return False
-                if 'index_bytes' in entry and idx_st.st_size != entry['index_bytes']:
-                    return False
-                if 'windows_bytes' in entry and win_st.st_size != entry['windows_bytes']:
+            expected_dims = _expected_dimensions(validated)
+            for wid, entry in validated['works'].items():
+                if not _shard_entry_intact(root, wid, entry, expected_dims=expected_dims):
                     return False
             return True
         return all(_plain(_safe_path(root, info.get(key))) for key in ('index_file', 'windows_file'))
@@ -201,8 +284,11 @@ def _generation_ready(root: Path, info: Any) -> bool:
 
 def _can_reuse_semantic_shard(
     root: Path,
+    wid: str,
     prev_entry: Any,
     active_ops: dict[tuple[str, str], dict[str, Any]],
+    *,
+    expected_dims: int | None = None,
 ) -> bool:
     if not isinstance(prev_entry, dict):
         return False
@@ -226,25 +312,7 @@ def _can_reuse_semantic_shard(
         return False
     if not isinstance(prev_entry.get('files'), dict):
         return False
-    try:
-        idx_path = _safe_path(root, prev_entry['index_file'])
-        win_path = _safe_path(root, prev_entry['windows_file'])
-    except ValueError:
-        return False
-    if not _plain(idx_path) or not _plain(win_path):
-        return False
-    try:
-        idx_st = idx_path.lstat()
-        win_st = win_path.lstat()
-    except OSError:
-        return False
-    if idx_st.st_size != prev_entry['index_bytes'] or win_st.st_size != prev_entry['windows_bytes']:
-        return False
-    if 'index_mtime_ns' in prev_entry and idx_st.st_mtime_ns != prev_entry['index_mtime_ns']:
-        return False
-    if 'windows_mtime_ns' in prev_entry and win_st.st_mtime_ns != prev_entry['windows_mtime_ns']:
-        return False
-    return True
+    return _shard_entry_intact(root, wid, prev_entry, expected_dims=expected_dims)
 
 
 def _dir_logical_bytes(path: Path) -> int:
@@ -670,6 +738,7 @@ def _plan_sharded_snapshot(
                 continue
 
             prev_entry = prev_reusable_works.get(wid)
+            expected_dims = int(config['dimensions']) if isinstance(config.get('dimensions'), int) else None
             # Fast path A: exact shard identity and authorized work files are unchanged.
             if (
                 prev_entry is not None
@@ -677,7 +746,7 @@ def _plan_sharded_snapshot(
                 and prev_entry.get('exact_shard_id') == exact_entry.get('shard_id')
                 and prev_entry.get('exact_work_signature') == exact_entry.get('work_signature')
                 and prev_entry.get('authorized_work_files') == w_auth
-                and _can_reuse_semantic_shard(root, prev_entry, active_ops)
+                and _can_reuse_semantic_shard(root, wid, prev_entry, active_ops, expected_dims=expected_dims)
             ):
                 work_plans.append({'work_id': wid, 'action': 'reuse', 'entry': dict(prev_entry)})
                 continue
@@ -727,7 +796,7 @@ def _plan_sharded_snapshot(
             if (
                 prev_entry is not None
                 and prev_entry.get('work_signature') == work_sig
-                and _can_reuse_semantic_shard(root, prev_entry, active_ops)
+                and _can_reuse_semantic_shard(root, wid, prev_entry, active_ops, expected_dims=expected_dims)
             ):
                 reused_entry = {
                     **prev_entry,
@@ -1216,7 +1285,7 @@ def estimate_update_disk(
             and prev_entry.get('exact_shard_id') == wmeta.get('shard_id')
             and prev_entry.get('exact_work_signature') == wmeta.get('work_signature')
             and prev_entry.get('authorized_work_files') == w_auth
-            and _can_reuse_semantic_shard(root, prev_entry, active_ops)
+            and _can_reuse_semantic_shard(root, wid, prev_entry, active_ops, expected_dims=_expected_dimensions(current))
         ):
             reusable_works += 1
             shared_bytes += int(prev_entry.get('index_bytes', 0)) + int(prev_entry.get('windows_bytes', 0))
@@ -1275,9 +1344,12 @@ def estimate_update_disk(
 
     removed_works = len(set(prev_works) - target_work_ids) if sharded_current else 0
     total_target_works = reusable_works + rebuild_works
-    est_manifest_bytes = 2048 + 768 * total_target_works
+    total_target_files = sum(len(work_auth_files.get(wid, ())) for wid in target_work_ids)
+    est_manifest_bytes = 2048 + 768 * total_target_works + 256 * total_target_files
     estimated_written_bytes = est_new_shards_bytes + est_manifest_bytes
-    estimated_peak_disk_bytes = estimated_written_bytes + est_cache_growth_bytes + max_single_shard_db_bytes * 2
+    shard_build_peak = est_new_shards_bytes + est_cache_growth_bytes + max_single_shard_db_bytes * 2
+    publish_peak = est_new_shards_bytes + est_cache_growth_bytes + est_manifest_bytes * 2
+    estimated_peak_disk_bytes = max(shard_build_peak, publish_peak)
 
     return {
         'engine': selected_engine,
@@ -1303,7 +1375,7 @@ def estimate_index(lib, *, engine=None):
         raise ValueError('Create the local text index first with library sync --exact; estimation never grants paid permission.')
     from .disk_guard import InsufficientDiskSpace, check_build_space, reword_refusal
     check_build_space(lib, 'semantic_snapshot', engine=engine)
-    root = _root(lib)
+    root = _validate_semantic_root_path(lib)
     lock_created = not (root / 'writer.lock').exists()
     with writer(root):
         try:
@@ -1519,7 +1591,7 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
     if not lib._active().get('generation'):
         raise ValueError('Build the exact-text index before semantic indexing.')
     batch_size = min(256, max(1, int(batch_size or (256 if engine == 'openai' else 128))))
-    root = _root(lib)
+    root = _validate_semantic_root_path(lib)
     from .disk_guard import InsufficientDiskSpace, check_build_space, reword_refusal, semantic_build_needed
     scope_kind = 'intake' if allowed_file_ids is not None else 'whole_library'
     if semantic_build_needed(lib, force=force, allowed_file_ids=allowed_file_ids, source_bindings=source_bindings):
@@ -1801,7 +1873,10 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                 for _ in range(3):
                     manifest_bytes = len((json.dumps(info, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
                     new_written = written_shards_bytes + manifest_bytes
-                    new_peak = new_written + cache_growth_bytes + max_transient_bytes
+                    shard_build_peak = written_shards_bytes + cache_growth_bytes + max_transient_bytes
+                    # Publication writes generation.json and stages/replaces current.json alongside it.
+                    publish_peak = written_shards_bytes + cache_growth_bytes + manifest_bytes * 2
+                    new_peak = max(shard_build_peak, publish_peak)
                     if info['written_bytes'] == new_written and info['peak_disk_bytes'] == new_peak:
                         break
                     info['written_bytes'] = new_written
@@ -1929,12 +2004,15 @@ def _search_sharded(lib, root: Path, info: dict[str, Any], engine: str, config: 
             with win_path.open('rb') as stream:
                 if stream.read(16) != b'SQLite format 3\x00':
                     raise ValueError('Corrupt semantic windows shard.')
-            with open_sqlite(win_path.as_uri() + '?mode=ro', uri=True) as wdb:
-                row = wdb.execute(
-                    'SELECT passage_id,work_id,id,char_start,char_end FROM windows WHERE ordinal=0'
+            with open_sqlite(win_path.as_uri() + '?mode=ro&immutable=1', uri=True) as wdb:
+                if wdb.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+                    raise ValueError('Corrupt semantic windows shard.')
+                row_count, min_ord, max_ord = wdb.execute(
+                    'SELECT count(*), min(ordinal), max(ordinal) FROM windows'
                 ).fetchone()
-                if row is None:
-                    raise ValueError('Semantic windows shard is missing ordinal 0.')
+                expected_count = int(entry['windows'])
+                if row_count != expected_count or min_ord != 0 or max_ord != expected_count - 1:
+                    raise ValueError('Semantic windows shard mapping is incomplete.')
             meta = Index.metadata(str(idx_path))
         except (ValueError, OSError, RuntimeError, sqlite3.Error):
             raise ValueError('The semantic index does not match its published generation; rebuild it.') from None
@@ -1975,11 +2053,11 @@ def _search_sharded(lib, root: Path, info: dict[str, Any], engine: str, config: 
         for distance, wid, ordinal in heapq.merge(*per_shard_hits):
             wdb = open_dbs.get(wid)
             if wdb is None:
-                wdb = open_sqlite(win_paths[wid].as_uri() + '?mode=ro', uri=True)
-                open_dbs[wid] = wdb
-                if len(open_dbs) > MAX_OPEN_WINDOW_SHARDS:
+                while len(open_dbs) >= MAX_OPEN_WINDOW_SHARDS:
                     _, evicted = open_dbs.popitem(last=False)
                     evicted.close()
+                wdb = open_sqlite(win_paths[wid].as_uri() + '?mode=ro', uri=True)
+                open_dbs[wid] = wdb
             else:
                 open_dbs.move_to_end(wid)
             row = wdb.execute(
@@ -2108,7 +2186,14 @@ def _verify_rollback_target(
     root: Path,
     info: dict[str, Any],
     operations: dict[tuple[str, str], dict[str, Any]],
+    *,
+    expected_engine: str | None = None,
 ) -> None:
+    if expected_engine is not None and info.get('engine') != expected_engine:
+        raise ValueError(
+            f"Rollback semantic generation {info.get('generation')} uses engine {info.get('engine')!r}, "
+            f"which does not match approved engine {expected_engine!r}."
+        )
     blocked = _active_target_operation(root, info, operations)
     if blocked is not None:
         kind, ident = blocked
@@ -2186,11 +2271,12 @@ def _verify_rollback_target(
 
 def rollback_semantic_generation(lib, target_generation: str | None = None) -> dict[str, Any]:
     """Atomically switch ``semantic/current.json`` back to a retained semantic generation."""
-    root = _root(lib)
+    root = _validate_semantic_root_path(lib, must_exist=True)
     with writer(root):
         with writer(lib.state):
             if not _plain(root, directory=True):
                 raise ValueError('Semantic state directory is unavailable.')
+            approved_engine, _ = _approved(lib)
             gen_dir = root / 'generations'
             if not _plain(gen_dir, directory=True):
                 raise ValueError('Semantic generations directory is unavailable.')
@@ -2212,7 +2298,7 @@ def rollback_semantic_generation(lib, target_generation: str | None = None) -> d
                     if _plain(prev_folder, directory=True):
                         try:
                             prev_info, _ = _generation_info(root, prev_folder)
-                            _verify_rollback_target(root, prev_info, operations)
+                            _verify_rollback_target(root, prev_info, operations, expected_engine=approved_engine)
                             prev_usable = True
                         except (ValueError, KeyError, TypeError, OSError, sqlite3.Error, RuntimeError):
                             prev_usable = False
@@ -2227,7 +2313,7 @@ def rollback_semantic_generation(lib, target_generation: str | None = None) -> d
                             continue
                         try:
                             info, stamp = _generation_info(root, item)
-                            _verify_rollback_target(root, info, operations)
+                            _verify_rollback_target(root, info, operations, expected_engine=approved_engine)
                             candidates.append((stamp, info['generation']))
                         except (ValueError, KeyError, TypeError, OSError, sqlite3.Error, RuntimeError):
                             continue
@@ -2242,7 +2328,7 @@ def rollback_semantic_generation(lib, target_generation: str | None = None) -> d
             if not _plain(folder, directory=True):
                 raise ValueError(f'Rollback semantic generation is missing: {target}')
             info, _ = _generation_info(root, folder)
-            _verify_rollback_target(root, info, operations)
+            _verify_rollback_target(root, info, operations, expected_engine=approved_engine)
             _ensure_readers_lock(root)
             # Preserve durable OpenAI initial-build completion from an outgoing whole-library
             # build if a prior crash prevented saving openai_initial_complete into config.json.
