@@ -1,4 +1,4 @@
-"""Comprehensive tests for Ticket 11: capturing author reading, selections, verifications, and notes."""
+"""Tests for capturing author reading, selections, verifications, and notes in Project work records."""
 from __future__ import annotations
 
 import json
@@ -130,7 +130,7 @@ def _seed_library(tmp_path: Path):
 
 
 def test_passive_views_and_reads_never_record_reading_activity(tmp_path):
-    """Option C: opening pages, reading via API/service, or viewing citations creates ZERO entries."""
+    """Opening pages, reading via API/service, or viewing citations creates ZERO entries."""
     env = _seed_library(tmp_path)
     lib = env['lib']
     course = lib.create_course(term='Spring 2027', title='Ethics Seminar')
@@ -872,7 +872,7 @@ def test_upfront_validation_rejects_bad_inputs_before_state_mutation(tmp_path, m
 
 
 def test_unverified_supplied_locator_overrides_rejected_across_service_cli_and_http(tmp_path):
-    """Finding #1: unverified locator overrides cannot be recorded as quotation_verified, and missing evidence returns specific 400."""
+    """Unverified locator overrides cannot be recorded as quotation_verified, and missing evidence returns specific 400."""
     env = _seed_library(tmp_path)
     lib = env['lib']
     root = env['root']
@@ -968,7 +968,7 @@ def test_unverified_supplied_locator_overrides_rejected_across_service_cli_and_h
 
 
 def test_guided_review_web_apply_exposes_projects_records_enabled_skips_disabled_and_surfaces_409(tmp_path):
-    """Finding #2: Guided Review UI exposes projects, records when enabled, skips when disabled, and returns 409 on tamper."""
+    """Guided Review UI exposes projects, records when enabled, skips when disabled, and returns 409 on tamper."""
     env = _seed_library(tmp_path)
     lib = env['lib']
     work_id = env['paged_work']['id']
@@ -1101,7 +1101,7 @@ def test_guided_review_web_apply_exposes_projects_records_enabled_skips_disabled
 
 
 def test_record_usage_sanitizes_control_chars_and_never_leaves_partial_writes(tmp_path, monkeypatch):
-    """Finding #3: control chars in usage fields never crash after writing, and pre-write payload failure leaves usage.jsonl intact."""
+    """Control chars in usage fields never crash after writing, and pre-write payload failure leaves usage.jsonl intact."""
     env = _seed_library(tmp_path)
     lib = env['lib']
     course = lib.create_course(term='Spring 2027', title='Ethics')
@@ -1137,7 +1137,7 @@ def test_record_usage_sanitizes_control_chars_and_never_leaves_partial_writes(tm
 
 
 def test_multi_component_passage_verification_requires_explicit_segment(tmp_path):
-    """Finding #4: verifying a multi-component passage requires choosing a specific --segment."""
+    """Verifying a multi-component passage requires choosing a specific --segment."""
     env = _seed_library(tmp_path)
     lib = env['lib']
     root = env['root']
@@ -1244,7 +1244,7 @@ def test_multi_component_passage_verification_requires_explicit_segment(tmp_path
 
 
 def test_pending_governance_flushes_before_author_activity_and_enforces_writer_lock_order(tmp_path, monkeypatch):
-    """PR #16 alignment: interrupted work_record_pending_event flushes atomically under writer(lib.state) before WorkRecordStore locks."""
+    """Interrupted work_record_pending_event flushes atomically under writer(lib.state) before WorkRecordStore locks."""
     from contextlib import contextmanager
     from book_library import service as service_mod
     from book_library.work_record.store import WorkRecordStore
@@ -1412,7 +1412,7 @@ def test_pending_governance_flushes_before_author_activity_and_enforces_writer_l
 
 
 def test_semantic_validation_unpaired_surrogates_and_mixed_provisional_review_fields(tmp_path):
-    """CodeRabbit preemption: semantic invariants, agent rejection on author-only APIs, surrogates, review replay & facet labels."""
+    """Semantic invariants, agent rejection on author-only APIs, surrogates, review replay, and facet labels."""
     env = _seed_library(tmp_path)
     lib = env['lib']
     work_id = env['paged_work']['id']
@@ -1558,7 +1558,7 @@ def test_semantic_validation_unpaired_surrogates_and_mixed_provisional_review_fi
 
 
 def test_corrupt_projects_store_never_breaks_citation_bibliography_metadata_or_review_views(tmp_path):
-    """PR #15 alignment: corrupt projects.json surfaces projects_error cleanly on optional project-picker views."""
+    """Corrupt projects.json surfaces projects_error cleanly on optional project-picker views."""
     env = _seed_library(tmp_path)
     lib = env['lib']
     work_id = env['paged_work']['id']
@@ -1671,3 +1671,157 @@ def test_boundary_validation_rejects_non_passage_segment_surrogate_locators_and_
     assert review_payload['details']['evidence'] == 'Title page.'
 
     assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before
+
+
+def test_agent_annotations_and_review_entries_never_claim_author_verification(tmp_path):
+    """Agent-attributed annotations and review batches record under ai_assistance without 'Verified' summaries."""
+    env = _seed_library(tmp_path)
+    lib = env['lib']
+    root = env['root']
+    work_id = env['paged_work']['id']
+    course = lib.create_course(term='Spring 2027', title='Attribution Honesty')
+    proj = lib.create_project(title='Agent Citation Check', course_id=course['id'])
+
+    # 1. CLI annotate with --origin codex and default --status confirmed records agent_citation without 'Verified'.
+    cli_res = _run_cli(
+        root,
+        'annotate',
+        work_id,
+        '--field',
+        'bibliography',
+        '--value',
+        json.dumps({'publisher': 'Synthetic Agent Press'}),
+        '--evidence',
+        'Parsed from title page scan.',
+        '--origin',
+        'codex',
+        '--project',
+        proj['id'],
+    )
+    agent_entry = cli_res['work_record_entry']
+    assert agent_entry['actor'] == {'kind': 'agent', 'id': 'agent_codex', 'name': 'Codex'}
+    assert agent_entry['category'] == 'ai_assistance'
+    assert agent_entry['entry_type'] == 'agent_citation'
+    assert 'verified' not in agent_entry['summary'].lower()
+    assert 'Recorded bibliography annotation' in agent_entry['summary']
+
+    # 2. Agent-attributed prepare_review_apply_activity also never emits 'Verified' summary or verified_fields.
+    review_payload = work_records.prepare_review_apply_activity(
+        lib,
+        proj['id'],
+        work_id,
+        [
+            {
+                'field': 'bibliography',
+                'review_field': 'bibliography.publisher',
+                'status': 'confirmed',
+                'evidence': 'Agent-parsed publisher.',
+            },
+        ],
+        actor=Actor.agent('Codex'),
+        producer='reading_room_cli',
+    )
+    assert review_payload is not None
+    assert review_payload['entry_type'] == 'agent_citation'
+    assert review_payload['category'] == 'ai_assistance'
+    assert 'verified' not in review_payload['summary'].lower()
+    assert 'verified_fields' not in review_payload['details']
+    assert review_payload['details']['fields'] == ['bibliography.publisher']
+
+
+def test_post_commit_work_record_confirmation_preserved_on_disk_guard_warnings(tmp_path, monkeypatch):
+    """Post-commit disk-guard refresh warnings preserve the committed work-record entry confirmation."""
+    from book_library.disk_guard import InsufficientDiskSpace
+
+    env = _seed_library(tmp_path)
+    lib = env['lib']
+    work_id = env['paged_work']['id']
+    course = lib.create_course(term='Spring 2027', title='Disk Guard Honesty')
+    proj = lib.create_project(title='Disk Guard Confirmation', course_id=course['id'])
+
+    # 1. Guided Review apply: disk_guard refresh_error preserves committed work_record_entry notice.
+    draft = lib.review_draft(work_id)
+    ctx = lib.review_context(work_id)
+    lib.save_review_draft(
+        work_id,
+        {
+            'title': {
+                'value': 'Synthetic Paged Treatise Revised',
+                'evidence': 'Checked title page.',
+                'verified': True,
+            },
+        },
+        revision=ctx['revision'],
+        expected_version=draft['version'],
+    )
+
+    real_apply = lib.apply_review
+
+    def apply_with_disk_guard(*args, **kwargs):
+        receipt = real_apply(*args, **kwargs)
+        return {
+            **receipt,
+            'refresh_pending': True,
+            'disk_guard': True,
+            'refresh_error': 'Selected corrections saved to the library, but search refresh could not start due to low disk space.',
+        }
+
+    monkeypatch.setattr(lib, 'apply_review', apply_with_disk_guard)
+
+    app = create_app(lib, enable_intake_worker=False)
+    with TestClient(app, base_url='http://localhost') as client:
+        headers = _csrf_headers(client)
+        r_before = client.get(f'/api/ui/review/{work_id}').json()['data']
+        r_apply = client.post(
+            f'/api/ui/review/{work_id}/apply',
+            headers=headers,
+            json={
+                'fields': {
+                    'request_id': r_before['request_id'],
+                    'revision': r_before['review']['revision'],
+                    'version': str(r_before['draft']['version']),
+                    'count': '1',
+                    'field_0': 'title',
+                    'selected_0': 'yes',
+                    'project_id': proj['id'],
+                },
+            },
+        )
+        assert r_apply.status_code == 200
+        msg = r_apply.json()['data']['message']
+        assert 'low disk space' in msg
+        assert 'Recorded in Project work record (entry #2).' in msg
+
+        # 2. Metadata save: InsufficientDiskSpace during post-save sync also preserves work-record confirmation.
+        def fail_sync(*args, **kwargs):
+            raise InsufficientDiskSpace(
+                'Need more free disk space.',
+                build='exact',
+                free_bytes=1024,
+                safety_margin_bytes=2048,
+                available_for_build_bytes=0,
+                estimated_peak_bytes=4096,
+                shortfall_bytes=4096,
+                details={'exact_published': False},
+            )
+
+        monkeypatch.setattr(lib, 'sync', fail_sync)
+        r_meta = client.post(
+            f'/api/ui/metadata/{work_id}',
+            headers=headers,
+            json={
+                'fields': {
+                    'work_id': work_id,
+                    'section_offset': '0',
+                    'field': 'notes',
+                    'value': 'Saved note before disk guard.',
+                    'evidence': 'Checked preface.',
+                    'project_id': proj['id'],
+                },
+            },
+        )
+        assert r_meta.status_code == 507
+        err_msg = r_meta.json()['error']
+        assert 'Your correction was saved' in err_msg
+        assert 'Recorded in Project work record (entry #3).' in err_msg
+        assert 'Need more free disk space.' in err_msg

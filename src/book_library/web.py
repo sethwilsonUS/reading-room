@@ -498,9 +498,9 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
             _identifier(project_id)
         try:
             if project_id:
-                await call("annotate", target_id, {"field": field, "value": value, "evidence": evidence, "status": "confirmed", "origin": "user"}, project_id=project_id, producer="reading_room_ui")
+                annotated = await call("annotate", target_id, {"field": field, "value": value, "evidence": evidence, "status": "confirmed", "origin": "user"}, project_id=project_id, producer="reading_room_ui")
             else:
-                await call("annotate", target_id, {"field": field, "value": value, "evidence": evidence, "status": "confirmed", "origin": "user"})
+                annotated = await call("annotate", target_id, {"field": field, "value": value, "evidence": evidence, "status": "confirmed", "origin": "user"})
         except WorkRecordIntegrityError as exc:
             raise HTTPException(409, str(exc)) from None
         except ValueError as exc:
@@ -508,12 +508,17 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
         try:
             await call("sync")
         except InsufficientDiskSpace as exc:
-            lead = (
-                "Your correction was saved. "
-                if exc.details.get("exact_published")
-                else "Your correction was saved, but refreshing the search index could not start. "
+            work_record_note = (
+                f" Recorded in Project work record (entry #{annotated['work_record_entry']['seq']})."
+                if isinstance(annotated, dict) and annotated.get("work_record_entry")
+                else ""
             )
-            raise HTTPException(507, lead + str(exc)) from None
+            lead = (
+                "Your correction was saved."
+                if exc.details.get("exact_published")
+                else "Your correction was saved, but refreshing the search index could not start."
+            )
+            raise HTTPException(507, f"{lead}{work_record_note} {exc}") from None
         return RedirectResponse("/metadata/" + quote(target_id, safe="") + "?" + urlencode({"work": work_id, "section_offset": section_offset, "saved": "true"}), status_code=303)
 
     @app.get("/history", response_class=HTMLResponse)

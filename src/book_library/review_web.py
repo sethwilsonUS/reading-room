@@ -588,14 +588,22 @@ def register_review_routes(app, library, page, form, call, identifier):
                                     expected_version=_integer(data, 'version'), request_id=data.get('request_id', ''), changes=changes)
             message = 'No information changed. Existing verification and evidence were preserved.'
             if result.get('saved'):
-                message = 'Selected corrections saved to the library.'
-                if result.get('work_record_entry'):
-                    message += f" Recorded in Project work record (entry #{result['work_record_entry']['seq']})."
+                work_record_note = (
+                    f" Recorded in Project work record (entry #{result['work_record_entry']['seq']})."
+                    if result.get('work_record_entry')
+                    else ''
+                )
                 if result.get('refresh_pending'):
                     if result.get('disk_guard') and result.get('refresh_error'):
-                        message = result['refresh_error']
+                        message = result['refresh_error'] + work_record_note
                     else:
-                        message += ' Search refresh is pending; your corrections are saved. Retry the refresh from Library status.'
+                        message = (
+                            'Selected corrections saved to the library.'
+                            + work_record_note
+                            + ' Search refresh is pending; your corrections are saved. Retry the refresh from Library status.'
+                        )
+                else:
+                    message = 'Selected corrections saved to the library.' + work_record_note
             return await render(request, target_id, nav=nav, message=message, saved_fields=result.get('fields', []))
         except ProjectNotFoundError as exc:
             return await render(request, target_id, nav=nav, error=str(exc), pending_override=changes if 'changes' in locals() else None, status_code=404)

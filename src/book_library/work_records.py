@@ -672,7 +672,7 @@ def mark_source_read(
     producer: str = 'reading_room',
     timestamp: str | None = None,
 ) -> dict[str, Any]:
-    """Explicitly mark one specific reading unit or passage as read (Option C).
+    """Explicitly mark one specific reading unit or passage as read.
 
     Never marks a whole book as read from a single passage or reading unit, and
     records nothing if the target project's work record is disabled.
@@ -1307,7 +1307,11 @@ def prepare_annotation_activity(
     work_title = _clip_line(meta.get('work_title') or meta.get('title') or cleaned_target_id, 300)
     target_title = _clip_line(meta.get('title') or cleaned_target_id, 300)
 
-    is_citation_verification = status == 'confirmed' and field in _CITATION_ANNOTATION_FIELDS
+    is_citation_verification = (
+        resolved_actor.kind == 'user'
+        and status == 'confirmed'
+        and field in _CITATION_ANNOTATION_FIELDS
+    )
     if resolved_actor.kind == 'agent':
         entry_type = 'agent_citation' if field in _CITATION_ANNOTATION_FIELDS else 'agent_action'
     elif is_citation_verification:
@@ -1438,15 +1442,16 @@ def prepare_review_apply_activity(
         )
     )
 
+    is_user_actor = resolved_actor.kind == 'user'
     details: dict[str, Any] = {
         'target_scope': target_scope,
         'target_id': cleaned_target_id,
         'fields': all_fields,
         'verified_by_library': True,
     }
-    if verified_fields:
+    if is_user_actor and verified_fields:
         details['verified_fields'] = verified_fields
-    if provisional_fields:
+    if is_user_actor and provisional_fields:
         details['provisional_fields'] = provisional_fields
     work_id = _clip_line(meta.get('work_id'), 200)
     if work_id:
@@ -1469,14 +1474,19 @@ def prepare_review_apply_activity(
         e.get('status') == 'confirmed' and _event_field_family(e) in _CITATION_ANNOTATION_FIELDS
         for e in events
     )
-    if resolved_actor.kind == 'agent':
+    if not is_user_actor:
         entry_type = 'agent_citation' if has_citation_field else 'agent_action'
     elif has_verified_citation_field:
         entry_type = 'citation_verified'
     else:
         entry_type = 'author_note'
 
-    if verified_fields and provisional_fields:
+    if not is_user_actor:
+        field_list = ', '.join(all_fields) or 'metadata'
+        summary = _clip_line(
+            f'Recorded {field_list} ({details["status"]}) for {target_scope} “{target_title}” ({work_title}).'
+        )
+    elif verified_fields and provisional_fields:
         summary = _clip_line(
             f'Verified {", ".join(verified_fields)} and saved provisional {", ".join(provisional_fields)} '
             f'for {target_scope} “{target_title}” ({work_title}).'

@@ -536,7 +536,8 @@ export function WorkRecordSection({
                             updatedFields.length > 0 && (
                               <div>
                                 <dt>
-                                  {text(details.status) === 'confirmed'
+                                  {text(actor.kind) === 'user' &&
+                                  text(details.status) === 'confirmed'
                                     ? 'Verified fields'
                                     : 'Updated fields'}
                                 </dt>
