@@ -1769,18 +1769,19 @@ def test_semantic_snapshot_streams_shard_passages_without_fetchall(tmp_path, mon
     approve(lib, 'openai')
 
     orig_shard_for_work = exact_index.ShardedConnection.shard_for_work
-    fetchall_called = [False]
+    intercepted = [0]
+    iterated = [0]
 
     class _NoFetchallCursor:
         def __init__(self, inner):
             self._inner = inner
 
         def __iter__(self):
+            iterated[0] += 1
             return iter(self._inner)
 
         def fetchall(self):
-            fetchall_called[0] = True
-            return self._inner.fetchall()
+            raise AssertionError('Streaming snapshot must not call fetchall() on shard passages cursor')
 
         def __getattr__(self, name):
             return getattr(self._inner, name)
@@ -1791,7 +1792,9 @@ def test_semantic_snapshot_streams_shard_passages_without_fetchall(tmp_path, mon
 
         def execute(self, sql, params=()):
             cur = self._inner.execute(sql, params)
-            if 'FROM passages p JOIN works w' in sql:
+            norm_sql = ' '.join(sql.split()).lower()
+            if 'from passages p join works w' in norm_sql:
+                intercepted[0] += 1
                 return _NoFetchallCursor(cur)
             return cur
 
@@ -1805,7 +1808,8 @@ def test_semantic_snapshot_streams_shard_passages_without_fetchall(tmp_path, mon
     )
     built = semantic_library.build_index(lib)
     assert built['windows'] == 2
-    assert fetchall_called[0] is False
+    assert intercepted[0] >= 1
+    assert iterated[0] >= 1
 
 
 def test_sync_rebuilds_truncated_and_corrupt_active_shard_preserving_durable_history(tmp_path):
@@ -1852,10 +1856,269 @@ def test_sync_rebuilds_truncated_and_corrupt_active_shard_preserving_durable_his
     with open_sqlite(history_path) as hdb:
         assert {p1, p2} <= {row[0] for row in hdb.execute('SELECT id FROM extents')}
 
-    # Durable history write errors must NEVER be suppressed as derived shard errors.
-    history_path.write_bytes(b'not a valid sqlite database')
-    with pytest.raises(sqlite3.DatabaseError):
-        passage_history.snapshot(lib, work_ids={w1})
+    # Durable history write errors must NEVER be suppressed: keep history DB readable, add an
+    # uncaptured extent, reject INSERT via a SQLite BEFORE INSERT trigger, then drop & persist.
+    _add_synthetic_book(root, 'Book Three', 'Three', [('Heading1', 'Ch3'), 'Book Three fresh uncaptured extent.'])
+    lib.sync(semantic=False)
+    w3 = {b['title']: b['id'] for b in lib.books()}['Book Three']
+    with lib._db() as db:
+        p3 = db.execute('SELECT id FROM passages WHERE work_id=? LIMIT 1', (w3,)).fetchone()['id']
+    with open_sqlite(history_path) as hdb:
+        assert hdb.execute('SELECT id FROM extents WHERE id=?', (p3,)).fetchone() is None
+        hdb.execute(
+            "CREATE TRIGGER block_extents_insert BEFORE INSERT ON extents "
+            "BEGIN SELECT RAISE(ABORT, 'simulated durable history write failure'); END"
+        )
+        hdb.commit()
+    with pytest.raises(sqlite3.IntegrityError, match='simulated durable history write failure'):
+        passage_history.snapshot(lib, work_ids={w3})
+    with open_sqlite(history_path) as hdb:
+        hdb.execute('DROP TRIGGER block_extents_insert')
+        hdb.commit()
+    passage_history.snapshot(lib, work_ids={w3})
+    with open_sqlite(history_path) as hdb:
+        assert hdb.execute('SELECT id FROM extents WHERE id=?', (p3,)).fetchone() is not None
+
+
+def test_resolve_edit_owners_shard_read_error_forces_rebuild_and_applies_correction(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    one = docx(root / 'One' / 'One.docx', [('Heading1', 'Ch1'), 'First correction prose.'])
+    two = docx(root / 'Two' / 'Two.docx', [('Heading1', 'Ch2'), 'Second unchanged prose.'])
+    lib = seed(root, [
+        {'title': 'Book One', 'author': 'Initial Author One', 'paths': [one]},
+        {'title': 'Book Two', 'author': 'Initial Author Two', 'paths': [two]},
+    ])
+    by_title = {b['title']: b['id'] for b in lib.books()}
+    w1, w2 = by_title['Book One'], by_title['Book Two']
+    with lib._db() as db:
+        p1 = db.execute('SELECT id FROM passages WHERE work_id=? LIMIT 1', (w1,)).fetchone()['id']
+
+    lib.annotate(
+        p1,
+        {'field': 'attribution', 'value': 'Verified Passage Contributor One', 'status': 'confirmed', 'evidence': 'Byline.'},
+    )
+    snap_before = _shard_snapshot(lib)
+
+    # Simulate a transient read failure on w1's shard ONLY during resolve_edit_owners
+    # (while w1's shard file on disk still matches shard_bytes/shard_mtime_ns).
+    orig_resolve = exact_index.resolve_edit_owners
+    orig_shard_for_work = exact_index.ShardedConnection.shard_for_work
+
+    def flaky_resolve(lib_arg, old_conn, edits, cat, section_registry=None, *, unreadable_works=None):
+        def failing_w1(self, work_id: str):
+            if work_id == w1:
+                raise sqlite3.OperationalError('simulated transient shard read error')
+            return orig_shard_for_work(self, work_id)
+
+        monkeypatch.setattr(exact_index.ShardedConnection, 'shard_for_work', failing_w1)
+        try:
+            return orig_resolve(lib_arg, old_conn, edits, cat, section_registry, unreadable_works=unreadable_works)
+        finally:
+            monkeypatch.setattr(exact_index.ShardedConnection, 'shard_for_work', orig_shard_for_work)
+
+    monkeypatch.setattr(exact_index, 'resolve_edit_owners', flaky_resolve)
+    res = lib.sync(semantic=False)
+    assert res['changed'] is True
+    assert res['rebuilt_works'] == 1
+    assert res['reused_works'] == 1
+    assert _shard_snapshot(lib)[w2] == snap_before[w2]
+    assert _shard_snapshot(lib)[w1] != snap_before[w1]
+    assert lib.read(p1)['passage']['attribution'] == 'Verified Passage Contributor One'
+
+
+def test_rollback_refuses_shard_with_missing_fts_docsize_table(tmp_path):
+    root = tmp_path / 'books'
+    one = docx(root / 'One' / 'One.docx', [('Heading1', 'Ch1'), 'First docsize watch.'])
+    lib = seed(root, [{'title': 'Book One', 'paths': [one]}])
+    gen1 = lib._active()['generation']
+    m1 = exact_index.load_active_manifest(lib)
+    shard1_path = lib.state / 'generations' / next(iter(m1['works'].values()))['shard_file']
+
+    docx(root / 'One' / 'One.docx', [('Heading1', 'Ch1'), 'Second docsize watch.'])
+    lib.sync(semantic=False)
+    gen2 = lib._active()['generation']
+    assert lib._active()['previous_generation'] == gen1
+
+    # Remove passage_fts_docsize shadow table entry while keeping metadata & passages intact.
+    with open_sqlite(shard1_path) as sdb:
+        sdb.execute('PRAGMA writable_schema=ON')
+        sdb.execute("DELETE FROM sqlite_master WHERE name='passage_fts_docsize'")
+        sdb.commit()
+
+    with pytest.raises(sqlite3.Error):
+        exact_index.rollback_exact_generation(lib, target_generation=gen1)
+    assert lib._active()['generation'] == gen2
+
+
+def test_subquery_cross_join_and_between_join_use_corpus_fallback(tmp_path):
+    root = tmp_path / 'books'
+    a = docx(root / 'A' / 'A.docx', [('Heading1', 'ChA'), 'Alpha entry.'])
+    b = docx(root / 'B' / 'B.docx', [('Heading1', 'ChB'), 'Beta entry.'])
+    lib = seed(root, [
+        {'title': 'Book A', 'author': 'Author A', 'paths': [a]},
+        {'title': 'Book B', 'author': 'Author B', 'paths': [b]},
+    ])
+    by_title = {book['title']: book['id'] for book in lib.books()}
+    wa, wb = by_title['Book A'], by_title['Book B']
+
+    with lib._db() as db:
+        # Subquery with one correlated table + a second cross-joined table must use corpus fallback.
+        rows = db.execute(
+            'SELECT w.id FROM works w WHERE w.id=? '
+            'AND EXISTS (SELECT 1 FROM passages p CROSS JOIN works w2 WHERE p.work_id=w.id AND w2.id!=w.id)',
+            (wa,),
+        ).fetchall()
+        assert [r['id'] for r in rows] == [wa]
+
+        # Join predicate containing BETWEEN declines the per-shard fast path cleanly.
+        assert exact_index._tables_proven_shard_local(
+            'SELECT a.id, b.id FROM works a JOIN works b ON a.id BETWEEN b.id AND b.id',
+            [('works', 'a'), ('works', 'b')],
+        ) is False
+        between_pairs = {
+            (r[0], r[1])
+            for r in db.execute(
+                'SELECT a.id, b.id FROM works a JOIN works b ON a.title BETWEEN ? AND ? AND a.id!=b.id',
+                ('A', 'Z'),
+            ).fetchall()
+        }
+        assert between_pairs == {(wa, wb), (wb, wa)}
+
+
+def test_form_options_cache_invalidates_on_disappeared_shard_and_generation_mismatch(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    a = docx(root / 'A' / 'A.docx', [('Heading1', 'ChA'), 'Alpha cache prose.'])
+    b = docx(root / 'B' / 'B.docx', [('Heading1', 'ChB'), 'Beta cache prose.'])
+    c = docx(root / 'C' / 'C.docx', [('Heading1', 'ChC'), 'Gamma cache prose.'])
+    lib = seed(root, [
+        {'title': 'Book A', 'author': 'Author Alpha', 'paths': [a]},
+        {'title': 'Book B', 'author': 'Author Beta', 'paths': [b]},
+        {'title': 'Book C', 'author': 'Author Gamma', 'paths': [c]},
+    ])
+    by_title = {book['title']: book['id'] for book in lib.books()}
+    cache_key = str(lib.state.resolve())
+    form_options._CACHE.pop(cache_key, None)
+
+    # Warm complete cache.
+    initial = {item['value'] for item in form_options.suggestions(lib, 'authors', limit=100)['options']}
+    assert {'Author Alpha', 'Author Beta', 'Author Gamma'} <= initial
+    assert cache_key in form_options._CACHE
+
+    # Delete B's shard without touching generation.json -> _CACHE must treat it as a miss!
+    m = exact_index.load_active_manifest(lib)
+    b_shard = lib.state / 'generations' / m['works'][by_title['Book B']]['shard_file']
+    b_bytes = b_shard.read_bytes()
+    b_shard.unlink()
+
+    after_unlink = {item['value'] for item in form_options.suggestions(lib, 'authors', limit=100)['options']}
+    assert {'Author Alpha', 'Author Gamma'} <= after_unlink
+    assert 'Author Beta' not in after_unlink
+
+    # Restore B's shard and test generation mismatch between sampled signature and opened DB.
+    b_shard.write_bytes(b_bytes)
+    form_options._CACHE.pop(cache_key, None)
+    orig_build = form_options._build_with_status
+
+    def mismatched_gen_build(lib_arg):
+        result, complete, _opened_gen, opened_path, stamps = orig_build(lib_arg)
+        return result, complete, 'gen_' + '0' * 20, opened_path, stamps
+
+    monkeypatch.setattr(form_options, '_build_with_status', mismatched_gen_build)
+    opts = form_options.suggestions(lib, 'authors', limit=100)
+    assert opts['options']
+    assert cache_key not in form_options._CACHE
+
+
+def test_passage_history_snapshot_inserts_per_shard_before_later_shard_read(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    one = docx(root / 'One' / 'One.docx', [('Heading1', 'Ch1'), 'First shard extent.'])
+    two = docx(root / 'Two' / 'Two.docx', [('Heading1', 'Ch2'), 'Second shard extent.'])
+    lib = seed(root, [
+        {'title': 'Book One', 'paths': [one]},
+        {'title': 'Book Two', 'paths': [two]},
+    ])
+    m = exact_index.load_active_manifest(lib)
+    w1, w2 = m['work_order'][0], m['work_order'][1]
+    history_path = lib.state / 'passage-history.sqlite3'
+    events: list[str] = []
+    orig_shard_for_work = exact_index.ShardedConnection.shard_for_work
+
+    def spy_shard_for_work(self, wid: str):
+        events.append(f'read:{wid}')
+        if wid == w2:
+            # Verify shard 1's extent was already inserted before shard 2 is read.
+            with open_sqlite(history_path) as check:
+                count = check.execute('SELECT count(*) FROM extents WHERE work_id=?', (w1,)).fetchone()[0]
+            events.append(f'w1_committed_or_pending:{count}')
+        return orig_shard_for_work(self, wid)
+
+    # Also spy on history INSERT order vs shard reads.
+    orig_open_sqlite = passage_history.open_sqlite
+
+    class _SpyHistory:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+        def execute(self, sql, params=()):
+            if sql.startswith('INSERT INTO extents'):
+                events.append(f'insert:{params[1]}')
+            return self._inner.execute(sql, params)
+
+    monkeypatch.setattr(exact_index.ShardedConnection, 'shard_for_work', spy_shard_for_work)
+    monkeypatch.setattr(passage_history, 'open_sqlite', lambda target, *a, **kw: _SpyHistory(orig_open_sqlite(target, *a, **kw)))
+    passage_history.snapshot(lib, work_ids={w1, w2})
+    assert events.index(f'insert:{w1}') < events.index(f'read:{w2}')
+    assert events.index(f'read:{w2}') < events.index(f'insert:{w2}')
+
+
+def test_legacy_semantic_snapshot_raises_on_generation_mismatch(tmp_path, monkeypatch):
+    from book_library import semantic_library
+
+    root = tmp_path / 'books'
+    one = docx(root / 'One' / 'One.docx', [('Heading1', 'Ch1'), 'Legacy snapshot generation check prose.'])
+    lib = seed(root, [{'title': 'Book One', 'paths': [one]}])
+    fake_openai(monkeypatch, lib.state)
+    approve(lib, 'openai')
+
+    # Materialize two legacy monolithic generation DBs (gen_a active, gen_b returned on open).
+    gen_root = lib.state / 'generations'
+    gen_a = 'gen_' + 'a' * 20
+    gen_b = 'gen_' + 'b' * 20
+    db_a = gen_root / f'{gen_a}.sqlite3'
+    db_b = gen_root / f'{gen_b}.sqlite3'
+    for gid, path in ((gen_a, db_a), (gen_b, db_b)):
+        with open_sqlite(path) as db:
+            db.executescript(SCHEMA)
+            db.execute('INSERT INTO metadata VALUES(?,?)', ('generation', gid))
+            db.commit()
+    atomic_json(lib.state / 'current.json', {
+        'generation': gen_a,
+        'database': db_a.name,
+        'built_at': now(),
+        'curation_hash': '',
+        'source_signature': '',
+        'index_version': '7',
+        'structure_version': STRUCTURE_SCHEMA,
+    })
+
+    from book_library import openai_windowing
+
+    monkeypatch.setattr(lib, '_db', lambda: exact_index.connect(db_b))
+    cfg = openai_windowing.config()
+    cache = semantic_library._cache(semantic_library._root(lib), cfg)
+    try:
+        with pytest.raises(semantic_library.ExactGenerationChanged):
+            semantic_library._snapshot(lib, cfg, cache, expected_generation=gen_a)
+    finally:
+        cache.close()
+
 
 
 

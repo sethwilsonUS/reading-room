@@ -112,9 +112,13 @@ def _build_with_status(lib):
     works = {}; section_sources = []; target_works = {}
     facets = []
     partial = False
+    opened_generation = None
+    opened_db_path = None
+    shard_stamps = ()
     try:
         with lib._db() as db:
             if getattr(db, 'is_sharded', False):
+                opened_generation = db.generation
                 seen_facets = set()
                 edit_targets = {
                     target
@@ -131,9 +135,12 @@ def _build_with_status(lib):
                     wid for wid in db.work_order
                     if db.manifest['works'][wid].get('available', True)
                 ]
+                collected_stamps = []
                 for wid in available_wids:
                     wmeta = db.manifest['works'][wid]
                     try:
+                        sp = db.shard_path(wid)
+                        shard_stamp = _stamp(sp)
                         shard_db = db.shard_for_work(wid)
                         shard_works = {}
                         for row in shard_db.execute("SELECT id,title,author,data FROM works WHERE coalesce(json_extract(data,'$.available'),1) != 0"):
@@ -167,6 +174,7 @@ def _build_with_status(lib):
                         partial = True
                         continue
 
+                    collected_stamps.append((sp, shard_stamp))
                     for row_id, work in shard_works.items():
                         works[row_id] = work
                         target_works[row_id] = row_id
@@ -192,7 +200,14 @@ def _build_with_status(lib):
                         unresolved_passages.discard(pid)
                         unresolved_other.discard(pid)
                 facets.sort(key=lambda item: (item['facet'], item['value'].casefold(), item['value']))
+                shard_stamps = tuple(collected_stamps)
             else:
+                gen_row = db.execute("SELECT value FROM metadata WHERE key='generation'").fetchone()
+                opened_generation = gen_row[0] if gen_row is not None else None
+                for _, db_name, db_file in db.execute('PRAGMA database_list'):
+                    if db_name == 'main' and db_file:
+                        opened_db_path = Path(db_file)
+                        break
                 for row in db.execute("SELECT id,title,author,data FROM works WHERE coalesce(json_extract(data,'$.available'),1) != 0"):
                     work = json.loads(row['data'])
                     work.update(id=row['id'], title=row['title'], author=row['author'])
@@ -308,11 +323,23 @@ def _build_with_status(lib):
 
     result = {kind: tuple(sorted(options.values(), key=lambda item: (_key(item['label']), item['label'], item['value'])))
               for kind, options in pools.items()}
-    return result, not partial
+    return result, not partial, opened_generation, opened_db_path, shard_stamps
 
 
 def _build(lib):
     return _build_with_status(lib)[0]
+
+
+def _shards_unchanged(shard_stamps):
+    return all(_stamp(path) == stamp for path, stamp in shard_stamps)
+
+
+def _opened_matches_signature(lib, signature, opened_generation, opened_db_path):
+    if opened_generation is not None:
+        return opened_generation == signature[0]
+    if opened_db_path is not None:
+        return opened_db_path.name == signature[1] and _stamp(opened_db_path) == signature[2]
+    return False
 
 
 def _snapshot(lib):
@@ -320,13 +347,18 @@ def _snapshot(lib):
     with _LOCK:
         signature = _signature(lib)
         cached = _CACHE.get(key)
-        if cached and cached[0] == signature:
+        if cached and cached[0] == signature and _shards_unchanged(cached[1]):
             _CACHE.move_to_end(key)
-            return cached[1]
-        result, complete = _build_with_status(lib)
-        # Do not retain a partial snapshot or one assembled while a new generation published.
-        if complete and _signature(lib) == signature:
-            _CACHE[key] = (signature, result)
+            return cached[2]
+        result, complete, opened_generation, opened_db_path, shard_stamps = _build_with_status(lib)
+        # Do not retain a partial snapshot or one assembled from a different/superseded generation.
+        if (
+            complete
+            and _opened_matches_signature(lib, signature, opened_generation, opened_db_path)
+            and _signature(lib) == signature
+            and _shards_unchanged(shard_stamps)
+        ):
+            _CACHE[key] = (signature, shard_stamps, result)
             _CACHE.move_to_end(key)
             while len(_CACHE) > 8:
                 _CACHE.popitem(last=False)

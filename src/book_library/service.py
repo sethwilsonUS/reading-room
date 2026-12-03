@@ -396,7 +396,11 @@ class Library:
                         old_work_ids=set(old_conn.work_order)
                     else:
                         old_work_ids={r[0] for r in old_conn.execute('SELECT id FROM works')}
-                edits_by_work=exact_index.resolve_edit_owners(self,old_conn,edits,cat,self._section_registry)
+                unreadable_edit_works=set()
+                edits_by_work=exact_index.resolve_edit_owners(
+                    self,old_conn,edits,cat,self._section_registry,
+                    unreadable_works=unreadable_edit_works,
+                )
                 work_files={}
                 work_sigs={}
                 for workid,w in works.items():
@@ -409,7 +413,7 @@ class Library:
                     )
                     work_sigs[workid]=work_sig
                     old_entry=old_manifest['works'].get(workid) if old_manifest else None
-                    if not rebuild and exact_index.can_reuse_shard(self,workid,old_entry,work_sig):
+                    if not rebuild and workid not in unreadable_edit_works and exact_index.can_reuse_shard(self,workid,old_entry,work_sig):
                         reused_works[workid]=old_entry
                     else:
                         to_build.append(workid)

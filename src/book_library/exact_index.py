@@ -483,8 +483,16 @@ def resolve_edit_owners(
     edits: Mapping[tuple[str, str], Mapping[str, Any]],
     cat: Mapping[str, Any],
     section_registry: Mapping[str, Any] | None = None,
+    *,
+    unreadable_works: set[str] | None = None,
 ) -> dict[str, list[tuple[str, str, Mapping[str, Any]]]]:
-    """Group active curation edits by owning ``work_id`` for per-work signatures."""
+    """Group active curation edits by owning ``work_id`` for per-work signatures.
+
+    When ``unreadable_works`` is provided, any sharded work whose old shard was
+    missing or raised a read error during owner lookup is recorded in it so the
+    caller forces a rebuild of that work rather than reusing a potentially stale
+    shard under an updated ``curation_hash``.
+    """
     by_work: dict[str, list[tuple[str, str, Mapping[str, Any]]]] = {}
     if not edits:
         return by_work
@@ -515,6 +523,8 @@ def resolve_edit_owners(
                 if wid not in known_works:
                     continue
                 if not _plain(old_conn.shard_path(wid)):
+                    if unreadable_works is not None:
+                        unreadable_works.add(wid)
                     continue
                 try:
                     shard_db = old_conn.shard_for_work(wid)
@@ -543,6 +553,8 @@ def resolve_edit_owners(
                                     owner_map[row[0]] = row[1]
                                     unresolved_passages.discard(row[0])
                 except (ValueError, OSError, sqlite3.Error):
+                    if unreadable_works is not None:
+                        unreadable_works.add(wid)
                     continue
         else:
             for table, pending in (('sections', unresolved_sections), ('passages', unresolved_passages)):
@@ -971,6 +983,7 @@ def rollback_exact_generation(lib, target_generation: str | None = None) -> dict
                     shard_db.execute(
                         "SELECT 1 FROM passage_fts WHERE passage_fts MATCH 'probe' LIMIT 1"
                     ).fetchall()
+                    shard_db.execute('SELECT 1 FROM passage_fts_docsize LIMIT 1').fetchall()
             readers_lock = gen_root / 'readers.lock'
             if (readers_lock.exists() or readers_lock.is_symlink()) and not _plain(readers_lock):
                 raise ValueError('Exact readers lock must be an ordinary file.')
@@ -996,6 +1009,7 @@ def rollback_exact_generation(lib, target_generation: str | None = None) -> dict
                 legacy_db.execute(
                     "SELECT 1 FROM passage_fts WHERE passage_fts MATCH 'probe' LIMIT 1"
                 ).fetchall()
+                legacy_db.execute('SELECT 1 FROM passage_fts_docsize LIMIT 1').fetchall()
             pointer = {
                 'generation': info['generation'],
                 'database': info['database'],
@@ -1720,6 +1734,8 @@ def _subqueries_are_shard_local(norm: str) -> tuple[bool, list[tuple[str, str]]]
         sub_pairs, sub_tables = _referenced_tables(sub)
         if not sub_tables or sub_tables <= {'json_each'}:
             continue
+        if not _tables_proven_shard_local(sub, sub_pairs):
+            return False, outer_pairs
         span = _extract_where_span(sub)
         if span is None:
             return False, outer_pairs
@@ -1767,6 +1783,7 @@ _COMMA_JOIN_RE = re.compile(
     re.I,
 )
 _UNSAFE_JOIN_RE = re.compile(r'\b(?:cross|left|right|full|natural)\s+(?:outer\s+)?join\b', re.I)
+_BETWEEN_RE = re.compile(r'\bbetween\b', re.I)
 _JOIN_EQ_RE = re.compile(
     r'([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\s*=\s*([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)',
     re.I,
@@ -1829,11 +1846,14 @@ def _tables_proven_shard_local(norm: str, table_pairs: list[tuple[str, str]]) ->
         re.I,
     ):
         body = match.group(1).strip()
-        if body and not _has_top_level_or(body):
-            clauses.extend(_split_top_level_and(body))
+        if not body or _has_top_level_or(body) or _BETWEEN_RE.search(body):
+            return False
+        clauses.extend(_split_top_level_and(body))
     wspan = _extract_where_span(stripped_outer)
     if wspan is not None:
         wbody = stripped_outer[wspan[0]:wspan[1]]
+        if _BETWEEN_RE.search(wbody):
+            return False
         if not _has_top_level_or(wbody):
             clauses.extend(_split_top_level_and(wbody))
 

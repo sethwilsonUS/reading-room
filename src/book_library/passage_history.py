@@ -28,8 +28,8 @@ def snapshot(lib, *, work_ids=None, old_db=None):
         files = {}
         if getattr(old, 'is_sharded', False):
             targets = list(old.work_order) if work_ids is None else [wid for wid in old.work_order if wid in work_ids]
-            pending_extents = []
             for wid in targets:
+                shard_extents = []
                 try:
                     sp = old.shard_path(wid)
                     if sp.is_symlink() or not sp.is_file() or sp.lstat().st_size <= 0:
@@ -57,16 +57,16 @@ def snapshot(lib, *, work_ids=None, old_db=None):
                                 for fid in json.loads(row['data'])['file_ids']
                             },
                         }
-                        pending_extents.append((row['id'], row['work_id'], json.dumps(record, ensure_ascii=False)))
+                        shard_extents.append((row['id'], row['work_id'], json.dumps(record, ensure_ascii=False)))
                 except (ValueError, KeyError, TypeError, OSError, sqlite3.Error):
                     # Unreadable derived shards cannot supply historical extents; rebuild them without
                     # aborting history capture for readable shards or suppressing durable history writes.
                     continue
-            for extent in pending_extents:
-                if extent[0] in known:
-                    continue
-                history.execute('INSERT INTO extents VALUES(?,?,?)', extent)
-                known.add(extent[0])
+                for extent in shard_extents:
+                    if extent[0] in known:
+                        continue
+                    history.execute('INSERT INTO extents VALUES(?,?,?)', extent)
+                    known.add(extent[0])
             return
         elif work_ids is not None:
             ordered = sorted(work_ids)

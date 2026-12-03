@@ -430,6 +430,10 @@ def _snapshot(lib, config, cache, *, allowed_file_ids=None, source_bindings=None
                         )
                 passage_iter = _iter_passages()
             else:
+                if expected_generation is not None:
+                    gen_row = source.execute("SELECT value FROM metadata WHERE key='generation'").fetchone()
+                    if not gen_row or gen_row[0] != expected_generation:
+                        raise ExactGenerationChanged('The exact index changed before semantic indexing started; retry to check disk space against the current exact index.')
                 passage_iter = source.execute('SELECT p.*, w.title FROM passages p JOIN works w ON w.id=p.work_id WHERE p.boilerplate=0 ORDER BY p.work_id,p.ordinal')
             for p in passage_iter:
                 data = json.loads(p['data'])
