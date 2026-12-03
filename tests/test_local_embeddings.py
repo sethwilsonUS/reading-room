@@ -1739,3 +1739,149 @@ def test_local_candidate_hybrid_fusion_truthfulness_sharded_exact_metrics_and_cl
     ):
         with pytest.raises(ValueError):
             cli_run(parser().parse_args(bad_argv))
+
+
+def test_manifest_config_parity_shard_entry_bindings_and_nested_symlink_cache_dir(tmp_path, monkeypatch):
+    _install_socket_guard(monkeypatch)
+    root = tmp_path / 'parity-books'
+    b1 = docx(root / 'B1' / 'B1.docx', [('Heading1', 'River'), 'Copper birds gather beside the river at dawn.'])
+    lib = seed(root, [{'title': 'Parity Book', 'author': 'A. Example', 'paths': [b1]}])
+
+    custom_spec = le.LocalCandidateSpec(
+        id='prefix-drift-candidate',
+        model_id='example/prefix-drift',
+        revision='b' * 40,
+        license='Apache-2.0',
+        dimensions=64,
+        mrl_dimensions=(32, 64),
+        max_seq_length=512,
+        window_max_tokens=128,
+        window_overlap_tokens=16,
+        architecture='TestModel',
+        model_type='test',
+        pooling='mean',
+        parameters=1000,
+        weight_format='safetensors',
+        weight_dtype='float32',
+        weight_bytes=4096,
+        estimated_model_memory_bytes=8192,
+        query_prefix='A: ',
+    )
+
+    class SmallEncoder(FakeLocalEncoder):
+        def _vectorize(self, texts: list[str], *, is_query: bool) -> np.ndarray:
+            arr = np.ones((len(texts), self.dimensions), dtype=np.float32)
+            return arr / np.linalg.norm(arr, axis=1, keepdims=True)
+
+    le.register_candidate(custom_spec, replace=True)
+    try:
+        enc_a = SmallEncoder(custom_spec)
+        built = le.build_local_candidate_index(lib, custom_spec.id, encoder=enc_a)
+        cand_root = lib.state / 'semantic' / 'local-candidates' / custom_spec.id
+        curr_path = cand_root / 'current.json'
+        orig_curr = json.loads(curr_path.read_text(encoding='utf-8'))
+        wid = sorted(built['works'])[0]
+
+        # 1a. Tampered config_hash in current.json MUST fail coverage, search, and retention!
+        bad_hash = json.loads(json.dumps(orig_curr))
+        bad_hash['config_hash'] = '0' * 64
+        curr_path.write_text(json.dumps(bad_hash), encoding='utf-8')
+        st_hash = le.local_candidate_coverage(lib, custom_spec.id)
+        assert st_hash['state'] == 'error' and 'config_hash' in (st_hash['error'] or '')
+        with pytest.raises(ValueError, match='config_hash'):
+            le.search_local_candidate(lib, 'copper birds', candidate_id=custom_spec.id, encoder=enc_a)
+        with pytest.raises(ValueError, match='config_hash'):
+            le._plan_candidate_retention(cand_root)
+        curr_path.write_text(json.dumps(orig_curr), encoding='utf-8')
+
+        # 1b. Changing candidate query_prefix ("A: " -> "B: ") MUST invalidate manifest parity until rebuilt!
+        drifted_spec = le.LocalCandidateSpec(**{**custom_spec.__dict__, 'query_prefix': 'B: '})
+        le.register_candidate(drifted_spec, replace=True)
+        enc_b = SmallEncoder(drifted_spec)
+        st_drift = le.local_candidate_coverage(lib, drifted_spec.id)
+        assert st_drift['state'] == 'error' and 'pinned candidate configuration' in (st_drift['error'] or '')
+        with pytest.raises(ValueError, match='pinned candidate configuration'):
+            le.search_local_candidate(lib, 'copper birds', candidate_id=drifted_spec.id, encoder=enc_b)
+        rebuilt_b = le.build_local_candidate_index(lib, drifted_spec.id, encoder=enc_b)
+        assert rebuilt_b['changed'] is True and rebuilt_b['rebuilt_works'] == 1
+        assert le.local_candidate_coverage(lib, drifted_spec.id)['state'] == 'ready'
+
+        # 2. Tampered shard path or entry-field bindings MUST fail _validate_generation_manifest (spec=spec & spec=None)
+        #    and trigger uncertain=True in _plan_candidate_retention for sibling generations!
+        valid_manifest = json.loads(curr_path.read_text(encoding='utf-8'))
+        entry_mutations = (
+            lambda d: d['works'][wid].__setitem__('index_file', 'shards/evil_other.usearch'),
+            lambda d: d['works'][wid].__setitem__('windows_file', 'shards/evil_other.windows.sqlite3'),
+            lambda d: d['works'][wid].__setitem__('meta_file', 'shards/evil_other.json'),
+            lambda d: d['works'][wid].__setitem__('work_id', 'work_different'),
+            lambda d: d['works'][wid].__setitem__('candidate_id', 'other-candidate'),
+            lambda d: d['works'][wid].__setitem__('config_hash', '0' * 64),
+            lambda d: d['works'][wid].__setitem__('dimensions', 32),
+        )
+        for mutate in entry_mutations:
+            tampered = json.loads(json.dumps(valid_manifest))
+            mutate(tampered)
+            with pytest.raises(ValueError):
+                le._validate_generation_manifest(cand_root, tampered, spec=drifted_spec)
+            with pytest.raises(ValueError):
+                le._validate_generation_manifest(cand_root, tampered, spec=None)
+
+        # Tampering an older sibling generation's shard path forces retention into uncertain=True (zero deletions).
+        sib_gid = built['generation']
+        sib_path = cand_root / 'generations' / sib_gid / 'generation.json'
+        orig_sib = sib_path.read_bytes()
+        tampered_sib = json.loads(orig_sib)
+        tampered_sib['works'][wid]['index_file'] = 'shards/evil_other.usearch'
+        sib_path.write_text(json.dumps(tampered_sib), encoding='utf-8')
+        plan_unc = le._plan_candidate_retention(cand_root)
+        assert plan_unc['uncertain'] is True
+        assert plan_unc['removed_generation_ids'] == []
+        sib_path.write_bytes(orig_sib)
+    finally:
+        le.unregister_candidate(custom_spec.id)
+
+    # 3. Symlinked parent directory (and dangling/file parent) with non-existent nested cache leaf MUST fail closed!
+    outside_hf = tmp_path / 'outside-hf'
+    outside_hf.mkdir()
+    sym_parent = tmp_path / 'sym-hf-parent'
+    sym_parent.symlink_to(outside_hf, target_is_directory=True)
+    dangling_parent = tmp_path / 'dangling-hf-parent'
+    dangling_parent.symlink_to(tmp_path / 'does-not-exist')
+    file_parent = tmp_path / 'file-hf-parent'
+    file_parent.write_text('not a dir', encoding='utf-8')
+
+    hub_called = {'count': 0}
+    fake_hub = ModuleType('huggingface_hub')
+
+    def spy_download(**_kwargs):
+        hub_called['count'] += 1
+        raise AssertionError('snapshot_download must never be called for symlinked/non-dir cache ancestors!')
+
+    fake_hub.snapshot_download = spy_download  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, 'huggingface_hub', fake_hub)
+    monkeypatch.setattr(le, '_package_available', lambda _name: True)
+
+    for bad_cache in (
+        sym_parent / 'nested_cache',
+        sym_parent / 'deep' / 'nested_cache',
+        dangling_parent / 'nested_cache',
+        file_parent / 'nested_cache',
+    ):
+        with pytest.raises(ValueError, match='ordinary directory'):
+            le._validate_cache_dir(bad_cache)
+        with pytest.raises(ValueError, match='ordinary directory'):
+            le.download_candidate_model(
+                'qwen3-embedding-0.6b',
+                confirm_download=True,
+                cache_dir=bad_cache,
+                free_space=lambda _p: 50_000_000_000,
+            )
+    # Default HF_HUB_CACHE env var pointing beneath a symlinked parent is ALSO rejected before contacting Hub!
+    monkeypatch.setenv('HF_HUB_CACHE', str(sym_parent / 'env_nested_cache'))
+    with pytest.raises(ValueError, match='ordinary directory'):
+        le.download_candidate_model(
+            'qwen3-embedding-0.6b',
+            confirm_download=True,
+            free_space=lambda _p: 50_000_000_000,
+        )
+    assert hub_called['count'] == 0

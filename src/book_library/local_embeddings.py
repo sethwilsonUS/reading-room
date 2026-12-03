@@ -289,6 +289,19 @@ def _validate_device(device: Any) -> str | None:
     return cleaned
 
 
+def _check_ordinary_cache_path(target: Path) -> Path:
+    """Validate that `target` (or its deepest existing ancestor) is an ordinary directory."""
+    cur = target
+    while not cur.exists() and not cur.is_symlink():
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    if cur.is_symlink() or not _plain(cur, directory=True):
+        raise ValueError('Model cache directory must be an ordinary directory, not a file or symbolic link.')
+    return cur
+
+
 def _validate_cache_dir(cache_dir: str | Path | None) -> Path | None:
     if cache_dir is None:
         return None
@@ -300,8 +313,7 @@ def _validate_cache_dir(cache_dir: str | Path | None) -> Path | None:
         raise ValueError('Model cache directory must be a path or string.')
     _validate_text(raw, 'Model cache directory', allow_newlines=False, require_nonempty=True)
     target = Path(raw).expanduser()
-    if target.is_symlink() or (target.exists() and not _plain(target, directory=True)):
-        raise ValueError('Model cache directory must be an ordinary directory, not a file or symbolic link.')
+    _check_ordinary_cache_path(target)
     return target
 
 
@@ -618,15 +630,9 @@ def download_candidate_model(
     margin = _validate_margin(margin_bytes)
     validated_cache = _validate_cache_dir(cache_dir)
     target_cache = validated_cache if validated_cache is not None else _default_hf_cache_dir()
-    if target_cache.is_symlink() or (target_cache.exists() and not _plain(target_cache, directory=True)):
-        raise ValueError('Model cache directory must be an ordinary directory, not a file or symbolic link.')
+    probe = _check_ordinary_cache_path(target_cache)
     # Check free space before contacting Hugging Face Hub.
     estimated_peak = int(math.ceil(spec.weight_bytes * _DOWNLOAD_PEAK_MULTIPLIER))
-    probe = target_cache
-    while probe.is_symlink() or not probe.exists():
-        if probe.parent == probe:
-            break
-        probe = probe.parent
     raw_free = free_space(probe) if free_space is not None else int(shutil.disk_usage(probe).free)
     if type(raw_free) is not int or raw_free < 0:
         raise ValueError('Free-space provider must return a nonnegative integer byte count.')
@@ -2757,13 +2763,22 @@ def _validate_generation_manifest(
     cfg = meta.get('config')
     if not isinstance(cfg, dict):
         raise ValueError('Local semantic generation manifest config must be a JSON object.')
+    cfg_cid = cfg.get('candidate_id')
+    if not _is_valid_candidate_id(cfg_cid) or meta.get('candidate_id') != cfg_cid:
+        raise ValueError('Local semantic generation manifest has a missing or mismatched candidate_id.')
+    if _is_valid_candidate_id(cand_root.name) and cfg_cid != cand_root.name:
+        raise ValueError('Local semantic generation manifest candidate_id disagrees with its directory.')
+    cfg_dims = cfg.get('dimensions')
+    if not (_is_strict_int(cfg_dims) and 1 <= cfg_dims <= 8192):
+        raise ValueError('Local semantic generation manifest has invalid config dimensions.')
+    config_hash = meta.get('config_hash')
+    if not isinstance(config_hash, str) or not _SHA256_RE.fullmatch(config_hash):
+        raise ValueError('Local semantic generation manifest has a missing or invalid config_hash.')
+    if config_hash != provider.canonical_hash(cfg):
+        raise ValueError('Local semantic generation manifest config_hash disagrees with its config.')
     if spec is not None:
-        if (
-            cfg.get('candidate_id') != spec.id
-            or cfg.get('model') != spec.model_id
-            or cfg.get('model_revision') != spec.revision
-            or cfg.get('dimensions') != spec.dimensions
-        ):
+        expected_cfg = candidate_config(spec)
+        if cfg != expected_cfg or config_hash != provider.canonical_hash(expected_cfg):
             raise ValueError('Local semantic generation manifest does not match pinned candidate configuration.')
     works = meta.get('works')
     if not isinstance(works, dict):
@@ -2789,6 +2804,14 @@ def _validate_generation_manifest(
         sid = entry.get('shard_id')
         if not isinstance(sid, str) or not _SHARD_ID_RE.fullmatch(sid):
             raise ValueError(f'Local semantic work "{wid}" has an invalid shard ID.')
+        if entry.get('work_id') != wid:
+            raise ValueError(f'Local semantic work "{wid}" has a mismatched shard work_id.')
+        if entry.get('candidate_id') != cfg_cid:
+            raise ValueError(f'Local semantic work "{wid}" has a mismatched shard candidate_id.')
+        if entry.get('config_hash') != config_hash:
+            raise ValueError(f'Local semantic work "{wid}" has a mismatched shard config_hash.')
+        if not (_is_strict_int(entry.get('dimensions')) and entry.get('dimensions') == cfg_dims):
+            raise ValueError(f'Local semantic work "{wid}" has mismatched shard dimensions.')
         wc = entry.get('window_count')
         ib = entry.get('index_bytes')
         wb = entry.get('windows_bytes')
@@ -2801,6 +2824,12 @@ def _validate_generation_manifest(
         _safe_rel_path(cand_root, entry.get('index_file'))
         _safe_rel_path(cand_root, entry.get('windows_file'))
         _safe_rel_path(cand_root, entry.get('meta_file'))
+        if (
+            entry.get('index_file') != f'shards/{sid}.usearch'
+            or entry.get('windows_file') != f'shards/{sid}.windows.sqlite3'
+            or entry.get('meta_file') != f'shards/{sid}.json'
+        ):
+            raise ValueError(f'Local semantic work "{wid}" shard paths disagree with shard_id "{sid}".')
     if len(works) != meta['coverage_books'] or len(works) != meta['shard_count'] or counted_windows != meta['windows']:
         raise ValueError('Local semantic generation manifest counts disagree with work shard entries.')
     return meta
