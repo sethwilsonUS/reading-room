@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass
+import errno
 import fcntl
 import hashlib
 import importlib.util
@@ -133,6 +134,7 @@ _MODEL_SEGMENT_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$')
 _REVISION_RE = re.compile(r'^[0-9a-f]{40,64}$')
 _GEN_ID_RE = re.compile(r'^lsem_[0-9a-f]{20}$')
 _SHARD_ID_RE = re.compile(r'^locshard_[0-9a-f]{24}$')
+_SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 _MAX_QUERY_LENGTH = 1500
 _MIN_SHARD_OVERHEAD_BYTES = 64 * 1024
 _SHARD_PEAK_MULTIPLIER = 1.20
@@ -256,6 +258,24 @@ def _is_strict_int(value: Any) -> bool:
     return type(value) is int
 
 
+def _assert_no_surrogates(value: Any, *, context: str = 'value') -> None:
+    """Reject unpaired UTF-16 surrogates recursively before UTF-8 hashing or serialization."""
+    if isinstance(value, str):
+        try:
+            value.encode('utf-8')
+        except UnicodeEncodeError:
+            raise ValueError(f'Invalid UTF-8 text (unpaired surrogate) in {context}.') from None
+        return
+    if isinstance(value, dict):
+        for k, v in value.items():
+            _assert_no_surrogates(k, context=context)
+            _assert_no_surrogates(v, context=context)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _assert_no_surrogates(item, context=context)
+
+
 def _validate_candidate_id(candidate_id: Any) -> str:
     if not isinstance(candidate_id, str) or not _CANDIDATE_ID_RE.fullmatch(candidate_id):
         raise ValueError(
@@ -324,6 +344,14 @@ def _validate_spec(spec: LocalCandidateSpec) -> LocalCandidateSpec:
             raise ValueError('Local embedding MRL dimensions must be integers in [1, dimensions].')
     if not isinstance(spec.query_prefix, str) or not isinstance(spec.passage_prefix, str):
         raise ValueError('Local embedding query_prefix and passage_prefix must be strings.')
+    for field_name in (
+        'id', 'model_id', 'revision', 'license', 'architecture', 'model_type', 'pooling',
+        'weight_format', 'weight_dtype', 'query_prefix', 'passage_prefix', 'normalization',
+        'metric', 'backend', 'languages', 'model_card_url', 'notes',
+    ):
+        val = getattr(spec, field_name)
+        if isinstance(val, str):
+            _assert_no_surrogates(val, context=f'candidate spec {field_name}')
     return spec
 
 
@@ -980,20 +1008,79 @@ def _safe_rel_path(root: Path, relative: Any) -> Path:
     return resolved
 
 
-def _read_json_strict_dict(path: Path) -> dict[str, Any] | None:
-    """Return parsed dict, None if file does not exist, or raise ValueError if symlink/malformed/null."""
-    if path.is_symlink():
-        raise ValueError(f'Local semantic metadata must not be a symbolic link: {path.name}')
-    if not path.exists():
-        return None
-    if not _plain(path):
-        raise ValueError(f'Local semantic metadata must be an ordinary file: {path.name}')
+def _open_regular_nofollow(path: Path, flags: int, mode: int = 0o600) -> int:
+    """Atomically open an ordinary regular file without following symlinks or blocking on FIFOs."""
+    open_flags = flags | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0)
     try:
-        parsed = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, json.JSONDecodeError) as exc:
+        fd = os.open(path, open_flags, mode)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
+            raise ValueError(f'Local semantic path must be an ordinary regular file: {path.name}') from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f'Local semantic path must be an ordinary regular file: {path.name}')
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _fsync_file(path: Path) -> None:
+    """Flush a regular file's bytes and metadata to disk without following symlinks."""
+    fd = _open_regular_nofollow(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(path: Path) -> None:
+    """Flush directory entry changes (mkdir/rename/unlink) without following symlinks."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_DIRECTORY', 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f'Local semantic path must be an ordinary directory: {path.name}') from None
+        raise
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EROFS, errno.EBADF):
+            raise
+    finally:
+        os.close(fd)
+
+
+def _sha256_file(path: Path) -> str:
+    """Stream lowercase 64-hex SHA-256 of an ordinary regular file without following symlinks."""
+    fd = _open_regular_nofollow(path, os.O_RDONLY)
+    h = hashlib.sha256()
+    with os.fdopen(fd, 'rb') as stream:
+        for chunk in iter(lambda: stream.read(65536), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _read_json_strict_dict(path: Path) -> dict[str, Any] | None:
+    """Return parsed dict, None if missing, or raise ValueError if symlink/non-file/malformed/surrogate."""
+    try:
+        fd = _open_regular_nofollow(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    try:
+        with os.fdopen(fd, 'rb') as stream:
+            raw_text = stream.read().decode('utf-8')
+        parsed = json.loads(raw_text)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f'Local semantic metadata is unreadable ({path.name}).') from exc
     if not isinstance(parsed, dict):
         raise ValueError(f'Local semantic metadata must be a JSON object ({path.name}).')
+    _assert_no_surrogates(parsed, context=f'metadata ({path.name})')
     return parsed
 
 
@@ -1001,22 +1088,48 @@ def _read_json_strict_dict(path: Path) -> dict[str, Any] | None:
 def _candidate_reader(cand_root: Path, *, create: bool = False):
     """Shared reader lock preventing compaction from removing shards while queries run.
 
-    When `cand_root` does not exist and `create=False`, short-circuits without creating
-    any directory or lock file so queries on unbuilt candidates stay zero-write.
-    Once `cand_root` exists, ALWAYS acquires `LOCK_SH` on `readers.lock`.
+    Yields `True` when `LOCK_SH` is held on `readers.lock`, or `False` when `cand_root`
+    does not exist and `create=False` (keeping unbuilt candidate lookups strictly zero-write).
+    Callers MUST NOT read `current.json` or shards when `False` is yielded; if `cand_root`
+    appeared concurrently, callers must re-enter `_candidate_reader` to acquire `LOCK_SH`.
     """
     if cand_root.is_symlink() or (cand_root.exists() and not _plain(cand_root, directory=True)):
         raise ValueError('Local semantic candidate directory must be an ordinary directory.')
     if not cand_root.exists():
         if not create:
-            yield
+            yield False
             return
         cand_root.mkdir(parents=True, exist_ok=True)
+        _fsync_dir(cand_root.parent)
     lock_path = cand_root / 'readers.lock'
-    if lock_path.is_symlink() or (lock_path.exists() and not _plain(lock_path)):
-        raise ValueError('Local semantic readers lock must be an ordinary file.')
-    with lock_path.open('a+') as lock:
+    try:
+        fd = _open_regular_nofollow(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    except FileNotFoundError:
+        if not create and not cand_root.exists():
+            yield False
+            return
+        raise
+    with os.fdopen(fd, 'r+') as lock:
         fcntl.flock(lock, fcntl.LOCK_SH)
+        try:
+            yield True
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def _candidate_writer(folder: Path):
+    """Exclusive writer lock on an ordinary `writer.lock` without following symlinks."""
+    if folder.is_symlink() or (folder.exists() and not _plain(folder, directory=True)):
+        raise ValueError(f'Local semantic directory must be an ordinary directory: {folder.name}')
+    created = not folder.exists()
+    if created:
+        folder.mkdir(parents=True, exist_ok=True)
+        _fsync_dir(folder.parent)
+    lock_path = folder / 'writer.lock'
+    fd = _open_regular_nofollow(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    with os.fdopen(fd, 'r+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             yield
         finally:
@@ -1026,10 +1139,9 @@ def _candidate_reader(cand_root: Path, *, create: bool = False):
 def _ensure_readers_lock_file(cand_root: Path) -> None:
     """Create the ordinary `readers.lock` sentinel inside an existing candidate directory."""
     lock_path = cand_root / 'readers.lock'
-    if lock_path.is_symlink() or (lock_path.exists() and not _plain(lock_path)):
-        raise ValueError('Local semantic readers lock must be an ordinary file.')
-    with lock_path.open('a+'):
-        pass
+    fd = _open_regular_nofollow(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    os.close(fd)
+    _fsync_dir(cand_root)
 
 
 # ---------------------------------------------------------------------------
@@ -1068,10 +1180,15 @@ def _begin_local_op(
     folder = cand_root / 'operations'
     if folder.is_symlink() or (folder.exists() and not _plain(folder, directory=True)):
         raise ValueError('Local semantic operations require an ordinary directory.')
+    created_folder = not folder.exists()
+    if created_folder:
+        folder.mkdir(parents=True, exist_ok=True)
+        _fsync_dir(cand_root)
     path = _local_op_path(cand_root, kind, identity)
-    if path.is_symlink():
-        raise ValueError('Local semantic operation journal must not be a symbolic link.')
+    if path.is_symlink() or (path.exists() and not _plain(path)):
+        raise ValueError('Local semantic operation journal must be an ordinary file.')
     atomic_json(path, op)
+    _fsync_dir(folder)
     return op
 
 
@@ -1079,6 +1196,8 @@ def _finish_local_op(cand_root: Path, kind: str, identity: str) -> None:
     path = _local_op_path(cand_root, kind, identity)
     if _plain(path):
         path.unlink(missing_ok=True)
+        if _plain(path.parent, directory=True):
+            _fsync_dir(path.parent)
 
 
 def _read_local_ops(cand_root: Path) -> tuple[dict[tuple[str, str], dict[str, Any]], list[str]]:
@@ -1146,6 +1265,7 @@ def _normalize_work_ids(work_ids: Sequence[str] | set[str] | frozenset[str] | No
     for raw in work_ids:
         if not isinstance(raw, str) or not raw.strip():
             raise ValueError('Each work ID must be a non-empty string.')
+        _assert_no_surrogates(raw, context='work_id')
         wid = raw.strip()
         if wid not in seen:
             seen.add(wid)
@@ -1159,10 +1279,19 @@ def _open_local_cache(cand_root: Path) -> sqlite3.Connection:
     folder = cand_root / 'cache'
     if folder.is_symlink() or (folder.exists() and not _plain(folder, directory=True)):
         raise ValueError('Local semantic cache directory must be an ordinary directory.')
-    folder.mkdir(parents=True, exist_ok=True)
+    created_folder = not folder.exists()
+    if created_folder:
+        folder.mkdir(parents=True, exist_ok=True)
+        _fsync_dir(cand_root)
     db_path = folder / 'content.sqlite3'
-    if db_path.is_symlink():
-        raise ValueError('Local semantic cache database must not be a symbolic link.')
+    for candidate_file in (
+        db_path,
+        folder / 'content.sqlite3-wal',
+        folder / 'content.sqlite3-shm',
+        folder / 'content.sqlite3-journal',
+    ):
+        if candidate_file.is_symlink() or (candidate_file.exists() and not _plain(candidate_file)):
+            raise ValueError(f'Local semantic cache file must be an ordinary file: {candidate_file.name}')
     db = open_sqlite(db_path)
     db.execute('PRAGMA journal_mode=WAL')
     db.execute('PRAGMA synchronous=FULL')
@@ -1412,14 +1541,107 @@ def _validate_work_source_files(lib, file_bindings: dict[str, dict[str, Any]]) -
             raise ValueError('A library source changed after extraction; synchronize exact search and retry.')
 
 
+def _verify_shard_integrity(
+    cand_root: Path,
+    entry: Any,
+    *,
+    work_id: str,
+    spec: LocalCandidateSpec,
+    config_hash: str,
+) -> tuple[bool, str | None]:
+    """Verify a per-work shard's paths, sizes, SHA-256 checksum, USearch index, and SQLite rows."""
+    if not isinstance(entry, dict):
+        return False, f'Corrupt shard metadata for work "{work_id}" in local candidate "{spec.id}".'
+    shard_id = entry.get('shard_id')
+    if not isinstance(shard_id, str) or not _SHARD_ID_RE.fullmatch(shard_id):
+        return False, f'Invalid shard ID for work "{work_id}" in local candidate "{spec.id}".'
+    if entry.get('work_id') != work_id:
+        return False, f'Shard work_id mismatch for work "{work_id}" in local candidate "{spec.id}".'
+    if entry.get('candidate_id') != spec.id:
+        return False, f'Shard candidate_id mismatch for work "{work_id}" in local candidate "{spec.id}".'
+    if entry.get('config_hash') != config_hash:
+        return False, f'Shard config_hash mismatch for work "{work_id}" in local candidate "{spec.id}".'
+    if entry.get('dimensions') != spec.dimensions:
+        return False, f'Shard dimensions mismatch for work "{work_id}" in local candidate "{spec.id}".'
+    window_count = entry.get('window_count')
+    index_bytes = entry.get('index_bytes')
+    windows_bytes = entry.get('windows_bytes')
+    if not (_is_strict_int(window_count) and window_count > 0):
+        return False, f'Invalid window_count for work "{work_id}" in local candidate "{spec.id}".'
+    if not (_is_strict_int(index_bytes) and index_bytes > 0 and _is_strict_int(windows_bytes) and windows_bytes > 0):
+        return False, f'Invalid shard byte sizes for work "{work_id}" in local candidate "{spec.id}".'
+    expected_sha256 = entry.get('index_sha256')
+    if not isinstance(expected_sha256, str) or not _SHA256_RE.fullmatch(expected_sha256):
+        return False, f'Missing or invalid index_sha256 for work "{work_id}" in local candidate "{spec.id}".'
+    try:
+        idx_path = _safe_rel_path(cand_root, entry.get('index_file'))
+        win_path = _safe_rel_path(cand_root, entry.get('windows_file'))
+        _safe_rel_path(cand_root, entry.get('meta_file'))
+    except ValueError as exc:
+        return False, str(exc)
+    if not (_plain(idx_path) and _plain(win_path)):
+        return False, f'Local semantic shard files for work "{work_id}" are missing; rebuild "{spec.id}".'
+    if _plain_file_size(idx_path) != index_bytes or _plain_file_size(win_path) != windows_bytes:
+        return False, f'Local semantic shard "{work_id}" size disagrees with manifest; rebuild "{spec.id}".'
+    for suffix in ('-wal', '-shm', '-journal'):
+        sidecar = Path(str(win_path) + suffix)
+        if sidecar.is_symlink() or (sidecar.exists() and not _plain(sidecar)):
+            return False, f'Local semantic shard sidecar must be an ordinary file: {sidecar.name}'
+    try:
+        actual_sha256 = _sha256_file(idx_path)
+    except (OSError, ValueError) as exc:
+        return False, f'Local semantic shard "{work_id}" index is unreadable: {exc}'
+    if actual_sha256 != expected_sha256:
+        return False, f'Local semantic shard "{work_id}" index checksum disagrees with manifest; rebuild "{spec.id}".'
+
+    from usearch.index import Index
+
+    index = None
+    try:
+        index = Index.restore(str(idx_path), view=True)
+        if index.ndim != spec.dimensions or len(index) != window_count:
+            return False, f'Local semantic shard "{work_id}" vector index disagrees with manifest; rebuild "{spec.id}".'
+    except (RuntimeError, OSError, ValueError):
+        return False, f'Local semantic shard "{work_id}" vector index is corrupt; rebuild "{spec.id}".'
+    finally:
+        if index is not None:
+            try:
+                index.reset()
+            except Exception:
+                pass
+
+    try:
+        with open_sqlite(win_path.as_uri() + '?mode=ro', uri=True) as wdb:
+            qc = wdb.execute('PRAGMA quick_check(1)').fetchall()
+            if qc != [('ok',)]:
+                return False, f'Local semantic shard "{work_id}" SQLite integrity check failed; rebuild "{spec.id}".'
+            meta_rows = dict(wdb.execute('SELECT key, value FROM metadata').fetchall())
+            if (
+                meta_rows.get('shard_id') != shard_id
+                or meta_rows.get('work_id') != work_id
+                or meta_rows.get('candidate_id') != spec.id
+                or meta_rows.get('config_hash') != config_hash
+                or meta_rows.get('index_sha256') != expected_sha256
+            ):
+                return False, f'Local semantic shard "{work_id}" metadata disagrees with manifest; rebuild "{spec.id}".'
+            agg = wdb.execute(
+                'SELECT COUNT(*), MIN(ordinal), MAX(ordinal), COUNT(DISTINCT work_id), MIN(work_id) FROM windows'
+            ).fetchone()
+            if agg is None or tuple(agg) != (window_count, 0, window_count - 1, 1, work_id):
+                return False, f'Local semantic shard "{work_id}" window rows disagree with manifest; rebuild "{spec.id}".'
+    except (sqlite3.Error, RuntimeError, OSError, ValueError):
+        return False, f'Local semantic shard "{work_id}" window database is corrupt; rebuild "{spec.id}".'
+    return True, None
+
+
 def _can_reuse_shard(
     cand_root: Path,
     prev_entry: Any,
     *,
     work_id: str,
+    spec: LocalCandidateSpec,
     expected_fingerprint: str,
     expected_config_hash: str,
-    expected_dimensions: int,
     active_ops: dict[tuple[str, str], dict[str, Any]] | None = None,
 ) -> bool:
     if not isinstance(prev_entry, dict):
@@ -1431,31 +1653,16 @@ def _can_reuse_shard(
         return False
     if _local_op_path(cand_root, 'shard', shard_id).exists():
         return False
-    if prev_entry.get('work_id') != work_id:
-        return False
     if prev_entry.get('work_fingerprint') != expected_fingerprint:
         return False
-    if prev_entry.get('config_hash') != expected_config_hash:
-        return False
-    if prev_entry.get('dimensions') != expected_dimensions:
-        return False
-    window_count = prev_entry.get('window_count')
-    index_bytes = prev_entry.get('index_bytes')
-    windows_bytes = prev_entry.get('windows_bytes')
-    if not (_is_strict_int(window_count) and window_count > 0):
-        return False
-    if not (_is_strict_int(index_bytes) and index_bytes > 0 and _is_strict_int(windows_bytes) and windows_bytes > 0):
-        return False
-    try:
-        idx_path = _safe_rel_path(cand_root, prev_entry.get('index_file'))
-        win_path = _safe_rel_path(cand_root, prev_entry.get('windows_file'))
-    except ValueError:
-        return False
-    if not (_plain(idx_path) and _plain(win_path)):
-        return False
-    if _plain_file_size(idx_path) != index_bytes or _plain_file_size(win_path) != windows_bytes:
-        return False
-    return True
+    ok, _ = _verify_shard_integrity(
+        cand_root,
+        prev_entry,
+        work_id=work_id,
+        spec=spec,
+        config_hash=expected_config_hash,
+    )
+    return ok
 
 
 def _is_noop_build(
@@ -1469,6 +1676,7 @@ def _is_noop_build(
     spec: LocalCandidateSpec,
     force: bool,
     active_ops: dict[tuple[str, str], dict[str, Any]] | None = None,
+    reusable_by_work: dict[str, bool] | None = None,
 ) -> bool:
     if force or not isinstance(prev, dict):
         return False
@@ -1483,14 +1691,16 @@ def _is_noop_build(
     prev_works = prev['works']
     if set(prev_works) != set(works_passages):
         return False
+    if reusable_by_work is not None:
+        return all(reusable_by_work.get(wid, False) for wid in works_passages)
     return all(
         _can_reuse_shard(
             cand_root,
             prev_works.get(wid),
             work_id=wid,
+            spec=spec,
             expected_fingerprint=bucket['fingerprint'],
             expected_config_hash=config_hash,
-            expected_dimensions=spec.dimensions,
             active_ops=active_ops,
         )
         for wid, bucket in works_passages.items()
@@ -1540,7 +1750,7 @@ def estimate_local_candidate_disk(
     margin = _validate_margin(margin_bytes)
     scope_work_ids = _normalize_work_ids(work_ids)
     cand_root = _ensure_ordinary_hierarchy(lib, spec.id)
-    exact_gen, works_passages, _ = _collect_work_inputs(lib, work_ids=scope_work_ids)
+    exact_gen, works_passages, used_files = _collect_work_inputs(lib, work_ids=scope_work_ids)
     config = candidate_config(spec)
     config_hash = provider.canonical_hash(config)
 
@@ -1569,6 +1779,19 @@ def estimate_local_candidate_disk(
             observed_idx_per_win = tot_idx / tot_w
             observed_win_per_win = tot_win / tot_w
 
+    reusable_by_work: dict[str, bool] = {}
+    if not force:
+        for wid, bucket in sorted(works_passages.items()):
+            reusable_by_work[wid] = _can_reuse_shard(
+                cand_root,
+                prev_works.get(wid),
+                work_id=wid,
+                spec=spec,
+                expected_fingerprint=bucket['fingerprint'],
+                expected_config_hash=config_hash,
+                active_ops=active_ops,
+            )
+
     is_noop = _is_noop_build(
         cand_root,
         prev,
@@ -1579,6 +1802,7 @@ def estimate_local_candidate_disk(
         spec=spec,
         force=force,
         active_ops=active_ops,
+        reusable_by_work=reusable_by_work,
     )
 
     reused_works = 0
@@ -1594,15 +1818,7 @@ def estimate_local_candidate_disk(
 
     for wid, bucket in sorted(works_passages.items()):
         prev_entry = prev_works.get(wid)
-        if not force and _can_reuse_shard(
-            cand_root,
-            prev_entry,
-            work_id=wid,
-            expected_fingerprint=bucket['fingerprint'],
-            expected_config_hash=config_hash,
-            expected_dimensions=spec.dimensions,
-            active_ops=active_ops,
-        ):
+        if not force and reusable_by_work.get(wid, False):
             reused_works += 1
             estimated_total_windows += prev_entry['window_count']
             continue
@@ -1624,7 +1840,9 @@ def estimate_local_candidate_disk(
         estimated_peak = 0
     else:
         cache_init_bytes = 0 if cache_exists else 64 * 1024
-        manifest_overhead = 32 * 1024
+        # Scale manifest overhead with ALL works (reused + rebuilt) and ALL file bindings across
+        # generation.json, current.json, and atomic temp file writes (including index_sha256).
+        manifest_overhead = (len(works_passages) * 1024 + len(used_files) * 200 + 8192) * 3
         estimated_peak = int(math.ceil(
             (shard_write_bytes + cache_growth_bytes + cache_init_bytes + manifest_overhead) * _SHARD_PEAK_MULTIPLIER
         ))
@@ -1737,16 +1955,19 @@ def _write_work_shard(
 
     if len(windows) != len(vectors) or not windows:
         raise ValueError('Cannot write an empty or mismatched local semantic work shard.')
-    shards_dir.mkdir(parents=True, exist_ok=True)
+    created_shards_dir = not shards_dir.exists()
+    if created_shards_dir:
+        shards_dir.mkdir(parents=True, exist_ok=True)
+        _fsync_dir(cand_root)
     idx_final = shards_dir / f'{shard_id}.usearch'
     win_final = shards_dir / f'{shard_id}.windows.sqlite3'
     meta_final = shards_dir / f'{shard_id}.json'
     idx_pending = shards_dir / f'{shard_id}.pending.usearch'
     win_pending = shards_dir / f'{shard_id}.pending.windows.sqlite3'
 
-    for path in (idx_final, win_final, meta_final, idx_pending, win_pending):
-        if path.is_symlink():
-            raise ValueError(f'Local semantic shard path must not be a symbolic link: {path.name}')
+    for path in (idx_final, win_final, meta_final, idx_pending, win_pending, Path(str(win_pending) + '-journal')):
+        if path.is_symlink() or (path.exists() and not _plain(path)):
+            raise ValueError(f'Local semantic shard path must be an ordinary regular file: {path.name}')
     if idx_final.exists() or win_final.exists() or meta_final.exists():
         raise ValueError(f'Local semantic shard "{shard_id}" already exists; shards are immutable.')
 
@@ -1764,9 +1985,17 @@ def _write_work_shard(
             expansion_add=128,
             expansion_search=128,
         )
-        matrix = np.vstack(vectors).astype(np.float32, copy=False)
-        index.add(np.arange(len(windows), dtype=np.uint64), matrix, threads=min(6, os.cpu_count() or 4))
-        index.save(str(idx_pending))
+        try:
+            matrix = np.vstack(vectors).astype(np.float32, copy=False)
+            index.add(np.arange(len(windows), dtype=np.uint64), matrix, threads=min(6, os.cpu_count() or 4))
+            index.save(str(idx_pending))
+        finally:
+            try:
+                index.reset()
+            except Exception:
+                pass
+        _fsync_file(idx_pending)
+        index_sha256 = _sha256_file(idx_pending)
 
         db = sqlite3.connect(win_pending)
         try:
@@ -1791,9 +2020,11 @@ def _write_work_shard(
             db.execute('INSERT INTO metadata VALUES(?,?)', ('work_id', work_id))
             db.execute('INSERT INTO metadata VALUES(?,?)', ('candidate_id', spec.id))
             db.execute('INSERT INTO metadata VALUES(?,?)', ('config_hash', config_hash))
+            db.execute('INSERT INTO metadata VALUES(?,?)', ('index_sha256', index_sha256))
             db.commit()
         finally:
             db.close()
+        _fsync_file(win_pending)
 
         os.replace(idx_pending, idx_final)
         os.replace(win_pending, win_final)
@@ -1813,9 +2044,11 @@ def _write_work_shard(
             'meta_file': f'shards/{shard_id}.json',
             'index_bytes': index_bytes,
             'windows_bytes': windows_bytes,
+            'index_sha256': index_sha256,
             'built_at': now(),
         }
         atomic_json(meta_final, entry)
+        _fsync_dir(shards_dir)
         _finish_local_op(cand_root, 'shard', shard_id)
         return entry
     except Exception:
@@ -1887,7 +2120,7 @@ def build_local_candidate_index(
     embedding_seconds = 0.0
     shard_build_seconds = 0.0
 
-    with writer(cand_root):
+    with _candidate_writer(cand_root):
         # Re-check disk space inside the writer lock against TOCTOU races.
         check_local_candidate_space(
             lib,
@@ -1946,9 +2179,9 @@ def build_local_candidate_index(
                         cand_root,
                         prev_entry,
                         work_id=wid,
+                        spec=spec,
                         expected_fingerprint=bucket['fingerprint'],
                         expected_config_hash=config_hash,
-                        expected_dimensions=spec.dimensions,
                         active_ops=active_ops,
                     ):
                         reused_works += 1
@@ -2036,14 +2269,17 @@ def build_local_candidate_index(
         total_seconds = time.perf_counter() - started
 
         generation = uid('lsem')
-        gen_dir = cand_root / 'generations' / generation
+        gens_dir = cand_root / 'generations'
+        gen_dir = gens_dir / generation
         manifest_path = gen_dir / 'generation.json'
+        raw_prev_gen = prev.get('generation') if isinstance(prev, dict) else None
+        prev_gen = raw_prev_gen if (isinstance(raw_prev_gen, str) and _GEN_ID_RE.fullmatch(raw_prev_gen)) else None
 
         info: dict[str, Any] = {
             'schema_version': LOCAL_SCHEMA_VERSION,
             'format': LOCAL_GENERATION_FORMAT,
             'generation': generation,
-            'previous_generation': prev.get('generation') if isinstance(prev, dict) else None,
+            'previous_generation': prev_gen,
             'exact_generation': exact_gen,
             'candidate_id': spec.id,
             'candidate': spec.to_dict(),
@@ -2096,19 +2332,35 @@ def build_local_candidate_index(
                     'Cached local vectors and shards are safe; rerun build to publish.'
                 )
             _validate_work_source_files(lib, used_files)
+            if gens_dir.is_symlink() or (gens_dir.exists() and not _plain(gens_dir, directory=True)):
+                raise ValueError('Local semantic generations directory must be an ordinary directory.')
             _ensure_readers_lock_file(cand_root)
             _begin_local_op(cand_root, 'generation', generation, action='build')
+            created_gens_dir = not gens_dir.exists()
+            if created_gens_dir:
+                gens_dir.mkdir(parents=True, exist_ok=True)
+                _fsync_dir(cand_root)
             gen_dir.mkdir(parents=True, exist_ok=True)
+            _fsync_dir(gens_dir)
             atomic_json(manifest_path, info)
+            _fsync_dir(gen_dir)
             manifest_bytes = _plain_file_size(manifest_path) + sum(
-                _plain_file_size(cand_root / e['meta_file']) for e in new_works.values() if e.get('meta_file')
+                _plain_file_size(_safe_rel_path(cand_root, e['meta_file']))
+                for e in new_works.values()
+                if e.get('meta_file')
             )
             info['metrics']['manifest_bytes'] = manifest_bytes
             info['metrics']['index_size_bytes'] = shard_index_bytes + shard_windows_bytes + manifest_bytes
             info['metrics']['total_storage_bytes'] = _dir_logical_bytes(cand_root)
             atomic_json(manifest_path, info)
+            _fsync_dir(gen_dir)
             atomic_json(cand_root / 'current.json', info)
-            _finish_local_op(cand_root, 'generation', generation)
+            _fsync_dir(cand_root)
+            try:
+                _finish_local_op(cand_root, 'generation', generation)
+            except OSError:
+                # Generation is already durably published; compaction Step 4 reclaims stale build journals.
+                pass
 
         return {**info, 'changed': True}
 
@@ -2131,130 +2383,187 @@ def search_local_candidate(
     """Query a published per-work sharded local candidate index strictly on-device."""
     if not isinstance(query, str) or not query.strip() or len(query) > _MAX_QUERY_LENGTH:
         raise ValueError(f'Enter a semantic query of 1–{_MAX_QUERY_LENGTH} characters.')
+    _assert_no_surrogates(query, context='search query')
     spec = get_candidate(candidate_id)
     normalized_filter = _normalize_work_ids(work_ids)
     cand_root = _ensure_ordinary_hierarchy(lib, spec.id)
 
-    with _candidate_reader(cand_root, create=False):
-        info = _read_json_strict_dict(cand_root / 'current.json') if cand_root.exists() else None
-        if info is None:
-            raise ValueError(
-                f'Local embedding candidate "{spec.id}" has not been built for this library yet. '
-                f'Run `library local-embed build {spec.id}` first.'
-            )
-        info = _validate_generation_manifest(cand_root, info, spec=spec)
-        config = info['config']
-        total_windows = info['windows']
-        works_map = info['works']
-        if total_windows == 0:
-            return []
-
-        config_hash = provider.canonical_hash(config)
-        q_root = cand_root / 'queries'
-        if q_root.is_symlink() or (q_root.exists() and not _plain(q_root, directory=True)):
-            raise ValueError('Local semantic query cache directory must be an ordinary directory.')
-        q_cache_dir = q_root / config_hash
-        if q_cache_dir.is_symlink() or (q_cache_dir.exists() and not _plain(q_cache_dir, directory=True)):
-            raise ValueError('Local semantic query cache directory must be an ordinary directory.')
-        q_stem = provider.canonical_hash({'query': query, 'kind': 'query', 'config': config})
-        q_path = q_cache_dir / f'{q_stem}.npy'
-
-        if q_path.is_symlink():
-            raise ValueError('Local semantic query cache file must not be a symbolic link.')
-        if _plain(q_path):
-            q_vec = provider._load_vectors(q_path, 1, spec.dimensions)[0]
-        else:
-            _, resolved_encoder = resolve_encoder(spec.id, encoder=encoder, device=device, cache_dir=cache_dir)
-            if callable(getattr(resolved_encoder, 'count_tokens', None)):
-                token_count = resolved_encoder.count_tokens(spec.query_prefix + query)
-                limit_tokens = min(spec.max_seq_length, int(getattr(resolved_encoder, 'max_seq_length', spec.max_seq_length)))
-                if token_count > limit_tokens:
-                    raise ValueError(
-                        f'Query exceeds "{spec.id}" max sequence length ({limit_tokens} tokens).'
-                    )
-            matrix = resolved_encoder.encode_queries([query])
-            matrix = provider._validate_vectors(matrix, 1, spec.dimensions)
-            if q_cache_dir.is_symlink():
-                raise ValueError('Local semantic query cache directory must not be a symbolic link.')
-            with writer(q_cache_dir):
-                provider._save_vectors(q_path, matrix)
-            q_vec = matrix[0]
-
-        from usearch.index import Index
-
-        limit = max(1, min(int(limit), 200))
-        per_shard_k = max(25, limit * 2)
-        filter_works = set(normalized_filter) if normalized_filter is not None else None
-        candidates: list[tuple[float, str, str, str, int, int]] = []
-
-        for wid in sorted(works_map):
-            if filter_works is not None and wid not in filter_works:
-                continue
-            entry = works_map[wid]
-            if not isinstance(entry, dict):
-                raise ValueError(f'Corrupt shard metadata for work "{wid}" in local candidate "{spec.id}".')
-            w_count = entry.get('window_count')
-            if not _is_strict_int(w_count) or w_count <= 0:
+    for _attempt in range(3):
+        with _candidate_reader(cand_root, create=False) as locked:
+            if not locked:
+                if cand_root.exists() or cand_root.is_symlink():
+                    cand_root = _ensure_ordinary_hierarchy(lib, spec.id)
+                    continue
                 raise ValueError(
-                    f'Corrupt shard metadata (invalid window_count) for work "{wid}" in local candidate "{spec.id}".'
+                    f'Local embedding candidate "{spec.id}" has not been built for this library yet. '
+                    f'Run `library local-embed build {spec.id}` first.'
                 )
-            idx_path = _safe_rel_path(cand_root, entry.get('index_file'))
-            win_path = _safe_rel_path(cand_root, entry.get('windows_file'))
-            if not _plain(idx_path) or not _plain(win_path):
-                raise ValueError(f'Local semantic shard files for work "{wid}" are missing; rebuild "{spec.id}".')
-            index = Index.restore(str(idx_path), view=True)
-            if index.ndim != spec.dimensions or len(index) != w_count:
-                raise ValueError(f'Local semantic shard "{wid}" does not match its manifest; rebuild "{spec.id}".')
-            matches = index.search(q_vec, min(w_count, per_shard_k))
-            ordinals = [int(m.key) for m in matches]
-            if not ordinals:
-                continue
-            dist_by_ord = {int(m.key): float(m.distance) for m in matches}
-            placeholders = ','.join('?' * len(ordinals))
-            with open_sqlite(win_path.as_uri() + '?mode=ro', uri=True) as wdb:
-                rows = wdb.execute(
-                    f'SELECT ordinal, passage_id, work_id, id, char_start, char_end '
-                    f'FROM windows WHERE ordinal IN ({placeholders})',
-                    ordinals,
-                ).fetchall()
-            for row in rows:
-                ord_key = int(row[0])
-                candidates.append((
-                    dist_by_ord[ord_key],
-                    str(row[2]),
-                    str(row[1]),
-                    str(row[3]),
-                    int(row[4]),
-                    int(row[5]),
-                ))
+            info = _read_json_strict_dict(cand_root / 'current.json')
+            if info is None:
+                raise ValueError(
+                    f'Local embedding candidate "{spec.id}" has not been built for this library yet. '
+                    f'Run `library local-embed build {spec.id}` first.'
+                )
+            info = _validate_generation_manifest(cand_root, info, spec=spec)
+            config = info['config']
+            total_windows = info['windows']
+            works_map = info['works']
+            if total_windows == 0:
+                return []
 
-        # Deterministic tie-breaking independent of shard rebuild order.
-        candidates.sort(key=lambda item: (round(item[0], 12), item[1], item[2], item[3]))
-        seen: set[str] = set()
-        results: list[dict[str, Any]] = []
-        scope_label = str(info.get('scope') or 'whole library')
-        for dist, wid, pid, win_id, char_start, char_end in candidates:
-            if pid in seen:
-                continue
-            seen.add(pid)
+            config_hash = provider.canonical_hash(config)
+            filter_works = set(normalized_filter) if normalized_filter is not None else None
+            target_wids = [wid for wid in sorted(works_map) if filter_works is None or wid in filter_works]
+
+            # Preflight shard integrity (checksum, USearch view, SQLite metadata & rows)
+            # BEFORE encoding or caching the query vector.
+            for wid in target_wids:
+                ok, reason = _verify_shard_integrity(
+                    cand_root,
+                    works_map[wid],
+                    work_id=wid,
+                    spec=spec,
+                    config_hash=config_hash,
+                )
+                if not ok:
+                    raise ValueError(reason or f'Local semantic shard "{wid}" failed integrity verification; rebuild "{spec.id}".')
+
+            q_root = cand_root / 'queries'
+            if q_root.is_symlink() or (q_root.exists() and not _plain(q_root, directory=True)):
+                raise ValueError('Local semantic query cache directory must be an ordinary directory.')
+            q_cache_dir = q_root / config_hash
+            if q_cache_dir.is_symlink() or (q_cache_dir.exists() and not _plain(q_cache_dir, directory=True)):
+                raise ValueError('Local semantic query cache directory must be an ordinary directory.')
+            q_stem = provider.canonical_hash({'query': query, 'kind': 'query', 'config': config})
+            q_path = q_cache_dir / f'{q_stem}.npy'
+
+            if q_path.is_symlink() or (q_path.exists() and not _plain(q_path)):
+                raise ValueError('Local semantic query cache file must be an ordinary regular file.')
+            q_vec: np.ndarray | None = None
             try:
-                lib.read(pid, context=0, offset=char_start, max_chars=500)
-            except ValueError:
-                continue
-            results.append({
-                'passage_id': pid,
-                'work_id': wid,
-                'window_id': win_id,
-                'char_start': char_start,
-                'char_end': char_end,
-                'distance': float(dist),
-                'scope': scope_label,
-                'candidate_id': spec.id,
-                'local_only': True,
-            })
-            if len(results) >= limit:
-                break
-        return results
+                q_fd = _open_regular_nofollow(q_path, os.O_RDONLY)
+            except FileNotFoundError:
+                q_fd = None
+            if q_fd is not None:
+                try:
+                    with os.fdopen(q_fd, 'rb') as q_stream:
+                        q_vec = provider._validate_vectors(
+                            np.load(q_stream, allow_pickle=False), 1, spec.dimensions
+                        )[0]
+                except (OSError, ValueError, EOFError) as exc:
+                    raise ValueError(f'Local semantic query cache is invalid ({q_path.name}); remove it and retry.') from exc
+            else:
+                _, resolved_encoder = resolve_encoder(spec.id, encoder=encoder, device=device, cache_dir=cache_dir)
+                if callable(getattr(resolved_encoder, 'count_tokens', None)):
+                    token_count = resolved_encoder.count_tokens(spec.query_prefix + query)
+                    limit_tokens = min(spec.max_seq_length, int(getattr(resolved_encoder, 'max_seq_length', spec.max_seq_length)))
+                    if token_count > limit_tokens:
+                        raise ValueError(
+                            f'Query exceeds "{spec.id}" max sequence length ({limit_tokens} tokens).'
+                        )
+                matrix = resolved_encoder.encode_queries([query])
+                matrix = provider._validate_vectors(matrix, 1, spec.dimensions)
+                if q_root.is_symlink() or (q_root.exists() and not _plain(q_root, directory=True)):
+                    raise ValueError('Local semantic query cache directory must be an ordinary directory.')
+                if not q_root.exists():
+                    q_root.mkdir(parents=True, exist_ok=True)
+                    _fsync_dir(cand_root)
+                with _candidate_writer(q_cache_dir):
+                    if q_path.is_symlink() or (q_path.exists() and not _plain(q_path)):
+                        raise ValueError('Local semantic query cache file must be an ordinary regular file.')
+                    provider._save_vectors(q_path, matrix)
+                    _fsync_dir(q_cache_dir)
+                q_vec = matrix[0]
+
+            from usearch.index import Index
+
+            limit = max(1, min(int(limit), 200))
+            per_shard_k = max(25, limit * 2)
+            candidates: list[tuple[float, str, str, str, int, int]] = []
+
+            for wid in target_wids:
+                entry = works_map[wid]
+                w_count = entry['window_count']
+                idx_path = _safe_rel_path(cand_root, entry['index_file'])
+                win_path = _safe_rel_path(cand_root, entry['windows_file'])
+                index = None
+                try:
+                    index = Index.restore(str(idx_path), view=True)
+                    if index.ndim != spec.dimensions or len(index) != w_count:
+                        raise ValueError(f'Local semantic shard "{wid}" does not match its manifest; rebuild "{spec.id}".')
+                    matches = index.search(q_vec, min(w_count, per_shard_k))
+                    ordinals = [int(m.key) for m in matches]
+                    dist_by_ord = {int(m.key): float(m.distance) for m in matches}
+                except ValueError:
+                    raise
+                except (RuntimeError, OSError) as exc:
+                    raise ValueError(f'Local semantic shard "{wid}" vector search failed; rebuild "{spec.id}".') from exc
+                finally:
+                    if index is not None:
+                        try:
+                            index.reset()
+                        except Exception:
+                            pass
+                if not ordinals:
+                    continue
+                placeholders = ','.join('?' * len(ordinals))
+                try:
+                    with open_sqlite(win_path.as_uri() + '?mode=ro', uri=True) as wdb:
+                        rows = wdb.execute(
+                            f'SELECT ordinal, passage_id, work_id, id, char_start, char_end '
+                            f'FROM windows WHERE ordinal IN ({placeholders})',
+                            ordinals,
+                        ).fetchall()
+                except (sqlite3.Error, RuntimeError, OSError) as exc:
+                    raise ValueError(f'Local semantic shard "{wid}" window database failed; rebuild "{spec.id}".') from exc
+                if len(rows) != len(ordinals):
+                    raise ValueError(f'Local semantic shard "{wid}" is missing matched window rows; rebuild "{spec.id}".')
+                for row in rows:
+                    ord_key = int(row[0])
+                    row_wid = str(row[2])
+                    if row_wid != wid or ord_key not in dist_by_ord:
+                        raise ValueError(f'Local semantic shard "{wid}" returned mismatched window data; rebuild "{spec.id}".')
+                    candidates.append((
+                        dist_by_ord[ord_key],
+                        row_wid,
+                        str(row[1]),
+                        str(row[3]),
+                        int(row[4]),
+                        int(row[5]),
+                    ))
+
+            # Deterministic tie-breaking independent of shard rebuild order.
+            candidates.sort(key=lambda item: (round(item[0], 12), item[1], item[2], item[3]))
+            seen: set[str] = set()
+            results: list[dict[str, Any]] = []
+            scope_label = str(info.get('scope') or 'whole library')
+            for dist, wid, pid, win_id, char_start, char_end in candidates:
+                if pid in seen:
+                    continue
+                seen.add(pid)
+                try:
+                    lib.read(pid, context=0, offset=char_start, max_chars=500)
+                except ValueError:
+                    continue
+                results.append({
+                    'passage_id': pid,
+                    'work_id': wid,
+                    'window_id': win_id,
+                    'char_start': char_start,
+                    'char_end': char_end,
+                    'distance': float(dist),
+                    'scope': scope_label,
+                    'candidate_id': spec.id,
+                    'local_only': True,
+                })
+                if len(results) >= limit:
+                    break
+            return results
+
+    raise ValueError(
+        f'Local embedding candidate "{spec.id}" has not been built for this library yet. '
+        f'Run `library local-embed build {spec.id}` first.'
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2271,6 +2580,7 @@ def _validate_generation_manifest(
     """Validate a sharded local generation manifest strictly; raise ValueError on any corruption."""
     if not isinstance(meta, dict):
         raise ValueError('Local semantic generation manifest must be a JSON object.')
+    _assert_no_surrogates(meta, context='local semantic generation manifest')
     if meta.get('format') != LOCAL_GENERATION_FORMAT:
         raise ValueError('Local semantic generation manifest has an unsupported format.')
     gen_id = meta.get('generation')
@@ -2278,6 +2588,12 @@ def _validate_generation_manifest(
         raise ValueError('Local semantic generation manifest has an invalid generation ID.')
     if expected_gen_id is not None and gen_id != expected_gen_id:
         raise ValueError('Local semantic generation manifest ID does not match its directory.')
+    prev_gen = meta.get('previous_generation')
+    if prev_gen is not None and (not isinstance(prev_gen, str) or not _GEN_ID_RE.fullmatch(prev_gen)):
+        raise ValueError('Local semantic generation manifest has an invalid previous_generation.')
+    built_at = meta.get('built_at')
+    if not isinstance(built_at, str) or not built_at.strip():
+        raise ValueError('Local semantic generation manifest is missing built_at.')
     cfg = meta.get('config')
     if not isinstance(cfg, dict):
         raise ValueError('Local semantic generation manifest config must be a JSON object.')
@@ -2314,20 +2630,24 @@ def _validate_generation_manifest(
         wb = entry.get('windows_bytes')
         if not (_is_strict_int(wc) and wc > 0 and _is_strict_int(ib) and ib > 0 and _is_strict_int(wb) and wb > 0):
             raise ValueError(f'Local semantic work "{wid}" has invalid shard size/count metadata.')
+        idx_sha = entry.get('index_sha256')
+        if not isinstance(idx_sha, str) or not _SHA256_RE.fullmatch(idx_sha):
+            raise ValueError(f'Local semantic work "{wid}" has a missing or invalid index_sha256.')
         counted_windows += wc
         _safe_rel_path(cand_root, entry.get('index_file'))
         _safe_rel_path(cand_root, entry.get('windows_file'))
+        _safe_rel_path(cand_root, entry.get('meta_file'))
     if len(works) != meta['coverage_books'] or len(works) != meta['shard_count'] or counted_windows != meta['windows']:
         raise ValueError('Local semantic generation manifest counts disagree with work shard entries.')
     return meta
 
 
 def local_candidate_coverage(lib, candidate_id: str) -> dict[str, Any]:
-    """O(1) strictly read-only coverage check for one local embedding candidate.
+    """Strictly read-only coverage and shard-integrity check for one local embedding candidate.
 
-    Reads only `current.json`, exact generation, catalog work count, and shard
-    file existence. Never opens the exact SQLite DB, never scans directories,
-    and never imports `huggingface_hub`.
+    Reads only `current.json`, exact generation, catalog work count, and candidate shards
+    under `LOCK_SH` when built (strictly zero-write when unbuilt). Never opens the exact
+    SQLite DB, never scans directories, and never imports `huggingface_hub`.
     """
     spec = get_candidate(candidate_id)
     cand_root = _ensure_ordinary_hierarchy(lib, spec.id)
@@ -2338,18 +2658,35 @@ def local_candidate_coverage(lib, candidate_id: str) -> dict[str, Any]:
     info: dict[str, Any] | None = None
     corrupt_error: str | None = None
     ready = False
-    if cand_root.exists():
-        try:
-            raw = _read_json_strict_dict(cand_root / 'current.json')
-            if raw is not None:
-                info = _validate_generation_manifest(cand_root, raw, spec=spec)
-                ready = all(
-                    _plain(_safe_rel_path(cand_root, e['index_file']))
-                    and _plain(_safe_rel_path(cand_root, e['windows_file']))
-                    for e in info['works'].values()
-                )
-        except ValueError as exc:
-            corrupt_error = str(exc)
+
+    for _attempt in range(3):
+        with _candidate_reader(cand_root, create=False) as locked:
+            if not locked:
+                if cand_root.exists() or cand_root.is_symlink():
+                    cand_root = _ensure_ordinary_hierarchy(lib, spec.id)
+                    continue
+                break
+            try:
+                raw = _read_json_strict_dict(cand_root / 'current.json')
+                if raw is not None:
+                    info = _validate_generation_manifest(cand_root, raw, spec=spec)
+                    cfg_hash = provider.canonical_hash(info['config'])
+                    ready = True
+                    for wid, entry in info['works'].items():
+                        ok, reason = _verify_shard_integrity(
+                            cand_root,
+                            entry,
+                            work_id=wid,
+                            spec=spec,
+                            config_hash=cfg_hash,
+                        )
+                        if not ok:
+                            ready = False
+                            corrupt_error = reason or f'Local semantic shard "{wid}" failed integrity verification.'
+                            break
+            except ValueError as exc:
+                corrupt_error = str(exc)
+            break
 
     pending = (not ready) or (active_gen is not None and (info or {}).get('exact_generation') != active_gen)
     state_label = (
@@ -2530,6 +2867,33 @@ def local_candidates_storage_report(
     }
 
 
+def _is_gen_artifact_name(name: str) -> bool:
+    return name == 'generation.json' or name.startswith('.generation.json')
+
+
+def _reclaimable_bytes_for_files(paths: Sequence[Path]) -> int:
+    """Compute bytes truly freed when unlinking `paths`, accounting for hardlinks (`st_nlink`)."""
+    inodes: dict[tuple[int, int], tuple[int, int, int]] = {}
+    seen_paths: set[Path] = set()
+    for p in paths:
+        if p in seen_paths:
+            continue
+        seen_paths.add(p)
+        try:
+            st = p.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        key = (st.st_dev, st.st_ino)
+        prev = inodes.get(key)
+        if prev is None:
+            inodes[key] = (int(st.st_size), int(st.st_nlink), 1)
+        else:
+            inodes[key] = (prev[0], prev[1], prev[2] + 1)
+    return sum(size for size, nlink, count in inodes.values() if count >= nlink)
+
+
 def _plan_candidate_retention(cand_root: Path) -> dict[str, Any]:
     """Read-only ADR 0009 retention plan for one local candidate directory (keep current + previous)."""
     gens_dir = cand_root / 'generations'
@@ -2537,15 +2901,19 @@ def _plan_candidate_retention(cand_root: Path) -> dict[str, Any]:
     for folder in (gens_dir, shards_dir):
         if (folder.exists() or folder.is_symlink()) and not _plain(folder, directory=True):
             raise ValueError('Local semantic retention requires ordinary state directories.')
-    current = _read_json_strict_dict(cand_root / 'current.json') or {}
-    active = current.get('generation')
-    if active is not None and (not isinstance(active, str) or not _GEN_ID_RE.fullmatch(active)):
-        raise ValueError('Invalid current local semantic generation identity.')
+    pointer_raw = _read_json_strict_dict(cand_root / 'current.json')
+    if pointer_raw is None:
+        current: dict[str, Any] | None = None
+        active: str | None = None
+    else:
+        current = _validate_generation_manifest(cand_root, pointer_raw)
+        active = current['generation']
 
     operations, skipped = _read_local_ops(cand_root)
     uncertain = bool(skipped)
     records: dict[str, dict[str, Any]] = {}
     journaled_cleanup_gens: set[str] = set()
+    prev_pointer = current.get('previous_generation') if current is not None else None
 
     if gens_dir.exists():
         with os.scandir(gens_dir) as entries:
@@ -2558,8 +2926,8 @@ def _plan_candidate_retention(cand_root: Path) -> dict[str, Any]:
                 op = operations.get(('generation', entry.name))
                 try:
                     children = list(p.iterdir())
-                    if op and entry.name != active and entry.name != current.get('previous_generation'):
-                        if all(_plain(c) and c.name == 'generation.json' for c in children):
+                    if op and entry.name != active and entry.name != prev_pointer:
+                        if all(_plain(c) and _is_gen_artifact_name(c.name) for c in children):
                             if _plain(p / 'generation.json'):
                                 try:
                                     meta = _read_json_strict_dict(p / 'generation.json')
@@ -2578,20 +2946,17 @@ def _plan_candidate_retention(cand_root: Path) -> dict[str, Any]:
                     skipped.append(str(p))
                     uncertain = True
 
-    if active:
+    if active is not None:
         if active not in records:
             raise ValueError('Current local semantic generation manifest is missing or corrupt; nothing pruned.')
-        # Validate current.json itself matches the retained active manifest (fail closed on tampering).
-        _validate_generation_manifest(cand_root, current, expected_gen_id=active)
-        if current.get('works') != records[active].get('works'):
+        if current['works'] != records[active]['works']:
             raise ValueError('Current local semantic pointer disagrees with its generation manifest; nothing pruned.')
 
     keep: set[str] = set()
-    if active:
+    if active is not None:
         keep.add(active)
-        prev = current.get('previous_generation')
-        if isinstance(prev, str) and prev in records and prev not in journaled_cleanup_gens:
-            keep.add(prev)
+        if isinstance(prev_pointer, str) and prev_pointer in records and prev_pointer not in journaled_cleanup_gens:
+            keep.add(prev_pointer)
         else:
             older = sorted(
                 (k for k in records if k != active and k not in journaled_cleanup_gens),
@@ -2603,13 +2968,20 @@ def _plan_candidate_retention(cand_root: Path) -> dict[str, Any]:
     else:
         keep.update(k for k in records if k not in journaled_cleanup_gens)
 
+    # Include orphaned non-retained generation journals whose directories are already absent.
+    for (kind, identity) in operations:
+        if kind == 'generation' and identity not in keep and identity not in records and identity not in journaled_cleanup_gens:
+            gdir = gens_dir / identity
+            if not gdir.exists() and not gdir.is_symlink():
+                journaled_cleanup_gens.add(identity)
+
     retained_shards: set[str] = set()
     for gen_id in keep:
         for entry in records[gen_id]['works'].values():
             retained_shards.add(entry['shard_id'])
 
     # When uncertain (corrupt sibling generation or invalid journal), keep ALL valid older
-    # generations and ALL shards so nothing potentially live is ever deleted.
+    # generations, ALL shards, and ALL operation journals so nothing potentially live is deleted.
     if uncertain:
         remove_gens: list[str] = []
     else:
@@ -2634,11 +3006,12 @@ def _plan_candidate_retention(cand_root: Path) -> dict[str, Any]:
                     shard_cleanup_scopes[identity] = scope
 
     completed_op_paths: list[Path] = []
-    for (kind, identity), op in operations.items():
-        if kind == 'generation' and identity in keep and op.get('action') == 'build':
-            completed_op_paths.append(_local_op_path(cand_root, kind, identity))
-        elif kind == 'shard' and identity in retained_shards and op.get('action') == 'build':
-            completed_op_paths.append(_local_op_path(cand_root, kind, identity))
+    if not uncertain:
+        for (kind, identity), op in operations.items():
+            if kind == 'generation' and identity in keep and op.get('action') == 'build':
+                completed_op_paths.append(_local_op_path(cand_root, kind, identity))
+            elif kind == 'shard' and identity in retained_shards and op.get('action') == 'build':
+                completed_op_paths.append(_local_op_path(cand_root, kind, identity))
 
     remove_shard_files: list[Path] = []
     scheduled_file_set: set[Path] = set()
@@ -2666,9 +3039,14 @@ def _plan_candidate_retention(cand_root: Path) -> dict[str, Any]:
                 skipped.append(str(p))
 
     gen_paths = [gens_dir / gid for gid in remove_gens if (gens_dir / gid).exists()]
-    reclaimable = sum(_plain_file_size(p) for p in remove_shard_files) + sum(
-        _dir_logical_bytes(p) for p in gen_paths
-    )
+    scheduled_files: list[Path] = list(remove_shard_files)
+    for gdir in gen_paths:
+        if _plain(gdir, directory=True):
+            with os.scandir(gdir) as entries:
+                for entry in entries:
+                    if not entry.is_symlink() and entry.is_file(follow_symlinks=False):
+                        scheduled_files.append(Path(entry.path))
+    reclaimable = _reclaimable_bytes_for_files(scheduled_files)
     return {
         'current_generation': active,
         'retained_generations': sorted(keep),
@@ -2706,12 +3084,14 @@ def compact_local_candidates(lib, *, apply: bool = False) -> dict[str, Any]:
                 results[name] = {'applied': False, 'deferred': f'Inspection deferred ({type(exc).__name__}).'}
             continue
         try:
-            with writer(cand_root):
+            with _candidate_writer(cand_root):
                 lock_path = cand_root / 'readers.lock'
-                if lock_path.is_symlink() or (lock_path.exists() and not _plain(lock_path)):
+                try:
+                    lock_fd = _open_regular_nofollow(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+                except ValueError:
                     results[name] = {'applied': False, 'deferred': 'Readers lock must be an ordinary file.'}
                     continue
-                with lock_path.open('a+') as lock:
+                with os.fdopen(lock_fd, 'r+') as lock:
                     try:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
@@ -2719,6 +3099,14 @@ def compact_local_candidates(lib, *, apply: bool = False) -> dict[str, Any]:
                         continue
                     try:
                         plan = _plan_candidate_retention(cand_root)
+                        if plan['uncertain']:
+                            results[name] = {
+                                **plan,
+                                'applied': False,
+                                'deferred': 'Retention plan is uncertain; nothing deleted.',
+                                'removed_paths': [],
+                            }
+                            continue
                         shards_dir = cand_root / 'shards'
                         gens_dir = cand_root / 'generations'
                         removed: list[str] = []
@@ -2726,34 +3114,49 @@ def compact_local_candidates(lib, *, apply: bool = False) -> dict[str, Any]:
                         # removing obsolete generation manifests so a crash never leaves unowned shards.
                         for sid, scope in sorted(plan['shard_cleanup'].items()):
                             _begin_local_op(cand_root, 'shard', sid, action='delete', scope=scope)
-                        # Step 2: Journal and delete obsolete generation manifests.
+                        # Step 2: Journal and delete obsolete generation manifests (and interrupted temps).
                         for gid in plan['removed_generation_ids']:
                             _begin_local_op(cand_root, 'generation', gid, action='delete')
                             gdir = gens_dir / gid
-                            if _plain(gdir, directory=True):
-                                (gdir / 'generation.json').unlink(missing_ok=True)
-                                try:
-                                    gdir.rmdir()
-                                    removed.append(str(gdir))
-                                except OSError:
-                                    pass
+                            if gdir.exists() or gdir.is_symlink():
+                                if not _plain(gdir, directory=True):
+                                    raise ValueError('Local semantic generation entry must be an ordinary directory.')
+                                for child in list(gdir.iterdir()):
+                                    if _plain(child) and _is_gen_artifact_name(child.name):
+                                        child.unlink()
+                                        removed.append(str(child))
+                                _fsync_dir(gdir)
+                                gdir.rmdir()
+                                removed.append(str(gdir))
+                                _fsync_dir(gens_dir)
                             _finish_local_op(cand_root, 'generation', gid)
                         # Step 3: Delete journaled obsolete shard files respecting scope, then clear journals.
+                        shards_changed = False
                         for sid, scope in sorted(plan['shard_cleanup'].items()):
                             for sp in _shard_files_for_scope(shards_dir, sid, scope=scope):
                                 if _plain(sp):
                                     sp.unlink()
                                     removed.append(str(sp))
+                                    shards_changed = True
+                            if shards_changed and _plain(shards_dir, directory=True):
+                                _fsync_dir(shards_dir)
+                                shards_changed = False
                             _finish_local_op(cand_root, 'shard', sid)
-                        # Step 4: Discard completed stale build journals for retained items.
+                        # Step 4: Discard completed stale build journals for retained items (empty when uncertain).
+                        ops_changed = False
                         for op_str in plan['completed_operation_paths']:
                             op_p = Path(op_str)
                             if _plain(op_p):
                                 op_p.unlink(missing_ok=True)
+                                ops_changed = True
+                        ops_dir = cand_root / 'operations'
+                        if ops_changed and _plain(ops_dir, directory=True):
+                            _fsync_dir(ops_dir)
                         results[name] = {**plan, 'applied': True, 'removed_paths': removed}
                         total_reclaimable += int(plan['reclaimable_bytes'])
                     finally:
                         fcntl.flock(lock, fcntl.LOCK_UN)
         except (OSError, ValueError) as exc:
             results[name] = {'applied': False, 'deferred': f'Compaction deferred ({type(exc).__name__}).'}
-    return {'applied': apply, 'reclaimable_bytes': total_reclaimable, 'candidates': results}
+    any_applied = bool(apply and any(r.get('applied') for r in results.values()))
+    return {'applied': any_applied, 'reclaimable_bytes': total_reclaimable, 'candidates': results}

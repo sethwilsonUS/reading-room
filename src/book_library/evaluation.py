@@ -3658,14 +3658,15 @@ def evaluate_golden_set(
                 return False
         return True
 
-    local_hr_engines = [s.name for s in specs if s.name.startswith('local_hybrid_rerank:')]
+    all_local_engines = [s.name for s in specs if s.name.startswith(('local:', 'local_hybrid:', 'local_hybrid_rerank:'))]
+    local_hr_engines = [n for n in all_local_engines if n.startswith('local_hybrid_rerank:')]
     local_hr_succeeded = [n for n in local_hr_engines if _engine_succeeded(n)]
     openai_only_ok = _engine_succeeded('semantic', require_openai=True)
     openai_hr_ok = _engine_succeeded('hybrid_rerank', require_openai=True)
 
-    # Warn if a partial --work-id local subset is compared alongside whole-library OpenAI.
+    # Warn if ANY partial --work-id local subset engine is compared alongside whole-library OpenAI.
     if 'semantic' in engine_reports or 'hybrid_rerank' in engine_reports:
-        for eng_name in local_hr_engines:
+        for eng_name in all_local_engines:
             idx_m = engine_reports[eng_name].get('index_metrics') or {}
             if idx_m.get('scoped_work_ids') is not None:
                 warnings.append(
@@ -3778,7 +3779,14 @@ def compare_plan_configurations(
     from . import local_embeddings as le
 
     if local_candidates is not None:
-        resolved = [le.get_candidate(cid).id for cid in dict.fromkeys(local_candidates)]
+        if isinstance(local_candidates, (str, bytes, bytearray)) or not isinstance(local_candidates, (list, tuple, set, frozenset)):
+            raise ValueError('local_candidates must be a sequence of local candidate ID strings, not a single string.')
+        cleaned_cids: list[str] = []
+        for cid in local_candidates:
+            if not isinstance(cid, str) or not cid.strip():
+                raise ValueError('Each local candidate ID must be a non-empty string.')
+            cleaned_cids.append(cid.strip())
+        resolved = [le.get_candidate(cid).id for cid in dict.fromkeys(cleaned_cids)]
         if not resolved:
             raise ValueError('Choose at least one local embedding candidate for the three-configuration comparison.')
     else:
