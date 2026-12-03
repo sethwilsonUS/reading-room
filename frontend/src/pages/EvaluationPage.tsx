@@ -954,7 +954,7 @@ export function EvaluationPage() {
             </form>
           </details>
 
-          <details className="eval-section" open={Boolean(baseline)}>
+          <details className="eval-section" open={Boolean(baseline || baselineError)}>
             <summary>Frozen pilot baseline reference</summary>
             {baseline ? (
               <div className="eval-baseline">
@@ -992,12 +992,22 @@ export function EvaluationPage() {
               </div>
             ) : (
               <div>
-                {baselineError && <p className="notice">{baselineError}</p>}
-                <p>
-                  {cacheInfo.pilot_baseline_available
-                    ? 'A frozen pilot evaluation report is available locally. Importing copies aggregate metrics read-only without modifying the frozen pilot.'
-                    : 'No frozen pilot evaluation report is present in this library.'}
-                </p>
+                {baselineError ? (
+                  <>
+                    <p className="notice">{baselineError}</p>
+                    <p>
+                      {cacheInfo.pilot_baseline_available
+                        ? 'Re-import the frozen pilot baseline read-only below to replace the unreadable file.'
+                        : 'Inspect or remove the unreadable private baseline file before continuing.'}
+                    </p>
+                  </>
+                ) : (
+                  <p>
+                    {cacheInfo.pilot_baseline_available
+                      ? 'A frozen pilot evaluation report is available locally. Importing copies aggregate metrics read-only without modifying the frozen pilot.'
+                      : 'No frozen pilot evaluation report is present in this library.'}
+                  </p>
+                )}
                 {Boolean(cacheInfo.pilot_baseline_available) && (
                   <button
                     type="button"
@@ -1022,7 +1032,7 @@ export function EvaluationPage() {
             )}
           </details>
 
-          <details className="eval-section" open={Boolean(latestReport)}>
+          <details className="eval-section" open={Boolean(latestReport || latestReportError)}>
             <summary>Latest private evaluation report</summary>
             {latestReport ? (
               <div className="eval-report">
@@ -1097,14 +1107,19 @@ export function EvaluationPage() {
                   </div>
                 )}
               </div>
-            ) : (
+            ) : latestReportError ? (
               <div>
-                {latestReportError && <p className="notice">{latestReportError}</p>}
+                <p className="notice">{latestReportError}</p>
                 <p>
-                  No private evaluation report has been generated yet. Once questions are approved,
-                  run <code>library eval run</code> from the terminal.
+                  Inspect or replace the unreadable private report file, or run{' '}
+                  <code>library eval run</code> from the terminal to generate a new report.
                 </p>
               </div>
+            ) : (
+              <p>
+                No private evaluation report has been generated yet. Once questions are approved,
+                run <code>library eval run</code> from the terminal.
+              </p>
             )}
           </details>
         </>

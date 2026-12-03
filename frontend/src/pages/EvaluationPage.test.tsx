@@ -787,4 +787,33 @@ describe('EvaluationPage', () => {
     );
     expect(addInput).toHaveValue('newer question typed mid-flight');
   });
+
+  it('expands baseline and report details on sidecar errors without contradictory empty-state copy', () => {
+    const base = makeEvaluationPage();
+    const errorPage = makeEvaluationPage({
+      baseline: null,
+      latest_report: null,
+      status: {
+        ...(base.data.status as Record<string, unknown>),
+        baseline_imported: false,
+        baseline_error: 'Pilot baseline reference is unavailable: malformed JSON',
+        latest_report_error: 'Latest evaluation report is unavailable: malformed JSON',
+      },
+    });
+    renderEvaluation(errorPage);
+
+    const baselineSummary = screen.getByText('Frozen pilot baseline reference');
+    const reportSummary = screen.getByText('Latest private evaluation report');
+    expect(baselineSummary.closest('details')).toHaveAttribute('open');
+    expect(reportSummary.closest('details')).toHaveAttribute('open');
+    expect(
+      screen.getByText('Pilot baseline reference is unavailable: malformed JSON'),
+    ).toBeVisible();
+    expect(
+      screen.getByText('Latest evaluation report is unavailable: malformed JSON'),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(/No private evaluation report has been generated yet/i),
+    ).not.toBeInTheDocument();
+  });
 });

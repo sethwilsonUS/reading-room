@@ -1041,5 +1041,46 @@ def test_corrupt_sidecars_malformed_golden_set_surrogates_symlinks_and_cli_revie
     with pytest.raises(ValueError, match='candidates must be a list'):
         ev.load_golden_set(lib)
 
+    # Duplicate query IDs in golden-set.json (and in-memory golden_set) are rejected.
+    dup_queries = [
+        {'id': 'evalq_dup', 'query': 'first copy', 'status': 'approved', 'relevant_passage_ids': [p_water]},
+        {'id': 'evalq_dup', 'query': 'second copy', 'status': 'approved', 'relevant_passage_ids': [p_water]},
+    ]
+    gs_path.write_text(json.dumps({'schema_version': 1, 'version': 1, 'queries': dup_queries}), encoding='utf-8')
+    with pytest.raises(ValueError, match='duplicate query ID'):
+        ev.load_golden_set(lib)
+    with pytest.raises(ValueError, match='duplicate query ID'):
+        ev.evaluate_golden_set(lib, engines=['exact'], golden_set={'version': 1, 'queries': dup_queries}, resamples=0, save=False)
+
+    # Lone UTF-16 surrogates from \ud800 JSON escapes in timestamps or baseline sidecars are rejected cleanly.
+    gs_path.write_text(
+        '{"schema_version": 1, "version": 1, "created_at": "\\ud800", "queries": [{"id": "evalq_s1", "query": "copper birds", "status": "approved", "relevant_passage_ids": ["' + p_water + '"]}]}',
+        encoding='utf-8',
+    )
+    with pytest.raises(ValueError, match='UTF-8'):
+        ev.load_golden_set(lib)
+    with pytest.raises(ValueError, match='UTF-8'):
+        ev.evaluate_golden_set(
+            lib,
+            engines=['exact'],
+            golden_set={'version': 1, 'queries': [{'id': 'evalq_s2', 'query': 'copper birds', 'status': 'approved', 'relevant_passage_ids': [p_water], 'created_at': '\ud800'}]},
+            resamples=0,
+            save=False,
+        )
+    (eval_dir / 'baseline-pilot.json').write_text(
+        '{"engines": {"exact": {"label": "\\ud800"}}}',
+        encoding='utf-8',
+    )
+    with pytest.raises(ValueError, match='UTF-8'):
+        ev.load_pilot_baseline(lib)
+    gs_path.write_text(
+        json.dumps({'schema_version': 1, 'version': 1, 'queries': [{'id': 'evalq_clean', 'query': 'copper birds', 'status': 'approved', 'relevant_passage_ids': [p_water]}]}),
+        encoding='utf-8',
+    )
+    rep_bad_base = ev.evaluate_golden_set(lib, engines=['exact'], resamples=0, include_baseline=True, save=True)
+    assert rep_bad_base['baseline_reference'] is None
+    assert any('baseline reference' in w.lower() for w in rep_bad_base['warnings'])
+
+
 
 

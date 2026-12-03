@@ -136,8 +136,25 @@ def _reject_non_finite_json_constant(token: str) -> Any:
     raise ValueError(f'Non-finite JSON constant "{token}" is not allowed.')
 
 
+def _validate_parsed_json_utf8(root: Any) -> Any:
+    stack: list[Any] = [root]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            _ensure_utf8_text(node, 'JSON string')
+        elif isinstance(node, list):
+            stack.extend(node)
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                if isinstance(k, str):
+                    _ensure_utf8_text(k, 'JSON key')
+                stack.append(v)
+    return root
+
+
 def _loads_strict_json(raw_text: str) -> Any:
-    return json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
+    parsed = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
+    return _validate_parsed_json_utf8(parsed)
 
 
 def _ensure_utf8_text(value: Any, label: str) -> str:
@@ -554,9 +571,9 @@ def _normalize_query_record(raw: dict[str, Any]) -> dict[str, Any]:
         'not_relevant_passage_ids': not_relevant,
         'candidates': candidates,
         'notes': notes,
-        'created_at': raw.get('created_at') if isinstance(raw.get('created_at'), str) else None,
-        'updated_at': raw.get('updated_at') if isinstance(raw.get('updated_at'), str) else None,
-        'reviewed_at': raw.get('reviewed_at') if isinstance(raw.get('reviewed_at'), str) else None,
+        'created_at': _ensure_utf8_text(raw['created_at'], 'created_at') if isinstance(raw.get('created_at'), str) else None,
+        'updated_at': _ensure_utf8_text(raw['updated_at'], 'updated_at') if isinstance(raw.get('updated_at'), str) else None,
+        'reviewed_at': _ensure_utf8_text(raw['reviewed_at'], 'reviewed_at') if isinstance(raw.get('reviewed_at'), str) else None,
     }
 
 
@@ -569,6 +586,11 @@ def _load_golden_set_with_exists(lib) -> tuple[dict[str, Any], bool]:
     if not isinstance(raw, dict) or not isinstance(raw.get('queries'), list):
         raise ValueError('The private golden query set file is malformed.')
     queries = [_normalize_query_record(item) for item in raw['queries']]
+    seen_ids: set[str] = set()
+    for q in queries:
+        if q['id'] in seen_ids:
+            raise ValueError(f'The private golden query set contains duplicate query ID "{q["id"]}".')
+        seen_ids.add(q['id'])
     version = raw.get('version', 1)
     if not _is_real_int(version) or version < 0:
         raise ValueError('The private golden query set has an invalid version.')
@@ -583,8 +605,8 @@ def _load_golden_set_with_exists(lib) -> tuple[dict[str, Any], bool]:
             'Golden query set description',
             default='Private retrieval evaluation questions and relevance judgments.',
         ) or 'Private retrieval evaluation questions and relevance judgments.',
-        'created_at': raw.get('created_at') if isinstance(raw.get('created_at'), str) else None,
-        'updated_at': raw.get('updated_at') if isinstance(raw.get('updated_at'), str) else None,
+        'created_at': _ensure_utf8_text(raw['created_at'], 'created_at') if isinstance(raw.get('created_at'), str) else None,
+        'updated_at': _ensure_utf8_text(raw['updated_at'], 'updated_at') if isinstance(raw.get('updated_at'), str) else None,
         'version': version,
         'query_types': list(QUERY_TYPES),
         'queries': queries,
@@ -2309,6 +2331,11 @@ def evaluate_golden_set(
     if not isinstance(loaded, dict) or not isinstance(loaded.get('queries'), list):
         raise ValueError('The private golden query set file is malformed.')
     normalized_queries = [_normalize_query_record(q) for q in loaded.get('queries', [])]
+    seen_qids: set[str] = set()
+    for q in normalized_queries:
+        if q['id'] in seen_qids:
+            raise ValueError(f'The private golden query set contains duplicate query ID "{q["id"]}".')
+        seen_qids.add(q['id'])
     selected = [
         q for q in normalized_queries
         if q['status'] in statuses and (query_types is None or q['query_type'] in query_types)
