@@ -1207,9 +1207,9 @@ class Library:
         from .intake import enqueue_intake
         return enqueue_intake(self,path,context,review_metadata=review_metadata,local_only=local_only,ai_permission=ai_permission,ai_permission_reason=ai_permission_reason,ai_permission_origin=ai_permission_origin,confirm_less_restrictive=confirm_less_restrictive)
 
-    def ai_permission(self,work_id):
+    def ai_permission(self,work_id,*,catalog=None):
         from .ai_permissions import work_permission
-        return work_permission(self,work_id)
+        return work_permission(self,work_id,catalog=catalog)
 
     def set_ai_permission(self,work_id,permission,*,reason,origin='user_choice',confirm_less_restrictive=False,expected_version=None):
         from .ai_permissions import set_work_permission
@@ -1786,9 +1786,16 @@ class Library:
         from .projects import get_course
         return get_course(self, course_id)
 
-    def create_course(self, *, term, title, ai_policy='', reading_list=None):
+    def create_course(self, *, term, title, ai_policy='', ai_policy_restrictions=None, reading_list=None):
         from .projects import create_course
-        return create_course(self, term=term, title=title, ai_policy=ai_policy, reading_list=reading_list)
+        return create_course(
+            self,
+            term=term,
+            title=title,
+            ai_policy=ai_policy,
+            ai_policy_restrictions=ai_policy_restrictions,
+            reading_list=reading_list,
+        )
 
     def update_course(self, course_id, **kwargs):
         from .projects import update_course
@@ -1854,7 +1861,7 @@ class Library:
         from .projects import get_project
         return get_project(self, project_id)
 
-    def create_project(self, *, title, course_id=None, series_id=None, description='', ai_policy='', work_record_enabled=None, producer='reading_room'):
+    def create_project(self, *, title, course_id=None, series_id=None, description='', ai_policy='', ai_policy_restrictions=None, work_record_enabled=None, producer='reading_room'):
         from .work_records import create_project_with_work_record
         return create_project_with_work_record(
             self,
@@ -1863,6 +1870,7 @@ class Library:
             series_id=series_id,
             description=description,
             ai_policy=ai_policy,
+            ai_policy_restrictions=ai_policy_restrictions,
             work_record_enabled=work_record_enabled,
             producer=producer,
         )
@@ -1882,6 +1890,69 @@ class Library:
     def unarchive_project(self, project_id):
         from .projects import unarchive_project
         return unarchive_project(self, project_id)
+
+    def record_project_ai_override(self, project_id, *, rule, reason, actor_name='Author', producer='reading_room'):
+        from .projects import record_project_ai_override
+        return record_project_ai_override(
+            self,
+            project_id,
+            rule=rule,
+            reason=reason,
+            actor_name=actor_name,
+            producer=producer,
+        )
+
+    def revoke_project_ai_override(self, project_id, override_id, *, reason='', actor_name='Author', producer='reading_room'):
+        from .projects import revoke_project_ai_override
+        return revoke_project_ai_override(
+            self,
+            project_id,
+            override_id,
+            reason=reason,
+            actor_name=actor_name,
+            producer=producer,
+        )
+
+    def agent_policy_settings(self):
+        from .ai_policy import read_agent_policy_settings
+        return read_agent_policy_settings(self.state)
+
+    def configure_agent_policy(self, *, local_only_max_excerpt_chars=None, local_only_max_blocks=None):
+        from .ai_policy import configure_agent_policy
+        return configure_agent_policy(
+            self,
+            local_only_max_excerpt_chars=local_only_max_excerpt_chars,
+            local_only_max_blocks=local_only_max_blocks,
+        )
+
+    def project_ai_policy(self, project_id):
+        from .ai_policy import SOURCE_PERMISSION_PRECEDENCE_NOTE, read_agent_policy_settings
+        from .work_records import _combined_ai_policy
+        project = self.project(project_id)
+        bounds = read_agent_policy_settings(self.state)
+        return {
+            'project_id': project['id'],
+            'project_title': project['title'],
+            'ai_policy_text': _combined_ai_policy(project),
+            'course_ai_policy_text': project.get('course_ai_policy', ''),
+            'project_ai_policy_text': project.get('ai_policy', ''),
+            'course_restrictions': project['course_ai_policy_restrictions'],
+            'project_restrictions': project['ai_policy_restrictions'],
+            'inherited_restrictions': project['inherited_ai_policy_restrictions'],
+            'effective_restrictions': project['effective_ai_policy_restrictions'],
+            'restriction_sources': project['ai_policy_restriction_sources'],
+            'active_overrides': project['active_ai_policy_overrides'],
+            'all_overrides': project['ai_policy_overrides'],
+            'local_only_excerpt_bounds': {
+                'max_excerpt_chars': bounds['local_only_max_excerpt_chars'],
+                'max_blocks': bounds['local_only_max_blocks'],
+            },
+            'source_permission_precedence': SOURCE_PERMISSION_PRECEDENCE_NOTE,
+        }
+
+    def agent_context(self, project_id, *, agent_name=None):
+        from .agent_checkpoint import build_agent_context
+        return build_agent_context(self, project_id=project_id, agent_name=agent_name)
 
     def work_record_store(self):
         from .work_records import work_record_store

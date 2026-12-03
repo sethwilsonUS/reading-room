@@ -75,6 +75,8 @@ def run(lib, args):
             }
         if not args.target_id:
             raise ValueError('Provide a book (work) ID or intake ID.')
+        from .agent_checkpoint import assert_author_only_cli
+        assert_author_only_cli('ai-permission set', action_label='changing source AI processing permissions')
         if not args.permission:
             raise ValueError('Provide --permission local-only or --permission external-allowed.')
         if not args.reason or not args.reason.strip():

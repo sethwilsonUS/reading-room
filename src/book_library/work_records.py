@@ -69,6 +69,8 @@ PENDING_ACTIVITIES_PREFIX = '.pending-activities.'
 MAX_PENDING_ACTIVITIES_BYTES = 16 * 1024 * 1024
 MAX_NOTE = 4_000
 MAX_QUOTATION_EXCERPT = 500
+CLI_PRODUCER = 'reading_room_cli'
+MAX_LOGGED_PASSAGE_IDS = 100
 _PENDING_ACTIVITY_KINDS = frozenset({'review_apply', 'annotation', 'usage', 'selection'})
 _SUPPORTED_LOCATOR_TYPES = frozenset({'page', 'chapter', 'section', 'paragraph', 'verse'})
 _LOCATOR_DISPLAY_PREFIXES = {'page': '', 'chapter': 'chap. ', 'section': 'sec. ', 'paragraph': 'para. ', 'verse': ''}
@@ -126,6 +128,7 @@ _ALLOWED_TARGET_UPDATE_KEYS = frozenset({
     'title',
     'description',
     'ai_policy',
+    'ai_policy_restrictions',
     'course_id',
     'series_id',
     'work_record_enabled',
@@ -1113,6 +1116,7 @@ def create_project_with_work_record(
     series_id: str | None = None,
     description: str = '',
     ai_policy: str = '',
+    ai_policy_restrictions: dict[str, Any] | None = None,
     work_record_enabled: bool | None = None,
     producer: str = 'reading_room',
 ) -> dict[str, Any]:
@@ -1128,6 +1132,7 @@ def create_project_with_work_record(
             series_id=series_id,
             description=description,
             ai_policy=ai_policy,
+            ai_policy_restrictions=ai_policy_restrictions,
             work_record_enabled=work_record_enabled,
         )
         if decorated['work_record_enabled']:
@@ -1155,6 +1160,7 @@ def _toggle_and_update_project_locked(
     title: Any = _UNSET,
     description: Any = _UNSET,
     ai_policy: Any = _UNSET,
+    ai_policy_restrictions: Any = _UNSET,
     course_id: Any = _UNSET,
     series_id: Any = _UNSET,
     enabled: Any = _UNSET,
@@ -1188,6 +1194,7 @@ def _toggle_and_update_project_locked(
             title=title,
             description=description,
             ai_policy=ai_policy,
+            ai_policy_restrictions=ai_policy_restrictions,
             course_id=course_id,
             series_id=series_id,
             work_record_enabled=enabled,
@@ -1223,6 +1230,8 @@ def _toggle_and_update_project_locked(
             target_updates['description'] = candidate_project['description']
         if ai_policy is not _UNSET:
             target_updates['ai_policy'] = candidate_project['ai_policy']
+        if ai_policy_restrictions is not _UNSET:
+            target_updates['ai_policy_restrictions'] = candidate_project['ai_policy_restrictions']
         if course_id is not _UNSET or series_id is not _UNSET:
             target_updates['course_id'] = candidate_project['course_id']
             target_updates['series_id'] = candidate_project['series_id']
@@ -1373,6 +1382,7 @@ def update_project_with_work_record(
     title: Any = _UNSET,
     description: Any = _UNSET,
     ai_policy: Any = _UNSET,
+    ai_policy_restrictions: Any = _UNSET,
     course_id: Any = _UNSET,
     series_id: Any = _UNSET,
     work_record_enabled: Any = _UNSET,
@@ -1385,11 +1395,28 @@ def update_project_with_work_record(
         title=title,
         description=description,
         ai_policy=ai_policy,
+        ai_policy_restrictions=ai_policy_restrictions,
         course_id=course_id,
         series_id=series_id,
         enabled=work_record_enabled,
         producer=producer,
     )
+
+
+def _normalize_optional_project_id(project_id: Any, *, require_enabled: bool) -> str | None:
+    if project_id is None:
+        if require_enabled:
+            raise ValueError('Provide a project ID.')
+        return None
+    if not isinstance(project_id, str):
+        raise ValueError('Invalid project identifier.')
+    if project_id == '':
+        if require_enabled:
+            raise ValueError('Provide a project ID.')
+        return None
+    if not project_id.strip():
+        raise ValueError('Provide a valid project ID.')
+    return _clean_id(project_id, 'project')
 
 
 def _prepare_writable_work_record_locked(
@@ -1419,6 +1446,7 @@ def _preflight_project_activity_locked(
     *,
     require_enabled: bool = False,
     flush_pending: bool = True,
+    return_disabled: bool = False,
 ) -> dict[str, Any] | None:
     """Validate project state, flush pending governance/activities, and verify chain integrity (caller holds writer)."""
     cleaned_id = _clean_id(project_id, 'project')
@@ -1434,7 +1462,7 @@ def _preflight_project_activity_locked(
     if not decorated.get('work_record_enabled'):
         if require_enabled:
             raise ValueError('Enable the Project work record for this project before recording entries.')
-        return None
+        return decorated if return_disabled else None
     verification = wr_store.verify(decorated['id'])
     if not verification.valid:
         first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
@@ -1453,17 +1481,19 @@ def preflight_project_activity(
     producer: str = 'reading_room',
     require_enabled: bool = False,
     _writer_held: bool = False,
+    return_disabled: bool = False,
 ) -> dict[str, Any] | None:
     """Validate actor, producer, project state, and chain integrity BEFORE mutating library state.
 
     Acquires ``writer(lib.state)`` before inspecting/flushing pending governance or
     committed dual-log activities and verifying ``WorkRecordStore`` (unless
     ``_writer_held=True`` because the caller already holds ``writer(lib.state)``).
-    Returns ``None`` when no project was supplied or the target project's work record
-    is disabled. Returning ``None`` means no new activity will be recorded; if an
-    interrupted governance transition (such as a pause) or an already-committed
-    pending activity had to be recovered first, preflight may finish writing that
-    recovery entry and updating ``projects.json`` before returning ``None``.
+    Returns ``None`` when no project was supplied or (unless ``return_disabled=True``)
+    when the target project's work record is disabled. Returning ``None`` means no
+    new activity will be recorded; if an interrupted governance transition (such as a
+    pause) or an already-committed pending activity had to be recovered first,
+    preflight may finish writing that recovery entry and updating ``projects.json``
+    before returning.
     """
     if actor is not None:
         Actor.from_dict(actor)
@@ -1477,11 +1507,19 @@ def preflight_project_activity(
     wr_store = work_record_store(lib)
     if _writer_held:
         return _preflight_project_activity_locked(
-            lib, project_id, wr_store, require_enabled=require_enabled
+            lib,
+            project_id,
+            wr_store,
+            require_enabled=require_enabled,
+            return_disabled=return_disabled,
         )
     with writer(lib.state):
         return _preflight_project_activity_locked(
-            lib, project_id, wr_store, require_enabled=require_enabled
+            lib,
+            project_id,
+            wr_store,
+            require_enabled=require_enabled,
+            return_disabled=return_disabled,
         )
 
 
@@ -3141,6 +3179,231 @@ def record_review_apply_activity(
     if prepared is None:
         return None
     return record_project_activity(lib, project_id, **prepared)
+
+
+def record_cli_project_activity(
+    lib,
+    project_id: str | None,
+    *,
+    action: str,
+    result: dict[str, Any],
+    actor: Actor | dict[str, Any],
+    context: dict[str, Any] | None = None,
+    producer: str = CLI_PRODUCER,
+) -> dict[str, Any] | None:
+    """Record a project-scoped CLI research action through ``record_project_activity``.
+
+    Records nothing when ``project_id`` is omitted or the project's work record is off.
+    """
+    resolved_actor = Actor.from_dict(actor)
+    cleaned_project_id = _normalize_optional_project_id(project_id, require_enabled=False)
+    if cleaned_project_id is None:
+        return None
+
+    ctx = context or {}
+    is_agent = resolved_actor.kind == 'agent'
+    category = 'ai_assistance' if is_agent else 'author_work'
+
+    if action == 'search':
+        entry_type = 'agent_search' if is_agent else 'author_action'
+        query = _clip_line(ctx.get('query') or result.get('query') or '', 2_000)
+        query_preview = _clip_line(query, 160)
+        direct = result.get('direct') or []
+        connections = result.get('connections') or []
+        exact = bool(ctx.get('exact', False))
+        engine_label = 'exact' if exact else _clip_line(ctx.get('engine') or 'default', 40)
+        with_context = bool(ctx.get('with_context', False))
+        ctx_suffix = ', with context' if with_context else ''
+        summary = (
+            f'CLI search ({engine_label}{ctx_suffix}) for "{query_preview}" '
+            f'({len(direct)} direct, {len(connections)} connections).'
+        )
+        raw_filters = ctx.get('filters') or {}
+        clean_filters = {
+            _clip_line(k, 80): _clip_line(v, 240)
+            for k, v in raw_filters.items()
+            if _clip_line(k, 80)
+        }
+        all_direct_ids = [_clip_line(h['id'], 160) for h in direct if isinstance(h, dict) and h.get('id')]
+        all_conn_ids = [_clip_line(h['id'], 160) for h in connections if isinstance(h, dict) and h.get('id')]
+        details: dict[str, Any] = {
+            'cli_command': 'search',
+            'query': query,
+            'focus': _clip_line(ctx.get('focus', result.get('focus')), 120) or None,
+            'mode': _clip_line(ctx.get('mode', result.get('mode')), 60) or None,
+            'filters': clean_filters,
+            'exact': exact,
+            'engine': _clip_line(ctx.get('engine'), 40) or None,
+            'with_context': with_context,
+            'direct_count': len(direct),
+            'connections_count': len(connections),
+            'direct_passage_ids': all_direct_ids[:MAX_LOGGED_PASSAGE_IDS],
+            'connection_passage_ids': all_conn_ids[:MAX_LOGGED_PASSAGE_IDS],
+        }
+        if 'bounded' in result:
+            details['bounded'] = bool(result['bounded'])
+        if len(all_direct_ids) > MAX_LOGGED_PASSAGE_IDS:
+            details['direct_passage_ids_truncated'] = True
+        if len(all_conn_ids) > MAX_LOGGED_PASSAGE_IDS:
+            details['connection_passage_ids_truncated'] = True
+    elif action == 'read':
+        entry_type = 'agent_read' if is_agent else 'author_action'
+        passage = result.get('passage') or {}
+        passage_id = _clip_line(passage.get('id') or ctx.get('passage_id') or '', 160)
+        work_id = _clip_line(passage.get('work_id') or '', 160)
+        title_preview = _clip_line(passage.get('title') or work_id, 160)
+        loc_preview = _clip_line(passage.get('location') or passage.get('heading') or '', 160)
+        offset = int(result.get('offset', ctx.get('offset', 0)) or 0)
+        loc_part = f' ({loc_preview}, offset {offset})' if loc_preview else f' (offset {offset})'
+        summary = f'CLI read passage {passage_id} from "{title_preview}"{loc_part}.'
+        details = {
+            'cli_command': 'read',
+            'passage_id': passage_id,
+            'work_id': work_id,
+            'section_id': _clip_line(passage.get('section_id') or '', 160),
+            'title': _clip_line(passage.get('title') or '', 240),
+            'location': _clip_line(passage.get('location') or '', 240),
+            'context': result.get('context_limit', ctx.get('context')),
+            'offset': offset,
+            'next_offset': result.get('next_offset'),
+            'max_chars': result.get('max_chars', ctx.get('max_chars')),
+            'truncated': bool(result.get('truncated', False)),
+            'block_count': len(result.get('blocks') or []),
+        }
+        if 'bounded' in result:
+            details['bounded'] = bool(result['bounded'])
+    elif action == 'contents':
+        entry_type = 'agent_read' if is_agent else 'author_action'
+        work = result.get('work') or {}
+        work_id = _clip_line(work.get('id') or ctx.get('work_id') or '', 160)
+        work_title = _clip_line(work.get('title') or work_id, 160)
+        offset = int(result.get('offset', ctx.get('offset', 0)) or 0)
+        total_nodes = int(result.get('total_nodes', 0) or 0)
+        summary = f'CLI listed contents of "{work_title}" ({work_id}; offset {offset}, {total_nodes} outline nodes).'
+        details = {
+            'cli_command': 'contents',
+            'work_id': work_id,
+            'title': _clip_line(work.get('title') or '', 240),
+            'offset': offset,
+            'limit': ctx.get('limit'),
+            'total_nodes': total_nodes,
+            'returned_root_nodes': len(result.get('nodes') or []),
+            'next_offset': result.get('next_offset'),
+        }
+        if 'bounded' in result:
+            details['bounded'] = bool(result['bounded'])
+    elif action == 'read-unit':
+        entry_type = 'agent_read' if is_agent else 'author_action'
+        unit = result.get('unit') or {}
+        work = result.get('work') or {}
+        unit_id = _clip_line(unit.get('id') or ctx.get('unit_id') or '', 160)
+        work_id = _clip_line(unit.get('work_id') or work.get('id') or '', 160)
+        unit_title = _clip_line(unit.get('title') or unit_id, 160)
+        work_title = _clip_line(work.get('title') or work_id, 160)
+        cursor = int(result.get('cursor', ctx.get('cursor', 0)) or 0)
+        blocks = result.get('blocks') or []
+        summary = (
+            f'CLI read unit "{unit_title}" in "{work_title}" '
+            f'({unit_id}; cursor {cursor}, {len(blocks)} blocks).'
+        )
+        details = {
+            'cli_command': 'read-unit',
+            'unit_id': unit_id,
+            'work_id': work_id,
+            'unit_title': _clip_line(unit.get('title') or '', 240),
+            'work_title': _clip_line(work.get('title') or '', 240),
+            'cursor': cursor,
+            'next_cursor': result.get('next_cursor'),
+            'max_chars': ctx.get('max_chars'),
+            'anchor': _clip_line(result.get('anchor'), 240) or None,
+            'block_count': len(blocks),
+            'total_chars': result.get('total_chars'),
+        }
+        if 'bounded' in result:
+            details['bounded'] = bool(result['bounded'])
+    elif action in {'cite', 'cite-unit', 'cite-selection'}:
+        entry_type = 'agent_citation' if is_agent else 'author_action'
+        scope_map = {'cite': 'passage', 'cite-unit': 'unit', 'cite-selection': 'selection'}
+        target_scope = _clip_line(result.get('target_scope') or scope_map[action], 40)
+        target_id = _clip_line(ctx.get('target_id') or result.get('target_id') or '', 160)
+        ready = bool(result.get('ready', False))
+        warnings = result.get('warnings') or []
+        locator = result.get('locator') if isinstance(result.get('locator'), dict) else {}
+        summary = (
+            f'CLI drafted citation for {target_scope} {target_id} '
+            f'(ready: {"yes" if ready else "no"}, warnings: {len(warnings)}).'
+        )
+        details = {
+            'cli_command': action,
+            'target_scope': target_scope,
+            'target_id': target_id,
+            'segment_id': _clip_line(ctx.get('segment_id'), 160) or None,
+            'citation_id': _clip_line(result.get('citation_id'), 160) or None,
+            'style': _clip_line(result.get('style'), 80) or None,
+            'ready': ready,
+            'needs_review': bool(result.get('needs_review', not ready)),
+            'missing_fields': [_clip_line(f, 80) for f in (result.get('missing_fields') or [])],
+            'review_fields': [_clip_line(f, 80) for f in (result.get('review_fields') or [])],
+            'locator_type': _clip_line(locator['type'], 80) if locator.get('type') is not None else None,
+            'locator_value': _clip_line(locator['value'], 240) if locator.get('value') is not None else None,
+            'locator_verified': bool(locator.get('verified', False)),
+            'warning_count': len(warnings),
+        }
+        if 'bounded' in result:
+            details['bounded'] = bool(result['bounded'])
+    elif action in {'create-selection', 'selection'}:
+        entry_type = ('agent_selection' if action == 'create-selection' else 'agent_read') if is_agent else 'author_action'
+        sel_id = _clip_line(result.get('id') or ctx.get('selection_id') or '', 160)
+        work_id = _clip_line(result.get('work_id') or '', 160)
+        unit_id = _clip_line(result.get('unit_id') or ctx.get('unit_id') or '', 160)
+        verb = 'created selection' if action == 'create-selection' else 'inspected selection'
+        summary = f'CLI {verb} {sel_id} in unit {unit_id}.'
+        details = {
+            'cli_command': action,
+            'selection_id': sel_id,
+            'unit_id': unit_id,
+            'work_id': work_id,
+            'range_count': len(result.get('source_ranges') or []),
+            'available': bool(result.get('available', True)),
+        }
+        if 'bounded' in result:
+            details['bounded'] = bool(result['bounded'])
+    elif action == 'usage_record':
+        entry_type = 'agent_action' if is_agent else 'author_action'
+        event_id = _clip_line(result.get('id') or '', 160)
+        kind = _clip_line(result.get('kind') or ctx.get('kind') or '', 60)
+        target_scope = _clip_line(result.get('target_scope') or ('work' if result.get('work_id') else 'project'), 40)
+        target_id = _clip_line(result.get('target_id') or result.get('work_id') or '', 160)
+        target_part = f' for {target_scope} {target_id}' if target_id else f' ({target_scope})'
+        summary = f'CLI recorded research use ({kind}){target_part} (event {event_id}).'
+        details = {
+            'cli_command': 'usage_record',
+            'usage_event_id': event_id,
+            'kind': kind,
+            'target_scope': target_scope,
+            'target_id': target_id or None,
+            'work_id': _clip_line(result.get('work_id'), 160) or None,
+            'purpose': _clip_line(result.get('purpose'), 120) or None,
+            'destination': _clip_line(result.get('destination'), 240) if result.get('destination') else None,
+            'evidence_preview': _clip_line(result.get('evidence'), 500) if result.get('evidence') else None,
+        }
+        if 'bounded' in result:
+            details['bounded'] = bool(result['bounded'])
+    else:
+        raise ValueError(f'Unsupported CLI work-record action: {action}')
+
+    return record_project_activity(
+        lib,
+        cleaned_project_id,
+        actor=resolved_actor,
+        entry_type=entry_type,
+        category=category,
+        producer=producer,
+        attestation='system_recorded',
+        summary=_clip_line(summary, 900) or f'CLI {action}.',
+        details=details,
+        require_enabled=False,
+    )
 
 
 def add_manual_ai_entry(

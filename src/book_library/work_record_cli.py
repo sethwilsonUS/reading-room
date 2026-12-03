@@ -265,10 +265,16 @@ def run(lib, args) -> dict[str, Any]:
     if action == 'show':
         return lib.project_work_record(project_id)
     if action == 'enable':
+        from .agent_checkpoint import assert_author_only_cli
+        assert_author_only_cli('work-record enable', action_label='changing Project work record recording state')
         return lib.set_project_work_record(project_id, enabled=True, producer=args.producer)
     if action == 'disable':
+        from .agent_checkpoint import assert_author_only_cli
+        assert_author_only_cli('work-record disable', action_label='changing Project work record recording state')
         return lib.set_project_work_record(project_id, enabled=False, producer=args.producer)
     if action == 'default':
+        from .agent_checkpoint import assert_author_only_cli
+        assert_author_only_cli('work-record default', action_label='changing Project work record recording state')
         return lib.set_project_work_record(project_id, enabled=None, producer=args.producer)
     if action == 'verify':
         return lib.verify_work_record(project_id)

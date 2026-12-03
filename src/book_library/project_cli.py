@@ -5,21 +5,20 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .agent_checkpoint import assert_author_only_cli
+from .ai_policy import ALL_RESTRICTION_KEYS, read_strict_text
 from .projects import REQUIREMENT_LEVELS
 
 MAX_POLICY_FILE_BYTES = 200_000
+MAX_RESTRICTIONS_FILE_BYTES = 50_000
 MAX_READING_LIST_FILE_BYTES = 1_000_000
 
 
 def _read_text_file(path: Path, *, maximum: int, label: str) -> str:
-    if not path.is_file():
+    content = read_strict_text(path, label, max_bytes=maximum)
+    if content is None:
         raise ValueError(f'{label} must be an existing readable file.')
-    if path.stat().st_size > maximum:
-        raise ValueError(f'{label} must be at most {maximum:,} bytes.')
-    try:
-        return path.read_text(encoding='utf-8')
-    except UnicodeDecodeError:
-        raise ValueError(f'{label} must be UTF-8 text.') from None
+    return content
 
 
 def _read_reading_list_file(path: Path) -> list[dict[str, Any]]:
@@ -49,6 +48,24 @@ def _resolve_ai_policy(args, *, required_absent_default: Any = None) -> Any:
     return required_absent_default
 
 
+def _resolve_ai_restrictions(args) -> dict[str, Any] | None:
+    raw_str = getattr(args, 'ai_restrictions', None)
+    raw_file = getattr(args, 'ai_restrictions_file', None)
+    if raw_str is not None and raw_file is not None:
+        raise ValueError('Use either --ai-restrictions or --ai-restrictions-file, not both.')
+    if raw_file is not None:
+        raw_str = _read_text_file(raw_file, maximum=MAX_RESTRICTIONS_FILE_BYTES, label='AI restrictions file')
+    if raw_str is None:
+        return None
+    try:
+        parsed = json.loads(raw_str)
+    except ValueError:
+        raise ValueError('AI policy restrictions must be valid JSON.') from None
+    if not isinstance(parsed, dict):
+        raise ValueError('AI policy restrictions must be a JSON object.')
+    return parsed
+
+
 def add_parsers(subparsers):
     course = subparsers.add_parser(
         'course',
@@ -66,6 +83,8 @@ def add_parsers(subparsers):
     course.add_argument('--title', default=None, help='Course title (or reading title for reading-add/reading-update)')
     course.add_argument('--ai-policy', default=None, help='Pasted syllabus Project AI policy text')
     course.add_argument('--ai-policy-file', type=Path, default=None, help='UTF-8 text file with syllabus Project AI policy text')
+    course.add_argument('--ai-restrictions', default=None, help='JSON object of machine-readable Project AI policy restrictions (replaces stored restrictions)')
+    course.add_argument('--ai-restrictions-file', type=Path, default=None, help='UTF-8 JSON file with machine-readable Project AI policy restrictions')
     course.add_argument('--reading-list-file', type=Path, default=None, help='JSON list of initial reading entries for create')
     course.add_argument('--reading-id', default=None, help='Reading list entry ID for reading-update/reading-remove')
     course.add_argument('--author', default=None, help='Reading list entry author')
@@ -99,7 +118,8 @@ def add_parsers(subparsers):
     project.add_argument(
         'action',
         nargs='?',
-        choices=['list', 'show', 'create', 'rename', 'update', 'archive', 'unarchive'],
+        choices=['list', 'show', 'create', 'rename', 'update', 'archive', 'unarchive',
+                 'ai-policy', 'override-add', 'override-revoke'],
         default='list',
     )
     project.add_argument('id', nargs='?', help='Project ID')
@@ -115,6 +135,12 @@ def add_parsers(subparsers):
     project_wr.add_argument('--work-record-default', dest='work_record_mode', action='store_const', const='default', help='Follow parent default for Project work record (update only)')
     project.add_argument('--ai-policy', default=None, help='Optional Project AI policy note')
     project.add_argument('--ai-policy-file', type=Path, default=None, help='UTF-8 text file with Project AI policy note')
+    project.add_argument('--ai-restrictions', default=None, help='JSON object of machine-readable Project AI policy restrictions (replaces stored restrictions)')
+    project.add_argument('--ai-restrictions-file', type=Path, default=None, help='UTF-8 JSON file with machine-readable Project AI policy restrictions')
+    project.add_argument('--rule', default=None, help='Project AI policy rule to override (supported: ' + ', '.join(ALL_RESTRICTION_KEYS) + ')')
+    project.add_argument('--reason', default=None, help='Author-recorded reason for adding or revoking a Project AI policy override')
+    project.add_argument('--override-id', default=None, help='Override ID for override-revoke')
+    project.add_argument('--actor-name', default='Author', help='Author display name recorded on a Project AI policy override')
     project.add_argument('--include-archived', action='store_true', help='Include archived projects when listing')
 
     return subparsers
@@ -130,8 +156,15 @@ def _run_course(lib, args):
         if args.title is None:
             raise ValueError('Provide --title when creating a course.')
         policy = _resolve_ai_policy(args, required_absent_default='')
+        restrictions = _resolve_ai_restrictions(args)
         readings = _read_reading_list_file(args.reading_list_file) if args.reading_list_file else None
-        return lib.create_course(term=args.term, title=args.title, ai_policy=policy, reading_list=readings)
+        return lib.create_course(
+            term=args.term,
+            title=args.title,
+            ai_policy=policy,
+            ai_policy_restrictions=restrictions,
+            reading_list=readings,
+        )
     course_id = _require_id(args.id, 'course')
     if action == 'show':
         course = lib.course(course_id)
@@ -149,8 +182,12 @@ def _run_course(lib, args):
         policy = _resolve_ai_policy(args, required_absent_default=None)
         if policy is not None:
             updates['ai_policy'] = policy
+        restrictions = _resolve_ai_restrictions(args)
+        if restrictions is not None:
+            assert_author_only_cli('course update', action_label='changing Course AI policy restrictions')
+            updates['ai_policy_restrictions'] = restrictions
         if not updates:
-            raise ValueError('Provide at least one field to update (--title, --term, --ai-policy, or --ai-policy-file).')
+            raise ValueError('Provide at least one field to update (--title, --term, --ai-policy, --ai-policy-file, --ai-restrictions, or --ai-restrictions-file).')
         return lib.update_course(course_id, **updates)
     if action == 'archive':
         return lib.archive_course(course_id)
@@ -234,6 +271,7 @@ def _run_project(lib, args):
         if args.title is None:
             raise ValueError('Provide --title when creating a project.')
         policy = _resolve_ai_policy(args, required_absent_default='')
+        restrictions = _resolve_ai_restrictions(args)
         work_record_opt: bool | None = None
         if args.work_record_mode == 'on':
             work_record_opt = True
@@ -245,6 +283,7 @@ def _run_project(lib, args):
             series_id=args.series_id,
             description=args.description or '',
             ai_policy=policy,
+            ai_policy_restrictions=restrictions,
             work_record_enabled=work_record_opt,
         )
     project_id = _require_id(args.id, 'project')
@@ -255,6 +294,31 @@ def _run_project(lib, args):
             'usage_entries': lib.usage(limit=50, project_id=project_id),
             'work_record': lib.project_work_record(project_id),
         }
+    if action == 'ai-policy':
+        return lib.project_ai_policy(project_id)
+    if action == 'override-add':
+        assert_author_only_cli('project override-add', action_label='recording a Project AI policy override')
+        if not args.rule:
+            raise ValueError('Provide --rule naming the Project AI policy restriction to override.')
+        if not args.reason or not args.reason.strip():
+            raise ValueError('Provide --reason explaining why the author is overriding this Project AI policy rule.')
+        return lib.record_project_ai_override(
+            project_id,
+            rule=args.rule,
+            reason=args.reason,
+            actor_name=args.actor_name,
+            producer='reading_room_cli',
+        )
+    if action == 'override-revoke':
+        assert_author_only_cli('project override-revoke', action_label='revoking a Project AI policy override')
+        override_id = _require_id(args.override_id, 'policy override (--override-id)')
+        return lib.revoke_project_ai_override(
+            project_id,
+            override_id,
+            reason=args.reason or '',
+            actor_name=args.actor_name,
+            producer='reading_room_cli',
+        )
     if action == 'rename':
         if args.title is None:
             raise ValueError('Provide --title when renaming a project.')
@@ -268,19 +332,27 @@ def _run_project(lib, args):
         policy = _resolve_ai_policy(args, required_absent_default=None)
         if policy is not None:
             updates['ai_policy'] = policy
+        restrictions = _resolve_ai_restrictions(args)
+        if restrictions is not None:
+            assert_author_only_cli('project update', action_label='changing Project AI policy restrictions')
+            updates['ai_policy_restrictions'] = restrictions
         if args.course_id is not None:
+            assert_author_only_cli('project update', action_label='changing a project parent Course')
             updates['course_id'] = args.course_id
         elif args.series_id is not None:
+            assert_author_only_cli('project update', action_label='changing a project parent Series')
             updates['series_id'] = args.series_id
         elif args.standalone:
+            assert_author_only_cli('project update', action_label='detaching a project from its parent Course or Series')
             updates['course_id'] = None
             updates['series_id'] = None
         if args.work_record_mode is not None:
+            assert_author_only_cli('project update', action_label='changing Project work record recording state')
             desired: bool | None = True if args.work_record_mode == 'on' else (False if args.work_record_mode == 'off' else None)
             updates['work_record_enabled'] = desired
             updates['producer'] = 'reading_room_cli'
         if not updates:
-            raise ValueError('Provide at least one field to update (--title, --description, --course, --series, --standalone, --ai-policy, --ai-policy-file, --work-record, --no-work-record, or --work-record-default).')
+            raise ValueError('Provide at least one field to update (--title, --description, --course, --series, --standalone, --ai-policy, --ai-policy-file, --ai-restrictions, --ai-restrictions-file, --work-record, --no-work-record, or --work-record-default).')
         return lib.update_project(project_id, **updates)
     if action == 'archive':
         return lib.archive_project(project_id)

@@ -1,0 +1,1531 @@
+"""Central Agent CLI checkpoint for source AI permissions, Project AI policy, and bounded excerpts.
+
+Every Agent CLI invocation (`--agent-name` / `LIBRARY_AGENT_NAME`) passes through
+``AgentCheckpoint`` to enforce BOTH:
+1. Per-source AI processing permission (``Library.ai_permission(work_id)``), live
+   from durable ``.library/ai-permissions.json`` (failing closed on corrupt,
+   unreadable, or symlinked private state).
+2. Project AI policy (inherited Course -> Project narrowing restrictions plus
+   any author-recorded overrides), live from ``.library/projects.json`` when an
+   active project is set.
+
+Invariant: Project AI policy and author overrides can NARROW access (for example,
+bounding ``external_allowed`` sources or forbidding an agent command) but can
+NEVER broaden a ``local_only`` source's AI processing permission or bypass its
+bounded-excerpt / zero-external-provider boundary.
+"""
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass
+import json
+import os
+import sqlite3
+from typing import Any, Literal
+
+from .ai_permissions import EXTERNAL_ALLOWED, LOCAL_ONLY, _read_store as _read_ai_permission_store
+from .ai_policy import (
+    PolicyConfigurationError,
+    RESTRICTION_DESCRIPTIONS,
+    SOURCE_PERMISSION_PRECEDENCE_NOTE,
+    assert_ordinary_path,
+    default_restrictions,
+    read_agent_policy_settings,
+    read_strict_json_object,
+    read_strict_text,
+    truncate_excerpt,
+)
+from .projects import get_project, load_store
+from .research import (
+    DEFAULT_CONTEXT_PASSAGES,
+    DEFAULT_HIT_CHARS,
+    DEFAULT_TOTAL_CHARS,
+    MAX_TOTAL_CHARS,
+    MIN_HIT_CHARS,
+    _context_anchor,
+    _context_offset,
+    citation_summary,
+    source_context,
+)
+from .storage import open_sqlite
+from .work_record.models import Actor, is_strict_int
+from .work_records import (
+    CLI_PRODUCER,
+    _clip_line,
+    _combined_ai_policy,
+    record_project_activity,
+    work_record_store,
+)
+
+_LOCAL_ONLY_CONTINUATION_WARNING_PREFIXES: tuple[str, ...] = (
+    'This is a bounded fragment of the matched passage. Use continuation offsets',
+    'Surrounding context reached the display limit;',
+    'This is a continuation within the same reading unit; use the continuation links',
+)
+
+_BLOCK_EXTRA_LINK_KEYS: tuple[str, ...] = ('links', 'note_refs', 'note_links')
+
+
+class PolicyStateError(PolicyConfigurationError):
+    """Raised when private policy or permission state cannot be safely verified."""
+
+    code = 'policy_state_error'
+
+    def to_error_payload(self) -> dict[str, Any]:
+        return {
+            'error': str(self),
+            'code': self.code,
+        }
+
+
+class PolicyRefusalError(ValueError):
+    """Typed structured refusal returned when Project AI policy or source permission blocks a call."""
+
+    code = 'policy_refused'
+
+    def __init__(
+        self,
+        *,
+        command: str,
+        rule: str,
+        scope: Literal['project_policy', 'source_permission'],
+        policy_source: str,
+        explanation: str,
+        override_allowed: bool,
+        override_instructions: str,
+        work_record_recorded: bool = False,
+        work_record_entry_id: str | None = None,
+    ) -> None:
+        self.refusal: dict[str, Any] = {
+            'command': command,
+            'rule': rule,
+            'scope': scope,
+            'policy_source': policy_source,
+            'explanation': explanation,
+            'override_allowed': override_allowed,
+            'override_instructions': override_instructions,
+            'work_record_recorded': work_record_recorded,
+            'work_record_entry_id': work_record_entry_id,
+        }
+        super().__init__(explanation)
+
+    def to_error_payload(self) -> dict[str, Any]:
+        return {
+            'error': str(self),
+            'code': self.code,
+            'policy_refusal': dict(self.refusal),
+        }
+
+
+@dataclass(frozen=True)
+class SourcePolicyDecision:
+    """Resolved effective access boundary for one work under the current project."""
+
+    work_id: str
+    source_permission: Literal['local_only', 'external_allowed']
+    source_origin: str
+    source_origin_label: str
+    source_reason: str
+    excerpt_bounded: bool
+    max_excerpt_chars: int | None
+    max_excerpt_blocks: int | None
+    bound_reason: str | None
+    bound_scope: Literal['none', 'source_permission', 'project_policy', 'source_permission_and_project_policy']
+    override_allowed: bool
+
+
+def assert_author_only_cli(command: str, *, action_label: str) -> None:
+    """Fail closed if an agent session attempts an author-only policy mutation."""
+    env_agent = os.environ.get('LIBRARY_AGENT_NAME')
+    if env_agent is not None and env_agent != '':
+        raise PolicyRefusalError(
+            command=command,
+            rule='author_only_governance',
+            scope='project_policy',
+            policy_source='author_governance',
+            explanation=(
+                f'Refused {action_label} because LIBRARY_AGENT_NAME is set. '
+                'Only the author may record or revoke Project AI policy overrides or change '
+                'local-only excerpt bounds, never an agent call.'
+            ),
+            override_allowed=False,
+            override_instructions=(
+                'Run this command directly as the author without LIBRARY_AGENT_NAME set.'
+            ),
+        )
+
+
+def _validate_catalog_structure(catalog: dict[str, Any]) -> None:
+    if 'works' in catalog:
+        works = catalog['works']
+        if not isinstance(works, dict):
+            raise PolicyConfigurationError('Library catalog "works" must be a JSON object.')
+        if any(not isinstance(item, dict) for item in works.values()):
+            raise PolicyConfigurationError('Library catalog "works" contains an invalid entry.')
+    if 'acquisitions' in catalog:
+        acquisitions = catalog['acquisitions']
+        if not isinstance(acquisitions, dict):
+            raise PolicyConfigurationError('Library catalog "acquisitions" must be a JSON object.')
+        if any(not isinstance(item, dict) for item in acquisitions.values()):
+            raise PolicyConfigurationError('Library catalog "acquisitions" contains an invalid entry.')
+
+
+def _clear_block_extras(item: dict[str, Any]) -> bool:
+    cleared = False
+    for key in _BLOCK_EXTRA_LINK_KEYS:
+        if key in item:
+            if item[key]:
+                cleared = True
+            item[key] = []
+    return cleared
+
+
+def _block_extras_prose_chars(item: dict[str, Any]) -> int:
+    total = 0
+    for key in _BLOCK_EXTRA_LINK_KEYS:
+        entries = item.get(key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if isinstance(entry, str):
+                total += len(entry)
+            elif isinstance(entry, dict):
+                for field in ('label', 'text', 'title'):
+                    val = entry.get(field)
+                    if isinstance(val, str):
+                        total += len(val)
+    return total
+
+
+def verify_private_policy_state(lib, *, check_projects: bool = False) -> dict[str, int]:
+    """Fail-closed preflight checking state dir, config, permissions, and catalog files."""
+    try:
+        assert_ordinary_path(lib.state, 'Library state directory', expect_dir=True)
+        catalog = read_strict_json_object(lib.state / 'catalog.json', 'Library catalog')
+        if catalog is not None:
+            _validate_catalog_structure(catalog)
+        assert_ordinary_path(lib.state / 'projects.json', 'Private projects store', expect_dir=False)
+        if check_projects:
+            load_store(lib)
+        agent_settings = read_agent_policy_settings(lib.state)
+        _read_ai_permission_store(lib.state)
+    except (PolicyConfigurationError, ValueError, OSError) as exc:
+        raise PolicyStateError(
+            f'Refused agent command because private AI permission or policy state could not be safely verified: {exc}'
+        ) from None
+    return agent_settings
+
+
+def lookup_passage_work_id(lib, passage_id: str) -> str | None:
+    """Resolve ``work_id`` for a current or historical passage without reading full body text."""
+    try:
+        with lib._db() as db:
+            row = db.execute('SELECT work_id FROM passages WHERE id=?', (passage_id,)).fetchone()
+            if row is not None:
+                return str(row['work_id'])
+    except ValueError:
+        return None
+    history_path = lib.state / 'passage-history.sqlite3'
+    assert_ordinary_path(history_path, 'Passage history database', expect_dir=False)
+    if not history_path.exists():
+        return None
+    try:
+        uri = history_path.resolve().as_uri() + '?mode=ro'
+        with open_sqlite(uri, uri=True) as history:
+            row = history.execute('SELECT work_id FROM extents WHERE id=?', (passage_id,)).fetchone()
+            if row is not None:
+                return str(row['work_id'])
+    except (sqlite3.Error, OSError) as exc:
+        raise PolicyStateError(f'Passage history database could not be safely read: {exc}') from None
+    return None
+
+
+def lookup_unit_work_id(lib, unit_id: str) -> str | None:
+    """Resolve ``work_id`` for a reading unit without reading full body text."""
+    try:
+        with lib._db() as db:
+            row = db.execute('SELECT work_id FROM reading_units WHERE id=?', (unit_id,)).fetchone()
+            if row is not None:
+                return str(row['work_id'])
+    except ValueError:
+        return None
+    return None
+
+
+def lookup_selection_work_id(lib, selection_id: str) -> str | None:
+    """Resolve ``work_id`` for a saved selection without returning its quotation text."""
+    selections_path = lib.state / 'selections.jsonl'
+    raw = read_strict_text(selections_path, 'Saved selections log')
+    if raw is None:
+        return None
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            raise PolicyStateError('Saved selections log contains invalid JSON.') from None
+        if not isinstance(item, dict):
+            raise PolicyStateError('Saved selections log contains a non-object entry.')
+        if item.get('id') == selection_id:
+            work_id = item.get('work_id')
+            if isinstance(work_id, str) and work_id.strip():
+                return work_id
+            raise PolicyStateError('Saved selection record is missing a valid work_id.')
+    return None
+
+
+def build_agent_context(
+    lib,
+    *,
+    project_id: str,
+    agent_name: str | None = None,
+) -> dict[str, Any]:
+    """Read-only snapshot of active project metadata, Project AI policy, and work-record status.
+
+    Creates no directories or files and appends no work-record entries.
+    """
+    actor = Actor.agent(agent_name) if agent_name is not None else None
+    agent_settings = verify_private_policy_state(lib, check_projects=True)
+    project = get_project(lib, project_id)
+    if project.get('archived'):
+        raise ValueError(
+            f"Project '{project['id']}' is archived. Restore the project before starting an agent session."
+        )
+    inspected = work_record_store(lib).inspect(project['id'])
+    verification = dict(inspected.get('verification') or {})
+    return {
+        'project': {
+            'id': project['id'],
+            'title': project['title'],
+            'description': project.get('description', ''),
+            'archived': bool(project.get('archived', False)),
+            'parent_type': project.get('parent_type'),
+            'parent_id': project.get('parent_id'),
+            'parent_title': project.get('parent_title', ''),
+            'parent_term': project.get('parent_term', ''),
+            'parent_archived': bool(project.get('parent_archived', False)),
+            'work_record_enabled': bool(project.get('work_record_enabled')),
+            'work_record_source': project.get('work_record_source', 'default'),
+        },
+        'actor': actor.to_dict() if actor is not None else None,
+        'ai_policy': {
+            'ai_policy_text': _combined_ai_policy(project),
+            'course_ai_policy_text': str(project.get('course_ai_policy') or ''),
+            'project_ai_policy_text': str(project.get('ai_policy') or ''),
+            'course_restrictions': project['course_ai_policy_restrictions'],
+            'project_restrictions': project['ai_policy_restrictions'],
+            'inherited_restrictions': project['inherited_ai_policy_restrictions'],
+            'effective_restrictions': project['effective_ai_policy_restrictions'],
+            'restriction_sources': project['ai_policy_restriction_sources'],
+            'active_overrides': project['active_ai_policy_overrides'],
+            'local_only_excerpt_bounds': {
+                'max_excerpt_chars': agent_settings['local_only_max_excerpt_chars'],
+                'max_blocks': agent_settings['local_only_max_blocks'],
+            },
+            'source_permission_precedence': SOURCE_PERMISSION_PRECEDENCE_NOTE,
+        },
+        'work_record': {
+            'project_id': project['id'],
+            'enabled': bool(project.get('work_record_enabled')),
+            'override': project.get('work_record_override'),
+            'source': project.get('work_record_source', 'default'),
+            'record_id': inspected.get('record_id', project['id']),
+            'valid': bool(verification.get('valid', False)),
+            'status': verification.get('status', 'empty'),
+            'entry_count': int(verification.get('entry_count', 0)),
+            'head_seq': int(verification.get('head_seq', 0)),
+            'head_hash': verification.get('head_hash', ''),
+            'issues': list(verification.get('issues') or []),
+            'summary': dict(inspected.get('summary') or {}),
+        },
+        'agent_defaults': {
+            'search_default_engine': 'exact',
+            'paid_semantic_requires_explicit_authorization': True,
+            'local_only_bounded_excerpts': True,
+        },
+    }
+
+
+def _policy_source_phrase(policy_source: str) -> str:
+    if policy_source == 'course':
+        return 'parent Course AI policy'
+    if policy_source == 'project':
+        return 'Project AI policy'
+    if policy_source == 'course_and_project':
+        return 'parent Course and Project AI policy'
+    return 'source AI processing permission'
+
+
+def _override_instructions(project_id: str | None, rule: str, *, override_allowed: bool) -> str:
+    if not override_allowed:
+        return (
+            'This boundary is enforced by the source’s Local only AI processing permission. '
+            'Project AI policies and author policy overrides can never broaden a local-only source.'
+        )
+    target = project_id or '<project_id>'
+    return (
+        'Only the author may record a Project AI policy override with a recorded reason '
+        f'outside an agent session: '
+        f'library project override-add {target} --rule {rule} --reason "<reason>"'
+    )
+
+
+class AgentCheckpoint:
+    """Single Agent CLI enforcement checkpoint for source permissions and Project AI policy."""
+
+    def __init__(
+        self,
+        lib,
+        *,
+        actor: Actor,
+        project: dict[str, Any] | None = None,
+        producer: str = CLI_PRODUCER,
+    ) -> None:
+        if actor.kind != 'agent':
+            raise ValueError('AgentCheckpoint requires an agent actor.')
+        self.lib = lib
+        self.actor = actor
+        self.project = project
+        self.producer = producer
+        self.agent_settings = verify_private_policy_state(lib, check_projects=project is not None)
+        if project is not None:
+            self.effective_restrictions: dict[str, Any] = dict(project['effective_ai_policy_restrictions'])
+            self.restriction_sources: dict[str, str] = dict(project['ai_policy_restriction_sources'])
+        else:
+            self.effective_restrictions = default_restrictions()
+            self.restriction_sources = {key: 'none' for key in self.effective_restrictions}
+        self._source_cache: dict[str, SourcePolicyDecision] = {}
+
+    def _log_refusal(
+        self,
+        *,
+        command_name: str,
+        rule: str,
+        scope: Literal['project_policy', 'source_permission'],
+        policy_source: str,
+        explanation: str,
+        override_allowed: bool,
+        work_id: str | None = None,
+    ) -> tuple[bool, str | None]:
+        if self.project is None or not self.project.get('work_record_enabled'):
+            return False, None
+        details: dict[str, Any] = {
+            'cli_command': command_name,
+            'rule': rule,
+            'scope': scope,
+            'policy_source': policy_source,
+            'override_allowed': override_allowed,
+        }
+        if work_id is not None:
+            details['work_id'] = work_id
+        entry = record_project_activity(
+            self.lib,
+            self.project['id'],
+            actor=self.actor,
+            entry_type='agent_policy_refusal',
+            category='ai_assistance',
+            producer=self.producer,
+            attestation='system_recorded',
+            summary=_clip_line(f'Refused {command_name} under {rule}: {explanation}', 900),
+            details=details,
+            require_enabled=False,
+        )
+        if entry is None:
+            return False, None
+        return True, str(entry['entry_id'])
+
+    def refuse(
+        self,
+        *,
+        command_name: str,
+        rule: str,
+        scope: Literal['project_policy', 'source_permission'],
+        policy_source: str,
+        explanation: str,
+        override_allowed: bool,
+        work_id: str | None = None,
+    ) -> None:
+        """Log a policy refusal to the Project work record (if enabled) and raise PolicyRefusalError."""
+        recorded, entry_id = self._log_refusal(
+            command_name=command_name,
+            rule=rule,
+            scope=scope,
+            policy_source=policy_source,
+            explanation=explanation,
+            override_allowed=override_allowed,
+            work_id=work_id,
+        )
+        raise PolicyRefusalError(
+            command=command_name,
+            rule=rule,
+            scope=scope,
+            policy_source=policy_source,
+            explanation=explanation,
+            override_allowed=override_allowed,
+            override_instructions=_override_instructions(
+                self.project['id'] if self.project is not None else None,
+                rule,
+                override_allowed=override_allowed,
+            ),
+            work_record_recorded=recorded,
+            work_record_entry_id=entry_id,
+        )
+
+    def _refuse_project_rule(self, command_name: str, rule: str, detail: str | None = None) -> None:
+        source = self.restriction_sources.get(rule, 'project')
+        if source not in ('course', 'project', 'course_and_project'):
+            source = 'project'
+        rule_desc = detail or RESTRICTION_DESCRIPTIONS.get(rule, f'Rule {rule} forbids this action.')
+        explanation = (
+            f"Refused agent command '{command_name}' because the {_policy_source_phrase(source)} "
+            f"enforces '{rule}': {rule_desc}"
+        )
+        self.refuse(
+            command_name=command_name,
+            rule=rule,
+            scope='project_policy',
+            policy_source=source,
+            explanation=explanation,
+            override_allowed=True,
+        )
+
+    def enforce_project_policy(
+        self,
+        command_name: str,
+        *,
+        exact: bool | None = None,
+        with_context: bool = False,
+    ) -> None:
+        """Enforce live Project AI policy restrictions before executing any service call."""
+        if self.project is None:
+            return
+        eff = self.effective_restrictions
+        if eff['forbid_all_ai']:
+            self._refuse_project_rule(command_name, 'forbid_all_ai')
+        if command_name == 'search':
+            if eff['forbid_search']:
+                self._refuse_project_rule(command_name, 'forbid_search')
+            if exact is False:
+                if eff['forbid_semantic_search']:
+                    self._refuse_project_rule(
+                        command_name,
+                        'forbid_semantic_search',
+                        'Semantic / non-exact search is forbidden for this project; use --exact for wholly local exact-text search.',
+                    )
+                if eff['require_local_only']:
+                    self._refuse_project_rule(
+                        command_name,
+                        'require_local_only',
+                        'This project requires local-only processing; non-exact semantic search is refused. Use --exact.',
+                    )
+            if with_context:
+                if eff['forbid_reading']:
+                    self._refuse_project_rule(
+                        command_name,
+                        'forbid_reading',
+                        'Reading source context via `search --with-context` is forbidden for this project.',
+                    )
+                if eff['forbid_citation_drafting']:
+                    self._refuse_project_rule(
+                        command_name,
+                        'forbid_citation_drafting',
+                        'Drafting citation attachments via `search --with-context` is forbidden for this project.',
+                    )
+        elif command_name in ('read', 'read-unit', 'selection', 'create-selection'):
+            if eff['forbid_reading']:
+                self._refuse_project_rule(command_name, 'forbid_reading')
+        elif command_name == 'contents':
+            if eff['forbid_contents']:
+                self._refuse_project_rule(command_name, 'forbid_contents')
+        elif command_name in ('cite', 'cite-unit', 'cite-selection'):
+            if eff['forbid_citation_drafting']:
+                self._refuse_project_rule(command_name, 'forbid_citation_drafting')
+        elif command_name == 'usage_record':
+            if eff['forbid_record_use']:
+                self._refuse_project_rule(command_name, 'forbid_record_use')
+
+    def resolve_search_engine(
+        self,
+        *,
+        exact_flag: bool,
+        semantic_flag: bool,
+        engine_arg: str | None,
+        with_context: bool = False,
+    ) -> tuple[str, bool]:
+        """Resolve agent search engine safely: default wholly local `--exact`, zero surprise paid calls."""
+        if exact_flag or (not semantic_flag and engine_arg is None):
+            self.enforce_project_policy('search', exact=True, with_context=with_context)
+            return 'exact', True
+
+        self.enforce_project_policy('search', exact=False, with_context=with_context)
+        try:
+            config = read_strict_json_object(self.lib.state / 'config.json', 'Library configuration') or {}
+        except (PolicyConfigurationError, OSError) as exc:
+            raise PolicyStateError(
+                f'Refused semantic search because library configuration could not be safely read: {exc}'
+            ) from None
+        sem_raw = config.get('semantic')
+        if sem_raw is not None and not isinstance(sem_raw, dict):
+            raise PolicyStateError('Library configuration "semantic" section must be a JSON object.')
+        sem = sem_raw or {}
+        authorized_full = (
+            sem.get('enabled') is True
+            and sem.get('full_build_approved') is True
+            and sem.get('engine') in ('local', 'openai')
+        )
+        if semantic_flag:
+            if not authorized_full:
+                raise ValueError(
+                    'Semantic search is not enabled and authorized for this library. '
+                    'Use --exact for wholly local search, or authorize semantic search first.'
+                )
+            return str(sem['engine']), False
+        if engine_arg == 'openai':
+            if not (authorized_full and sem.get('engine') == 'openai'):
+                raise ValueError(
+                    'OpenAI semantic search is not enabled and authorized for this library. '
+                    'Use --exact for wholly local search, or authorize OpenAI semantic search first.'
+                )
+            return 'openai', False
+        if engine_arg == 'local':
+            return 'local', False
+        raise ValueError('Unknown semantic engine.')
+
+    def resolve_source_policy(self, work_id: str) -> SourcePolicyDecision:
+        """Live-check ``Library.ai_permission(work_id)`` and combine with project narrowing rules.
+
+        Source permission ALWAYS takes precedence for ``local_only`` works:
+        project policy can only narrow the bound further, never broaden it.
+        """
+        if not isinstance(work_id, str) or not work_id.strip():
+            raise PolicyStateError(
+                'Cannot verify source AI processing permission because the work identifier is missing.'
+            )
+        cached = self._source_cache.get(work_id)
+        if cached is not None:
+            return cached
+        try:
+            catalog = read_strict_json_object(self.lib.state / 'catalog.json', 'Library catalog')
+            if catalog is None:
+                raise PolicyConfigurationError(
+                    'Private library catalog (catalog.json) is missing; cannot verify source AI processing permission.'
+                )
+            _validate_catalog_structure(catalog)
+            works = catalog.get('works')
+            if not isinstance(works, dict) or work_id not in works or not isinstance(works[work_id], dict):
+                raise PolicyConfigurationError(
+                    f'Work {work_id!r} is missing from private library catalog (catalog.json); '
+                    'cannot verify source AI processing permission.'
+                )
+            perm = self.lib.ai_permission(work_id, catalog=catalog)
+        except (PolicyConfigurationError, ValueError, OSError) as exc:
+            raise PolicyStateError(
+                f'Refused agent command because source AI processing permission could not be verified: {exc}'
+            ) from None
+
+        is_local = bool(perm['is_local_only'])
+        source_permission: Literal['local_only', 'external_allowed'] = (
+            LOCAL_ONLY if is_local else EXTERNAL_ALLOWED
+        )
+        source_origin = str(perm.get('origin') or 'default')
+        source_origin_label = str(perm.get('origin_label') or source_origin)
+        source_reason = str(perm.get('reason') or '')
+
+        lib_chars = self.agent_settings['local_only_max_excerpt_chars']
+        lib_blocks = self.agent_settings['local_only_max_blocks']
+
+        eff = self.effective_restrictions
+        proj_require_local = bool(eff['require_local_only'])
+        proj_chars = eff['max_excerpt_chars']
+        proj_blocks = eff['max_excerpt_blocks']
+
+        if is_local:
+            eff_chars = min(lib_chars, proj_chars) if proj_chars is not None else lib_chars
+            eff_blocks = min(lib_blocks, proj_blocks) if proj_blocks is not None else lib_blocks
+            narrowed_by_project = (
+                (proj_chars is not None and proj_chars < lib_chars)
+                or (proj_blocks is not None and proj_blocks < lib_blocks)
+            )
+            bound_scope: Literal[
+                'none',
+                'source_permission',
+                'project_policy',
+                'source_permission_and_project_policy',
+            ] = 'source_permission_and_project_policy' if narrowed_by_project else 'source_permission'
+            extra = (
+                ' Project AI policy narrows the excerpt cap further.'
+                if narrowed_by_project
+                else ''
+            )
+            reason_suffix = f' ({source_origin_label}: {source_reason})' if source_reason else f' ({source_origin_label})'
+            bound_reason = (
+                f'Bounded excerpt enforced because this source’s AI processing permission is '
+                f'Local only{reason_suffix}. At most {eff_chars} characters and {eff_blocks} '
+                f'{"block" if eff_blocks == 1 else "blocks"} are returned per agent call; full text '
+                f'continuation is disabled.{extra}'
+            )
+            decision = SourcePolicyDecision(
+                work_id=work_id,
+                source_permission=source_permission,
+                source_origin=source_origin,
+                source_origin_label=source_origin_label,
+                source_reason=source_reason,
+                excerpt_bounded=True,
+                max_excerpt_chars=eff_chars,
+                max_excerpt_blocks=eff_blocks,
+                bound_reason=bound_reason,
+                bound_scope=bound_scope,
+                override_allowed=False,
+            )
+        elif proj_require_local or proj_chars is not None or proj_blocks is not None:
+            if proj_require_local:
+                eff_chars = min(lib_chars, proj_chars) if proj_chars is not None else lib_chars
+                eff_blocks = min(lib_blocks, proj_blocks) if proj_blocks is not None else lib_blocks
+            else:
+                eff_chars = proj_chars
+                eff_blocks = proj_blocks
+            parts: list[str] = []
+            if eff_chars is not None:
+                parts.append(f'at most {eff_chars} characters')
+            if eff_blocks is not None:
+                parts.append(f'at most {eff_blocks} {"block" if eff_blocks == 1 else "blocks"}')
+            cap_phrase = ' and '.join(parts)
+            rules_used = [
+                rule
+                for rule, active in (
+                    ('require_local_only', proj_require_local),
+                    ('max_excerpt_chars', proj_chars is not None),
+                    ('max_excerpt_blocks', proj_blocks is not None),
+                )
+                if active
+            ]
+            bound_reason = (
+                f'Bounded excerpt enforced by Project AI policy ({", ".join(rules_used)}): '
+                f'{cap_phrase} per agent call; full text continuation is disabled.'
+            )
+            decision = SourcePolicyDecision(
+                work_id=work_id,
+                source_permission=source_permission,
+                source_origin=source_origin,
+                source_origin_label=source_origin_label,
+                source_reason=source_reason,
+                excerpt_bounded=True,
+                max_excerpt_chars=eff_chars,
+                max_excerpt_blocks=eff_blocks,
+                bound_reason=bound_reason,
+                bound_scope='project_policy',
+                override_allowed=True,
+            )
+        else:
+            decision = SourcePolicyDecision(
+                work_id=work_id,
+                source_permission=source_permission,
+                source_origin=source_origin,
+                source_origin_label=source_origin_label,
+                source_reason=source_reason,
+                excerpt_bounded=False,
+                max_excerpt_chars=None,
+                max_excerpt_blocks=None,
+                bound_reason=None,
+                bound_scope='none',
+                override_allowed=True,
+            )
+
+        self._source_cache[work_id] = decision
+        return decision
+
+    def enforce_read_navigation(
+        self,
+        command_name: str,
+        source_policy: SourcePolicyDecision,
+        *,
+        offset: int = 0,
+        cursor: int = 0,
+        anchor: str | None = None,
+    ) -> None:
+        """Prevent sequential offset/cursor/anchor extraction past excerpt bounds."""
+        if not source_policy.excerpt_bounded:
+            return
+        if not (offset > 0 or cursor > 0 or anchor is not None):
+            return
+        is_source_bound = source_policy.source_permission == LOCAL_ONLY
+        if is_source_bound:
+            rule = 'local_only_excerpt_bound'
+            scope: Literal['project_policy', 'source_permission'] = 'source_permission'
+            policy_source = 'source_ai_permission'
+            override_allowed = False
+        else:
+            if self.effective_restrictions['require_local_only']:
+                rule = 'require_local_only'
+            elif self.effective_restrictions['max_excerpt_chars'] is not None:
+                rule = 'max_excerpt_chars'
+            else:
+                rule = 'max_excerpt_blocks'
+            scope = 'project_policy'
+            policy_source = self.restriction_sources.get(rule, 'project')
+            if policy_source not in ('course', 'project', 'course_and_project'):
+                policy_source = 'project'
+            override_allowed = True
+
+        if offset > 0:
+            action_desc = f'stepping to non-zero passage offset ({offset})'
+        elif cursor > 0:
+            action_desc = f'stepping to non-zero reading-unit cursor ({cursor})'
+        else:
+            action_desc = 'jumping to a specific block anchor inside a reading unit'
+
+        explanation = (
+            f'Refused {action_desc} because this source is restricted to bounded excerpts '
+            f'({source_policy.bound_reason})'
+        )
+        self.refuse(
+            command_name=command_name,
+            rule=rule,
+            scope=scope,
+            policy_source=policy_source,
+            explanation=explanation,
+            override_allowed=override_allowed,
+            work_id=source_policy.work_id,
+        )
+
+    @staticmethod
+    def _bound_blocks(
+        blocks: list[dict[str, Any]],
+        *,
+        max_chars: int | None,
+        max_blocks: int | None,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        bounded: list[dict[str, Any]] = []
+        remaining = max_chars
+        truncated = False
+
+        for idx, block in enumerate(blocks):
+            if max_blocks is not None and len(bounded) >= max_blocks:
+                truncated = True
+                break
+            if remaining is not None and remaining <= 0:
+                truncated = True
+                break
+            item = copy.deepcopy(block)
+            text = str(item.get('text') or '')
+            if remaining is not None and len(text) > remaining:
+                clipped, _ = truncate_excerpt(text, remaining)
+                item['text'] = clipped
+                item['fragment'] = True
+                item.pop('cells', None)
+                _clear_block_extras(item)
+                if is_strict_int(item.get('source_char_start')):
+                    pre_ellipsis = max(0, len(clipped) - (1 if clipped.endswith('…') else 0))
+                    max_end = item.get('source_length')
+                    candidate_end = item['source_char_start'] + pre_ellipsis
+                    item['source_char_end'] = (
+                        min(candidate_end, max_end) if is_strict_int(max_end) else candidate_end
+                    )
+                bounded.append(item)
+                remaining = 0
+                truncated = True
+                break
+            if item.get('fragment'):
+                _clear_block_extras(item)
+            block_cost = len(text)
+            if 'cells' in item and remaining is not None:
+                serialized_cells = json.dumps(item['cells'], ensure_ascii=False, separators=(',', ':'))
+                if block_cost + len(serialized_cells) > remaining:
+                    item.pop('cells', None)
+                    item['fragment'] = True
+                    _clear_block_extras(item)
+                    truncated = True
+                else:
+                    block_cost += len(serialized_cells)
+            if not item.get('fragment') and remaining is not None:
+                extras_cost = _block_extras_prose_chars(item)
+                if extras_cost > 0:
+                    if block_cost + extras_cost > remaining:
+                        _clear_block_extras(item)
+                        truncated = True
+                    else:
+                        block_cost += extras_cost
+            bounded.append(item)
+            if remaining is not None:
+                remaining -= block_cost
+        return bounded, truncated
+
+    @staticmethod
+    def _scrub_structure_excerpts(value: Any) -> Any:
+        """Remove prose excerpts/boundary_samples/contents_evidence embedded in structure diagnostics."""
+        if isinstance(value, dict):
+            cleaned: dict[str, Any] = {}
+            for key, item in value.items():
+                if key in ('boundary_samples', 'contents_evidence'):
+                    cleaned[key] = []
+                elif key == 'excerpt':
+                    continue
+                else:
+                    cleaned[key] = AgentCheckpoint._scrub_structure_excerpts(item)
+            return cleaned
+        if isinstance(value, list):
+            return [AgentCheckpoint._scrub_structure_excerpts(item) for item in value]
+        return value
+
+    def apply_read_bounds(
+        self,
+        raw: dict[str, Any],
+        source_policy: SourcePolicyDecision,
+        *,
+        max_chars_override: int | None = None,
+    ) -> dict[str, Any]:
+        """Apply bounded-excerpt enforcement and explicit `bounded` metadata to a `Library.read` payload."""
+        result = copy.deepcopy(raw)
+        if not source_policy.excerpt_bounded:
+            result['bounded'] = False
+            result['bound_reason'] = None
+            result['bound_scope'] = 'none'
+            result['source_permission'] = source_policy.source_permission
+            return result
+
+        eff_max_chars = source_policy.max_excerpt_chars
+        if max_chars_override is not None:
+            if eff_max_chars is not None:
+                eff_max_chars = min(eff_max_chars, max_chars_override)
+            elif max_chars_override < MIN_HIT_CHARS:
+                eff_max_chars = max_chars_override
+
+        raw_blocks = list(result.get('blocks') or [])
+        if any(isinstance(b, dict) and 'selected' in b for b in raw_blocks):
+            blocks = [b for b in raw_blocks if isinstance(b, dict) and b.get('selected') is True]
+        else:
+            blocks = raw_blocks
+        bounded_blocks, blocks_truncated = self._bound_blocks(
+            blocks,
+            max_chars=eff_max_chars,
+            max_blocks=source_policy.max_excerpt_blocks,
+        )
+        passage = dict(result.get('passage') or {})
+        raw_passage_text = str(passage.get('text') or '')
+        joined_text = '\n\n'.join(str(b.get('text') or '') for b in bounded_blocks if str(b.get('text') or ''))
+        # Never fall back to full `raw_passage_text` when blocks were present (e.g. leading textless image).
+        source_text = joined_text if raw_blocks else raw_passage_text
+        if eff_max_chars is not None:
+            bounded_text, text_clipped = truncate_excerpt(source_text, eff_max_chars)
+        else:
+            bounded_text = source_text
+            text_clipped = False
+        passage['text'] = bounded_text
+
+        passage_chars = int(result.get('passage_chars') or len(raw_passage_text))
+        was_truncated = (
+            bool(result.get('truncated'))
+            or blocks_truncated
+            or text_clipped
+            or len(bounded_text) < passage_chars
+        )
+
+        warnings = [
+            str(w)
+            for w in (result.get('warnings') or [])
+            if not str(w).startswith(_LOCAL_ONLY_CONTINUATION_WARNING_PREFIXES)
+        ]
+        if source_policy.bound_reason and source_policy.bound_reason not in warnings:
+            warnings.append(source_policy.bound_reason)
+
+        result['passage'] = passage
+        result['blocks'] = bounded_blocks
+        result['previous'] = None
+        result['next'] = None
+        result['context_limit'] = 0
+        result['truncated'] = was_truncated
+        result['warnings'] = warnings
+        result['offset'] = 0
+        result['next_offset'] = None
+        result['previous_offset'] = None
+        if eff_max_chars is not None:
+            existing_max = result.get('max_chars')
+            result['max_chars'] = (
+                min(existing_max, eff_max_chars)
+                if is_strict_int(existing_max)
+                else eff_max_chars
+            )
+        result['bounded'] = True
+        result['bound_reason'] = source_policy.bound_reason
+        result['bound_scope'] = source_policy.bound_scope
+        result['source_permission'] = source_policy.source_permission
+        result['max_excerpt_chars'] = source_policy.max_excerpt_chars
+        result['max_excerpt_blocks'] = source_policy.max_excerpt_blocks
+        return result
+
+    def apply_contents_bounds(
+        self,
+        raw: dict[str, Any],
+        source_policy: SourcePolicyDecision,
+    ) -> dict[str, Any]:
+        """Strip prose boundary_samples/excerpts from `contents` diagnostics on bounded works."""
+        result = copy.deepcopy(raw)
+        if not source_policy.excerpt_bounded:
+            result['bounded'] = False
+            result['bound_reason'] = None
+            result['bound_scope'] = 'none'
+            result['source_permission'] = source_policy.source_permission
+            return result
+        if isinstance(result.get('work'), dict) and 'structure' in result['work']:
+            result['work']['structure'] = self._scrub_structure_excerpts(result['work']['structure'])
+        if isinstance(result.get('report'), dict):
+            result['report'] = self._scrub_structure_excerpts(result['report'])
+        result['bounded'] = True
+        result['bound_reason'] = source_policy.bound_reason
+        result['bound_scope'] = source_policy.bound_scope
+        result['source_permission'] = source_policy.source_permission
+        return result
+
+    def apply_read_unit_bounds(
+        self,
+        raw: dict[str, Any],
+        source_policy: SourcePolicyDecision,
+        *,
+        max_chars_override: int | None = None,
+    ) -> dict[str, Any]:
+        """Apply bounded-excerpt enforcement and explicit `bounded` metadata to `Library.read_unit`."""
+        result = copy.deepcopy(raw)
+        if not source_policy.excerpt_bounded:
+            result['bounded'] = False
+            result['bound_reason'] = None
+            result['bound_scope'] = 'none'
+            result['source_permission'] = source_policy.source_permission
+            return result
+        if isinstance(result.get('work'), dict) and 'structure' in result['work']:
+            result['work']['structure'] = self._scrub_structure_excerpts(result['work']['structure'])
+
+        eff_max_chars = source_policy.max_excerpt_chars
+        if max_chars_override is not None:
+            if eff_max_chars is not None:
+                eff_max_chars = min(eff_max_chars, max_chars_override)
+            elif max_chars_override < MIN_HIT_CHARS:
+                eff_max_chars = max_chars_override
+
+        blocks = list(result.get('blocks') or [])
+        had_continuation = result.get('next_cursor') is not None
+        bounded_blocks, blocks_truncated = self._bound_blocks(
+            blocks,
+            max_chars=eff_max_chars,
+            max_blocks=source_policy.max_excerpt_blocks,
+        )
+        limitations = [
+            str(item)
+            for item in (result.get('limitations') or [])
+            if not str(item).startswith(_LOCAL_ONLY_CONTINUATION_WARNING_PREFIXES)
+        ]
+        if source_policy.bound_reason and source_policy.bound_reason not in limitations:
+            limitations.append(source_policy.bound_reason)
+        result['blocks'] = bounded_blocks
+        result['next_cursor'] = None
+        result['previous_cursor'] = None
+        result['limitations'] = limitations
+        result['truncated'] = bool(blocks_truncated or had_continuation)
+        result['bounded'] = True
+        result['bound_reason'] = source_policy.bound_reason
+        result['bound_scope'] = source_policy.bound_scope
+        result['source_permission'] = source_policy.source_permission
+        result['max_excerpt_chars'] = source_policy.max_excerpt_chars
+        result['max_excerpt_blocks'] = source_policy.max_excerpt_blocks
+        return result
+
+    def apply_cite_bounds(
+        self,
+        raw: dict[str, Any],
+        source_policy: SourcePolicyDecision,
+        *,
+        segment_requested: bool = False,
+        max_chars_override: int | None = None,
+    ) -> dict[str, Any]:
+        """Keep bibliographic provenance intact while bounding any source body text in `cite*`."""
+        result = copy.deepcopy(raw)
+        if not source_policy.excerpt_bounded:
+            result['bounded'] = False
+            result['bound_reason'] = None
+            result['bound_scope'] = 'none'
+            result['source_permission'] = source_policy.source_permission
+            return result
+
+        max_chars = source_policy.max_excerpt_chars
+        if max_chars_override is not None:
+            max_chars = min(max_chars, max_chars_override) if max_chars is not None else max_chars_override
+
+        any_clipped = False
+        if segment_requested or (max_chars is not None and max_chars <= 0):
+            for field in ('excerpt', 'quotation'):
+                if isinstance(result.get(field), str):
+                    if result[field]:
+                        any_clipped = True
+                    result[field] = ''
+            components = result.get('component_citations')
+            if isinstance(components, list):
+                for comp in components:
+                    if not isinstance(comp, dict):
+                        continue
+                    for field in ('excerpt', 'quotation'):
+                        if isinstance(comp.get(field), str):
+                            if comp[field]:
+                                any_clipped = True
+                            comp[field] = ''
+        elif max_chars is not None:
+            for field in ('excerpt', 'quotation'):
+                if isinstance(result.get(field), str):
+                    clipped, was_clipped = truncate_excerpt(result[field], max_chars)
+                    result[field] = clipped
+                    any_clipped = any_clipped or was_clipped
+
+            components = result.get('component_citations')
+            if isinstance(components, list):
+                remaining_excerpt = max_chars
+                remaining_quotation = max_chars
+                for comp in components:
+                    if not isinstance(comp, dict):
+                        continue
+                    if isinstance(comp.get('excerpt'), str):
+                        if remaining_excerpt <= 0:
+                            if comp['excerpt']:
+                                any_clipped = True
+                            comp['excerpt'] = ''
+                        else:
+                            clipped, was_clipped = truncate_excerpt(comp['excerpt'], remaining_excerpt)
+                            comp['excerpt'] = clipped
+                            remaining_excerpt = max(0, remaining_excerpt - len(clipped))
+                            any_clipped = any_clipped or was_clipped
+                    if isinstance(comp.get('quotation'), str):
+                        if remaining_quotation <= 0:
+                            if comp['quotation']:
+                                any_clipped = True
+                            comp['quotation'] = ''
+                        else:
+                            clipped, was_clipped = truncate_excerpt(comp['quotation'], remaining_quotation)
+                            comp['quotation'] = clipped
+                            remaining_quotation = max(0, remaining_quotation - len(clipped))
+                            any_clipped = any_clipped or was_clipped
+
+        if any_clipped and source_policy.bound_reason:
+            warnings = list(result.get('warnings') or [])
+            note = (
+                f'Segment citation excerpt text was omitted on this bounded source: {source_policy.bound_reason}'
+                if segment_requested
+                else f'Citation quotation/excerpt text was bounded: {source_policy.bound_reason}'
+            )
+            if note not in warnings:
+                warnings.append(note)
+            result['warnings'] = warnings
+
+        result['bounded'] = True
+        result['bound_reason'] = source_policy.bound_reason
+        result['bound_scope'] = source_policy.bound_scope
+        result['source_permission'] = source_policy.source_permission
+        result['max_excerpt_chars'] = max_chars
+        return result
+
+    def _apply_snippet_bounds(
+        self,
+        hit: dict[str, Any],
+        decision: SourcePolicyDecision,
+        *,
+        work_used_chars: dict[str, int],
+    ) -> tuple[dict[str, Any], bool]:
+        item = copy.deepcopy(hit)
+        work_id = decision.work_id
+        item['source_permission'] = decision.source_permission
+        snippet_bounded = decision.excerpt_bounded and decision.max_excerpt_chars is not None
+        item['bounded'] = snippet_bounded
+        item['bound_reason'] = decision.bound_reason if snippet_bounded else None
+        item['bound_scope'] = decision.bound_scope if snippet_bounded else 'none'
+        item['max_excerpt_chars'] = decision.max_excerpt_chars if snippet_bounded else None
+
+        if snippet_bounded and decision.max_excerpt_chars is not None:
+            raw_text = str(item.get('text') or '')
+            used = work_used_chars.get(work_id, 0)
+            remaining = max(0, decision.max_excerpt_chars - used)
+            if remaining <= 0:
+                item['text'] = ''
+                if 'excerpt_start' in item:
+                    item['excerpt_start'] = None
+                if 'excerpt_end' in item:
+                    item['excerpt_end'] = None
+                if decision.bound_reason:
+                    item['bound_reason'] = (
+                        f'{decision.bound_reason} Cumulative excerpt budget for this source in this search was reached; '
+                        'locator and heading metadata are retained without additional body text.'
+                    )
+            else:
+                clipped, was_clipped = truncate_excerpt(raw_text, remaining)
+                item['text'] = clipped
+                work_used_chars[work_id] = used + len(clipped)
+                if was_clipped:
+                    excerpt_start = item.get('excerpt_start')
+                    excerpt_end = item.get('excerpt_end')
+                    if is_strict_int(excerpt_start) and is_strict_int(excerpt_end):
+                        item['excerpt_end'] = min(excerpt_end, excerpt_start + max(1, len(clipped) - 1))
+        return item, snippet_bounded
+
+    def apply_search_bounds(
+        self,
+        raw: dict[str, Any],
+        *,
+        query: str = '',
+        with_context: bool = False,
+        context_passages: int = DEFAULT_CONTEXT_PASSAGES,
+        hit_max_chars: int = DEFAULT_HIT_CHARS,
+        total_chars: int = DEFAULT_TOTAL_CHARS,
+    ) -> dict[str, Any]:
+        """Enforce live per-source and project bounds on `search` (including `--with-context`)."""
+        result = copy.deepcopy(raw)
+        work_used_chars: dict[str, int] = {}
+        any_bounded = False
+        bound_reasons: list[str] = []
+
+        if not with_context:
+            for key in ('direct', 'connections'):
+                updated_hits: list[dict[str, Any]] = []
+                for hit in result.get(key) or []:
+                    decision = self.resolve_source_policy(str(hit.get('work_id') or ''))
+                    bounded_hit, hit_bounded = self._apply_snippet_bounds(
+                        hit,
+                        decision,
+                        work_used_chars=work_used_chars,
+                    )
+                    if hit_bounded:
+                        any_bounded = True
+                        if decision.bound_reason and decision.bound_reason not in bound_reasons:
+                            bound_reasons.append(decision.bound_reason)
+                    updated_hits.append(bounded_hit)
+                result[key] = updated_hits
+        else:
+            clamped_total = max(MIN_HIT_CHARS, min(int(total_chars), MAX_TOTAL_CHARS))
+            per_hit_cap = max(1, int(hit_max_chars))
+            remaining_total = clamped_total
+            for key in ('direct', 'connections'):
+                updated_hits = []
+                for raw_hit in result.get(key) or []:
+                    work_id = str(raw_hit.get('work_id') or '')
+                    decision = self.resolve_source_policy(work_id)
+                    hit = copy.deepcopy(raw_hit)
+                    hit['source_permission'] = decision.source_permission
+                    hit['bound_scope'] = decision.bound_scope
+                    if decision.excerpt_bounded:
+                        any_bounded = True
+                        if decision.bound_reason and decision.bound_reason not in bound_reasons:
+                            bound_reasons.append(decision.bound_reason)
+                        hit['bounded'] = True
+                        hit['bound_reason'] = decision.bound_reason
+                        hit['max_excerpt_chars'] = decision.max_excerpt_chars
+                        hit['max_excerpt_blocks'] = decision.max_excerpt_blocks
+
+                        used_before = work_used_chars.get(work_id, 0)
+                        work_remaining = (
+                            max(0, decision.max_excerpt_chars - used_before)
+                            if decision.max_excerpt_chars is not None
+                            else None
+                        )
+                        exhausted_reason = (
+                            f'{decision.bound_reason} Cumulative excerpt budget for this source in this search was reached; '
+                            'locator and heading metadata are retained without additional body text.'
+                            if decision.bound_reason
+                            else 'Cumulative excerpt budget for this source in this search was reached.'
+                        )
+                        if work_remaining is not None and work_remaining <= 0:
+                            hit['text'] = ''
+                            if 'excerpt_start' in hit:
+                                hit['excerpt_start'] = None
+                            if 'excerpt_end' in hit:
+                                hit['excerpt_end'] = None
+                            hit['bound_reason'] = exhausted_reason
+                            hit['context'] = {
+                                'before': '',
+                                'passage': '',
+                                'after': '',
+                                'chars': 0,
+                                'section': str(hit.get('heading') or ''),
+                                'location': str(hit.get('location') or ''),
+                                'truncated': True,
+                                'offset': 0,
+                                'previous_offset': None,
+                                'next_offset': None,
+                                'previous_passage': None,
+                                'next_passage': None,
+                                'warnings': [exhausted_reason],
+                                'bounded': True,
+                                'bound_reason': exhausted_reason,
+                                'bound_scope': decision.bound_scope,
+                                'source_permission': decision.source_permission,
+                                'max_excerpt_chars': decision.max_excerpt_chars,
+                                'max_excerpt_blocks': decision.max_excerpt_blocks,
+                            }
+                            cite_budget = 0
+                        elif remaining_total <= 0:
+                            # Still bound hit['text'] strictly against remaining per-work cap.
+                            bounded_hit, _ = self._apply_snippet_bounds(
+                                hit, decision, work_used_chars=work_used_chars
+                            )
+                            hit = bounded_hit
+                            hit['bounded'] = True
+                            hit['context'] = None
+                            hit['context_omitted'] = (
+                                'The total context budget was used by earlier results.'
+                            )
+                            cite_budget = 0
+                        else:
+                            budget_candidates = [per_hit_cap, remaining_total]
+                            if work_remaining is not None:
+                                budget_candidates.append(work_remaining)
+                            effective_cap = min(budget_candidates)
+                            try:
+                                raw_reading = self.lib.read(
+                                    hit['id'],
+                                    context=0,
+                                    offset=0,
+                                    max_chars=max(MIN_HIT_CHARS, min(effective_cap, 45_000)),
+                                )
+                                bounded_reading = self.apply_read_bounds(
+                                    raw_reading,
+                                    decision,
+                                    max_chars_override=effective_cap,
+                                )
+                                passage_text = str(bounded_reading['passage'].get('text') or '')
+                                # Align snippet to the bounded opening excerpt so snippet + context never expose
+                                # two disjoint slices exceeding the work's excerpt ceiling.
+                                raw_snippet = str(hit.get('text') or '')
+                                if raw_snippet and raw_snippet in passage_text:
+                                    hit['text'] = raw_snippet
+                                else:
+                                    hit['text'] = passage_text
+                                    if 'excerpt_start' in hit:
+                                        hit['excerpt_start'] = 0
+                                    if 'excerpt_end' in hit:
+                                        hit['excerpt_end'] = len(passage_text)
+                                hit['context'] = {
+                                    'before': '',
+                                    'passage': passage_text,
+                                    'after': '',
+                                    'chars': len(passage_text),
+                                    'section': str(bounded_reading.get('section', {}).get('title') or ''),
+                                    'location': str(bounded_reading.get('passage', {}).get('location') or ''),
+                                    'truncated': bool(bounded_reading.get('truncated', False)),
+                                    'offset': 0,
+                                    'previous_offset': None,
+                                    'next_offset': None,
+                                    'previous_passage': None,
+                                    'next_passage': None,
+                                    'warnings': list(bounded_reading.get('warnings') or []),
+                                    'bounded': True,
+                                    'bound_reason': decision.bound_reason,
+                                    'bound_scope': decision.bound_scope,
+                                    'source_permission': decision.source_permission,
+                                    'max_excerpt_chars': effective_cap,
+                                    'max_excerpt_blocks': decision.max_excerpt_blocks,
+                                }
+                                remaining_total = max(0, remaining_total - len(passage_text))
+                                work_used_chars[work_id] = used_before + len(passage_text)
+                                cite_budget = effective_cap
+                            except ValueError as exc:
+                                bounded_hit, _ = self._apply_snippet_bounds(
+                                    hit, decision, work_used_chars=work_used_chars
+                                )
+                                hit = bounded_hit
+                                hit['bounded'] = True
+                                if not hit.get('bound_reason'):
+                                    hit['bound_reason'] = decision.bound_reason
+                                hit['context'] = None
+                                hit['context_error'] = str(exc)
+                                cite_budget = work_remaining if work_remaining is not None else effective_cap
+                    else:
+                        hit['bounded'] = False
+                        hit['bound_reason'] = None
+                        hit['max_excerpt_chars'] = None
+                        cite_budget = None
+                        if remaining_total < MIN_HIT_CHARS:
+                            hit['context'] = None
+                            hit['context_omitted'] = (
+                                'The total context budget was used by earlier results. '
+                                'Use `library read PASSAGE_ID --json`.'
+                            )
+                        else:
+                            try:
+                                allowance = min(per_hit_cap, remaining_total)
+                                offset = _context_offset(hit, query, allowance)
+                                ctx_payload = source_context(
+                                    self.lib,
+                                    hit['id'],
+                                    context=context_passages,
+                                    max_chars=allowance,
+                                    offset=offset,
+                                )
+                                end = ctx_payload['next_offset']
+                                if end is not None:
+                                    anchor = _context_anchor(hit, query)
+                                    if end <= anchor:
+                                        ctx_payload = source_context(
+                                            self.lib,
+                                            hit['id'],
+                                            context=context_passages,
+                                            max_chars=allowance,
+                                            offset=max(offset, anchor - 180),
+                                        )
+                                ctx_payload['bounded'] = False
+                                ctx_payload['bound_reason'] = None
+                                ctx_payload['bound_scope'] = 'none'
+                                ctx_payload['source_permission'] = decision.source_permission
+                                hit['context'] = ctx_payload
+                            except ValueError as exc:
+                                hit['context'] = None
+                                hit['context_error'] = str(exc)
+                            else:
+                                remaining_total = max(0, remaining_total - hit['context']['chars'])
+
+                    try:
+                        raw_cite = citation_summary(self.lib, hit['id'])
+                        hit['citation'] = self.apply_cite_bounds(
+                            raw_cite,
+                            decision,
+                            max_chars_override=cite_budget if decision.excerpt_bounded else None,
+                        )
+                    except ValueError as exc:
+                        hit['citation'] = None
+                        hit['citation_error'] = str(exc)
+                    updated_hits.append(hit)
+                result[key] = updated_hits
+            result['context_budget'] = {
+                'total_chars': clamped_total,
+                'used_chars': clamped_total - remaining_total,
+                'per_hit_chars': per_hit_cap,
+                'context_passages': int(context_passages),
+            }
+
+        result['bounded'] = any_bounded
+        if any_bounded:
+            summary_reason = (
+                bound_reasons[0]
+                if len(bound_reasons) == 1
+                else 'One or more search results come from bounded or local-only sources; excerpts were capped per policy.'
+            )
+            result['bound_reason'] = summary_reason
+            warnings = list(result.get('warnings') or [])
+            if summary_reason not in warnings:
+                warnings.append(summary_reason)
+            result['warnings'] = warnings
+        else:
+            result['bound_reason'] = None
+        return result
+
+    def apply_usage_record_bounds(
+        self,
+        saved_event: dict[str, Any],
+        *,
+        work_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Return a safe agent CLI response copy of a usage event without leaking unbounded quotations."""
+        event_copy = copy.deepcopy(saved_event)
+        resolved_work_id = work_id
+        if not resolved_work_id and isinstance(event_copy.get('work_id'), str) and event_copy['work_id'].strip():
+            resolved_work_id = event_copy['work_id']
+        if not resolved_work_id:
+            event_copy['bounded'] = False
+            event_copy['bound_reason'] = None
+            return event_copy
+        source_policy = self.resolve_source_policy(resolved_work_id)
+        if not source_policy.excerpt_bounded:
+            event_copy['bounded'] = False
+            event_copy['bound_reason'] = None
+            event_copy['source_permission'] = source_policy.source_permission
+            return event_copy
+        if isinstance(event_copy.get('quotation'), str) and source_policy.max_excerpt_chars is not None:
+            clipped, _ = truncate_excerpt(event_copy['quotation'], source_policy.max_excerpt_chars)
+            event_copy['quotation'] = clipped
+        event_copy['bounded'] = True
+        event_copy['bound_reason'] = source_policy.bound_reason
+        event_copy['source_permission'] = source_policy.source_permission
+        return event_copy
+
+    def apply_selection_bounds(
+        self,
+        raw: dict[str, Any],
+        source_policy: SourcePolicyDecision,
+    ) -> dict[str, Any]:
+        """Bound quotation prose returned by `selection` or `create-selection` on bounded works."""
+        result = copy.deepcopy(raw)
+        if not source_policy.excerpt_bounded:
+            result['bounded'] = False
+            result['bound_reason'] = None
+            result['bound_scope'] = 'none'
+            result['source_permission'] = source_policy.source_permission
+            return result
+        if isinstance(result.get('quotation'), str) and source_policy.max_excerpt_chars is not None:
+            clipped, _ = truncate_excerpt(result['quotation'], source_policy.max_excerpt_chars)
+            result['quotation'] = clipped
+        result['bounded'] = True
+        result['bound_reason'] = source_policy.bound_reason
+        result['bound_scope'] = source_policy.bound_scope
+        result['source_permission'] = source_policy.source_permission
+        result['max_excerpt_chars'] = source_policy.max_excerpt_chars
+        result['max_excerpt_blocks'] = source_policy.max_excerpt_blocks
+        return result
+
+    def enforce_selection_creation_bounds(
+        self,
+        source_policy: SourcePolicyDecision,
+        source_ranges: Any,
+    ) -> None:
+        """Prevent agents from creating oversized selections on bounded/local-only sources."""
+        if not source_policy.excerpt_bounded or not isinstance(source_ranges, list):
+            return
+        too_many_blocks = (
+            source_policy.max_excerpt_blocks is not None
+            and len(source_ranges) > source_policy.max_excerpt_blocks
+        )
+        total_chars = 0
+        for item in source_ranges:
+            if isinstance(item, dict):
+                start = item.get('start')
+                end = item.get('end')
+                if is_strict_int(start) and is_strict_int(end):
+                    total_chars += abs(end - start)
+        too_many_chars = (
+            source_policy.max_excerpt_chars is not None
+            and total_chars > source_policy.max_excerpt_chars
+        )
+        if not (too_many_blocks or too_many_chars):
+            return
+        is_source_bound = source_policy.source_permission == LOCAL_ONLY
+        if is_source_bound:
+            rule = 'local_only_excerpt_bound'
+            scope: Literal['project_policy', 'source_permission'] = 'source_permission'
+            policy_source = 'source_ai_permission'
+            override_allowed = False
+        else:
+            rule = (
+                'require_local_only'
+                if self.effective_restrictions['require_local_only']
+                else ('max_excerpt_chars' if too_many_chars else 'max_excerpt_blocks')
+            )
+            scope = 'project_policy'
+            policy_source = self.restriction_sources.get(rule, 'project')
+            if policy_source not in ('course', 'project', 'course_and_project'):
+                policy_source = 'project'
+            override_allowed = True
+        self.refuse(
+            command_name='create-selection',
+            rule=rule,
+            scope=scope,
+            policy_source=policy_source,
+            explanation=(
+                f'Refused creating a selection exceeding excerpt bounds on this restricted source '
+                f'({source_policy.bound_reason})'
+            ),
+            override_allowed=override_allowed,
+            work_id=source_policy.work_id,
+        )
+
+    def apply_book_structure_bounds(self, book: dict[str, Any]) -> dict[str, Any]:
+        """Scrub embedded structure prose excerpts from catalog/book metadata on bounded works."""
+        item = copy.deepcopy(book)
+        work_id = item.get('id')
+        if not isinstance(work_id, str) or not work_id.strip():
+            return item
+        decision = self.resolve_source_policy(work_id)
+        if decision.excerpt_bounded and 'structure' in item:
+            item['structure'] = self._scrub_structure_excerpts(item['structure'])
+        return item

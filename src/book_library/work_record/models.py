@@ -32,6 +32,8 @@ ENTRY_TYPES: dict[str, str] = {
     'citation_verified': 'Citation details verified',
     'draft_snapshot': 'Draft snapshot',
     'editorial_decision': 'Editorial decision',
+    'policy_override_recorded': 'Project AI policy override recorded',
+    'policy_override_revoked': 'Project AI policy override revoked',
     'author_action': 'Author action',
     # AI assistance
     'manual_ai_entry': 'Manual AI entry',
@@ -39,6 +41,7 @@ ENTRY_TYPES: dict[str, str] = {
     'agent_read': 'Agent reading',
     'agent_selection': 'Agent selection',
     'agent_citation': 'Agent citation draft',
+    'agent_policy_refusal': 'Agent policy refusal',
     'agent_action': 'Agent action',
     'conversation_linked': 'Linked agent conversation',
     'conversation_unlinked': 'Unlinked agent conversation',
