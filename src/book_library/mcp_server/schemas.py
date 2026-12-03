@@ -1,6 +1,8 @@
 """Strict Pydantic v2 input/output schemas for the Reading Room stdio MCP server."""
 from __future__ import annotations
 
+import json
+import math
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator, model_validator
@@ -359,7 +361,7 @@ class SearchHitOutput(BaseModel):
     limitations: list[str]
     source_paths: list[str]
     heading: str
-    score: float
+    score: float = Field(allow_inf_nan=False)
     text_type: str
     text_types: list[str]
     text_type_status: str
@@ -435,39 +437,130 @@ def project_summary_from_record(project: dict[str, Any]) -> ProjectSummaryOutput
     )
 
 
+def _assert_json_utf8_tree(value: Any, label: str) -> None:
+    try:
+        json.dumps(value, ensure_ascii=False, allow_nan=False).encode('utf-8')
+    except (TypeError, ValueError, UnicodeEncodeError):
+        raise ValueError(f'{label} must contain valid finite UTF-8 JSON values.') from None
+
+
+def _require_str(hit: dict[str, Any], key: str) -> str:
+    value = hit[key]
+    if not isinstance(value, str):
+        raise ValueError(f'Search hit field {key!r} must be a string.')
+    return _assert_utf8_encodable(value, key)
+
+
+def _optional_str(hit: dict[str, Any], key: str) -> str | None:
+    if key not in hit or hit[key] is None:
+        return None
+    value = hit[key]
+    if not isinstance(value, str):
+        raise ValueError(f'Search hit field {key!r} must be a string.')
+    return _assert_utf8_encodable(value, key)
+
+
+def _default_str(hit: dict[str, Any], key: str, default: str) -> str:
+    value = _optional_str(hit, key)
+    return default if value is None else value
+
+
+def _optional_strict_int(hit: dict[str, Any], key: str) -> int | None:
+    if key not in hit or hit[key] is None:
+        return None
+    value = hit[key]
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError(f'Search hit field {key!r} must be an integer.')
+    return value
+
+
+def _strict_finite_float(hit: dict[str, Any], key: str, *, default: float = 0.0) -> float:
+    if key not in hit or hit[key] is None:
+        return default
+    value = hit[key]
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise ValueError(f'Search hit field {key!r} must be a number.')
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f'Search hit field {key!r} must be finite.')
+    return result
+
+
+def _optional_str_list(hit: dict[str, Any], key: str) -> list[str] | None:
+    if key not in hit or hit[key] is None:
+        return None
+    value = hit[key]
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError(f'Search hit field {key!r} must be a list of strings.')
+    return [_assert_utf8_encodable(item, key) for item in value]
+
+
+def _default_str_list(hit: dict[str, Any], key: str, default: list[str]) -> list[str]:
+    value = _optional_str_list(hit, key)
+    return list(default) if value is None else value
+
+
+def _optional_dict_list(hit: dict[str, Any], key: str) -> list[dict[str, Any]] | None:
+    if key not in hit or hit[key] is None:
+        return None
+    value = hit[key]
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise ValueError(f'Search hit field {key!r} must be a list of objects.')
+    _assert_json_utf8_tree(value, key)
+    return list(value)
+
+
+def _default_dict_list(hit: dict[str, Any], key: str, default: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    value = _optional_dict_list(hit, key)
+    return list(default) if value is None else value
+
+
+def _optional_dict(hit: dict[str, Any], key: str) -> dict[str, Any] | None:
+    if key not in hit or hit[key] is None:
+        return None
+    value = hit[key]
+    if not isinstance(value, dict):
+        raise ValueError(f'Search hit field {key!r} must be an object.')
+    _assert_json_utf8_tree(value, key)
+    return dict(value)
+
+
 def search_hit_from_service(
     hit: dict[str, Any],
     *,
     match_kind: Literal['direct', 'possible_connection'],
 ) -> SearchHitOutput:
-    """Convert a `Library.search(...)` hit dictionary into a typed `SearchHitOutput`."""
+    """Convert a `Library.search(...)` hit dictionary into a strictly validated `SearchHitOutput`."""
+    if not isinstance(hit, dict):
+        raise ValueError('Search hit must be an object.')
+    text_type = _default_str(hit, 'text_type', 'unknown')
     return SearchHitOutput(
         match_kind=match_kind,
-        id=str(hit['id']),
-        work_id=str(hit['work_id']),
-        section_id=str(hit['section_id']),
-        title=str(hit['title']),
-        edition=str(hit['edition']) if hit.get('edition') is not None else None,
-        attribution=str(hit.get('attribution') or ''),
-        attribution_scope=str(hit.get('attribution_scope') or 'section'),
-        location=str(hit.get('location') or ''),
-        text=str(hit.get('text') or ''),
-        reason=str(hit.get('reason') or ''),
-        limitations=[str(item) for item in hit.get('limitations') or []],
-        source_paths=[str(item) for item in hit.get('source_paths') or []],
-        heading=str(hit.get('heading') or ''),
-        score=float(hit.get('score', 0.0)),
-        text_type=str(hit.get('text_type') or 'unknown'),
-        text_types=[str(item) for item in hit.get('text_types') or [hit.get('text_type') or 'unknown']],
-        text_type_status=str(hit.get('text_type_status') or 'unknown'),
-        segments=list(hit.get('segments') or []),
-        notes=str(hit['notes']) if 'notes' in hit and hit['notes'] is not None else None,
-        excerpt_start=int(hit['excerpt_start']) if 'excerpt_start' in hit and hit['excerpt_start'] is not None else None,
-        excerpt_end=int(hit['excerpt_end']) if 'excerpt_end' in hit and hit['excerpt_end'] is not None else None,
-        read_offset=int(hit['read_offset']) if 'read_offset' in hit and hit['read_offset'] is not None else None,
-        matched_terms=[str(t) for t in hit['matched_terms']] if 'matched_terms' in hit and hit['matched_terms'] is not None else None,
-        semantic_window=dict(hit['semantic_window']) if 'semantic_window' in hit and hit['semantic_window'] is not None else None,
-        unit_id=str(hit['unit_id']) if hit.get('unit_id') is not None else None,
-        source_ranges=list(hit['source_ranges']) if 'source_ranges' in hit and hit['source_ranges'] is not None else None,
-        read_url=str(hit['read_url']) if hit.get('read_url') is not None else None,
+        id=_require_str(hit, 'id'),
+        work_id=_require_str(hit, 'work_id'),
+        section_id=_require_str(hit, 'section_id'),
+        title=_require_str(hit, 'title'),
+        edition=_optional_str(hit, 'edition'),
+        attribution=_default_str(hit, 'attribution', ''),
+        attribution_scope=_default_str(hit, 'attribution_scope', 'section'),
+        location=_default_str(hit, 'location', ''),
+        text=_default_str(hit, 'text', ''),
+        reason=_default_str(hit, 'reason', ''),
+        limitations=_default_str_list(hit, 'limitations', []),
+        source_paths=_default_str_list(hit, 'source_paths', []),
+        heading=_default_str(hit, 'heading', ''),
+        score=_strict_finite_float(hit, 'score', default=0.0),
+        text_type=text_type,
+        text_types=_default_str_list(hit, 'text_types', [text_type]),
+        text_type_status=_default_str(hit, 'text_type_status', 'unknown'),
+        segments=_default_dict_list(hit, 'segments', []),
+        notes=_optional_str(hit, 'notes'),
+        excerpt_start=_optional_strict_int(hit, 'excerpt_start'),
+        excerpt_end=_optional_strict_int(hit, 'excerpt_end'),
+        read_offset=_optional_strict_int(hit, 'read_offset'),
+        matched_terms=_optional_str_list(hit, 'matched_terms'),
+        semantic_window=_optional_dict(hit, 'semantic_window'),
+        unit_id=_optional_str(hit, 'unit_id'),
+        source_ranges=_optional_dict_list(hit, 'source_ranges'),
+        read_url=_optional_str(hit, 'read_url'),
     )

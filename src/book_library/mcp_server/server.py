@@ -116,11 +116,16 @@ def _server_version() -> str:
 def _sanitize_client_agent_name(raw: str | None) -> str | None:
     if not isinstance(raw, str):
         return None
-    cleaned = ''.join(ch if ord(ch) >= 32 and ord(ch) != 127 else ' ' for ch in raw).strip()
+    cleaned = ''.join(
+        ch if ord(ch) >= 32 and ord(ch) != 127 and not (0xD800 <= ord(ch) <= 0xDFFF) else ' '
+        for ch in raw
+    ).strip()
     cleaned = ' '.join(cleaned.split())
     if not cleaned:
         return None
-    return cleaned[:MAX_ACTOR_NAME]
+    result = cleaned[:MAX_ACTOR_NAME]
+    result.encode('utf-8')
+    return result
 
 
 def _extract_client_meta(ctx: ServerRequestContext[Any, Any]) -> dict[str, str | None]:
@@ -179,7 +184,7 @@ def _current_index_generation(lib) -> str | None:
 
 
 def _hit_char_cost(hit: SearchHitOutput) -> int:
-    return len(json.dumps(hit.model_dump(mode='json'), ensure_ascii=False, separators=(',', ':')))
+    return len(json.dumps(hit.model_dump(mode='json'), ensure_ascii=False, separators=(',', ':'), allow_nan=False))
 
 
 def _slice_search_page(
@@ -427,10 +432,20 @@ class _ToolSpec:
         )
 
 
+def _safe_error_text(text: str) -> str:
+    try:
+        text.encode('utf-8')
+        return text
+    except UnicodeEncodeError:
+        return text.encode('utf-8', errors='replace').decode('utf-8')
+
+
 def _error_result(error: MCPToolError) -> types.CallToolResult:
+    safe_message = _safe_error_text(error.message)
+    payload = MCPToolError(error.code, safe_message, fields=error.fields).to_payload()
     return types.CallToolResult(
-        content=[types.TextContent(type='text', text=f'Error ({error.code}): {error.message}')],
-        structured_content=error.to_payload(),
+        content=[types.TextContent(type='text', text=f'Error ({error.code}): {safe_message}')],
+        structured_content=payload,
         is_error=True,
     )
 
@@ -579,8 +594,8 @@ def create_mcp_server(
         if holdings_gap is not None:
             holdings_gap = str(holdings_gap)
 
-        # Validate the complete output payload BEFORE persisting any snapshot or
-        # appending to the append-only Project work record.
+        # Validate the complete output payload AND wire-UTF-8/finite JSON encodability
+        # BEFORE persisting any snapshot or appending to the append-only Project work record.
         draft_output = SearchOutput(
             project_id=project['id'],
             query=query_text,
@@ -596,6 +611,7 @@ def create_mcp_server(
             work_record_recorded=False,
             work_record_entry_id=None,
         )
+        json.dumps(draft_output.model_dump(mode='json'), ensure_ascii=False, allow_nan=False).encode('utf-8')
 
         continuation_token: str | None = None
         if pagination.has_more:
@@ -688,11 +704,6 @@ def create_mcp_server(
             )
             warnings_list = [str(w) for w in payload.get('warnings') or []]
             saved_gen = snapshot.get('index_generation')
-            current_gen = _current_index_generation(lib)
-            if saved_gen is not None and current_gen is not None and saved_gen != current_gen:
-                warnings_list.append(
-                    'Library index changed since this search began; re-run search for refreshed results.'
-                )
             query_text = str(payload['query'])
             focus_val = payload.get('focus')
             mode_val = payload.get('mode')
@@ -717,11 +728,21 @@ def create_mcp_server(
                 work_record_recorded=False,
                 work_record_entry_id=None,
             )
-        except (KeyError, TypeError, ValueError, ValidationError):
+            json.dumps(draft_output.model_dump(mode='json'), ensure_ascii=False, allow_nan=False).encode('utf-8')
+        except (KeyError, TypeError, ValueError, ValidationError, UnicodeEncodeError):
             raise MCPToolError(
                 'continuation_expired',
                 'That search continuation is corrupted. Run search again.',
             ) from None
+
+        # Read active index generation outside the snapshot-corruption handler so corrupt
+        # library metadata (e.g. current.json) is never misattributed to continuation_expired.
+        current_gen = _current_index_generation(lib)
+        if saved_gen != current_gen:
+            warnings_list.append(
+                'Library index changed since this search began; re-run search for refreshed results.'
+            )
+            draft_output = draft_output.model_copy(update={'warnings': list(warnings_list)})
 
         continuation_token: str | None = None
         if pagination.has_more:
@@ -875,10 +896,19 @@ def create_mcp_server(
             return _error_result(err)
         try:
             output_model, summary_text = await anyio.to_thread.run_sync(spec.handler, ctx, validated_args)
-            validated_output = spec.output_model.model_validate(output_model)
+            try:
+                validated_output = spec.output_model.model_validate(output_model)
+                structured = validated_output.model_dump(mode='json')
+                summary_text.encode('utf-8')
+                json.dumps(structured, ensure_ascii=False, allow_nan=False).encode('utf-8')
+            except (ValidationError, UnicodeEncodeError, ValueError, TypeError):
+                logger.exception('Internal output validation failure executing MCP tool %r', params.name)
+                return _error_result(
+                    MCPToolError('internal_error', f'Unexpected internal error executing {params.name}.')
+                )
             return types.CallToolResult(
                 content=[types.TextContent(type='text', text=summary_text)],
-                structured_content=validated_output.model_dump(mode='json'),
+                structured_content=structured,
                 is_error=False,
             )
         except MCPToolError as exc:

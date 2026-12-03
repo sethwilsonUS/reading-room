@@ -667,7 +667,8 @@ def test_project_handle_validation_scope_isolation_and_continuation_guards(tmp_p
             assert missing.structured_content['error']['code'] == 'missing_project_handle'
 
             # Forged, tampered, and cross-library handles rejected.
-            for bad_handle in ('not-a-handle', h_a1[:-4] + 'AAAA', handle_from_b):
+            flipped_handle = h_a1[:-1] + ('A' if h_a1[-1] != 'A' else 'B')
+            for bad_handle in ('not-a-handle', flipped_handle, handle_from_b):
                 res = await client_a.call_tool('search', {'project_handle': bad_handle, 'query': 'copper birds'})
                 assert res.is_error
                 assert res.structured_content['error']['code'] == 'invalid_project_handle'
@@ -695,9 +696,10 @@ def test_project_handle_validation_scope_isolation_and_continuation_guards(tmp_p
             assert cross_agent.structured_content['error']['code'] == 'continuation_scope_mismatch'
 
             # Tampered continuation rejected!
+            flipped_cont = cont[:-1] + ('A' if cont[-1] != 'A' else 'B')
             tampered_cont = await client_a.call_tool(
                 'continue_search',
-                {'project_handle': h_a1, 'continuation': cont[:-3] + 'ZZZ'},
+                {'project_handle': h_a1, 'continuation': flipped_cont},
             )
             assert tampered_cont.is_error
             assert tampered_cont.structured_content['error']['code'] == 'invalid_continuation'
@@ -1373,6 +1375,7 @@ def test_coderabbit_preemption_surrogates_pending_governance_locks_and_corrupt_s
             if cont_lock.exists():
                 cont_lock.unlink()
             cont_lock.symlink_to(outside_target)
+            wr_before_lock_refusal = lib.project_work_record(pending_log_proj['id'])['verification']['entry_count']
             try:
                 lock_refused = await client.call_tool(
                     'search',
@@ -1382,6 +1385,7 @@ def test_coderabbit_preemption_surrogates_pending_governance_locks_and_corrupt_s
                 assert 'ordinary file' in lock_refused.structured_content['error']['message']
             finally:
                 cont_lock.unlink()
+            assert lib.project_work_record(pending_log_proj['id'])['verification']['entry_count'] == wr_before_lock_refusal
 
             sign_lock = mcp_dir / SIGNING_LOCK_FILENAME
             if sign_lock.exists():
@@ -1397,3 +1401,455 @@ def test_coderabbit_preemption_surrogates_pending_governance_locks_and_corrupt_s
             assert outside_target.read_text(encoding='utf-8') == 'do-not-touch'
 
     anyio.run(exercise_preemption)
+
+
+def test_open_project_flushes_pending_governance_and_tampered_pending_blocks_before_search(tmp_path):
+    """open_project flushes staged pending governance; tampered pending enable blocks BEFORE lib.search runs."""
+    root = tmp_path / 'books'
+    lib = _seed_synthetic_library(root)
+    proj_flush = lib.create_project(
+        title='Original Title',
+        ai_policy='Original policy.',
+        work_record_enabled=False,
+    )
+    proj_tamper = lib.create_project(
+        title='Tampered Pending Project',
+        work_record_enabled=True,
+    )
+    lib.set_project_work_record(proj_tamper['id'], enabled=False)
+
+    projects_path = lib.state / 'projects.json'
+
+    # 1. Stage pending governance event with target_updates on proj_flush, then call open_project over live stdio.
+    store_data = json.loads(projects_path.read_text(encoding='utf-8'))
+    store_data['projects'][proj_flush['id']]['work_record_pending_event'] = {
+        'entry_id': 'wre_openflush00001',
+        'entry_type': 'work_record_enabled',
+        'producer': 'reading_room',
+        'summary': 'Enabled Project work record.',
+        'details': {'enabled': True, 'source': 'project'},
+        'target_updates': {
+            'work_record_enabled': True,
+            'title': 'Flushed Essay Title',
+            'ai_policy': 'Updated AI policy after flush.',
+        },
+    }
+    projects_path.write_text(json.dumps(store_data), encoding='utf-8')
+
+    async def exercise_open_flush():
+        async with Client(
+            _stdio_params(root, '--agent-name', 'FlushAgent'),
+            client_info=types.Implementation(name='FlushClient', version='1.0'),
+        ) as client:
+            opened = await client.call_tool('open_project', {'project_id': proj_flush['id']})
+            assert not opened.is_error, opened.content
+            proj_out = opened.structured_content['project']
+            assert proj_out['work_record_enabled'] is True
+            assert proj_out['title'] == 'Flushed Essay Title'
+            assert proj_out['ai_policy'] == 'Updated AI policy after flush.'
+            assert proj_out['effective_ai_policy'] == 'Updated AI policy after flush.'
+
+            # Also open a handle for proj_tamper before tampering its work record on disk.
+            tamper_opened = await client.call_tool('open_project', {'project_id': proj_tamper['id']})
+            assert not tamper_opened.is_error, tamper_opened.content
+            return tamper_opened.structured_content['project_handle']
+
+    h_tamper = anyio.run(exercise_open_flush)
+
+    # Confirm raw projects.json on disk cleared work_record_pending_event and work record is valid.
+    flushed_store = json.loads(projects_path.read_text(encoding='utf-8'))
+    assert flushed_store['projects'][proj_flush['id']].get('work_record_pending_event') is None
+    assert flushed_store['projects'][proj_flush['id']]['title'] == 'Flushed Essay Title'
+    wr_flush = lib.project_work_record(proj_flush['id'])
+    assert wr_flush['enabled'] is True
+    assert wr_flush['verification']['valid'] is True
+    assert [e['entry_type'] for e in wr_flush['entries']] == ['work_record_enabled']
+
+    # 2. Tamper proj_tamper's work record on disk AND stage a pending False -> True governance event.
+    log_path = lib.state / WORK_RECORDS_DIRNAME / proj_tamper['id'] / LOG_FILENAME
+    lines = log_path.read_text(encoding='utf-8').splitlines()
+    first = json.loads(lines[0])
+    first['summary'] = 'Tampered history.'
+    lines[0] = json.dumps(first)
+    log_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+    store_data = json.loads(projects_path.read_text(encoding='utf-8'))
+    store_data['projects'][proj_tamper['id']]['work_record_pending_event'] = {
+        'entry_id': 'wre_tamperpending001',
+        'entry_type': 'work_record_enabled',
+        'producer': 'reading_room',
+        'summary': 'Enabled Project work record.',
+        'details': {'enabled': True, 'source': 'project'},
+        'target_updates': {'work_record_enabled': True},
+    }
+    projects_path.write_text(json.dumps(store_data), encoding='utf-8')
+
+    # Spy on lib.search and verify MCP search fails closed with work_record_integrity_error BEFORE calling lib.search!
+    search_calls = 0
+    real_search = lib.search
+
+    def spy_search(*args, **kwargs):
+        nonlocal search_calls
+        search_calls += 1
+        return real_search(*args, **kwargs)
+
+    lib.search = spy_search  # type: ignore[method-assign]
+
+    async def exercise_tamper_spy():
+        server = create_mcp_server(lib, default_agent_name='SpyAgent')
+        async with Client(server, client_info=types.Implementation(name='SpyClient', version='1.0')) as client:
+            res = await client.call_tool(
+                'search',
+                {'project_handle': h_tamper, 'query': 'copper birds'},
+            )
+            assert res.is_error is True
+            assert res.structured_content['error']['code'] == 'work_record_integrity_error'
+
+    anyio.run(exercise_tamper_spy)
+    assert search_calls == 0
+
+
+def test_stdio_wire_resilience_against_surrogate_client_info_and_corrupt_snapshots(tmp_path):
+    """Real-stdio & MCP Server tests for untrusted surrogate clientInfo and corrupt/NaN/wrong-typed snapshots."""
+    root = tmp_path / 'books'
+    lib = _seed_synthetic_library(root)
+    proj = lib.create_project(title='Wire Resilience Essay', work_record_enabled=True)
+
+    # 1a. Untrusted clientInfo with unpaired UTF-16 surrogates delivered to create_mcp_server (no --agent-name):
+    #     sanitized cleanly in open_project and in search work-record details without raising!
+    async def exercise_surrogate_client_info():
+        server = create_mcp_server(lib)
+        async with Client(
+            server,
+            client_info=types.Implementation(name='Wire\ud800Agent', version='1.\ud8000'),
+        ) as client:
+            opened = await client.call_tool('open_project', {'project_id': proj['id']})
+            assert not opened.is_error, opened.content
+            assert opened.structured_content['actor']['name'] == 'Wire Agent'
+            handle = opened.structured_content['project_handle']
+
+            searched = await client.call_tool(
+                'search',
+                {'project_handle': handle, 'query': 'copper birds', 'page_size': 1},
+            )
+            assert not searched.is_error, searched.content
+            assert searched.structured_content['work_record_recorded'] is True
+            cont = searched.structured_content['continuation']
+            assert cont is not None
+
+        # All-surrogate clientInfo falls back cleanly to 'MCP agent'.
+        server_fallback = create_mcp_server(lib)
+        async with Client(
+            server_fallback,
+            client_info=types.Implementation(name='\ud800\udfff', version='\ud800'),
+        ) as client_fallback:
+            opened_fb = await client_fallback.call_tool('open_project', {'project_id': proj['id']})
+            assert not opened_fb.is_error, opened_fb.content
+            assert opened_fb.structured_content['actor']['name'] == 'MCP agent'
+
+        return handle, cont
+
+    handle, cont = anyio.run(exercise_surrogate_client_info)
+
+    wr = lib.project_work_record(proj['id'])
+    assert wr['verification']['valid'] is True
+    assert wr['entries'][-1]['actor']['name'] == 'Wire Agent'
+    assert wr['entries'][-1]['details']['client_name'] == 'Wire Agent'
+    assert wr['entries'][-1]['details']['client_version'] == '1. 0'
+
+    # 1b. Over real stdio, a malformed raw JSON-RPC frame carrying a lone \ud800 escape does NOT crash
+    #     the server; subsequent valid requests succeed cleanly with rc == 0.
+    clean_env = {
+        'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+        'io.modelcontextprotocol/clientCapabilities': {},
+        'io.modelcontextprotocol/clientInfo': {'name': 'WireProbe', 'version': '2.0'},
+    }
+    bad_surrogate_frame = {
+        'jsonrpc': '2.0',
+        'id': 900,
+        'method': 'tools/call',
+        'params': {
+            '_meta': {
+                'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+                'io.modelcontextprotocol/clientCapabilities': {},
+                'io.modelcontextprotocol/clientInfo': {'name': 'Wire\ud800Agent', 'version': '1.\ud8000'},
+            },
+            'name': 'open_project',
+            'arguments': {'project_id': proj['id']},
+        },
+    }
+    good_frame = {
+        'jsonrpc': '2.0',
+        'id': 901,
+        'method': 'tools/call',
+        'params': {
+            '_meta': clean_env,
+            'name': 'list_projects',
+            'arguments': {},
+        },
+    }
+    env = {
+        'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+        'PYTHONPATH': str(REPO_ROOT / 'src'),
+    }
+    with subprocess.Popen(
+        [sys.executable, '-m', 'book_library.cli', '--root', str(root), 'mcp'],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        cwd=str(REPO_ROOT),
+    ) as proc:
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        proc.stdin.write(json.dumps(bad_surrogate_frame, separators=(',', ':')) + '\n')
+        proc.stdin.write(json.dumps(good_frame, separators=(',', ':')) + '\n')
+        proc.stdin.flush()
+        good_line = proc.stdout.readline()
+        proc.stdin.close()
+        trailing = proc.stdout.read()
+        proc.stderr.read()
+        rc = proc.wait(timeout=15)
+    assert rc == 0
+    assert trailing == ''
+    good_resp = json.loads(good_line)
+    assert good_resp['id'] == 901
+    assert good_resp['result']['isError'] is False
+
+    # 2. Mutate the saved snapshot with deep lone surrogates, raw NaN, and wrong-typed hit fields,
+    #    then call continue_search over REAL stdio subprocess: zero crash (rc == 0), clean
+    #    continuation_expired, and zero work-record pollution!
+    cont_dir = lib.state / MCP_STATE_DIRNAME / CONTINUATIONS_DIRNAME
+    snap_path = next(cont_dir.glob('*.json'))
+    pristine_snap = json.loads(snap_path.read_text(encoding='utf-8'))
+    wr_before = lib.project_work_record(proj['id'])['verification']['entry_count']
+
+    def mutate_and_serialize(label: str) -> str:
+        snap = json.loads(json.dumps(pristine_snap))
+        sp = snap['search_payload']
+        if label == 'coverage_surrogate':
+            sp['coverage'] = {'note': 'bad\ud800coverage'}
+        elif label == 'hit_text_surrogate':
+            sp['direct'][0]['text'] = 'bad\ud800text'
+        elif label == 'hit_id_surrogate':
+            sp['direct'][0]['id'] = 'bad\ud800id'
+        elif label == 'hit_segments_surrogate':
+            sp['direct'][0]['segments'] = [{'text': 'bad\ud800seg'}]
+        elif label == 'raw_nan_score':
+            sp['direct'][0]['score'] = '__NAN_SENTINEL__'
+            return json.dumps(snap, ensure_ascii=True).replace('"__NAN_SENTINEL__"', 'NaN')
+        elif label == 'limitations_str':
+            sp['direct'][0]['limitations'] = 'abc'
+        elif label == 'score_bool':
+            sp['direct'][0]['score'] = True
+        elif label == 'title_int':
+            sp['direct'][0]['title'] = 123
+        elif label == 'excerpt_start_bool':
+            sp['direct'][0]['excerpt_start'] = True
+        elif label == 'segments_dict':
+            sp['direct'][0]['segments'] = {}
+        else:
+            raise AssertionError(f'Unexpected case: {label}')
+        return json.dumps(snap, ensure_ascii=True)
+
+    for case_idx, label in enumerate(
+        (
+            'coverage_surrogate',
+            'hit_text_surrogate',
+            'hit_id_surrogate',
+            'hit_segments_surrogate',
+            'raw_nan_score',
+            'limitations_str',
+            'score_bool',
+            'title_int',
+            'excerpt_start_bool',
+            'segments_dict',
+        ),
+        start=10,
+    ):
+        snap_path.write_text(mutate_and_serialize(label), encoding='utf-8')
+        resp_list, _, rc = _send_raw_jsonrpc(
+            root,
+            [
+                {
+                    'jsonrpc': '2.0',
+                    'id': case_idx,
+                    'method': 'tools/call',
+                    'params': {
+                        '_meta': clean_env,
+                        'name': 'continue_search',
+                        'arguments': {'project_handle': handle, 'continuation': cont},
+                    },
+                },
+            ],
+        )
+        assert rc == 0, f'{label} crashed stdio server with rc={rc}'
+        assert len(resp_list) == 1, label
+        result = resp_list[0]['result']
+        assert result['isError'] is True, f'{label} should fail cleanly'
+        assert result['structuredContent']['error']['code'] == 'continuation_expired', label
+        wr_after = lib.project_work_record(proj['id'])
+        assert wr_after['verification']['entry_count'] == wr_before, f'{label} polluted work record'
+        assert wr_after['verification']['valid'] is True, label
+
+
+def test_fsync_durability_pruner_safety_fifo_refusal_and_index_generation_checks(tmp_path, monkeypatch):
+    """Verify inode-level dir fsyncs, pruner OSError safety, non-blocking FIFO refusal, and current.json handling."""
+    import errno
+    import time
+    from book_library.mcp_server import handles as mcp_handles
+
+    root = tmp_path / 'books'
+    lib = _seed_synthetic_library(root)
+    proj = lib.create_project(title='Durability Essay', work_record_enabled=True)
+
+    # 1. Inode-verified os.fsync spy covering _load_or_create_signing_key and save_search_snapshot.
+    fsynced_inodes: list[tuple[int, int]] = []
+    real_fsync = os.fsync
+
+    def spy_fsync(fd: int) -> None:
+        st = os.fstat(fd)
+        fsynced_inodes.append((st.st_dev, st.st_ino))
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, 'fsync', spy_fsync)
+
+    mcp_handles._load_or_create_signing_key(lib)
+    state_st = os.stat(lib.state)
+    mcp_dir = lib.state / MCP_STATE_DIRNAME
+    mcp_st = os.stat(mcp_dir)
+    assert (state_st.st_dev, state_st.st_ino) in fsynced_inodes
+    assert (mcp_st.st_dev, mcp_st.st_ino) in fsynced_inodes
+
+    base_payload = {
+        'query': 'copper birds',
+        'focus': None,
+        'mode': None,
+        'filters': {},
+        'exact': True,
+        'limit': 12,
+        'connections_limit': 5,
+        'direct': list(lib.search('copper birds', engine='exact')['direct']),
+        'connections': [],
+        'coverage': {},
+        'warnings': [],
+        'holdings_gap': None,
+    }
+    fsynced_inodes.clear()
+    save_search_snapshot(
+        lib,
+        project_id=proj['id'],
+        actor_id='agent_durability',
+        index_generation='gen-1',
+        search_payload=base_payload,
+        now_ts=1_700_000_000.0,
+    )
+    cont_dir = mcp_dir / CONTINUATIONS_DIRNAME
+    cont_st = os.stat(cont_dir)
+    cont_inode = (cont_st.st_dev, cont_st.st_ino)
+    assert fsynced_inodes.count(cont_inode) >= 1
+
+    # Add an expired snapshot and verify save_search_snapshot unlinks it AND fsyncs cont_dir again after pruning.
+    expired_snap = cont_dir / ('e' * 32 + '.json')
+    expired_snap.write_text(json.dumps({'expires_at': 1.0, 'created_at': 0.0}), encoding='utf-8')
+    fsynced_inodes.clear()
+    save_search_snapshot(
+        lib,
+        project_id=proj['id'],
+        actor_id='agent_durability',
+        index_generation='gen-1',
+        search_payload=base_payload,
+        now_ts=1_700_000_010.0,
+    )
+    assert not expired_snap.exists()
+    assert fsynced_inodes.count(cont_inode) >= 2
+
+    monkeypatch.setattr(os, 'fsync', real_fsync)
+
+    # 2. _prune_snapshots_unlocked must NOT unlink live snapshots on transient OSError (e.g. EACCES / EMFILE).
+    live_snap = cont_dir / ('f' * 32 + '.json')
+    live_snap.write_text(json.dumps({'expires_at': time.time() + 3600.0, 'created_at': time.time()}), encoding='utf-8')
+
+    def fail_transient_open(*args, **kwargs):
+        raise PermissionError(errno.EACCES, 'transient permission error')
+
+    monkeypatch.setattr(mcp_handles, '_open_regular_nofollow', fail_transient_open)
+    try:
+        did_unlink = mcp_handles._prune_snapshots_unlocked(cont_dir, now_ts=time.time())
+        assert did_unlink is False
+        assert live_snap.exists()
+    finally:
+        monkeypatch.undo()
+
+    # 3. _open_regular_nofollow rejects a FIFO immediately without hanging (including TOCTOU race past _assert_ordinary_file).
+    fifo_path = tmp_path / 'blocking.fifo'
+    os.mkfifo(fifo_path)
+    with pytest.raises(ValueError, match='ordinary file'):
+        mcp_handles._open_regular_nofollow(fifo_path, os.O_RDONLY, 'FIFO test')
+    monkeypatch.setattr(mcp_handles, '_assert_ordinary_file', lambda path, label: None)
+    try:
+        with pytest.raises(ValueError, match='ordinary file'):
+            mcp_handles._open_regular_nofollow(fifo_path, os.O_RDONLY, 'FIFO TOCTOU read')
+        with pytest.raises(ValueError, match='ordinary file'):
+            mcp_handles._open_regular_nofollow(fifo_path, os.O_WRONLY, 'FIFO TOCTOU write')
+    finally:
+        monkeypatch.undo()
+
+    # 3b. _read_snapshot_synchronized retries under LOCK_SH if continuations.lock appears mid-read.
+    lock_path = mcp_dir / mcp_handles.CONTINUATIONS_LOCK_FILENAME
+    if lock_path.exists():
+        lock_path.unlink()
+    real_read_raw = mcp_handles._read_snapshot_raw_unlocked
+    snap_id = next(p.stem for p in cont_dir.glob('*.json') if p != live_snap)
+    read_attempts = 0
+
+    def racing_read_raw(cdir, sid):
+        nonlocal read_attempts
+        read_attempts += 1
+        data = real_read_raw(cdir, sid)
+        if read_attempts == 1:
+            lock_path.write_bytes(b'')
+        return data
+
+    monkeypatch.setattr(mcp_handles, '_read_snapshot_raw_unlocked', racing_read_raw)
+    try:
+        synced = mcp_handles._read_snapshot_synchronized(lib, snap_id)
+        assert synced['snapshot_id'] == snap_id
+        assert read_attempts == 2
+    finally:
+        monkeypatch.undo()
+
+    # 4. handle_continue_search emits staleness warning when current_gen transitions to None,
+    #    and does NOT misattribute corrupt current.json to continuation_expired.
+    async def exercise_index_generation():
+        server = create_mcp_server(lib, default_agent_name='GenAgent')
+        async with Client(server, client_info=types.Implementation(name='GenClient', version='1.0')) as client:
+            h = (await client.call_tool('open_project', {'project_id': proj['id']})).structured_content['project_handle']
+            paged = await client.call_tool(
+                'search',
+                {'project_handle': h, 'query': 'copper birds', 'page_size': 1},
+            )
+            assert not paged.is_error
+            cont = paged.structured_content['continuation']
+            assert cont is not None
+
+            current_json = lib.state / 'current.json'
+            saved_current = current_json.read_text(encoding='utf-8')
+            try:
+                # Removing current.json (saved_gen != None, current_gen == None) emits staleness warning.
+                current_json.unlink()
+                stale_res = await client.call_tool('continue_search', {'project_handle': h, 'continuation': cont})
+                assert not stale_res.is_error, stale_res.content
+                assert any('index changed' in w.lower() for w in stale_res.structured_content['warnings'])
+
+                # Corrupt current.json must NOT be misattributed to continuation_expired and must not pollute WR.
+                wr_before_corrupt = lib.project_work_record(proj['id'])['verification']['entry_count']
+                current_json.write_text('{corrupt-json', encoding='utf-8')
+                corrupt_res = await client.call_tool('continue_search', {'project_handle': h, 'continuation': cont})
+                assert corrupt_res.is_error is True
+                assert corrupt_res.structured_content['error']['code'] != 'continuation_expired'
+                assert lib.project_work_record(proj['id'])['verification']['entry_count'] == wr_before_corrupt
+            finally:
+                current_json.write_text(saved_current, encoding='utf-8')
+
+    anyio.run(exercise_index_generation)

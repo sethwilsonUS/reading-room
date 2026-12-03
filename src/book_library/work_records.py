@@ -397,10 +397,11 @@ def prepare_project_work_record(lib, project_id: str) -> dict[str, Any]:
     Stays read-only (never acquires ``writer(lib.state)``) on the normal path when no
     interrupted ``work_record_pending_event`` exists.
     """
-    project = get_project(lib, project_id)
-    if project.get('archived') or not project.get('work_record_pending_event'):
-        return project
     cleaned_id = _clean_id(project_id, 'project')
+    store = load_store(lib)
+    raw_project = _require_project(store, cleaned_id)
+    if raw_project.get('archived') or not raw_project.get('work_record_pending_event'):
+        return _decorate_project(store, raw_project)
     wr_store = work_record_store(lib)
     with writer(lib.state):
         store = load_store(lib)
