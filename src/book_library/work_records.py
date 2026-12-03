@@ -53,7 +53,15 @@ from .work_record import (
 WORK_RECORDS_DIRNAME = 'work-records'
 MAX_NOTE = 4_000
 MAX_QUOTATION_EXCERPT = 500
-_BLOCK_ORDINAL_RE = re.compile(r'(?:^|\s|·)block\s+\d+\b', re.IGNORECASE)
+_BLOCK_ORDINAL_RE = re.compile(r'\bblock\s+\d+\b', re.IGNORECASE)
+
+
+def _has_project_id(project_id: Any) -> bool:
+    if project_id is None:
+        return False
+    if isinstance(project_id, str):
+        return bool(project_id.strip())
+    raise ValueError('Invalid project identifier.')
 
 
 def work_record_store(lib) -> WorkRecordStore:
@@ -517,7 +525,7 @@ def preflight_project_activity(
         Actor.from_dict(actor)
     validate_producer(producer)
 
-    if project_id is None or (isinstance(project_id, str) and not project_id.strip()):
+    if not _has_project_id(project_id):
         if require_enabled:
             raise ValueError('Provide a project ID.')
         return None
@@ -590,7 +598,7 @@ def record_project_activity(
     )
     cleaned_timestamp = validate_timestamp(timestamp, 'Entry timestamp') if timestamp is not None else None
 
-    if project_id is None or (isinstance(project_id, str) and not project_id.strip()):
+    if not _has_project_id(project_id):
         if require_enabled:
             raise ValueError('Provide a project ID.')
         return None
@@ -675,7 +683,7 @@ def mark_source_read(
             'Explicit "Mark as read" records only the author\'s own reading and requires a user actor.'
         )
     cleaned_producer = validate_producer(producer)
-    cleaned_note = validate_multiline(note or '', 'Reading note', maximum=MAX_NOTE, required=False)
+    cleaned_note = validate_multiline('' if note is None else note, 'Reading note', maximum=MAX_NOTE, required=False)
     cleaned_timestamp = validate_timestamp(timestamp, 'Entry timestamp') if timestamp is not None else None
 
     if unit_id is not None and not isinstance(unit_id, str):
@@ -837,8 +845,10 @@ def record_quotation_verification(
             'and requires a user actor; agents should record agent_citation via record_project_activity.'
         )
     cleaned_producer = validate_producer(producer)
-    cleaned_evidence = validate_multiline(evidence or '', 'Verification evidence', maximum=MAX_NOTE, required=False)
-    cleaned_note = validate_multiline(note or '', 'Verification note', maximum=MAX_NOTE, required=False)
+    cleaned_evidence = validate_multiline(
+        '' if evidence is None else evidence, 'Verification evidence', maximum=MAX_NOTE, required=False
+    )
+    cleaned_note = validate_multiline('' if note is None else note, 'Verification note', maximum=MAX_NOTE, required=False)
     cleaned_timestamp = validate_timestamp(timestamp, 'Entry timestamp') if timestamp is not None else None
 
     for raw_val, label in (
@@ -861,6 +871,8 @@ def record_quotation_verification(
     ]
     if len(provided) != 1:
         raise ValueError('Specify exactly one target: --selection, --passage, or --unit.')
+    if cleaned_segment_id and provided[0] != 'passage':
+        raise ValueError('Source component --segment applies only to passage verification.')
 
     if locator is not None:
         if not isinstance(locator, dict):
@@ -872,6 +884,8 @@ def record_quotation_verification(
             )
         from .citations import validate_locator
         validate_locator(locator)
+        validate_line(locator['value'], 'Locator value', maximum=500, required=True)
+        validate_multiline(locator.get('evidence', ''), 'Locator evidence', maximum=MAX_NOTE, required=True)
 
     project = get_project(lib, project_id)
     if project.get('archived'):
@@ -1071,7 +1085,7 @@ def prepare_selection_activity(
 ) -> dict[str, Any] | None:
     """Build and validate a project-linked selection work-record payload before disk mutation."""
     del lib  # Signature matches sibling prepare_* helpers.
-    if not project_id:
+    if not _has_project_id(project_id):
         return None
     resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
     selection_id = _clip_line(selection_record.get('id'), 200)
@@ -1147,7 +1161,7 @@ def prepare_usage_activity(
 ) -> dict[str, Any] | None:
     """Build and validate a project-linked usage/note work-record payload before disk mutation."""
     del lib
-    if not project_id:
+    if not _has_project_id(project_id):
         return None
     resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
     raw_scope = (
@@ -1272,7 +1286,7 @@ def prepare_annotation_activity(
     producer: str = 'reading_room',
 ) -> dict[str, Any] | None:
     """Build and validate a project-linked annotation work-record payload before disk mutation."""
-    if not project_id:
+    if not _has_project_id(project_id):
         return None
     if actor is not None:
         resolved_actor = Actor.from_dict(actor)
@@ -1319,7 +1333,11 @@ def prepare_annotation_activity(
     if target_scope == 'passage':
         details['passage_id'] = cleaned_target_id
     if field == 'bibliography' and isinstance(annotation_record.get('value'), dict):
-        details['fields'] = sorted(_clip_line(k, 120) for k in annotation_record['value'].keys())
+        bib_fields = sorted(
+            cleaned for k in annotation_record['value'].keys() if (cleaned := _clip_line(k, 120))
+        )
+        if bib_fields:
+            details['fields'] = bib_fields
     if field == 'notes' and isinstance(annotation_record.get('value'), str):
         note_text = _clip_multiline(annotation_record['value'], MAX_NOTE)
         if note_text:
@@ -1377,7 +1395,7 @@ def prepare_review_apply_activity(
     producer: str = 'reading_room',
 ) -> dict[str, Any] | None:
     """Build and validate a project-linked guided-review apply payload before disk mutation."""
-    if not project_id or not events:
+    if not _has_project_id(project_id) or not events:
         return None
     resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
     try:
@@ -1412,7 +1430,13 @@ def prepare_review_apply_activity(
             and (field_name := _clip_line(e.get('review_field') or e.get('field') or '', 120))
         )
     )
-    evidences = list(dict.fromkeys(_clip_line(e.get('evidence') or '', 400) for e in events if e.get('evidence')))
+    evidences = list(
+        dict.fromkeys(
+            cleaned
+            for e in events
+            if (cleaned := _clip_line(e.get('evidence') or '', 400))
+        )
+    )
 
     details: dict[str, Any] = {
         'target_scope': target_scope,

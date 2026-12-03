@@ -805,7 +805,7 @@ function PassageContent({ data }: { data: DataRecord }) {
     ? `${text(passage.title)} — ${text(section.title)}`
     : text(passage.title);
   const rawLocation = text(passage.location);
-  const safeLocator = rawLocation && !rawLocation.includes(' · block ') ? rawLocation : '';
+  const safeLocator = rawLocation && !/\bblock\s+\d+\b/i.test(rawLocation) ? rawLocation : '';
   function updateContext(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const values = new URLSearchParams();

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -796,6 +796,86 @@ describe('ProjectActivityBar and explicit Mark as read controls', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Switch segment' }));
     await waitFor(() => expect(signals[0]?.aborted).toBe(true));
     expect(noteInput).toHaveValue('');
+    expect(screen.getByRole('alert')).toHaveTextContent('');
+  });
+
+  it('omits block-ordinal passage locations from scope badge and aborts verification when previewed locator changes', async () => {
+    const ordinalPassage = makePassagePage('p_ord');
+    const reading = ordinalPassage.data.reading as Record<string, unknown>;
+    const passage = reading.passage as Record<string, unknown>;
+    passage.location = 'Chapter 1 (block 12)';
+
+    const { unmount } = renderReading(<PassagePage />, ordinalPassage, '/read/p_ord');
+    const activityBar = within(screen.getByRole('region', { name: 'Work-record context' }));
+    fireEvent.change(activityBar.getByLabelText('Active project'), {
+      target: { value: 'project_on' },
+    });
+    expect(activityBar.getByText(/Exact scope:/i)).toBeInTheDocument();
+    expect(activityBar.queryByText(/block 12/i)).not.toBeInTheDocument();
+    unmount();
+
+    const signals: (AbortSignal | undefined)[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/ui/bootstrap') return Response.json({ csrf: 'tok-loc' });
+        if (init?.method === 'POST') {
+          signals.push(init.signal ?? undefined);
+          return new Promise<Response>((_resolve, reject) => {
+            init.signal?.addEventListener('abort', () => {
+              reject(new DOMException('The operation was aborted.', 'AbortError'));
+            });
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const { ProjectActivityBar } = await import('./ProjectActivityBar');
+    function LocatorHarness() {
+      const [pageValue, setPageValue] = useStateReact('42');
+      const [activeProjectId, setActiveProjectId] = useStateReact('project_on');
+      return (
+        <>
+          <button type="button" onClick={() => setPageValue('43')}>
+            Change preview locator
+          </button>
+          <ProjectActivityBar
+            mode="verify"
+            scope="passage"
+            targetId="p1"
+            targetLabel="Chapter One"
+            projects={makeProjects()}
+            activeProjectId={activeProjectId}
+            onSelectProject={setActiveProjectId}
+            locatorFields={{
+              locatorType: 'page',
+              locatorValue: pageValue,
+              locatorVerified: true,
+              locatorEvidence: `Checked page ${pageValue}.`,
+            }}
+          />
+        </>
+      );
+    }
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const router = createMemoryRouter([{ path: '*', element: <LocatorHarness /> }], {
+      initialEntries: ['/cite/p1'],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Record passage citation verification' }));
+    await waitFor(() => expect(signals).toHaveLength(1));
+    expect(signals[0]?.aborted).toBe(false);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Change preview locator' }));
+    await waitFor(() => expect(signals[0]?.aborted).toBe(true));
     expect(screen.getByRole('alert')).toHaveTextContent('');
   });
 });

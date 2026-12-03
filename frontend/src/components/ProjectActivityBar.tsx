@@ -226,8 +226,14 @@ export function ProjectActivityBar({
     };
   }, []);
 
-  // Scope runtime status and cancel any in-flight request when target, project, mode, segment, or navigation changes.
+  // Scope runtime status and cancel any in-flight request when target, project, mode, segment, locator, or navigation changes.
   const segmentId = locatorFields?.segmentId ?? '';
+  const locatorKey = [
+    locatorFields?.locatorType ?? '',
+    locatorFields?.locatorValue ?? '',
+    locatorFields?.locatorVerified === true ? '1' : '0',
+    locatorFields?.locatorEvidence ?? '',
+  ].join('\0');
   useEffect(() => {
     abortRef.current?.abort();
     abortRef.current = null;
@@ -243,6 +249,7 @@ export function ProjectActivityBar({
     scope,
     mode,
     segmentId,
+    locatorKey,
     location.key,
     location.pathname,
     location.search,

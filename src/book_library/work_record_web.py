@@ -293,7 +293,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             selection_id=target_id if scope == 'selection' else None,
             passage_id=target_id if scope == 'passage' else None,
             unit_id=target_id if scope == 'unit' else None,
-            segment_id=segment_id if scope == 'passage' else None,
+            segment_id=segment_id,
             locator=locator,
             evidence=evidence,
             note=note,

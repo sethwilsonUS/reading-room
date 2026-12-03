@@ -1593,3 +1593,81 @@ def test_corrupt_projects_store_never_breaks_citation_bibliography_metadata_or_r
             json={'fields': {'scope': 'unit', 'target_id': env['paged_unit_1']}},
         )
         assert r_mark.status_code == 400
+
+
+def test_boundary_validation_rejects_non_passage_segment_surrogate_locators_and_falsy_non_strings(tmp_path):
+    """Fail-closed boundaries: reject --segment on unit/selection, surrogates in locators, non-string fields, and ordinal locators."""
+    env = _seed_library(tmp_path)
+    lib = env['lib']
+    course = lib.create_course(term='Spring 2027', title='Boundary Checks')
+    proj = lib.create_project(title='Strict Validation', course_id=course['id'])
+
+    unit_blocks = lib.read_unit(env['paged_unit_1'])['blocks']
+    sel = lib.create_selection(
+        env['paged_unit_1'],
+        [{'block_id': unit_blocks[1]['id'], 'start': 0, 'end': 12}],
+    )
+    count_before = lib.project_work_record(proj['id'])['verification']['entry_count']
+
+    # 1. --segment is rejected on non-passage scopes across service and HTTP.
+    with pytest.raises(ValueError, match='--segment applies only to passage'):
+        lib.record_quotation_verification(proj['id'], unit_id=env['paged_unit_1'], segment_id='seg_1')
+    with pytest.raises(ValueError, match='--segment applies only to passage'):
+        lib.record_quotation_verification(proj['id'], selection_id=sel['id'], segment_id='seg_1')
+
+    app = create_app(lib, enable_intake_worker=False)
+    with TestClient(app, base_url='http://localhost') as client:
+        headers = _csrf_headers(client)
+        r_seg = client.post(
+            f"/api/projects/{proj['id']}/work-record/verify-quotation",
+            headers=headers,
+            json={'fields': {'scope': 'unit', 'target_id': env['paged_unit_1'], 'segment_id': 'seg_1'}},
+        )
+        assert r_seg.status_code == 400
+        assert '--segment applies only to passage' in r_seg.json()['error']
+
+    # 2. Unpaired UTF-16 surrogates in supplied locator value/evidence fail closed upfront.
+    with pytest.raises(ValueError, match='unpaired Unicode surrogate'):
+        lib.record_quotation_verification(
+            proj['id'],
+            unit_id=env['paged_unit_1'],
+            locator={'type': 'page', 'value': '\ud800', 'verified': True, 'evidence': 'Checked title page.'},
+        )
+    with pytest.raises(ValueError, match='unpaired Unicode surrogate'):
+        lib.record_quotation_verification(
+            proj['id'],
+            unit_id=env['paged_unit_1'],
+            locator={'type': 'page', 'value': '42', 'verified': True, 'evidence': 'Page 42\udfff note.'},
+        )
+
+    # 3. Falsy non-strings (0, [], False) are rejected instead of silently coerced to empty strings or None.
+    with pytest.raises(ValueError, match='must be text'):
+        lib.mark_read(proj['id'], unit_id=env['paged_unit_1'], note=0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match='must be text'):
+        lib.record_quotation_verification(proj['id'], unit_id=env['paged_unit_1'], evidence=[])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match='Invalid project identifier'):
+        work_records.prepare_usage_activity(lib, [], {'kind': 'inspected'})  # type: ignore[arg-type]
+    assert work_records.prepare_usage_activity(lib, '   ', {'kind': 'inspected'}) is None
+
+    # 4. Parenthesized block ordinals are never recorded as citation locators; blank/surrogate review evidence is omitted.
+    usage_payload = work_records.prepare_usage_activity(
+        lib,
+        proj['id'],
+        {'id': 'use_ord', 'kind': 'inspected', 'location': 'Chapter 1 (block 12)', 'evidence': 'Checked.'},
+    )
+    assert usage_payload is not None
+    assert 'locator' not in usage_payload['details']
+
+    review_payload = work_records.prepare_review_apply_activity(
+        lib,
+        proj['id'],
+        env['paged_work']['id'],
+        [
+            {'field': 'bibliography', 'review_field': 'bibliography.publisher', 'status': 'confirmed', 'evidence': '\ud800'},
+            {'field': 'bibliography', 'review_field': 'bibliography.year', 'status': 'confirmed', 'evidence': 'Title page.'},
+        ],
+    )
+    assert review_payload is not None
+    assert review_payload['details']['evidence'] == 'Title page.'
+
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before

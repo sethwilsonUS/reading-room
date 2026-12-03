@@ -415,6 +415,15 @@ export function WorkRecordSection({
               const contentHash = text(entry.content_hash);
               const isManual = text(entry.entry_type) === 'manual_ai_entry';
               const eventDate = text(details.event_date);
+              const verifiedFields = Array.isArray(details.verified_fields)
+                ? details.verified_fields.map((item) => text(item)).filter(Boolean)
+                : [];
+              const provisionalFields = Array.isArray(details.provisional_fields)
+                ? details.provisional_fields.map((item) => text(item)).filter(Boolean)
+                : [];
+              const updatedFields = Array.isArray(details.fields)
+                ? details.fields.map((item) => text(item)).filter(Boolean)
+                : [];
               return (
                 <li key={`${text(entry.entry_id, 'entry')}-${idx}`}>
                   <article className="project-card work-record-entry">
@@ -510,50 +519,28 @@ export function WorkRecordSection({
                                 <dd>{text(details.locator)}</dd>
                               </div>
                             )}
-                          {Array.isArray(details.verified_fields) &&
-                            details.verified_fields.length > 0 && (
-                              <div>
-                                <dt>Verified fields</dt>
-                                <dd>
-                                  {details.verified_fields
-                                    .map((item) => text(item))
-                                    .filter(Boolean)
-                                    .join(', ')}
-                                </dd>
-                              </div>
-                            )}
-                          {Array.isArray(details.provisional_fields) &&
-                            details.provisional_fields.length > 0 && (
-                              <div>
-                                <dt>Provisional fields</dt>
-                                <dd>
-                                  {details.provisional_fields
-                                    .map((item) => text(item))
-                                    .filter(Boolean)
-                                    .join(', ')}
-                                </dd>
-                              </div>
-                            )}
-                          {!(
-                            (Array.isArray(details.verified_fields) &&
-                              details.verified_fields.length > 0) ||
-                            (Array.isArray(details.provisional_fields) &&
-                              details.provisional_fields.length > 0)
-                          ) &&
-                            Array.isArray(details.fields) &&
-                            details.fields.length > 0 && (
+                          {verifiedFields.length > 0 && (
+                            <div>
+                              <dt>Verified fields</dt>
+                              <dd>{verifiedFields.join(', ')}</dd>
+                            </div>
+                          )}
+                          {provisionalFields.length > 0 && (
+                            <div>
+                              <dt>Provisional fields</dt>
+                              <dd>{provisionalFields.join(', ')}</dd>
+                            </div>
+                          )}
+                          {verifiedFields.length === 0 &&
+                            provisionalFields.length === 0 &&
+                            updatedFields.length > 0 && (
                               <div>
                                 <dt>
                                   {text(details.status) === 'confirmed'
                                     ? 'Verified fields'
                                     : 'Updated fields'}
                                 </dt>
-                                <dd>
-                                  {details.fields
-                                    .map((item) => text(item))
-                                    .filter(Boolean)
-                                    .join(', ')}
-                                </dd>
+                                <dd>{updatedFields.join(', ')}</dd>
                               </div>
                             )}
                           {text(details.evidence) && (
