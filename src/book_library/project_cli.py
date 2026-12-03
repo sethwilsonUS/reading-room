@@ -275,24 +275,13 @@ def _run_project(lib, args):
         elif args.standalone:
             updates['course_id'] = None
             updates['series_id'] = None
-        if not updates and args.work_record_mode is None:
-            raise ValueError('Provide at least one field to update (--title, --description, --course, --series, --standalone, --ai-policy, --ai-policy-file, --work-record, --no-work-record, or --work-record-default).')
-        if args.work_record_mode is not None:
-            current = lib.project(project_id)
-            if current.get('archived'):
-                raise ValueError('Restore this archived project before changing its Project work record setting.')
-            verification = lib.verify_work_record(project_id)
-            if not verification['valid']:
-                from .work_record import WorkRecordIntegrityError
-                first_msg = verification['issues'][0]['message'] if verification['issues'] else 'Hash-chain verification failed.'
-                raise WorkRecordIntegrityError(
-                    f'Cannot change recording state on a tampered Project work record: {first_msg}',
-                )
-        updated = lib.update_project(project_id, **updates) if updates else lib.project(project_id)
         if args.work_record_mode is not None:
             desired: bool | None = True if args.work_record_mode == 'on' else (False if args.work_record_mode == 'off' else None)
-            updated = lib.set_project_work_record(project_id, enabled=desired, producer='reading_room_cli')['project']
-        return updated
+            updates['work_record_enabled'] = desired
+            updates['producer'] = 'reading_room_cli'
+        if not updates:
+            raise ValueError('Provide at least one field to update (--title, --description, --course, --series, --standalone, --ai-policy, --ai-policy-file, --work-record, --no-work-record, or --work-record-default).')
+        return lib.update_project(project_id, **updates)
     if action == 'archive':
         return lib.archive_project(project_id)
     if action == 'unarchive':

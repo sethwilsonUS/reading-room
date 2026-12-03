@@ -13,9 +13,14 @@ from book_library.work_record import (
     GENESIS_HASH,
     HEAD_FILENAME,
     LOG_FILENAME,
+    PENDING_FILENAME,
     WorkRecordIntegrityError,
     WorkRecordStore,
     build_entry,
+    build_head,
+    build_pending,
+    canonical_json,
+    compute_content_hash,
 )
 
 
@@ -600,4 +605,370 @@ def test_export_html_heading_hierarchy_and_landmarks_across_all_states(tmp_path)
     lines[1] = json.dumps(tampered)
     log_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
     assert_accessible_outline(store.export_html('rec_outline'))
+
+
+def test_semantic_invariants_reject_agent_author_work_and_invalid_manual_ai_triad(tmp_path):
+    """Builder, store, and verifier reject agent+author_work and malformed manual_ai_entry combinations."""
+    store = WorkRecordStore(tmp_path / 'records')
+
+    # Agent actor cannot be recorded as author_work.
+    with pytest.raises(ValueError, match="cannot be recorded under category 'author_work'"):
+        build_entry(
+            record_id='rec_sem',
+            seq=1,
+            prev_hash=GENESIS_HASH,
+            actor=Actor.agent('Helper Bot'),
+            entry_type='agent_action',
+            category='author_work',
+            summary='Invalid agent author_work entry.',
+        )
+    with pytest.raises(ValueError, match="cannot be recorded under category 'author_work'"):
+        store.append(
+            'rec_sem',
+            actor=Actor.agent('Helper Bot'),
+            entry_type='agent_action',
+            category='author_work',
+            summary='Invalid agent author_work entry.',
+        )
+
+    # manual_ai_entry requires user actor + ai_assistance + user_attested.
+    with pytest.raises(ValueError, match='attributed to a user actor'):
+        build_entry(
+            record_id='rec_sem',
+            seq=1,
+            prev_hash=GENESIS_HASH,
+            actor=Actor.agent('Helper Bot'),
+            entry_type='manual_ai_entry',
+            category='ai_assistance',
+            attestation='user_attested',
+            summary='Forged agent manual entry.',
+        )
+    with pytest.raises(ValueError, match="attestation 'user_attested'"):
+        build_entry(
+            record_id='rec_sem',
+            seq=1,
+            prev_hash=GENESIS_HASH,
+            actor=Actor.user('J. Author'),
+            entry_type='manual_ai_entry',
+            category='ai_assistance',
+            attestation='system_recorded',
+            summary='Unattested manual entry.',
+        )
+    with pytest.raises(ValueError, match="category 'ai_assistance'"):
+        build_entry(
+            record_id='rec_sem',
+            seq=1,
+            prev_hash=GENESIS_HASH,
+            actor=Actor.user('J. Author'),
+            entry_type='manual_ai_entry',
+            category='author_work',
+            attestation='user_attested',
+            summary='Miscategorized manual entry.',
+        )
+
+    # Valid manual_ai_entry and generic agent entry still succeed.
+    e1 = store.append(
+        'rec_sem',
+        actor=Actor.user('J. Author'),
+        entry_type='manual_ai_entry',
+        category='ai_assistance',
+        attestation='user_attested',
+        summary='Used external tool for proofreading.',
+        timestamp='2026-12-01T10:00:00+00:00',
+    )
+    e2 = store.append(
+        'rec_sem',
+        actor=Actor.agent('Catalog Helper'),
+        entry_type='agent_search',
+        category='ai_assistance',
+        summary='Ran catalog lookup.',
+        timestamp='2026-12-01T11:00:00+00:00',
+    )
+    assert e1.seq == 1 and e2.seq == 2
+    assert store.verify('rec_sem').valid is True
+
+    # Hand-crafted forged log entries with recomputed hashes & checkpoints MUST still fail verify().
+    for label, forged_fields in [
+        (
+            'agent_author_work',
+            {
+                'actor': {'kind': 'agent', 'id': 'helper', 'name': 'Helper Bot'},
+                'category': 'author_work',
+                'entry_type': 'agent_action',
+                'attestation': 'system_recorded',
+            },
+        ),
+        (
+            'manual_agent_actor',
+            {
+                'actor': {'kind': 'agent', 'id': 'helper', 'name': 'Helper Bot'},
+                'category': 'ai_assistance',
+                'entry_type': 'manual_ai_entry',
+                'attestation': 'user_attested',
+            },
+        ),
+        (
+            'manual_system_recorded',
+            {
+                'actor': {'kind': 'user', 'id': 'author', 'name': 'Author'},
+                'category': 'ai_assistance',
+                'entry_type': 'manual_ai_entry',
+                'attestation': 'system_recorded',
+            },
+        ),
+        (
+            'manual_wrong_category',
+            {
+                'actor': {'kind': 'user', 'id': 'author', 'name': 'Author'},
+                'category': 'author_work',
+                'entry_type': 'manual_ai_entry',
+                'attestation': 'user_attested',
+            },
+        ),
+    ]:
+        forged_store = WorkRecordStore(tmp_path / f'forged_{label}')
+        rec_dir = tmp_path / f'forged_{label}' / 'rec_forged'
+        rec_dir.mkdir(parents=True)
+        body = {
+            'schema_version': 1,
+            'record_id': 'rec_forged',
+            'seq': 1,
+            'entry_id': 'wre_forged0001',
+            'timestamp': '2026-12-01T10:00:00+00:00',
+            'producer': 'work_record',
+            'summary': 'Forged semantic entry.',
+            'details': {},
+            'prev_hash': GENESIS_HASH,
+            **forged_fields,
+        }
+        content_hash = compute_content_hash(body)
+        full_entry = {**body, 'content_hash': content_hash}
+        (rec_dir / LOG_FILENAME).write_text(canonical_json(full_entry) + '\n', encoding='utf-8')
+        head = build_head(
+            record_id='rec_forged',
+            entry_count=1,
+            head_seq=1,
+            head_hash=content_hash,
+            updated_at='2026-12-01T10:00:00+00:00',
+        )
+        (rec_dir / HEAD_FILENAME).write_text(json.dumps(head) + '\n', encoding='utf-8')
+
+        res = forged_store.verify('rec_forged')
+        assert res.valid is False, f'{label} should fail verify'
+        assert any(i.code == 'invalid_entry' for i in res.issues)
+        inspected = forged_store.inspect('rec_forged')
+        assert inspected['summary']['author_work_count'] == 0
+
+
+@pytest.mark.parametrize('initial_count', [0, 2])
+def test_pending_append_crash_recovery_at_every_durable_step(tmp_path, initial_count):
+    """Interruptions before log write, after log write before head commit, and before unlink recover cleanly."""
+    # Step (a): Interrupted after writing pending.json, BEFORE appending to entries.jsonl.
+    store_a = WorkRecordStore(tmp_path / f'step_a_{initial_count}')
+    prev_hash = GENESIS_HASH
+    for idx in range(initial_count):
+        e = store_a.append(
+            'rec_crash',
+            actor=Actor.user(),
+            entry_type='author_note',
+            summary=f'Initial note {idx + 1}.',
+            timestamp=f'2026-12-01T10:0{idx}:00+00:00',
+        )
+        prev_hash = e.content_hash
+
+    rec_dir_a = tmp_path / f'step_a_{initial_count}' / 'rec_crash'
+    rec_dir_a.mkdir(parents=True, exist_ok=True)
+    staged_a = build_entry(
+        record_id='rec_crash',
+        seq=initial_count + 1,
+        prev_hash=prev_hash,
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Unwritten pending note.',
+        timestamp='2026-12-01T11:00:00+00:00',
+    )
+    pending_a = build_pending(
+        record_id='rec_crash',
+        expected_entry_count=initial_count,
+        expected_head_seq=initial_count,
+        expected_head_hash=prev_hash,
+        entry=staged_a,
+    )
+    (rec_dir_a / PENDING_FILENAME).write_text(json.dumps(pending_a) + '\n', encoding='utf-8')
+    if initial_count == 0:
+        # Also simulate an empty 0-byte log created by open('ab') before write failed.
+        (rec_dir_a / LOG_FILENAME).write_bytes(b'')
+
+    ver_a = store_a.verify('rec_crash')
+    assert ver_a.valid is True
+    assert ver_a.entry_count == initial_count
+    assert ver_a.head_hash == prev_hash
+
+    next_a = store_a.append(
+        'rec_crash',
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Recovered append after pre-log crash.',
+        timestamp='2026-12-01T11:05:00+00:00',
+    )
+    assert next_a.seq == initial_count + 1
+    assert not (rec_dir_a / PENDING_FILENAME).exists()
+    assert store_a.verify('rec_crash').valid is True
+    assert store_a.verify('rec_crash').entry_count == initial_count + 1
+
+    # Step (b): Interrupted AFTER appending exact entry bytes to entries.jsonl, BEFORE updating head.json.
+    store_b = WorkRecordStore(tmp_path / f'step_b_{initial_count}')
+    prev_hash_b = GENESIS_HASH
+    for idx in range(initial_count):
+        e = store_b.append(
+            'rec_crash',
+            actor=Actor.user(),
+            entry_type='author_note',
+            summary=f'Initial note {idx + 1}.',
+            timestamp=f'2026-12-01T10:0{idx}:00+00:00',
+        )
+        prev_hash_b = e.content_hash
+
+    rec_dir_b = tmp_path / f'step_b_{initial_count}' / 'rec_crash'
+    rec_dir_b.mkdir(parents=True, exist_ok=True)
+    staged_b = build_entry(
+        record_id='rec_crash',
+        seq=initial_count + 1,
+        prev_hash=prev_hash_b,
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Appended before head commit.',
+        timestamp='2026-12-01T11:00:00+00:00',
+    )
+    pending_b = build_pending(
+        record_id='rec_crash',
+        expected_entry_count=initial_count,
+        expected_head_seq=initial_count,
+        expected_head_hash=prev_hash_b,
+        entry=staged_b,
+    )
+    (rec_dir_b / PENDING_FILENAME).write_text(json.dumps(pending_b) + '\n', encoding='utf-8')
+    with (rec_dir_b / LOG_FILENAME).open('ab') as log_f:
+        log_f.write((canonical_json(staged_b.to_dict()) + '\n').encode('utf-8'))
+
+    ver_b = store_b.verify('rec_crash')
+    assert ver_b.valid is True
+    assert ver_b.status == 'valid'
+    assert ver_b.entry_count == initial_count + 1
+    assert ver_b.head_hash == staged_b.content_hash
+    assert len(store_b.entries('rec_crash')) == initial_count + 1
+    assert store_b.entries('rec_crash')[-1].entry_id == staged_b.entry_id
+
+    # Next append finalizes head.json, removes pending.json, and chains entry N+2 cleanly.
+    next_b = store_b.append(
+        'rec_crash',
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Follow-up after head recovery.',
+        timestamp='2026-12-01T11:10:00+00:00',
+    )
+    assert next_b.seq == initial_count + 2
+    assert next_b.prev_hash == staged_b.content_hash
+    assert not (rec_dir_b / PENDING_FILENAME).exists()
+    assert (rec_dir_b / HEAD_FILENAME).exists()
+    final_b = store_b.verify('rec_crash')
+    assert final_b.valid is True
+    assert final_b.entry_count == initial_count + 2
+
+    # Step (c): Interrupted AFTER updating head.json, BEFORE unlinking pending.json.
+    store_c = WorkRecordStore(tmp_path / f'step_c_{initial_count}')
+    prev_hash_c = GENESIS_HASH
+    for idx in range(initial_count):
+        e = store_c.append(
+            'rec_crash',
+            actor=Actor.user(),
+            entry_type='author_note',
+            summary=f'Initial note {idx + 1}.',
+            timestamp=f'2026-12-01T10:0{idx}:00+00:00',
+        )
+        prev_hash_c = e.content_hash
+    committed_c = store_c.append(
+        'rec_crash',
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Committed before unlink.',
+        timestamp='2026-12-01T11:00:00+00:00',
+    )
+    rec_dir_c = tmp_path / f'step_c_{initial_count}' / 'rec_crash'
+    pending_c = build_pending(
+        record_id='rec_crash',
+        expected_entry_count=initial_count,
+        expected_head_seq=initial_count,
+        expected_head_hash=prev_hash_c,
+        entry=committed_c,
+    )
+    (rec_dir_c / PENDING_FILENAME).write_text(json.dumps(pending_c) + '\n', encoding='utf-8')
+
+    ver_c = store_c.verify('rec_crash')
+    assert ver_c.valid is True
+    assert ver_c.entry_count == initial_count + 1
+    recovered_c = store_c.recover('rec_crash')
+    assert recovered_c.valid is True
+    assert not (rec_dir_c / PENDING_FILENAME).exists()
+
+
+def test_pending_append_tamper_cases_fail_closed(tmp_path):
+    """Arbitrary extra tail lines or mismatched/corrupt pending.json must always fail closed."""
+    store = WorkRecordStore(tmp_path / 'records')
+    _, _, e3 = _seed_three_entries(store)
+    rec_dir = tmp_path / 'records' / 'rec_chain'
+    log_path = rec_dir / LOG_FILENAME
+    pending_path = rec_dir / PENDING_FILENAME
+
+    staged = build_entry(
+        record_id='rec_chain',
+        seq=4,
+        prev_hash=e3.content_hash,
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Expected pending entry.',
+        timestamp='2026-12-01T13:00:00+00:00',
+    )
+    pending = build_pending(
+        record_id='rec_chain',
+        expected_entry_count=3,
+        expected_head_seq=3,
+        expected_head_hash=e3.content_hash,
+        entry=staged,
+    )
+
+    # 1. Corrupt/null pending.json fails closed and blocks append.
+    for bad_raw in ['null', '{bad json', json.dumps({**pending, 'pending_hash': '0' * 64})]:
+        pending_path.write_text(bad_raw, encoding='utf-8')
+        res = store.verify('rec_chain')
+        assert res.valid is False
+        assert any(i.code == 'invalid_pending' for i in res.issues)
+        with pytest.raises(WorkRecordIntegrityError):
+            store.append('rec_chain', actor=Actor.user(), entry_type='author_note', summary='Blocked.')
+
+    # 2. Different tail entry appended to log while pending.json names another entry fails closed.
+    original_log = log_path.read_bytes()
+    pending_path.write_text(json.dumps(pending) + '\n', encoding='utf-8')
+    other_tail = build_entry(
+        record_id='rec_chain',
+        seq=4,
+        prev_hash=e3.content_hash,
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Different forged tail entry.',
+        timestamp='2026-12-01T13:01:00+00:00',
+    )
+    log_path.write_bytes(original_log + (canonical_json(other_tail.to_dict()) + '\n').encode('utf-8'))
+    res_mismatch = store.verify('rec_chain')
+    assert res_mismatch.valid is False
+    assert any(i.code == 'invalid_pending' for i in res_mismatch.issues)
+    with pytest.raises(WorkRecordIntegrityError):
+        store.append('rec_chain', actor=Actor.user(), entry_type='author_note', summary='Blocked.')
+
+    # 3. Same tail entry WITHOUT pending.json fails closed (entry_count_mismatch).
+    pending_path.unlink()
+    log_path.write_bytes(original_log + (canonical_json(staged.to_dict()) + '\n').encode('utf-8'))
+    res_no_pending = store.verify('rec_chain')
+    assert res_no_pending.valid is False
+    assert any(i.code == 'entry_count_mismatch' for i in res_no_pending.issues)
 

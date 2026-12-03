@@ -61,6 +61,69 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             headers={'Content-Disposition': f'attachment; filename="{exported["filename"]}"'},
         )
 
+    async def render_after_saved(
+        request: Request,
+        project_id: str,
+        *,
+        message: str,
+        fallback_project: dict[str, Any] | None = None,
+        fallback_work_record: dict[str, Any] | None = None,
+        saved_entry: dict[str, Any] | None = None,
+    ):
+        """Return HTTP 200 confirmation after a durable write even if post-save refresh fails."""
+        cleaned_id = identifier(project_id)
+        refresh_errors: list[str] = []
+
+        if fallback_project is not None:
+            project_item = fallback_project
+        else:
+            try:
+                project_item = await call('project', cleaned_id)
+            except Exception:
+                project_item = {'id': cleaned_id, 'title': cleaned_id, 'work_record_enabled': True, 'archived': False}
+                refresh_errors.append('project details')
+
+        if fallback_work_record is not None:
+            work_record = fallback_work_record
+        else:
+            try:
+                work_record = await call('project_work_record', cleaned_id)
+            except Exception:
+                work_record = {
+                    'project_id': cleaned_id,
+                    'enabled': True,
+                    'verification': {'valid': True, 'status': 'unavailable', 'issues': []},
+                    'entries': [saved_entry] if saved_entry is not None else [],
+                }
+                refresh_errors.append('work record entries')
+
+        try:
+            usage_entries = await call('usage', limit=100, project_id=cleaned_id)
+        except Exception:
+            usage_entries = []
+            refresh_errors.append('research history')
+
+        refresh_warning = ''
+        if refresh_errors:
+            refresh_warning = (
+                'Your change was saved, but the page could not refresh '
+                + ', '.join(refresh_errors)
+                + '. Reload the page before submitting again.'
+            )
+
+        return page(
+            request,
+            'project.html',
+            status_code=200,
+            title=str(project_item.get('title') or cleaned_id),
+            nav='projects',
+            project=project_item,
+            usage_entries=usage_entries,
+            work_record=work_record,
+            message=message,
+            error=refresh_warning,
+        )
+
     @app.post('/projects/{project_id}/work-record/toggle')
     async def toggle_work_record(request: Request, project_id: str):
         data = await form(request)
@@ -88,7 +151,13 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             message = f"Enabled Project work record for “{project_item['title']}”."
         else:
             message = f"Paused Project work record for “{project_item['title']}”. Existing entries remain intact."
-        return await render_project_view(request, project_item['id'], message=message)
+        return await render_after_saved(
+            request,
+            project_item['id'],
+            message=message,
+            fallback_project=project_item,
+            fallback_work_record=result.get('work_record'),
+        )
 
     @app.post('/projects/{project_id}/work-record/manual-ai')
     async def add_manual_ai_entry(request: Request, project_id: str):
@@ -105,10 +174,11 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             producer='reading_room_ui',
         )
         recorded_tool = entry.get('details', {}).get('tool', tool)
-        return await render_project_view(
+        return await render_after_saved(
             request,
             identifier(project_id),
             message=f'Added Manual AI entry (attested by author) for {recorded_tool}.',
+            saved_entry=entry,
         )
 
     @app.post('/projects/{project_id}/work-record/verify')

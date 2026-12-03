@@ -76,6 +76,17 @@ EXPECTED_HEAD_KEYS: frozenset[str] = frozenset({
     'checkpoint_hash',
 })
 
+EXPECTED_PENDING_KEYS: frozenset[str] = frozenset({
+    'schema_version',
+    'record_id',
+    'expected_entry_count',
+    'expected_head_seq',
+    'expected_head_hash',
+    'entry',
+    'entry_hash',
+    'pending_hash',
+})
+
 MAX_ID = 160
 MAX_ACTOR_NAME = 160
 MAX_PRODUCER = 120
@@ -138,6 +149,25 @@ def validate_attestation(value: Any) -> Literal['system_recorded', 'user_atteste
     if not isinstance(value, str) or value not in ATTESTATIONS:
         raise ValueError(f"Attestation must be one of: {', '.join(ATTESTATIONS)}.")
     return value  # type: ignore[return-value]
+
+
+def validate_entry_semantics(
+    *,
+    actor: Actor,
+    category: str,
+    entry_type: str,
+    attestation: str,
+) -> None:
+    """Enforce domain attribution invariants across both builders and parsers."""
+    if actor.kind == 'agent' and category == 'author_work':
+        raise ValueError("Agent-attributed entries cannot be recorded under category 'author_work'.")
+    if entry_type == 'manual_ai_entry':
+        if actor.kind != 'user':
+            raise ValueError('A Manual AI entry must be attributed to a user actor, not an agent.')
+        if category != 'ai_assistance':
+            raise ValueError("A Manual AI entry must belong to category 'ai_assistance'.")
+        if attestation != 'user_attested':
+            raise ValueError("A Manual AI entry must carry attestation 'user_attested'.")
 
 
 def validate_hex64(value: Any, label: str) -> str:
@@ -304,6 +334,14 @@ class WorkRecordEntry:
     details: dict[str, Any]
     prev_hash: str
     content_hash: str
+
+    def __post_init__(self) -> None:
+        validate_entry_semantics(
+            actor=self.actor,
+            category=self.category,
+            entry_type=self.entry_type,
+            attestation=self.attestation,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {

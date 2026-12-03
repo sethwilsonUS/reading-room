@@ -1391,10 +1391,9 @@ class Library:
         from .projects import get_project
         return get_project(self, project_id)
 
-    def create_project(self, *, title, course_id=None, series_id=None, description='', ai_policy='', work_record_enabled=None):
-        from .projects import create_project
-        from .work_records import initialize_project_work_record
-        created = create_project(
+    def create_project(self, *, title, course_id=None, series_id=None, description='', ai_policy='', work_record_enabled=None, producer='reading_room'):
+        from .work_records import create_project_with_work_record
+        return create_project_with_work_record(
             self,
             title=title,
             course_id=course_id,
@@ -1402,9 +1401,8 @@ class Library:
             description=description,
             ai_policy=ai_policy,
             work_record_enabled=work_record_enabled,
+            producer=producer,
         )
-        initialize_project_work_record(self, created)
-        return created
 
     def update_project(self, project_id, **kwargs):
         from .projects import update_project

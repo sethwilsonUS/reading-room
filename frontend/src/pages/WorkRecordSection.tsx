@@ -137,9 +137,11 @@ export function WorkRecordSection({
           <span className={`status-badge${!valid ? ' status-badge-error' : ''}`}>
             {!valid
               ? 'Integrity warning — tampering detected'
-              : verificationStatus === 'empty'
-                ? 'Empty (intact)'
-                : 'Verified intact'}
+              : verificationStatus === 'unavailable'
+                ? 'Refresh needed'
+                : verificationStatus === 'empty'
+                  ? 'Empty (intact)'
+                  : 'Verified intact'}
           </span>
         </div>
       </div>

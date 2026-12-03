@@ -1,6 +1,7 @@
 """CLI commands for Project work records (`library work-record`)."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -26,7 +27,11 @@ def _read_text_file(path: Path, *, label: str) -> str:
 def _write_export_file(path: Path, content: str) -> int:
     resolved = path.expanduser()
     if resolved.is_symlink() or resolved.is_dir():
-        raise ValueError('Export --output must point to an ordinary file path, not a directory or link.')
+        raise ValueError('Export --output must point to a new ordinary file path, not a directory or link.')
+    if resolved.exists():
+        raise ValueError(
+            f'Export destination already exists ({resolved}). Choose a new file path instead of overwriting an existing file.'
+        )
     resolved.parent.mkdir(parents=True, exist_ok=True)
     raw = content.encode('utf-8')
     fd, temp_name = tempfile.mkstemp(prefix='.' + resolved.name + '.', dir=resolved.parent)
@@ -35,7 +40,26 @@ def _write_export_file(path: Path, content: str) -> int:
             stream.write(raw)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp_name, resolved)
+        try:
+            os.link(temp_name, resolved)
+        except FileExistsError:
+            raise ValueError(
+                f'Export destination already exists ({resolved}). Choose a new file path instead of overwriting an existing file.'
+            ) from None
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
+                raise
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+            try:
+                dest_fd = os.open(resolved, flags, 0o600)
+            except FileExistsError:
+                raise ValueError(
+                    f'Export destination already exists ({resolved}). Choose a new file path instead of overwriting an existing file.'
+                ) from None
+            with os.fdopen(dest_fd, 'wb') as dest_stream:
+                dest_stream.write(raw)
+                dest_stream.flush()
+                os.fsync(dest_stream.fileno())
     finally:
         if os.path.exists(temp_name):
             os.unlink(temp_name)

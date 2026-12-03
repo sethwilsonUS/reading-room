@@ -10,6 +10,7 @@ from .models import (
     Actor,
     EXPECTED_ENTRY_KEYS,
     EXPECTED_HEAD_KEYS,
+    EXPECTED_PENDING_KEYS,
     GENESIS_HASH,
     MAX_SUMMARY,
     SCHEMA_VERSION,
@@ -21,6 +22,7 @@ from .models import (
     validate_attestation,
     validate_category,
     validate_details,
+    validate_entry_semantics,
     validate_entry_type,
     validate_hex64,
     validate_identifier,
@@ -43,6 +45,11 @@ def compute_content_hash(payload_without_hash: dict[str, Any]) -> str:
 def compute_checkpoint_hash(head_without_hash: dict[str, Any]) -> str:
     """Compute the deterministic SHA-256 digest of a head checkpoint record."""
     return hashlib.sha256(canonical_json(head_without_hash).encode('utf-8')).hexdigest()
+
+
+def compute_pending_hash(pending_without_hash: dict[str, Any]) -> str:
+    """Compute the deterministic SHA-256 digest of a staged pending-append record."""
+    return hashlib.sha256(canonical_json(pending_without_hash).encode('utf-8')).hexdigest()
 
 
 def build_entry(
@@ -75,6 +82,12 @@ def build_entry(
         else ('ai_assistance' if resolved_actor.kind == 'agent' or cleaned_type == 'manual_ai_entry' else 'author_work')
     )
     cleaned_attestation = validate_attestation(attestation)
+    validate_entry_semantics(
+        actor=resolved_actor,
+        category=resolved_category,
+        entry_type=cleaned_type,
+        attestation=cleaned_attestation,
+    )
     cleaned_producer = validate_producer(producer)
     cleaned_summary = validate_line(summary, 'Entry summary', maximum=MAX_SUMMARY, required=True)
     cleaned_details = validate_details(details)
@@ -142,6 +155,76 @@ def build_head(
     return {**body, 'checkpoint_hash': compute_checkpoint_hash(body)}
 
 
+def build_pending(
+    *,
+    record_id: str,
+    expected_entry_count: int,
+    expected_head_seq: int,
+    expected_head_hash: str,
+    entry: WorkRecordEntry,
+) -> dict[str, Any]:
+    """Build a cryptographically bound pending-append intent record for crash recovery."""
+    cleaned_record_id = validate_identifier(record_id, 'record')
+    if not is_strict_int(expected_entry_count) or expected_entry_count < 0:
+        raise ValueError('Pending expected_entry_count must be a non-negative integer.')
+    if not is_strict_int(expected_head_seq) or expected_head_seq != expected_entry_count:
+        raise ValueError('Pending expected_head_seq must equal expected_entry_count.')
+    cleaned_prev = validate_hex64(expected_head_hash, 'Expected head hash')
+    if entry.record_id != cleaned_record_id:
+        raise ValueError('Pending entry record_id must match record_id.')
+    if entry.seq != expected_entry_count + 1 or entry.prev_hash != cleaned_prev:
+        raise ValueError('Pending entry must chain directly from the expected head.')
+    body = {
+        'schema_version': SCHEMA_VERSION,
+        'record_id': cleaned_record_id,
+        'expected_entry_count': expected_entry_count,
+        'expected_head_seq': expected_head_seq,
+        'expected_head_hash': cleaned_prev,
+        'entry': entry.to_dict(),
+        'entry_hash': entry.content_hash,
+    }
+    return {**body, 'pending_hash': compute_pending_hash(body)}
+
+
+def parse_pending(record_id: str, raw_pending_bytes: bytes) -> tuple[dict[str, Any], WorkRecordEntry]:
+    """Strictly validate a pending-append record; raises ValueError on any corruption."""
+    cleaned_record_id = validate_identifier(record_id, 'record')
+    try:
+        obj = parse_strict_json(raw_pending_bytes.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f'Pending append record is not valid JSON ({exc}).') from None
+    if not isinstance(obj, dict) or set(obj.keys()) != EXPECTED_PENDING_KEYS:
+        raise ValueError('Pending append record has missing or unexpected fields.')
+    if not is_strict_int(obj['schema_version']) or obj['schema_version'] != SCHEMA_VERSION:
+        raise ValueError('Pending append record has an unsupported schema version.')
+    if obj['record_id'] != cleaned_record_id:
+        raise ValueError('Pending append record belongs to a different record.')
+    expected_count = obj['expected_entry_count']
+    expected_seq = obj['expected_head_seq']
+    if not is_strict_int(expected_count) or expected_count < 0:
+        raise ValueError('Pending append record has an invalid expected_entry_count.')
+    if not is_strict_int(expected_seq) or expected_seq != expected_count:
+        raise ValueError('Pending append record has an invalid expected_head_seq.')
+    expected_head_hash = validate_hex64(obj['expected_head_hash'], 'Expected head hash')
+    entry_hash = validate_hex64(obj['entry_hash'], 'Pending entry hash')
+    pending_hash = validate_hex64(obj['pending_hash'], 'Pending hash')
+    raw_entry = obj['entry']
+    if not isinstance(raw_entry, dict):
+        raise ValueError('Pending append entry must be a JSON object.')
+    entry = WorkRecordEntry.from_dict(raw_entry)
+    if entry.record_id != cleaned_record_id:
+        raise ValueError('Pending append entry belongs to a different record.')
+    if entry.seq != expected_count + 1 or entry.prev_hash != expected_head_hash:
+        raise ValueError('Pending append entry does not chain from expected head.')
+    payload_without_hash = {k: v for k, v in raw_entry.items() if k != 'content_hash'}
+    if compute_content_hash(payload_without_hash) != entry.content_hash or entry.content_hash != entry_hash:
+        raise ValueError('Pending append entry hash mismatch.')
+    pending_body = {k: v for k, v in obj.items() if k != 'pending_hash'}
+    if compute_pending_hash(pending_body) != pending_hash:
+        raise ValueError('Pending append digest mismatch.')
+    return obj, entry
+
+
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -166,8 +249,10 @@ def verify_chain(
     raw_head_bytes: bytes | None,
     has_log_file: bool,
     has_head_file: bool,
+    raw_pending_bytes: bytes | None = None,
+    has_pending_file: bool = False,
 ) -> tuple[VerificationResult, list[WorkRecordEntry]]:
-    """Verify every line of the append-only log and its companion head checkpoint.
+    """Verify every line of the append-only log, its head checkpoint, and any pending append.
 
     Returns ``(verification_result, parsed_entries)`` where ``parsed_entries``
     contains every entry that could be parsed structurally (even if later or
@@ -175,6 +260,151 @@ def verify_chain(
     explicitly without crashing.
     """
     cleaned_record_id = validate_identifier(record_id, 'record')
+
+    if has_pending_file:
+        assert raw_pending_bytes is not None
+        try:
+            pending_obj, pending_entry = parse_pending(cleaned_record_id, raw_pending_bytes)
+        except ValueError as exc:
+            base_res, base_entries = _verify_log_and_head(
+                cleaned_record_id,
+                raw_log_bytes=raw_log_bytes,
+                raw_head_bytes=raw_head_bytes,
+                has_log_file=has_log_file,
+                has_head_file=has_head_file,
+            )
+            issues = (
+                *base_res.issues,
+                VerificationIssue(code='invalid_pending', message=str(exc)),
+            )
+            return (
+                VerificationResult(
+                    record_id=cleaned_record_id,
+                    valid=False,
+                    status='tampered',
+                    entry_count=base_res.entry_count,
+                    head_seq=base_res.head_seq,
+                    head_hash=base_res.head_hash,
+                    issues=issues,
+                ),
+                base_entries,
+            )
+
+        expected_count = pending_obj['expected_entry_count']
+        expected_head_hash = pending_obj['expected_head_hash']
+        pending_line = canonical_json(pending_obj['entry'])
+        pending_line_bytes = (pending_line + '\n').encode('utf-8')
+
+        # Case A: Interruption after writing head.json (before removing pending.json),
+        # or interruption before appending to entries.jsonl (including a 0-byte file
+        # created by opening entries.jsonl before any bytes were written).
+        if (
+            expected_count == 0
+            and expected_head_hash == GENESIS_HASH
+            and not has_head_file
+            and has_log_file
+            and raw_log_bytes == b''
+        ):
+            return (
+                VerificationResult(
+                    record_id=cleaned_record_id,
+                    valid=True,
+                    status='empty',
+                    entry_count=0,
+                    head_seq=0,
+                    head_hash=GENESIS_HASH,
+                    issues=(),
+                ),
+                [],
+            )
+
+        base_res, base_entries = _verify_log_and_head(
+            cleaned_record_id,
+            raw_log_bytes=raw_log_bytes,
+            raw_head_bytes=raw_head_bytes,
+            has_log_file=has_log_file,
+            has_head_file=has_head_file,
+        )
+        if base_res.valid:
+            if base_res.entry_count == expected_count and base_res.head_hash == expected_head_hash:
+                return base_res, base_entries
+            if (
+                base_res.entry_count == expected_count + 1
+                and base_res.head_hash == pending_entry.content_hash
+                and raw_log_bytes is not None
+                and raw_log_bytes.endswith(pending_line_bytes)
+            ):
+                return base_res, base_entries
+
+        # Case B: Interruption after appending the exact staged pending entry to entries.jsonl,
+        # before head.json was updated. Recover ONLY on exact byte & prior-chain match.
+        if has_log_file and raw_log_bytes is not None and raw_log_bytes.endswith(pending_line_bytes):
+            prefix_bytes = raw_log_bytes[: len(raw_log_bytes) - len(pending_line_bytes)]
+            prefix_has_log = bool(prefix_bytes) if expected_count > 0 else (len(prefix_bytes) > 0)
+            prefix_res, prefix_entries = _verify_log_and_head(
+                cleaned_record_id,
+                raw_log_bytes=prefix_bytes if prefix_has_log else None,
+                raw_head_bytes=raw_head_bytes,
+                has_log_file=prefix_has_log,
+                has_head_file=has_head_file,
+            )
+            if (
+                prefix_res.valid
+                and prefix_res.entry_count == expected_count
+                and prefix_res.head_hash == expected_head_hash
+            ):
+                combined = [*prefix_entries, pending_entry]
+                return (
+                    VerificationResult(
+                        record_id=cleaned_record_id,
+                        valid=True,
+                        status='valid',
+                        entry_count=expected_count + 1,
+                        head_seq=pending_entry.seq,
+                        head_hash=pending_entry.content_hash,
+                        issues=(),
+                    ),
+                    combined,
+                )
+
+        # Pending file does not match any valid interruption point: fail closed.
+        issues = (
+            *base_res.issues,
+            VerificationIssue(
+                code='invalid_pending',
+                message='Pending append record does not match the current log and checkpoint state.',
+            ),
+        )
+        return (
+            VerificationResult(
+                record_id=cleaned_record_id,
+                valid=False,
+                status='tampered',
+                entry_count=base_res.entry_count,
+                head_seq=base_res.head_seq,
+                head_hash=base_res.head_hash,
+                issues=issues,
+            ),
+            base_entries,
+        )
+
+    return _verify_log_and_head(
+        cleaned_record_id,
+        raw_log_bytes=raw_log_bytes,
+        raw_head_bytes=raw_head_bytes,
+        has_log_file=has_log_file,
+        has_head_file=has_head_file,
+    )
+
+
+def _verify_log_and_head(
+    cleaned_record_id: str,
+    *,
+    raw_log_bytes: bytes | None,
+    raw_head_bytes: bytes | None,
+    has_log_file: bool,
+    has_head_file: bool,
+) -> tuple[VerificationResult, list[WorkRecordEntry]]:
     issues: list[VerificationIssue] = []
     parsed_entries: list[WorkRecordEntry] = []
 

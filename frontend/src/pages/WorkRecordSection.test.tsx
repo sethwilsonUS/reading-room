@@ -457,4 +457,40 @@ describe('Project work record UI controls', () => {
     );
     consoleError.mockRestore();
   });
+
+  it('announces saved confirmation and refresh warning separately on HTTP 200 partial refresh', async () => {
+    const initial = makeProjectPage();
+    renderWithMockFetch(<ProjectDetailPage />, initial, '/projects/project_01', () =>
+      Response.json(
+        makeProjectPage({
+          message: 'Added Manual AI entry (attested by author) for Web Assistant.',
+          error:
+            'Your change was saved, but the page could not refresh research history. Reload the page before submitting again.',
+          work_record: {
+            verification: { valid: true, status: 'unavailable', issues: [] },
+          },
+        }),
+      ),
+    );
+
+    fireEvent.change(screen.getByLabelText('Date of AI use'), { target: { value: '2026-12-01' } });
+    fireEvent.change(screen.getByLabelText('AI tool or platform'), {
+      target: { value: 'Web Assistant' },
+    });
+    fireEvent.change(screen.getByLabelText('Description of AI assistance'), {
+      target: { value: 'Checked citation formatting.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Add Manual AI entry' }));
+
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Added Manual AI entry (attested by author) for Web Assistant.',
+      ),
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent('could not refresh research history');
+    expect(screen.getByText('Refresh needed')).toBeInTheDocument();
+    // Form cleared so the user is not prompted to submit a duplicate attestation.
+    expect(screen.getByLabelText('AI tool or platform')).toHaveValue('');
+    expect(screen.getByLabelText('Description of AI assistance')).toHaveValue('');
+  });
 });

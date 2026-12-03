@@ -13,7 +13,7 @@ from pathlib import Path
 import tempfile
 from typing import Any, Iterator
 
-from .chain import build_entry, build_head, canonical_json, verify_chain
+from .chain import build_entry, build_head, build_pending, canonical_json, verify_chain
 from .export import render_html, render_markdown, safe_export_filename, summarize_entries
 from .models import (
     Actor,
@@ -33,6 +33,7 @@ from .models import (
 
 LOG_FILENAME = 'entries.jsonl'
 HEAD_FILENAME = 'head.json'
+PENDING_FILENAME = 'pending.json'
 LOCK_FILENAME = '.lock'
 
 
@@ -113,19 +114,87 @@ class WorkRecordStore:
     def _read_and_verify_unlocked(self, record_id: str, record_dir: Path) -> tuple[VerificationResult, list[WorkRecordEntry]]:
         log_path = record_dir / LOG_FILENAME
         head_path = record_dir / HEAD_FILENAME
+        pending_path = record_dir / PENDING_FILENAME
         _assert_ordinary_file(log_path, 'Work-record log file')
         _assert_ordinary_file(head_path, 'Work-record head checkpoint')
+        _assert_ordinary_file(pending_path, 'Work-record pending append record')
         has_log = log_path.exists()
         has_head = head_path.exists()
+        has_pending = pending_path.exists()
         raw_log = log_path.read_bytes() if has_log else None
         raw_head = head_path.read_bytes() if has_head else None
+        raw_pending = pending_path.read_bytes() if has_pending else None
         return verify_chain(
             record_id,
             raw_log_bytes=raw_log,
             raw_head_bytes=raw_head,
             has_log_file=has_log,
             has_head_file=has_head,
+            raw_pending_bytes=raw_pending,
+            has_pending_file=has_pending,
         )
+
+    def _recover_pending_unlocked(
+        self,
+        record_id: str,
+        record_dir: Path,
+    ) -> tuple[VerificationResult, list[WorkRecordEntry]]:
+        """Complete or discard a staged pending append under the exclusive write lock."""
+        verification, parsed = self._read_and_verify_unlocked(record_id, record_dir)
+        if not verification.valid:
+            first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
+            raise WorkRecordIntegrityError(
+                f'Cannot append to tampered work record {record_id!r}: {first_msg}',
+                verification=verification,
+            )
+        pending_path = record_dir / PENDING_FILENAME
+        if pending_path.exists():
+            log_path = record_dir / LOG_FILENAME
+            head_path = record_dir / HEAD_FILENAME
+            _assert_ordinary_file(log_path, 'Work-record log file')
+            _assert_ordinary_file(head_path, 'Work-record head checkpoint')
+            if verification.entry_count > 0:
+                needs_head = True
+                if head_path.exists():
+                    try:
+                        current_head = json.loads(head_path.read_text(encoding='utf-8'))
+                        needs_head = not (
+                            isinstance(current_head, dict)
+                            and current_head.get('entry_count') == verification.entry_count
+                            and current_head.get('head_hash') == verification.head_hash
+                        )
+                    except (OSError, ValueError):
+                        needs_head = True
+                if needs_head:
+                    head_payload = build_head(
+                        record_id=record_id,
+                        entry_count=verification.entry_count,
+                        head_seq=verification.head_seq,
+                        head_hash=verification.head_hash,
+                        updated_at=parsed[-1].timestamp,
+                    )
+                    _atomic_write_json(head_path, head_payload)
+            elif log_path.exists() and log_path.stat().st_size == 0 and not head_path.exists():
+                log_path.unlink()
+            pending_path.unlink()
+            verification, parsed = self._read_and_verify_unlocked(record_id, record_dir)
+            if not verification.valid:
+                first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
+                raise WorkRecordIntegrityError(
+                    f'Work record recovery failed for {record_id!r}: {first_msg}',
+                    verification=verification,
+                )
+        return verification, parsed
+
+    def recover(self, record_id: str) -> VerificationResult:
+        """Complete or discard any staged ``pending.json`` record under the write lock."""
+        cleaned = validate_identifier(record_id, 'record')
+        record_dir = self._record_dir(cleaned)
+        if not record_dir.exists() or not (record_dir / PENDING_FILENAME).exists():
+            return self.verify(cleaned)
+        with self._write_lock(record_dir):
+            verification, _ = self._recover_pending_unlocked(cleaned, record_dir)
+            return verification
 
     def list_record_ids(self) -> list[str]:
         """List record identifiers currently stored on disk (read-only)."""
@@ -136,7 +205,11 @@ class WorkRecordStore:
         for child in sorted(self.base_dir.iterdir(), key=lambda p: p.name):
             if child.name.startswith('.') or child.is_symlink() or not child.is_dir():
                 continue
-            if (child / LOG_FILENAME).exists() or (child / HEAD_FILENAME).exists():
+            if (
+                (child / LOG_FILENAME).exists()
+                or (child / HEAD_FILENAME).exists()
+                or (child / PENDING_FILENAME).exists()
+            ):
                 ids.append(child.name)
         return ids
 
@@ -207,22 +280,18 @@ class WorkRecordStore:
         producer: str = 'work_record',
         attestation: str = 'system_recorded',
         timestamp: str | None = None,
+        entry_id: str | None = None,
     ) -> WorkRecordEntry:
         """Append one hash-chained entry to ``record_id`` under an exclusive record lock.
 
-        Verifies existing chain integrity before appending so new writes never
-        silently build on top of tampered or corrupted history.
+        Uses a staged ``pending.json`` commit record so interruptions before or
+        after writing the log or head checkpoint are cleanly recoverable without
+        ever weakening tamper detection for arbitrary extra tail entries.
         """
         cleaned = validate_identifier(record_id, 'record')
         record_dir = self._record_dir(cleaned)
         with self._write_lock(record_dir):
-            verification, _ = self._read_and_verify_unlocked(cleaned, record_dir)
-            if not verification.valid:
-                first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
-                raise WorkRecordIntegrityError(
-                    f'Cannot append to tampered work record {cleaned!r}: {first_msg}',
-                    verification=verification,
-                )
+            verification, _ = self._recover_pending_unlocked(cleaned, record_dir)
             next_seq = verification.entry_count + 1
             entry = build_entry(
                 record_id=cleaned,
@@ -236,13 +305,23 @@ class WorkRecordStore:
                 producer=producer,
                 attestation=attestation,
                 timestamp=timestamp,
+                entry_id=entry_id,
             )
             log_path = record_dir / LOG_FILENAME
             head_path = record_dir / HEAD_FILENAME
+            pending_path = record_dir / PENDING_FILENAME
             _assert_ordinary_file(log_path, 'Work-record log file')
             _assert_ordinary_file(head_path, 'Work-record head checkpoint')
+            _assert_ordinary_file(pending_path, 'Work-record pending append record')
 
             serialized_line = (canonical_json(entry.to_dict()) + '\n').encode('utf-8')
+            pending_payload = build_pending(
+                record_id=cleaned,
+                expected_entry_count=verification.entry_count,
+                expected_head_seq=verification.head_seq,
+                expected_head_hash=verification.head_hash,
+                entry=entry,
+            )
             head_payload = build_head(
                 record_id=cleaned,
                 entry_count=next_seq,
@@ -251,11 +330,13 @@ class WorkRecordStore:
                 updated_at=entry.timestamp,
             )
 
+            _atomic_write_json(pending_path, pending_payload)
             with log_path.open('ab') as log_stream:
                 log_stream.write(serialized_line)
                 log_stream.flush()
                 os.fsync(log_stream.fileno())
             _atomic_write_json(head_path, head_payload)
+            pending_path.unlink()
             return entry
 
     def add_manual_ai_entry(

@@ -162,6 +162,17 @@ def _validate_mapping(container: Any, key: str) -> dict[str, dict[str, Any]]:
             _validate_optional_str(record, 'series_id', f'Project {item_id!r}', allow_none=True)
             if 'work_record_enabled' in record and record['work_record_enabled'] is not None and not isinstance(record['work_record_enabled'], bool):
                 raise ValueError(f'Project {item_id!r} in private projects store has an invalid work_record_enabled flag.')
+            if 'work_record_pending_event' in record and record['work_record_pending_event'] is not None:
+                pending_ev = record['work_record_pending_event']
+                if (
+                    not isinstance(pending_ev, dict)
+                    or not isinstance(pending_ev.get('entry_id'), str)
+                    or not isinstance(pending_ev.get('entry_type'), str)
+                    or not isinstance(pending_ev.get('summary'), str)
+                    or not isinstance(pending_ev.get('producer'), str)
+                    or not isinstance(pending_ev.get('details'), dict)
+                ):
+                    raise ValueError(f'Project {item_id!r} in private projects store has an invalid work_record_pending_event.')
             if record.get('course_id') and record.get('series_id'):
                 raise ValueError(f'Project {item_id!r} in private projects store cannot reference both a course and a series.')
         result[item_id] = copy.deepcopy(record)
@@ -244,6 +255,7 @@ def _decorate_series(store: dict[str, Any], series: dict[str, Any]) -> dict[str,
 
 def _decorate_project(store: dict[str, Any], project: dict[str, Any]) -> dict[str, Any]:
     item = copy.deepcopy(project)
+    item.pop('work_record_pending_event', None)
     item.setdefault('description', '')
     item.setdefault('ai_policy', '')
     item['archived'] = bool(item.get('archived', False))
@@ -714,6 +726,83 @@ def _resolve_parent(
     return None, None
 
 
+def _build_project_record_locked(
+    store: dict[str, Any],
+    *,
+    title: str,
+    course_id: str | None = None,
+    series_id: str | None = None,
+    description: str = '',
+    ai_policy: str = '',
+    work_record_enabled: bool | None = None,
+    project_id: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Validate and construct a new project record in memory (caller holds writer lock)."""
+    if work_record_enabled is not None and not isinstance(work_record_enabled, bool):
+        raise ValueError('Project work_record_enabled must be true, false, or null (default).')
+    cleaned_title = _clean_line(title, 'Project title', maximum=MAX_TITLE, required=True)
+    cleaned_description = _clean_multiline(description, 'Project description', maximum=MAX_DESCRIPTION)
+    cleaned_policy = _clean_multiline(ai_policy, 'Project AI policy', maximum=MAX_AI_POLICY)
+    resolved_course, resolved_series = _resolve_parent(store, course_id=course_id, series_id=series_id)
+    stamp = now()
+    resolved_id = _clean_id(project_id, 'project') if project_id is not None else uid('project')
+    record = {
+        'id': resolved_id,
+        'title': cleaned_title,
+        'description': cleaned_description,
+        'course_id': resolved_course,
+        'series_id': resolved_series,
+        'ai_policy': cleaned_policy,
+        'work_record_enabled': work_record_enabled,
+        'archived': False,
+        'archived_at': None,
+        'created_at': stamp,
+        'updated_at': stamp,
+    }
+    return record, _decorate_project(store, record)
+
+
+def _apply_project_update_locked(
+    store: dict[str, Any],
+    project: dict[str, Any],
+    *,
+    title: Any = _UNSET,
+    description: Any = _UNSET,
+    ai_policy: Any = _UNSET,
+    course_id: Any = _UNSET,
+    series_id: Any = _UNSET,
+    work_record_enabled: Any = _UNSET,
+) -> dict[str, Any]:
+    """Validate and apply metadata updates onto an in-memory project record (caller holds writer lock)."""
+    cleaned_title = _clean_line(title, 'Project title', maximum=MAX_TITLE, required=True) if title is not _UNSET else _UNSET
+    cleaned_description = _clean_multiline(description, 'Project description', maximum=MAX_DESCRIPTION) if description is not _UNSET else _UNSET
+    cleaned_policy = _clean_multiline(ai_policy, 'Project AI policy', maximum=MAX_AI_POLICY) if ai_policy is not _UNSET else _UNSET
+    if work_record_enabled is not _UNSET and work_record_enabled is not None and not isinstance(work_record_enabled, bool):
+        raise ValueError('Project work_record_enabled must be true, false, or null (default).')
+    if course_id is not _UNSET or series_id is not _UNSET:
+        target_course = None if course_id is _UNSET else (course_id or None)
+        target_series = None if series_id is _UNSET else (series_id or None)
+        resolved_course, resolved_series = _resolve_parent(
+            store,
+            course_id=target_course,
+            series_id=target_series,
+            current_course_id=project.get('course_id'),
+            current_series_id=project.get('series_id'),
+        )
+        project['course_id'] = resolved_course
+        project['series_id'] = resolved_series
+    if cleaned_title is not _UNSET:
+        project['title'] = cleaned_title
+    if cleaned_description is not _UNSET:
+        project['description'] = cleaned_description
+    if cleaned_policy is not _UNSET:
+        project['ai_policy'] = cleaned_policy
+    if work_record_enabled is not _UNSET:
+        project['work_record_enabled'] = work_record_enabled
+    project['updated_at'] = now()
+    return _decorate_project(store, project)
+
+
 def create_project(
     lib,
     *,
@@ -724,32 +813,20 @@ def create_project(
     ai_policy: str = '',
     work_record_enabled: bool | None = None,
 ) -> dict[str, Any]:
-    if work_record_enabled is not None and not isinstance(work_record_enabled, bool):
-        raise ValueError('Project work_record_enabled must be true, false, or null (default).')
-    cleaned_title = _clean_line(title, 'Project title', maximum=MAX_TITLE, required=True)
-    cleaned_description = _clean_multiline(description, 'Project description', maximum=MAX_DESCRIPTION)
-    cleaned_policy = _clean_multiline(ai_policy, 'Project AI policy', maximum=MAX_AI_POLICY)
-    stamp = now()
-    project_id = uid('project')
     with writer(lib.state):
         store = load_store(lib)
-        resolved_course, resolved_series = _resolve_parent(store, course_id=course_id, series_id=series_id)
-        record = {
-            'id': project_id,
-            'title': cleaned_title,
-            'description': cleaned_description,
-            'course_id': resolved_course,
-            'series_id': resolved_series,
-            'ai_policy': cleaned_policy,
-            'work_record_enabled': work_record_enabled,
-            'archived': False,
-            'archived_at': None,
-            'created_at': stamp,
-            'updated_at': stamp,
-        }
-        store['projects'][project_id] = record
+        record, decorated = _build_project_record_locked(
+            store,
+            title=title,
+            course_id=course_id,
+            series_id=series_id,
+            description=description,
+            ai_policy=ai_policy,
+            work_record_enabled=work_record_enabled,
+        )
+        store['projects'][record['id']] = record
         _save_store(lib, store)
-        return _decorate_project(store, record)
+        return decorated
 
 
 def update_project(
@@ -762,39 +839,36 @@ def update_project(
     course_id: Any = _UNSET,
     series_id: Any = _UNSET,
     work_record_enabled: Any = _UNSET,
+    producer: str = 'reading_room',
 ) -> dict[str, Any]:
+    if work_record_enabled is not _UNSET:
+        from .work_records import update_project_with_work_record
+        return update_project_with_work_record(
+            lib,
+            project_id,
+            title=title,
+            description=description,
+            ai_policy=ai_policy,
+            course_id=course_id,
+            series_id=series_id,
+            work_record_enabled=work_record_enabled,
+            producer=producer,
+        )
     cleaned_id = _clean_id(project_id, 'project')
-    cleaned_title = _clean_line(title, 'Project title', maximum=MAX_TITLE, required=True) if title is not _UNSET else _UNSET
-    cleaned_description = _clean_multiline(description, 'Project description', maximum=MAX_DESCRIPTION) if description is not _UNSET else _UNSET
-    cleaned_policy = _clean_multiline(ai_policy, 'Project AI policy', maximum=MAX_AI_POLICY) if ai_policy is not _UNSET else _UNSET
-    if work_record_enabled is not _UNSET and work_record_enabled is not None and not isinstance(work_record_enabled, bool):
-        raise ValueError('Project work_record_enabled must be true, false, or null (default).')
     with writer(lib.state):
         store = load_store(lib)
         project = _require_project(store, cleaned_id)
-        if course_id is not _UNSET or series_id is not _UNSET:
-            target_course = None if course_id is _UNSET else (course_id or None)
-            target_series = None if series_id is _UNSET else (series_id or None)
-            resolved_course, resolved_series = _resolve_parent(
-                store,
-                course_id=target_course,
-                series_id=target_series,
-                current_course_id=project.get('course_id'),
-                current_series_id=project.get('series_id'),
-            )
-            project['course_id'] = resolved_course
-            project['series_id'] = resolved_series
-        if cleaned_title is not _UNSET:
-            project['title'] = cleaned_title
-        if cleaned_description is not _UNSET:
-            project['description'] = cleaned_description
-        if cleaned_policy is not _UNSET:
-            project['ai_policy'] = cleaned_policy
-        if work_record_enabled is not _UNSET:
-            project['work_record_enabled'] = work_record_enabled
-        project['updated_at'] = now()
+        decorated = _apply_project_update_locked(
+            store,
+            project,
+            title=title,
+            description=description,
+            ai_policy=ai_policy,
+            course_id=course_id,
+            series_id=series_id,
+        )
         _save_store(lib, store)
-        return _decorate_project(store, project)
+        return decorated
 
 
 def rename_project(lib, project_id: str, title: str) -> dict[str, Any]:

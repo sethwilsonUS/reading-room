@@ -3,12 +3,28 @@
 Work-record files live strictly inside ``<library_root>/.library/work-records/``,
 survive index rebuilds and storage compaction, are included in ``.library``
 backups, and are never deleted automatically.
+
+Synchronization invariant: any operation touching both ``projects.json`` and a
+project's work record acquires ``writer(lib.state)`` first, then the per-record
+work-record lock inside ``WorkRecordStore``.
 """
 from __future__ import annotations
 
+import copy
 from typing import Any
 
-from .projects import get_project, update_project
+from .projects import (
+    _UNSET,
+    _apply_project_update_locked,
+    _build_project_record_locked,
+    _clean_id,
+    _decorate_project,
+    _require_project,
+    _save_store,
+    get_project,
+    load_store,
+)
+from .storage import uid, writer
 from .work_record import (
     Actor,
     ExportContext,
@@ -53,6 +69,34 @@ def build_export_context(project: dict[str, Any]) -> ExportContext:
     )
 
 
+def _flush_pending_governance_locked(
+    lib,
+    projects_store: dict[str, Any],
+    project: dict[str, Any],
+    wr_store: WorkRecordStore,
+) -> None:
+    """Complete any unfinished toggle governance event persisted on ``project`` (caller holds writer)."""
+    pending = project.get('work_record_pending_event')
+    if not pending:
+        return
+    project_id = project['id']
+    wr_store.recover(project_id)
+    existing_entries = wr_store.entries(project_id)
+    if not any(entry.entry_id == pending['entry_id'] for entry in existing_entries):
+        wr_store.append(
+            project_id,
+            actor=Actor.user(),
+            entry_type=pending['entry_type'],
+            category='record_event',
+            producer=pending['producer'],
+            summary=pending['summary'],
+            details=pending['details'],
+            entry_id=pending['entry_id'],
+        )
+    project['work_record_pending_event'] = None
+    _save_store(lib, projects_store)
+
+
 def initialize_project_work_record(
     lib,
     project: dict[str, Any],
@@ -79,6 +123,156 @@ def initialize_project_work_record(
     return entry.to_dict()
 
 
+def create_project_with_work_record(
+    lib,
+    *,
+    title: str,
+    course_id: str | None = None,
+    series_id: str | None = None,
+    description: str = '',
+    ai_policy: str = '',
+    work_record_enabled: bool | None = None,
+    producer: str = 'reading_room',
+) -> dict[str, Any]:
+    """Atomically create a Project and initialize its work record before committing projects.json."""
+    cleaned_producer = validate_producer(producer)
+    wr_store = work_record_store(lib)
+    with writer(lib.state):
+        store = load_store(lib)
+        record, decorated = _build_project_record_locked(
+            store,
+            title=title,
+            course_id=course_id,
+            series_id=series_id,
+            description=description,
+            ai_policy=ai_policy,
+            work_record_enabled=work_record_enabled,
+        )
+        if decorated['work_record_enabled']:
+            wr_store.append(
+                record['id'],
+                actor=Actor.user(),
+                entry_type='work_record_enabled',
+                category='record_event',
+                producer=cleaned_producer,
+                summary='Enabled Project work record.',
+                details={
+                    'enabled': True,
+                    'source': decorated.get('work_record_source', 'default'),
+                },
+            )
+        store['projects'][record['id']] = record
+        _save_store(lib, store)
+        return decorated
+
+
+def _toggle_and_update_project_locked(
+    lib,
+    project_id: str,
+    *,
+    title: Any = _UNSET,
+    description: Any = _UNSET,
+    ai_policy: Any = _UNSET,
+    course_id: Any = _UNSET,
+    series_id: Any = _UNSET,
+    enabled: bool | None,
+    producer: str = 'reading_room',
+    include_work_record: bool = False,
+) -> dict[str, Any]:
+    """Update project fields and execute a recoverable work-record toggle under one writer lock."""
+    if enabled is not None and not isinstance(enabled, bool):
+        raise ValueError('Project work record setting must be true, false, or null (default).')
+    cleaned_producer = validate_producer(producer)
+    cleaned_id = _clean_id(project_id, 'project')
+    wr_store = work_record_store(lib)
+
+    with writer(lib.state):
+        store = load_store(lib)
+        project = _require_project(store, cleaned_id)
+        if project.get('archived'):
+            raise ValueError('Restore this archived project before changing its Project work record setting.')
+
+        # 1. Recover any previously interrupted governance transition before evaluating the new toggle.
+        _flush_pending_governance_locked(lib, store, project, wr_store)
+
+        # 2. Verify chain integrity before changing projects.json.
+        verification = wr_store.verify(cleaned_id)
+        if not verification.valid:
+            first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
+            raise WorkRecordIntegrityError(
+                f'Cannot change recording state on a tampered Project work record: {first_msg}',
+                verification=verification,
+            )
+
+        before_decorated = _decorate_project(store, project)
+        effective_before = bool(before_decorated['work_record_enabled'])
+
+        # 3. Validate all requested updates on a copy before mutating the store.
+        candidate_project = copy.deepcopy(project)
+        after_decorated = _apply_project_update_locked(
+            store,
+            candidate_project,
+            title=title,
+            description=description,
+            ai_policy=ai_policy,
+            course_id=course_id,
+            series_id=series_id,
+            work_record_enabled=enabled,
+        )
+        effective_after = bool(after_decorated['work_record_enabled'])
+
+        new_event: dict[str, Any] | None = None
+        if effective_after and (not effective_before or verification.entry_count == 0):
+            new_event = {
+                'entry_id': uid('wre'),
+                'entry_type': 'work_record_enabled',
+                'producer': cleaned_producer,
+                'summary': 'Enabled Project work record.',
+                'details': {
+                    'enabled': True,
+                    'source': after_decorated.get('work_record_source', 'project'),
+                },
+            }
+        elif not effective_after and effective_before and verification.entry_count > 0:
+            new_event = {
+                'entry_id': uid('wre'),
+                'entry_type': 'work_record_disabled',
+                'producer': cleaned_producer,
+                'summary': 'Paused Project work record. Existing entries remain intact.',
+                'details': {
+                    'enabled': False,
+                    'retained': True,
+                },
+            }
+
+        # 4. Persist projects.json with the pending governance event so any subsequent
+        #    append failure is cleanly completed on retry without losing or duplicating it.
+        candidate_project['work_record_pending_event'] = new_event
+        store['projects'][cleaned_id] = candidate_project
+        _save_store(lib, store)
+
+        # 5. Append the governance event and clear the pending marker.
+        if new_event is not None:
+            _flush_pending_governance_locked(lib, store, candidate_project, wr_store)
+
+        decorated = _decorate_project(store, candidate_project)
+        if not include_work_record:
+            return decorated
+        inspected = wr_store.inspect(decorated['id'])
+        return {
+            'project': decorated,
+            'work_record': {
+                **inspected,
+                'project_id': decorated['id'],
+                'project_title': decorated['title'],
+                'enabled': bool(decorated.get('work_record_enabled')),
+                'override': decorated.get('work_record_override'),
+                'source': decorated.get('work_record_source', 'default'),
+                'archived': bool(decorated.get('archived')),
+            },
+        }
+
+
 def set_project_work_record(
     lib,
     project_id: str,
@@ -87,65 +281,58 @@ def set_project_work_record(
     producer: str = 'reading_room',
 ) -> dict[str, Any]:
     """Enable, pause, or reset a project's work record without ever deleting entries."""
-    if enabled is not None and not isinstance(enabled, bool):
-        raise ValueError('Project work record setting must be true, false, or null (default).')
-    cleaned_producer = validate_producer(producer)
-    before = get_project(lib, project_id)
-    if before.get('archived'):
-        raise ValueError('Restore this archived project before changing its Project work record setting.')
-    store = work_record_store(lib)
-    verification = store.verify(before['id'])
-    if not verification.valid:
-        first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
-        raise WorkRecordIntegrityError(
-            f'Cannot change recording state on a tampered Project work record: {first_msg}',
-            verification=verification,
-        )
-
-    updated = update_project(lib, before['id'], work_record_enabled=enabled)
-    effective_before = bool(before.get('work_record_enabled'))
-    effective_after = bool(updated.get('work_record_enabled'))
-
-    if effective_after and (not effective_before or verification.entry_count == 0):
-        store.append(
-            updated['id'],
-            actor=Actor.user(),
-            entry_type='work_record_enabled',
-            category='record_event',
-            producer=cleaned_producer,
-            summary='Enabled Project work record.',
-            details={
-                'enabled': True,
-                'source': updated.get('work_record_source', 'project'),
-            },
-        )
-    elif not effective_after and effective_before and verification.entry_count > 0:
-        store.append(
-            updated['id'],
-            actor=Actor.user(),
-            entry_type='work_record_disabled',
-            category='record_event',
-            producer=cleaned_producer,
-            summary='Paused Project work record. Existing entries remain intact.',
-            details={
-                'enabled': False,
-                'retained': True,
-            },
-        )
-
-    return {
-        'project': updated,
-        'work_record': get_project_work_record(lib, updated['id']),
-    }
+    return _toggle_and_update_project_locked(
+        lib,
+        project_id,
+        enabled=enabled,
+        producer=producer,
+        include_work_record=True,
+    )
 
 
-def _require_writable_work_record(lib, project_id: str) -> dict[str, Any]:
-    project = get_project(lib, project_id)
+def update_project_with_work_record(
+    lib,
+    project_id: str,
+    *,
+    title: Any = _UNSET,
+    description: Any = _UNSET,
+    ai_policy: Any = _UNSET,
+    course_id: Any = _UNSET,
+    series_id: Any = _UNSET,
+    work_record_enabled: bool | None,
+    producer: str = 'reading_room',
+) -> dict[str, Any]:
+    """Update Project metadata together with a recorded work-record toggle atomically."""
+    return _toggle_and_update_project_locked(
+        lib,
+        project_id,
+        title=title,
+        description=description,
+        ai_policy=ai_policy,
+        course_id=course_id,
+        series_id=series_id,
+        enabled=work_record_enabled,
+        producer=producer,
+    )
+
+
+def _prepare_writable_work_record_locked(
+    lib,
+    project_id: str,
+    wr_store: WorkRecordStore,
+) -> dict[str, Any]:
+    """Verify project is active & enabled, flushing any pending governance event first (caller holds writer)."""
+    cleaned_id = _clean_id(project_id, 'project')
+    store = load_store(lib)
+    project = _require_project(store, cleaned_id)
     if project.get('archived'):
         raise ValueError('Cannot add work-record entries to an archived project. Restore the project first.')
-    if not project.get('work_record_enabled'):
+    if project.get('work_record_pending_event'):
+        _flush_pending_governance_locked(lib, store, project, wr_store)
+    decorated = _decorate_project(store, project)
+    if not decorated.get('work_record_enabled'):
         raise ValueError('Enable the Project work record for this project before recording entries.')
-    return project
+    return decorated
 
 
 def record_project_entry(
@@ -162,19 +349,21 @@ def record_project_entry(
     timestamp: str | None = None,
 ) -> dict[str, Any]:
     """Single shared recording function for UI, CLI, and agent/MCP producers."""
-    project = _require_writable_work_record(lib, project_id)
-    entry = work_record_store(lib).append(
-        project['id'],
-        actor=actor,
-        entry_type=entry_type,
-        summary=summary,
-        category=category,
-        details=details,
-        producer=producer,
-        attestation=attestation,
-        timestamp=timestamp,
-    )
-    return entry.to_dict()
+    wr_store = work_record_store(lib)
+    with writer(lib.state):
+        project = _prepare_writable_work_record_locked(lib, project_id, wr_store)
+        entry = wr_store.append(
+            project['id'],
+            actor=actor,
+            entry_type=entry_type,
+            summary=summary,
+            category=category,
+            details=details,
+            producer=producer,
+            attestation=attestation,
+            timestamp=timestamp,
+        )
+        return entry.to_dict()
 
 
 def add_manual_ai_entry(
@@ -189,17 +378,19 @@ def add_manual_ai_entry(
     timestamp: str | None = None,
 ) -> dict[str, Any]:
     """Append an author-attested Manual AI entry to an enabled project work record."""
-    project = _require_writable_work_record(lib, project_id)
-    entry = work_record_store(lib).add_manual_ai_entry(
-        project['id'],
-        event_date=event_date,
-        tool=tool,
-        description=description,
-        actor=actor,
-        producer=producer,
-        timestamp=timestamp,
-    )
-    return entry.to_dict()
+    wr_store = work_record_store(lib)
+    with writer(lib.state):
+        project = _prepare_writable_work_record_locked(lib, project_id, wr_store)
+        entry = wr_store.add_manual_ai_entry(
+            project['id'],
+            event_date=event_date,
+            tool=tool,
+            description=description,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+        return entry.to_dict()
 
 
 def get_project_work_record(lib, project_id: str) -> dict[str, Any]:

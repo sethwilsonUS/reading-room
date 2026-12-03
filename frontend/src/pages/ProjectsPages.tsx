@@ -126,8 +126,11 @@ function useProjectsPage() {
         return undefined;
       }
       client.setQueryData(pageKey(address), response);
-      const nextMessage = text(object(response.data).message);
+      const responseData = object(response.data);
+      const nextMessage = text(responseData.message);
+      const nextError = text(responseData.error);
       setStatusMessage(nextMessage);
+      if (nextError) setErrorMessage(nextError);
       options?.onSuccess?.(response);
       if (options?.focusFallback) {
         const pickFocus = options.focusFallback;

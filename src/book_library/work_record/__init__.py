@@ -6,7 +6,17 @@ attributed entries, verify hash-chain integrity, and render readable exports.
 """
 from __future__ import annotations
 
-from .chain import build_entry, build_head, canonical_json, compute_checkpoint_hash, compute_content_hash, verify_chain
+from .chain import (
+    build_entry,
+    build_head,
+    build_pending,
+    canonical_json,
+    compute_checkpoint_hash,
+    compute_content_hash,
+    compute_pending_hash,
+    parse_pending,
+    verify_chain,
+)
 from .export import render_html, render_markdown, safe_export_filename, summarize_entries
 from .models import (
     ACTOR_KINDS,
@@ -16,6 +26,7 @@ from .models import (
     ENTRY_TYPES,
     EXPECTED_ENTRY_KEYS,
     EXPECTED_HEAD_KEYS,
+    EXPECTED_PENDING_KEYS,
     ExportContext,
     GENESIS_HASH,
     MAX_ACTOR_NAME,
@@ -31,9 +42,10 @@ from .models import (
     WorkRecordEntry,
     WorkRecordIntegrityError,
     entry_type_label,
+    validate_entry_semantics,
     validate_producer,
 )
-from .store import HEAD_FILENAME, LOG_FILENAME, WorkRecordStore
+from .store import HEAD_FILENAME, LOG_FILENAME, PENDING_FILENAME, WorkRecordStore
 
 __all__ = [
     'ACTOR_KINDS',
@@ -43,6 +55,7 @@ __all__ = [
     'ENTRY_TYPES',
     'EXPECTED_ENTRY_KEYS',
     'EXPECTED_HEAD_KEYS',
+    'EXPECTED_PENDING_KEYS',
     'ExportContext',
     'GENESIS_HASH',
     'HEAD_FILENAME',
@@ -54,6 +67,7 @@ __all__ = [
     'MAX_PRODUCER',
     'MAX_SUMMARY',
     'MAX_TOOL',
+    'PENDING_FILENAME',
     'SCHEMA_VERSION',
     'VerificationIssue',
     'VerificationResult',
@@ -62,14 +76,18 @@ __all__ = [
     'WorkRecordStore',
     'build_entry',
     'build_head',
+    'build_pending',
     'canonical_json',
     'compute_checkpoint_hash',
     'compute_content_hash',
+    'compute_pending_hash',
     'entry_type_label',
+    'parse_pending',
     'render_html',
     'render_markdown',
     'safe_export_filename',
     'summarize_entries',
+    'validate_entry_semantics',
     'validate_producer',
     'verify_chain',
 ]
