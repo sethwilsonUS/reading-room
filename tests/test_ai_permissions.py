@@ -4058,7 +4058,8 @@ def test_worker_advances_and_refreshes_when_permission_store_is_unreadable(tmp_p
     lib = Library(root)
     accept_budget(lib)
     semantic_library.configure_engine(lib, 'openai', approval_evidence='Synthetic OpenAI approval')
-    job = lib.intake(src.parent, review_metadata=False)
+    job = lib.intake(src.parent, review_metadata=True)
+    assert job['authorization']['review'] == 'every_indexed_heading'
 
     provider_calls: list[str] = []
 
@@ -4941,7 +4942,8 @@ def test_resume_route_reports_actual_outcome_and_local_resume_works_with_unreada
     lib2 = Library(root2)
     accept_budget(lib2)
     semantic_library.configure_engine(lib2, 'openai', approval_evidence='Synthetic OpenAI approval')
-    job2 = lib2.intake(src2.parent, review_metadata=False)
+    job2 = lib2.intake(src2.parent, review_metadata=True)
+    assert job2['authorization']['review'] == 'every_indexed_heading'
     lib2.pause_intake(job2['id'])
 
     provider_calls: list[str] = []
@@ -4960,6 +4962,7 @@ def test_resume_route_reports_actual_outcome_and_local_resume_works_with_unreada
     assert final2['status'] == 'complete'
     assert final2['readiness']['text'] == 'ready'
     assert final2['readiness']['semantic'] == 'skipped_local_only'
+    assert final2['readiness']['metadata_review'] == 'skipped_local_only'
     assert lib2.search('UNREADABLE_RESUME_CANARY_9914', engine='exact')['direct']
 
 
@@ -5466,3 +5469,367 @@ def test_pre_index_licensed_or_newer_local_acquisition_and_malformed_monolithic_
         hits = semantic_library._search(lib2, 'synthetic query', limit=1)
         assert [h['passage_id'] for h in hits] == ['open_near']
         assert hits[0]['distance'] == pytest.approx(0.10)
+
+
+def test_exact_sync_builds_acquisition_lookup_once_across_multiple_bindings(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    f1 = docx(root / 'Vol1' / 'v1.docx', [('Heading1', 'Ch 1'), 'Volume one text.'])
+    f2 = docx(root / 'Vol2' / 'v2.docx', [('Heading1', 'Ch 1'), 'Volume two text.'])
+    f3 = docx(root / 'Vol3' / 'v3.docx', [('Heading1', 'Ch 1'), 'Volume three text.'])
+    lib = Library(root)
+    lib.sync(semantic=False)
+    cat = lib._catalog()
+    by_path = {rec['path']: rec['work_id'] for rec in cat['files'].values()}
+
+    (lib.state / 'acquisitions').mkdir(parents=True, exist_ok=True)
+    for idx, (fp, licensed) in enumerate([(f1, True), (f2, False), (f3, True)], start=1):
+        atomic_json(
+            lib.state / 'acquisitions' / f'acq_batch_{idx}.json',
+            {
+                'schema_version': 1,
+                'id': f'acq_batch_{idx}',
+                'folder': str(fp.parent),
+                'provider': 'university_library' if licensed else 'publisher',
+                'provider_id': f'batch-{idx}',
+                'source_label': 'University Library e-resource' if licensed else 'Publisher',
+                'metadata': {'title': f'Volume {idx}'},
+                'files': [{'path': str(fp), 'sequence': 0}],
+                'provenance': {'institutional_license': True} if licensed else {},
+                'inspection_evidence': [],
+                'discrepancies': [],
+            },
+        )
+    # Also add a second licensed acquisition on f1 to confirm sequential binds on the same work
+    # still observe fresh store versions written by earlier binds in the same sync.
+    atomic_json(
+        lib.state / 'acquisitions' / 'acq_batch_1b.json',
+        {
+            'schema_version': 1,
+            'id': 'acq_batch_1b',
+            'folder': str(f1.parent),
+            'provider': 'university_library',
+            'provider_id': 'batch-1b',
+            'source_label': 'University Library e-resource',
+            'metadata': {'title': 'Volume 1'},
+            'files': [{'path': str(f1), 'sequence': 0}],
+            'provenance': {'institutional_license': True},
+            'inspection_evidence': [],
+            'discrepancies': [],
+        },
+    )
+
+    # First sync binds the new acquisitions; spy on an unchanged follow-up sync where all bindings run.
+    lib.sync(semantic=False)
+    seen_maps: list[object] = []
+    per_work_scans = 0
+    real_bind = ai_permissions.bind_acquisition_to_work
+    real_for_work = ai_permissions._catalog_acquisitions_for_work
+
+    def spy_bind(*args, **kwargs):
+        seen_maps.append(kwargs.get('acquisitions_by_work'))
+        return real_bind(*args, **kwargs)
+
+    def spy_for_work(catalog_arg, work_id):
+        nonlocal per_work_scans
+        per_work_scans += 1
+        return real_for_work(catalog_arg, work_id)
+
+    monkeypatch.setattr(ai_permissions, 'bind_acquisition_to_work', spy_bind)
+    monkeypatch.setattr(ai_permissions, '_catalog_acquisitions_for_work', spy_for_work)
+    res = lib.sync(semantic=False)
+    assert res['changed'] is False
+    assert len(seen_maps) >= 4
+    assert all(isinstance(m, dict) and m is seen_maps[0] for m in seen_maps)
+    assert per_work_scans == 0
+    assert lib.ai_permission(by_path[str(f1)])['is_local_only'] is True
+    assert lib.ai_permission(by_path[str(f2)])['allows_external_ai'] is True
+    assert lib.ai_permission(by_path[str(f3)])['is_local_only'] is True
+
+    # Also confirm that reusing a single acquisitions_by_work map across sequential binds on the
+    # same work still reads fresh store versions written by earlier binds.
+    w2 = by_path[str(f2)]
+    cat2 = lib._catalog()
+    cat2['acquisitions']['acq_seq_a'] = {
+        'id': 'acq_seq_a',
+        'work_id': w2,
+        'provider': 'publisher',
+        'provider_id': 'seq-a',
+        'record': {'title': 'Volume 2'},
+    }
+    cat2['acquisitions']['acq_seq_b'] = {
+        'id': 'acq_seq_b',
+        'work_id': w2,
+        'provider': 'university_library',
+        'provider_id': 'seq-b',
+        'record': {'title': 'Volume 2', 'provenance': {'institutional_license': True}},
+    }
+    atomic_json(lib.state / 'catalog.json', cat2)
+    atomic_json(
+        lib.state / 'ai-permissions.json',
+        {
+            'schema_version': 1,
+            'works': {},
+            'acquisitions': {
+                'acq_seq_a': {
+                    'permission': 'external_allowed',
+                    'reason': 'Earlier bind.',
+                    'origin': 'user_choice',
+                    'version': 2,
+                    'confirmed_less_restrictive': True,
+                },
+            },
+        },
+    )
+    shared_map = ai_permissions._acquisitions_by_work(cat2)
+    first_bound = real_bind(lib, 'acq_seq_a', w2, catalog=cat2, acquisitions_by_work=shared_map)
+    assert first_bound is not None and first_bound['version'] == 2
+    second_bound = real_bind(
+        lib,
+        'acq_seq_b',
+        w2,
+        acquisition_record=cat2['acquisitions']['acq_seq_b'],
+        catalog=cat2,
+        acquisitions_by_work=shared_map,
+    )
+    assert second_bound is not None and second_bound['is_local_only'] is True and second_bound['version'] == 3
+
+
+def test_semantic_engine_flip_from_local_to_openai_enforces_paid_blocker_before_batch(tmp_path, monkeypatch):
+    root = tmp_path / 'engine_flip'
+    src_a = docx(root / 'BlockerVol' / 'a.docx', [('Heading1', 'Chapter 1'), 'Blocker volume prose.'])
+    src_b = docx(root / 'TargetVol' / 'b.docx', [('Heading1', 'Chapter 1'), 'Target volume prose for engine flip check.'])
+    lib = Library(root)
+    accept_budget(lib)
+    semantic_library.configure_engine(lib, 'local', approval_evidence='Initial local engine')
+
+    job_a = lib.intake(src_a.parent, review_metadata=True)
+    assert intake.run_next(lib) is True  # _index A
+    job_a_path = lib.state / 'intakes' / (job_a['id'] + '.json')
+    stored_a = read_json(job_a_path)
+    stored_a.update(status='paused', stage='reviewing', reason_code='budget', reason='Monthly limit reached.')
+    stored_a['readiness']['semantic'] = 'ready'
+    stored_a['readiness']['metadata_review'] = 'pending'
+    atomic_json(job_a_path, stored_a)
+
+    job_b = lib.intake(src_b.parent, review_metadata=False)
+    assert intake.run_next(lib) is True  # _index B
+
+    openai_calls: list[list[str]] = []
+
+    def fail_embed_openai(*args, **kwargs):
+        openai_calls.append(list(args))
+        raise AssertionError('OpenAI batch must not dispatch while another intake is a paid blocker.')
+
+    monkeypatch.setattr(semantic, 'api_key', lambda _state: 'synthetic-key-never-sent')
+    monkeypatch.setattr(semantic, 'embed_openai', fail_embed_openai)
+
+    real_build_index = semantic_library.build_index
+    flipped = {'done': False}
+
+    def flip_then_build(lib_arg, **kwargs):
+        # Simulate the engine switching local -> openai after _semantic read settings
+        # and before build_index selects its engine and dispatches batches.
+        if not flipped['done']:
+            flipped['done'] = True
+            semantic_library.configure_engine(lib_arg, 'openai', approval_evidence='Switched mid-stage to OpenAI')
+        return real_build_index(lib_arg, **kwargs)
+
+    monkeypatch.setattr(semantic_library, 'build_index', flip_then_build)
+
+    intake._semantic(lib, job_b['id'])
+    assert flipped['done'] is True
+    assert openai_calls == []
+    after_b = read_json(lib.state / 'intakes' / (job_b['id'] + '.json'))
+    assert after_b['stage'] == 'semantic'
+    assert after_b['readiness']['semantic'] == 'pending'
+    assert after_b['status'] == 'paused'
+
+
+def test_unreadable_acquisition_pauses_saved_review_continuation_without_looping(tmp_path, monkeypatch):
+    import copy
+    import hashlib
+
+    root = tmp_path / 'unreadable_acq_loop'
+    src = docx(
+        root / 'UnreadableAcq' / 'book.docx',
+        [('Heading1', 'Publication'), 'Published by Example Press. ISBN 978-0-12-345678-9.', ('Heading1', 'Ch 1'), 'Substantive chapter prose.'],
+    )
+    lib = Library(root)
+    accept_budget(lib)
+    job = lib.intake(src.parent, review_metadata=True)
+    assert intake.run_next(lib) is True  # _index
+    assert intake.run_next(lib) is True  # _semantic (disabled)
+
+    job_path = lib.state / 'intakes' / (job['id'] + '.json')
+    stored = read_json(job_path)
+    work_id = stored['work_ids'][0]
+    ctx = lib.review_context(work_id)
+    local_req, _ = review_ai._local_request(ctx)
+    local_fp = hashlib.sha256(json.dumps(local_req, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+    cached_local_response = {
+        'model': review_ai.MODEL,
+        'service_tier': 'default',
+        'status': 'completed',
+        'output': [{
+            'type': 'message',
+            'content': [{
+                'type': 'output_text',
+                'text': json.dumps({
+                    'suggestions': [],
+                    'assessments': [],
+                    'unresolved': [{'field': 'bibliography.publisher', 'reason': 'Needs external verification.'}],
+                }),
+            }],
+        }],
+    }
+    checkpoint = {
+        'version': 1,
+        'revision': ctx['revision'],
+        'allow_external': True,
+        'model': review_ai.MODEL,
+        'prompt_version': review_ai.PROMPT_VERSION,
+        'responses': {'local': cached_local_response},
+        'request_fingerprints': {'local': local_fp},
+        'elapsed_seconds': 0,
+        'in_flight': None,
+        'reservations': [],
+    }
+    work_target = next(t for t in stored['targets'] if t['scope'] == 'work')
+    for t in stored['targets']:
+        if t['id'] != work_target['id']:
+            t['status'] = 'not_requested'
+    work_target.update(
+        status='generated',
+        continuation_pending=True,
+        attempts=1,
+        attempt_id='intake_attempt_unreadable_acq',
+        generation_id='intake_attempt_unreadable_acq',
+        revision=ctx['revision'],
+        coverage={'complete': True},
+    )
+    paused_result = {
+        'status': 'partial',
+        'failure_reason': 'paused',
+        'suggestions': [],
+        'unresolved': [],
+        'assessments': [],
+        'model': review_ai.MODEL,
+    }
+    result_path = intake._result_path(lib, stored, work_target)
+    work_target['result_file'] = str(result_path.relative_to(lib.state))
+    cp_path = intake._checkpoint_path(lib, stored, work_target)
+    atomic_json(result_path, paused_result)
+    atomic_json(cp_path, copy.deepcopy(checkpoint))
+    atomic_json(job_path, stored)
+
+    # Corrupt ONLY the intake's acquisition file so work_permission(work_id) still allows external AI
+    # while _safe_job_permission(lib, job) fails closed to unavailable_permission().
+    acq_path = lib.state / 'acquisitions' / (stored['acquisition_id'] + '.json')
+    original_acq_text = acq_path.read_text(encoding='utf-8')
+    acq_path.write_text('null', encoding='utf-8')
+
+    async def forbid_client(_key):
+        pytest.fail('Must not open external provider client while acquisition permission is unreadable.')
+
+    monkeypatch.setattr(review_ai, '_make_client', forbid_client)
+    monkeypatch.setattr(review_ai, 'api_key', lambda _state: pytest.fail('Must not read API key while acquisition is unreadable.'))
+
+    # First run_next stops at the uncached external stage and pauses with permission_unavailable.
+    assert intake.run_next(lib) is True
+    paused_job = read_json(job_path)
+    paused_target = next(t for t in paused_job['targets'] if t['id'] == work_target['id'])
+    assert paused_job['status'] == 'paused'
+    assert paused_job['reason_code'] == 'permission_unavailable'
+    assert 'unreadable' in paused_job['reason'].lower()
+    assert paused_target['status'] == 'generated'
+    assert paused_target['continuation_pending'] is True
+    assert cp_path.is_file()
+    version_when_paused = paused_job['version']
+
+    # Subsequent run_next MUST NOT reselect or rewrite the job (zero loop).
+    assert intake.run_next(lib) is False
+    assert read_json(job_path)['version'] == version_when_paused
+
+    # After repairing the acquisition record, explicit Resume re-queues the preserved continuation.
+    acq_path.write_text(original_acq_text, encoding='utf-8')
+    resumed = lib.resume_intake(job['id'])
+    assert resumed['status'] == 'queued'
+    resumed_target = next(t for t in resumed['targets'] if t['id'] == work_target['id'])
+    assert resumed_target['status'] == 'generated'
+    assert resumed_target['continuation_pending'] is True
+
+
+def test_malformed_semantic_work_ids_and_excluded_lists_do_not_break_exact_search_or_status(tmp_path):
+    lib, open_id, restricted_id, _, _ = two_book_library(tmp_path / 'malformed_sem_status')
+    sem_root = semantic_library._root(lib)
+    sem_root.mkdir(parents=True, exist_ok=True)
+    atomic_json(
+        lib.state / 'semantic.json',
+        {
+            'state': 'ready',
+            'engine': 'openai',
+            'full_build_approved': True,
+            'coverage_books': 1,
+            'windows': 4,
+            'generation': 'gen_legacy_bad',
+        },
+    )
+
+    # Case 1: Semantic search disabled, retained legacy OpenAI pointer has unhashable work_ids=[{}].
+    # status() and Library.search(..., engine='exact') must still succeed without TypeError.
+    atomic_json(
+        sem_root / 'current.json',
+        {
+            'generation': 'gen_legacy_bad',
+            'engine': 'openai',
+            'windows': 4,
+            'work_ids': [{}],
+            'excluded_local_only_work_ids': [{}],
+        },
+    )
+    st_disabled = semantic_library.status(lib)
+    assert st_disabled['enabled'] is False
+    assert st_disabled['coverage_books'] == 1
+    assert st_disabled['local_only_skipped_books'] == 1
+    exact_hits = lib.search('OPEN_PUBLIC_CANARY_1001', engine='exact')['direct']
+    assert exact_hits
+
+    # Case 2: Valid legacy work_ids=[open_id] retains exact ID-based coverage calculation.
+    atomic_json(
+        sem_root / 'current.json',
+        {
+            'generation': 'gen_legacy_good',
+            'engine': 'openai',
+            'windows': 4,
+            'work_ids': [open_id, restricted_id],
+        },
+    )
+    st_valid = semantic_library.status(lib)
+    assert st_valid['coverage_books'] == 1
+    assert st_valid['eligible_unindexed_books'] == 0
+
+    # Case 3: Semantic search enabled with malformed work_ids=[{}] and excluded_local_only_work_ids=[{}]
+    # on a matching ready pointer must also keep status() and exact search healthy and flag pending.
+    accept_budget(lib)
+    semantic_library.configure_engine(lib, 'openai', approval_evidence='Synthetic OpenAI approval')
+    (sem_root / 'legacy.usearch').write_bytes(b'fake')
+    with open_sqlite(sem_root / 'legacy.sqlite3') as conn:
+        conn.execute('CREATE TABLE windows (ordinal INTEGER PRIMARY KEY, passage_id TEXT, work_id TEXT, id TEXT, char_start INTEGER, char_end INTEGER)')
+        conn.commit()
+    atomic_json(
+        sem_root / 'current.json',
+        {
+            'generation': 'gen_legacy_enabled_bad',
+            'engine': 'openai',
+            'exact_generation': lib._active().get('generation'),
+            'windows': 4,
+            'index_file': 'legacy.usearch',
+            'windows_file': 'legacy.sqlite3',
+            'work_ids': [{}],
+            'excluded_local_only_work_ids': [{}],
+        },
+    )
+    st_enabled = semantic_library.status(lib)
+    assert st_enabled['pending'] is True
+    assert lib.search('OPEN_PUBLIC_CANARY_1001', engine='exact')['direct']

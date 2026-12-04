@@ -970,6 +970,7 @@ def _targets(lib, job, *, locked_work_ids=None, unlockable_wids=None):
         for wid in sorted(need_locks_set & set(unlockable)):
             if not _safe_work_local_only(lib, wid):
                 raise unlockable[wid]
+    acqs_by_work = _acquisitions_by_work(catalog) if isinstance(catalog, dict) else {}
     for work_id in work_ids:
         if work_id in need_locks_set and work_id in unlockable:
             LOG.warning(
@@ -979,7 +980,15 @@ def _targets(lib, job, *, locked_work_ids=None, unlockable_wids=None):
             )
             continue
         try:
-            bind_acquisition_to_work(lib, acq_id, work_id, acquisition_record=acq_record, catalog=catalog, locked=True)
+            bind_acquisition_to_work(
+                lib,
+                acq_id,
+                work_id,
+                acquisition_record=acq_record,
+                catalog=catalog,
+                acquisitions_by_work=acqs_by_work,
+                locked=True,
+            )
         except (OSError, ValueError) as exc:
             LOG.warning(
                 'Could not bind AI processing permission during intake indexing for %s (%s).',
@@ -1212,10 +1221,19 @@ def _semantic(lib, intake_id):
         job['status'] = 'running'
         _save(lib, job)
     from .disk_guard import InsufficientDiskSpace
+    dispatched_external = {'value': external_semantic}
+
+    def _semantic_continue(*, engine=None):
+        live_engine = engine if engine is not None else _semantic_engine_from_config(lib.state)
+        is_ext = is_external_semantic_engine(live_engine)
+        if is_ext:
+            dispatched_external['value'] = True
+        return _may_continue(lib, intake_id, external_provider=is_ext, stage='semantic')
+
     try:
         from .semantic_library import build_index, intake_source_bindings
         bindings = intake_source_bindings(lib, job['files'])
-        build_index(lib, should_continue=lambda: _may_continue(lib, intake_id, external_provider=external_semantic, stage='semantic'), budget_scope='monthly',
+        build_index(lib, should_continue=_semantic_continue, budget_scope='monthly',
                     allowed_file_ids=sorted(bindings), source_bindings=bindings)
     except InsufficientDiskSpace as exc:
         with writer(lib.state):
@@ -1244,14 +1262,15 @@ def _semantic(lib, intake_id):
         with writer(lib.state):
             job = _load(lib, intake_id)
             if isinstance(exc, SemanticPaused):
-                if external_semantic and _safe_job_permission(lib, job)['is_local_only']:
+                is_ext_now = dispatched_external['value'] or is_external_semantic_engine(_semantic_engine_from_config(lib.state))
+                if is_ext_now and _safe_job_permission(lib, job)['is_local_only']:
                     job['readiness']['semantic'] = 'skipped_local_only'
                     job['semantic_refresh_pending'] = False
                     job.pop('disk_guard', None)
                     job.update(stage='reviewing', active_operation=None)
                     _save(lib, job)
                     return
-                if external_semantic and job.get('semantic_disarmed_by_permission_change'):
+                if is_ext_now and job.get('semantic_disarmed_by_permission_change'):
                     job['readiness']['semantic'] = 'not_requested'
                     job['semantic_refresh_pending'] = False
                     job.pop('disk_guard', None)
@@ -1322,15 +1341,25 @@ def _may_continue(lib, intake_id, *, external_provider=True, stage='review'):
         job = _load(lib, intake_id)
         if job['status'] == 'paused':
             return False
-        if external_provider and _safe_job_permission(lib, job)['is_local_only']:
-            return False
         if external_provider:
+            perm = _safe_job_permission(lib, job)
+            if perm.get('unavailable'):
+                if stage == 'review':
+                    _pause(
+                        job,
+                        'permission_unavailable',
+                        'AI processing permission could not be verified because permission or acquisition state is unreadable. Saved review stages are retained; repair state and resume explicitly.',
+                    )
+                    _save(lib, job)
+                return False
+            if perm['is_local_only']:
+                return False
             if stage == 'semantic' and job.get('semantic_disarmed_by_permission_change'):
                 return False
             if stage == 'review' and job.get('review_disarmed_by_permission_change'):
                 return False
-        if external_provider and _paid_blocker([read_json(path, {}) for path in (lib.state / 'intakes').glob('*.json')], lib):
-            return False
+            if _paid_blocker([read_json(path, {}) for path in (lib.state / 'intakes').glob('*.json')], lib):
+                return False
         if not scope_current(lib, job):
             _pause(job, 'scope_changed', 'Unselected files appeared beside this book. No further paid request will start until its scope is resolved.')
             _save(lib, job)
@@ -1553,6 +1582,7 @@ def _review(lib, intake_id, target_id):
         # provider journal. Closing it never releases an uncertain reservation.
         finish_generation(lib, target_id, target.get('generation_id', target['attempt_id']), status=result.get('status', 'complete'))
     # Read again: Pause or a manual field edit may have arrived during the call.
+    local_only_pause = False
     with writer(lib.state):
         job = _load(lib, intake_id)
         target = _target(job, target_id)
@@ -1565,10 +1595,24 @@ def _review(lib, intake_id, target_id):
             )
             if not disarmed_stop:
                 if job['status'] != 'paused':
-                    job.update(status='queued', reason_code='continuation',
-                               reason='Saved review stages are queued to continue when paid work is available.')
-                    _save(lib, job)
-                return
+                    perm_now = _safe_job_permission(lib, job)
+                    if perm_now.get('unavailable'):
+                        _pause(
+                            job,
+                            'permission_unavailable',
+                            'AI processing permission could not be verified because permission or acquisition state is unreadable. Saved review stages are retained; repair state and resume explicitly.',
+                        )
+                        _save(lib, job)
+                        return
+                    if perm_now['is_local_only']:
+                        local_only_pause = True
+                    else:
+                        job.update(status='queued', reason_code='continuation',
+                                   reason='Saved review stages are queued to continue when paid work is available.')
+                        _save(lib, job)
+                        return
+                else:
+                    return
     revision = target['revision']
     try:
         lib.store_review_suggestions(target_id, result, revision=revision)
@@ -1583,7 +1627,7 @@ def _review(lib, intake_id, target_id):
         _finish_target(lib, intake_id, target_id, status='stale', reason='The information changed before automatic saving. Suggestions remain available for review.')
         return
     failure = result.get('failure_reason')
-    local_only_stopped = failure == 'local_only'
+    local_only_stopped = (failure == 'local_only') or local_only_pause
     disarmed_stopped = bool(disarmed_stop)
     failed_request = (
         not local_only_stopped

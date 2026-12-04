@@ -2254,6 +2254,7 @@ def bind_acquisition_to_work(
     *,
     acquisition_record: dict | None = None,
     catalog: dict | None = None,
+    acquisitions_by_work: dict[str, list[dict]] | None = None,
     locked: bool = False,
     require_write_lock: bool = True,
 ) -> dict | None:
@@ -2279,11 +2280,14 @@ def bind_acquisition_to_work(
             _flush_pending_history(lib.state, store, persist_clear=True)
             acq_perm = store['acquisitions'].get(acquisition_id)
             work_perm = store['works'].get(work_id)
-            try:
-                cat = _catalog_for(lib, catalog)
-                cat_acqs = _catalog_acquisitions_for_work(cat, work_id)
-            except (OSError, ValueError):
-                cat_acqs = []
+            if acquisitions_by_work is not None:
+                cat_acqs = acquisitions_by_work.get(work_id, [])
+            else:
+                try:
+                    cat = _catalog_for(lib, catalog)
+                    cat_acqs = _catalog_acquisitions_for_work(cat, work_id)
+                except (OSError, ValueError):
+                    cat_acqs = []
             work_rev = _work_revision(store, work_id, cat_acqs)
             if isinstance(acq_perm, dict):
                 work_rev = max(work_rev, int(acq_perm.get('version', 0)))

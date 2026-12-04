@@ -378,6 +378,7 @@ class Library:
             bootstrapped=self._bootstrap(cat,pending_bindings=pending_bindings)
             if pending_bindings:
                 from .ai_permissions import (
+                    _acquisitions_by_work,
                     _read_store,
                     _work_permission_from_store,
                     bind_acquisition_to_work,
@@ -391,6 +392,7 @@ class Library:
                 missing=[wid for wid in need_locks if wid not in locked_wids and wid not in unlockable]
                 if missing:
                     return missing
+                acqs_by_work=_acquisitions_by_work(cat)
                 need_locks_set=set(need_locks)
                 blocked_unlockable=need_locks_set & set(unlockable)
                 if blocked_unlockable:
@@ -403,7 +405,7 @@ class Library:
                         # when external processing remains fail-closed blocked for the work.
                         still_blocked=(
                             perm_store is None
-                            or _work_permission_from_store(perm_store,cat,wid)['is_local_only']
+                            or _work_permission_from_store(perm_store,cat,wid,acquisitions_by_work=acqs_by_work)['is_local_only']
                         )
                         if not still_blocked:
                             raise unlockable[wid]
@@ -428,6 +430,7 @@ class Library:
                             bind_wid,
                             acquisition_record=bind_acq,
                             catalog=cat,
+                            acquisitions_by_work=acqs_by_work,
                             locked=True,
                             require_write_lock=bind_wid in existing_work_ids,
                         )

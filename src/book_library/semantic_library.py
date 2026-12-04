@@ -15,6 +15,7 @@ import contextlib
 import errno
 import hashlib
 import heapq
+import inspect
 import json
 import math
 import os
@@ -90,9 +91,49 @@ class ExactGenerationChanged(RuntimeError):
     """The exact-text index changed while preparing a semantic build or estimate."""
 
 
-def _continue_build(should_continue):
-    if should_continue is not None and not should_continue():
+def _accepts_engine_kwarg(fn) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    eng = params.get('engine')
+    return eng is not None and eng.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+def _continue_build(should_continue, *, engine=None):
+    if should_continue is None:
+        return
+    keep_going = (
+        should_continue(engine=engine)
+        if (engine is not None and _accepts_engine_kwarg(should_continue))
+        else should_continue()
+    )
+    if not keep_going:
         raise SemanticPaused('Semantic indexing paused before another request. Completed vectors are retained.')
+
+
+def _valid_work_id_set(raw, *, allow_empty: bool = False) -> set[str] | None:
+    if not isinstance(raw, list):
+        return None
+    if not raw and not allow_empty:
+        return None
+    if not all(isinstance(wid, str) and wid for wid in raw):
+        return None
+    return set(raw)
+
+
+def _generation_work_ids(info, *, allow_empty: bool = False) -> set[str] | None:
+    if not isinstance(info, dict):
+        return None
+    if is_sharded_generation(info):
+        works = info.get('works')
+        return {wid for wid in works if isinstance(wid, str) and wid} if isinstance(works, dict) else None
+    return _valid_work_id_set(info.get('work_ids'), allow_empty=allow_empty)
 
 
 def _settings(lib):
@@ -1052,11 +1093,7 @@ def status(lib):
         except (ValueError, OSError):
             active = {}
         if active and active.get('engine') == retained.get('engine'):
-            active_works = (
-                set(active.get('works', {}))
-                if is_sharded_generation(active)
-                else set(active.get('work_ids', [])) if isinstance(active.get('work_ids'), list) else None
-            )
+            active_works = _generation_work_ids(active, allow_empty=not bool(active.get('windows')))
             if active_works is not None:
                 retained_coverage = len(active_works & eligible_works)
             else:
@@ -1092,21 +1129,25 @@ def status(lib):
     bindings = active.get('authorized_files', active.get('files', {}))
     excluded = sorted(fid for fid, record in eligible.items()
                       if bindings.get(fid, {}).get('sha256') != record.get('sha256')) if active.get('source_scope') == 'intake' else []
-    indexed_works = (
-        set(active.get('works', {}))
-        if (available and is_sharded_generation(active))
-        else set(active.get('work_ids', [])) if available else set()
+    indexed_works_opt = (
+        _generation_work_ids(active, allow_empty=not bool(active.get('windows')))
+        if available
+        else set()
     )
+    unknown_indexed = available and indexed_works_opt is None
+    indexed_works = indexed_works_opt or set()
     indexed_eligible = indexed_works & eligible_works
-    stale_restricted = bool(indexed_works & skipped_works)
+    stale_restricted = bool(indexed_works & skipped_works) or (unknown_indexed and bool(skipped_works))
+    valid_excluded = _valid_work_id_set(active.get('excluded_local_only_work_ids', []), allow_empty=True)
     excluded_changed = (
         available
         and external
         and active.get('source_scope', 'whole_library') == 'whole_library'
-        and sorted(skipped_works) != sorted(active.get('excluded_local_only_work_ids', []))
+        and (valid_excluded is None or sorted(skipped_works) != sorted(valid_excluded))
     )
     pending = (
         not available
+        or unknown_indexed
         or active.get('exact_generation') != current_generation
         or bool(excluded)
         or stale_restricted
@@ -2067,7 +2108,8 @@ def estimate_update_disk(
     restricted_works = local_only_work_ids(lib, catalog=cat) if external else set()
     restricted_files = local_only_file_ids(lib, catalog=cat) if external else set()
     current_excluded = sorted(restricted_works)
-    current_indexed_works = set(prev_works) if sharded_current else set(current.get('work_ids', ()))
+    current_indexed_works = _generation_work_ids(current, allow_empty=not bool(current.get('windows')))
+    current_excluded_valid = _valid_work_id_set(current.get('excluded_local_only_work_ids', []), allow_empty=True)
 
     # When not forced and all published artifacts are intact for the matching exact
     # generation and scope, build_index(force=False) returns unchanged without opening
@@ -2075,9 +2117,11 @@ def estimate_update_disk(
     if (
         not force
         and current_ready
+        and current_indexed_works is not None
+        and current_excluded_valid is not None
         and current.get('exact_generation') == exact_active.get('generation')
         and current.get('allowed_file_ids') == allowed_file_ids
-        and sorted(current.get('excluded_local_only_work_ids', [])) == current_excluded
+        and sorted(current_excluded_valid) == current_excluded
         and not (current_indexed_works & restricted_works)
         and (allowed_file_ids is None or current.get('authorized_files') == source_bindings)
     ):
@@ -2249,7 +2293,8 @@ def estimate_update_disk(
                 current_ready
                 and not sharded_current
                 and current.get('exact_generation') == exact_active.get('generation')
-                and wid in set(current.get('work_ids', ()))
+                and current_indexed_works is not None
+                and wid in current_indexed_works
                 and isinstance(legacy_bindings, dict)
                 and all(
                     isinstance(binding.get('sha256'), str)
@@ -2665,15 +2710,14 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                 lib, orig_allowed_file_ids, current, engine, orig_source_bindings
             )
             current_excluded = sorted(local_only_work_ids(lib)) if is_external_semantic_engine(engine) else []
-            current_indexed_works = (
-                set(current.get('works', {}))
-                if is_sharded_generation(current)
-                else set(current.get('work_ids', ()))
-            )
+            current_indexed_works = _generation_work_ids(current, allow_empty=not bool(current.get('windows')))
+            current_excluded_valid = _valid_work_id_set(current.get('excluded_local_only_work_ids', []), allow_empty=True)
             if (not force and current.get('engine') == engine
+                    and current_indexed_works is not None
+                    and current_excluded_valid is not None
                     and current.get('exact_generation') == lib._active().get('generation')
                     and current.get('allowed_file_ids') == allowed_file_ids
-                    and sorted(current.get('excluded_local_only_work_ids', [])) == current_excluded
+                    and sorted(current_excluded_valid) == current_excluded
                     and not (current_indexed_works & set(current_excluded))
                     and (allowed_file_ids is None or current.get('authorized_files') == source_bindings)):
                 if _generation_ready(root, current):
@@ -2949,7 +2993,7 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                         max_transient_bytes = max(max_transient_bytes, transient)
                         rebuilt_windows += int(entry['windows'])
 
-            prev_work_ids = set(current.get('works', ())) if is_sharded_generation(current) else set(current.get('work_ids', ()))
+            prev_work_ids = _generation_work_ids(current, allow_empty=True) or set()
             removed_works = len(prev_work_ids - set(works_entries))
             cache_growth_bytes = max(0, _dir_logical_bytes(cache_dir) - cache_bytes_before)
 
@@ -3085,7 +3129,7 @@ def _embed_batch(lib, engine, snapshot, cache, config, batch, scope, *, should_c
         raise ValueError('The exact index changed during semantic processing; synchronize and resume.')
     texts = [row[1] for row in batch]
     if engine == 'local':
-        _continue_build(should_continue)
+        _continue_build(should_continue, engine=engine)
         vectors = provider.embed_local(texts)
         _put_vectors(cache, [row[0] for row in batch], vectors, config['dimensions'], 'full library')
         return
@@ -3100,7 +3144,7 @@ def _embed_batch(lib, engine, snapshot, cache, config, batch, scope, *, should_c
     for row in batch:
         tokens = len(encoding.encode(row[1], disallowed_special=()))
         if part and token_count + tokens > 250_000:
-            _continue_build(should_continue)
+            _continue_build(should_continue, engine=engine)
             _approved(lib, engine)
             _assert_batch_external_allowed(lib, part)
             part_files = sorted({fid for _, _, ids in part for fid in ids})
@@ -3115,7 +3159,7 @@ def _embed_batch(lib, engine, snapshot, cache, config, batch, scope, *, should_c
             part = []; token_count = 0
         part.append(row); token_count += tokens
     if part:
-        _continue_build(should_continue)
+        _continue_build(should_continue, engine=engine)
         _approved(lib, engine)
         _assert_batch_external_allowed(lib, part)
         part_files = sorted({fid for _, _, ids in part for fid in ids})
@@ -3302,13 +3346,8 @@ def _search(lib, query, *, limit=60):
             limit,
             restricted_works=restricted_works,
         )
-    raw_indexed_works = info.get('work_ids')
-    if (
-        isinstance(raw_indexed_works, list)
-        and bool(raw_indexed_works)
-        and all(isinstance(wid, str) and wid for wid in raw_indexed_works)
-    ):
-        indexed_work_ids = set(raw_indexed_works)
+    indexed_work_ids = _valid_work_id_set(info.get('work_ids'), allow_empty=False)
+    if indexed_work_ids is not None:
         if restricted_works and not (indexed_work_ids - restricted_works):
             return []
         indexed_restricted_works = restricted_works & indexed_work_ids
@@ -3562,11 +3601,7 @@ def rollback_semantic_generation(lib, target_generation: str | None = None) -> d
                     else set()
                 )
                 eligible_works = total_works - skipped_works
-                indexed_works = (
-                    set(info.get('works', {}))
-                    if is_sharded_generation(info)
-                    else set(info.get('work_ids', ()))
-                )
+                indexed_works = _generation_work_ids(info, allow_empty=True) or set()
                 atomic_json(
                     lib.state / 'semantic.json',
                     {
