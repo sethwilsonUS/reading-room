@@ -249,43 +249,76 @@ def format_report_text(report: dict[str, Any]) -> str:
         f'Paid requests made: {report.get("paid_requests_made", 0)}',
     ]
     cfg = report.get('config') if isinstance(report.get('config'), dict) else {}
-    ks = cfg.get('ks', list(ev.DEFAULT_KS))
-    for name, engine in report.get('engines', {}).items():
-        overall = engine['overall']
-        mrr_str = _format_ci_metric(overall['mrr'])
+    raw_ks = cfg.get('ks')
+    ks = [k for k in raw_ks if isinstance(k, int) and not isinstance(k, bool) and k > 0] if isinstance(raw_ks, list) else list(ev.DEFAULT_KS)
+    if not ks:
+        ks = list(ev.DEFAULT_KS)
+    engines = report.get('engines') if isinstance(report.get('engines'), dict) else {}
+    for name, engine in engines.items():
+        if not isinstance(engine, dict):
+            continue
+        overall = engine.get('overall') if isinstance(engine.get('overall'), dict) else {}
+        mrr_obj = overall.get('mrr') if isinstance(overall.get('mrr'), dict) else {}
+        mrr_str = _format_ci_metric(mrr_obj)
+        hit_at = overall.get('hit_at') if isinstance(overall.get('hit_at'), dict) else {}
         hits = []
         for k in ks:
-            h = overall['hit_at'].get(str(k), {})
-            if isinstance(h.get('mean'), (int, float)) and not isinstance(h.get('mean'), bool):
+            h = hit_at.get(str(k))
+            if isinstance(h, dict) and isinstance(h.get('mean'), (int, float)) and not isinstance(h.get('mean'), bool):
                 hits.append(f'Hit@{k}={_format_ci_metric(h)}')
-        lat = overall.get('latency_ms', {})
-        lat_str = f"median {lat['median']:.1f} ms, p95 {lat['p95']:.1f} ms" if lat.get('median') is not None else 'n/a'
-        lines.append(f'- Engine {name} (evaluated {overall["evaluated_queries"]}/{overall["answerable_queries"]}): MRR={mrr_str}; ' + ', '.join(hits) + f'; latency {lat_str}')
-        for qtype, qmetrics in engine.get('by_query_type', {}).items():
-            qmrr_str = _format_ci_metric(qmetrics['mrr'])
-            lines.append(f'    {qtype} (n={qmetrics["evaluated_queries"]}): MRR={qmrr_str}')
-    if report.get('comparisons'):
+        lat = overall.get('latency_ms') if isinstance(overall.get('latency_ms'), dict) else {}
+        med = lat.get('median')
+        p95 = lat.get('p95')
+        lat_str = (
+            f'median {med:.1f} ms, p95 {p95:.1f} ms'
+            if (
+                isinstance(med, (int, float)) and not isinstance(med, bool)
+                and isinstance(p95, (int, float)) and not isinstance(p95, bool)
+            )
+            else 'n/a'
+        )
+        evaluated_q = overall.get('evaluated_queries', 0)
+        answerable_q = overall.get('answerable_queries', 0)
+        lines.append(f'- Engine {name} (evaluated {evaluated_q}/{answerable_q}): MRR={mrr_str}; ' + ', '.join(hits) + f'; latency {lat_str}')
+        by_type = engine.get('by_query_type') if isinstance(engine.get('by_query_type'), dict) else {}
+        for qtype, qmetrics in by_type.items():
+            if not isinstance(qmetrics, dict):
+                continue
+            qmrr = qmetrics.get('mrr') if isinstance(qmetrics.get('mrr'), dict) else {}
+            qmrr_str = _format_ci_metric(qmrr)
+            lines.append(f'    {qtype} (n={qmetrics.get("evaluated_queries", 0)}): MRR={qmrr_str}')
+    comparisons = report.get('comparisons') if isinstance(report.get('comparisons'), list) else []
+    if comparisons:
         lines.append('Paired comparisons:')
-        for comp in report['comparisons']:
-            delta_str = _format_ci_metric(comp['mrr_delta'], signed=True)
+        for comp in comparisons:
+            if not isinstance(comp, dict):
+                continue
+            delta_obj = comp.get('mrr_delta') if isinstance(comp.get('mrr_delta'), dict) else {}
+            delta_str = _format_ci_metric(delta_obj, signed=True)
             lines.append(
-                f'- {comp["candidate_engine"]} vs {comp["reference_engine"]} '
-                f'(n={comp["shared_queries"]}): MRR delta={delta_str} '
-                f'(wins={comp["mrr_wins"]}, losses={comp["mrr_losses"]}, ties={comp["mrr_ties"]})'
+                f'- {comp.get("candidate_engine", "")} vs {comp.get("reference_engine", "")} '
+                f'(n={comp.get("shared_queries", 0)}): MRR delta={delta_str} '
+                f'(wins={comp.get("mrr_wins", 0)}, losses={comp.get("mrr_losses", 0)}, ties={comp.get("mrr_ties", 0)})'
             )
     baseline = report.get('baseline_reference')
-    if isinstance(baseline, dict) and baseline.get('engines'):
+    baseline_engines = baseline.get('engines') if isinstance(baseline, dict) and isinstance(baseline.get('engines'), dict) else {}
+    if baseline_engines:
         lines.append('Frozen pilot baseline reference (12 books, historical reference only):')
-        for name, item in baseline['engines'].items():
-            rep = item.get('reported_metrics', {})
+        for name, item in baseline_engines.items():
+            if not isinstance(item, dict):
+                continue
+            rep = item.get('reported_metrics') if isinstance(item.get('reported_metrics'), dict) else {}
             mrr_val = rep.get('mrr_at_10')
             hit5_val = rep.get('known_anchor_hit_at_5')
             lines.append(
-                f'- pilot {name}: MRR@10={mrr_val:.3f}' if isinstance(mrr_val, (int, float)) else f'- pilot {name}: MRR@10=n/a'
+                f'- pilot {name}: MRR@10={mrr_val:.3f}'
+                if isinstance(mrr_val, (int, float)) and not isinstance(mrr_val, bool)
+                else f'- pilot {name}: MRR@10=n/a'
             )
-            if isinstance(hit5_val, (int, float)):
+            if isinstance(hit5_val, (int, float)) and not isinstance(hit5_val, bool):
                 lines[-1] += f', Hit@5={hit5_val:.3f}'
-    for warning in report.get('warnings', []):
+    warnings = report.get('warnings') if isinstance(report.get('warnings'), list) else []
+    for warning in warnings:
         lines.append(f'Warning: {warning}')
     return '\n'.join(lines)
 

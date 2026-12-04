@@ -5,6 +5,7 @@ POST routes use the shared localhost Origin + CSRF boundary and optimistic versi
 """
 from __future__ import annotations
 
+from copy import deepcopy
 import re
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -14,6 +15,23 @@ from fastapi.responses import RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from . import evaluation as ev
+from .ui_models import EvaluationPage, UiError
+
+_EVAL_POST_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'model': EvaluationPage | UiError, 'description': 'Invalid evaluation form input'},
+    403: {'model': UiError, 'description': 'CSRF or origin check failed'},
+    404: {'model': UiError, 'description': 'Unknown evaluation question'},
+    409: {'model': EvaluationPage | UiError, 'description': 'Concurrent golden-set version conflict'},
+}
+_EVAL_ADD_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'model': EvaluationPage | UiError, 'description': 'Invalid evaluation form input'},
+    403: {'model': UiError, 'description': 'CSRF or origin check failed'},
+    409: {'model': EvaluationPage | UiError, 'description': 'Concurrent golden-set version conflict'},
+}
+_EVAL_BASELINE_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'model': EvaluationPage | UiError, 'description': 'Pilot baseline file missing, unreadable, or malformed'},
+    403: {'model': UiError, 'description': 'CSRF or origin check failed'},
+}
 
 _NOTICES = {
     'approved': 'Judgment approved and saved privately.',
@@ -256,7 +274,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
             notice=notice,
         )
 
-    @app.post('/evaluation/judge')
+    @app.post('/evaluation/judge', status_code=303, response_class=RedirectResponse, responses=deepcopy(_EVAL_POST_RESPONSES))
     async def evaluation_judge(request: Request):
         data = await form(request)
         query_id = _eval_identifier(identifier, data.get('query_id', ''))
@@ -354,7 +372,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
             status_code=303,
         )
 
-    @app.post('/evaluation/refresh-candidates')
+    @app.post('/evaluation/refresh-candidates', status_code=303, response_class=RedirectResponse, responses=deepcopy(_EVAL_POST_RESPONSES))
     async def evaluation_refresh_candidates(request: Request):
         data = await form(request)
         query_id = _eval_identifier(identifier, data.get('query_id', ''))
@@ -394,7 +412,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
             status_code=303,
         )
 
-    @app.post('/evaluation/add')
+    @app.post('/evaluation/add', status_code=303, response_class=RedirectResponse, responses=deepcopy(_EVAL_ADD_RESPONSES))
     async def evaluation_add(request: Request):
         data = await form(request)
         filter_status = data.get('filter_status', 'pending') or 'pending'
@@ -445,7 +463,7 @@ def register_evaluation_routes(app, library, page, form, call, identifier):
             status_code=303,
         )
 
-    @app.post('/evaluation/baseline/import')
+    @app.post('/evaluation/baseline/import', status_code=303, response_class=RedirectResponse, responses=deepcopy(_EVAL_BASELINE_RESPONSES))
     async def evaluation_import_baseline(request: Request):
         data = await form(request)
         filter_status = data.get('filter_status', 'pending') or 'pending'

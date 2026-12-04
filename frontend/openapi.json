@@ -4786,11 +4786,62 @@
         "summary": "Evaluation Judge",
         "operationId": "evaluation_judge_evaluation_judge_post",
         "responses": {
-          "200": {
-            "description": "Successful Response",
+          "303": {
+            "description": "Successful Response"
+          },
+          "400": {
+            "description": "Invalid evaluation form input",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/EvaluationPage"
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiError"
+                    }
+                  ],
+                  "title": "Response 400 Evaluation Judge Evaluation Judge Post"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "CSRF or origin check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown evaluation question",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Concurrent golden-set version conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/EvaluationPage"
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiError"
+                    }
+                  ],
+                  "title": "Response 409 Evaluation Judge Evaluation Judge Post"
+                }
               }
             }
           }
@@ -4802,11 +4853,62 @@
         "summary": "Evaluation Refresh Candidates",
         "operationId": "evaluation_refresh_candidates_evaluation_refresh_candidates_post",
         "responses": {
-          "200": {
-            "description": "Successful Response",
+          "303": {
+            "description": "Successful Response"
+          },
+          "400": {
+            "description": "Invalid evaluation form input",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/EvaluationPage"
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiError"
+                    }
+                  ],
+                  "title": "Response 400 Evaluation Refresh Candidates Evaluation Refresh Candidates Post"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "CSRF or origin check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown evaluation question",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Concurrent golden-set version conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/EvaluationPage"
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiError"
+                    }
+                  ],
+                  "title": "Response 409 Evaluation Refresh Candidates Evaluation Refresh Candidates Post"
+                }
               }
             }
           }
@@ -4818,11 +4920,52 @@
         "summary": "Evaluation Add",
         "operationId": "evaluation_add_evaluation_add_post",
         "responses": {
-          "200": {
-            "description": "Successful Response",
+          "303": {
+            "description": "Successful Response"
+          },
+          "400": {
+            "description": "Invalid evaluation form input",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/EvaluationPage"
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiError"
+                    }
+                  ],
+                  "title": "Response 400 Evaluation Add Evaluation Add Post"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "CSRF or origin check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Concurrent golden-set version conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/EvaluationPage"
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiError"
+                    }
+                  ],
+                  "title": "Response 409 Evaluation Add Evaluation Add Post"
+                }
               }
             }
           }
@@ -4834,11 +4977,34 @@
         "summary": "Evaluation Import Baseline",
         "operationId": "evaluation_import_baseline_evaluation_baseline_import_post",
         "responses": {
-          "200": {
-            "description": "Successful Response",
+          "303": {
+            "description": "Successful Response"
+          },
+          "400": {
+            "description": "Pilot baseline file missing, unreadable, or malformed",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/EvaluationPage"
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiError"
+                    }
+                  ],
+                  "title": "Response 400 Evaluation Import Baseline Evaluation Baseline Import Post"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "CSRF or origin check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
               }
             }
           }
@@ -8997,6 +9163,9 @@
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
+                          "$ref": "#/components/schemas/EvaluationPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/IllustrationPage"
                         },
                         {
@@ -9031,6 +9200,7 @@
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
                           "status": "#/components/schemas/StatusPage",
+                          "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
                           "error": "#/components/schemas/ErrorPage"
                         }
@@ -9166,6 +9336,9 @@
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
+                          "$ref": "#/components/schemas/EvaluationPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/IllustrationPage"
                         },
                         {
@@ -9200,6 +9373,7 @@
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
                           "status": "#/components/schemas/StatusPage",
+                          "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
                           "error": "#/components/schemas/ErrorPage"
                         }
@@ -33958,6 +34132,9 @@
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
+                          "$ref": "#/components/schemas/EvaluationPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/IllustrationPage"
                         },
                         {
@@ -33992,6 +34169,7 @@
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
                           "status": "#/components/schemas/StatusPage",
+                          "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
                           "error": "#/components/schemas/ErrorPage"
                         }
@@ -34119,6 +34297,9 @@
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
+                          "$ref": "#/components/schemas/EvaluationPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/IllustrationPage"
                         },
                         {
@@ -34153,6 +34334,7 @@
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
                           "status": "#/components/schemas/StatusPage",
+                          "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
                           "error": "#/components/schemas/ErrorPage"
                         }
@@ -34415,6 +34597,9 @@
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
+                          "$ref": "#/components/schemas/EvaluationPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/IllustrationPage"
                         },
                         {
@@ -34449,6 +34634,7 @@
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
                           "status": "#/components/schemas/StatusPage",
+                          "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
                           "error": "#/components/schemas/ErrorPage"
                         }
@@ -34576,6 +34762,9 @@
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
+                          "$ref": "#/components/schemas/EvaluationPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/IllustrationPage"
                         },
                         {
@@ -34610,6 +34799,7 @@
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
                           "status": "#/components/schemas/StatusPage",
+                          "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
                           "error": "#/components/schemas/ErrorPage"
                         }
@@ -34839,6 +35029,9 @@
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
+                          "$ref": "#/components/schemas/EvaluationPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/IllustrationPage"
                         },
                         {
@@ -34873,6 +35066,7 @@
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
                           "status": "#/components/schemas/StatusPage",
+                          "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
                           "error": "#/components/schemas/ErrorPage"
                         }
@@ -35000,6 +35194,9 @@
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
+                          "$ref": "#/components/schemas/EvaluationPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/IllustrationPage"
                         },
                         {
@@ -35034,6 +35231,7 @@
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
                           "status": "#/components/schemas/StatusPage",
+                          "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
                           "error": "#/components/schemas/ErrorPage"
                         }
@@ -35263,6 +35461,9 @@
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
+                          "$ref": "#/components/schemas/EvaluationPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/IllustrationPage"
                         },
                         {
@@ -35297,6 +35498,7 @@
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
                           "status": "#/components/schemas/StatusPage",
+                          "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
                           "error": "#/components/schemas/ErrorPage"
                         }
@@ -35424,6 +35626,9 @@
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
+                          "$ref": "#/components/schemas/EvaluationPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/IllustrationPage"
                         },
                         {
@@ -35458,6 +35663,7 @@
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
                           "status": "#/components/schemas/StatusPage",
+                          "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
                           "error": "#/components/schemas/ErrorPage"
                         }
@@ -35782,6 +35988,9 @@
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
+                          "$ref": "#/components/schemas/EvaluationPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/IllustrationPage"
                         },
                         {
@@ -35816,6 +36025,7 @@
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
                           "status": "#/components/schemas/StatusPage",
+                          "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
                           "error": "#/components/schemas/ErrorPage"
                         }
@@ -35943,6 +36153,9 @@
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
+                          "$ref": "#/components/schemas/EvaluationPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/IllustrationPage"
                         },
                         {
@@ -35977,6 +36190,7 @@
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
                           "status": "#/components/schemas/StatusPage",
+                          "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
                           "error": "#/components/schemas/ErrorPage"
                         }
@@ -36196,6 +36410,9 @@
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
+                          "$ref": "#/components/schemas/EvaluationPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/IllustrationPage"
                         },
                         {
@@ -36230,6 +36447,7 @@
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
                           "status": "#/components/schemas/StatusPage",
+                          "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
                           "error": "#/components/schemas/ErrorPage"
                         }
@@ -36357,6 +36575,9 @@
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
+                          "$ref": "#/components/schemas/EvaluationPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/IllustrationPage"
                         },
                         {
@@ -36391,6 +36612,7 @@
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
                           "status": "#/components/schemas/StatusPage",
+                          "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
                           "error": "#/components/schemas/ErrorPage"
                         }
@@ -37207,155 +37429,6 @@
               }
             },
             "description": "Not Found"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "anyOf": [
-                    {
-                      "oneOf": [
-                        {
-                          "$ref": "#/components/schemas/SearchPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/BooksPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/BookPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ReadPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/UnitPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/SelectionPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/CitationPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/UnitCitationPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/BibliographyPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ReviewPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/IntakeListPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/IntakeDetailPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/TaxonomyPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/TaxonomyBooksPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/TaxonomyTermPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/FocusesPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/FocusPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/FocusBooksPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/MetadataPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/HistoryPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ProjectsPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/CoursePage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/SeriesPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ProjectPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/StatusPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/EvaluationPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/IllustrationPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ErrorPage"
-                        }
-                      ],
-                      "discriminator": {
-                        "propertyName": "page",
-                        "mapping": {
-                          "search": "#/components/schemas/SearchPage",
-                          "books": "#/components/schemas/BooksPage",
-                          "book": "#/components/schemas/BookPage",
-                          "read": "#/components/schemas/ReadPage",
-                          "unit": "#/components/schemas/UnitPage",
-                          "selection": "#/components/schemas/SelectionPage",
-                          "citation": "#/components/schemas/CitationPage",
-                          "unit_citation": "#/components/schemas/UnitCitationPage",
-                          "bibliography": "#/components/schemas/BibliographyPage",
-                          "review": "#/components/schemas/ReviewPage",
-                          "intake_list": "#/components/schemas/IntakeListPage",
-                          "intake_detail": "#/components/schemas/IntakeDetailPage",
-                          "taxonomy": "#/components/schemas/TaxonomyPage",
-                          "taxonomy_books": "#/components/schemas/TaxonomyBooksPage",
-                          "taxonomy_term": "#/components/schemas/TaxonomyTermPage",
-                          "focuses": "#/components/schemas/FocusesPage",
-                          "focus": "#/components/schemas/FocusPage",
-                          "focus-books": "#/components/schemas/FocusBooksPage",
-                          "metadata": "#/components/schemas/MetadataPage",
-                          "history": "#/components/schemas/HistoryPage",
-                          "projects": "#/components/schemas/ProjectsPage",
-                          "course": "#/components/schemas/CoursePage",
-                          "series": "#/components/schemas/SeriesPage",
-                          "project": "#/components/schemas/ProjectPage",
-                          "status": "#/components/schemas/StatusPage",
-                          "evaluation": "#/components/schemas/EvaluationPage",
-                          "illustration": "#/components/schemas/IllustrationPage",
-                          "error": "#/components/schemas/ErrorPage"
-                        }
-                      }
-                    },
-                    {
-                      "$ref": "#/components/schemas/UiRedirect"
-                    },
-                    {
-                      "$ref": "#/components/schemas/UiError"
-                    }
-                  ],
-                  "title": "Response 409 Ui Evaluation Page Get Evaluation"
-                }
-              }
-            },
-            "description": "Conflict"
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
           }
         }
       }
@@ -37505,7 +37578,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/EvaluationPage"
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiError"
+                    }
+                  ],
+                  "title": "Response 400 Ui Evaluation Judge Post Evaluation Judge"
                 }
               }
             },
@@ -37537,128 +37618,7 @@
                 "schema": {
                   "anyOf": [
                     {
-                      "oneOf": [
-                        {
-                          "$ref": "#/components/schemas/SearchPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/BooksPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/BookPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ReadPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/UnitPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/SelectionPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/CitationPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/UnitCitationPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/BibliographyPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ReviewPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/IntakeListPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/IntakeDetailPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/TaxonomyPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/TaxonomyBooksPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/TaxonomyTermPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/FocusesPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/FocusPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/FocusBooksPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/MetadataPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/HistoryPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ProjectsPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/CoursePage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/SeriesPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ProjectPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/StatusPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/EvaluationPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/IllustrationPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ErrorPage"
-                        }
-                      ],
-                      "discriminator": {
-                        "propertyName": "page",
-                        "mapping": {
-                          "search": "#/components/schemas/SearchPage",
-                          "books": "#/components/schemas/BooksPage",
-                          "book": "#/components/schemas/BookPage",
-                          "read": "#/components/schemas/ReadPage",
-                          "unit": "#/components/schemas/UnitPage",
-                          "selection": "#/components/schemas/SelectionPage",
-                          "citation": "#/components/schemas/CitationPage",
-                          "unit_citation": "#/components/schemas/UnitCitationPage",
-                          "bibliography": "#/components/schemas/BibliographyPage",
-                          "review": "#/components/schemas/ReviewPage",
-                          "intake_list": "#/components/schemas/IntakeListPage",
-                          "intake_detail": "#/components/schemas/IntakeDetailPage",
-                          "taxonomy": "#/components/schemas/TaxonomyPage",
-                          "taxonomy_books": "#/components/schemas/TaxonomyBooksPage",
-                          "taxonomy_term": "#/components/schemas/TaxonomyTermPage",
-                          "focuses": "#/components/schemas/FocusesPage",
-                          "focus": "#/components/schemas/FocusPage",
-                          "focus-books": "#/components/schemas/FocusBooksPage",
-                          "metadata": "#/components/schemas/MetadataPage",
-                          "history": "#/components/schemas/HistoryPage",
-                          "projects": "#/components/schemas/ProjectsPage",
-                          "course": "#/components/schemas/CoursePage",
-                          "series": "#/components/schemas/SeriesPage",
-                          "project": "#/components/schemas/ProjectPage",
-                          "status": "#/components/schemas/StatusPage",
-                          "evaluation": "#/components/schemas/EvaluationPage",
-                          "illustration": "#/components/schemas/IllustrationPage",
-                          "error": "#/components/schemas/ErrorPage"
-                        }
-                      }
-                    },
-                    {
-                      "$ref": "#/components/schemas/UiRedirect"
+                      "$ref": "#/components/schemas/EvaluationPage"
                     },
                     {
                       "$ref": "#/components/schemas/UiError"
@@ -37860,7 +37820,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/EvaluationPage"
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiError"
+                    }
+                  ],
+                  "title": "Response 400 Ui Evaluation Refresh Candidates Post Evaluation Refresh Candidates"
                 }
               }
             },
@@ -37892,128 +37860,7 @@
                 "schema": {
                   "anyOf": [
                     {
-                      "oneOf": [
-                        {
-                          "$ref": "#/components/schemas/SearchPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/BooksPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/BookPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ReadPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/UnitPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/SelectionPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/CitationPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/UnitCitationPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/BibliographyPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ReviewPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/IntakeListPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/IntakeDetailPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/TaxonomyPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/TaxonomyBooksPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/TaxonomyTermPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/FocusesPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/FocusPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/FocusBooksPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/MetadataPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/HistoryPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ProjectsPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/CoursePage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/SeriesPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ProjectPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/StatusPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/EvaluationPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/IllustrationPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ErrorPage"
-                        }
-                      ],
-                      "discriminator": {
-                        "propertyName": "page",
-                        "mapping": {
-                          "search": "#/components/schemas/SearchPage",
-                          "books": "#/components/schemas/BooksPage",
-                          "book": "#/components/schemas/BookPage",
-                          "read": "#/components/schemas/ReadPage",
-                          "unit": "#/components/schemas/UnitPage",
-                          "selection": "#/components/schemas/SelectionPage",
-                          "citation": "#/components/schemas/CitationPage",
-                          "unit_citation": "#/components/schemas/UnitCitationPage",
-                          "bibliography": "#/components/schemas/BibliographyPage",
-                          "review": "#/components/schemas/ReviewPage",
-                          "intake_list": "#/components/schemas/IntakeListPage",
-                          "intake_detail": "#/components/schemas/IntakeDetailPage",
-                          "taxonomy": "#/components/schemas/TaxonomyPage",
-                          "taxonomy_books": "#/components/schemas/TaxonomyBooksPage",
-                          "taxonomy_term": "#/components/schemas/TaxonomyTermPage",
-                          "focuses": "#/components/schemas/FocusesPage",
-                          "focus": "#/components/schemas/FocusPage",
-                          "focus-books": "#/components/schemas/FocusBooksPage",
-                          "metadata": "#/components/schemas/MetadataPage",
-                          "history": "#/components/schemas/HistoryPage",
-                          "projects": "#/components/schemas/ProjectsPage",
-                          "course": "#/components/schemas/CoursePage",
-                          "series": "#/components/schemas/SeriesPage",
-                          "project": "#/components/schemas/ProjectPage",
-                          "status": "#/components/schemas/StatusPage",
-                          "evaluation": "#/components/schemas/EvaluationPage",
-                          "illustration": "#/components/schemas/IllustrationPage",
-                          "error": "#/components/schemas/ErrorPage"
-                        }
-                      }
-                    },
-                    {
-                      "$ref": "#/components/schemas/UiRedirect"
+                      "$ref": "#/components/schemas/EvaluationPage"
                     },
                     {
                       "$ref": "#/components/schemas/UiError"
@@ -38215,7 +38062,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/EvaluationPage"
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiError"
+                    }
+                  ],
+                  "title": "Response 400 Ui Evaluation Add Post Evaluation Add"
                 }
               }
             },
@@ -38231,144 +38086,13 @@
             },
             "description": "Forbidden"
           },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UiError"
-                }
-              }
-            },
-            "description": "Not Found"
-          },
           "409": {
             "content": {
               "application/json": {
                 "schema": {
                   "anyOf": [
                     {
-                      "oneOf": [
-                        {
-                          "$ref": "#/components/schemas/SearchPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/BooksPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/BookPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ReadPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/UnitPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/SelectionPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/CitationPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/UnitCitationPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/BibliographyPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ReviewPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/IntakeListPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/IntakeDetailPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/TaxonomyPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/TaxonomyBooksPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/TaxonomyTermPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/FocusesPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/FocusPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/FocusBooksPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/MetadataPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/HistoryPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ProjectsPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/CoursePage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/SeriesPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ProjectPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/StatusPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/EvaluationPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/IllustrationPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ErrorPage"
-                        }
-                      ],
-                      "discriminator": {
-                        "propertyName": "page",
-                        "mapping": {
-                          "search": "#/components/schemas/SearchPage",
-                          "books": "#/components/schemas/BooksPage",
-                          "book": "#/components/schemas/BookPage",
-                          "read": "#/components/schemas/ReadPage",
-                          "unit": "#/components/schemas/UnitPage",
-                          "selection": "#/components/schemas/SelectionPage",
-                          "citation": "#/components/schemas/CitationPage",
-                          "unit_citation": "#/components/schemas/UnitCitationPage",
-                          "bibliography": "#/components/schemas/BibliographyPage",
-                          "review": "#/components/schemas/ReviewPage",
-                          "intake_list": "#/components/schemas/IntakeListPage",
-                          "intake_detail": "#/components/schemas/IntakeDetailPage",
-                          "taxonomy": "#/components/schemas/TaxonomyPage",
-                          "taxonomy_books": "#/components/schemas/TaxonomyBooksPage",
-                          "taxonomy_term": "#/components/schemas/TaxonomyTermPage",
-                          "focuses": "#/components/schemas/FocusesPage",
-                          "focus": "#/components/schemas/FocusPage",
-                          "focus-books": "#/components/schemas/FocusBooksPage",
-                          "metadata": "#/components/schemas/MetadataPage",
-                          "history": "#/components/schemas/HistoryPage",
-                          "projects": "#/components/schemas/ProjectsPage",
-                          "course": "#/components/schemas/CoursePage",
-                          "series": "#/components/schemas/SeriesPage",
-                          "project": "#/components/schemas/ProjectPage",
-                          "status": "#/components/schemas/StatusPage",
-                          "evaluation": "#/components/schemas/EvaluationPage",
-                          "illustration": "#/components/schemas/IllustrationPage",
-                          "error": "#/components/schemas/ErrorPage"
-                        }
-                      }
-                    },
-                    {
-                      "$ref": "#/components/schemas/UiRedirect"
+                      "$ref": "#/components/schemas/EvaluationPage"
                     },
                     {
                       "$ref": "#/components/schemas/UiError"
@@ -38570,7 +38294,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/EvaluationPage"
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiError"
+                    }
+                  ],
+                  "title": "Response 400 Ui Evaluation Import Baseline Post Evaluation Baseline Import"
                 }
               }
             },
@@ -38585,155 +38317,6 @@
               }
             },
             "description": "Forbidden"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UiError"
-                }
-              }
-            },
-            "description": "Not Found"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "anyOf": [
-                    {
-                      "oneOf": [
-                        {
-                          "$ref": "#/components/schemas/SearchPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/BooksPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/BookPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ReadPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/UnitPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/SelectionPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/CitationPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/UnitCitationPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/BibliographyPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ReviewPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/IntakeListPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/IntakeDetailPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/TaxonomyPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/TaxonomyBooksPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/TaxonomyTermPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/FocusesPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/FocusPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/FocusBooksPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/MetadataPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/HistoryPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ProjectsPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/CoursePage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/SeriesPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ProjectPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/StatusPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/EvaluationPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/IllustrationPage"
-                        },
-                        {
-                          "$ref": "#/components/schemas/ErrorPage"
-                        }
-                      ],
-                      "discriminator": {
-                        "propertyName": "page",
-                        "mapping": {
-                          "search": "#/components/schemas/SearchPage",
-                          "books": "#/components/schemas/BooksPage",
-                          "book": "#/components/schemas/BookPage",
-                          "read": "#/components/schemas/ReadPage",
-                          "unit": "#/components/schemas/UnitPage",
-                          "selection": "#/components/schemas/SelectionPage",
-                          "citation": "#/components/schemas/CitationPage",
-                          "unit_citation": "#/components/schemas/UnitCitationPage",
-                          "bibliography": "#/components/schemas/BibliographyPage",
-                          "review": "#/components/schemas/ReviewPage",
-                          "intake_list": "#/components/schemas/IntakeListPage",
-                          "intake_detail": "#/components/schemas/IntakeDetailPage",
-                          "taxonomy": "#/components/schemas/TaxonomyPage",
-                          "taxonomy_books": "#/components/schemas/TaxonomyBooksPage",
-                          "taxonomy_term": "#/components/schemas/TaxonomyTermPage",
-                          "focuses": "#/components/schemas/FocusesPage",
-                          "focus": "#/components/schemas/FocusPage",
-                          "focus-books": "#/components/schemas/FocusBooksPage",
-                          "metadata": "#/components/schemas/MetadataPage",
-                          "history": "#/components/schemas/HistoryPage",
-                          "projects": "#/components/schemas/ProjectsPage",
-                          "course": "#/components/schemas/CoursePage",
-                          "series": "#/components/schemas/SeriesPage",
-                          "project": "#/components/schemas/ProjectPage",
-                          "status": "#/components/schemas/StatusPage",
-                          "evaluation": "#/components/schemas/EvaluationPage",
-                          "illustration": "#/components/schemas/IllustrationPage",
-                          "error": "#/components/schemas/ErrorPage"
-                        }
-                      }
-                    },
-                    {
-                      "$ref": "#/components/schemas/UiRedirect"
-                    },
-                    {
-                      "$ref": "#/components/schemas/UiError"
-                    }
-                  ],
-                  "title": "Response 409 Ui Evaluation Import Baseline Post Evaluation Baseline Import"
-                }
-              }
-            },
-            "description": "Conflict"
           }
         },
         "requestBody": {

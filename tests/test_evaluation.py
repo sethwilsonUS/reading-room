@@ -1475,3 +1475,158 @@ def test_cached_only_evaluation_works_on_sharded_and_legacy_monolithic_generatio
     assert rep_legacy['engines']['semantic']['overall']['uncached_queries'] == 1
     assert rep_legacy['engines']['combined']['overall']['evaluated_queries'] == 1
     assert rep_legacy['engines']['combined']['overall']['uncached_queries'] == 1
+
+
+def test_fsync_dir_propagates_ebadf_erofs_and_tolerates_unsupported_errnos(tmp_path, monkeypatch):
+    import errno as errno_mod
+    import os as os_mod
+
+    target = tmp_path / 'sync-dir'
+    target.mkdir()
+
+    for prop_errno in (errno_mod.EBADF, errno_mod.EROFS):
+        called = False
+
+        def fail_propagate(_fd, _err=prop_errno):
+            nonlocal called
+            called = True
+            raise OSError(_err, 'Simulated fsync failure', str(target))
+
+        monkeypatch.setattr(os_mod, 'fsync', fail_propagate)
+        with pytest.raises(OSError) as exc_info:
+            ev._fsync_dir(target)
+        assert called is True
+        assert exc_info.value.errno == prop_errno
+
+    unsupported_errnos = [
+        err for name in ('EINVAL', 'EOPNOTSUPP', 'ENOTSUP')
+        if (err := getattr(errno_mod, name, None)) is not None
+    ]
+    assert unsupported_errnos
+    for ok_errno in unsupported_errnos:
+        called = False
+
+        def fail_unsupported(_fd, _err=ok_errno):
+            nonlocal called
+            called = True
+            raise OSError(_err, 'Directory fsync unsupported')
+
+        monkeypatch.setattr(os_mod, 'fsync', fail_unsupported)
+        ev._fsync_dir(target)
+        assert called is True
+
+
+def test_jsonl_physical_newline_splitting_and_oserror_path_redaction(synthetic_library, tmp_path, monkeypatch):
+    import errno as errno_mod
+
+    lib, passages = synthetic_library
+    p_water = passages['Water and memory']['id']
+
+    # 1. External JSONL source containing literal U+2028, U+2029, and U+0085 inside JSON strings
+    #    must split strictly on physical LF/CRLF boundaries without fracturing rows.
+    ext_jsonl = tmp_path / 'unicode-lines.jsonl'
+    raw_ext = (
+        '{"query": "cedar\u2028lantern\u2029harbor", "notes": "note\u0085kept intact"}\r\n'
+        '{"query": "stone archway\u2028courtyard", "query_type": "direct"}\n'
+    )
+    ext_jsonl.write_bytes(raw_ext.encode('utf-8'))
+
+    # 2. Cached query JSONL inside .library/semantic/queries/<cfg>/ must likewise split strictly on physical LF/CRLF.
+    qcache_dir = lib.state / 'semantic' / 'queries' / 'cfg_unicode_jsonl'
+    qcache_dir.mkdir(parents=True, exist_ok=True)
+    raw_cache = '{"query": "bronze\u2028bell\u2029terrace", "query_type": "conceptual"}\r\n'
+    (qcache_dir / 'cached.jsonl').write_bytes(raw_cache.encode('utf-8'))
+
+    extracted = ev.extract_candidates(lib, sources=[ext_jsonl], populate_candidates=False)
+    assert extracted['added'] == 3
+    loaded = ev.load_golden_set(lib)
+    queries_by_text = {q['query']: q for q in loaded['queries']}
+    assert 'cedar lantern harbor' in queries_by_text
+    assert 'note\u0085kept intact' == queries_by_text['cedar lantern harbor']['notes']
+    assert 'stone archway courtyard' in queries_by_text
+    assert 'bronze bell terrace' in queries_by_text
+
+    # 3. OSError surfaced from baseline/report loaders or engine runners uses strerror without leaking OS paths.
+    secret_path = '/private/secret/eval-hidden/store.json'
+    baseline_fault_hit = False
+    report_fault_hit = False
+
+    def fail_baseline(_lib):
+        nonlocal baseline_fault_hit
+        baseline_fault_hit = True
+        raise OSError(errno_mod.EACCES, 'Permission denied', secret_path)
+
+    def fail_report(_lib, _report_id=None):
+        nonlocal report_fault_hit
+        report_fault_hit = True
+        raise OSError(errno_mod.EIO, 'Input/output error', secret_path)
+
+    monkeypatch.setattr(ev, 'load_pilot_baseline', fail_baseline)
+    monkeypatch.setattr(ev, 'load_report', fail_report)
+    snap = ev.evaluation_view_snapshot(lib)
+    assert baseline_fault_hit is True
+    assert report_fault_hit is True
+    assert 'Permission denied' in snap['status']['baseline_error']
+    assert secret_path not in snap['status']['baseline_error']
+    assert 'Input/output error' in snap['status']['latest_report_error']
+    assert secret_path not in snap['status']['latest_report_error']
+    assert all(secret_path not in w for w in snap['status']['warnings'])
+
+    approved = ev.add_query(
+        lib,
+        'copper lantern river',
+        query_type='direct',
+        relevant_passage_ids=[p_water],
+        status='approved',
+        populate_candidates=False,
+    )['query']
+
+    runner_fault_hit = False
+
+    def fail_runner(_lib, _query, _top_k, _opts):
+        nonlocal runner_fault_hit
+        runner_fault_hit = True
+        raise OSError(errno_mod.EACCES, 'Permission denied', secret_path)
+
+    spec = ev.EngineSpec(name='oserror_probe', description='Fault probe', runner=fail_runner, local_only=True)
+    report = ev.evaluate_golden_set(
+        lib,
+        engines=['oserror_probe'],
+        custom_engines={'oserror_probe': spec},
+        statuses=('approved',),
+        resamples=0,
+        include_baseline=True,
+        save=False,
+    )
+    assert runner_fault_hit is True
+    assert report['engines']['oserror_probe']['overall']['errored_queries'] == 1
+    row = next(r for r in report['details'] if r['query_id'] == approved['id'])
+    assert row['error'] == 'Permission denied'
+    assert secret_path not in row['error']
+    assert any('Permission denied' in w for w in report['warnings'])
+    assert all(secret_path not in w for w in report['warnings'])
+
+    # 4. Plain-text CLI report formatter tolerates malformed optional field types without crashing.
+    from book_library import evaluation_cli
+
+    malformed_report = {
+        'report_id': 'eval_malformed',
+        'query_count': 1,
+        'answerable_query_count': 1,
+        'no_support_query_count': 0,
+        'paid_requests_made': 0,
+        'config': {'ks': 'not-a-list'},
+        'engines': {
+            'exact': {
+                'overall': {'mrr': 'bad', 'hit_at': 'bad', 'latency_ms': {'median': True, 'p95': 'bad'}},
+                'by_query_type': {'direct': 'not-a-dict'},
+            },
+            'broken': 'not-a-dict',
+        },
+        'comparisons': ['not-a-dict'],
+        'baseline_reference': {'engines': {'exact': {'reported_metrics': {'mrr_at_10': True, 'known_anchor_hit_at_5': False}}}},
+        'warnings': 'not-a-list',
+    }
+    rendered = evaluation_cli.format_report_text(malformed_report)
+    assert 'Evaluation report eval_malformed' in rendered
+    assert 'MRR@10=n/a' in rendered

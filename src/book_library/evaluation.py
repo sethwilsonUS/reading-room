@@ -258,9 +258,21 @@ def _validate_seed(seed: Any) -> int:
 
 _UNSUPPORTED_DIR_FSYNC_ERRNOS = frozenset(
     err
-    for name in ('EINVAL', 'EBADF', 'EROFS', 'EOPNOTSUPP', 'ENOTSUP')
+    for name in ('EINVAL', 'EOPNOTSUPP', 'ENOTSUP')
     if (err := getattr(errno, name, None)) is not None
 )
+
+
+def _safe_exc_message(exc: BaseException) -> str:
+    """Format an exception message without exposing OS filesystem paths from OSError.filename."""
+    if isinstance(exc, OSError):
+        return exc.strerror or type(exc).__name__
+    return str(exc) or type(exc).__name__
+
+
+def _split_jsonl_lines(raw_text: str) -> list[str]:
+    """Split JSONL text strictly on physical LF/CRLF boundaries without splitting on U+2028/U+2029/U+0085."""
+    return [line.rstrip('\r') for line in raw_text.split('\n')]
 
 
 def _fsync_dir(path: Path) -> None:
@@ -969,12 +981,15 @@ def _iter_cached_query_records(lib) -> tuple[list[dict[str, Any]], dict[str, int
                     raw_bytes = _read_ordinary_bytes(child, label=child.name, max_bytes=MAX_SOURCE_FILE_BYTES, missing=_MISSING)
                     if raw_bytes is _MISSING:
                         continue
-                    lines = raw_bytes.decode('utf-8').splitlines()
+                    lines = _split_jsonl_lines(raw_bytes.decode('utf-8'))
                 except (OSError, UnicodeDecodeError, ValueError):
                     continue
                 for line in lines:
+                    stripped = line.strip(' \t')
+                    if not stripped:
+                        continue
                     try:
-                        entry_obj = _loads_strict_json(line)
+                        entry_obj = _loads_strict_json(stripped)
                     except (json.JSONDecodeError, ValueError):
                         continue
                     if isinstance(entry_obj, dict) and isinstance(entry_obj.get('query'), str) and entry_obj['query'].strip():
@@ -1084,8 +1099,8 @@ def _read_external_query_source(path: Path) -> list[dict[str, Any]]:
                 })
 
     if suffix == '.jsonl':
-        for line in raw_text.splitlines():
-            stripped = line.strip()
+        for line in _split_jsonl_lines(raw_text):
+            stripped = line.strip(' \t')
             if not stripped:
                 continue
             try:
@@ -1106,7 +1121,7 @@ def _read_external_query_source(path: Path) -> list[dict[str, Any]]:
         for item in items:
             add_entry(item)
     else:
-        for line in raw_text.splitlines():
+        for line in raw_text.replace('\r\n', '\n').replace('\r', '\n').split('\n'):
             stripped = line.strip()
             if not stripped or stripped.startswith('#'):
                 continue
@@ -1350,7 +1365,7 @@ def extract_candidates(
         if item.get('has_vector') and sidecar_engine and str(raw_query) == query_text and sidecar_engine not in cached_engines:
             cached_engines = sorted({*cached_engines, sidecar_engine})
         qtype = item.get('query_type')
-        if qtype not in QUERY_TYPES:
+        if not isinstance(qtype, str) or qtype not in QUERY_TYPES:
             qtype = classify_query_type(query_text)
         candidate = {
             'query': query_text,
@@ -2043,8 +2058,8 @@ def import_pilot_baseline(
             for d in engine_details:
                 rank = d.get('known_anchor_rank')
                 valid_rank = int(rank) if _is_real_int(rank) and rank > 0 else None
-                kind = str(d.get('kind') or 'direct')
-                qtype = kind if kind in QUERY_TYPES else 'direct'
+                raw_kind = d.get('kind')
+                qtype = raw_kind if isinstance(raw_kind, str) and raw_kind in QUERY_TYPES else 'direct'
                 lat_val = d.get('latency_ms')
                 synth_rows.append({
                     'query_type': qtype,
@@ -2606,7 +2621,12 @@ def evaluate_golden_set(
                         raise
                 except Exception as exc:
                     status_code = 'error'
-                    error_msg = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
+                    if isinstance(exc, OSError):
+                        error_msg = _safe_exc_message(exc)
+                    elif isinstance(exc, (ValueError, RuntimeError)):
+                        error_msg = str(exc) or type(exc).__name__
+                    else:
+                        error_msg = type(exc).__name__
                     if strict:
                         raise
                 observe_generation()
@@ -2793,7 +2813,10 @@ def evaluate_golden_set(
         try:
             baseline_ref = load_pilot_baseline(lib)
         except (OSError, ValueError) as exc:
-            warnings.append(f'Saved pilot baseline reference could not be loaded ({exc}); continuing without baseline reference.')
+            warnings.append(
+                f'Saved pilot baseline reference could not be loaded ({_safe_exc_message(exc)}); '
+                'continuing without baseline reference.'
+            )
     report_id = uid('eval')
     report = {
         'schema_version': REPORT_SCHEMA_VERSION,
@@ -2936,14 +2959,14 @@ def evaluation_view_snapshot(lib) -> dict[str, Any]:
     try:
         baseline = load_pilot_baseline(lib)
     except (OSError, ValueError) as exc:
-        baseline_error = f'Pilot baseline reference is unavailable: {exc}'
+        baseline_error = f'Pilot baseline reference is unavailable: {_safe_exc_message(exc)}'
         warnings.append(baseline_error)
     latest = None
     latest_report_error = ''
     try:
         latest = load_report(lib)
     except (OSError, ValueError) as exc:
-        latest_report_error = f'Latest evaluation report is unavailable: {exc}'
+        latest_report_error = f'Latest evaluation report is unavailable: {_safe_exc_message(exc)}'
         warnings.append(latest_report_error)
     cache_info = inspect_query_cache(lib)
     latest_summary = None

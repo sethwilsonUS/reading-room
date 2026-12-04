@@ -378,3 +378,58 @@ def test_evaluation_web_corrupt_sidecars_extra_not_relevant_and_concurrent_edge_
     imp_err = _page_data(failed_imp, status=400)
     assert 'could not read the frozen pilot' in imp_err['error'].lower()
     assert '/private/secret' not in imp_err['error']
+
+
+def test_evaluation_openapi_error_schemas_and_validation_status(eval_client):
+    client, _lib = eval_client
+    schema = client.app.openapi()
+    paths = schema['paths']
+
+    # 1. GET /api/ui/evaluation documents 400/403/404 UiError, omits inapplicable 409 and 422,
+    #    and runtime query validation errors return HTTP 400 UiError (never 422).
+    get_resps = paths['/api/ui/evaluation']['get']['responses']
+    assert '422' not in get_resps
+    assert '409' not in get_resps
+    for code in ('400', '403', '404'):
+        assert get_resps[code]['content']['application/json']['schema']['$ref'] == '#/components/schemas/UiError'
+
+    too_long = client.get('/api/ui/evaluation?status=' + ('x' * 40))
+    assert too_long.status_code == 400
+    assert isinstance(too_long.json().get('error'), str)
+
+    # 2. Evaluation POST routes (both /api/ui/evaluation/* and raw /evaluation/*) accurately declare
+    #    EvaluationPage | UiError for HTTP 400/409 and omit inapplicable statuses.
+    def _union_refs(resp_obj):
+        sch = resp_obj['content']['application/json']['schema']
+        return {entry['$ref'] for entry in sch['anyOf']}
+
+    expected_page_or_error = {'#/components/schemas/EvaluationPage', '#/components/schemas/UiError'}
+    for path, has_404, has_409 in (
+        ('/api/ui/evaluation/judge', True, True),
+        ('/api/ui/evaluation/refresh-candidates', True, True),
+        ('/api/ui/evaluation/add', False, True),
+        ('/api/ui/evaluation/baseline/import', False, False),
+    ):
+        resps = paths[path]['post']['responses']
+        assert _union_refs(resps['400']) == expected_page_or_error
+        assert resps['403']['content']['application/json']['schema']['$ref'] == '#/components/schemas/UiError'
+        assert ('404' in resps) is has_404
+        assert ('409' in resps) is has_409
+        if has_409:
+            assert _union_refs(resps['409']) == expected_page_or_error
+
+    for path, has_404, has_409 in (
+        ('/evaluation/judge', True, True),
+        ('/evaluation/refresh-candidates', True, True),
+        ('/evaluation/add', False, True),
+        ('/evaluation/baseline/import', False, False),
+    ):
+        resps = paths[path]['post']['responses']
+        assert '303' in resps and 'content' not in resps['303']
+        assert '200' not in resps
+        assert _union_refs(resps['400']) == expected_page_or_error
+        assert resps['403']['content']['application/json']['schema']['$ref'] == '#/components/schemas/UiError'
+        assert ('404' in resps) is has_404
+        assert ('409' in resps) is has_409
+        if has_409:
+            assert _union_refs(resps['409']) == expected_page_or_error
