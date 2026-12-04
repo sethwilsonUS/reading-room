@@ -6368,6 +6368,22 @@ def test_semantic_build_needed_and_sync_rebuild_malformed_work_id_metadata(tmp_p
     assert rebuilt_direct['excluded_local_only_work_ids'] == [restricted_id]
     assert disk_guard.semantic_build_needed(lib) is False
 
+    # Malformed authorized_files=[{}] or files=[{}] must NOT pass the unchanged shortcut;
+    # both semantic_build_needed() and build_index() must require and perform a clean rebuild.
+    for bad_key in ('authorized_files', 'files'):
+        prev_gen = read_json(current_path)['generation']
+        atomic_json(current_path, {**read_json(current_path), bad_key: [{}]})
+        assert disk_guard.semantic_build_needed(lib) is True
+        est = semantic_library.estimate_update_disk(lib)
+        assert est['estimated_written_bytes'] > 0
+        rebuilt_bad = semantic_library.build_index(lib)
+        assert rebuilt_bad['changed'] is True
+        assert rebuilt_bad['generation'] != prev_gen
+        assert isinstance(rebuilt_bad['authorized_files'], dict)
+        assert isinstance(rebuilt_bad['files'], dict)
+        assert open_id in rebuilt_bad['works']
+        assert disk_guard.semantic_build_needed(lib) is False
+
 
 def test_build_index_prepublish_checks_empty_work_and_exclusion_drift(tmp_path, monkeypatch):
     root = tmp_path / 'empty_work_prepublish'

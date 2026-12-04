@@ -2120,6 +2120,7 @@ def semantic_build_needed(lib, *, force: bool = False, allowed_file_ids=None, so
     from .semantic_library import (
         _approved,
         _current,
+        _generation_authorized_files,
         _generation_ready,
         _generation_work_ids,
         _merge_intake_scope,
@@ -2144,17 +2145,14 @@ def semantic_build_needed(lib, *, force: bool = False, allowed_file_ids=None, so
         return True
     current_indexed_works = _generation_work_ids(current, allow_empty=not bool(current.get('windows')))
     current_excluded_valid = _valid_work_id_set(current.get('excluded_local_only_work_ids', []), allow_empty=True)
-    current_auth_files = (
-        set(current.get('authorized_files', ()))
-        if isinstance(current.get('authorized_files'), dict)
-        else set()
-    )
+    current_auth_files = _generation_authorized_files(current)
     exact_gen = lib._active().get('generation')
     if (
         current.get('engine') == engine
         and exact_gen
         and current_indexed_works is not None
         and current_excluded_valid is not None
+        and current_auth_files is not None
         and current.get('exact_generation') == exact_gen
         and current.get('allowed_file_ids') == merged_ids
         and sorted(current_excluded_valid) == current_excluded

@@ -140,6 +140,23 @@ def _generation_work_ids(info, *, allow_empty: bool = False) -> set[str] | None:
     return _valid_work_id_set(info.get('work_ids'), allow_empty=allow_empty)
 
 
+def _generation_authorized_files(info) -> set[str] | None:
+    if not isinstance(info, dict):
+        return None
+    result: set[str] = set()
+    for key in ('authorized_files', 'files'):
+        if key not in info:
+            continue
+        raw = info[key]
+        if not isinstance(raw, dict):
+            return None
+        for fid, binding in raw.items():
+            if not isinstance(fid, str) or not fid or not isinstance(binding, dict):
+                return None
+            result.add(fid)
+    return result
+
+
 def _settings(lib):
     return read_json(lib.state / 'config.json', {}).get('semantic', {})
 
@@ -2006,9 +2023,10 @@ def _merge_intake_scope(lib, file_ids, current, engine, source_bindings=None):
         bindings[fid] = {'sha256': binding['sha256']}
     # Reuse already-published permission only for the same provider and exact
     # same source bytes. Retain these bindings through snapshot construction.
-    prior_bindings = current.get('authorized_files', current.get('files', {})) if current.get('engine') == engine else {}
+    raw_prior = current.get('authorized_files') if 'authorized_files' in current else current.get('files', {})
+    prior_bindings = raw_prior if (current.get('engine') == engine and isinstance(raw_prior, dict)) else {}
     for fid, binding in prior_bindings.items():
-        if fid in restricted_files:
+        if not isinstance(fid, str) or not fid or not isinstance(binding, dict) or fid in restricted_files:
             continue
         record = catalog.get(fid, {})
         if (record.get('sha256') == binding.get('sha256') and record.get('available')
@@ -2129,11 +2147,7 @@ def estimate_update_disk(
     current_excluded = sorted(restricted_works)
     current_indexed_works = _generation_work_ids(current, allow_empty=not bool(current.get('windows')))
     current_excluded_valid = _valid_work_id_set(current.get('excluded_local_only_work_ids', []), allow_empty=True)
-    current_auth_files = (
-        set(current.get('authorized_files', ()))
-        if isinstance(current.get('authorized_files'), dict)
-        else set()
-    )
+    current_auth_files = _generation_authorized_files(current)
 
     # When not forced and all published artifacts are intact for the matching exact
     # generation and scope, build_index(force=False) returns unchanged without opening
@@ -2143,6 +2157,7 @@ def estimate_update_disk(
         and current_ready
         and current_indexed_works is not None
         and current_excluded_valid is not None
+        and current_auth_files is not None
         and current.get('exact_generation') == exact_active.get('generation')
         and current.get('allowed_file_ids') == allowed_file_ids
         and sorted(current_excluded_valid) == current_excluded
@@ -2747,14 +2762,11 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                 current_excluded = []
             current_indexed_works = _generation_work_ids(current, allow_empty=not bool(current.get('windows')))
             current_excluded_valid = _valid_work_id_set(current.get('excluded_local_only_work_ids', []), allow_empty=True)
-            current_auth_files = (
-                set(current.get('authorized_files', ()))
-                if isinstance(current.get('authorized_files'), dict)
-                else set()
-            )
+            current_auth_files = _generation_authorized_files(current)
             if (not force and current.get('engine') == engine
                     and current_indexed_works is not None
                     and current_excluded_valid is not None
+                    and current_auth_files is not None
                     and current.get('exact_generation') == lib._active().get('generation')
                     and current.get('allowed_file_ids') == allowed_file_ids
                     and sorted(current_excluded_valid) == current_excluded
