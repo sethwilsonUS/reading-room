@@ -2212,77 +2212,116 @@ def _retain_generations(lib):
         return {'applied': False, 'error': type(exc).__name__}
 
 
+def _lstat_path_kind(path: Path) -> str:
+    """Classify ``path`` via ``os.lstat`` without conflating I/O or permission errors with absence."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return 'missing'
+    except OSError:
+        return 'error'
+    if stat.S_ISLNK(st.st_mode):
+        return 'symlink'
+    if stat.S_ISDIR(st.st_mode):
+        return 'dir'
+    if stat.S_ISREG(st.st_mode):
+        return 'file'
+    return 'other'
+
+
+def _require_ordinary_dir(path: Path, message: str) -> None:
+    """Reject symlinked, non-directory, or unreadable paths while allowing genuine absence."""
+    kind = _lstat_path_kind(path)
+    if kind not in ('missing', 'dir'):
+        raise ValueError(message)
+
+
 def _cleanup_uncommitted_build(root: Path, generation: str | None, created_shards: list[str]) -> None:
     """Clean up only uncommitted artifacts from this failed/interrupted build."""
+    if _lstat_path_kind(root) != 'dir':
+        return
     if generation is not None:
-        folder = root / 'generations' / generation
-        removed_folder = False
-        try:
-            if folder.exists() and _plain(folder, directory=True):
+        gen_dir = root / 'generations'
+        gen_dir_kind = _lstat_path_kind(gen_dir)
+        if gen_dir_kind == 'missing':
+            try:
+                finish_operation(root, 'generation', generation)
+            except (OSError, ValueError):
+                pass
+        elif gen_dir_kind == 'dir':
+            folder = gen_dir / generation
+            folder_kind = _lstat_path_kind(folder)
+            if folder_kind == 'dir':
                 try:
                     children = list(folder.iterdir())
                 except OSError:
                     children = None
                 if children is not None:
                     for child in children:
-                        if _plain(child):
+                        if _lstat_path_kind(child) == 'file':
                             try:
-                                child.unlink(missing_ok=True)
+                                child.unlink()
                             except OSError:
                                 pass
                     try:
                         folder.rmdir()
                     except OSError:
                         pass
-            removed_folder = not folder.exists() and not folder.is_symlink()
-        except OSError:
-            removed_folder = False
-        if removed_folder:
-            gen_dir = root / 'generations'
-            synced = True
-            try:
-                if gen_dir.exists() or gen_dir.is_symlink():
-                    if not _plain(gen_dir, directory=True):
-                        synced = False
-                    else:
-                        _fsync_dir(gen_dir)
-            except OSError:
-                synced = False
-            if synced:
+                folder_kind = _lstat_path_kind(folder)
+            if folder_kind == 'missing' and _lstat_path_kind(gen_dir) == 'dir':
                 try:
-                    finish_operation(root, 'generation', generation)
-                except (OSError, ValueError):
-                    pass
-    cleaned_shards: list[str] = []
-    for shard_id in created_shards:
-        removed_all = True
-        for path in _shard_files(root, shard_id):
-            try:
-                if path.exists() and _plain(path):
-                    path.unlink(missing_ok=True)
-                elif path.exists() or path.is_symlink():
-                    removed_all = False
-            except OSError:
-                removed_all = False
-        if removed_all:
-            cleaned_shards.append(shard_id)
-    if cleaned_shards:
-        shards_dir = root / 'shards'
-        synced = True
-        try:
-            if shards_dir.exists() or shards_dir.is_symlink():
-                if not _plain(shards_dir, directory=True):
+                    _fsync_dir(gen_dir)
+                    synced = True
+                except OSError:
                     synced = False
-                else:
-                    _fsync_dir(shards_dir)
-        except OSError:
-            synced = False
-        if synced:
-            for shard_id in cleaned_shards:
+                if synced:
+                    try:
+                        finish_operation(root, 'generation', generation)
+                    except (OSError, ValueError):
+                        pass
+    if created_shards:
+        shards_dir = root / 'shards'
+        shards_dir_kind = _lstat_path_kind(shards_dir)
+        if shards_dir_kind == 'missing':
+            for shard_id in created_shards:
                 try:
                     finish_operation(root, 'shard', shard_id)
                 except (OSError, ValueError):
                     pass
+        elif shards_dir_kind == 'dir':
+            cleaned_shards: list[str] = []
+            for shard_id in created_shards:
+                removed_all = True
+                for path in _shard_files(root, shard_id):
+                    kind = _lstat_path_kind(path)
+                    if kind == 'missing':
+                        continue
+                    if kind == 'file':
+                        try:
+                            path.unlink()
+                        except FileNotFoundError:
+                            continue
+                        except OSError:
+                            removed_all = False
+                            continue
+                        if _lstat_path_kind(path) != 'missing':
+                            removed_all = False
+                    else:
+                        removed_all = False
+                if removed_all:
+                    cleaned_shards.append(shard_id)
+            if cleaned_shards and _lstat_path_kind(shards_dir) == 'dir':
+                try:
+                    _fsync_dir(shards_dir)
+                    synced = True
+                except OSError:
+                    synced = False
+                if synced:
+                    for shard_id in cleaned_shards:
+                        try:
+                            finish_operation(root, 'shard', shard_id)
+                        except (OSError, ValueError):
+                            pass
 
 
 def _build_semantic_shard(
@@ -2297,10 +2336,12 @@ def _build_semantic_shard(
 
     Returns ``(manifest_work_entry, transient_overhead_bytes)``.
     """
+    if _lstat_path_kind(root) != 'dir':
+        raise ValueError('Semantic state requires an ordinary directory.')
     shards_dir = root / 'shards'
-    if (shards_dir.exists() or shards_dir.is_symlink()) and not _plain(shards_dir, directory=True):
-        raise ValueError('Semantic shards require an ordinary directory.')
-    shards_dir.mkdir(parents=True, exist_ok=True)
+    _require_ordinary_dir(shards_dir, 'Semantic shards require an ordinary directory.')
+    shards_dir.mkdir(exist_ok=True)
+    _require_ordinary_dir(shards_dir, 'Semantic shards require an ordinary directory.')
     begin_operation(root, 'shard', shard_id, action='build')
     pending_db = shards_dir / f'{shard_id}.pending.sqlite3'
     final_db = shards_dir / f'{shard_id}.sqlite3'
@@ -2415,10 +2456,11 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
     had_prior_prep = False
     lock_created = not (root / 'writer.lock').exists()
     with writer(root):
-        if (root.exists() or root.is_symlink()) and not _plain(root, directory=True):
-            raise ValueError('Semantic state requires an ordinary directory.')
+        _require_ordinary_dir(root, 'Semantic state requires an ordinary directory.')
+        _require_ordinary_dir(root / 'generations', 'Semantic generations require an ordinary directory.')
+        _require_ordinary_dir(root / 'shards', 'Semantic shards require an ordinary directory.')
         pointer = root / 'current.json'
-        if (pointer.exists() or pointer.is_symlink()) and not _plain(pointer):
+        if _lstat_path_kind(pointer) not in ('missing', 'file'):
             raise ValueError('Semantic current pointer must be an ordinary file.')
         _require_valid_operations(root)
         for attempt in range(2):
@@ -2630,10 +2672,17 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
             _progress(lib, engine, 'building_index', completed_windows=min(snapshot['windows'], embedded + cached), total_windows=snapshot['windows'])
 
             # Phase 3: stage generation folder and build ONLY new/changed per-work shards.
+            if _lstat_path_kind(root) != 'dir':
+                raise ValueError('Semantic state requires an ordinary directory.')
+            gen_dir = root / 'generations'
+            _require_ordinary_dir(gen_dir, 'Semantic generations require an ordinary directory.')
+            _require_ordinary_dir(root / 'shards', 'Semantic shards require an ordinary directory.')
             generation = uid('sem')
-            folder = root / 'generations' / generation
+            folder = gen_dir / generation
             begin_operation(root, 'generation', generation, snapshot_id=snapshot['snapshot_id'])
-            folder.mkdir(parents=True, exist_ok=True)
+            gen_dir.mkdir(exist_ok=True)
+            _require_ordinary_dir(gen_dir, 'Semantic generations require an ordinary directory.')
+            folder.mkdir()
 
             works_entries: dict[str, dict[str, Any]] = {}
             work_order: list[str] = []

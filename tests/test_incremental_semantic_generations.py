@@ -2845,3 +2845,166 @@ def test_build_index_stops_before_next_rebuilt_shard_when_exact_generation_chang
     assert not list((sem_root / 'generations').glob('sem_*'))
     assert not list((sem_root / 'shards').glob(f'{shards_started[0]}*'))
     assert not list((sem_root / 'operations').glob('*.json'))
+
+
+def test_build_and_cleanup_refuse_symlinked_generations_and_shards_parents(tmp_path, monkeypatch):
+    from book_library.semantic_retention import begin_operation
+
+    books = tmp_path / 'books'
+    alpha_doc = docx(
+        books / 'Alpha' / 'Alpha.docx',
+        [('Heading1', 'One'), 'Alpha slate tiles channel rainwater cleanly into cisterns.'],
+    )
+    lib = seed(books, [{'title': 'Alpha Book', 'paths': [alpha_doc]}])
+    _enable_openai(lib)
+    calls = _install_fake_openai(monkeypatch, lib.state)
+
+    sem_root = sem._root(lib)
+    sem_root.mkdir(parents=True, exist_ok=True)
+    outside_gens = tmp_path / 'outside_gens'
+    outside_gens.mkdir()
+    outside_shards = tmp_path / 'outside_shards'
+    outside_shards.mkdir()
+
+    # 1. build_index rejects symlinked generations/ before making any paid requests or writing through the link.
+    (sem_root / 'generations').symlink_to(outside_gens)
+    with pytest.raises(ValueError, match='Semantic generations require an ordinary directory'):
+        sem.build_index(lib)
+    assert calls == []
+    assert list(outside_gens.iterdir()) == []
+    assert not (sem_root / 'operations').exists() or not list((sem_root / 'operations').glob('*.json'))
+    (sem_root / 'generations').unlink()
+
+    # 2. build_index rejects symlinked shards/ before making any paid requests or writing through the link.
+    (sem_root / 'shards').symlink_to(outside_shards)
+    with pytest.raises(ValueError, match='Semantic shards require an ordinary directory'):
+        sem.build_index(lib)
+    assert calls == []
+    assert list(outside_shards.iterdir()) == []
+    (sem_root / 'shards').unlink()
+
+    # 3. _cleanup_uncommitted_build skips symlinked generations/ (keeping outside files and generation journal)
+    # while still cleaning validated ordinary shards/.
+    gen_sym = 'sem_' + 'a' * 20
+    shard_ok = 'semshard_' + 'b' * 20
+    outside_gen_folder = outside_gens / gen_sym
+    outside_gen_folder.mkdir()
+    sentinel_gen = outside_gen_folder / 'sentinel.txt'
+    sentinel_gen.write_text('do-not-delete')
+    (sem_root / 'generations').symlink_to(outside_gens)
+    (sem_root / 'shards').mkdir()
+    (sem_root / 'shards' / f'{shard_ok}.usearch').write_bytes(b'shard-idx')
+    (sem_root / 'shards' / f'{shard_ok}.sqlite3').write_bytes(b'shard-win')
+    begin_operation(sem_root, 'generation', gen_sym, snapshot_id='a' * 64, action='build')
+    begin_operation(sem_root, 'shard', shard_ok, action='build')
+
+    sem._cleanup_uncommitted_build(sem_root, gen_sym, [shard_ok])
+
+    assert sentinel_gen.is_file() and sentinel_gen.read_text() == 'do-not-delete'
+    assert (sem_root / 'operations' / f'generation-{gen_sym}.json').is_file()
+    assert not list((sem_root / 'shards').glob(f'{shard_ok}*'))
+    assert not (sem_root / 'operations' / f'shard-{shard_ok}.json').exists()
+    (sem_root / 'generations').unlink()
+    (sem_root / 'operations' / f'generation-{gen_sym}.json').unlink()
+
+    # 4. Symmetric: _cleanup_uncommitted_build skips symlinked shards/ (keeping outside files and shard journal)
+    # while still cleaning validated ordinary generations/.
+    gen_ok = 'sem_' + 'c' * 20
+    shard_sym = 'semshard_' + 'd' * 20
+    (sem_root / 'generations').mkdir()
+    (sem_root / 'generations' / gen_ok).mkdir()
+    (sem_root / 'generations' / gen_ok / 'draft.json').write_text('{}')
+    (sem_root / 'shards').rmdir()
+    sentinel_shard = outside_shards / f'{shard_sym}.usearch'
+    sentinel_shard.write_bytes(b'keep-outside')
+    (sem_root / 'shards').symlink_to(outside_shards)
+    begin_operation(sem_root, 'generation', gen_ok, snapshot_id='c' * 64, action='build')
+    begin_operation(sem_root, 'shard', shard_sym, action='build')
+
+    sem._cleanup_uncommitted_build(sem_root, gen_ok, [shard_sym])
+
+    assert sentinel_shard.is_file() and sentinel_shard.read_bytes() == b'keep-outside'
+    assert (sem_root / 'operations' / f'shard-{shard_sym}.json').is_file()
+    assert not (sem_root / 'generations' / gen_ok).exists()
+    assert not (sem_root / 'operations' / f'generation-{gen_ok}.json').exists()
+
+
+def test_cleanup_uncommitted_build_preserves_journal_on_lstat_eio_while_cleaning_other_artifacts(
+    tmp_path, monkeypatch
+):
+    import errno
+    import os
+    from book_library.semantic_retention import begin_operation
+
+    sem_root = tmp_path / 'semantic'
+    gen_dir = sem_root / 'generations'
+    shards_dir = sem_root / 'shards'
+    gen_dir.mkdir(parents=True)
+    shards_dir.mkdir(parents=True)
+
+    # 1. os.lstat EIO on generation folder MUST preserve generation journal (never treat EIO as absent)
+    # while still cleaning independently tracked shards.
+    gen_eio = 'sem_' + '1' * 20
+    shard_ok1 = 'semshard_' + '2' * 20
+    gen_folder = gen_dir / gen_eio
+    gen_folder.mkdir()
+    (gen_folder / 'draft.json').write_text('{}')
+    (shards_dir / f'{shard_ok1}.usearch').write_bytes(b'idx1')
+    (shards_dir / f'{shard_ok1}.sqlite3').write_bytes(b'win1')
+    begin_operation(sem_root, 'generation', gen_eio, snapshot_id='1' * 64, action='build')
+    begin_operation(sem_root, 'shard', shard_ok1, action='build')
+
+    real_lstat = os.lstat
+    gen_eio_injected = [False]
+
+    def lstat_fail_gen(path, *args, **kwargs):
+        if Path(path) == gen_folder:
+            gen_eio_injected[0] = True
+            raise OSError(errno.EIO, 'synthetic generation folder lstat EIO')
+        return real_lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'lstat', lstat_fail_gen)
+        sem._cleanup_uncommitted_build(sem_root, gen_eio, [shard_ok1])
+
+    assert gen_eio_injected[0] is True
+    assert gen_folder.is_dir()
+    assert (sem_root / 'operations' / f'generation-{gen_eio}.json').is_file()
+    assert not list(shards_dir.glob(f'{shard_ok1}*'))
+    assert not (sem_root / 'operations' / f'shard-{shard_ok1}.json').exists()
+
+    # 2. os.lstat EIO on one shard file MUST preserve that shard's journal while still cleaning
+    # the validated generation folder and sibling shards.
+    gen_ok2 = 'sem_' + '3' * 20
+    shard_eio = 'semshard_' + '4' * 20
+    shard_ok2 = 'semshard_' + '5' * 20
+    gen_folder2 = gen_dir / gen_ok2
+    gen_folder2.mkdir()
+    (gen_folder2 / 'draft.json').write_text('{}')
+    bad_shard_file = shards_dir / f'{shard_eio}.usearch'
+    bad_shard_file.write_bytes(b'bad-shard')
+    (shards_dir / f'{shard_ok2}.usearch').write_bytes(b'idx2')
+    (shards_dir / f'{shard_ok2}.sqlite3').write_bytes(b'win2')
+    begin_operation(sem_root, 'generation', gen_ok2, snapshot_id='3' * 64, action='build')
+    begin_operation(sem_root, 'shard', shard_eio, action='build')
+    begin_operation(sem_root, 'shard', shard_ok2, action='build')
+
+    shard_eio_injected = [False]
+
+    def lstat_fail_shard(path, *args, **kwargs):
+        if Path(path) == bad_shard_file:
+            shard_eio_injected[0] = True
+            raise OSError(errno.EIO, 'synthetic shard file lstat EIO')
+        return real_lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'lstat', lstat_fail_shard)
+        sem._cleanup_uncommitted_build(sem_root, gen_ok2, [shard_eio, shard_ok2])
+
+    assert shard_eio_injected[0] is True
+    assert bad_shard_file.is_file()
+    assert (sem_root / 'operations' / f'shard-{shard_eio}.json').is_file()
+    assert not gen_folder2.exists()
+    assert not (sem_root / 'operations' / f'generation-{gen_ok2}.json').exists()
+    assert not list(shards_dir.glob(f'{shard_ok2}*'))
+    assert not (sem_root / 'operations' / f'shard-{shard_ok2}.json').exists()
