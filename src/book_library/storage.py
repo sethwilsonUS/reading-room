@@ -108,7 +108,20 @@ def writer(state):
         finally: fcntl.flock(lock, fcntl.LOCK_UN)
 
 
+def _is_valid_jsonl_tail(tail: bytes) -> bool:
+    """Return True when an unterminated trailing fragment is a complete UTF-8 JSON row."""
+    stripped = tail.rstrip(b'\r')
+    if not stripped.strip():
+        return False
+    try:
+        json.loads(stripped.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return True
+
+
 def append_jsonl(path, record):
+    encoded = (json.dumps(record, ensure_ascii=False) + '\n').encode('utf-8')
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -126,12 +139,21 @@ def append_jsonl(path, record):
                 pass
             raise
     elif path.stat().st_size:
-        with path.open('rb') as existing:
-            existing.seek(-1,2); terminated=existing.read(1)==b'\n'
-        if not terminated:
-            with path.open('a') as boundary: boundary.write('\n'); boundary.flush(); os.fsync(boundary.fileno())
-    with path.open('a') as f:
-        f.write(json.dumps(record, ensure_ascii=False) + '\n'); f.flush(); os.fsync(f.fileno())
+        with path.open('r+b') as existing:
+            existing.seek(-1, os.SEEK_END)
+            if existing.read(1) != b'\n':
+                existing.seek(0)
+                raw = existing.read()
+                tail_start = raw.rfind(b'\n') + 1
+                if _is_valid_jsonl_tail(raw[tail_start:]):
+                    existing.seek(0, os.SEEK_END)
+                    existing.write(b'\n')
+                else:
+                    existing.truncate(tail_start)
+                existing.flush()
+                os.fsync(existing.fileno())
+    with path.open('ab') as f:
+        f.write(encoded); f.flush(); os.fsync(f.fileno())
 
 
 def append_jsonl_batch(path, records):
@@ -142,12 +164,16 @@ def append_jsonl_batch(path, records):
     """
     if not records:
         return
+    appended = ''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in records).encode('utf-8')
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     previous = path.read_bytes() if path.exists() else b''
     if previous and not previous.endswith(b'\n'):
-        previous += b'\n'
-    appended = ''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in records).encode('utf-8')
+        tail_start = previous.rfind(b'\n') + 1
+        if _is_valid_jsonl_tail(previous[tail_start:]):
+            previous += b'\n'
+        else:
+            previous = previous[:tail_start]
     fd, name = tempfile.mkstemp(prefix='.' + path.name, dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as stream:

@@ -299,7 +299,9 @@ def test_disabled_project_records_nothing_and_creates_no_directory_across_all_pa
     lib = env['lib']
     standalone = lib.create_project(title='Private Reflection')
     assert standalone['work_record_enabled'] is False
-    record_dir = lib.state / WORK_RECORDS_DIRNAME / standalone['id']
+    work_records_dir = lib.state / WORK_RECORDS_DIRNAME
+    record_dir = work_records_dir / standalone['id']
+    assert not work_records_dir.exists()
     assert not record_dir.exists()
 
     # 1. mark_read (unit & passage)
@@ -385,12 +387,15 @@ def test_disabled_project_records_nothing_and_creates_no_directory_across_all_pa
         assert r_ver.json()['recorded'] is False
         assert r_ver.json()['entry'] is None
 
-    # CRITICAL INVARIANT: directory was NEVER created and entry count is ZERO.
+    # CRITICAL INVARIANT: neither the shared work-records directory nor the Project subdirectory is ever created.
+    assert not work_records_dir.exists()
     assert not record_dir.exists()
     wr = lib.project_work_record(standalone['id'])
     assert wr['enabled'] is False
     assert wr['verification']['status'] == 'empty'
     assert wr['verification']['entry_count'] == 0
+    assert not work_records_dir.exists()
+    assert not record_dir.exists()
 
 
 def test_ui_cli_and_simulated_mcp_share_single_recording_function_with_distinct_actors(tmp_path, monkeypatch):
@@ -3507,19 +3512,18 @@ def test_durability_barriers_jsonl_corruption_selection_ops_and_replay_edge_case
     assert not work_records.pending_activities_path(lib, proj['id']).exists()
     assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_dir_fault + 1
 
-    # 4. Series title saves and toggles never fail on an unreadable journal or pending governance belonging to an unaffected child.
+    # 4a. Same-value Series save never touches child governance, tampered logs, or unreadable child journals.
     import os as _os
-    series = lib.create_series(title='Original Series Title', work_record_enabled=True)
-    child_override = lib.create_project(title='Overridden Child', series_id=series['id'], work_record_enabled=True)
-    child_inherit = lib.create_project(title='Inheriting Child', series_id=series['id'])
-    bad_child_pending = work_records.pending_activities_path(lib, child_override['id'])
-    bad_child_pending.parent.mkdir(parents=True, exist_ok=True)
-    bad_child_pending.write_text('{corrupt\n', encoding='utf-8')
-    # Also simulate a broken/tampered pending governance event on child_override:
-    # a title-only series save (with unchanged work_record_enabled=True) MUST NOT touch child governance or journals.
+    series_rename = lib.create_series(title='Original Series Title', work_record_enabled=True)
+    child_rename_override = lib.create_project(
+        title='Overridden Child Rename', series_id=series_rename['id'], work_record_enabled=True
+    )
+    bad_rename_pending = work_records.pending_activities_path(lib, child_rename_override['id'])
+    bad_rename_pending.parent.mkdir(parents=True, exist_ok=True)
+    bad_rename_pending.write_text('{corrupt\n', encoding='utf-8')
     store_path = lib.state / 'projects.json'
-    saved_store = json.loads(store_path.read_text(encoding='utf-8'))
-    saved_store['projects'][child_override['id']]['work_record_pending_event'] = {
+    rename_store = json.loads(store_path.read_text(encoding='utf-8'))
+    stuck_governance = {
         'entry_id': 'wre_stuck_gov_1',
         'entry_type': 'work_record_disabled',
         'producer': 'reading_room',
@@ -3527,21 +3531,39 @@ def test_durability_barriers_jsonl_corruption_selection_ops_and_replay_edge_case
         'details': {'enabled': False, 'source': 'project'},
         'target_updates': {'work_record_enabled': False},
     }
-    storage_mod.atomic_json(store_path, saved_store)
-    child_log = lib.state / WORK_RECORDS_DIRNAME / child_override['id'] / 'entries.jsonl'
-    orig_child_log = child_log.read_bytes()
-    child_log.write_bytes(orig_child_log + b'{"tampered":true}\n')
-    renamed_series = lib.update_series(series['id'], title='Renamed Series Title', work_record_enabled=True)
+    rename_store['projects'][child_rename_override['id']]['work_record_pending_event'] = stuck_governance
+    storage_mod.atomic_json(store_path, rename_store)
+    child_log = lib.state / WORK_RECORDS_DIRNAME / child_rename_override['id'] / 'entries.jsonl'
+    tampered_child_log = child_log.read_bytes() + b'{"tampered":true}\n'
+    child_log.write_bytes(tampered_child_log)
+    renamed_series = lib.update_series(series_rename['id'], title='Renamed Series Title', work_record_enabled=True)
     assert renamed_series['title'] == 'Renamed Series Title'
-    # Restore child_override governance/log before testing series toggle with corrupt overridden-child pending journal.
-    child_log.write_bytes(orig_child_log)
-    saved_store['projects'][child_override['id']].pop('work_record_pending_event', None)
-    storage_mod.atomic_json(store_path, saved_store)
-    # Toggling series work_record_enabled flushes inheriting children while leaving overridden child untouched.
-    toggled_series = lib.update_series(series['id'], work_record_enabled=False)
+    # Verify persisted Series title and untouched broken child governance/log/journal from disk.
+    assert lib.series(series_rename['id'])['title'] == 'Renamed Series Title'
+    persisted_rename_store = json.loads(store_path.read_text(encoding='utf-8'))
+    assert persisted_rename_store['series'][series_rename['id']]['title'] == 'Renamed Series Title'
+    assert persisted_rename_store['projects'][child_rename_override['id']]['work_record_pending_event'] == stuck_governance
+    assert child_log.read_bytes() == tampered_child_log
+    assert bad_rename_pending.read_text(encoding='utf-8') == '{corrupt\n'
+
+    # 4b. Actual Series toggle uses an independent fixture: flushes inheriting children while leaving
+    #     an overridden child and its corrupt pending activity journal untouched on disk.
+    series_toggle = lib.create_series(title='Toggle Series', work_record_enabled=True)
+    child_toggle_override = lib.create_project(
+        title='Overridden Child Toggle', series_id=series_toggle['id'], work_record_enabled=True
+    )
+    child_toggle_inherit = lib.create_project(title='Inheriting Child Toggle', series_id=series_toggle['id'])
+    bad_toggle_pending = work_records.pending_activities_path(lib, child_toggle_override['id'])
+    bad_toggle_pending.parent.mkdir(parents=True, exist_ok=True)
+    bad_toggle_pending.write_text('{corrupt\n', encoding='utf-8')
+    toggled_series = lib.update_series(series_toggle['id'], work_record_enabled=False)
     assert toggled_series['work_record_enabled'] is False
-    assert lib.project(child_inherit['id'])['work_record_enabled'] is False
-    bad_child_pending.unlink()
+    assert lib.series(series_toggle['id'])['work_record_enabled'] is False
+    assert lib.project(child_toggle_inherit['id'])['work_record_enabled'] is False
+    assert lib.project(child_toggle_override['id'])['work_record_enabled'] is True
+    assert bad_toggle_pending.read_text(encoding='utf-8') == '{corrupt\n'
+    bad_toggle_pending.unlink()
+    bad_rename_pending.unlink()
 
     # Non-regular file (FIFO) in place of primary log fails closed without blocking or leaking private filesystem paths.
     if hasattr(_os, 'mkfifo'):
@@ -3779,4 +3801,525 @@ def test_durability_barriers_jsonl_corruption_selection_ops_and_replay_edge_case
         lib.annotate(work_a, {**ann_payload, 'value': 'Modified'}, project_id=proj['id'], request_id='req_gone_target_ann_1')
     with pytest.raises(ValueError, match='Unknown work'):
         lib.annotate(work_a, ann_payload, project_id=proj['id'], request_id='req_gone_target_ann_2')
+    assert lib.verify_work_record(proj['id'])['valid'] is True
+
+
+def test_preview_messages_form_signatures_review_safety_jsonl_repair_and_recovery_guards(tmp_path, monkeypatch):
+    """Verify citation preview messages, form signatures, review recovery/actor safety, JSONL repair, SQLite lifecycle, and flush authorization."""
+    import sqlite3
+    from book_library import citations as citations_mod
+    from book_library import review as review_mod
+    from book_library import service as service_mod
+    from book_library import storage as storage_mod
+    from book_library import unit_citations as uc_mod
+    from book_library.review import ReviewConflict
+    from book_library.work_record import WorkRecordStore
+
+    env = _seed_library(tmp_path)
+    lib = env['lib']
+    work_a = env['paged_work']['id']
+    unit_a = env['paged_unit_1']
+    passage_a = env['paged_passage']
+    with lib._db() as db:
+        row_a = db.execute('SELECT section_id FROM passages WHERE id=?', (passage_a,)).fetchone()
+        section_a = row_a['section_id']
+        other_sec_row = db.execute('SELECT id FROM sections WHERE id != ? LIMIT 1', (section_a,)).fetchone()
+        other_section_id = other_sec_row['id']
+
+    course = lib.create_course(term='Spring 2027', title='Edge Hardening')
+    proj = lib.create_project(title='Enabled Edge Project', course_id=course['id'])
+    proj_off = lib.create_project(title='Disabled Edge Project')
+
+    real_append = WorkRecordStore.append
+
+    def fail_append_once():
+        fired = {'flag': False}
+
+        def wrapped(self, *args, **kwargs):
+            if not fired['flag']:
+                fired['flag'] = True
+                raise OSError('Simulated work-record append interruption.')
+            return real_append(self, *args, **kwargs)
+
+        return fired, wrapped
+
+    # 1. Citation previews pass through recorder message even when recorded=False; passive previews stay quiet.
+    app = create_app(lib, enable_intake_worker=False)
+    with TestClient(app, base_url='http://localhost') as client:
+        headers = _csrf_headers(client)
+        r_passage_off = client.post(
+            f'/api/ui/cite/{passage_a}/preview',
+            headers=headers,
+            json={
+                'fields': {
+                    'project_id': proj_off['id'],
+                    'locator_type': 'page',
+                    'locator_value': '42',
+                    'locator_verified': 'yes',
+                    'locator_evidence': 'Checked printed page 42.',
+                },
+            },
+        )
+        assert r_passage_off.status_code == 200
+        assert 'is off' in r_passage_off.json()['data']['message'].lower()
+        assert 'nothing was recorded' in r_passage_off.json()['data']['message'].lower()
+
+        r_unit_off = client.post(
+            f'/api/ui/cite/unit/{unit_a}/preview',
+            headers=headers,
+            json={
+                'fields': {
+                    'project_id': proj_off['id'],
+                    'locator_type': 'page',
+                    'locator_value': '42',
+                    'locator_verified': 'yes',
+                    'locator_evidence': 'Checked printed page 42.',
+                },
+            },
+        )
+        assert r_unit_off.status_code == 200
+        assert 'is off' in r_unit_off.json()['data']['message'].lower()
+        assert 'nothing was recorded' in r_unit_off.json()['data']['message'].lower()
+
+        r_passive = client.post(
+            f'/api/ui/cite/{passage_a}/preview',
+            headers=headers,
+            json={
+                'fields': {
+                    'project_id': proj_off['id'],
+                    'locator_type': 'page',
+                    'locator_value': '42',
+                    'locator_verified': '',
+                },
+            },
+        )
+        assert r_passive.status_code == 200
+        assert r_passive.json()['data']['message'] == ''
+        r_unit_passive = client.post(
+            f'/api/ui/cite/unit/{unit_a}/preview',
+            headers=headers,
+            json={
+                'fields': {
+                    'project_id': proj_off['id'],
+                    'locator_type': 'page',
+                    'locator_value': '42',
+                    'locator_verified': '',
+                },
+            },
+        )
+        assert r_unit_passive.status_code == 200
+        assert r_unit_passive.json()['data']['message'] == ''
+        assert lib.project_work_record(proj_off['id'])['verification']['entry_count'] == 0
+
+        # 2. Bibliography form retries compare a contributor-independent form signature.
+        lib.annotate(
+            work_a,
+            {
+                'field': 'bibliography',
+                'value': {
+                    'authors': [{'given': 'Jane', 'family': 'Doe', 'suffix': 'Jr.'}],
+                    'publisher': 'Seed Structured Press',
+                    'edition': '1st ed.',
+                },
+                'origin': 'user',
+                'status': 'confirmed',
+                'evidence': 'Seeded structured author.',
+            },
+        )
+        fired_sig, wrapped_sig = fail_append_once()
+        monkeypatch.setattr(WorkRecordStore, 'append', wrapped_sig)
+        struct_form = {
+            'title': 'Synthetic Paged Treatise',
+            'authors': 'Jane Doe, Jr.',
+            'publisher': 'Seed Structured Press',
+            'edition': '1st ed.',
+            'verify_unchanged': 'yes',
+            'evidence': 'Verified structured author on title page.',
+            'project_id': proj['id'],
+            'request_id': 'req_bib_struct_sig_1',
+        }
+        with pytest.raises(OSError, match='Simulated work-record append interruption'):
+            client.post(f'/api/ui/bibliography/{work_a}', headers=headers, json={'fields': struct_form})
+        assert fired_sig['flag'] is True
+        monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+
+        # request_signature is persisted internally on disk but stripped from effective curation.
+        raw_bib_row = next(e for e in lib._curation() if e.get('request_id') == 'req_bib_struct_sig_1')
+        assert raw_bib_row.get('request_signature', '').startswith('bibform_')
+        assert raw_bib_row['value']['authors'] == [{'given': 'Jane', 'family': 'Doe', 'suffix': 'Jr.'}]
+        _, eff_edits = lib._effective(lib._catalog())
+        assert 'request_signature' not in eff_edits[(work_a, 'bibliography')]
+        assert 'work_record_decision' not in eff_edits[(work_a, 'bibliography')]
+
+        # A concurrent edit replaces the structured author before the form retries.
+        lib.annotate(
+            work_a,
+            {
+                'field': 'bibliography',
+                'value': {'authors': [{'given': 'John', 'family': 'Smith'}]},
+                'origin': 'user',
+                'status': 'confirmed',
+                'evidence': 'Concurrent author correction.',
+            },
+        )
+        # Identical retry succeeds despite changed contributor data and preserves the concurrent edit.
+        r_sig_retry = client.post(f'/api/ui/bibliography/{work_a}', headers=headers, json={'fields': struct_form})
+        assert r_sig_retry.status_code == 200
+        assert 'saved=true' in r_sig_retry.json().get('redirect', '')
+        assert not work_records.pending_activities_path(lib, proj['id']).exists()
+        assert lib.bibliography_record(work_a)['record']['authors'] == [{'given': 'John', 'family': 'Smith'}]
+
+        # Save a partial diff (edition is unchanged -> omitted from saved patch), then alter the omitted field on retry -> 400.
+        partial_form = {
+            'title': 'Synthetic Paged Treatise',
+            'authors': 'John Smith',
+            'publisher': 'Partial Patch Press',
+            'edition': '1st ed.',
+            'evidence': 'Checked imprint.',
+            'project_id': proj['id'],
+            'request_id': 'req_bib_partial_sig_2',
+        }
+        r_partial = client.post(f'/api/ui/bibliography/{work_a}', headers=headers, json={'fields': partial_form})
+        assert r_partial.status_code == 200
+        assert 'saved=true' in r_partial.json().get('redirect', '')
+        partial_row = next(e for e in lib._curation() if e.get('request_id') == 'req_bib_partial_sig_2')
+        assert 'edition' not in partial_row['value']
+        r_altered_omitted = client.post(
+            f'/api/ui/bibliography/{work_a}',
+            headers=headers,
+            json={'fields': {**partial_form, 'edition': '2nd ed.'}},
+        )
+        assert r_altered_omitted.status_code == 400
+        r_altered_verify = client.post(
+            f'/api/ui/bibliography/{work_a}',
+            headers=headers,
+            json={'fields': {**partial_form, 'verify_unchanged': 'yes'}},
+        )
+        assert r_altered_verify.status_code == 400
+        r_altered_project = client.post(
+            f'/api/ui/bibliography/{work_a}',
+            headers=headers,
+            json={'fields': {**struct_form, 'project_id': proj_off['id']}},
+        )
+        assert r_altered_project.status_code == 400
+
+    # 3. Review recovery keeps draft revision unchanged when unapplied changes remain, preventing stale overwrites.
+    ctx_r3 = lib.review_context(work_a)
+    draft_r3 = lib.review_draft(work_a)
+    saved_r3 = lib.save_review_draft(
+        work_a,
+        {
+            'bibliography.title': {'value': 'Recovered Draft Title', 'evidence': 'Title page.', 'verified': True},
+            'bibliography.publisher': {'value': 'Stale Draft Press', 'evidence': 'Imprint.', 'verified': True},
+        },
+        revision=ctx_r3['revision'],
+        expected_version=draft_r3['version'],
+    )
+    fired_rev, wrapped_rev = fail_append_once()
+    monkeypatch.setattr(WorkRecordStore, 'append', wrapped_rev)
+    with pytest.raises(OSError, match='Simulated work-record append interruption'):
+        lib.apply_review(
+            work_a,
+            ['bibliography.title'],
+            revision=saved_r3['revision'],
+            expected_version=saved_r3['version'],
+            request_id='req_rev_stale_guard_1',
+            project_id=proj['id'],
+        )
+    assert fired_rev['flag'] is True
+    monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+
+    # Concurrent correction updates publisher before the interrupted apply retries.
+    lib.annotate(
+        work_a,
+        {
+            'field': 'bibliography',
+            'value': {'publisher': 'Newer Live Press'},
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Later check.',
+        },
+    )
+    rec_rev = lib.apply_review(
+        work_a,
+        ['bibliography.title'],
+        revision=saved_r3['revision'],
+        expected_version=saved_r3['version'],
+        request_id='req_rev_stale_guard_1',
+        project_id=proj['id'],
+    )
+    assert rec_rev['duplicate'] is True
+    assert rec_rev['work_record_entry']['entry_type'] == 'citation_verified'
+    draft_after_rec = lib.review_draft(work_a)
+    assert draft_after_rec['stale'] is True
+    assert draft_after_rec['revision'] == saved_r3['revision']
+    assert 'bibliography.publisher' in draft_after_rec['changes']
+    latest_ctx = lib.review_context(work_a)
+    with pytest.raises(ReviewConflict, match='Current information changed'):
+        lib.apply_review(
+            work_a,
+            ['bibliography.publisher'],
+            revision=latest_ctx['revision'],
+            expected_version=draft_after_rec['version'],
+            request_id='req_rev_stale_guard_2',
+        )
+    assert lib.bibliography_record(work_a)['record']['publisher'] == 'Newer Live Press'
+
+    # 4. apply_review rejects agent actors before writing, while author apply preserves origin='user' and ai_provenance.
+    rebased = lib.rebase_review_draft(work_a, expected_version=draft_after_rec['version'])
+    ctx_r4 = lib.review_context(work_a)
+    saved_r4 = lib.save_review_draft(
+        work_a,
+        {
+            'bibliography.edition': {
+                'value': '3rd ed.',
+                'evidence': 'Author verified AI suggestion on title page.',
+                'verified': True,
+                'ai_provenance': {'model': 'synthetic-reviewer', 'proposal_id': 'prop_1'},
+            },
+        },
+        revision=ctx_r4['revision'],
+        expected_version=rebased['version'],
+    )
+    curation_before_agent = len(lib._curation())
+    entries_before_agent = lib.project_work_record(proj['id'])['verification']['entry_count']
+    with pytest.raises(ValueError, match='author'):
+        lib.apply_review(
+            work_a,
+            ['bibliography.edition'],
+            revision=saved_r4['revision'],
+            expected_version=saved_r4['version'],
+            request_id='req_rev_agent_reject_1',
+            project_id=proj['id'],
+            actor=Actor.agent('Codex'),
+        )
+    assert len(lib._curation()) == curation_before_agent
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == entries_before_agent
+
+    author_applied = lib.apply_review(
+        work_a,
+        ['bibliography.edition'],
+        revision=saved_r4['revision'],
+        expected_version=saved_r4['version'],
+        request_id='req_rev_author_ok_1',
+        project_id=proj['id'],
+        actor=Actor.user(),
+    )
+    assert author_applied['saved'] is True
+    applied_row = next(e for e in lib._curation() if e.get('review_request_id') == 'req_rev_author_ok_1')
+    assert applied_row['origin'] == 'user'
+    assert applied_row['ai_provenance'] == {'model': 'synthetic-reviewer', 'proposal_id': 'prop_1'}
+    assert author_applied['work_record_entry']['category'] == 'author_work'
+
+    # 5. record_usage leaves target_scope unset when caller provides target_id alongside passage_id.
+    sec_and_passage = lib.record_usage({
+        'kind': 'inspected',
+        'target_id': section_a,
+        'passage_id': passage_a,
+        'evidence': 'Section target containing the cited passage.',
+        'project_id': proj['id'],
+    })
+    assert 'target_scope' not in sec_and_passage
+    assert sec_and_passage['work_record_entry']['details']['verified_by_library'] is True
+    assert 'unresolved_target' not in sec_and_passage['work_record_entry']['details']
+
+    wrong_sec_and_passage = lib.record_usage({
+        'kind': 'inspected',
+        'target_id': other_section_id,
+        'passage_id': passage_a,
+        'evidence': 'Mismatched section target alongside passage.',
+        'project_id': proj['id'],
+    })
+    assert wrong_sec_and_passage['work_record_entry']['details']['verified_by_library'] is False
+    assert wrong_sec_and_passage['work_record_entry']['details']['unresolved_target'] is True
+
+    # 6. append_jsonl and append_jsonl_batch repair torn UTF-8 tails without corrupting readable history,
+    #    preserve valid unterminated rows, and still report invalid UTF-8 on completed rows.
+    torn_single = tmp_path / 'torn_single.jsonl'
+    storage_mod.append_jsonl(torn_single, {'id': 'row_1', 'text': 'Healthy first row'})
+    with torn_single.open('ab') as fh:
+        fh.write(b'{"id":"torn","text":"' + '—'.encode('utf-8')[:2])
+    assert [r['id'] for r in storage_mod.jsonl(torn_single)] == ['row_1']
+    storage_mod.append_jsonl(torn_single, {'id': 'row_2', 'text': 'Recovered second row'})
+    assert [r['id'] for r in storage_mod.jsonl(torn_single)] == ['row_1', 'row_2']
+
+    torn_batch = tmp_path / 'torn_batch.jsonl'
+    storage_mod.append_jsonl(torn_batch, {'id': 'b_1'})
+    with torn_batch.open('ab') as fh:
+        fh.write(b'{"id":"torn_b","text":"' + 'é'.encode('utf-8')[:1])
+    storage_mod.append_jsonl_batch(torn_batch, [{'id': 'b_2'}, {'id': 'b_3'}])
+    assert [r['id'] for r in storage_mod.jsonl(torn_batch)] == ['b_1', 'b_2', 'b_3']
+
+    no_nl_single = tmp_path / 'no_nl_single.jsonl'
+    no_nl_single.write_bytes(b'{"id":"n_1"}\n{"id":"n_2"}')
+    storage_mod.append_jsonl(no_nl_single, {'id': 'n_3'})
+    assert [r['id'] for r in storage_mod.jsonl(no_nl_single)] == ['n_1', 'n_2', 'n_3']
+
+    no_nl_batch = tmp_path / 'no_nl_batch.jsonl'
+    no_nl_batch.write_bytes(b'{"id":"nb_1"}\n{"id":"nb_2"}')
+    storage_mod.append_jsonl_batch(no_nl_batch, [{'id': 'nb_3'}])
+    assert [r['id'] for r in storage_mod.jsonl(no_nl_batch)] == ['nb_1', 'nb_2', 'nb_3']
+
+    completed_bad_utf8 = tmp_path / 'completed_bad_utf8.jsonl'
+    completed_bad_utf8.write_bytes(b'{"id":"ok"}\n\xff\xfe\n')
+    storage_mod.append_jsonl(completed_bad_utf8, {'id': 'after'})
+    with pytest.raises(UnicodeDecodeError):
+        storage_mod.jsonl(completed_bad_utf8)
+    storage_mod.append_jsonl_batch(completed_bad_utf8, [{'id': 'after_batch'}])
+    with pytest.raises(UnicodeDecodeError):
+        storage_mod.jsonl(completed_bad_utf8)
+
+    only_torn = tmp_path / 'only_torn.jsonl'
+    only_torn.write_bytes(b'{"id":"torn_only","text":"' + '—'.encode('utf-8')[:2])
+    storage_mod.append_jsonl(only_torn, {'id': 'fresh_first'})
+    assert [r['id'] for r in storage_mod.jsonl(only_torn)] == ['fresh_first']
+
+    # 7. _render_extent closes its open_sqlite connection even when setup raises before _cite_passage.
+    captured_conns: list[sqlite3.Connection] = []
+    real_uc_open_sqlite = uc_mod.open_sqlite
+
+    def spy_open_sqlite(database, **kwargs):
+        conn = real_uc_open_sqlite(database, **kwargs)
+        captured_conns.append(conn)
+        return conn
+
+    real_locator = citations_mod._locator
+    monkeypatch.setattr(uc_mod, 'open_sqlite', spy_open_sqlite)
+    monkeypatch.setattr(citations_mod, '_locator', lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError('Locator boom')))
+    with pytest.raises(RuntimeError, match='Locator boom'):
+        lib.cite_unit(unit_a)
+    assert len(captured_conns) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        captured_conns[0].execute('SELECT 1')
+    monkeypatch.setattr(uc_mod, 'open_sqlite', real_uc_open_sqlite)
+    monkeypatch.setattr(citations_mod, '_locator', real_locator)
+
+    # 8. Pending review_apply and deterministic-request_id usage flush refuses rows whose decision did not authorize proj.
+    ctx_r8 = lib.review_context(work_a)
+    draft_r8 = lib.review_draft(work_a)
+    saved_r8 = lib.save_review_draft(
+        work_a,
+        {'bibliography.short_title': {'value': 'Unlinked Short', 'evidence': 'Short title.', 'verified': True}},
+        revision=ctx_r8['revision'],
+        expected_version=draft_r8['version'],
+    )
+    real_batch = review_mod.append_jsonl_batch
+    monkeypatch.setattr(
+        review_mod,
+        'append_jsonl_batch',
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError('Pre-write curation failure')),
+    )
+    count_before_r8 = lib.project_work_record(proj['id'])['verification']['entry_count']
+    with pytest.raises(OSError, match='Pre-write curation failure'):
+        lib.apply_review(
+            work_a,
+            ['bibliography.short_title'],
+            revision=saved_r8['revision'],
+            expected_version=saved_r8['version'],
+            request_id='req_unauth_rev_flush_1',
+            project_id=proj['id'],
+        )
+    monkeypatch.setattr(review_mod, 'append_jsonl_batch', real_batch)
+    assert work_records.pending_activities_path(lib, proj['id']).exists()
+
+    # Same request_id now saves WITHOUT a Project (work_record_decision.authorized == False).
+    unlinked_rev = lib.apply_review(
+        work_a,
+        ['bibliography.short_title'],
+        revision=saved_r8['revision'],
+        expected_version=saved_r8['version'],
+        request_id='req_unauth_rev_flush_1',
+    )
+    assert unlinked_rev['saved'] is True
+    assert 'work_record_entry' not in unlinked_rev
+    rec_unauth_rev = lib.recover_work_record(proj['id'])
+    assert rec_unauth_rev['recovered_entries'] == []
+    assert not work_records.pending_activities_path(lib, proj['id']).exists()
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_r8
+
+    # Same guard for deterministic-request_id usage: pre-write failure with proj -> unlinked commit -> flush does NOT append.
+    real_svc_append = service_mod.append_jsonl
+    monkeypatch.setattr(
+        service_mod,
+        'append_jsonl',
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError('Pre-write usage failure')),
+    )
+    with pytest.raises(OSError, match='Pre-write usage failure'):
+        lib.record_usage({
+            'kind': 'inspected',
+            'work_id': work_a,
+            'evidence': 'Usage pre-write crash.',
+            'project_id': proj['id'],
+            'request_id': 'req_unauth_usage_flush_1',
+        })
+    monkeypatch.setattr(service_mod, 'append_jsonl', real_svc_append)
+    assert work_records.pending_activities_path(lib, proj['id']).exists()
+
+    lib.record_usage({
+        'kind': 'inspected',
+        'work_id': work_a,
+        'evidence': 'Usage pre-write crash.',
+        'request_id': 'req_unauth_usage_flush_1',
+    })
+    rec_unauth_use = lib.recover_work_record(proj['id'])
+    assert rec_unauth_use['recovered_entries'] == []
+    assert not work_records.pending_activities_path(lib, proj['id']).exists()
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_r8
+
+    # Legacy review_apply curation rows without a work_record_decision still recover via staged marker.
+    legacy_req_id = 'req_legacy_rev_recover_1'
+    legacy_entry_id = storage_mod.stable('wre_rev', proj['id'], work_a, legacy_req_id)
+    with storage_mod.writer(lib.state):
+        storage_mod.append_jsonl(
+            lib.state / 'curation.jsonl',
+            {
+                'id': storage_mod.uid('edit'),
+                'target_id': work_a,
+                'field': 'bibliography',
+                'value': {'volume': '1'},
+                'origin': 'user',
+                'status': 'confirmed',
+                'evidence': 'Legacy review row.',
+                'review_request_id': legacy_req_id,
+                'review_field': 'bibliography.volume',
+                'created_at': storage_mod.now(),
+            },
+        )
+        legacy_prepared = work_records.prepare_review_apply_activity(
+            lib,
+            proj['id'],
+            work_a,
+            [{'field': 'bibliography', 'review_field': 'bibliography.volume', 'status': 'confirmed', 'evidence': 'Legacy review row.'}],
+        )
+        assert legacy_prepared is not None
+        work_records.stage_pending_activity_locked(
+            lib,
+            kind='review_apply',
+            project_id=proj['id'],
+            entry_id=legacy_entry_id,
+            primary_key={'target_id': work_a, 'request_id': legacy_req_id},
+            prepared=legacy_prepared,
+        )
+    rec_legacy = lib.recover_work_record(proj['id'])
+    assert len(rec_legacy['recovered_entries']) == 1
+    assert rec_legacy['recovered_entries'][0]['entry_id'] == legacy_entry_id
+
+    # 9. Unhashable locator types do not crash usage saves and raise ValueError on quotation verification.
+    for bad_type in (['page'], {'nested': 'dict'}):
+        bad_loc_usage = lib.record_usage({
+            'kind': 'inspected',
+            'work_id': work_a,
+            'locator': {'type': bad_type, 'value': '12'},
+            'evidence': 'Direct usage with malformed locator type.',
+            'project_id': proj['id'],
+        })
+        assert 'work_record_entry' in bad_loc_usage
+        assert 'locator' not in bad_loc_usage['work_record_entry']['details']
+
+    with pytest.raises(ValueError, match='locator type'):
+        lib.record_quotation_verification(
+            proj['id'],
+            unit_id=unit_a,
+            locator={'type': ['page'], 'value': '12', 'verified': True, 'evidence': 'Checked.'},
+        )
     assert lib.verify_work_record(proj['id'])['valid'] is True

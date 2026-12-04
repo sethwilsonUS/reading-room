@@ -617,18 +617,39 @@ def clear_pending_activity_locked(lib, project_id: str, pending_id: str) -> None
         _write_pending_activities_locked(lib, cleaned_project_id, remaining)
 
 
+def _decision_authorizes_pending_item(event: dict[str, Any], item: dict[str, Any]) -> bool:
+    decision = event.get('work_record_decision')
+    if not isinstance(decision, dict):
+        return True  # Legacy row without a saved decision.
+    return (
+        decision.get('authorized') is True
+        and decision.get('project_id') == item['project_id']
+        and decision.get('entry_id') == item['entry_id']
+    )
+
+
 def _is_primary_committed(lib, item: dict[str, Any]) -> bool:
     kind = item['kind']
     pk = item['primary_key']
     if kind == 'review_apply':
         return any(
-            event.get('review_request_id') == pk['request_id'] and event.get('target_id') == pk['target_id']
+            event.get('review_request_id') == pk['request_id']
+            and event.get('target_id') == pk['target_id']
+            and _decision_authorizes_pending_item(event, item)
             for event in lib._curation()
         )
     if kind == 'annotation':
-        return any(event.get('id') == pk['annotation_id'] for event in lib._curation())
+        return any(
+            event.get('id') == pk['annotation_id']
+            and _decision_authorizes_pending_item(event, item)
+            for event in lib._curation()
+        )
     if kind == 'usage':
-        return any(event.get('id') == pk['usage_id'] for event in jsonl(lib.state / 'usage.jsonl'))
+        return any(
+            event.get('id') == pk['usage_id']
+            and _decision_authorizes_pending_item(event, item)
+            for event in jsonl(lib.state / 'usage.jsonl')
+        )
     if kind == 'selection':
         return any(
             event.get('id') == pk['selection_id']
@@ -845,7 +866,7 @@ def recover_pending_annotation_activity_locked(
         (event for event in lib._curation() if event.get('id') == match['primary_key']['annotation_id']),
         None,
     )
-    if existing_rec is None:
+    if existing_rec is None or not _decision_authorizes_pending_item(existing_rec, match):
         clear_pending_activity_locked(lib, cleaned_project_id, match['pending_id'])
         return None
     ensure_primary_log_durable_locked(lib, 'annotation')
@@ -1770,7 +1791,10 @@ def record_quotation_verification(
                 'before recording quotation verification.'
             )
         from .citations import validate_locator
-        validate_locator(locator)
+        try:
+            validate_locator(locator)
+        except TypeError as exc:
+            raise ValueError('Choose a supported locator type and 1–500 characters of source locator text.') from exc
         validate_line(locator['value'], 'Locator value', maximum=500, required=True)
         validate_multiline(locator.get('evidence', ''), 'Locator evidence', maximum=MAX_NOTE, required=True)
 
@@ -2489,7 +2513,7 @@ def prepare_usage_activity(
 
         try:
             validate_locator(usage_record['locator'])
-        except ValueError:
+        except (TypeError, ValueError):
             pass
         else:
             locator_display, loc_type, loc_origin, printed_page = _extract_locator_info(

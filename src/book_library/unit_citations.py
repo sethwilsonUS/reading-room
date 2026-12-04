@@ -7,6 +7,7 @@ unit does not borrow the first search passage's corrections or page locator.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
@@ -16,7 +17,7 @@ from pathlib import Path
 
 from . import block_records, citations
 from .local_server import local_base_url
-from .storage import append_jsonl, digest, jsonl, now, stable, uid, writer
+from .storage import append_jsonl, digest, jsonl, now, open_sqlite, stable, uid, writer
 
 MAX_SELECTION_BLOCKS = 2000
 MAX_SELECTION_CHARS = 200000
@@ -274,11 +275,11 @@ class _CitationContext:
     The private SQLite database contains only the actual chosen blocks, with
     temporary sequential ordinals. No source or published index is modified.
     """
-    def __init__(self, lib, work, section, blocks, passage_id, edits, attribution=None):
+    def __init__(self, lib, work, section, blocks, passage_id, edits, *, db, attribution=None):
         self.lib = lib
         self.edits = edits
         self.work = work
-        self.db = sqlite3.connect(':memory:')
+        self.db = db
         self.db.row_factory = sqlite3.Row
         self.db.executescript('''CREATE TABLE passages(id,work_id,section_id,first_ordinal,last_ordinal,data);
             CREATE TABLE sections(id,data);''')
@@ -293,7 +294,7 @@ class _CitationContext:
         return getattr(self.lib, name)
 
     def _db(self):
-        return self.db
+        return contextlib.nullcontext(self.db)
 
     def _effective(self, cat):
         works, _ = self.lib._effective(cat)
@@ -305,38 +306,36 @@ class _CitationContext:
 
 def _render_extent(lib, work, section, blocks, edits, *, passage_id=None, component=None, locator=None):
     fake_id = passage_id or stable('extent', section['id'], *(b['id'] for b in blocks))
-    context = _CitationContext(lib, work, section, blocks, fake_id, edits)
-    # A source-marked pinpoint takes priority over a broader inherited section
-    # locator for selected prose. Scripture still needs its canonical reference.
-    event, bibliography = citations._annotation(edits, section['id'], section.get('source_bibliography'))
-    if passage_id and edits.get((passage_id, 'bibliography')):
-        event, bibliography = citations._annotation(edits, passage_id, event)
-    if component:
-        bibliography = component['bibliography']
-    resolved = None
-    if locator is None and bibliography.get('type') != 'scripture':
-        candidate = citations._locator(lib, {}, blocks, section, None, [])
-        if candidate['origin'] == 'source_page_markers':
-            # Verified endnotes may be far from the body. Express disjoint
-            # printed pages as disjoint ranges, never a misleading envelope.
-            pages = list(dict.fromkeys(str(b['locator']['page']) for b in blocks
-                         if Path(b.get('path', '')).suffix.lower() == '.epub' and b.get('locator', {}).get('page')))
-            if pages and all(p.isdecimal() for p in pages) and [int(p) for p in pages] == sorted(int(p) for p in pages):
-                runs = []
-                for page in pages:
-                    if runs and int(page) == int(runs[-1][-1]) + 1:
-                        runs[-1].append(page)
-                    else:
-                        runs.append([page])
-                value = ', '.join(run[0] if len(run) == 1 else run[0] + '–' + run[-1] for run in runs)
-                if len(value) <= 500:
-                    candidate.update(value=value, display=value, source_labels=pages)
-            resolved = candidate
-            locator = {k: candidate[k] for k in ('type', 'value', 'verified', 'evidence')}
-    try:
+    with open_sqlite(':memory:') as db:
+        context = _CitationContext(lib, work, section, blocks, fake_id, edits, db=db)
+        # A source-marked pinpoint takes priority over a broader inherited section
+        # locator for selected prose. Scripture still needs its canonical reference.
+        event, bibliography = citations._annotation(edits, section['id'], section.get('source_bibliography'))
+        if passage_id and edits.get((passage_id, 'bibliography')):
+            event, bibliography = citations._annotation(edits, passage_id, event)
+        if component:
+            bibliography = component['bibliography']
+        resolved = None
+        if locator is None and bibliography.get('type') != 'scripture':
+            candidate = citations._locator(lib, {}, blocks, section, None, [])
+            if candidate['origin'] == 'source_page_markers':
+                # Verified endnotes may be far from the body. Express disjoint
+                # printed pages as disjoint ranges, never a misleading envelope.
+                pages = list(dict.fromkeys(str(b['locator']['page']) for b in blocks
+                             if Path(b.get('path', '')).suffix.lower() == '.epub' and b.get('locator', {}).get('page')))
+                if pages and all(p.isdecimal() for p in pages) and [int(p) for p in pages] == sorted(int(p) for p in pages):
+                    runs = []
+                    for page in pages:
+                        if runs and int(page) == int(runs[-1][-1]) + 1:
+                            runs[-1].append(page)
+                        else:
+                            runs.append([page])
+                    value = ', '.join(run[0] if len(run) == 1 else run[0] + '–' + run[-1] for run in runs)
+                    if len(value) <= 500:
+                        candidate.update(value=value, display=value, source_labels=pages)
+                resolved = candidate
+                locator = {k: candidate[k] for k in ('type', 'value', 'verified', 'evidence')}
         result = citations._cite_passage(context, fake_id, locator, _segment=component)
-    finally:
-        context.db.close()
     if resolved:
         result['locator'] = resolved
         result['metadata']['locator'] = resolved

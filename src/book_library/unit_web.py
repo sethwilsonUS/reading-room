@@ -207,8 +207,7 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
                 raise HTTPException(409, str(exc)) from None
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from None
-            if recorded.get('recorded'):
-                message = recorded.get('message', '')
+            message = recorded.get('message') or ''
         return await citation_page(request, scope, target_id, locator, message=message)
 
     @app.post('/usage/target')

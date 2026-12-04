@@ -949,8 +949,9 @@ def apply_review(
         raise ValueError('A save request needs a valid idempotency identifier.')
     if not isinstance(selected_fields, (list, tuple)) or any(not isinstance(k, str) for k in selected_fields):
         raise ValueError('Choose the fields to apply.')
-    if actor is not None:
-        Actor.from_dict(actor)
+    resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
+    if resolved_actor.kind != 'user':
+        raise ValueError('Guided review corrections must be applied by the author, not an AI agent.')
     validate_producer(producer)
     selected = list(dict.fromkeys(selected_fields))
     with writer(lib.state):
@@ -1012,7 +1013,10 @@ def apply_review(
                 e['review_field']: e['value'].get(e['review_field'].split('.', 1)[1]) if '.' in e['review_field'] else e['value']
                 for e in prior}, {e['review_field']: e.get('evidence', '') for e in prior})
             draft['applications'] = [*draft.get('applications', []), receipt][-30:]
-            draft.update(revision=context['revision'], version=draft['version'] + 1, updated_at=now())
+            updates = {'version': draft['version'] + 1, 'updated_at': now()}
+            if not draft['changes']:
+                updates['revision'] = context['revision']
+            draft.update(updates)
             for proposal in draft.get('suggestions', []):
                 proposal['stale'] = True
             atomic_json(_path(lib, target_id), draft)

@@ -1,11 +1,13 @@
 """Accessible citation views; the renderer and durable metadata live in shared services."""
 from __future__ import annotations
+import json
 from urllib.parse import quote
 from fastapi import HTTPException, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from .citations import _display as contributor_name
 from .project_web import optional_project_choices
 from .projects import ProjectNotFoundError
+from .storage import stable
 from .work_record import WorkRecordIntegrityError
 
 TEXT_FIELDS={'title':'Title','short_title':'Short title (optional)','publisher':'Publisher','year':'Publication year of this edition','edition':'Edition statement (optional)','volume':'Volume number (optional)','volume_title':'Volume title (optional)','url':'Stable source URL (optional)','doi':'DOI (optional)','format':'Format (for example, EPUB)'}
@@ -51,8 +53,7 @@ def register_citation_routes(app, library, page, form, call, identifier):
                 raise HTTPException(409,str(exc)) from None
             except ValueError as exc:
                 raise HTTPException(400,str(exc)) from None
-            if recorded.get('recorded'):
-                message=recorded.get('message','')
+            message=recorded.get('message') or ''
         return await render_citation(request,passage_id,locator,segment=segment,message=message)
 
     @app.get('/api/cite/{passage_id}')
@@ -93,21 +94,25 @@ def register_citation_routes(app, library, page, form, call, identifier):
         passage=identifier(data['passage_id']) if data.get('passage_id') else ''
         evidence=data.get('evidence','').strip()
         if not evidence or len(evidence)>4000:raise HTTPException(400,'Give the title-page or publication details you checked, with a source location.')
-        patch={key:data.get(key,'').strip() for key in TEXT_FIELDS if (target['is_section'] and key in CONTRIBUTION_FIELDS) or (not target['is_section'] and key not in SCRIPTURE_FIELDS)}
-        if any(len(value)>2000 for value in patch.values()):raise HTTPException(400,'Please shorten the citation field to 2,000 characters or fewer.')
+        text_fields={key:data.get(key,'').strip() for key in TEXT_FIELDS if (target['is_section'] and key in CONTRIBUTION_FIELDS) or (not target['is_section'] and key not in SCRIPTURE_FIELDS)}
+        if any(len(value)>2000 for value in text_fields.values()):raise HTTPException(400,'Please shorten the citation field to 2,000 characters or fewer.')
+        patch=dict(text_fields)
         roles=('authors','translators') if target['is_section'] else ('authors','editors','translators')
+        form_roles={}
         for role in roles:
             if role=='translators' and target['is_section'] and data.get('translators_override')!='yes':
                 # Null clears an old section override and restores the container.
                 patch[role]=None
+                form_roles[role]=None
                 continue
-            names=data.get(role,'').splitlines(); shorts=data.get(role+'_short','').splitlines(); people=[]
+            names=data.get(role,'').splitlines(); shorts=data.get(role+'_short','').splitlines(); people=[]; submitted_people=[]
             if len(names)>50:raise HTTPException(400,'Use 50 or fewer names for each role.')
             existing=target['record'].get(role) or []; used=set()
             for i,name in enumerate(names):
                 name=name.strip()
                 if not name:continue
                 short=shorts[i].strip() if i<len(shorts) else ''
+                submitted_people.append([name,short])
                 # Preserve structure, suffixes and name order when only a short
                 # name changes or an existing contributor is moved in the list.
                 matches=[j for j,old in enumerate(existing) if j not in used and contributor_name(old)==name]
@@ -121,6 +126,7 @@ def register_citation_routes(app, library, page, form, call, identifier):
                     if len(name)>500:raise HTTPException(400,'Please shorten each new contributor name to 500 characters or fewer.')
                     person={'literal':name,**({'short':short} if short else {})}
                 people.append(person)
+            form_roles[role]=submitted_people
             if role=='authors' and data.get('authors_absent')=='yes':
                 if people:raise HTTPException(400,'Clear the author names or uncheck the verified absence of a named author.')
                 patch[role]=[]
@@ -128,6 +134,7 @@ def register_citation_routes(app, library, page, form, call, identifier):
                 # A blank author field is unknown, not proof of anonymity.
                 explicit_empty=(role=='translators' and target['is_section']) or (role!='authors' and target['record'].get(role)==[])
                 patch[role]=people if people or explicit_empty else None
+        kind=None; scope=None
         if target['is_section']:
             kind=data.get('type','chapter')
             if kind not in ('chapter','poem','entry','scripture'):raise HTTPException(400,'Choose the contribution type.')
@@ -159,9 +166,22 @@ def register_citation_routes(app, library, page, form, call, identifier):
             if len(request_id)>160:raise HTTPException(400,'That item identifier is not valid.')
             identifier(request_id)
         full_patch=dict(patch)
+        normalized_form={
+            'is_section':bool(target['is_section']),
+            'text':text_fields,
+            'roles':form_roles,
+            'authors_absent':data.get('authors_absent')=='yes',
+            'translators_override':bool(target['is_section'] and data.get('translators_override')=='yes'),
+            'type':kind,
+            'scripture_scope':scope,
+            'verify_unchanged':verify_unchanged,
+            'evidence':evidence,
+            'project_id':project_id,
+        }
+        form_signature=stable('bibform',json.dumps(normalized_form,ensure_ascii=False,sort_keys=True,separators=(',',':')))
         if request_id and hasattr(library,'recover_annotation_request'):
             try:
-                recovered=await call('recover_annotation_request',target_id,request_id,field='bibliography',submitted_patch=full_patch,evidence=evidence)
+                recovered=await call('recover_annotation_request',target_id,request_id,field='bibliography',submitted_patch=full_patch,evidence=evidence,request_signature=form_signature)
             except ProjectNotFoundError as exc:
                 raise HTTPException(404,str(exc)) from None
             except WorkRecordIntegrityError as exc:
@@ -181,6 +201,8 @@ def register_citation_routes(app, library, page, form, call, identifier):
             annotate_kwargs.update(project_id=project_id,producer='reading_room_ui')
         if request_id:
             annotate_kwargs['request_id']=request_id
+            if hasattr(library,'recover_annotation_request'):
+                annotate_kwargs['request_signature']=form_signature
         try:
             await call('annotate',target_id,{'field':'bibliography','value':patch,'origin':'user','status':'confirmed','evidence':evidence},**annotate_kwargs)
         except ProjectNotFoundError as exc:
