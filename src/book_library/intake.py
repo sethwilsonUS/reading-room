@@ -957,12 +957,19 @@ def _targets(lib, job, *, locked_work_ids=None, unlockable_wids=None):
     acq_record = cat_acqs.get(acq_id) if isinstance(cat_acqs, dict) and isinstance(acq_id, str) else None
     unlockable = unlockable_wids or {}
     need_locks_set: set[str] = set()
+    store_load_err = None
+    try:
+        perm_store = _read_store(lib.state)
+    except (OSError, ValueError) as exc:
+        perm_store = None
+        store_load_err = exc
     if locked_work_ids is not None:
         bindings = [(acq_id, work_id, acq_record) for work_id in work_ids]
-        try:
-            need_locks = restrictive_bind_work_ids(lib, bindings)
-        except (OSError, ValueError):
-            need_locks = []
+        need_locks = (
+            restrictive_bind_work_ids(lib, bindings, store=perm_store)
+            if perm_store is not None
+            else []
+        )
         need_locks_set = set(need_locks)
         missing = [wid for wid in need_locks if wid not in locked_work_ids and wid not in unlockable]
         if missing:
@@ -979,7 +986,16 @@ def _targets(lib, job, *, locked_work_ids=None, unlockable_wids=None):
                 type(unlockable[work_id]).__name__,
             )
             continue
+        if store_load_err is not None:
+            LOG.warning(
+                'Could not bind AI processing permission during intake indexing for %s (%s).',
+                work_id,
+                type(store_load_err).__name__,
+            )
+            continue
         try:
+            if perm_store is None:
+                perm_store = _read_store(lib.state)
             bind_acquisition_to_work(
                 lib,
                 acq_id,
@@ -987,9 +1003,11 @@ def _targets(lib, job, *, locked_work_ids=None, unlockable_wids=None):
                 acquisition_record=acq_record,
                 catalog=catalog,
                 acquisitions_by_work=acqs_by_work,
+                store=perm_store,
                 locked=True,
             )
         except (OSError, ValueError) as exc:
+            perm_store = None
             LOG.warning(
                 'Could not bind AI processing permission during intake indexing for %s (%s).',
                 work_id,
@@ -1248,10 +1266,27 @@ def _semantic(lib, intake_id):
     except ExternalAIProhibitedError:
         with writer(lib.state):
             job = _load(lib, intake_id)
-            job['readiness']['semantic'] = 'skipped_local_only'
-            job['semantic_refresh_pending'] = False
+            if _safe_job_permission(lib, job)['is_local_only']:
+                job['readiness']['semantic'] = 'skipped_local_only'
+                job['semantic_refresh_pending'] = False
+                job.pop('disk_guard', None)
+                job.update(stage='reviewing', active_operation=None)
+                _save(lib, job)
+                return
+            job['readiness']['semantic'] = 'pending'
+            job['semantic_retry_required'] = True
+            job['semantic_reason'] = (
+                'Semantic indexing stopped because another source in the shared generation changed to local-only. '
+                'This book remains eligible; resume to rebuild without the restricted source.'
+            )
             job.pop('disk_guard', None)
-            job.update(stage='reviewing', active_operation=None)
+            job.update(stage='semantic', active_operation=None)
+            _pause(
+                job,
+                'semantic_permission_changed',
+                'Semantic indexing paused because another source in the shared semantic generation became local-only. '
+                'This book remains eligible; resume to rebuild without the restricted source.',
+            )
             _save(lib, job)
         return
     except Exception as exc:

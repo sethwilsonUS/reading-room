@@ -5521,12 +5521,16 @@ def test_exact_sync_builds_acquisition_lookup_once_across_multiple_bindings(tmp_
     # First sync binds the new acquisitions; spy on an unchanged follow-up sync where all bindings run.
     lib.sync(semantic=False)
     seen_maps: list[object] = []
+    seen_stores: list[object] = []
+    store_reads = 0
     per_work_scans = 0
     real_bind = ai_permissions.bind_acquisition_to_work
     real_for_work = ai_permissions._catalog_acquisitions_for_work
+    real_read_store = ai_permissions._read_store
 
     def spy_bind(*args, **kwargs):
         seen_maps.append(kwargs.get('acquisitions_by_work'))
+        seen_stores.append(kwargs.get('store'))
         return real_bind(*args, **kwargs)
 
     def spy_for_work(catalog_arg, work_id):
@@ -5534,19 +5538,32 @@ def test_exact_sync_builds_acquisition_lookup_once_across_multiple_bindings(tmp_
         per_work_scans += 1
         return real_for_work(catalog_arg, work_id)
 
+    def spy_read_store(state):
+        nonlocal store_reads
+        store_reads += 1
+        return real_read_store(state)
+
     monkeypatch.setattr(ai_permissions, 'bind_acquisition_to_work', spy_bind)
     monkeypatch.setattr(ai_permissions, '_catalog_acquisitions_for_work', spy_for_work)
+    monkeypatch.setattr(ai_permissions, '_read_store', spy_read_store)
     res = lib.sync(semantic=False)
     assert res['changed'] is False
     assert len(seen_maps) >= 4
     assert all(isinstance(m, dict) and m is seen_maps[0] for m in seen_maps)
+    assert all(isinstance(s, dict) and s is seen_stores[0] for s in seen_stores)
+    # One store read for the entire binding batch (plus at most one in refresh_acquisition_statuses).
+    assert store_reads <= 2
     assert per_work_scans == 0
     assert lib.ai_permission(by_path[str(f1)])['is_local_only'] is True
     assert lib.ai_permission(by_path[str(f2)])['allows_external_ai'] is True
     assert lib.ai_permission(by_path[str(f3)])['is_local_only'] is True
 
-    # Also confirm that reusing a single acquisitions_by_work map across sequential binds on the
-    # same work still reads fresh store versions written by earlier binds.
+    # Confirm that reusing a single acquisitions_by_work map and store across sequential binds on the
+    # same work makes the first bind's persisted work record visible to the second bind (covering both).
+    from book_library.storage import writer as state_writer
+    monkeypatch.setattr(ai_permissions, 'bind_acquisition_to_work', real_bind)
+    monkeypatch.setattr(ai_permissions, '_catalog_acquisitions_for_work', real_for_work)
+    monkeypatch.setattr(ai_permissions, '_read_store', real_read_store)
     w2 = by_path[str(f2)]
     cat2 = lib._catalog()
     cat2['acquisitions']['acq_seq_a'] = {
@@ -5581,17 +5598,101 @@ def test_exact_sync_builds_acquisition_lookup_once_across_multiple_bindings(tmp_
         },
     )
     shared_map = ai_permissions._acquisitions_by_work(cat2)
-    first_bound = real_bind(lib, 'acq_seq_a', w2, catalog=cat2, acquisitions_by_work=shared_map)
-    assert first_bound is not None and first_bound['version'] == 2
-    second_bound = real_bind(
-        lib,
-        'acq_seq_b',
-        w2,
-        acquisition_record=cat2['acquisitions']['acq_seq_b'],
-        catalog=cat2,
-        acquisitions_by_work=shared_map,
+    with ai_permissions.permission_write_guard(lib.state, [w2]):
+        with state_writer(lib.state):
+            shared_store = ai_permissions._read_store(lib.state)
+            first_bound = real_bind(
+                lib,
+                'acq_seq_a',
+                w2,
+                catalog=cat2,
+                acquisitions_by_work=shared_map,
+                store=shared_store,
+                locked=True,
+            )
+            assert first_bound is not None and first_bound['version'] == 2
+            second_bound = real_bind(
+                lib,
+                'acq_seq_b',
+                w2,
+                acquisition_record=cat2['acquisitions']['acq_seq_b'],
+                catalog=cat2,
+                acquisitions_by_work=shared_map,
+                store=shared_store,
+                locked=True,
+            )
+            assert second_bound is not None and second_bound['is_local_only'] is True and second_bound['version'] == 3
+    saved_work = read_json(lib.state / 'ai-permissions.json')['works'][w2]
+    assert saved_work['permission'] == 'local_only'
+    assert saved_work['version'] == 3
+    assert saved_work['covered_acquisition_ids'] == ['acq_seq_a', 'acq_seq_b']
+
+    # If a bind write fails after replacing ai-permissions.json (e.g. during history flush),
+    # exact sync invalidates its cached store view and reloads fresh disk state for later bindings.
+    lib_fail, open_a, _, _, _ = two_book_library(tmp_path / 'sync_reload_on_err')
+    extra_file = docx(lib_fail.root / 'ExtraVol' / 'extra.docx', [('Heading1', 'Ch 1'), 'Extra volume prose.'])
+    lib_fail.sync(semantic=False)
+    cat_f = lib_fail._catalog()
+    open_a_path = Path(next(rec['path'] for rec in cat_f['files'].values() if rec['work_id'] == open_a))
+    extra_wid = next(rec['work_id'] for rec in cat_f['files'].values() if rec['path'] == str(extra_file))
+    (lib_fail.state / 'acquisitions').mkdir(parents=True, exist_ok=True)
+    atomic_json(
+        lib_fail.state / 'acquisitions' / 'acq_fail_1.json',
+        {
+            'schema_version': 1,
+            'id': 'acq_fail_1',
+            'folder': str(open_a_path.parent),
+            'provider': 'university_library',
+            'provider_id': 'fail-1',
+            'source_label': 'University Library e-resource',
+            'metadata': {'title': 'Open Public Domain Volume'},
+            'files': [{'path': str(open_a_path), 'sequence': 0}],
+            'provenance': {'institutional_license': True},
+            'inspection_evidence': [],
+            'discrepancies': [],
+        },
     )
-    assert second_bound is not None and second_bound['is_local_only'] is True and second_bound['version'] == 3
+    atomic_json(
+        lib_fail.state / 'acquisitions' / 'acq_fail_2.json',
+        {
+            'schema_version': 1,
+            'id': 'acq_fail_2',
+            'folder': str(extra_file.parent),
+            'provider': 'university_library',
+            'provider_id': 'fail-2',
+            'source_label': 'University Library e-resource',
+            'metadata': {'title': 'Extra Vol'},
+            'files': [{'path': str(extra_file), 'sequence': 0}],
+            'provenance': {'institutional_license': True},
+            'inspection_evidence': [],
+            'discrepancies': [],
+        },
+    )
+    real_write_store = ai_permissions._write_store
+    fail_once = {'armed': True}
+
+    def fail_after_store_replace(state, store_arg):
+        real_write_store(state, store_arg)
+        if fail_once['armed']:
+            fail_once['armed'] = False
+            raise OSError('synthetic post-replace fsync failure')
+
+    reloads = 0
+
+    def count_reloads(state):
+        nonlocal reloads
+        reloads += 1
+        return real_read_store(state)
+
+    monkeypatch.setattr(ai_permissions, '_write_store', fail_after_store_replace)
+    monkeypatch.setattr(ai_permissions, '_read_store', count_reloads)
+    sync_res = lib_fail.sync(semantic=False)
+    assert any(w.get('kind') == 'ai_permission_bind' for w in sync_res.get('warnings', []))
+    assert reloads >= 2
+    saved_after_reload = read_json(lib_fail.state / 'ai-permissions.json')
+    assert saved_after_reload['works'][open_a]['permission'] == 'local_only'
+    assert saved_after_reload['works'][extra_wid]['permission'] == 'local_only'
+    assert 'pending_history' not in saved_after_reload
 
 
 def test_semantic_engine_flip_from_local_to_openai_enforces_paid_blocker_before_batch(tmp_path, monkeypatch):
@@ -5623,6 +5724,23 @@ def test_semantic_engine_flip_from_local_to_openai_enforces_paid_blocker_before_
     monkeypatch.setattr(semantic, 'api_key', lambda _state: 'synthetic-key-never-sent')
     monkeypatch.setattr(semantic, 'embed_openai', fail_embed_openai)
 
+    continue_engines: list[str | None] = []
+    may_continue_calls: list[tuple[bool, str, bool]] = []
+    real_continue_build = semantic_library._continue_build
+    real_may_continue = intake._may_continue
+
+    def spy_continue_build(should_continue, *, engine=None):
+        continue_engines.append(engine)
+        return real_continue_build(should_continue, engine=engine)
+
+    def spy_may_continue(lib_arg, intake_id, *, external_provider=True, stage='review'):
+        res = real_may_continue(lib_arg, intake_id, external_provider=external_provider, stage=stage)
+        may_continue_calls.append((external_provider, stage, res))
+        return res
+
+    monkeypatch.setattr(semantic_library, '_continue_build', spy_continue_build)
+    monkeypatch.setattr(intake, '_may_continue', spy_may_continue)
+
     real_build_index = semantic_library.build_index
     flipped = {'done': False}
 
@@ -5638,11 +5756,37 @@ def test_semantic_engine_flip_from_local_to_openai_enforces_paid_blocker_before_
 
     intake._semantic(lib, job_b['id'])
     assert flipped['done'] is True
+    assert continue_engines == ['openai']
+    assert may_continue_calls == [(True, 'semantic', False)]
     assert openai_calls == []
     after_b = read_json(lib.state / 'intakes' / (job_b['id'] + '.json'))
     assert after_b['stage'] == 'semantic'
     assert after_b['readiness']['semantic'] == 'pending'
     assert after_b['status'] == 'paused'
+    assert after_b['reason_code'] == 'user'
+
+    # Positive control (no blocker): clear Intake A's paid blocker, switch back to local before _semantic,
+    # flip local -> openai inside build_index, and verify the continuation callback returns True and
+    # reaches the fake OpenAI embedder to publish semantic readiness.
+    stored_a_done = read_json(job_a_path)
+    stored_a_done.update(status='complete', stage='complete', reason='', reason_code=None)
+    stored_a_done['readiness']['metadata_review'] = 'complete'
+    atomic_json(job_a_path, stored_a_done)
+
+    recorded_control = fake_openai_embeddings(monkeypatch)
+    semantic_library.configure_engine(lib, 'local', approval_evidence='Reset to local for control')
+    lib.resume_intake(job_b['id'])
+    continue_engines.clear()
+    may_continue_calls.clear()
+    flipped['done'] = False
+    intake._semantic(lib, job_b['id'])
+    assert flipped['done'] is True
+    assert continue_engines == ['openai']
+    assert may_continue_calls == [(True, 'semantic', True)]
+    assert len(recorded_control) >= 1
+    after_control = read_json(lib.state / 'intakes' / (job_b['id'] + '.json'))
+    assert after_control['readiness']['semantic'] == 'ready'
+    assert after_control['stage'] == 'reviewing'
 
     # Case 2: Inverse flip (openai -> local) where the book is marked local_only and user pauses mid-build;
     # SemanticPaused under the local engine must keep semantic pending at stage='semantic' rather than
@@ -5787,6 +5931,12 @@ def test_unreadable_acquisition_pauses_saved_review_continuation_without_looping
 
 def test_malformed_semantic_work_ids_and_excluded_lists_do_not_break_exact_search_or_status(tmp_path):
     lib, open_id, restricted_id, _, _ = two_book_library(tmp_path / 'malformed_sem_status')
+    # Add a second open book so eligible_works=2; retained coverage_books=2 differs observably from
+    # valid ID-based coverage_books=1 when only open_id is listed in work_ids.
+    second_open = docx(lib.root / 'SecondOpen' / 'open2.docx', [('Heading1', 'Ch 1'), 'SECOND_OPEN_CANARY_3319'])
+    lib.sync(semantic=False)
+    open_id_2 = next(rec['work_id'] for rec in lib._catalog()['files'].values() if rec['path'] == str(second_open))
+
     sem_root = semantic_library._root(lib)
     sem_root.mkdir(parents=True, exist_ok=True)
     atomic_json(
@@ -5795,14 +5945,14 @@ def test_malformed_semantic_work_ids_and_excluded_lists_do_not_break_exact_searc
             'state': 'ready',
             'engine': 'openai',
             'full_build_approved': True,
-            'coverage_books': 1,
+            'coverage_books': 2,
             'windows': 4,
             'generation': 'gen_legacy_bad',
         },
     )
 
-    # Case 1: Semantic search disabled, retained legacy OpenAI pointer has unhashable work_ids=[{}].
-    # status() and Library.search(..., engine='exact') must still succeed without TypeError.
+    # Case 1 (disabled): malformed legacy work_ids=[{}] falls back to retained coverage_books=2
+    # without raising TypeError, and exact search still returns hits.
     atomic_json(
         sem_root / 'current.json',
         {
@@ -5810,17 +5960,16 @@ def test_malformed_semantic_work_ids_and_excluded_lists_do_not_break_exact_searc
             'engine': 'openai',
             'windows': 4,
             'work_ids': [{}],
-            'excluded_local_only_work_ids': [{}],
         },
     )
     st_disabled = semantic_library.status(lib)
     assert st_disabled['enabled'] is False
-    assert st_disabled['coverage_books'] == 1
+    assert st_disabled['coverage_books'] == 2
+    assert st_disabled['eligible_unindexed_books'] == 0
     assert st_disabled['local_only_skipped_books'] == 1
-    exact_hits = lib.search('OPEN_PUBLIC_CANARY_1001', engine='exact')['direct']
-    assert exact_hits
+    assert lib.search('OPEN_PUBLIC_CANARY_1001', engine='exact')['direct']
 
-    # Case 2: Valid legacy work_ids=[open_id] retains exact ID-based coverage calculation.
+    # Case 2 (disabled): valid legacy work_ids=[open_id, restricted_id] uses ID-based count (1 != retained 2).
     atomic_json(
         sem_root / 'current.json',
         {
@@ -5832,10 +5981,10 @@ def test_malformed_semantic_work_ids_and_excluded_lists_do_not_break_exact_searc
     )
     st_valid = semantic_library.status(lib)
     assert st_valid['coverage_books'] == 1
-    assert st_valid['eligible_unindexed_books'] == 0
+    assert st_valid['eligible_unindexed_books'] == 1
 
-    # Case 3: Sharded disabled pointer with windows > 0 and empty or empty-key works dict
-    # falls back symmetrically to retained coverage_books rather than reporting 0 coverage.
+    # Case 3 (disabled): sharded pointer with windows > 0 and empty or empty-key works dict
+    # falls back symmetrically to retained coverage_books=2 rather than reporting 0 coverage.
     for bad_works in ({}, {'': {'windows': 4}}):
         atomic_json(
             sem_root / 'current.json',
@@ -5849,31 +5998,185 @@ def test_malformed_semantic_work_ids_and_excluded_lists_do_not_break_exact_searc
         )
         st_sharded = semantic_library.status(lib)
         assert st_sharded['enabled'] is False
-        assert st_sharded['coverage_books'] == 1
+        assert st_sharded['coverage_books'] == 2
         assert st_sharded['eligible_unindexed_books'] == 0
         assert lib.search('OPEN_PUBLIC_CANARY_1001', engine='exact')['direct']
 
-    # Case 4: Semantic search enabled with malformed work_ids=[{}] and excluded_local_only_work_ids=[{}]
-    # on a matching ready pointer must also keep status() and exact search healthy and flag pending.
+    # Case 4 (enabled): separate valid control, malformed work_ids only, and malformed exclusions only.
     accept_budget(lib)
     semantic_library.configure_engine(lib, 'openai', approval_evidence='Synthetic OpenAI approval')
     (sem_root / 'legacy.usearch').write_bytes(b'fake')
     with open_sqlite(sem_root / 'legacy.sqlite3') as conn:
         conn.execute('CREATE TABLE windows (ordinal INTEGER PRIMARY KEY, passage_id TEXT, work_id TEXT, id TEXT, char_start INTEGER, char_end INTEGER)')
         conn.commit()
-    atomic_json(
-        sem_root / 'current.json',
-        {
-            'generation': 'gen_legacy_enabled_bad',
-            'engine': 'openai',
-            'exact_generation': lib._active().get('generation'),
-            'windows': 4,
-            'index_file': 'legacy.usearch',
-            'windows_file': 'legacy.sqlite3',
-            'work_ids': [{}],
-            'excluded_local_only_work_ids': [{}],
-        },
-    )
-    st_enabled = semantic_library.status(lib)
-    assert st_enabled['pending'] is True
+    base_enabled = {
+        'generation': 'gen_legacy_enabled',
+        'engine': 'openai',
+        'exact_generation': lib._active().get('generation'),
+        'windows': 4,
+        'index_file': 'legacy.usearch',
+        'windows_file': 'legacy.sqlite3',
+        'work_ids': [open_id, open_id_2],
+        'excluded_local_only_work_ids': [restricted_id],
+    }
+
+    # 4a. Valid control reports ready (pending=False).
+    atomic_json(sem_root / 'current.json', dict(base_enabled))
+    st_ready = semantic_library.status(lib)
+    assert st_ready['pending'] is False
+    assert st_ready['state'] == 'ready'
+    assert st_ready['coverage_books'] == 2
+
+    # 4b. Malformed work_ids ONLY (exclusions valid) flags pending without breaking exact search.
+    atomic_json(sem_root / 'current.json', {**base_enabled, 'work_ids': [{}]})
+    st_bad_wids = semantic_library.status(lib)
+    assert st_bad_wids['pending'] is True
     assert lib.search('OPEN_PUBLIC_CANARY_1001', engine='exact')['direct']
+
+    # 4c. Malformed excluded_local_only_work_ids ONLY (work_ids valid) flags pending without breaking exact search.
+    atomic_json(sem_root / 'current.json', {**base_enabled, 'excluded_local_only_work_ids': [{}]})
+    st_bad_excl = semantic_library.status(lib)
+    assert st_bad_excl['pending'] is True
+    assert lib.search('OPEN_PUBLIC_CANARY_1001', engine='exact')['direct']
+
+
+def test_other_source_becoming_local_only_keeps_eligible_intake_semantic_retryable(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    src_a = docx(root / 'SourceA' / 'a.docx', [('Heading1', 'Ch 1'), 'SOURCE_A_PROSE_4101'])
+    src_b = docx(root / 'SourceB' / 'b.docx', [('Heading1', 'Ch 1'), 'SOURCE_B_PROSE_4102'])
+    lib = Library(root)
+    accept_budget(lib)
+    semantic_library.configure_engine(lib, 'openai', approval_evidence='Synthetic OpenAI approval')
+    monkeypatch.setattr(semantic, 'api_key', lambda _state: 'synthetic-key-never-sent')
+    fake_openai_embeddings(monkeypatch)
+
+    # First index and semantically publish Source A into the active OpenAI generation.
+    job_a = lib.intake(src_a.parent, review_metadata=False)
+    drain(lib)
+    wid_a = read_json(lib.state / 'intakes' / (job_a['id'] + '.json'))['work_ids'][0]
+    assert wid_a in semantic_library._current(lib).get('works', {})
+
+    # Enqueue eligible Source B and index it.
+    job_b = lib.intake(src_b.parent, review_metadata=False)
+    assert intake.run_next(lib) is True  # _index B
+    jb_path = lib.state / 'intakes' / (job_b['id'] + '.json')
+    wid_b = read_json(jb_path)['work_ids'][0]
+    assert lib.ai_permission(wid_b)['allows_external_ai'] is True
+
+    # During B's semantic build, flip Source A to local_only right after snapshot planning
+    # so publication raises ExternalAIProhibitedError on A while B remains eligible.
+    real_embed_batch = semantic_library._embed_batch
+    flipped_a = {'done': False}
+
+    def flip_a_mid_build(*args, **kwargs):
+        res = real_embed_batch(*args, **kwargs)
+        if not flipped_a['done']:
+            flipped_a['done'] = True
+            lib.set_ai_permission(wid_a, 'local_only', reason='A became restricted mid-build.', origin='institutional_license')
+        return res
+
+    monkeypatch.setattr(semantic_library, '_embed_batch', flip_a_mid_build)
+    intake._semantic(lib, job_b['id'])
+    assert flipped_a['done'] is True
+
+    # B remains eligible -> must stay pending & retryable at stage='semantic', NOT skipped_local_only!
+    after_stop = read_json(jb_path)
+    assert after_stop['readiness']['semantic'] == 'pending'
+    assert after_stop['stage'] == 'semantic'
+    assert after_stop['status'] == 'paused'
+    assert after_stop['reason_code'] == 'semantic_permission_changed'
+
+    # Resuming B rebuilds from a fresh plan excluding A while retaining B's original source bindings.
+    lib.resume_intake(job_b['id'])
+    drain(lib)
+    after_retry = read_json(jb_path)
+    assert after_retry['status'] == 'complete'
+    assert after_retry['readiness']['semantic'] == 'ready'
+    published = semantic_library._current(lib)
+    assert wid_b in published.get('works', {})
+    assert wid_a not in published.get('works', {})
+
+
+def test_snapshot_single_permission_read_allowed_set_unchanged_recheck_and_atomic_rollback(tmp_path, monkeypatch):
+    lib, open_id, restricted_id, _, _ = two_book_library(tmp_path / 'sem_hygiene')
+    extra_open = docx(lib.root / 'ThirdOpen' / 'open3.docx', [('Heading1', 'Ch 1'), 'THIRD_OPEN_PROSE_7744'])
+    lib.sync(semantic=False)
+    open_id_2 = next(rec['work_id'] for rec in lib._catalog()['files'].values() if rec['path'] == str(extra_open))
+    accept_budget(lib)
+    semantic_library.configure_engine(lib, 'openai', approval_evidence='Synthetic OpenAI approval')
+    monkeypatch.setattr(semantic, 'api_key', lambda _state: 'synthetic-key-never-sent')
+    fake_openai_embeddings(monkeypatch)
+
+    # 1. _snapshot_identity reads local_only_work_ids only ONCE and derives restricted_files from that set.
+    real_local_only_works = semantic_library.local_only_work_ids
+    work_id_reads = 0
+
+    def spy_local_only_works(*args, **kwargs):
+        nonlocal work_id_reads
+        work_id_reads += 1
+        return real_local_only_works(*args, **kwargs)
+
+    monkeypatch.setattr(semantic_library, 'local_only_work_ids', spy_local_only_works)
+    monkeypatch.setattr(ai_permissions, 'local_only_work_ids', spy_local_only_works)
+    _, _, _, _, _, _, r_works, r_files = semantic_library._snapshot_identity(
+        lib,
+        {'engine': 'openai', 'model': semantic.OPENAI_MODEL, 'dimensions': semantic.OPENAI_DIMENSIONS},
+    )
+    assert work_id_reads == 1
+    assert restricted_id in r_works
+    assert r_files
+
+    # 2. _effective_allowed_files runs once per phase (plan, embed, shard build), NOT once per rebuilt work.
+    monkeypatch.setattr(semantic_library, 'local_only_work_ids', real_local_only_works)
+    monkeypatch.setattr(ai_permissions, 'local_only_work_ids', real_local_only_works)
+    real_effective_allowed = semantic_library._effective_allowed_files
+    effective_calls = 0
+
+    def spy_effective_allowed(*args, **kwargs):
+        nonlocal effective_calls
+        effective_calls += 1
+        return real_effective_allowed(*args, **kwargs)
+
+    monkeypatch.setattr(semantic_library, '_effective_allowed_files', spy_effective_allowed)
+    gen1 = semantic_library.build_index(lib)
+    assert gen1['rebuilt_works'] == 2
+    assert effective_calls == 3  # once in planning, once in embedding, once in shard build
+
+    # 3. Unchanged-build acceptance rechecks permission exclusions under writer(lib.state) after _generation_ready.
+    monkeypatch.setattr(semantic_library, '_effective_allowed_files', real_effective_allowed)
+    real_gen_ready = semantic_library._generation_ready
+    restricted_during_ready = {'done': False}
+
+    def restrict_during_ready(root_arg, current_arg):
+        ok = real_gen_ready(root_arg, current_arg)
+        if ok and not restricted_during_ready['done']:
+            restricted_during_ready['done'] = True
+            lib.set_ai_permission(open_id_2, 'local_only', reason='Restricted during _generation_ready.', origin='user_choice')
+        return ok
+
+    monkeypatch.setattr(semantic_library, '_generation_ready', restrict_during_ready)
+    gen2 = semantic_library.build_index(lib)
+    assert restricted_during_ready['done'] is True
+    assert gen2['changed'] is True
+    assert gen2['generation'] != gen1['generation']
+    assert open_id_2 not in gen2['works']
+    assert open_id in gen2['works']
+
+    # 4. Rollback computes permission-dependent coverage BEFORE publishing current.json so a malformed
+    # permission store leaves the active generation and semantic.json untouched.
+    monkeypatch.setattr(semantic_library, '_generation_ready', real_gen_ready)
+    perm_path = lib.state / 'ai-permissions.json'
+    original_perm_text = perm_path.read_text(encoding='utf-8')
+    sem_before = read_json(lib.state / 'semantic.json')
+    perm_path.write_text('null', encoding='utf-8')
+    with pytest.raises(ValueError):
+        semantic_library.rollback_semantic_generation(lib, gen1['generation'])
+    assert semantic_library._current(lib)['generation'] == gen2['generation']
+    assert read_json(lib.state / 'semantic.json') == sem_before
+
+    # Restoring a valid permission store allows rollback to switch cleanly to gen1.
+    perm_path.write_text(original_perm_text, encoding='utf-8')
+    rolled = semantic_library.rollback_semantic_generation(lib, gen1['generation'])
+    assert rolled['generation'] == gen1['generation']
+    assert semantic_library._current(lib)['generation'] == gen1['generation']
+    assert read_json(lib.state / 'semantic.json')['generation'] == gen1['generation']

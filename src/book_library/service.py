@@ -385,10 +385,22 @@ class Library:
                     restrictive_bind_work_ids,
                 )
                 unlockable = unlockable_wids or {}
+                store_load_err = None
                 try:
-                    need_locks=restrictive_bind_work_ids(self,pending_bindings,existing_work_ids=existing_work_ids)
-                except (OSError,ValueError):
-                    need_locks=[]
+                    perm_store = _read_store(self.state)
+                except (OSError, ValueError) as exc:
+                    perm_store = None
+                    store_load_err = exc
+                need_locks = (
+                    restrictive_bind_work_ids(
+                        self,
+                        pending_bindings,
+                        existing_work_ids=existing_work_ids,
+                        store=perm_store,
+                    )
+                    if perm_store is not None
+                    else []
+                )
                 missing=[wid for wid in need_locks if wid not in locked_wids and wid not in unlockable]
                 if missing:
                     return missing
@@ -396,10 +408,6 @@ class Library:
                 need_locks_set=set(need_locks)
                 blocked_unlockable=need_locks_set & set(unlockable)
                 if blocked_unlockable:
-                    try:
-                        perm_store=_read_store(self.state)
-                    except (OSError,ValueError):
-                        perm_store=None
                     for wid in sorted(blocked_unlockable):
                         # Only allow local exact indexing without this work's dispatch lock
                         # when external processing remains fail-closed blocked for the work.
@@ -423,7 +431,21 @@ class Library:
                             ),
                         })
                         continue
+                    if store_load_err is not None:
+                        permission_warnings.append({
+                            'kind': 'ai_permission_bind',
+                            'work_id': bind_wid,
+                            'acquisition_id': bind_aid,
+                            'message': (
+                                'Could not bind durable AI processing permission for this acquisition '
+                                'because the permission store needs repair. External AI processing remains '
+                                f'blocked until repaired ({type(store_load_err).__name__}).'
+                            ),
+                        })
+                        continue
                     try:
+                        if perm_store is None:
+                            perm_store = _read_store(self.state)
                         bind_acquisition_to_work(
                             self,
                             bind_aid,
@@ -431,10 +453,14 @@ class Library:
                             acquisition_record=bind_acq,
                             catalog=cat,
                             acquisitions_by_work=acqs_by_work,
+                            store=perm_store,
                             locked=True,
                             require_write_lock=bind_wid in existing_work_ids,
                         )
                     except (OSError,ValueError) as exc:
+                        # A failed write may have replaced ai-permissions.json before failing;
+                        # invalidate the cached view so the next bind reloads disk state.
+                        perm_store = None
                         permission_warnings.append({
                             'kind': 'ai_permission_bind',
                             'work_id': bind_wid,

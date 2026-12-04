@@ -1159,9 +1159,15 @@ def local_only_work_ids(lib, *, catalog: dict | None = None) -> set[str]:
     }
 
 
-def local_only_file_ids(lib, *, catalog: dict | None = None) -> set[str]:
+def local_only_file_ids(
+    lib,
+    *,
+    catalog: dict | None = None,
+    restricted_works: set[str] | None = None,
+) -> set[str]:
     cat = _catalog_for(lib, catalog)
-    restricted_works = local_only_work_ids(lib, catalog=cat)
+    if restricted_works is None:
+        restricted_works = local_only_work_ids(lib, catalog=cat)
     if not restricted_works:
         return set()
     return {
@@ -2233,16 +2239,17 @@ def restrictive_bind_work_ids(
     bindings,
     *,
     existing_work_ids: set[str] | None = None,
+    store: dict | None = None,
 ) -> list[str]:
     """Return sorted work IDs that would receive a new local-only restriction during binding."""
-    store = _read_store(lib.state)
+    active_store = store if store is not None else _read_store(lib.state)
     needed: set[str] = set()
     for acquisition_id, work_id, acquisition_record in bindings:
         if not isinstance(acquisition_id, str) or not acquisition_id or not _is_safe_id(work_id):
             continue
         if existing_work_ids is not None and work_id not in existing_work_ids:
             continue
-        if _binding_would_restrict(store, acquisition_id, work_id, acquisition_record):
+        if _binding_would_restrict(active_store, acquisition_id, work_id, acquisition_record):
             needed.add(work_id)
     return sorted(needed)
 
@@ -2255,6 +2262,7 @@ def bind_acquisition_to_work(
     acquisition_record: dict | None = None,
     catalog: dict | None = None,
     acquisitions_by_work: dict[str, list[dict]] | None = None,
+    store: dict | None = None,
     locked: bool = False,
     require_write_lock: bool = True,
 ) -> dict | None:
@@ -2269,17 +2277,18 @@ def bind_acquisition_to_work(
     )
     with dispatch_ctx:
         with nullcontext() if locked else writer(lib.state):
-            store = _read_store(lib.state)
+            active_store = store if (store is not None and locked) else _read_store(lib.state)
             if (
                 locked
                 and require_write_lock
                 and _is_safe_id(work_id)
-                and _binding_would_restrict(store, acquisition_id, work_id, acquisition_record)
+                and _binding_would_restrict(active_store, acquisition_id, work_id, acquisition_record)
             ):
                 _assert_write_locks_held(lib.state, [work_id])
-            _flush_pending_history(lib.state, store, persist_clear=True)
-            acq_perm = store['acquisitions'].get(acquisition_id)
-            work_perm = store['works'].get(work_id)
+            if active_store.get('pending_history'):
+                _flush_pending_history(lib.state, active_store, persist_clear=True)
+            acq_perm = active_store['acquisitions'].get(acquisition_id)
+            work_perm = active_store['works'].get(work_id)
             if acquisitions_by_work is not None:
                 cat_acqs = acquisitions_by_work.get(work_id, [])
             else:
@@ -2288,12 +2297,12 @@ def bind_acquisition_to_work(
                     cat_acqs = _catalog_acquisitions_for_work(cat, work_id)
                 except (OSError, ValueError):
                     cat_acqs = []
-            work_rev = _work_revision(store, work_id, cat_acqs)
+            work_rev = _work_revision(active_store, work_id, cat_acqs)
             if isinstance(acq_perm, dict):
                 work_rev = max(work_rev, int(acq_perm.get('version', 0)))
             if isinstance(work_perm, dict):
                 for covered_aid in _str_list(work_perm.get('covered_acquisition_ids')):
-                    cov_rec = store['acquisitions'].get(covered_aid)
+                    cov_rec = active_store['acquisitions'].get(covered_aid)
                     if isinstance(cov_rec, dict):
                         work_rev = max(work_rev, int(cov_rec.get('version', 0)))
             if isinstance(work_perm, dict):
@@ -2316,11 +2325,11 @@ def bind_acquisition_to_work(
                             'updated_at': timestamp,
                             'covered_acquisition_ids': sorted(covered | {acquisition_id}),
                         }
-                        store['works'][work_id] = copy.deepcopy(restricted_record)
-                        store['acquisitions'][acquisition_id] = copy.deepcopy(restricted_record)
+                        active_store['works'][work_id] = copy.deepcopy(restricted_record)
+                        active_store['acquisitions'][acquisition_id] = copy.deepcopy(restricted_record)
                         _commit_store_and_history(
                             lib.state,
-                            store,
+                            active_store,
                             {
                                 'target_scope': 'work',
                                 'target_id': work_id,
@@ -2336,7 +2345,7 @@ def bind_acquisition_to_work(
                                 'created_at': timestamp,
                             },
                         )
-                        return _decorate(store['works'][work_id])
+                        return _decorate(active_store['works'][work_id])
                 # Never let a distinct unrecorded licensed-library acquisition be silently overridden.
                 if (
                     acq_perm is None
@@ -2359,11 +2368,11 @@ def bind_acquisition_to_work(
                         'acquisition_id': acquisition_id,
                         'covered_acquisition_ids': sorted(covered | {acquisition_id}),
                     }
-                    store['works'][work_id] = copy.deepcopy(record)
-                    store['acquisitions'][acquisition_id] = copy.deepcopy(record)
+                    active_store['works'][work_id] = copy.deepcopy(record)
+                    active_store['acquisitions'][acquisition_id] = copy.deepcopy(record)
                     _commit_store_and_history(
                         lib.state,
-                        store,
+                        active_store,
                         {
                             'target_scope': 'work',
                             'target_id': work_id,
@@ -2379,18 +2388,18 @@ def bind_acquisition_to_work(
                             'created_at': timestamp,
                         },
                     )
-                    return _decorate(store['works'][work_id])
+                    return _decorate(active_store['works'][work_id])
                 return {**_decorate(work_perm), 'version': max(int(work_perm.get('version', 0)), work_rev)}
             if isinstance(acq_perm, dict):
                 covered = sorted(set(acq_perm.get('covered_acquisition_ids') or []) | {acquisition_id})
                 acq_version = int(acq_perm.get('version', 1))
                 other_rev = max(
                     [0] + [
-                        int(store['acquisitions'][a['id']].get('version', 0))
+                        int(active_store['acquisitions'][a['id']].get('version', 0))
                         for a in cat_acqs
                         if isinstance(a.get('id'), str)
                         and a['id'] != acquisition_id
-                        and isinstance(store['acquisitions'].get(a['id']), dict)
+                        and isinstance(active_store['acquisitions'].get(a['id']), dict)
                     ]
                 )
                 bound_version = (
@@ -2398,14 +2407,14 @@ def bind_acquisition_to_work(
                     if acq_perm.get('permission') == LOCAL_ONLY and other_rev >= acq_version
                     else max(acq_version, work_rev)
                 )
-                store['works'][work_id] = {
+                active_store['works'][work_id] = {
                     **copy.deepcopy(acq_perm),
                     'work_id': work_id,
                     'version': bound_version,
                     'covered_acquisition_ids': covered,
                 }
-                _commit_store_and_history(lib.state, store)
-                return _decorate(store['works'][work_id])
+                _commit_store_and_history(lib.state, active_store)
+                return _decorate(active_store['works'][work_id])
             if acquisition_record is not None and is_licensed_library_context(acquisition_record):
                 timestamp = now()
                 next_version = work_rev + 1
@@ -2422,11 +2431,11 @@ def bind_acquisition_to_work(
                     'acquisition_id': acquisition_id,
                     'covered_acquisition_ids': [acquisition_id],
                 }
-                store['works'][work_id] = copy.deepcopy(record)
-                store['acquisitions'][acquisition_id] = copy.deepcopy(record)
+                active_store['works'][work_id] = copy.deepcopy(record)
+                active_store['acquisitions'][acquisition_id] = copy.deepcopy(record)
                 _commit_store_and_history(
                     lib.state,
-                    store,
+                    active_store,
                     {
                         'target_scope': 'work',
                         'target_id': work_id,
@@ -2442,7 +2451,7 @@ def bind_acquisition_to_work(
                         'created_at': timestamp,
                     },
                 )
-                return _decorate(store['works'][work_id])
+                return _decorate(active_store['works'][work_id])
             return None
 
 

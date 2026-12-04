@@ -1419,7 +1419,7 @@ def _estimate_artifacts_with_context(
     if is_external_semantic_engine(resolved_engine):
         try:
             restricted_works = local_only_work_ids(lib, catalog=catalog)
-            restricted_fids = local_only_file_ids(lib, catalog=catalog)
+            restricted_fids = local_only_file_ids(lib, catalog=catalog, restricted_works=restricted_works)
         except (OSError, ValueError):
             restricted_works = set()
             restricted_fids = set()
