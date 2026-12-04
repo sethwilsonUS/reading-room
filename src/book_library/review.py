@@ -959,21 +959,41 @@ def apply_review(
         receipt = next((r for r in draft.get('applications', []) if r['request_id'] == request_id), None)
         prior = [event for event in lib._curation() if event.get('review_request_id') == request_id and event['target_id'] == target_id]
         if receipt:
-            work_records.clear_pending_review_apply_activity_locked(lib, target_id, request_id)
-            return {**receipt, 'duplicate': True}
+            saved_decision = next(
+                (
+                    event.get('work_record_decision')
+                    for event in prior
+                    if isinstance(event.get('work_record_decision'), dict)
+                ),
+                None,
+            )
+            if isinstance(saved_decision, dict):
+                clear_project_id = (
+                    saved_decision.get('project_id')
+                    if saved_decision.get('authorized') is True
+                    else None
+                )
+            else:
+                clear_project_id = project_id
+            if isinstance(clear_project_id, str) and clear_project_id.strip():
+                work_records.clear_pending_review_apply_activity_locked(
+                    lib, target_id, request_id, project_id=clear_project_id
+                )
+            out = {**receipt, 'duplicate': True}
+            if out.get('refresh_required') and 'refresh_pending' not in out and 'refresh' not in out:
+                out['refresh_pending'] = True
+            return out
         if prior:
             # A process may stop after the atomic curation write but before the
             # work-record entry or draft receipt is persisted. Recover the
             # missing work-record entry and receipt without applying or charging
             # for the same changes a second time.
-            work_entry, pending_id = work_records.recover_pending_review_apply_activity_locked(
+            work_entry, pending_project_id, pending_id = work_records.recover_pending_review_apply_activity_locked(
                 lib,
                 target_id,
                 request_id,
                 project_id=project_id,
                 prior=prior,
-                actor=actor,
-                producer=producer,
             )
             receipt = {'request_id': request_id, 'saved': True, 'unchanged': False,
                        'fields': [e['review_field'] for e in prior],
@@ -995,8 +1015,8 @@ def apply_review(
             for proposal in draft.get('suggestions', []):
                 proposal['stale'] = True
             atomic_json(_path(lib, target_id), draft)
-            if pending_id is not None:
-                work_records.clear_pending_activity_locked(lib, pending_id)
+            if pending_project_id is not None and pending_id is not None:
+                work_records.clear_pending_activity_locked(lib, pending_project_id, pending_id)
             return {**receipt, 'duplicate': True}
         project = (
             work_records.preflight_project_activity(
@@ -1055,10 +1075,26 @@ def apply_review(
                 primary_key={'target_id': str(target_id), 'request_id': str(request_id)},
                 prepared=prepared,
             )
+        if events:
+            decision_project_id = (
+                project['id']
+                if project is not None
+                else (project_id if isinstance(project_id, str) and project_id.strip() else None)
+            )
+            decision = work_records.build_work_record_decision(
+                project_id=decision_project_id,
+                authorized=bool(prepared is not None and project is not None and entry_id is not None),
+                entry_id=entry_id,
+                actor=actor,
+                producer=producer,
+            )
+            for event in events:
+                event['work_record_decision'] = decision
         append_jsonl_batch(lib.state / 'curation.jsonl', events)
+        refresh_required = any(e['field'] != 'bibliography' for e in events)
         receipt = {'request_id': request_id, 'saved': bool(events), 'unchanged': not events,
-                   'fields': changed, 'refresh_required': any(e['field'] != 'bibliography' for e in events),
-                   'saved_at': now()}
+                   'fields': changed, 'refresh_required': refresh_required,
+                   'refresh_pending': refresh_required, 'saved_at': now()}
         if prepared is not None and project is not None and entry_id is not None:
             work_entry = work_records.record_project_activity(
                 lib,
@@ -1083,8 +1119,8 @@ def apply_review(
                 proposal['applied'] = True
             proposal['stale'] = True
         atomic_json(_path(lib, target_id), draft)
-        if pending_id is not None:
-            work_records.clear_pending_activity_locked(lib, pending_id)
+        if pending_id is not None and project is not None:
+            work_records.clear_pending_activity_locked(lib, project['id'], pending_id)
     if receipt['refresh_required']:
         from .disk_guard import InsufficientDiskSpace
         try:

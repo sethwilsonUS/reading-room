@@ -2058,7 +2058,7 @@ def test_dual_log_crash_recovery_prevents_orphaned_entries_and_duplicates(tmp_pa
     work_id = env['paged_work']['id']
     course = lib.create_course(term='Spring 2027', title='Systematic Theology')
     proj = lib.create_project(title='Crash Recovery Paper', course_id=course['id'])
-    pending_file = lib.state / WORK_RECORDS_DIRNAME / work_records.PENDING_ACTIVITIES_FILENAME
+    pending_file = work_records.pending_activities_path(lib, proj['id'])
 
     real_append = WorkRecordStore.append
 
@@ -2188,7 +2188,7 @@ def test_dual_log_crash_recovery_prevents_orphaned_entries_and_duplicates(tmp_pa
     assert not pending_file.exists()
     count_after_usage = lib.project_work_record(proj['id'])['verification']['entry_count']
 
-    # Second duplicate retry adds zero extra work-record entries.
+    # Second duplicate retry adds zero extra work-record entries and leaves one usage.jsonl row.
     usage_retry_2 = lib.record_usage({
         'id': 'use_crash_stable_1',
         'kind': 'selected',
@@ -2198,6 +2198,8 @@ def test_dual_log_crash_recovery_prevents_orphaned_entries_and_duplicates(tmp_pa
     })
     assert usage_retry_2['duplicate'] is True
     assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_after_usage
+    from book_library.storage import jsonl as read_jsonl
+    assert len([r for r in read_jsonl(lib.state / 'usage.jsonl') if r.get('id') == 'use_crash_stable_1']) == 1
 
     # 3. Library.annotate: failure during work-record append recovers on retry without duplicating curation.jsonl.
     curation_count_before = len(lib._curation())
@@ -2241,6 +2243,7 @@ def test_dual_log_crash_recovery_prevents_orphaned_entries_and_duplicates(tmp_pa
     assert sel_retry['work_record_entry']['entry_type'] == 'selection_created'
     assert not pending_file.exists()
     assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_sel_retry + 1
+    assert len([r for r in read_jsonl(lib.state / 'selections.jsonl') if r.get('id') == sel_retry['id']]) == 1
 
     # 5. Crash BEFORE primary log write discards uncommitted pending marker with ZERO phantom entries.
     from book_library import service as service_mod
@@ -2385,7 +2388,8 @@ def test_usage_target_verification_pending_io_safety_and_transition_recovery(tmp
     # 2. Pending activity I/O maps permission errors (0o000), directories (EISDIR), and oversized files
     #    to safe ValueErrors without leaking private filesystem paths.
     wr_dir = lib.state / WORK_RECORDS_DIRNAME
-    pending_file = wr_dir / work_records.PENDING_ACTIVITIES_FILENAME
+    pending_file = work_records.pending_activities_path(lib, proj['id'])
+    pending_file_proj2 = work_records.pending_activities_path(lib, proj2['id'])
 
     # Directory in place of pending file -> path-free ValueError.
     pending_file.mkdir(parents=True, exist_ok=True)
@@ -2518,11 +2522,11 @@ def test_usage_target_verification_pending_io_safety_and_transition_recovery(tmp
             project_id=proj2['id'],
         )
     assert fault_arch['fired'] is True
-    assert pending_file.exists()
+    assert pending_file_proj2.exists()
     monkeypatch.setattr(WorkRecordStore, 'append', real_append)
 
     lib.archive_project(proj2['id'])
-    assert not pending_file.exists()
+    assert not pending_file_proj2.exists()
     assert any(
         e['details'].get('note') == 'Note before archive.'
         for e in lib.project_work_record(proj2['id'])['entries']
@@ -2530,6 +2534,7 @@ def test_usage_target_verification_pending_io_safety_and_transition_recovery(tmp
 
     series = lib.create_series(title='Study Series', work_record_enabled=True)
     series_proj = lib.create_project(title='Series Essay', series_id=series['id'])
+    pending_file_series = work_records.pending_activities_path(lib, series_proj['id'])
     fault_ser, wrapped_ser = fail_append_once()
     monkeypatch.setattr(WorkRecordStore, 'append', wrapped_ser)
     with pytest.raises(OSError, match='Simulated work-record append error'):
@@ -2539,11 +2544,11 @@ def test_usage_target_verification_pending_io_safety_and_transition_recovery(tmp
             project_id=series_proj['id'],
         )
     assert fault_ser['fired'] is True
-    assert pending_file.exists()
+    assert pending_file_series.exists()
     monkeypatch.setattr(WorkRecordStore, 'append', real_append)
 
     lib.update_series(series['id'], work_record_enabled=False)
-    assert not pending_file.exists()
+    assert not pending_file_series.exists()
     assert any(
         e['details'].get('note') == 'Note before series toggle.'
         for e in lib.project_work_record(series_proj['id'])['entries']
@@ -2551,3 +2556,826 @@ def test_usage_target_verification_pending_io_safety_and_transition_recovery(tmp
     assert lib.verify_work_record(proj['id'])['valid'] is True
     assert lib.verify_work_record(proj2['id'])['valid'] is True
     assert lib.verify_work_record(series_proj['id'])['valid'] is True
+
+
+def test_per_project_pending_isolation_and_fsync_durability(tmp_path, monkeypatch):
+    """A corrupt pending activity file isolates only its own project, durable writes fsync directories, and real directory fsync errors propagate."""
+    import errno
+    import os
+    from book_library import storage as storage_mod
+
+    env = _seed_library(tmp_path)
+    lib = env['lib']
+    work_id = env['paged_work']['id']
+    course = lib.create_course(term='Spring 2027', title='Isolation Seminar')
+    proj_a = lib.create_project(title='Isolated Broken Project', course_id=course['id'])
+    proj_b = lib.create_project(title='Healthy Unrelated Project', course_id=course['id'])
+
+    # Corrupt Project A's per-project pending journal.
+    pending_a = work_records.pending_activities_path(lib, proj_a['id'])
+    pending_a.parent.mkdir(parents=True, exist_ok=True)
+    pending_a.write_text('{not valid json\n', encoding='utf-8')
+
+    # Project A fails closed on recovery/updates.
+    with pytest.raises(ValueError, match='corrupt'):
+        lib.recover_work_record(proj_a['id'])
+    with pytest.raises(ValueError, match='corrupt'):
+        lib.update_project(proj_a['id'], title='Blocked Rename')
+
+    # Unrelated Project B stays completely unaffected across rename, update, archive, unarchive, usage, and annotate.
+    renamed_b = lib.update_project(proj_b['id'], title='Healthy Renamed Project')
+    assert renamed_b['title'] == 'Healthy Renamed Project'
+    usage_b = lib.record_usage({
+        'kind': 'inspected',
+        'work_id': work_id,
+        'evidence': 'Unrelated project note.',
+        'project_id': proj_b['id'],
+    })
+    assert usage_b['work_record_entry']['entry_type'] == 'author_note'
+    lib.archive_project(proj_b['id'])
+    lib.unarchive_project(proj_b['id'])
+    assert lib.verify_work_record(proj_b['id'])['valid'] is True
+    pending_a.unlink()
+
+    # Durable storage helpers invoke fsync_dir on append_jsonl_batch, atomic_json, and first-create append_jsonl.
+    fsynced_dirs: list[str] = []
+    real_fsync_dir = storage_mod.fsync_dir
+
+    def spy_fsync_dir(path):
+        fsynced_dirs.append(str(path))
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(storage_mod, 'fsync_dir', spy_fsync_dir)
+    scratch_dir = tmp_path / 'durability_probe'
+    scratch_dir.mkdir()
+    storage_mod.append_jsonl(scratch_dir / 'fresh.jsonl', {'seq': 1})
+    assert str(scratch_dir) in fsynced_dirs
+    fsynced_dirs.clear()
+    storage_mod.append_jsonl_batch(scratch_dir / 'batch.jsonl', [{'seq': 1}, {'seq': 2}])
+    assert str(scratch_dir) in fsynced_dirs
+    fsynced_dirs.clear()
+    storage_mod.atomic_json(scratch_dir / 'atomic.json', {'ok': True})
+    assert str(scratch_dir) in fsynced_dirs
+    monkeypatch.setattr(storage_mod, 'fsync_dir', real_fsync_dir)
+
+    # _fsync_dir_safe propagates real filesystem errors (EBADF, EROFS) while tolerating EINVAL/EOPNOTSUPP.
+    real_os_fsync = os.fsync
+    for err_code in (errno.EBADF, errno.EROFS):
+        fault_fired = False
+
+        def fail_fsync(fd, _code=err_code):
+            nonlocal fault_fired
+            fault_fired = True
+            raise OSError(_code, os.strerror(_code))
+
+        monkeypatch.setattr(os, 'fsync', fail_fsync)
+        with pytest.raises(OSError) as exc_info:
+            work_records._fsync_dir_safe(scratch_dir, 'Scratch directory')
+        assert fault_fired is True
+        assert exc_info.value.errno == err_code
+        assert str(scratch_dir) not in str(exc_info.value)
+
+    einval_fired = False
+
+    def einval_fsync(fd):
+        nonlocal einval_fired
+        einval_fired = True
+        raise OSError(errno.EINVAL, 'unsupported')
+
+    monkeypatch.setattr(os, 'fsync', einval_fsync)
+    work_records._fsync_dir_safe(scratch_dir, 'Scratch directory')
+    assert einval_fired is True
+    monkeypatch.setattr(os, 'fsync', real_os_fsync)
+
+
+def test_review_apply_refresh_pending_and_persisted_decision_invariants(tmp_path, monkeypatch):
+    """Cleanup failure before sync leaves refresh_pending durable without replaying sync, and retries honor original recording decisions."""
+    from book_library import review as review_mod
+
+    env = _seed_library(tmp_path)
+    lib = env['lib']
+    work_id = env['paged_work']['id']
+    work2_id = env['unpaged_work']['id']
+    course = lib.create_course(term='Spring 2027', title='Decision Invariants')
+    proj_on = lib.create_project(title='Enabled Project', course_id=course['id'], work_record_enabled=True)
+    proj_off = lib.create_project(title='Initially Disabled Project', course_id=course['id'], work_record_enabled=False)
+
+    # 1. Cleanup failure after draft receipt save (before lib.sync) keeps refresh_pending=True on retry and never replays sync.
+    draft = lib.review_draft(work_id)
+    ctx = lib.review_context(work_id)
+    lib.save_review_draft(
+        work_id,
+        {
+            'title': {
+                'value': 'Refresh Pending Durable Title',
+                'evidence': 'Verified on title page.',
+                'verified': True,
+            },
+        },
+        revision=ctx['revision'],
+        expected_version=draft['version'],
+    )
+    draft_after = lib.review_draft(work_id)
+    ctx_after = lib.review_context(work_id)
+
+    sync_calls = 0
+    real_sync = lib.sync
+
+    def spy_sync(*args, **kwargs):
+        nonlocal sync_calls
+        sync_calls += 1
+        return real_sync(*args, **kwargs)
+
+    cleanup_fired = False
+    real_clear = work_records.clear_pending_activity_locked
+
+    def fail_clear_once(target_lib, pid, pending_id):
+        nonlocal cleanup_fired
+        if not cleanup_fired:
+            cleanup_fired = True
+            raise OSError('Simulated pending-marker cleanup failure before sync.')
+        return real_clear(target_lib, pid, pending_id)
+
+    monkeypatch.setattr(lib, 'sync', spy_sync)
+    monkeypatch.setattr(work_records, 'clear_pending_activity_locked', fail_clear_once)
+    with pytest.raises(OSError, match='Simulated pending-marker cleanup failure'):
+        lib.apply_review(
+            work_id,
+            ['title'],
+            revision=ctx_after['revision'],
+            expected_version=draft_after['version'],
+            request_id='req_refresh_pending_1',
+            project_id=proj_on['id'],
+        )
+    assert cleanup_fired is True
+    assert sync_calls == 0
+    assert work_records.pending_activities_path(lib, proj_on['id']).exists()
+
+    monkeypatch.setattr(work_records, 'clear_pending_activity_locked', real_clear)
+    retry_receipt = lib.apply_review(
+        work_id,
+        ['title'],
+        revision=ctx_after['revision'],
+        expected_version=draft_after['version'],
+        request_id='req_refresh_pending_1',
+        project_id=proj_on['id'],
+    )
+    assert retry_receipt['duplicate'] is True
+    assert retry_receipt['refresh_required'] is True
+    assert retry_receipt['refresh_pending'] is True
+    assert retry_receipt['work_record_entry']['entry_type'] == 'citation_verified'
+    assert sync_calls == 0
+    assert not work_records.pending_activities_path(lib, proj_on['id']).exists()
+    monkeypatch.setattr(lib, 'sync', real_sync)
+
+    # 2. Disabled-project apply_review crashes before draft write -> project enabled later -> retry MUST NOT fabricate a retroactive entry.
+    draft2 = lib.review_draft(work2_id)
+    ctx2 = lib.review_context(work2_id)
+    lib.save_review_draft(
+        work2_id,
+        {
+            'bibliography.publisher': {
+                'value': 'Disabled Then Enabled Press',
+                'evidence': 'Checked colophon.',
+                'verified': True,
+            },
+        },
+        revision=ctx2['revision'],
+        expected_version=draft2['version'],
+    )
+    draft2_after = lib.review_draft(work2_id)
+    ctx2_after = lib.review_context(work2_id)
+
+    real_atomic_json = review_mod.atomic_json
+    draft_crash_fired = False
+
+    def fail_draft_once(*args, **kwargs):
+        nonlocal draft_crash_fired
+        if not draft_crash_fired:
+            draft_crash_fired = True
+            raise OSError('Simulated draft save failure on disabled project.')
+        return real_atomic_json(*args, **kwargs)
+
+    monkeypatch.setattr(review_mod, 'atomic_json', fail_draft_once)
+    with pytest.raises(OSError, match='Simulated draft save failure'):
+        lib.apply_review(
+            work2_id,
+            ['bibliography.publisher'],
+            revision=ctx2_after['revision'],
+            expected_version=draft2_after['version'],
+            request_id='req_disabled_commit_1',
+            project_id=proj_off['id'],
+        )
+    assert draft_crash_fired is True
+    monkeypatch.setattr(review_mod, 'atomic_json', real_atomic_json)
+
+    # Enable proj_off BEFORE retrying the previously committed disabled-project apply.
+    lib.update_project(proj_off['id'], work_record_enabled=True)
+    off_count_before = lib.project_work_record(proj_off['id'])['verification']['entry_count']
+    disabled_retry = lib.apply_review(
+        work2_id,
+        ['bibliography.publisher'],
+        revision=ctx2_after['revision'],
+        expected_version=draft2_after['version'],
+        request_id='req_disabled_commit_1',
+        project_id=proj_off['id'],
+    )
+    assert disabled_retry['duplicate'] is True
+    assert 'work_record_entry' not in disabled_retry
+    assert lib.project_work_record(proj_off['id'])['verification']['entry_count'] == off_count_before
+
+    # 3. Unlinked apply_review crashes before draft write -> retry WITH an enabled project_id MUST stay unlinked.
+    draft3 = lib.review_draft(work2_id)
+    ctx3 = lib.review_context(work2_id)
+    lib.save_review_draft(
+        work2_id,
+        {
+            'bibliography.year': {
+                'value': '2025',
+                'evidence': 'Copyright page.',
+                'verified': True,
+            },
+        },
+        revision=ctx3['revision'],
+        expected_version=draft3['version'],
+    )
+    draft3_after = lib.review_draft(work2_id)
+    ctx3_after = lib.review_context(work2_id)
+    unlinked_crash_fired = False
+
+    def fail_unlinked_draft_once(*args, **kwargs):
+        nonlocal unlinked_crash_fired
+        if not unlinked_crash_fired:
+            unlinked_crash_fired = True
+            raise OSError('Simulated draft save failure on unlinked apply.')
+        return real_atomic_json(*args, **kwargs)
+
+    monkeypatch.setattr(review_mod, 'atomic_json', fail_unlinked_draft_once)
+    with pytest.raises(OSError, match='Simulated draft save failure'):
+        lib.apply_review(
+            work2_id,
+            ['bibliography.year'],
+            revision=ctx3_after['revision'],
+            expected_version=draft3_after['version'],
+            request_id='req_unlinked_commit_1',
+        )
+    assert unlinked_crash_fired is True
+    monkeypatch.setattr(review_mod, 'atomic_json', real_atomic_json)
+
+    on_count_before = lib.project_work_record(proj_on['id'])['verification']['entry_count']
+    unlinked_retry = lib.apply_review(
+        work2_id,
+        ['bibliography.year'],
+        revision=ctx3_after['revision'],
+        expected_version=draft3_after['version'],
+        request_id='req_unlinked_commit_1',
+        project_id=proj_on['id'],
+    )
+    assert unlinked_retry['duplicate'] is True
+    assert 'work_record_entry' not in unlinked_retry
+    assert lib.project_work_record(proj_on['id'])['verification']['entry_count'] == on_count_before
+
+
+def test_request_id_idempotency_across_annotate_and_target_usage_after_recovery(tmp_path, monkeypatch):
+    """Request-ID idempotency prevents duplicate curation/usage rows even after pending-marker cleanup, and honors disabled decisions."""
+    from fastapi.testclient import TestClient
+    from book_library.storage import jsonl as read_jsonl
+    from book_library.web import create_app
+    from book_library.work_record import WorkRecordStore
+
+    env = _seed_library(tmp_path)
+    lib = env['lib']
+    work_id = env['paged_work']['id']
+    work2_id = env['unpaged_work']['id']
+    unit_id = env['paged_unit_1']
+    course = lib.create_course(term='Spring 2027', title='Request ID Seminar')
+    proj = lib.create_project(title='Idempotent Actions', course_id=course['id'], work_record_enabled=True)
+    proj_off = lib.create_project(title='Off Then On', course_id=course['id'], work_record_enabled=False)
+
+    real_append = WorkRecordStore.append
+
+    def fail_once():
+        fired = {'flag': False}
+
+        def wrapped(self, *args, **kwargs):
+            if not fired['flag']:
+                fired['flag'] = True
+                raise OSError('Simulated append interruption.')
+            return real_append(self, *args, **kwargs)
+
+        return fired, wrapped
+
+    # 1. Library.annotate with request_id: crash -> recover_work_record clears marker -> retry STILL deduplicates.
+    curation_before = len(lib._curation())
+    fired_ann, wrapped_ann = fail_once()
+    monkeypatch.setattr(WorkRecordStore, 'append', wrapped_ann)
+    with pytest.raises(OSError, match='Simulated append interruption'):
+        lib.annotate(
+            work_id,
+            {'field': 'notes', 'value': 'Post-recovery idempotent note.', 'status': 'confirmed', 'evidence': 'Checked.'},
+            project_id=proj['id'],
+            request_id='req_ann_post_recovery_1',
+        )
+    assert fired_ann['flag'] is True
+    monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+
+    rec = lib.recover_work_record(proj['id'])
+    assert len(rec['recovered_entries']) == 1
+    assert not work_records.pending_activities_path(lib, proj['id']).exists()
+    count_after_recover = lib.project_work_record(proj['id'])['verification']['entry_count']
+
+    ann_retry = lib.annotate(
+        work_id,
+        {'field': 'notes', 'value': 'Post-recovery idempotent note.', 'status': 'confirmed', 'evidence': 'Checked.'},
+        project_id=proj['id'],
+        request_id='req_ann_post_recovery_1',
+    )
+    assert ann_retry['duplicate'] is True
+    assert ann_retry['work_record_entry']['entry_id'] == rec['recovered_entries'][0]['entry_id']
+    assert 'work_record_decision' not in ann_retry
+    assert len(lib._curation()) == curation_before + 1
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_after_recover
+
+    # Reusing the same request_id for a different target OR a different payload fails closed.
+    with pytest.raises(ValueError, match='different target'):
+        lib.annotate(
+            work2_id,
+            {'field': 'notes', 'value': 'Wrong target.', 'status': 'confirmed', 'evidence': 'Checked.'},
+            project_id=proj['id'],
+            request_id='req_ann_post_recovery_1',
+        )
+    with pytest.raises(ValueError, match='different annotation'):
+        lib.annotate(
+            work_id,
+            {'field': 'author', 'value': 'Different Author', 'status': 'confirmed', 'evidence': 'Checked.'},
+            project_id=proj['id'],
+            request_id='req_ann_post_recovery_1',
+        )
+
+    # A fresh request_id records an intentional second annotation.
+    ann_second = lib.annotate(
+        work_id,
+        {'field': 'notes', 'value': 'Intentional follow-up note.', 'status': 'confirmed', 'evidence': 'Checked.'},
+        project_id=proj['id'],
+        request_id='req_ann_post_recovery_2',
+    )
+    assert ann_second.get('duplicate') is not True
+    assert len(lib._curation()) == curation_before + 2
+
+    # 2. record_target_usage and POST /usage/target with request_id deduplicate across crashes and post-recovery retries.
+    fired_use, wrapped_use = fail_once()
+    monkeypatch.setattr(WorkRecordStore, 'append', wrapped_use)
+    with pytest.raises(OSError, match='Simulated append interruption'):
+        lib.record_target_usage(
+            'unit',
+            unit_id,
+            {
+                'kind': 'selected',
+                'purpose': 'research',
+                'project_id': proj['id'],
+                'request_id': 'req_target_usage_1',
+                'notes': 'Retry-safe target usage.',
+                'evidence': 'Retry-safe target usage.',
+            },
+            producer='reading_room_ui',
+        )
+    assert fired_use['flag'] is True
+    monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+
+    rec_use = lib.recover_work_record(proj['id'])
+    assert len(rec_use['recovered_entries']) == 1
+    count_after_use_rec = lib.project_work_record(proj['id'])['verification']['entry_count']
+
+    # Reusing a usage request_id for a different work or different payload fails closed.
+    lib.record_usage({
+        'work_id': work_id,
+        'kind': 'inspected',
+        'evidence': 'First work note.',
+        'request_id': 'req_usage_conflict_1',
+    })
+    with pytest.raises(ValueError, match='different usage event'):
+        lib.record_usage({
+            'work_id': work2_id,
+            'kind': 'inspected',
+            'evidence': 'First work note.',
+            'request_id': 'req_usage_conflict_1',
+        })
+    with pytest.raises(ValueError, match='different usage event'):
+        lib.record_usage({
+            'work_id': work_id,
+            'kind': 'used',
+            'evidence': 'Changed kind/evidence.',
+            'request_id': 'req_usage_conflict_1',
+        })
+
+    app = create_app(lib, enable_intake_worker=False)
+    with TestClient(app, base_url='http://localhost') as client:
+        headers = _csrf_headers(client)
+        resp = client.post(
+            '/api/ui/usage/target',
+            headers=headers,
+            json={
+                'fields': {
+                    'scope': 'unit',
+                    'target_id': unit_id,
+                    'purpose': 'research',
+                    'kind': 'selected',
+                    'project_id': proj['id'],
+                    'request_id': 'req_target_usage_1',
+                    'notes': 'Retry-safe target usage.',
+                },
+            },
+        )
+        assert resp.status_code == 200
+        meta_resp_1 = client.post(
+            f'/api/ui/metadata/{work_id}',
+            headers=headers,
+            json={
+                'fields': {
+                    'work_id': work_id,
+                    'section_offset': '0',
+                    'field': 'notes',
+                    'value': 'HTTP idempotent metadata note.',
+                    'evidence': 'Checked title page.',
+                    'project_id': proj['id'],
+                    'request_id': 'req_http_meta_1',
+                },
+            },
+        )
+        assert meta_resp_1.status_code == 200
+        count_after_http_meta = lib.project_work_record(proj['id'])['verification']['entry_count']
+        curation_after_http_meta = len(lib._curation())
+        meta_resp_2 = client.post(
+            f'/api/ui/metadata/{work_id}',
+            headers=headers,
+            json={
+                'fields': {
+                    'work_id': work_id,
+                    'section_offset': '0',
+                    'field': 'notes',
+                    'value': 'HTTP idempotent metadata note.',
+                    'evidence': 'Checked title page.',
+                    'project_id': proj['id'],
+                    'request_id': 'req_http_meta_1',
+                },
+            },
+        )
+        assert meta_resp_2.status_code == 200
+        assert len(lib._curation()) == curation_after_http_meta
+        assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_after_http_meta
+
+        # Bibliography crash during work-record append -> retry MUST recover pending entry and redirect to saved=true (NOT unchanged=true).
+        fired_bib, wrapped_bib = fail_once()
+        monkeypatch.setattr(WorkRecordStore, 'append', wrapped_bib)
+        bib_crash_fields = {
+            'title': 'Synthetic Paged Treatise',
+            'publisher': 'Idempotent Bib Press',
+            'evidence': 'Verified title page.',
+            'project_id': proj['id'],
+            'request_id': 'req_http_bib_1',
+        }
+        with pytest.raises(OSError, match='Simulated append interruption'):
+            client.post(
+                f'/api/ui/bibliography/{work_id}',
+                headers=headers,
+                json={'fields': bib_crash_fields},
+            )
+        assert fired_bib['flag'] is True
+        assert work_records.pending_activities_path(lib, proj['id']).exists()
+        assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_after_http_meta
+        monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+
+        # Retry exact same POST: even though live bibliography now reflects the saved curation row (patch == {}),
+        # recovery completes the work-record entry, clears the pending marker, and reports saved=true.
+        bib_retry_1 = client.post(
+            f'/api/ui/bibliography/{work_id}',
+            headers=headers,
+            json={'fields': bib_crash_fields},
+        )
+        assert bib_retry_1.status_code == 200
+        assert 'saved=true' in bib_retry_1.json().get('redirect', '')
+        assert 'unchanged=true' not in bib_retry_1.json().get('redirect', '')
+        assert not work_records.pending_activities_path(lib, proj['id']).exists()
+        count_after_http_bib = lib.project_work_record(proj['id'])['verification']['entry_count']
+        curation_after_http_bib = len(lib._curation())
+        assert count_after_http_bib == count_after_http_meta + 1
+
+        # Replaying the exact same bibliography POST after a dropped 303 still redirects to saved=true without duplicating.
+        bib_retry_2 = client.post(
+            f'/api/ui/bibliography/{work_id}',
+            headers=headers,
+            json={'fields': bib_crash_fields},
+        )
+        assert bib_retry_2.status_code == 200
+        assert 'saved=true' in bib_retry_2.json().get('redirect', '')
+        assert len(lib._curation()) == curation_after_http_bib
+        assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_after_http_bib
+
+        # A brand-new request_id with genuinely unchanged bibliography fields still redirects to unchanged=true.
+        bib_noop = client.post(
+            f'/api/ui/bibliography/{work_id}',
+            headers=headers,
+            json={'fields': {**bib_crash_fields, 'request_id': 'req_http_bib_noop_2'}},
+        )
+        assert bib_noop.status_code == 200
+        assert 'unchanged=true' in bib_noop.json().get('redirect', '')
+
+        # Reusing req_http_bib_1 on a different target with no changes rejects with HTTP 400.
+        bib_wrong_target = client.post(
+            f'/api/ui/bibliography/{work2_id}',
+            headers=headers,
+            json={
+                'fields': {
+                    'title': 'Synthetic Unpaged Notes',
+                    'evidence': 'Verified title page.',
+                    'project_id': proj['id'],
+                    'request_id': 'req_http_bib_1',
+                },
+            },
+        )
+        assert bib_wrong_target.status_code == 400
+
+    matching_usage = [r for r in read_jsonl(lib.state / 'usage.jsonl') if r.get('request_id') == 'req_target_usage_1']
+    assert len(matching_usage) == 1
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_after_http_bib
+    assert count_after_http_meta == count_after_use_rec + 1
+    assert count_after_http_bib == count_after_http_meta + 1
+
+    # 3. Disabled-project annotate & usage with request_id do NOT gain retroactive entries after project is enabled.
+    lib.annotate(
+        work_id,
+        {'field': 'notes', 'value': 'Saved while disabled.', 'status': 'confirmed', 'evidence': 'Checked.'},
+        project_id=proj_off['id'],
+        request_id='req_off_ann_1',
+    )
+    lib.record_usage({
+        'kind': 'inspected',
+        'work_id': work_id,
+        'evidence': 'Usage while disabled.',
+        'project_id': proj_off['id'],
+        'request_id': 'req_off_use_1',
+    })
+    lib.update_project(proj_off['id'], work_record_enabled=True)
+    off_entries_before = lib.project_work_record(proj_off['id'])['verification']['entry_count']
+
+    retry_off_ann = lib.annotate(
+        work_id,
+        {'field': 'notes', 'value': 'Saved while disabled.', 'status': 'confirmed', 'evidence': 'Checked.'},
+        project_id=proj_off['id'],
+        request_id='req_off_ann_1',
+    )
+    retry_off_use = lib.record_usage({
+        'kind': 'inspected',
+        'work_id': work_id,
+        'evidence': 'Usage while disabled.',
+        'project_id': proj_off['id'],
+        'request_id': 'req_off_use_1',
+    })
+    assert retry_off_ann['duplicate'] is True
+    assert 'work_record_entry' not in retry_off_ann
+    assert retry_off_use['duplicate'] is True
+    assert 'work_record_entry' not in retry_off_use
+    assert lib.project_work_record(proj_off['id'])['verification']['entry_count'] == off_entries_before
+
+
+def test_actor_scoped_selections_legacy_agent_compat_jsonl_separators_and_usage_cross_checks(tmp_path, monkeypatch):
+    """Selections stay distinct per actor, legacy schema-v1 logs remain readable while blocking new invalid agent types, U+2028/U+2029 survive JSONL recovery, and mismatched usage IDs fail closed."""
+    from book_library.storage import jsonl as read_jsonl
+    from book_library.work_record import Actor, WorkRecordStore
+    from book_library.work_record.chain import build_head, canonical_json, compute_content_hash
+    from book_library.work_record.models import GENESIS_HASH, WorkRecordEntry
+    from book_library.work_record.store import HEAD_FILENAME, LOG_FILENAME
+
+    env = _seed_library(tmp_path)
+    lib = env['lib']
+    work_a = env['paged_work']['id']
+    work_b = env['unpaged_work']['id']
+    unit_a = env['paged_unit_1']
+    unit_b = env['unpaged_unit_1']
+    course = lib.create_course(term='Spring 2027', title='Actor And Consistency Checks')
+    proj = lib.create_project(title='Actor & Consistency Project', course_id=course['id'])
+
+    # 1. Agent creates selection S, then Author selects the exact same span S -> two distinct actor entries; same-actor retry is idempotent.
+    unit_blocks = lib.read_unit(unit_a)['blocks']
+    body_block = next(b for b in unit_blocks if 'Copper birds' in b['text'])
+    ranges = [{'block_id': body_block['id'], 'start': 0, 'end': 14}]
+
+    agent_sel = lib.create_selection(unit_a, ranges, project_id=proj['id'], actor=Actor.agent('Codex'))
+    assert agent_sel['work_record_entry']['entry_type'] == 'agent_selection'
+    assert agent_sel['work_record_entry']['category'] == 'ai_assistance'
+
+    user_sel = lib.create_selection(unit_a, ranges, project_id=proj['id'], actor=Actor.user())
+    assert user_sel['id'] == agent_sel['id']
+    assert user_sel['work_record_entry']['entry_type'] == 'selection_created'
+    assert user_sel['work_record_entry']['category'] == 'author_work'
+    assert user_sel['work_record_entry']['entry_id'] != agent_sel['work_record_entry']['entry_id']
+
+    count_after_both = lib.project_work_record(proj['id'])['verification']['entry_count']
+    user_sel_retry = lib.create_selection(unit_a, ranges, project_id=proj['id'], actor=Actor.user())
+    assert user_sel_retry['work_record_entry']['entry_id'] == user_sel['work_record_entry']['entry_id']
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_after_both
+    assert len([r for r in read_jsonl(lib.state / 'selections.jsonl') if r.get('id') == agent_sel['id']]) == 1
+
+    # 2. Legacy schema-v1 log with an historical agent reading_opened under ai_assistance still verifies & reads cleanly,
+    #    while new agent author-only writes are rejected.
+    legacy_store = WorkRecordStore(tmp_path / 'legacy_wr')
+    legacy_pid = 'proj_legacy_compat'
+    legacy_entry_body = {
+        'schema_version': 1,
+        'record_id': legacy_pid,
+        'entry_id': 'wre_legacy_agent_read_1',
+        'seq': 1,
+        'timestamp': '2026-01-01T12:00:00Z',
+        'actor': Actor.agent('LegacyAssistant').to_dict(),
+        'entry_type': 'reading_opened',
+        'category': 'ai_assistance',
+        'summary': 'Historical agent reading entry from schema v1.',
+        'details': {},
+        'producer': 'reading_room',
+        'attestation': 'system_recorded',
+        'prev_hash': GENESIS_HASH,
+    }
+    legacy_hash = compute_content_hash(legacy_entry_body)
+    legacy_entry = {**legacy_entry_body, 'content_hash': legacy_hash}
+    legacy_obj = WorkRecordEntry.from_dict(legacy_entry)
+    assert legacy_obj.entry_type == 'reading_opened'
+    legacy_dir = tmp_path / 'legacy_wr' / legacy_pid
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    (legacy_dir / LOG_FILENAME).write_text(canonical_json(legacy_entry) + '\n', encoding='utf-8')
+    legacy_head = build_head(
+        record_id=legacy_pid,
+        entry_count=1,
+        head_seq=1,
+        head_hash=legacy_hash,
+        updated_at='2026-01-01T12:00:00Z',
+    )
+    (legacy_dir / HEAD_FILENAME).write_text(json.dumps(legacy_head, indent=2) + '\n', encoding='utf-8')
+    assert legacy_store.verify(legacy_pid).valid is True
+    assert len(legacy_store.entries(legacy_pid)) == 1
+    appended_after_legacy = legacy_store.append(
+        legacy_pid,
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='New author note appended cleanly after legacy entry.',
+    )
+    assert appended_after_legacy.seq == 2
+    assert legacy_store.verify(legacy_pid).valid is True
+
+    for forbidden_type in ('reading_opened', 'quotation_verified'):
+        with pytest.raises(ValueError, match='Author-only'):
+            legacy_store.append(
+                legacy_pid,
+                actor=Actor.agent('Codex'),
+                entry_type=forbidden_type,
+                category='ai_assistance',
+                summary='Must be rejected for new agent entries.',
+            )
+
+    # 3. U+2028 / U+2029 inside usage notes never split JSONL rows during storage.jsonl() or crash recovery.
+    real_append = WorkRecordStore.append
+    sep_fault_fired = False
+
+    def fail_sep_once(self, *args, **kwargs):
+        nonlocal sep_fault_fired
+        if not sep_fault_fired:
+            sep_fault_fired = True
+            raise OSError('Simulated separator crash.')
+        return real_append(self, *args, **kwargs)
+
+    monkeypatch.setattr(WorkRecordStore, 'append', fail_sep_once)
+    sep_note = 'Line one\u2028Line two\u2029Line three'
+    with pytest.raises(OSError, match='Simulated separator crash'):
+        lib.record_usage({
+            'kind': 'inspected',
+            'work_id': work_a,
+            'notes': sep_note,
+            'evidence': sep_note,
+            'project_id': proj['id'],
+            'request_id': 'req_sep_jsonl_1',
+        })
+    assert sep_fault_fired is True
+    monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+
+    parsed_usage = read_jsonl(lib.state / 'usage.jsonl')
+    sep_rows = [r for r in parsed_usage if r.get('request_id') == 'req_sep_jsonl_1']
+    assert len(sep_rows) == 1
+    assert sep_rows[0]['notes'] == sep_note
+    rec_sep = lib.recover_work_record(proj['id'])
+    assert len(rec_sep['recovered_entries']) == 1
+
+    # 4. Cross-ID usage reference consistency: mismatched/mixed IDs fail closed; coherent IDs verify cleanly.
+    passage_a = env['paged_passage']
+    passage_b = env['unpaged_passage']
+
+    mismatched_book_passage = lib.record_usage({
+        'kind': 'inspected',
+        'work_id': work_a,
+        'passage_id': passage_b,
+        'evidence': 'Cross-book mismatch test.',
+        'project_id': proj['id'],
+    })
+    assert mismatched_book_passage['work_record_entry']['details']['verified_by_library'] is False
+    assert mismatched_book_passage['work_record_entry']['details']['unresolved_target'] is True
+
+    mismatched_bogus_target = lib.record_usage({
+        'kind': 'inspected',
+        'work_id': work_a,
+        'target_id': 'target_does_not_exist',
+        'evidence': 'Valid work with nonexistent target_id.',
+        'project_id': proj['id'],
+    })
+    assert mismatched_bogus_target['work_record_entry']['details']['verified_by_library'] is False
+    assert mismatched_bogus_target['work_record_entry']['details']['unresolved_target'] is True
+
+    mismatched_work_unit = lib.record_usage({
+        'kind': 'inspected',
+        'work_id': work_a,
+        'unit_id': unit_b,
+        'evidence': 'Cross-book unit mismatch.',
+        'project_id': proj['id'],
+    })
+    assert mismatched_work_unit['work_record_entry']['details']['verified_by_library'] is False
+    assert mismatched_work_unit['work_record_entry']['details']['unresolved_target'] is True
+
+    mismatched_scope = lib.record_usage({
+        'kind': 'inspected',
+        'work_id': work_a,
+        'target_scope': 'work',
+        'target_id': passage_a,
+        'evidence': 'Scope claims work while target_id is a passage.',
+        'project_id': proj['id'],
+    })
+    assert mismatched_scope['work_record_entry']['details']['verified_by_library'] is False
+    assert mismatched_scope['work_record_entry']['details']['unresolved_target'] is True
+
+    coherent_usage = lib.record_usage({
+        'kind': 'inspected',
+        'work_id': work_a,
+        'passage_id': passage_a,
+        'target_scope': 'passage',
+        'target_id': passage_a,
+        'evidence': 'Coherent work and passage IDs.',
+        'project_id': proj['id'],
+    })
+    assert coherent_usage['work_record_entry']['details']['verified_by_library'] is True
+    assert 'unresolved_target' not in coherent_usage['work_record_entry']['details']
+
+    # Same-book section↔unit and section↔selection containment mismatches fail closed,
+    # and fine-grained declared target_scope with only work_id fails closed.
+    from book_library import block_records as br_mod
+
+    unit_a_2 = env['paged_unit_2']
+    with lib._db() as db:
+        u1_blocks = br_mod.blocks_for_unit(db, unit_a)
+        u2_blocks = br_mod.blocks_for_unit(db, unit_a_2)
+    sec_ch1 = next(b['section_id'] for b in u1_blocks if b.get('id') == body_block['id'])
+    sec_ch2 = next(b['section_id'] for b in u2_blocks if b.get('section_id') and b['section_id'] != sec_ch1)
+
+    mismatched_sec_unit = lib.record_usage({
+        'kind': 'inspected',
+        'work_id': work_a,
+        'target_scope': 'section',
+        'target_id': sec_ch1,
+        'unit_id': unit_a_2,
+        'evidence': 'Chapter 1 section paired with Chapter 2 unit in same book.',
+        'project_id': proj['id'],
+    })
+    assert mismatched_sec_unit['work_record_entry']['details']['verified_by_library'] is False
+    assert mismatched_sec_unit['work_record_entry']['details']['unresolved_target'] is True
+
+    mismatched_sec_sel = lib.record_usage({
+        'kind': 'inspected',
+        'work_id': work_a,
+        'target_scope': 'section',
+        'target_id': sec_ch2,
+        'selection_id': agent_sel['id'],
+        'evidence': 'Chapter 2 section paired with Chapter 1 selection in same book.',
+        'project_id': proj['id'],
+    })
+    assert mismatched_sec_sel['work_record_entry']['details']['verified_by_library'] is False
+    assert mismatched_sec_sel['work_record_entry']['details']['unresolved_target'] is True
+
+    for missing_scope in ('passage', 'unit', 'selection', 'section'):
+        missing_entity = lib.record_usage({
+            'kind': 'inspected',
+            'work_id': work_a,
+            'target_scope': missing_scope,
+            'evidence': f'Declared {missing_scope} scope without resolving a {missing_scope} entity.',
+            'project_id': proj['id'],
+        })
+        assert missing_entity['work_record_entry']['details']['verified_by_library'] is False
+        assert missing_entity['work_record_entry']['details']['unresolved_target'] is True
+
+    coherent_sec_sel_unit = lib.record_usage({
+        'kind': 'inspected',
+        'work_id': work_a,
+        'target_scope': 'section',
+        'target_id': sec_ch1,
+        'unit_id': unit_a,
+        'selection_id': agent_sel['id'],
+        'evidence': 'Coherent Chapter 1 section, unit, and selection.',
+        'project_id': proj['id'],
+    })
+    assert coherent_sec_sel_unit['work_record_entry']['details']['verified_by_library'] is True
+    assert 'unresolved_target' not in coherent_sec_sel_unit['work_record_entry']['details']
+    assert lib.verify_work_record(proj['id'])['valid'] is True

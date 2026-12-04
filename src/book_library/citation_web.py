@@ -150,20 +150,39 @@ def register_citation_routes(app, library, page, form, call, identifier):
             if key=='authors':return value==[] and data.get('authors_absent')=='yes'
             if key=='translators':return value==[] and target['is_section'] and data.get('translators_override')=='yes'
             return False
-        patch={key:value for key,value in patch.items() if changed(key,value) or verify_unchanged and displayed_fact(key,value)}
-        if not patch:
-            location='/bibliography/'+quote(target_id,safe='')+'?unchanged=true'
-            if passage:location+='&passage='+quote(passage,safe='')
-            return RedirectResponse(location,status_code=303)
         project_id=data.get('project_id','').strip()
         if project_id:
             if len(project_id)>160:raise HTTPException(400,'That item identifier is not valid.')
             identifier(project_id)
+        request_id=data.get('request_id','').strip()
+        if request_id:
+            if len(request_id)>160:raise HTTPException(400,'That item identifier is not valid.')
+            identifier(request_id)
+        full_patch=dict(patch)
+        patch={key:value for key,value in full_patch.items() if changed(key,value) or verify_unchanged and displayed_fact(key,value)}
+        if not patch:
+            if request_id and hasattr(library,'recover_annotation_request'):
+                try:
+                    recovered=await call('recover_annotation_request',target_id,request_id,field='bibliography',submitted_patch=full_patch,evidence=evidence)
+                except ProjectNotFoundError as exc:
+                    raise HTTPException(404,str(exc)) from None
+                except WorkRecordIntegrityError as exc:
+                    raise HTTPException(409,str(exc)) from None
+                except ValueError as exc:
+                    raise HTTPException(400,str(exc)) from None
+                if recovered is not None:
+                    if passage:return RedirectResponse('/cite/'+quote(identifier(passage),safe='')+'?saved=true',status_code=303)
+                    return RedirectResponse('/bibliography/'+quote(target_id,safe='')+'?saved=true',status_code=303)
+            location='/bibliography/'+quote(target_id,safe='')+'?unchanged=true'
+            if passage:location+='&passage='+quote(passage,safe='')
+            return RedirectResponse(location,status_code=303)
+        annotate_kwargs={}
+        if project_id:
+            annotate_kwargs.update(project_id=project_id,producer='reading_room_ui')
+        if request_id:
+            annotate_kwargs['request_id']=request_id
         try:
-            if project_id:
-                await call('annotate',target_id,{'field':'bibliography','value':patch,'origin':'user','status':'confirmed','evidence':evidence},project_id=project_id,producer='reading_room_ui')
-            else:
-                await call('annotate',target_id,{'field':'bibliography','value':patch,'origin':'user','status':'confirmed','evidence':evidence})
+            await call('annotate',target_id,{'field':'bibliography','value':patch,'origin':'user','status':'confirmed','evidence':evidence},**annotate_kwargs)
         except ProjectNotFoundError as exc:
             raise HTTPException(404,str(exc)) from None
         except WorkRecordIntegrityError as exc:

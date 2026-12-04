@@ -995,4 +995,138 @@ describe('disk space reporting and refusal announcements', () => {
       sessionStorage.clear();
     }
   });
+
+  it('keeps the same request_id across unchanged retries and rotates after edits or success on MetadataPage and BibliographyPage', async () => {
+    const metaPage: UiPage = {
+      page: 'metadata',
+      title: 'Edit information',
+      nav: 'books',
+      data: {
+        target_id: 'book-1',
+        work: { id: 'book-1', title: 'Book', author: '' },
+        target: { title: 'Book' },
+        section_offset: 0,
+        saved: false,
+        fields: ['notes', 'author'],
+        suggestion_kinds: {},
+        text_types: [],
+        projects: [],
+        projects_error: '',
+      },
+    };
+    let metaCalls = 0;
+    const metaRender = renderPage(
+      <MetadataPage />,
+      metaPage,
+      '/metadata/book-1?work=book-1',
+      () => {
+        metaCalls += 1;
+        if (metaCalls === 1 || metaCalls === 2) {
+          return Response.json({ error: 'Temporary disk interruption.' }, { status: 507 });
+        }
+        return Response.json({ ...metaPage, data: { ...metaPage.data, saved: true } });
+      },
+    );
+    fireEvent.change(screen.getByRole('textbox', { name: 'Correct value' }), {
+      target: { value: 'Retryable note.' },
+    });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Source or reason for the correction' }), {
+      target: { value: 'Title page.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save correction' }));
+    await waitFor(() => expect(metaRender.requests).toHaveLength(1));
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/Temporary disk/i));
+    const firstMetaKey = String(metaRender.requests[0].fields.request_id || '');
+    expect(firstMetaKey).toMatch(/^ann_[A-Za-z0-9_.:-]+$/);
+
+    // Unchanged retry after 507 failure reuses the exact same request_id.
+    fireEvent.click(screen.getByRole('button', { name: 'Save correction' }));
+    await waitFor(() => expect(metaRender.requests).toHaveLength(2));
+    expect(metaRender.requests[1].fields.request_id).toBe(firstMetaKey);
+
+    // Editing a field after a failed submit generates a fresh request_id instead of colliding.
+    fireEvent.change(screen.getByRole('combobox', { name: 'Field to correct' }), {
+      target: { value: 'author' },
+    });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Correct value' }), {
+      target: { value: 'Updated Author' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save correction' }));
+    await waitFor(() => expect(metaRender.requests).toHaveLength(3));
+    const editedMetaKey = String(metaRender.requests[2].fields.request_id || '');
+    expect(editedMetaKey).toMatch(/^ann_[A-Za-z0-9_.:-]+$/);
+    expect(editedMetaKey).not.toBe(firstMetaKey);
+
+    // Subsequent save after success also rotates to a fresh request_id.
+    await waitFor(() => expect(screen.getByText(/Correction saved/i)).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: 'Save correction' }));
+    await waitFor(() => expect(metaRender.requests).toHaveLength(4));
+    const rotatedMetaKey = String(metaRender.requests[3].fields.request_id || '');
+    expect(rotatedMetaKey).toMatch(/^ann_[A-Za-z0-9_.:-]+$/);
+    expect(rotatedMetaKey).not.toBe(editedMetaKey);
+    metaRender.unmount();
+
+    const bibPage: UiPage = {
+      page: 'bibliography',
+      title: 'Citation details',
+      nav: 'books',
+      data: {
+        target: {
+          id: 'book-1',
+          work_id: 'book-1',
+          work_title: 'Book',
+          title: 'Book',
+          is_section: false,
+          is_passage: false,
+          record: { title: 'Book', authors: [], editors: [], translators: [] },
+        },
+        passage_id: '',
+        fields: { publisher: 'Publisher' },
+        roles: ['authors'],
+        inherited_translators: [],
+        saved: false,
+        unchanged: false,
+        projects: [],
+        projects_error: '',
+      },
+    };
+    let bibCalls = 0;
+    const bibRender = renderPage(<BibliographyPage />, bibPage, '/bibliography/book-1', () => {
+      bibCalls += 1;
+      if (bibCalls === 1 || bibCalls === 2) {
+        return Response.json({ error: 'Temporary interruption.' }, { status: 500 });
+      }
+      return Response.json({ ...bibPage, data: { ...bibPage.data, saved: true } });
+    });
+    fireEvent.change(screen.getByRole('textbox', { name: 'What source details did you verify?' }), {
+      target: { value: 'Copyright page.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save citation details' }));
+    await waitFor(() => expect(bibRender.requests).toHaveLength(1));
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/Temporary/i));
+    const firstBibKey = String(bibRender.requests[0].fields.request_id || '');
+    expect(firstBibKey).toMatch(/^bib_[A-Za-z0-9_.:-]+$/);
+
+    // Unchanged retry reuses firstBibKey.
+    fireEvent.click(screen.getByRole('button', { name: 'Save citation details' }));
+    await waitFor(() => expect(bibRender.requests).toHaveLength(2));
+    expect(bibRender.requests[1].fields.request_id).toBe(firstBibKey);
+
+    // Editing evidence after failure generates a fresh request_id.
+    fireEvent.change(screen.getByRole('textbox', { name: 'What source details did you verify?' }), {
+      target: { value: 'Updated copyright page.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save citation details' }));
+    await waitFor(() => expect(bibRender.requests).toHaveLength(3));
+    const editedBibKey = String(bibRender.requests[2].fields.request_id || '');
+    expect(editedBibKey).toMatch(/^bib_[A-Za-z0-9_.:-]+$/);
+    expect(editedBibKey).not.toBe(firstBibKey);
+
+    await waitFor(() => expect(screen.getByText(/Citation details saved/i)).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: 'Save citation details' }));
+    await waitFor(() => expect(bibRender.requests).toHaveLength(4));
+    const rotatedBibKey = String(bibRender.requests[3].fields.request_id || '');
+    expect(rotatedBibKey).toMatch(/^bib_[A-Za-z0-9_.:-]+$/);
+    expect(rotatedBibKey).not.toBe(editedBibKey);
+  });
 });

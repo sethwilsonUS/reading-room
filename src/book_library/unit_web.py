@@ -223,11 +223,16 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
         project_id = clean(data.get('project_id', ''), 160)
         if project_id:
             identifier(project_id)
+        request_id = clean(data.get('request_id', ''), 160)
+        if request_id:
+            identifier(request_id)
         destination = clean(data.get('destination', ''), 1000)
         notes = clean(data.get('notes', ''))
         event = {'purpose': purpose, 'kind': kind, 'notes': notes, 'evidence': notes or f'User explicitly recorded this {scope} as {kind} in the Reading Room.'}
         if project_id:
             event['project_id'] = project_id
+        if request_id:
+            event['request_id'] = request_id
         if destination:
             event['destination'] = destination
         try:

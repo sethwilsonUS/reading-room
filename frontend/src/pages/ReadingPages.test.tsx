@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
@@ -270,5 +270,101 @@ describe('reading page behavior carried forward from server-rendered markup', ()
     for (const control of container.querySelectorAll('input:not([type="hidden"]),textarea,select'))
       expect(control).toHaveAccessibleName();
     expect(container.querySelector('[tabindex="1"]')).toBeNull();
+  });
+
+  it('reuses the same request_id across unchanged failed research-note retries and rotates after edits or success', async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    let postCount = 0;
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/ui/bootstrap') {
+        return Response.json({ csrf: 'tok-123' });
+      }
+      if (url === '/api/ui/usage/target' && init?.method === 'POST') {
+        const parsed = JSON.parse(String(init.body || '{}')) as {
+          fields?: Record<string, unknown>;
+        };
+        sent.push(parsed.fields ?? {});
+        postCount += 1;
+        if (postCount === 1 || postCount === 2) {
+          return Response.json({ error: 'Simulated write interruption.' }, { status: 500 });
+        }
+        return Response.json({
+          page: 'unit',
+          title: 'Test source',
+          nav: 'books',
+          data: {
+            saved: true,
+            reading: {
+              unit: { id: 'u1', title: 'An essay', attribution: 'B. Writer' },
+              work,
+              blocks: [{ id: 'b1', text: 'Synthetic text.', kind: 'paragraph', role: 'body' }],
+            },
+          },
+        });
+      }
+      return Response.json({
+        page: 'unit',
+        title: 'Test source',
+        nav: 'books',
+        data: {
+          reading: {
+            unit: { id: 'u1', title: 'An essay', attribution: 'B. Writer' },
+            work,
+            blocks: [{ id: 'b1', text: 'Synthetic text.', kind: 'paragraph', role: 'body' }],
+          },
+        },
+      });
+    });
+
+    try {
+      view(
+        '/units/u1',
+        'unit',
+        {
+          reading: {
+            unit: { id: 'u1', title: 'An essay', attribution: 'B. Writer' },
+            work,
+            blocks: [{ id: 'b1', text: 'Synthetic text.', kind: 'paragraph', role: 'body' }],
+          },
+        },
+        <UnitPage />,
+      );
+      const saveButton = screen.getByRole('button', { name: 'Save research note' });
+      fireEvent.click(saveButton);
+      await waitFor(() => expect(sent).toHaveLength(1));
+      await waitFor(() =>
+        expect(screen.getByText(/Simulated write interruption/i)).toBeInTheDocument(),
+      );
+      const firstKey = String(sent[0].request_id || '');
+      expect(firstKey).toMatch(/^use_[A-Za-z0-9_.:-]+$/);
+
+      // Retrying unchanged after a failed POST sends the exact same request_id.
+      fireEvent.click(saveButton);
+      await waitFor(() => expect(sent).toHaveLength(2));
+      expect(sent[1].request_id).toBe(firstKey);
+
+      // Editing the research note after failure generates a fresh request_id instead of colliding.
+      fireEvent.change(screen.getByLabelText(/Your note/i), {
+        target: { value: 'Edited follow-up research note.' },
+      });
+      fireEvent.click(saveButton);
+      await waitFor(() => expect(sent).toHaveLength(3));
+      const editedKey = String(sent[2].request_id || '');
+      expect(editedKey).toMatch(/^use_[A-Za-z0-9_.:-]+$/);
+      expect(editedKey).not.toBe(firstKey);
+
+      // Saving again after a successful save rotates to a fresh request_id.
+      await waitFor(() =>
+        expect(screen.getByText(/Your research note was saved/i)).toBeInTheDocument(),
+      );
+      fireEvent.click(saveButton);
+      await waitFor(() => expect(sent).toHaveLength(4));
+      const rotatedKey = String(sent[3].request_id || '');
+      expect(rotatedKey).toMatch(/^use_[A-Za-z0-9_.:-]+$/);
+      expect(rotatedKey).not.toBe(editedKey);
+    } finally {
+      fetchMock.mockRestore();
+    }
   });
 });

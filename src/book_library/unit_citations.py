@@ -149,7 +149,7 @@ def create_selection(
             if not result['available']:
                 raise ValueError(result['error'])
             recovered = work_records.recover_pending_selection_activity_locked(
-                lib, project_id, selection_id
+                lib, project_id, selection_id, actor=actor
             )
             if recovered is not None:
                 return {**result, 'work_record_entry': recovered}
@@ -167,7 +167,7 @@ def create_selection(
                     producer=producer,
                 )
                 if prepared is not None:
-                    entry_id = stable('wre_sel', project['id'], selection_id)
+                    entry_id = work_records.selection_activity_entry_id(project['id'], selection_id, actor)
                     work_entry = work_records.record_project_activity(
                         lib,
                         project['id'],
@@ -205,13 +205,14 @@ def create_selection(
                 producer=producer,
             )
             if prepared is not None:
-                entry_id = stable('wre_sel', project['id'], selection_id)
+                entry_id = work_records.selection_activity_entry_id(project['id'], selection_id, actor)
+                actor_key = work_records.selection_actor_key(actor)
                 pending_id = work_records.stage_pending_activity_locked(
                     lib,
                     kind='selection',
                     project_id=project['id'],
                     entry_id=entry_id,
-                    primary_key={'selection_id': selection_id},
+                    primary_key={'selection_id': selection_id, 'actor_key': actor_key},
                     prepared=prepared,
                 )
         append_jsonl(lib.state / 'selections.jsonl', record)
@@ -226,7 +227,7 @@ def create_selection(
                 _idempotent=True,
                 _flush_pending=False,
             )
-            work_records.clear_pending_activity_locked(lib, pending_id)
+            work_records.clear_pending_activity_locked(lib, project['id'], pending_id)
             if work_entry is not None:
                 result = {**result, 'work_record_entry': work_entry}
     return result
@@ -518,7 +519,7 @@ def record_target_usage(lib, scope, target_id, event, *, actor=None, producer='r
         extra = {}
         citation = cite_unit(lib, target_id)
     allowed = {}
-    for key, limit in [('kind', 40), ('purpose', 100), ('project_id', 160), ('project', 1000), ('destination', 1000), ('notes', 20000), ('evidence', 20000)]:
+    for key, limit in [('kind', 40), ('purpose', 100), ('project_id', 160), ('request_id', 160), ('project', 1000), ('destination', 1000), ('notes', 20000), ('evidence', 20000)]:
         if key in event:
             if not isinstance(event[key], str) or len(event[key]) > limit:
                 raise ValueError('Invalid research event ' + key + '.')

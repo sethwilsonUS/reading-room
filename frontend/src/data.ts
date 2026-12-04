@@ -34,3 +34,25 @@ export function safeHref(value: unknown, fallback = '#'): string {
   }
   return fallback;
 }
+
+let fallbackRequestCounter = 0;
+
+export function newRequestId(prefix = 'req'): string {
+  const safePrefix = prefix.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 24) || 'req';
+  const cryptoObj = globalThis.crypto;
+  if (cryptoObj && typeof cryptoObj.randomUUID === 'function') {
+    return `${safePrefix}_${cryptoObj.randomUUID()}`;
+  }
+  fallbackRequestCounter += 1;
+  const randomPart = Math.random().toString(36).slice(2, 10);
+  return `${safePrefix}_${Date.now().toString(36)}_${fallbackRequestCounter}_${randomPart}`;
+}
+
+export function fieldsSignature(fields: Record<string, unknown>): string {
+  const ordered: Record<string, unknown> = {};
+  for (const key of Object.keys(fields).sort()) {
+    if (key === 'request_id') continue;
+    ordered[key] = fields[key];
+  }
+  return JSON.stringify(ordered);
+}

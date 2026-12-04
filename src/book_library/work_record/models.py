@@ -172,11 +172,18 @@ def validate_entry_semantics(
     category: str,
     entry_type: str,
     attestation: str,
+    strict_author_types: bool = True,
 ) -> None:
-    """Enforce domain attribution invariants across both builders and parsers."""
+    """Enforce domain attribution invariants.
+
+    ``strict_author_types=True`` rejects agent actors for author-only entry types
+    when constructing or recording new entries. Deserializing historical schema-v1
+    records passes ``strict_author_types=False`` so previously accepted logs remain
+    readable and verifiable without rewriting their bytes.
+    """
     if actor.kind == 'agent' and category == 'author_work':
         raise ValueError("Agent-attributed entries cannot be recorded under category 'author_work'.")
-    if actor.kind == 'agent' and entry_type in AUTHOR_ONLY_ENTRY_TYPES:
+    if strict_author_types and actor.kind == 'agent' and entry_type in AUTHOR_ONLY_ENTRY_TYPES:
         raise ValueError(
             f"Author-only entry type {entry_type!r} requires a user actor, not an agent."
         )
@@ -372,6 +379,7 @@ class WorkRecordEntry:
             category=self.category,
             entry_type=self.entry_type,
             attestation=self.attestation,
+            strict_author_types=False,
         )
 
     def to_dict(self) -> dict[str, Any]:

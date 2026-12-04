@@ -496,11 +496,21 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
         project_id = check_text(data.get("project_id", ""), 160)
         if project_id:
             _identifier(project_id)
+        request_id = check_text(data.get("request_id", ""), 160)
+        if request_id:
+            _identifier(request_id)
+        annotate_kwargs: dict[str, Any] = {}
+        if project_id:
+            annotate_kwargs.update(project_id=project_id, producer="reading_room_ui")
+        if request_id:
+            annotate_kwargs["request_id"] = request_id
         try:
-            if project_id:
-                annotated = await call("annotate", target_id, {"field": field, "value": value, "evidence": evidence, "status": "confirmed", "origin": "user"}, project_id=project_id, producer="reading_room_ui")
-            else:
-                annotated = await call("annotate", target_id, {"field": field, "value": value, "evidence": evidence, "status": "confirmed", "origin": "user"})
+            annotated = await call(
+                "annotate",
+                target_id,
+                {"field": field, "value": value, "evidence": evidence, "status": "confirmed", "origin": "user"},
+                **annotate_kwargs,
+            )
         except WorkRecordIntegrityError as exc:
             raise HTTPException(409, str(exc)) from None
         except ValueError as exc:
@@ -553,6 +563,9 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
         project_id = check_text(data.get("project_id", ""), 160)
         if project_id:
             _identifier(project_id)
+        request_id = check_text(data.get("request_id", ""), 160)
+        if request_id:
+            _identifier(request_id)
         destination = check_text(data.get("destination", ""), 1000)
         passage = reading["passage"]
         notes = check_text(data.get("notes", ""))
@@ -569,6 +582,8 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
         }
         if project_id:
             event["project_id"] = project_id
+        if request_id:
+            event["request_id"] = request_id
         if destination:
             event["destination"] = destination
         try:

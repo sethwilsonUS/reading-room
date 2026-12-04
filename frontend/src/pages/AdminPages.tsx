@@ -1028,7 +1028,9 @@ export function MetadataPage() {
         to see current values, source evidence, draft changes, and optional AI suggestions.
       </p>
       <form
-        onSubmit={s.submit(`/metadata/${encodeURIComponent(targetId)}`)}
+        onSubmit={s.submit(`/metadata/${encodeURIComponent(targetId)}`, {
+          requestIdPrefix: 'ann',
+        })}
         className="editor-form"
       >
         <input type="hidden" name="work_id" value={text(work.id)} />
@@ -1336,7 +1338,9 @@ export function BibliographyPage() {
         to see current values, source evidence, draft changes, and optional AI suggestions.
       </p>
       <form
-        onSubmit={s.submit(`/bibliography/${encodeURIComponent(text(target.id))}`)}
+        onSubmit={s.submit(`/bibliography/${encodeURIComponent(text(target.id))}`, {
+          requestIdPrefix: 'bib',
+        })}
         className="editor-form"
       >
         <input type="hidden" name="passage_id" value={text(s.data.passage_id)} />

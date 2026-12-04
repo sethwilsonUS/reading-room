@@ -3,6 +3,30 @@ from __future__ import annotations
 import contextlib, datetime as dt, errno, fcntl, hashlib, json, os, sqlite3, stat, tempfile, uuid
 from pathlib import Path
 
+_FSYNC_DIR_UNSUPPORTED_ERRNOS = frozenset({
+    errno.EINVAL,
+    getattr(errno, 'EOPNOTSUPP', errno.EINVAL),
+    getattr(errno, 'ENOTSUP', errno.EINVAL),
+})
+
+
+def fsync_dir(path):
+    """Flush directory entry changes (file creation or atomic replace) to stable storage."""
+    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        dir_fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in _FSYNC_DIR_UNSUPPORTED_ERRNOS:
+            return
+        raise
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        if exc.errno not in _FSYNC_DIR_UNSUPPORTED_ERRNOS:
+            raise
+    finally:
+        os.close(dir_fd)
+
 
 def now():
     return dt.datetime.now(dt.timezone.utc).isoformat()
@@ -35,6 +59,7 @@ def atomic_json(path, data):
         with os.fdopen(fd, 'w') as f:
             json.dump(data, f, ensure_ascii=False, indent=2); f.write('\n'); f.flush(); os.fsync(f.fileno())
         os.replace(name, path)
+        fsync_dir(path.parent)
     finally:
         if os.path.exists(name): os.unlink(name)
 
@@ -68,14 +93,18 @@ def writer(state):
 
 
 def append_jsonl(path, record):
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists() and path.stat().st_size:
+    created = not path.exists()
+    if not created and path.stat().st_size:
         with path.open('rb') as existing:
             existing.seek(-1,2); terminated=existing.read(1)==b'\n'
         if not terminated:
             with path.open('a') as boundary: boundary.write('\n'); boundary.flush(); os.fsync(boundary.fileno())
     with path.open('a') as f:
         f.write(json.dumps(record, ensure_ascii=False) + '\n'); f.flush(); os.fsync(f.fileno())
+    if created:
+        fsync_dir(path.parent)
 
 
 def append_jsonl_batch(path, records):
@@ -100,17 +129,27 @@ def append_jsonl_batch(path, records):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, path)
+        fsync_dir(path.parent)
     finally:
         if os.path.exists(name):
             os.unlink(name)
 
 
 def jsonl(path):
-    if not path.exists(): return []
-    result=[]
-    for line in path.read_text().splitlines():
-        try: result.append(json.loads(line))
-        except json.JSONDecodeError: continue  # Interrupted final log line cannot invalidate earlier events.
+    path = Path(path)
+    if not path.exists():
+        return []
+    result = []
+    # Split strictly on physical newline bytes so U+2028/U+2029 inside JSON text
+    # never fracture a valid JSONL row into unparseable fragments.
+    for raw_line in path.read_bytes().split(b'\n'):
+        line = raw_line.rstrip(b'\r')
+        if not line.strip():
+            continue
+        try:
+            result.append(json.loads(line.decode('utf-8')))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue  # Interrupted final log line cannot invalidate earlier events.
     return result
 
 

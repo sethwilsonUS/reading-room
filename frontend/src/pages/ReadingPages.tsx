@@ -32,6 +32,7 @@ import {
 } from '../components/SourceBlocks';
 import { ReadAloudControls, useReadAloud } from '../components/ReadAloudControls';
 import { ReadingDisplayControls } from '../components/ReadingDisplayControls';
+import { fieldsSignature, newRequestId } from '../data';
 import { SOURCE_NOTES_HEADING_ID, isLocalOnlySource, sourceLocalOnlyReason } from '../readAloud';
 import {
   ProjectActivityBar,
@@ -169,12 +170,14 @@ function LocalForm({
   action,
   children,
   className,
+  requestIdPrefix,
   onStart,
   onSaved,
 }: {
   action: string;
   children: ReactNode;
   className?: string;
+  requestIdPrefix?: string;
   onStart?: () => void;
   onSaved?: (page?: UiPage) => void;
 }) {
@@ -182,6 +185,7 @@ function LocalForm({
   const location = useLocation();
   const client = useQueryClient();
   const pending = useRef(false);
+  const lastAttempt = useRef<{ action: string; signature: string; requestId: string } | null>(null);
   const mutation = useMutation({
     mutationFn: (fields: Fields) => apiAction(action, fields),
     retry: false,
@@ -190,6 +194,7 @@ function LocalForm({
       pending.current = false;
     },
     onSuccess: async (result) => {
+      lastAttempt.current = null;
       await client.invalidateQueries({ queryKey: ['page'], refetchType: 'none' });
       if ('redirect' in result) {
         const target = new URL(result.redirect, window.location.origin);
@@ -207,7 +212,19 @@ function LocalForm({
     if (pending.current) return;
     pending.current = true;
     onStart?.();
-    mutation.mutate(formFields(event.currentTarget, (event.nativeEvent as SubmitEvent).submitter));
+    const fields = formFields(event.currentTarget, (event.nativeEvent as SubmitEvent).submitter);
+    let payload = fields;
+    if (requestIdPrefix) {
+      const signature = fieldsSignature(fields);
+      const prior = lastAttempt.current;
+      const requestId =
+        prior && prior.action === action && prior.signature === signature
+          ? prior.requestId
+          : newRequestId(requestIdPrefix);
+      lastAttempt.current = { action, signature, requestId };
+      payload = { ...fields, request_id: requestId };
+    }
+    mutation.mutate(payload);
   }
   return (
     <form
@@ -292,6 +309,7 @@ function ResearchForm({
       </p>
       <LocalForm
         action={scope === 'passage' ? '/usage' : '/usage/target'}
+        requestIdPrefix="use"
         onStart={() => setAnnouncedSaved(false)}
         onSaved={() => setSaveTick((count) => count + 1)}
       >

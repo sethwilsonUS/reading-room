@@ -965,7 +965,7 @@ def validate_usage_project(store: dict[str, Any], project_id: Any, *, allow_arch
 
 def enrich_usage_event(store: dict[str, Any] | None, event: dict[str, Any]) -> dict[str, Any]:
     """Attach live Project details while keeping legacy free-text labels readable."""
-    item = dict(event)
+    item = {k: v for k, v in event.items() if k != 'work_record_decision'}
     project_id = item.get('project_id')
     if store is not None and isinstance(project_id, str) and project_id:
         item['project_summary'] = _project_summary(store, project_id)
