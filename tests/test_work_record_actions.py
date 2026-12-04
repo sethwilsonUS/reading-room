@@ -4330,7 +4330,7 @@ def test_append_jsonl_syncs_parent_dir_for_zero_length_leftover_and_preview_veri
     import errno
     from book_library import storage as storage_mod
 
-    # 1. append_jsonl and append_jsonl_batch sync path.parent BEFORE writing to a 0-byte leftover file.
+    # 1. append_jsonl syncs path.parent BEFORE writing the first row to a 0-byte leftover file.
     real_fsync_dir = storage_mod.fsync_dir
     synced_dirs: list[Path] = []
     injected_zero_fault = {'fail_next': False, 'fired': False}
@@ -4369,7 +4369,7 @@ def test_append_jsonl_syncs_parent_dir_for_zero_length_leftover_and_preview_veri
     assert zero_single.parent not in synced_dirs
     assert [r['id'] for r in storage_mod.jsonl(zero_single)] == ['first_after_zero', 'second_row']
 
-    # Zero-length leftover parity for append_jsonl_batch.
+    # append_jsonl_batch writes and syncs a temporary file, replaces the destination, then syncs path.parent.
     zero_batch = tmp_path / 'zero_leftover_batch' / 'curation.jsonl'
     zero_batch.parent.mkdir(parents=True, exist_ok=True)
     zero_batch.write_bytes(b'')
@@ -4641,8 +4641,9 @@ def test_append_jsonl_syncs_parent_dir_for_zero_length_leftover_and_preview_veri
         assert 'request_fingerprint' not in html_exp and 'qvfp_' not in html_exp
         assert 'request_fingerprint' not in md_exp and 'qvfp_' not in md_exp
 
-        # Omitted locator override: bibliography edit changes derived citation/locator metadata,
-        # yet exact retry with no override still succeeds while supplying an override conflicts.
+        # Omitted locator override: updating the passage section's bibliography locator changes
+        # the live derived citation locator, yet exact retry with no override still returns the
+        # original entry and saved locator while supplying an override conflicts.
         no_override_first = lib.record_quotation_verification(
             proj['id'],
             passage_id=passage_a,
@@ -4650,16 +4651,30 @@ def test_append_jsonl_syncs_parent_dir_for_zero_length_leftover_and_preview_veri
             request_id='req_no_override_1',
         )
         assert no_override_first['recorded'] is True
+        saved_derived_locator = no_override_first['entry']['details']['locator']
+        assert saved_derived_locator
+        with lib._db() as db:
+            passage_section_id = db.execute('SELECT section_id FROM passages WHERE id=?', (passage_a,)).fetchone()['section_id']
         lib.annotate(
-            env['paged_work']['id'],
+            passage_section_id,
             {
                 'field': 'bibliography',
-                'value': {'publisher': 'Post-Verification Press'},
+                'value': {
+                    'locator': {
+                        'type': 'section',
+                        'value': '7.2',
+                        'verified': True,
+                        'evidence': 'Updated section bibliography locator.',
+                    },
+                },
                 'origin': 'user',
                 'status': 'confirmed',
-                'evidence': 'Imprint update.',
+                'evidence': 'Updated section bibliography locator.',
             },
         )
+        fresh_citation = lib.cite(passage_a)
+        assert fresh_citation['locator']['display'] == 'sec. 7.2'
+        assert fresh_citation['locator']['display'] != saved_derived_locator
         no_override_replay = lib.record_quotation_verification(
             proj['id'],
             passage_id=passage_a,
@@ -4667,6 +4682,7 @@ def test_append_jsonl_syncs_parent_dir_for_zero_length_leftover_and_preview_veri
             request_id='req_no_override_1',
         )
         assert no_override_replay['entry']['entry_id'] == no_override_first['entry']['entry_id']
+        assert no_override_replay['entry']['details']['locator'] == saved_derived_locator
         with pytest.raises(ValueError, match='different quotation verification'):
             lib.record_quotation_verification(
                 proj['id'],
@@ -4714,8 +4730,36 @@ def test_append_jsonl_syncs_parent_dir_for_zero_length_leftover_and_preview_veri
         assert paused_unmatched['entry'] is None
         assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_when_paused
 
-        # Re-enable before testing removed-source recovery across service, /verify-quotation, and preview routes.
-        lib.set_project_work_record(proj['id'], enabled=True)
+        # If another operation re-enables the Project after record_project_activity returns None,
+        # the response still reports recorded=False alongside current work_record_enabled=True.
+        real_record_activity = work_records.record_project_activity
+        raced_enable = {'fired': False}
+
+        def record_then_enable(*args, **kwargs):
+            out = real_record_activity(*args, **kwargs)
+            if out is None and not raced_enable['fired']:
+                raced_enable['fired'] = True
+                lib.set_project_work_record(proj['id'], enabled=True)
+            return out
+
+        monkeypatch.setattr(work_records, 'record_project_activity', record_then_enable)
+        raced_res = lib.record_quotation_verification(
+            proj['id'],
+            passage_id=passage_a,
+            locator=loc_42,
+            evidence='Checked printed page 42.',
+            request_id='req_qv_raced_enable',
+        )
+        monkeypatch.setattr(work_records, 'record_project_activity', real_record_activity)
+        assert raced_enable['fired'] is True
+        assert raced_res['recorded'] is False
+        assert raced_res['work_record_enabled'] is True
+        assert raced_res['entry'] is None
+        assert 'was off' in raced_res['message'].lower()
+        assert 'nothing was recorded' in raced_res['message'].lower()
+
+        # Re-enable (already enabled by raced_enable above) before testing removed-source recovery.
+        assert lib.project(proj['id'])['work_record_enabled'] is True
         epub_path = env['root'] / 'Paged' / 'Treatise.epub'
         epub_path.unlink()
 

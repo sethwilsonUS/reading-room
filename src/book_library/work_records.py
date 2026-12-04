@@ -2101,14 +2101,19 @@ def record_quotation_verification(
     project_title = str(current_project.get('title') or project['title'])
     current_enabled = bool(current_project.get('work_record_enabled', False))
     if entry is None:
+        off_msg = (
+            f'Project work record was off for “{project_title}” when this request was processed; nothing was recorded.'
+            if current_enabled
+            else f'Project work record is off for “{project_title}”; nothing was recorded.'
+        )
         return {
             'recorded': False,
             'project_id': project['id'],
             'project_title': project_title,
-            'work_record_enabled': False,
+            'work_record_enabled': current_enabled,
             'scope': scope,
             'target_id': target_id,
-            'message': f'Project work record is off for “{project_title}”; nothing was recorded.',
+            'message': off_msg,
             'entry': None,
         }
     msg = f"Recorded verification of {scope_phrase} in “{project_title}” (entry #{entry['seq']})."
