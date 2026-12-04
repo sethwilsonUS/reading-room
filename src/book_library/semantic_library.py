@@ -132,7 +132,7 @@ def _generation_work_ids(info, *, allow_empty: bool = False) -> set[str] | None:
         return None
     if is_sharded_generation(info):
         works = info.get('works')
-        return {wid for wid in works if isinstance(wid, str) and wid} if isinstance(works, dict) else None
+        return _valid_work_id_set(list(works), allow_empty=allow_empty) if isinstance(works, dict) else None
     return _valid_work_id_set(info.get('work_ids'), allow_empty=allow_empty)
 
 

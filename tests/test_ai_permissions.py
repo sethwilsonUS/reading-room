@@ -5644,6 +5644,31 @@ def test_semantic_engine_flip_from_local_to_openai_enforces_paid_blocker_before_
     assert after_b['readiness']['semantic'] == 'pending'
     assert after_b['status'] == 'paused'
 
+    # Case 2: Inverse flip (openai -> local) where the book is marked local_only and user pauses mid-build;
+    # SemanticPaused under the local engine must keep semantic pending at stage='semantic' rather than
+    # falsely skipping local semantic indexing via the earlier openai snapshot.
+    root2 = tmp_path / 'engine_flip_to_local'
+    src_c = docx(root2 / 'LocalFlipVol' / 'c.docx', [('Heading1', 'Chapter 1'), 'Local flip volume prose.'])
+    lib2 = Library(root2)
+    accept_budget(lib2)
+    semantic_library.configure_engine(lib2, 'openai', approval_evidence='Initial OpenAI engine')
+    job_c = lib2.intake(src_c.parent, review_metadata=False)
+    assert intake.run_next(lib2) is True  # _index C
+    work_c = read_json(lib2.state / 'intakes' / (job_c['id'] + '.json'))['work_ids'][0]
+
+    def flip_to_local_and_pause(lib_arg, *, should_continue=None, **_kwargs):
+        semantic_library.configure_engine(lib_arg, 'local', approval_evidence='Switched to local engine')
+        lib_arg.set_ai_permission(work_c, 'local_only', reason='Marked local mid-build.', origin='user_choice')
+        lib_arg.pause_intake(job_c['id'])
+        semantic_library._continue_build(should_continue, engine='local')
+
+    monkeypatch.setattr(semantic_library, 'build_index', flip_to_local_and_pause)
+    intake._semantic(lib2, job_c['id'])
+    after_c = read_json(lib2.state / 'intakes' / (job_c['id'] + '.json'))
+    assert after_c['stage'] == 'semantic'
+    assert after_c['readiness']['semantic'] == 'pending'
+    assert after_c['status'] == 'paused'
+
 
 def test_unreadable_acquisition_pauses_saved_review_continuation_without_looping(tmp_path, monkeypatch):
     import copy
@@ -5809,7 +5834,26 @@ def test_malformed_semantic_work_ids_and_excluded_lists_do_not_break_exact_searc
     assert st_valid['coverage_books'] == 1
     assert st_valid['eligible_unindexed_books'] == 0
 
-    # Case 3: Semantic search enabled with malformed work_ids=[{}] and excluded_local_only_work_ids=[{}]
+    # Case 3: Sharded disabled pointer with windows > 0 and empty or empty-key works dict
+    # falls back symmetrically to retained coverage_books rather than reporting 0 coverage.
+    for bad_works in ({}, {'': {'windows': 4}}):
+        atomic_json(
+            sem_root / 'current.json',
+            {
+                'format': semantic_library.GENERATION_FORMAT,
+                'generation': 'gen_sharded_bad',
+                'engine': 'openai',
+                'windows': 4,
+                'works': bad_works,
+            },
+        )
+        st_sharded = semantic_library.status(lib)
+        assert st_sharded['enabled'] is False
+        assert st_sharded['coverage_books'] == 1
+        assert st_sharded['eligible_unindexed_books'] == 0
+        assert lib.search('OPEN_PUBLIC_CANARY_1001', engine='exact')['direct']
+
+    # Case 4: Semantic search enabled with malformed work_ids=[{}] and excluded_local_only_work_ids=[{}]
     # on a matching ready pointer must also keep status() and exact search healthy and flag pending.
     accept_budget(lib)
     semantic_library.configure_engine(lib, 'openai', approval_evidence='Synthetic OpenAI approval')

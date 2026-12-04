@@ -1221,13 +1221,12 @@ def _semantic(lib, intake_id):
         job['status'] = 'running'
         _save(lib, job)
     from .disk_guard import InsufficientDiskSpace
-    dispatched_external = {'value': external_semantic}
+    observed_external: dict[str, bool | None] = {'value': None}
 
     def _semantic_continue(*, engine=None):
         live_engine = engine if engine is not None else _semantic_engine_from_config(lib.state)
         is_ext = is_external_semantic_engine(live_engine)
-        if is_ext:
-            dispatched_external['value'] = True
+        observed_external['value'] = is_ext
         return _may_continue(lib, intake_id, external_provider=is_ext, stage='semantic')
 
     try:
@@ -1262,7 +1261,11 @@ def _semantic(lib, intake_id):
         with writer(lib.state):
             job = _load(lib, intake_id)
             if isinstance(exc, SemanticPaused):
-                is_ext_now = dispatched_external['value'] or is_external_semantic_engine(_semantic_engine_from_config(lib.state))
+                is_ext_now = (
+                    observed_external['value']
+                    if observed_external['value'] is not None
+                    else is_external_semantic_engine(_semantic_engine_from_config(lib.state))
+                )
                 if is_ext_now and _safe_job_permission(lib, job)['is_local_only']:
                     job['readiness']['semantic'] = 'skipped_local_only'
                     job['semantic_refresh_pending'] = False
