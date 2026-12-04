@@ -816,4 +816,81 @@ describe('EvaluationPage', () => {
       screen.queryByText(/No private evaluation report has been generated yet/i),
     ).not.toBeInTheDocument();
   });
+
+  it('disambiguates candidate context links for repeated book titles and renders null pilot answerable_queries as Not recorded', () => {
+    const base = makeEvaluationPage();
+    const page = makeEvaluationPage({
+      current_query: {
+        ...(base.data.current_query as Record<string, unknown>),
+        candidates: [
+          {
+            passage_id: 'passage_1',
+            work_id: 'work_1',
+            section_id: 'section_1',
+            title: 'River Voices',
+            attribution: 'Rowan Vale',
+            heading: 'Water and memory',
+            location: 'p. 12',
+            excerpt: 'First passage excerpt.',
+            candidate_engines: ['exact'],
+            candidate_rank: 1,
+            judgment: 'unjudged',
+            read_url: '/read/passage_1',
+          },
+          {
+            passage_id: 'passage_2',
+            work_id: 'work_1',
+            section_id: 'section_2',
+            title: 'River Voices',
+            attribution: 'Rowan Vale',
+            heading: 'Evening bells',
+            location: 'p. 44',
+            excerpt: 'Second passage excerpt.',
+            candidate_engines: ['exact'],
+            candidate_rank: 2,
+            judgment: 'unjudged',
+            read_url: '/read/passage_2',
+          },
+        ],
+      },
+      baseline: {
+        comparability_note: 'Historical 12-book pilot reference.',
+        engines: {
+          exact: {
+            label: 'Exact-text (FTS5)',
+            reported_metrics: {
+              mrr_at_10: 0.45,
+              known_anchor_hit_at_5: 0.55,
+              answerable_queries: null,
+            },
+          },
+          openai: {
+            label: 'OpenAI (text-embedding-3-large)',
+            reported_metrics: {
+              mrr_at_10: 0.72,
+              known_anchor_hit_at_5: 0.82,
+              answerable_queries: 22,
+            },
+          },
+        },
+      },
+    });
+    renderEvaluation(page);
+
+    const link1 = screen.getByRole('link', {
+      name: /Read candidate 1 \(River Voices\) in context/i,
+    });
+    const link2 = screen.getByRole('link', {
+      name: /Read candidate 2 \(River Voices\) in context/i,
+    });
+    expect(link1).toHaveAttribute('href', '/read/passage_1');
+    expect(link2).toHaveAttribute('href', '/read/passage_2');
+
+    const exactRow = screen.getByRole('row', { name: /Exact-text \(FTS5\)/i });
+    expect(within(exactRow).getByText('Not recorded')).toBeInTheDocument();
+    expect(within(exactRow).queryByText('0')).not.toBeInTheDocument();
+
+    const openaiRow = screen.getByRole('row', { name: /OpenAI \(text-embedding-3-large\)/i });
+    expect(within(openaiRow).getByText('22')).toBeInTheDocument();
+  });
 });

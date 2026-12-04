@@ -21,9 +21,9 @@ def add_parser(subparsers):
     command.add_argument('--source', action='append', default=[], type=Path, help='extract: local JSON/JSONL/text file of candidate queries (repeatable)')
     command.add_argument('--include-pilot', action='store_true', help='extract: include frozen pilot queries read-only as review candidates')
     command.add_argument('--cached-only-candidates', action='store_true', help='extract: keep only queries with an existing cached semantic vector')
-    command.add_argument('--limit', type=int, default=100, help='extract/list: maximum queries to select or list (default 100)')
-    command.add_argument('--offset', type=int, default=0, help='list: pagination offset')
-    command.add_argument('--candidates', type=int, default=5, help='extract/add/show: local candidate passages per query (default 5)')
+    command.add_argument('--limit', type=int, default=None, help='extract/list/report --list: maximum items to select or list (default 100; 25 for report --list)')
+    command.add_argument('--offset', type=int, default=None, help='list: pagination offset (default 0)')
+    command.add_argument('--candidates', type=int, default=None, help='extract/add/show --refresh-candidates: local candidate passages per query (default 5)')
     command.add_argument('--no-populate', action='store_true', help='extract/add: do not populate local candidate passages')
     command.add_argument('--refresh-candidates', action='store_true', help='show: refresh local candidate passages before displaying')
     command.add_argument('--status', default=None, choices=['all', *ev.QUERY_STATUSES], help='Filter or set review status')
@@ -39,15 +39,78 @@ def add_parser(subparsers):
     command.add_argument('--import', dest='import_baseline', action='store_true', help='baseline: import frozen pilot results read-only')
     command.add_argument('--from-file', type=Path, default=None, help='baseline: explicit path to a pilot evaluation.json file')
     command.add_argument('--engine', action='append', default=[], help='run: registered engine name to evaluate (repeatable; default exact)')
-    command.add_argument('--k', default='1,3,5,10', help='run: comma-separated top-k cutoffs (default 1,3,5,10)')
-    command.add_argument('--resamples', type=int, default=ev.DEFAULT_BOOTSTRAP_RESAMPLES, help='run/baseline: bootstrap resamples (default 2000)')
-    command.add_argument('--confidence', type=float, default=ev.DEFAULT_CONFIDENCE_LEVEL, help='run/baseline: confidence level (default 0.95)')
-    command.add_argument('--seed', type=int, default=ev.DEFAULT_SEED, help='extract/run/baseline: deterministic random seed')
+    command.add_argument('--k', default=None, help='run/baseline: comma-separated top-k cutoffs (default 1,3,5,10)')
+    command.add_argument('--resamples', type=int, default=None, help='run/baseline: bootstrap resamples (default 2000)')
+    command.add_argument('--confidence', type=float, default=None, help='run/baseline: confidence level (default 0.95)')
+    command.add_argument('--seed', type=int, default=None, help='extract/run/baseline: deterministic random seed')
     command.add_argument('--allow-paid', action='store_true', help='run: permit paid provider queries when uncached (default: cached-only)')
     command.add_argument('--strict', action='store_true', help='run: fail immediately if any query is uncached or errors')
-    command.add_argument('--no-save', action='store_true', help='run: return report without writing under .library/evaluation/reports')
+    command.add_argument('--no-save', action='store_true', help='run/baseline --import: return result without writing under .library/evaluation')
     command.add_argument('--list', dest='list_reports', action='store_true', help='report: list saved private evaluation reports')
     return command
+
+
+_FLAG_NAMES: dict[str, str] = {
+    'source': '--source',
+    'include_pilot': '--include-pilot',
+    'cached_only_candidates': '--cached-only-candidates',
+    'limit': '--limit',
+    'offset': '--offset',
+    'candidates': '--candidates',
+    'no_populate': '--no-populate',
+    'refresh_candidates': '--refresh-candidates',
+    'status': '--status',
+    'query_type': '--query-type',
+    'relevant': '--relevant',
+    'not_relevant': '--not-relevant',
+    'clear_relevant': '--clear-relevant',
+    'clear_not_relevant': '--clear-not-relevant',
+    'relevant_section': '--relevant-section',
+    'clear_relevant_section': '--clear-relevant-section',
+    'notes': '--notes',
+    'version': '--version',
+    'import_baseline': '--import',
+    'from_file': '--from-file',
+    'engine': '--engine',
+    'k': '--k',
+    'resamples': '--resamples',
+    'confidence': '--confidence',
+    'seed': '--seed',
+    'allow_paid': '--allow-paid',
+    'strict': '--strict',
+    'no_save': '--no-save',
+    'list_reports': '--list',
+}
+
+
+def _option_supplied(args, attr: str) -> bool:
+    value = getattr(args, attr, None)
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, list):
+        return len(value) > 0
+    return True
+
+
+def _forbid_unsupported(
+    args,
+    allowed_flags: set[str],
+    *,
+    allow_target: bool = False,
+    action_label: str | None = None,
+) -> None:
+    label = action_label or f'eval {args.action}'
+    if not allow_target and getattr(args, 'target', None) is not None:
+        raise ValueError(f'`library {label}` does not accept a positional target argument.')
+    bad = [
+        flag
+        for attr, flag in _FLAG_NAMES.items()
+        if attr not in allowed_flags and _option_supplied(args, attr)
+    ]
+    if bad:
+        raise ValueError(f'Unsupported option(s) for `library {label}`: {", ".join(bad)}.')
 
 
 def _parse_ks(raw: str) -> tuple[int, ...]:
@@ -326,19 +389,25 @@ def format_report_text(report: dict[str, Any]) -> str:
 def run(lib, args) -> Any:
     action = args.action
     if action == 'status':
+        _forbid_unsupported(args, set())
         return ev.evaluation_status(lib)
     if action == 'extract':
+        allowed = {'source', 'include_pilot', 'cached_only_candidates', 'limit', 'no_populate', 'seed'}
+        if not args.no_populate:
+            allowed.add('candidates')
+        _forbid_unsupported(args, allowed)
         return ev.extract_candidates(
             lib,
             sources=args.source or None,
             include_pilot=args.include_pilot,
-            limit=args.limit,
-            seed=args.seed,
+            limit=100 if args.limit is None else args.limit,
+            seed=ev.DEFAULT_SEED if args.seed is None else args.seed,
             populate_candidates=not args.no_populate,
-            candidates_per_query=args.candidates,
+            candidates_per_query=5 if args.candidates is None else args.candidates,
             cached_only_candidates=args.cached_only_candidates,
         )
     if action == 'list':
+        _forbid_unsupported(args, {'status', 'query_type', 'limit', 'offset'})
         qtype = args.query_type[0] if args.query_type else ''
         if len(args.query_type) > 1:
             raise ValueError('Pass at most one --query-type when listing queries.')
@@ -346,16 +415,26 @@ def run(lib, args) -> Any:
             lib,
             status=args.status or 'all',
             query_type=qtype,
-            limit=args.limit,
-            offset=args.offset,
+            limit=100 if args.limit is None else args.limit,
+            offset=0 if args.offset is None else args.offset,
         )
     if action == 'show':
+        allowed = {'refresh_candidates', 'candidates'} if args.refresh_candidates else {'refresh_candidates'}
+        _forbid_unsupported(args, allowed, allow_target=True)
         if not args.target:
             raise ValueError('Provide a query ID from `library eval list`.')
         if args.refresh_candidates:
-            return ev.refresh_query_candidates(lib, args.target, limit=args.candidates)
+            return ev.refresh_query_candidates(
+                lib,
+                args.target,
+                limit=5 if args.candidates is None else args.candidates,
+            )
         return ev.get_query(lib, args.target)
     if action == 'add':
+        allowed = {'query_type', 'relevant', 'relevant_section', 'notes', 'status', 'no_populate', 'version'}
+        if not args.no_populate:
+            allowed.add('candidates')
+        _forbid_unsupported(args, allowed, allow_target=True)
         if not args.target:
             raise ValueError('Provide the question text to add to the golden set.')
         if len(args.query_type) > 1:
@@ -371,10 +450,26 @@ def run(lib, args) -> Any:
             notes=args.notes or '',
             status=args.status or 'pending',
             populate_candidates=not args.no_populate,
-            candidates_per_query=args.candidates,
+            candidates_per_query=5 if args.candidates is None else args.candidates,
             expected_version=args.version,
         )
     if action == 'judge':
+        _forbid_unsupported(
+            args,
+            {
+                'query_type',
+                'status',
+                'relevant',
+                'clear_relevant',
+                'not_relevant',
+                'clear_not_relevant',
+                'relevant_section',
+                'clear_relevant_section',
+                'notes',
+                'version',
+            },
+            allow_target=True,
+        )
         if not args.target:
             raise ValueError('Provide a query ID to judge.')
         if len(args.query_type) > 1:
@@ -396,6 +491,7 @@ def run(lib, args) -> Any:
             expected_version=args.version,
         )
     if action == 'review':
+        _forbid_unsupported(args, {'status', 'query_type'})
         if len(args.query_type) > 1:
             raise ValueError('Pass at most one --query-type when reviewing.')
         if args.json:
@@ -407,15 +503,21 @@ def run(lib, args) -> Any:
         )
     if action == 'baseline':
         if args.import_baseline or args.from_file is not None:
+            _forbid_unsupported(
+                args,
+                {'import_baseline', 'from_file', 'k', 'resamples', 'confidence', 'seed', 'no_save'},
+                action_label='eval baseline --import',
+            )
             return ev.import_pilot_baseline(
                 lib,
                 source_path=args.from_file,
-                save=True,
-                ks=_parse_ks(args.k),
-                resamples=args.resamples,
-                confidence_level=args.confidence,
-                seed=args.seed,
+                save=not args.no_save,
+                ks=_parse_ks('1,3,5,10' if args.k is None else args.k),
+                resamples=ev.DEFAULT_BOOTSTRAP_RESAMPLES if args.resamples is None else args.resamples,
+                confidence_level=ev.DEFAULT_CONFIDENCE_LEVEL if args.confidence is None else args.confidence,
+                seed=ev.DEFAULT_SEED if args.seed is None else args.seed,
             )
+        _forbid_unsupported(args, set())
         baseline = ev.load_pilot_baseline(lib)
         cache = ev.inspect_query_cache(lib)
         return {
@@ -424,6 +526,10 @@ def run(lib, args) -> Any:
             'baseline': baseline,
         }
     if action == 'run':
+        _forbid_unsupported(
+            args,
+            {'engine', 'status', 'query_type', 'k', 'resamples', 'confidence', 'seed', 'allow_paid', 'strict', 'no_save'},
+        )
         if args.status == 'all':
             statuses = ev.QUERY_STATUSES
         elif args.status is not None:
@@ -435,10 +541,10 @@ def run(lib, args) -> Any:
             engines=args.engine or None,
             statuses=statuses,
             query_types=tuple(args.query_type) if args.query_type else None,
-            ks=_parse_ks(args.k),
-            resamples=args.resamples,
-            confidence_level=args.confidence,
-            seed=args.seed,
+            ks=_parse_ks('1,3,5,10' if args.k is None else args.k),
+            resamples=ev.DEFAULT_BOOTSTRAP_RESAMPLES if args.resamples is None else args.resamples,
+            confidence_level=ev.DEFAULT_CONFIDENCE_LEVEL if args.confidence is None else args.confidence,
+            seed=ev.DEFAULT_SEED if args.seed is None else args.seed,
             allow_paid=args.allow_paid,
             strict=args.strict,
             save=not args.no_save,
@@ -449,7 +555,9 @@ def run(lib, args) -> Any:
         return report
     if action == 'report':
         if args.list_reports:
-            return {'reports': ev.list_reports(lib, limit=args.limit)}
+            _forbid_unsupported(args, {'list_reports', 'limit'}, allow_target=False, action_label='eval report --list')
+            return {'reports': ev.list_reports(lib, limit=25 if args.limit is None else args.limit)}
+        _forbid_unsupported(args, set(), allow_target=True)
         report = ev.load_report(lib, args.target)
         if report is None:
             return {'report': None, 'message': 'No private evaluation report has been saved yet.'}

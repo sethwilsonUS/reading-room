@@ -1630,3 +1630,219 @@ def test_jsonl_physical_newline_splitting_and_oserror_path_redaction(synthetic_l
     rendered = evaluation_cli.format_report_text(malformed_report)
     assert 'Evaluation report eval_malformed' in rendered
     assert 'MRR@10=n/a' in rendered
+
+
+def test_combined_punctuation_queries_fail_closed_without_ready_semantic_index(synthetic_library, monkeypatch):
+    lib, passages = synthetic_library
+    p_water = passages['Water and memory']['id']
+
+    ev.add_query(lib, '???', query_type='no_support', status='approved', populate_candidates=False)
+    ev.add_query(
+        lib,
+        '---',
+        query_type='direct',
+        relevant_passage_ids=[p_water],
+        status='approved',
+        populate_candidates=False,
+    )
+
+    # 1. With NO semantic engine configured, punctuation-only queries must fail closed (never status='ok').
+    rep_unconfigured = ev.evaluate_golden_set(
+        lib,
+        engines=['combined'],
+        statuses=('approved',),
+        resamples=0,
+        save=False,
+    )
+    assert rep_unconfigured['engines']['combined']['overall']['evaluated_queries'] == 0
+    assert rep_unconfigured['engines']['combined']['overall']['errored_queries'] == 1
+    assert rep_unconfigured['engines']['combined']['no_support']['evaluated_queries'] == 0
+    assert rep_unconfigured['engines']['combined']['no_support']['errored_queries'] == 1
+    assert all(row['status'] == 'error' for row in rep_unconfigured['details'])
+    assert all(row['abstained'] is None for row in rep_unconfigured['details'] if row['query_type'] == 'no_support')
+
+    # 2. With an approved semantic engine whose index is NOT yet built, punctuation-only queries still fail closed.
+    fake_openai(monkeypatch, lib.state)
+    approve(lib, 'openai')
+    rep_unbuilt = ev.evaluate_golden_set(
+        lib,
+        engines=['combined'],
+        statuses=('approved',),
+        resamples=0,
+        save=False,
+    )
+    assert rep_unbuilt['engines']['combined']['overall']['evaluated_queries'] == 0
+    assert rep_unbuilt['engines']['combined']['overall']['errored_queries'] == 1
+    assert rep_unbuilt['engines']['combined']['no_support']['evaluated_queries'] == 0
+    assert rep_unbuilt['engines']['combined']['no_support']['errored_queries'] == 1
+
+    # 3. Positive control: once the approved semantic index is built and ready, punctuation-only no_support
+    #    abstains cleanly with zero paid requests.
+    info = sem.build_index(lib)
+    monkeypatch.setattr(provider, 'embed_openai', lambda *a, **kw: pytest.fail('Paid OpenAI called'))
+    rep_ready = ev.evaluate_golden_set(
+        lib,
+        engines=['combined'],
+        statuses=('approved',),
+        query_types=('no_support',),
+        resamples=0,
+        save=False,
+    )
+    assert rep_ready['paid_requests_made'] == 0
+    assert rep_ready['engines']['combined']['no_support']['evaluated_queries'] == 1
+    assert rep_ready['engines']['combined']['no_support']['errored_queries'] == 0
+    assert rep_ready['details'][0]['status'] == 'ok'
+    assert rep_ready['details'][0]['abstained'] is True
+
+    # 4. If a shard index file disappears on an otherwise approved semantic index, punctuation-only
+    #    combined evaluation fails closed again instead of reporting status='ok'.
+    first_index = next(iter(info['works'].values()))['index_file']
+    (lib.state / 'semantic' / first_index).unlink()
+    rep_corrupt = ev.evaluate_golden_set(
+        lib,
+        engines=['combined'],
+        statuses=('approved',),
+        query_types=('no_support',),
+        resamples=0,
+        save=False,
+    )
+    assert rep_corrupt['engines']['combined']['no_support']['evaluated_queries'] == 0
+    assert rep_corrupt['engines']['combined']['no_support']['errored_queries'] == 1
+    assert rep_corrupt['details'][0]['status'] == 'error'
+    assert rep_corrupt['details'][0]['abstained'] is None
+
+
+def test_latest_report_preguard_golden_version_validation_and_strict_cli_flags(synthetic_library, tmp_path):
+    lib, passages = synthetic_library
+    p_water = passages['Water and memory']['id']
+    _write_synthetic_pilot(lib)
+
+    q = ev.add_query(
+        lib,
+        'copper birds beside the river',
+        query_type='direct',
+        relevant_passage_ids=[p_water],
+        status='approved',
+        populate_candidates=False,
+    )['query']
+
+    # 1a. Pre-existing symlink at latest-report.json fails BEFORE running engines or creating reports/eval_*.json.
+    eval_dir = lib.state / 'evaluation'
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    decoy = tmp_path / 'decoy-latest.json'
+    decoy.write_text('{"decoy": true}\n', encoding='utf-8')
+    latest_link = eval_dir / 'latest-report.json'
+    latest_link.symlink_to(decoy)
+
+    runner_calls = 0
+
+    def counting_runner(_lib, _query, _top_k, _opts):
+        nonlocal runner_calls
+        runner_calls += 1
+        return [p_water]
+
+    spec = ev.EngineSpec(name='preguard_probe', description='Probe', runner=counting_runner, local_only=True)
+    with pytest.raises(ValueError, match='ordinary file'):
+        ev.evaluate_golden_set(
+            lib,
+            engines=['preguard_probe'],
+            custom_engines={'preguard_probe': spec},
+            statuses=('approved',),
+            resamples=0,
+            save=True,
+        )
+    assert runner_calls == 0
+    reports_dir = eval_dir / 'reports'
+    assert not reports_dir.exists() or list(reports_dir.glob('eval_*.json')) == []
+    assert decoy.read_text(encoding='utf-8') == '{"decoy": true}\n'
+    latest_link.unlink()
+
+    # 1b. Even if latest-report.json becomes a symlink mid-run (TOCTOU before lock acquisition),
+    #     the in-lock pre-guard aborts BEFORE writing reports/eval_<id>.json.
+    toctou_hook_hit = False
+
+    def toctou_runner(_lib, _query, _top_k, _opts):
+        nonlocal toctou_hook_hit
+        toctou_hook_hit = True
+        latest_link.symlink_to(decoy)
+        return [p_water]
+
+    toctou_spec = ev.EngineSpec(name='toctou_probe', description='TOCTOU probe', runner=toctou_runner, local_only=True)
+    with pytest.raises(ValueError, match='ordinary file'):
+        ev.evaluate_golden_set(
+            lib,
+            engines=['toctou_probe'],
+            custom_engines={'toctou_probe': toctou_spec},
+            statuses=('approved',),
+            resamples=0,
+            save=True,
+        )
+    assert toctou_hook_hit is True
+    assert not reports_dir.exists() or list(reports_dir.glob('eval_*.json')) == []
+    assert decoy.read_text(encoding='utf-8') == '{"decoy": true}\n'
+    latest_link.unlink()
+
+    # 2. Invalid golden_set['version'] values are each rejected BEFORE any engine runner executes.
+    valid_query = ev.load_golden_set(lib)['queries'][0]
+    for bad_version in (float('nan'), float('inf'), True, False, -1, '1', [{}], None):
+        bad_calls = 0
+
+        def bad_ver_runner(_lib, _query, _top_k, _opts):
+            nonlocal bad_calls
+            bad_calls += 1
+            return [p_water]
+
+        vspec = ev.EngineSpec(name='ver_probe', description='Version probe', runner=bad_ver_runner, local_only=True)
+        with pytest.raises(ValueError, match='invalid version'):
+            ev.evaluate_golden_set(
+                lib,
+                engines=['ver_probe'],
+                custom_engines={'ver_probe': vspec},
+                golden_set={'version': bad_version, 'queries': [valid_query]},
+                statuses=('approved',),
+                resamples=0,
+                save=False,
+            )
+        assert bad_calls == 0
+
+    ok_rep = ev.evaluate_golden_set(
+        lib,
+        engines=['exact'],
+        golden_set={'version': 7, 'queries': [valid_query]},
+        statuses=('approved',),
+        resamples=0,
+        save=False,
+    )
+    assert ok_rep['golden_set_version'] == 7
+
+    # 3. CLI `eval baseline --import --no-save` honors --no-save without writing baseline-pilot.json,
+    #    and every unsupported/contradictory eval CLI flag combination is rejected cleanly.
+    def run_cmd(*cmd_args):
+        return cli_run(parser().parse_args(['--root', str(lib.root), 'eval', *cmd_args, '--json']))
+
+    baseline_path = lib.state / 'evaluation' / 'baseline-pilot.json'
+    assert not baseline_path.exists()
+    dry_baseline = run_cmd('baseline', '--import', '--no-save', '--resamples', '50')
+    assert dry_baseline['engines']['openai']['reported_metrics']['mrr_at_10'] == pytest.approx(0.70)
+    assert not baseline_path.exists()
+
+    saved_rep = run_cmd('run', '--engine', 'exact', '--resamples', '0')
+    rep_id = saved_rep['report_id']
+
+    bad_cli_cases = [
+        ('show', q['id'], '--status', 'approved', '--relevant', p_water),
+        ('show', q['id'], '--candidates', '3'),
+        ('report', rep_id, '--list'),
+        ('report', rep_id, '--limit', '5'),
+        ('status', '--allow-paid'),
+        ('status', '--offset', '0'),
+        ('status', 'unexpected_target'),
+        ('judge', q['id'], '--refresh-candidates'),
+        ('add', 'lantern by the pier', '--not-relevant', p_water),
+        ('add', 'lantern by the pier', '--no-populate', '--candidates', '3'),
+        ('baseline', '--resamples', '50'),
+        ('baseline', '--no-save'),
+    ]
+    for bad_args in bad_cli_cases:
+        with pytest.raises(ValueError, match='Unsupported option|does not accept a positional target'):
+            run_cmd(*bad_args)

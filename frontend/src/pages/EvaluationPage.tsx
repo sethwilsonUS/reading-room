@@ -772,7 +772,8 @@ export function EvaluationPage() {
                             <p className="excerpt">{text(cand.excerpt)}</p>
                             <p>
                               <Link className="text-link" to={safeHref(cand.read_url, '/')}>
-                                Read {title} in context <span aria-hidden="true">→</span>
+                                Read candidate {idx + 1} ({title}) in context{' '}
+                                <span aria-hidden="true">→</span>
                               </Link>
                             </p>
                             <fieldset className="eval-judgment-group">
@@ -982,13 +983,22 @@ export function EvaluationPage() {
                       return (
                         <tr key={engineName}>
                           <th scope="row">{text(info.label, engineName)}</th>
-                          <td>{typeof mrr === 'number' ? mrr.toFixed(3) : 'Not recorded'}</td>
                           <td>
-                            {typeof hit5 === 'number'
+                            {typeof mrr === 'number' && Number.isFinite(mrr)
+                              ? mrr.toFixed(3)
+                              : 'Not recorded'}
+                          </td>
+                          <td>
+                            {typeof hit5 === 'number' && Number.isFinite(hit5)
                               ? `${(hit5 * 100).toFixed(1)}%`
                               : 'Not recorded'}
                           </td>
-                          <td>{number(rep.answerable_queries)}</td>
+                          <td>
+                            {typeof rep.answerable_queries === 'number' &&
+                            Number.isFinite(rep.answerable_queries)
+                              ? rep.answerable_queries
+                              : 'Not recorded'}
+                          </td>
                         </tr>
                       );
                     })}

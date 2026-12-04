@@ -2242,6 +2242,16 @@ def _run_combined_engine(lib, query: str, top_k: int, options: dict[str, Any]) -
             raise RuntimeError(warning)
         if 'no full-library semantic engine is configured' in lower or 'exact-text search only' in lower:
             raise ValueError(warning)
+    # Guard early-return paths (such as punctuation-only queries where Library.search
+    # returns before invoking semantic_library.search) so combined evaluation never
+    # scores status='ok' without an approved, ready full-library semantic index.
+    approved_engine, _ = semantic_library._approved(lib)
+    if result.get('holdings_gap') == 'No searchable words.' or not result.get('coverage'):
+        root = semantic_library._root(lib)
+        with semantic_library.semantic_reader(root, create=False):
+            active = semantic_library._current(lib)
+            if active.get('engine') != approved_engine or not semantic_library._generation_ready(root, active):
+                raise RuntimeError('Semantic index is not ready for combined retrieval evaluation.')
     hits: list[RetrievalHit] = []
     seen: set[str] = set()
     direct = result.get('direct', [])
@@ -2534,6 +2544,9 @@ def evaluate_golden_set(
     loaded = golden_set if golden_set is not None else load_golden_set(lib)
     if not isinstance(loaded, dict) or not isinstance(loaded.get('queries'), list):
         raise ValueError('The private golden query set file is malformed.')
+    golden_version = loaded.get('version', 0)
+    if not _is_real_int(golden_version) or golden_version < 0:
+        raise ValueError('The private golden query set has an invalid version.')
     normalized_queries = [_normalize_query_record(q) for q in loaded.get('queries', [])]
     seen_qids: set[str] = set()
     for q in normalized_queries:
@@ -2558,6 +2571,9 @@ def evaluate_golden_set(
                 f'Cutoff k={max_k} exceeds engine "{spec.name}" supported limit of {spec.max_k}. '
                 f'Choose cutoffs at or below {spec.max_k}.'
             )
+    if save:
+        _latest_report_path(lib)
+        _reports_dir(lib)
 
     engine_reports: dict[str, Any] = {}
     answerable_by_engine: dict[str, dict[str, dict[str, Any]]] = {}
@@ -2824,7 +2840,7 @@ def evaluate_golden_set(
         'created_at': now(),
         'exact_generation': exact_generation,
         'observed_exact_generations': observed_generations,
-        'golden_set_version': loaded.get('version', 0),
+        'golden_set_version': int(golden_version),
         'golden_set_sha256': _canonical_hash(selected),
         'query_count': len(selected),
         'answerable_query_count': sum(1 for q in selected if q['query_type'] != 'no_support'),
@@ -2849,10 +2865,11 @@ def evaluate_golden_set(
     }
     if save:
         with _eval_writer(lib):
+            latest_path = _latest_report_path(lib)
             reports_folder = _mkdir_ordinary(_reports_dir(lib), 'Evaluation reports directory')
             report_path = _ensure_ordinary_file(reports_folder / f'{report_id}.json', 'Evaluation report')
             _atomic_json_strict(report_path, report, label='Evaluation report')
-            _atomic_json_strict(_latest_report_path(lib), report, label='Latest evaluation report')
+            _atomic_json_strict(latest_path, report, label='Latest evaluation report')
         report['report_path'] = str(report_path)
     return report
 
