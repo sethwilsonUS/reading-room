@@ -536,15 +536,19 @@ def test_sidecar_oserror_does_not_break_semantic_search_and_exact_spacing_preser
 
     # Sidecar OSError must not fail retrieval or drop the saved .npy vector.
     orig_atomic = sem.atomic_json
+    sidecar_fault_hit = False
 
     def fail_sidecar(path, data):
+        nonlocal sidecar_fault_hit
         if Path(path).suffix == '.json' and 'queries' in Path(path).parts:
+            sidecar_fault_hit = True
             raise OSError('Simulated read-only sidecar')
         return orig_atomic(path, data)
 
     monkeypatch.setattr(sem, 'atomic_json', fail_sidecar)
     hits = sem.search(lib, 'copper  birds')
     assert hits
+    assert sidecar_fault_hit is True
 
     # Restore atomic_json so sidecar records exact double-spaced query string.
     monkeypatch.setattr(sem, 'atomic_json', orig_atomic)
@@ -1197,19 +1201,29 @@ def test_fsync_dir_propagation_sidecar_engine_validation_and_derived_dotdot_filt
         ev._fsync_dir(link_dir)
     assert exc_info.value.errno in (errno_mod.ELOOP, errno_mod.ENOTDIR)
 
+    eio_called = False
+
     def fail_eio(_fd):
+        nonlocal eio_called
+        eio_called = True
         raise OSError(errno_mod.EIO, 'Simulated disk I/O error')
 
     monkeypatch.setattr(os_mod, 'fsync', fail_eio)
     with pytest.raises(OSError) as eio_info:
         ev._fsync_dir(real_dir)
+    assert eio_called is True
     assert eio_info.value.errno == errno_mod.EIO
 
+    einval_called = False
+
     def fail_einval(_fd):
+        nonlocal einval_called
+        einval_called = True
         raise OSError(errno_mod.EINVAL, 'Directory fsync unsupported')
 
     monkeypatch.setattr(os_mod, 'fsync', fail_einval)
     ev._fsync_dir(real_dir)
+    assert einval_called is True
     monkeypatch.undo()
 
     # Malformed engine fields in cached-query sidecars neither crash nor pollute cached_embedding_engines.
@@ -1266,3 +1280,123 @@ def test_fsync_dir_propagation_sidecar_engine_validation_and_derived_dotdot_filt
     assert updated['query']['relevant_section_ids'] == []
     assert updated['query']['relevant_work_ids'] == []
     assert p_water not in updated['query']['relevant_passage_ids']
+
+
+def test_ancestor_symlink_walk_unreadable_dirs_fifo_locks_and_strict_passage_json(synthetic_library, tmp_path, monkeypatch):
+    import os as os_mod
+
+    lib, passages = synthetic_library
+    p_water = passages['Water and memory']['id']
+
+    # 1. _eval_writer refuses symlinked ancestors (direct and nested) BEFORE creating any directory outside sandbox.
+    outside = tmp_path / 'outside-sandbox'
+    outside.mkdir()
+    sym_root = tmp_path / 'sym-root'
+    sym_root.symlink_to(outside)
+    for bad_state, bad_root in (
+        (sym_root / '.library', lib.root),
+        (sym_root / 'sub' / '.library', lib.root),
+        (sym_root / 'pre' / '.library', sym_root),
+    ):
+        if bad_root == sym_root:
+            (outside / 'pre').mkdir(exist_ok=True)
+        fake_lib = type('FakeLib', (), {'root': bad_root, 'state': bad_state})()
+        with pytest.raises(ValueError, match='ordinary directory'):
+            with ev._eval_writer(fake_lib):
+                pass
+    assert not (outside / '.library').exists()
+    assert not (outside / 'sub').exists()
+    assert not (outside / 'pre' / '.library').exists()
+
+    # 2a. Unreadable 0o000 evaluation/reports directories raise safe ValueError (never raw PermissionError with paths).
+    ev.add_query(lib, 'copper birds beside the river', relevant_passage_ids=[p_water], status='approved', populate_candidates=False)
+    rep = ev.evaluate_golden_set(lib, engines=['exact'], resamples=0, save=True)
+    eval_dir = lib.state / 'evaluation'
+    reports_dir = eval_dir / 'reports'
+    if os_mod.geteuid() != 0:
+        try:
+            reports_dir.chmod(0o000)
+            with pytest.raises(ValueError, match='not accessible') as rep_list_err:
+                ev.list_reports(lib)
+            assert str(tmp_path) not in str(rep_list_err.value)
+            with pytest.raises(ValueError, match='not accessible') as rep_load_err:
+                ev.load_report(lib, rep['report_id'])
+            assert str(tmp_path) not in str(rep_load_err.value)
+        finally:
+            reports_dir.chmod(0o700)
+
+        try:
+            eval_dir.chmod(0o000)
+            for fn in (
+                lambda: ev.load_golden_set(lib),
+                lambda: ev.evaluation_status(lib),
+                lambda: ev.list_reports(lib),
+                lambda: ev.load_report(lib),
+                lambda: ev.load_pilot_baseline(lib),
+                lambda: ev.add_query(lib, 'blocked by 000 dir', populate_candidates=False),
+            ):
+                with pytest.raises(ValueError, match='not accessible') as err:
+                    fn()
+                assert str(tmp_path) not in str(err.value)
+        finally:
+            eval_dir.chmod(0o700)
+
+    # 2b. ENOTDIR path traversal through a regular file raises ValueError (never raw NotADirectoryError).
+    reg_file = tmp_path / 'plain-file.txt'
+    reg_file.write_text('not a directory', encoding='utf-8')
+    with pytest.raises(ValueError, match='ordinary file'):
+        ev._read_external_query_source(reg_file / 'q.json')
+
+    # 2c. FIFO writer.lock rejected cleanly with ValueError in both evaluation and semantic query cache.
+    eval_lock = eval_dir / 'writer.lock'
+    if eval_lock.exists():
+        eval_lock.unlink()
+    os_mod.mkfifo(eval_lock)
+    try:
+        with pytest.raises(ValueError, match='ordinary file'):
+            with ev._eval_writer(lib):
+                pass
+    finally:
+        eval_lock.unlink()
+
+    approve(lib, 'local')
+    sem.build_index(lib)
+    sem.search(lib, 'copper birds beside the river')
+    q_cfg_dir = next(p for p in (lib.state / 'semantic' / 'queries').iterdir() if p.is_dir())
+    sem_lock = q_cfg_dir / 'writer.lock'
+    sem_lock.unlink()
+    os_mod.mkfifo(sem_lock)
+    try:
+        with pytest.raises(ValueError, match='ordinary file'):
+            sem.search(lib, 'fifo blocked semantic query')
+    finally:
+        sem_lock.unlink()
+
+    # 3. _passage_metadata rejects non-finite NaN/Infinity JSON constants in passage metadata.
+    class _NanRow(dict):
+        pass
+
+    class _NanCursor:
+        def fetchall(self):
+            return [_NanRow(
+                id=p_water,
+                work_id='work_1',
+                section_id='sec_1',
+                text='Copper birds.',
+                heading='H1',
+                attribution='A',
+                data='{"location": "Ch 1", "x": NaN}',
+                title='River Voices',
+            )]
+
+    class _NanDb:
+        def __enter__(self):
+            return self
+        def __exit__(self, *_a):
+            return False
+        def execute(self, *_a, **_kw):
+            return _NanCursor()
+
+    monkeypatch.setattr(lib, '_db', lambda: _NanDb())
+    with pytest.raises(ValueError, match='Non-finite JSON constant'):
+        ev._passage_metadata(lib, [p_water])

@@ -276,10 +276,27 @@ def _fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
-def _check_ordinary_dir(path: Path, label: str) -> Path:
+_NON_ORDINARY_FILE_ERRNOS = frozenset(
+    err
+    for name in ('ELOOP', 'EISDIR', 'ENOTDIR', 'ENXIO')
+    if (err := getattr(errno, name, None)) is not None
+)
+
+
+def _lstat_optional(path: Path, label: str, *, kind: str = 'directory') -> os.stat_result | None:
     try:
-        st = os.lstat(path)
+        return os.lstat(path)
     except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno in _NON_ORDINARY_FILE_ERRNOS:
+            raise ValueError(f'{label} must be an ordinary {kind}.') from None
+        raise ValueError(f'{label} is not accessible.') from None
+
+
+def _check_ordinary_dir(path: Path, label: str) -> Path:
+    st = _lstat_optional(path, label, kind='directory')
+    if st is None:
         return path
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise ValueError(f'{label} must be an ordinary directory.')
@@ -287,13 +304,52 @@ def _check_ordinary_dir(path: Path, label: str) -> Path:
 
 
 def _mkdir_ordinary(path: Path, label: str) -> Path:
-    _check_ordinary_dir(path, label)
-    if not path.exists():
-        path.mkdir(parents=False, exist_ok=True)
+    st = _lstat_optional(path, label, kind='directory')
+    if st is None:
+        try:
+            path.mkdir(parents=False, exist_ok=True)
+        except OSError as exc:
+            if exc.errno in _NON_ORDINARY_FILE_ERRNOS:
+                raise ValueError(f'{label} must be an ordinary directory.') from None
+            raise ValueError(f'{label} is not accessible.') from None
+        _check_ordinary_dir(path, label)
         _fsync_dir(path.parent)
         _fsync_dir(path)
-    else:
-        _check_ordinary_dir(path, label)
+    elif stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f'{label} must be an ordinary directory.')
+    return path
+
+
+def _mkdir_ordinary_chain(path: Path, label: str, *, root_guard: Path | None = None) -> Path:
+    """Create missing ordinary directories one level at a time without traversing symlinks."""
+    if root_guard is not None:
+        root_st = _lstat_optional(root_guard, 'Library root', kind='directory')
+        if root_st is not None and (stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode)):
+            raise ValueError('Library root must be an ordinary directory.')
+    missing: list[Path] = []
+    cursor = path
+    while True:
+        st = _lstat_optional(cursor, label, kind='directory')
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise ValueError(f'{label} must be an ordinary directory.')
+            break
+        missing.append(cursor)
+        if cursor == cursor.parent:
+            raise ValueError(f'{label} is not accessible.')
+        cursor = cursor.parent
+    if root_guard is not None:
+        try:
+            rel = cursor.relative_to(root_guard)
+        except ValueError:
+            rel = None
+        if rel is not None:
+            check = root_guard
+            for part in rel.parts:
+                check = check / part
+                _check_ordinary_dir(check, label)
+    for target in reversed(missing):
+        _mkdir_ordinary(target, label)
     return path
 
 
@@ -312,9 +368,9 @@ def _read_ordinary_bytes(
             return missing
         raise
     except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.EISDIR):
+        if exc.errno in _NON_ORDINARY_FILE_ERRNOS:
             raise ValueError(f'{label} must be an ordinary file, not a symbolic link or directory.') from None
-        raise
+        raise ValueError(f'{label} is not accessible.') from None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -324,7 +380,10 @@ def _read_ordinary_bytes(
         chunks: list[bytes] = []
         total = 0
         while True:
-            chunk = os.read(fd, 65536)
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                raise ValueError(f'{label} could not be read.') from None
             if not chunk:
                 break
             total += len(chunk)
@@ -389,38 +448,32 @@ def _atomic_json_strict(path: Path, data: Any, *, label: str = 'Evaluation file'
 
 @contextlib.contextmanager
 def _eval_writer(lib):
-    state = _check_ordinary_dir(Path(lib.state), 'Private library state')
-    if not state.exists():
-        created_parents: list[Path] = []
-        cursor = state
-        while not cursor.exists() and cursor != cursor.parent:
-            created_parents.append(cursor.parent)
-            cursor = cursor.parent
-        state.mkdir(parents=True, exist_ok=True)
-        _check_ordinary_dir(state, 'Private library state')
-        for parent in reversed(created_parents):
-            _fsync_dir(parent)
-        _fsync_dir(state)
+    root_guard = Path(lib.root) if getattr(lib, 'root', None) is not None else None
+    state = _mkdir_ordinary_chain(Path(lib.state), 'Private library state', root_guard=root_guard)
     root = _mkdir_ordinary(state / 'evaluation', 'Private evaluation storage')
     lock_path = root / 'writer.lock'
-    existed = lock_path.exists() or lock_path.is_symlink()
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+    lock_st = _lstat_optional(lock_path, 'Private evaluation lock file', kind='file')
+    if lock_st is not None and (stat.S_ISLNK(lock_st.st_mode) or not stat.S_ISREG(lock_st.st_mode)):
+        raise ValueError('Private evaluation lock file must be an ordinary file, not a symbolic link.')
+    existed = lock_st is not None
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
     try:
         fd = os.open(lock_path, flags, 0o600)
     except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.EISDIR):
+        if exc.errno in _NON_ORDINARY_FILE_ERRNOS:
             raise ValueError('Private evaluation lock file must be an ordinary file, not a symbolic link.') from None
-        raise
+        raise ValueError('Private evaluation lock file is not accessible.') from None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError('Private evaluation lock file must be an ordinary file.')
-    except Exception:
+        if not existed:
+            _fsync_dir(root)
+        lock_file = os.fdopen(fd, 'r+b')
+    except BaseException:
         os.close(fd)
         raise
-    if not existed:
-        _fsync_dir(root)
-    with os.fdopen(fd, 'r+b') as lock:
+    with lock_file as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             yield root
@@ -465,9 +518,8 @@ def _eval_root(lib) -> Path:
 
 
 def _ensure_ordinary_file(path: Path, label: str) -> Path:
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
+    st = _lstat_optional(path, label, kind='file')
+    if st is None:
         return path
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise ValueError(f'{label} must be an ordinary file.')
@@ -1103,7 +1155,9 @@ def _passage_metadata(
     result: dict[str, dict[str, Any]] = {}
 
     def record_row(row) -> None:
-        data = json.loads(row['data'])
+        data = _loads_strict_json(row['data'])
+        if not isinstance(data, dict):
+            raise ValueError('Passage metadata must be a JSON object.')
         text = row['text']
         result[row['id']] = {
             'passage_id': row['id'],
@@ -2794,6 +2848,8 @@ def list_reports(lib, *, limit: int = 25) -> list[dict[str, Any]]:
             )
     except FileNotFoundError:
         return []
+    except OSError:
+        raise ValueError('Evaluation reports directory is not accessible.') from None
     for entry in entries:
         path = folder / entry.name
         try:
@@ -2836,9 +2892,9 @@ def load_report(lib, report_id: str | None = None) -> dict[str, Any] | None:
     except FileNotFoundError:
         raise EvaluationNotFoundError('That evaluation report was not found.') from None
     except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.EISDIR):
+        if exc.errno in _NON_ORDINARY_FILE_ERRNOS:
             raise EvaluationNotFoundError('That evaluation report was not found.') from None
-        raise
+        raise ValueError('Evaluation report is not accessible.') from None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -2848,7 +2904,10 @@ def load_report(lib, report_id: str | None = None) -> dict[str, Any] | None:
         chunks: list[bytes] = []
         total = 0
         while True:
-            chunk = os.read(fd, 65536)
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                raise ValueError('Evaluation report could not be read.') from None
             if not chunk:
                 break
             total += len(chunk)

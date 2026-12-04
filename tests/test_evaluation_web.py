@@ -336,12 +336,14 @@ def test_evaluation_web_corrupt_sidecars_extra_not_relevant_and_concurrent_edge_
     v_new = ev.load_golden_set(lib)['version']
     real_load = ev.load_golden_set
     load_calls = 0
+    post_commit_fault_hit = False
 
     def fail_on_post_commit_load(library):
-        nonlocal load_calls
+        nonlocal load_calls, post_commit_fault_hit
         load_calls += 1
         # Call 1 = before_ids in evaluation_judge, Call 2 = inside update_judgment, Call 3 = post-commit after_ids.
         if load_calls == 3:
+            post_commit_fault_hit = True
             raise OSError('Simulated transient post-commit read failure')
         return real_load(library)
 
@@ -362,6 +364,8 @@ def test_evaluation_web_corrupt_sidecars_extra_not_relevant_and_concurrent_edge_
     })
     assert committed.status_code == 200
     assert 'notice=approved' in committed.json()['redirect']
+    assert post_commit_fault_hit is True
+    assert load_calls >= 3
     monkeypatch.setattr(ev, 'load_golden_set', real_load)
     assert ev.get_query(lib, q_new['id'])['query']['status'] == 'approved'
 
