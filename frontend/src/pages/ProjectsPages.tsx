@@ -1842,6 +1842,7 @@ function ProjectDetailContent({
       </section>
 
       <WorkRecordSection
+        key={projectId}
         project={project}
         workRecord={workRecord}
         busy={s.busy}

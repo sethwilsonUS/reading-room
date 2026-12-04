@@ -9,7 +9,16 @@ from fastapi.responses import Response
 
 from .projects import ProjectNotFoundError
 from .ui_models import UiAction, UiError, WorkRecordActivityResponse
-from .work_record import MAX_DESCRIPTION, MAX_TOOL, WorkRecordIntegrityError
+from .work_record import (
+    ConversationNotFoundError,
+    MAX_CONVERSATION_TITLE,
+    MAX_DESCRIPTION,
+    MAX_LINK_NOTE,
+    MAX_SOURCE_PATH,
+    MAX_TOOL,
+    WorkRecordIntegrityError,
+    conversation_format_label,
+)
 from .work_records import MAX_NOTE
 
 _WORK_RECORD_POST_OPENAPI: dict[str, Any] = {
@@ -21,6 +30,13 @@ _WORK_RECORD_ACTIVITY_RESPONSES: dict[int | str, dict[str, Any]] = {
     403: {'model': UiError, 'description': 'CSRF or origin check failed'},
     404: {'model': UiError, 'description': 'Unknown project or target'},
     409: {'model': UiError, 'description': 'Tampered Project work record'},
+}
+_CONVERSATION_LIST_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'model': UiError, 'description': 'Invalid conversation archive or store state'},
+}
+_PROJECT_CONVERSATIONS_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'model': UiError, 'description': 'Invalid project identifier or archive state'},
+    404: {'model': UiError, 'description': 'Unknown project'},
 }
 
 
@@ -60,7 +76,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
     async def run_mutation(method: str, *args: Any, **kwargs: Any) -> Any:
         try:
             return await call(method, *args, **kwargs)
-        except ProjectNotFoundError as exc:
+        except (ProjectNotFoundError, ConversationNotFoundError) as exc:
             raise HTTPException(404, str(exc)) from None
         except WorkRecordIntegrityError as exc:
             raise HTTPException(409, str(exc)) from None
@@ -107,6 +123,8 @@ def register_work_record_routes(app, library, page, form, call, identifier):
                     'project_id': cleaned_id,
                     'enabled': bool(project_item.get('work_record_enabled', True)),
                     'verification': {'valid': None, 'status': 'unavailable', 'issues': []},
+                    'linked_conversations': [],
+                    'available_conversations': [],
                     'entries': [saved_entry] if saved_entry is not None else [],
                 }
                 refresh_errors.append('work record entries')
@@ -219,6 +237,81 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             status_code=409,
         )
 
+    @app.post('/projects/{project_id}/work-record/conversations/import')
+    async def import_work_record_conversation(request: Request, project_id: str):
+        data = await form(request)
+        source_path = clean(data.get('source_path', ''), MAX_SOURCE_PATH)
+        fmt = clean(data.get('format', 'auto') or 'auto', 20)
+        title = clean(data.get('title', ''), MAX_CONVERSATION_TITLE)
+        note = clean(data.get('note', ''), MAX_LINK_NOTE)
+        cleaned_project_id = identifier(project_id)
+        result = await run_mutation(
+            'import_work_record_conversation',
+            source_path,
+            fmt=fmt,
+            title=title,
+            project_ids=[cleaned_project_id],
+            note=note,
+            producer='reading_room_ui',
+        )
+        conv = result['conversation']
+        fmt_label = conversation_format_label(str(conv.get('format') or ''))
+        verb = 'Linked archived' if result.get('already_imported') else 'Imported and linked'
+        saved_entry = result['entries'][0] if result.get('entries') else None
+        return await render_after_saved(
+            request,
+            cleaned_project_id,
+            message=f"{verb} {fmt_label} “{conv['title']}” ({conv['conversation_id']}).",
+            saved_entry=saved_entry,
+        )
+
+    @app.post('/projects/{project_id}/work-record/conversations/link')
+    async def link_work_record_conversation(request: Request, project_id: str):
+        data = await form(request)
+        conversation_id = clean(data.get('conversation_id', ''), 64)
+        note = clean(data.get('note', ''), MAX_LINK_NOTE)
+        cleaned_project_id = identifier(project_id)
+        result = await run_mutation(
+            'link_work_record_conversation',
+            conversation_id,
+            [cleaned_project_id],
+            note=note,
+            producer='reading_room_ui',
+        )
+        conv = result['conversation']
+        saved_entry = result['entries'][0] if result.get('entries') else None
+        return await render_after_saved(
+            request,
+            cleaned_project_id,
+            message=f"Linked conversation “{conv['title']}” ({conv['conversation_id']}) to this project.",
+            saved_entry=saved_entry,
+        )
+
+    @app.post('/projects/{project_id}/work-record/conversations/unlink')
+    async def unlink_work_record_conversation(request: Request, project_id: str):
+        data = await form(request)
+        conversation_id = clean(data.get('conversation_id', ''), 64)
+        reason = clean(data.get('reason', ''), MAX_LINK_NOTE)
+        cleaned_project_id = identifier(project_id)
+        result = await run_mutation(
+            'unlink_work_record_conversation',
+            conversation_id,
+            [cleaned_project_id],
+            reason=reason,
+            producer='reading_room_ui',
+        )
+        conv = result['conversation']
+        saved_entry = result['entries'][0] if result.get('entries') else None
+        return await render_after_saved(
+            request,
+            cleaned_project_id,
+            message=(
+                f"Unlinked conversation “{conv['title']}” ({conv['conversation_id']}) from this project. "
+                'The archived transcript copy remains intact.'
+            ),
+            saved_entry=saved_entry,
+        )
+
     @app.get('/projects/{project_id}/work-record/export')
     async def export_work_record(project_id: str, format: str = Query('html', max_length=20)):
         return await build_export_response(project_id, format)
@@ -228,10 +321,24 @@ def register_work_record_routes(app, library, page, form, call, identifier):
         data = await form(request)
         return await build_export_response(project_id, data.get('format', 'html'))
 
+    @app.get('/api/work-record/conversations', responses=deepcopy(_CONVERSATION_LIST_RESPONSES))
+    async def api_work_record_conversations() -> Any:
+        return await call('list_work_record_conversations')
+
     @app.get('/api/projects/{project_id}/work-record')
     async def api_project_work_record(project_id: str) -> Any:
         try:
             return await call('project_work_record', identifier(project_id))
+        except ProjectNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+
+    @app.get(
+        '/api/projects/{project_id}/work-record/conversations',
+        responses=deepcopy(_PROJECT_CONVERSATIONS_RESPONSES),
+    )
+    async def api_project_work_record_conversations(project_id: str) -> Any:
+        try:
+            return await call('list_work_record_conversations', project_id=identifier(project_id))
         except ProjectNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
 

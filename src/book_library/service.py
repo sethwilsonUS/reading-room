@@ -1982,6 +1982,79 @@ class Library:
         from .work_records import export_project_work_record
         return export_project_work_record(self, project_id, fmt=fmt)
 
+    def import_work_record_conversation(
+        self,
+        source_path,
+        *,
+        fmt='auto',
+        title='',
+        project_ids=None,
+        note='',
+        actor=None,
+        producer='reading_room',
+        imported_at=None,
+        timestamp=None,
+    ):
+        from .work_records import import_work_record_conversation
+        return import_work_record_conversation(
+            self,
+            source_path,
+            fmt=fmt,
+            title=title,
+            project_ids=project_ids,
+            note=note,
+            actor=actor,
+            producer=producer,
+            imported_at=imported_at,
+            timestamp=timestamp,
+        )
+
+    def link_work_record_conversation(
+        self,
+        conversation_id,
+        project_ids,
+        *,
+        note='',
+        actor=None,
+        producer='reading_room',
+        timestamp=None,
+    ):
+        from .work_records import link_work_record_conversation
+        return link_work_record_conversation(
+            self,
+            conversation_id,
+            project_ids,
+            note=note,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+
+    def unlink_work_record_conversation(
+        self,
+        conversation_id,
+        project_ids,
+        *,
+        reason='',
+        actor=None,
+        producer='reading_room',
+        timestamp=None,
+    ):
+        from .work_records import unlink_work_record_conversation
+        return unlink_work_record_conversation(
+            self,
+            conversation_id,
+            project_ids,
+            reason=reason,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+
+    def list_work_record_conversations(self, *, project_id=None):
+        from .work_records import list_work_record_conversations
+        return list_work_record_conversations(self, project_id=project_id)
+
     def usage(self, limit=50, *, project_id=None):
         from .projects import enrich_usage_event, load_store
         events = list(reversed(jsonl(self.state / 'usage.jsonl')))

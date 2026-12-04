@@ -6,14 +6,44 @@ Operates on any directory supplied by a caller with zero dependency on
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
+import stat
 import tempfile
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator, Sequence, TypeVar
 
-from .chain import build_entry, build_head, build_pending, canonical_json, parse_pending, verify_chain
+from .chain import (
+    build_entry,
+    build_head,
+    build_pending,
+    canonical_json,
+    parse_pending,
+    parse_strict_json,
+    verify_chain,
+)
+from .conversations import (
+    ArchivedConversation,
+    CONVERSATIONS_DIRNAME,
+    CONVERSATION_META_FILENAME,
+    CONVERSATION_RAW_FILENAME,
+    ConversationNotFoundError,
+    LinkedConversationExport,
+    conversation_format_label,
+    conversation_id_from_sha256,
+    default_conversation_title,
+    derive_conversation_links,
+    detect_and_parse_transcript,
+    read_transcript_source_file,
+    utc_imported_timestamp,
+    validate_conversation_id,
+    validate_conversation_title,
+    validate_link_note,
+)
 from .export import render_html, render_markdown, safe_export_filename, summarize_entries
 from .models import (
     Actor,
@@ -21,56 +51,181 @@ from .models import (
     MAX_DESCRIPTION,
     MAX_SUMMARY,
     MAX_TOOL,
+    SCHEMA_VERSION,
+    VerificationIssue,
     VerificationResult,
     WorkRecordEntry,
     WorkRecordIntegrityError,
+    is_strict_int,
     utc_now,
+    validate_hex64,
     validate_identifier,
     validate_iso_date,
     validate_line,
     validate_multiline,
+    validate_producer,
+    validate_timestamp,
 )
 
 LOG_FILENAME = 'entries.jsonl'
 HEAD_FILENAME = 'head.json'
 PENDING_FILENAME = 'pending.json'
 LOCK_FILENAME = '.lock'
+_STAGING_PREFIX = '.importing-'
+_T = TypeVar('_T')
+
+
+def _lstat_optional(path: Path) -> os.stat_result | None:
+    """Return ``os.lstat(path)``, or ``None`` strictly on ``FileNotFoundError``."""
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
 
 
 def _assert_ordinary_dir(path: Path, label: str) -> None:
-    if path.is_symlink() or (path.exists() and not path.is_dir()):
-        raise ValueError(f'{label} must be an ordinary directory.')
+    cursor = path
+    while True:
+        try:
+            st = os.lstat(cursor)
+        except FileNotFoundError:
+            parent = cursor.parent
+            if parent == cursor:
+                return
+            cursor = parent
+            continue
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ValueError(f'{label} must be an ordinary directory.') from None
+            raise
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f'{label} must be an ordinary directory.')
+        return
 
 
 def _assert_ordinary_file(path: Path, label: str) -> None:
-    if path.is_symlink() or (path.exists() and not path.is_file()):
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f'{label} must be an ordinary file.') from None
+        raise
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise ValueError(f'{label} must be an ordinary file.')
+
+
+def _open_ordinary_file(path: Path, flags: int, label: str, *, mode: int = 0o600) -> int:
+    """Open an ordinary regular file without following symlinks or blocking on FIFOs."""
+    _assert_ordinary_file(path, label)
+    open_flags = flags | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(path, open_flags, mode)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
+            raise ValueError(f'{label} must be an ordinary file.') from None
+        raise
+    try:
+        opened_stat = os.fstat(fd)
+        if not stat.S_ISREG(opened_stat.st_mode):
+            raise ValueError(f'{label} must be an ordinary file.')
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_ordinary_bytes(path: Path, label: str) -> bytes:
+    """Read an ordinary regular file without following symlinks (O_NOFOLLOW + fstat)."""
+    fd = _open_ordinary_file(path, os.O_RDONLY, label)
+    with os.fdopen(fd, 'rb') as stream:
+        return stream.read()
+
+
+def _read_optional_ordinary_bytes(path: Path, label: str) -> tuple[bool, bytes | None]:
+    """Read an optional ordinary regular file; return ``(False, None)`` only if missing."""
+    try:
+        return True, _read_ordinary_bytes(path, label)
+    except FileNotFoundError:
+        return False, None
 
 
 def _fsync_dir(path: Path) -> None:
     """Flush directory entry changes (mkdir, rename, unlink) to stable storage."""
-    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
-    dir_fd = os.open(path, flags)
+    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        dir_fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError('Directory path must be an ordinary directory.') from None
+        raise
     try:
         os.fsync(dir_fd)
     finally:
         os.close(dir_fd)
 
 
+def _cleanup_stale_staging_dirs(conv_root: Path) -> None:
+    """Remove abandoned hidden staging directories left by an interrupted conversation import."""
+    removed = False
+    with os.scandir(conv_root) as entries:
+        for entry in entries:
+            if not entry.name.startswith(_STAGING_PREFIX):
+                continue
+            if entry.is_symlink():
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path)
+                removed = True
+    if removed:
+        _fsync_dir(conv_root)
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    _assert_ordinary_dir(path.parent, 'Work-record directory')
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
+    temp_removed = False
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            fd = -1
             json.dump(payload, stream, ensure_ascii=False, indent=2, sort_keys=True)
             stream.write('\n')
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp_name, path)
+        temp_removed = True
         _fsync_dir(path.parent)
     finally:
-        if os.path.exists(temp_name):
-            os.unlink(temp_name)
+        if fd >= 0:
+            os.close(fd)
+        if not temp_removed:
+            try:
+                os.unlink(temp_name)
+            except FileNotFoundError:
+                pass
+
+
+def _sanitize_single_line(value: str, maximum: int) -> str:
+    safe = value.encode('utf-8', errors='replace').decode('utf-8')
+    cleaned = ''.join(ch if ord(ch) >= 32 and ord(ch) != 127 else ' ' for ch in safe)
+    return ' '.join(cleaned.split())[:maximum]
+
+
+def _normalize_record_ids(record_ids: Sequence[str]) -> list[str]:
+    if isinstance(record_ids, (str, bytes)):
+        raise ValueError('Provide a list of one or more project/record identifiers.')
+    unique: list[str] = []
+    seen: set[str] = set()
+    for raw in record_ids:
+        cleaned = validate_identifier(raw, 'record')
+        if cleaned not in seen:
+            seen.add(cleaned)
+            unique.append(cleaned)
+    if not unique:
+        raise ValueError('Provide at least one project/record identifier.')
+    return unique
 
 
 class WorkRecordStore:
@@ -83,29 +238,58 @@ class WorkRecordStore:
         cleaned = validate_identifier(record_id, 'record')
         _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
         record_dir = self.base_dir / cleaned
+        _assert_ordinary_dir(record_dir, 'Work-record directory')
         if self.base_dir.exists():
             resolved_base = self.base_dir.resolve()
             resolved_child = (resolved_base / cleaned).resolve()
             if resolved_child.parent != resolved_base:
                 raise ValueError('Invalid record identifier path.')
-        _assert_ordinary_dir(record_dir, 'Work-record directory')
         return record_dir
 
-    @contextlib.contextmanager
-    def _write_lock(self, record_dir: Path) -> Iterator[None]:
+    def _conversations_root(self) -> Path:
         _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
+        conv_root = self.base_dir / CONVERSATIONS_DIRNAME
+        _assert_ordinary_dir(conv_root, 'Conversation archive directory')
+        if self.base_dir.exists():
+            resolved_base = self.base_dir.resolve()
+            resolved_root = (resolved_base / CONVERSATIONS_DIRNAME).resolve()
+            if resolved_root.parent != resolved_base:
+                raise ValueError('Invalid conversation archive directory path.')
+        return conv_root
+
+    def _conversation_dir(self, conversation_id: str) -> Path:
+        cleaned = validate_conversation_id(conversation_id)
+        conv_root = self._conversations_root()
+        conv_dir = conv_root / cleaned
+        _assert_ordinary_dir(conv_dir, 'Archived conversation directory')
+        if conv_root.exists():
+            resolved_root = conv_root.resolve()
+            resolved_child = (resolved_root / cleaned).resolve()
+            if resolved_child.parent != resolved_root:
+                raise ValueError('Invalid conversation archive path.')
+        return conv_dir
+
+    @contextlib.contextmanager
+    def _write_lock(self, target_dir: Path, label: str = 'Work-record directory') -> Iterator[None]:
+        _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
+        _assert_ordinary_dir(target_dir, label)
         created_parents: list[Path] = []
-        cursor = record_dir
-        while not cursor.exists() and cursor != cursor.parent:
+        cursor = target_dir
+        while _lstat_optional(cursor) is None and cursor != cursor.parent:
             created_parents.append(cursor.parent)
             cursor = cursor.parent
-        record_dir.mkdir(parents=True, exist_ok=True)
-        _assert_ordinary_dir(record_dir, 'Work-record directory')
+        target_dir.mkdir(parents=True, exist_ok=True)
+        _assert_ordinary_dir(target_dir, label)
         for parent in reversed(created_parents):
             _fsync_dir(parent)
-        lock_path = record_dir / LOCK_FILENAME
-        _assert_ordinary_file(lock_path, 'Work-record lock file')
-        with lock_path.open('a+b') as lock_file:
+        lock_path = target_dir / LOCK_FILENAME
+        lock_fd = _open_ordinary_file(
+            lock_path,
+            os.O_CREAT | os.O_RDWR,
+            'Work-record lock file',
+            mode=0o600,
+        )
+        with os.fdopen(lock_fd, 'r+b') as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
                 yield
@@ -113,35 +297,313 @@ class WorkRecordStore:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     @contextlib.contextmanager
-    def _read_lock(self, record_dir: Path) -> Iterator[None]:
-        lock_path = record_dir / LOCK_FILENAME
-        if lock_path.is_symlink():
-            raise ValueError('Work-record lock file must be an ordinary file.')
-        if not lock_path.exists():
+    def _read_lock(self, target_dir: Path) -> Iterator[None]:
+        lock_path = target_dir / LOCK_FILENAME
+        try:
+            lock_fd = _open_ordinary_file(lock_path, os.O_RDONLY, 'Work-record lock file')
+        except FileNotFoundError:
             yield
             return
-        if not lock_path.is_file():
-            raise ValueError('Work-record lock file must be an ordinary file.')
-        with lock_path.open('rb') as lock_file:
+        with os.fdopen(lock_fd, 'rb') as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH)
             try:
                 yield
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
-    def _read_and_verify_unlocked(self, record_id: str, record_dir: Path) -> tuple[VerificationResult, list[WorkRecordEntry]]:
+    def _read_conversations_synchronized(self, reader: Callable[[Path], _T]) -> _T:
+        """Read ``_conversations/`` safely against concurrent first-import lock creation."""
+        conv_root = self._conversations_root()
+        lock_path = conv_root / LOCK_FILENAME
+        for _ in range(5):
+            lock_st = _lstat_optional(lock_path)
+            if lock_st is not None:
+                if stat.S_ISLNK(lock_st.st_mode):
+                    raise ValueError('Work-record lock file must be an ordinary file.')
+                with self._read_lock(conv_root):
+                    return reader(conv_root)
+            try:
+                snapshot = reader(conv_root)
+            except FileNotFoundError:
+                continue
+            if _lstat_optional(lock_path) is not None:
+                # A writer initialized the archive lock during our unlocked snapshot; retry under LOCK_SH.
+                continue
+            return snapshot
+        with self._read_lock(conv_root):
+            return reader(conv_root)
+
+    def _read_chain_only_synchronized(self, record_id: str, record_dir: Path) -> tuple[VerificationResult, list[WorkRecordEntry]]:
+        """Read a record's hash chain safely against concurrent first-append lock creation."""
+        lock_path = record_dir / LOCK_FILENAME
+        for _ in range(5):
+            lock_st = _lstat_optional(lock_path)
+            if lock_st is not None:
+                if stat.S_ISLNK(lock_st.st_mode):
+                    raise ValueError('Work-record lock file must be an ordinary file.')
+                with self._read_lock(record_dir):
+                    return self._read_chain_only_unlocked(record_id, record_dir)
+            try:
+                snapshot = self._read_chain_only_unlocked(record_id, record_dir)
+            except FileNotFoundError:
+                continue
+            if _lstat_optional(lock_path) is not None:
+                continue
+            return snapshot
+        with self._read_lock(record_dir):
+            return self._read_chain_only_unlocked(record_id, record_dir)
+
+    def _inspect_conversation_archive(
+        self,
+        conversation_id: str,
+        *,
+        expected_sha256: str | None = None,
+        expected_byte_size: int | None = None,
+        expected_format: str | None = None,
+        expected_source_path: str | None = None,
+        expected_imported_at: str | None = None,
+    ) -> tuple[ArchivedConversation | None, bytes | None, str | None, str]:
+        """Verify an archived conversation directory on disk without mutating anything.
+
+        Returns ``(meta, raw_bytes, issue_code, issue_message)``.
+        """
+        try:
+            cleaned_id = validate_conversation_id(conversation_id)
+            conv_dir = self._conversation_dir(cleaned_id)
+            conv_dir_st = _lstat_optional(conv_dir)
+        except (OSError, ValueError) as exc:
+            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+            return None, None, 'conversation_archive_corrupt', detail
+
+        if conv_dir_st is None:
+            return (
+                None,
+                None,
+                'missing_conversation_archive',
+                f'Archived transcript for conversation {cleaned_id!r} is missing.',
+            )
+
+        raw_path = conv_dir / CONVERSATION_RAW_FILENAME
+        meta_path = conv_dir / CONVERSATION_META_FILENAME
+        try:
+            _assert_ordinary_file(raw_path, 'Archived transcript file')
+            _assert_ordinary_file(meta_path, 'Archived conversation metadata')
+        except (OSError, ValueError) as exc:
+            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+            return None, None, 'conversation_archive_corrupt', detail
+
+        try:
+            raw_bytes = _read_ordinary_bytes(raw_path, 'Archived transcript file')
+        except FileNotFoundError:
+            return (
+                None,
+                None,
+                'missing_conversation_archive',
+                f'Archived transcript file for conversation {cleaned_id!r} is missing.',
+            )
+        except (OSError, ValueError) as exc:
+            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+            return (
+                None,
+                None,
+                'conversation_archive_corrupt',
+                f'Could not read archived transcript for {cleaned_id!r} ({detail}).',
+            )
+
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        actual_size = len(raw_bytes)
+
+        meta: ArchivedConversation | None = None
+        try:
+            meta_raw = _read_ordinary_bytes(meta_path, 'Archived conversation metadata')
+            meta_obj = parse_strict_json(meta_raw.decode('utf-8'))
+            meta = ArchivedConversation.from_dict(meta_obj)
+        except FileNotFoundError:
+            return (
+                None,
+                raw_bytes,
+                'conversation_archive_corrupt',
+                f'Archived metadata file for conversation {cleaned_id!r} is missing.',
+            )
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+            return (
+                None,
+                raw_bytes,
+                'conversation_archive_corrupt',
+                f'Archived metadata for conversation {cleaned_id!r} is invalid: {detail}',
+            )
+
+        if meta.conversation_id != cleaned_id:
+            return (
+                meta,
+                raw_bytes,
+                'conversation_archive_corrupt',
+                f'Archived metadata conversation_id does not match directory {cleaned_id!r}.',
+            )
+        if actual_sha != meta.content_sha256:
+            return (
+                meta,
+                raw_bytes,
+                'conversation_hash_mismatch',
+                f'Archived transcript for conversation {cleaned_id!r} does not match its recorded SHA-256 digest.',
+            )
+        if actual_size != meta.byte_size:
+            return (
+                meta,
+                raw_bytes,
+                'conversation_size_mismatch',
+                f'Archived transcript byte size for conversation {cleaned_id!r} does not match its recorded metadata.',
+            )
+        if expected_sha256 is not None and actual_sha != expected_sha256:
+            return (
+                meta,
+                raw_bytes,
+                'conversation_hash_mismatch',
+                f'Archived transcript for conversation {cleaned_id!r} does not match its chained work-record SHA-256 digest.',
+            )
+        if expected_byte_size is not None and actual_size != expected_byte_size:
+            return (
+                meta,
+                raw_bytes,
+                'conversation_size_mismatch',
+                f'Archived transcript byte size for conversation {cleaned_id!r} does not match its chained work-record entry.',
+            )
+        if expected_format and meta.format != expected_format:
+            return (
+                meta,
+                raw_bytes,
+                'conversation_meta_mismatch',
+                f'Archived metadata format for conversation {cleaned_id!r} does not match its chained work-record entry.',
+            )
+        if expected_source_path and meta.source_path != expected_source_path:
+            return (
+                meta,
+                raw_bytes,
+                'conversation_meta_mismatch',
+                f'Archived metadata source_path for conversation {cleaned_id!r} does not match its chained work-record entry.',
+            )
+        if expected_imported_at and meta.imported_at != expected_imported_at:
+            return (
+                meta,
+                raw_bytes,
+                'conversation_meta_mismatch',
+                f'Archived metadata imported_at for conversation {cleaned_id!r} does not match its chained work-record entry.',
+            )
+        return meta, raw_bytes, None, ''
+
+    def _verify_referenced_conversations(self, entries: list[WorkRecordEntry]) -> list[VerificationIssue]:
+        malformed_issues: list[VerificationIssue] = []
+        to_check: list[tuple[int, str, str, int | None, str, str, str]] = []
+        checked: set[tuple[str, str, int | None, str, str, str]] = set()
+        for entry in entries:
+            if entry.entry_type != 'conversation_linked':
+                continue
+            raw_cid = entry.details.get('conversation_id')
+            raw_sha = entry.details.get('content_sha256')
+            try:
+                cid = validate_conversation_id(raw_cid)
+            except ValueError:
+                malformed_issues.append(
+                    VerificationIssue(
+                        code='invalid_conversation_link',
+                        message=f'Conversation link entry #{entry.seq} is missing a valid conversation_id.',
+                        seq=entry.seq,
+                    )
+                )
+                continue
+            try:
+                expected_sha = validate_hex64(raw_sha, 'Conversation SHA-256 digest')
+            except ValueError:
+                malformed_issues.append(
+                    VerificationIssue(
+                        code='invalid_conversation_link',
+                        message=f'Conversation link entry #{entry.seq} is missing a valid 64-character SHA-256 content_sha256.',
+                        seq=entry.seq,
+                    )
+                )
+                continue
+            if conversation_id_from_sha256(expected_sha) != cid:
+                malformed_issues.append(
+                    VerificationIssue(
+                        code='invalid_conversation_link',
+                        message=(
+                            f'Conversation link entry #{entry.seq} conversation_id {cid!r} '
+                            'does not match its content_sha256 digest.'
+                        ),
+                        seq=entry.seq,
+                    )
+                )
+                continue
+            if 'byte_size' in entry.details:
+                raw_size = entry.details['byte_size']
+                if not is_strict_int(raw_size) or raw_size < 1:
+                    malformed_issues.append(
+                        VerificationIssue(
+                            code='invalid_conversation_link',
+                            message=f'Conversation link entry #{entry.seq} has an invalid byte_size.',
+                            seq=entry.seq,
+                        )
+                    )
+                    continue
+                expected_size: int | None = raw_size
+            else:
+                expected_size = None
+            invalid_meta_field = False
+            meta_vals: dict[str, str] = {}
+            for field_name in ('format', 'source_path', 'imported_at'):
+                if field_name in entry.details:
+                    raw_val = entry.details[field_name]
+                    if not isinstance(raw_val, str) or not raw_val.strip():
+                        malformed_issues.append(
+                            VerificationIssue(
+                                code='invalid_conversation_link',
+                                message=f'Conversation link entry #{entry.seq} has an invalid or empty {field_name} value.',
+                                seq=entry.seq,
+                            )
+                        )
+                        invalid_meta_field = True
+                        break
+                    meta_vals[field_name] = raw_val
+                else:
+                    meta_vals[field_name] = ''
+            if invalid_meta_field:
+                continue
+            expected_fmt = meta_vals['format']
+            expected_src = meta_vals['source_path']
+            expected_imp = meta_vals['imported_at']
+            key = (cid, expected_sha, expected_size, expected_fmt, expected_src, expected_imp)
+            if key in checked:
+                continue
+            checked.add(key)
+            to_check.append((entry.seq, *key))
+        if not to_check:
+            return malformed_issues
+
+        def _check_all(_conv_root: Path) -> list[VerificationIssue]:
+            issues: list[VerificationIssue] = []
+            for seq, cid, expected_sha, expected_size, expected_fmt, expected_src, expected_imp in to_check:
+                _, _, code, message = self._inspect_conversation_archive(
+                    cid,
+                    expected_sha256=expected_sha,
+                    expected_byte_size=expected_size,
+                    expected_format=expected_fmt or None,
+                    expected_source_path=expected_src or None,
+                    expected_imported_at=expected_imp or None,
+                )
+                if code is not None:
+                    issues.append(VerificationIssue(code=code, message=message, seq=seq))
+            return issues
+
+        return malformed_issues + self._read_conversations_synchronized(_check_all)
+
+    def _read_chain_only_unlocked(self, record_id: str, record_dir: Path) -> tuple[VerificationResult, list[WorkRecordEntry]]:
         log_path = record_dir / LOG_FILENAME
         head_path = record_dir / HEAD_FILENAME
         pending_path = record_dir / PENDING_FILENAME
-        _assert_ordinary_file(log_path, 'Work-record log file')
-        _assert_ordinary_file(head_path, 'Work-record head checkpoint')
-        _assert_ordinary_file(pending_path, 'Work-record pending append record')
-        has_log = log_path.exists()
-        has_head = head_path.exists()
-        has_pending = pending_path.exists()
-        raw_log = log_path.read_bytes() if has_log else None
-        raw_head = head_path.read_bytes() if has_head else None
-        raw_pending = pending_path.read_bytes() if has_pending else None
+        has_log, raw_log = _read_optional_ordinary_bytes(log_path, 'Work-record log file')
+        has_head, raw_head = _read_optional_ordinary_bytes(head_path, 'Work-record head checkpoint')
+        has_pending, raw_pending = _read_optional_ordinary_bytes(pending_path, 'Work-record pending append record')
         return verify_chain(
             record_id,
             raw_log_bytes=raw_log,
@@ -152,20 +614,37 @@ class WorkRecordStore:
             has_pending_file=has_pending,
         )
 
+    def _read_and_verify_unlocked(self, record_id: str, record_dir: Path) -> tuple[VerificationResult, list[WorkRecordEntry]]:
+        result, parsed = self._read_chain_only_unlocked(record_id, record_dir)
+        conv_issues = self._verify_referenced_conversations(parsed)
+        if conv_issues:
+            all_issues = result.issues + tuple(conv_issues)
+            result = VerificationResult(
+                record_id=result.record_id,
+                valid=False,
+                status='tampered',
+                entry_count=result.entry_count,
+                head_seq=result.head_seq,
+                head_hash=result.head_hash,
+                issues=all_issues,
+            )
+        return result, parsed
+
     def _read_and_verify_synchronized(self, record_id: str, record_dir: Path) -> tuple[VerificationResult, list[WorkRecordEntry]]:
         """Read and verify a record safely against concurrent first-append lock creation."""
         lock_path = record_dir / LOCK_FILENAME
         for _ in range(5):
-            if lock_path.is_symlink():
-                raise ValueError('Work-record lock file must be an ordinary file.')
-            if lock_path.exists():
+            lock_st = _lstat_optional(lock_path)
+            if lock_st is not None:
+                if stat.S_ISLNK(lock_st.st_mode):
+                    raise ValueError('Work-record lock file must be an ordinary file.')
                 with self._read_lock(record_dir):
                     return self._read_and_verify_unlocked(record_id, record_dir)
             try:
                 snapshot = self._read_and_verify_unlocked(record_id, record_dir)
             except FileNotFoundError:
                 continue
-            if lock_path.exists():
+            if _lstat_optional(lock_path) is not None:
                 # A writer initialized the lock during our unlocked snapshot; discard and retry under LOCK_SH.
                 continue
             return snapshot
@@ -186,29 +665,31 @@ class WorkRecordStore:
                 verification=verification,
             )
         pending_path = record_dir / PENDING_FILENAME
-        if pending_path.exists():
+        has_pending, raw_pending = _read_optional_ordinary_bytes(pending_path, 'Work-record pending append record')
+        if has_pending and raw_pending is not None:
             log_path = record_dir / LOG_FILENAME
             head_path = record_dir / HEAD_FILENAME
             _assert_ordinary_file(log_path, 'Work-record log file')
             _assert_ordinary_file(head_path, 'Work-record head checkpoint')
-            pending_obj, _ = parse_pending(record_id, pending_path.read_bytes())
+            pending_obj, _ = parse_pending(record_id, raw_pending)
             pending_line_bytes = (canonical_json(pending_obj['entry']) + '\n').encode('utf-8')
             if verification.entry_count > 0:
                 needs_head = True
-                if head_path.exists():
+                has_head, raw_head = _read_optional_ordinary_bytes(head_path, 'Work-record head checkpoint')
+                if has_head and raw_head is not None:
                     try:
-                        current_head = json.loads(head_path.read_text(encoding='utf-8'))
+                        current_head = parse_strict_json(raw_head.decode('utf-8'))
                         needs_head = not (
                             isinstance(current_head, dict)
                             and current_head.get('entry_count') == verification.entry_count
                             and current_head.get('head_hash') == verification.head_hash
                         )
-                    except (OSError, ValueError):
+                    except (OSError, UnicodeDecodeError, ValueError):
                         needs_head = True
                 # When recovery commits a staged entry into head.json, complete any short write
                 # and always fsync entries.jsonl before writing head.json or removing pending.json.
-                if needs_head and log_path.exists():
-                    raw_log = log_path.read_bytes()
+                has_log, raw_log = _read_optional_ordinary_bytes(log_path, 'Work-record log file')
+                if needs_head and has_log and raw_log is not None:
                     remainder = b''
                     if not raw_log.endswith(pending_line_bytes):
                         last_nl = raw_log.rfind(b'\n')
@@ -219,7 +700,13 @@ class WorkRecordStore:
                             and pending_line_bytes.startswith(partial_bytes)
                         ):
                             remainder = pending_line_bytes[len(partial_bytes) :]
-                    with log_path.open('ab') as log_stream:
+                    log_fd = _open_ordinary_file(
+                        log_path,
+                        os.O_CREAT | os.O_WRONLY | os.O_APPEND,
+                        'Work-record log file',
+                        mode=0o600,
+                    )
+                    with os.fdopen(log_fd, 'ab') as log_stream:
                         if remainder:
                             log_stream.write(remainder)
                             log_stream.flush()
@@ -233,8 +720,26 @@ class WorkRecordStore:
                         updated_at=parsed[-1].timestamp,
                     )
                     _atomic_write_json(head_path, head_payload)
-            elif log_path.exists() and log_path.stat().st_size == 0 and not head_path.exists():
+                else:
+                    # Ensure both entries.jsonl and head.json plus directory entry are durable
+                    # before removing pending.json.
+                    for durable_path, durable_label in (
+                        (log_path, 'Work-record log file'),
+                        (head_path, 'Work-record head checkpoint'),
+                    ):
+                        durable_fd = _open_ordinary_file(durable_path, os.O_RDWR, durable_label)
+                        try:
+                            os.fsync(durable_fd)
+                        finally:
+                            os.close(durable_fd)
+                    _fsync_dir(record_dir)
+            elif (
+                (log_st := _lstat_optional(log_path)) is not None
+                and log_st.st_size == 0
+                and _lstat_optional(head_path) is None
+            ):
                 log_path.unlink()
+                _fsync_dir(record_dir)
             pending_path.unlink()
             _fsync_dir(record_dir)
             verification, parsed = self._read_and_verify_unlocked(record_id, record_dir)
@@ -263,25 +768,105 @@ class WorkRecordStore:
             verification, _ = self._recover_pending_unlocked(cleaned, record_dir)
             return verification
 
+    def _append_entry_unlocked(
+        self,
+        record_id: str,
+        record_dir: Path,
+        verification: VerificationResult,
+        existing_entries: Sequence[WorkRecordEntry],
+        *,
+        actor: Actor | dict[str, Any],
+        entry_type: str,
+        summary: str,
+        category: str | None = None,
+        details: dict[str, Any] | None = None,
+        producer: str = 'work_record',
+        attestation: str = 'system_recorded',
+        timestamp: str | None = None,
+        entry_id: str | None = None,
+    ) -> WorkRecordEntry:
+        next_seq = verification.entry_count + 1
+        entry = build_entry(
+            record_id=record_id,
+            seq=next_seq,
+            prev_hash=verification.head_hash,
+            actor=actor,
+            entry_type=entry_type,
+            summary=summary,
+            category=category,
+            details=details,
+            producer=producer,
+            attestation=attestation,
+            timestamp=timestamp,
+            entry_id=entry_id,
+        )
+        if any(existing.entry_id == entry.entry_id for existing in existing_entries):
+            raise ValueError(
+                f'Work-record entry identifier {entry.entry_id!r} already exists in record {record_id!r}.'
+            )
+        log_path = record_dir / LOG_FILENAME
+        head_path = record_dir / HEAD_FILENAME
+        pending_path = record_dir / PENDING_FILENAME
+        _assert_ordinary_file(log_path, 'Work-record log file')
+        _assert_ordinary_file(head_path, 'Work-record head checkpoint')
+        _assert_ordinary_file(pending_path, 'Work-record pending append record')
+
+        serialized_line = (canonical_json(entry.to_dict()) + '\n').encode('utf-8')
+        pending_payload = build_pending(
+            record_id=record_id,
+            expected_entry_count=verification.entry_count,
+            expected_head_seq=verification.head_seq,
+            expected_head_hash=verification.head_hash,
+            entry=entry,
+        )
+        head_payload = build_head(
+            record_id=record_id,
+            entry_count=next_seq,
+            head_seq=next_seq,
+            head_hash=entry.content_hash,
+            updated_at=entry.timestamp,
+        )
+
+        _atomic_write_json(pending_path, pending_payload)
+        log_fd = _open_ordinary_file(
+            log_path,
+            os.O_CREAT | os.O_WRONLY | os.O_APPEND,
+            'Work-record log file',
+            mode=0o600,
+        )
+        with os.fdopen(log_fd, 'ab') as log_stream:
+            if os.fstat(log_stream.fileno()).st_size == 0:
+                _fsync_dir(record_dir)
+            log_stream.write(serialized_line)
+            log_stream.flush()
+            os.fsync(log_stream.fileno())
+        _atomic_write_json(head_path, head_payload)
+        pending_path.unlink()
+        _fsync_dir(record_dir)
+        return entry
+
     def list_record_ids(self) -> list[str]:
         """List record identifiers currently stored on disk (read-only)."""
         _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
         if not self.base_dir.exists():
             return []
         ids: list[str] = []
-        for child in sorted(self.base_dir.iterdir(), key=lambda p: p.name):
-            if child.name.startswith('.') or child.is_symlink() or not child.is_dir():
+        with os.scandir(self.base_dir) as entries:
+            dir_entries = sorted(entries, key=lambda item: item.name)
+        for entry in dir_entries:
+            if entry.name.startswith(('.', '_')) or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
                 continue
+            child = Path(entry.path)
             if (
                 (child / LOG_FILENAME).exists()
                 or (child / HEAD_FILENAME).exists()
                 or (child / PENDING_FILENAME).exists()
             ):
-                ids.append(child.name)
+                ids.append(entry.name)
         return ids
 
     def verify(self, record_id: str) -> VerificationResult:
-        """Verify a record's hash chain and checkpoint without modifying files on disk."""
+        """Verify a record's hash chain, checkpoint, and archived conversation copies."""
         cleaned = validate_identifier(record_id, 'record')
         record_dir = self._record_dir(cleaned)
         if not record_dir.exists():
@@ -296,8 +881,52 @@ class WorkRecordStore:
         result, _ = self._read_and_verify_synchronized(cleaned, record_dir)
         return result
 
+    def _enrich_linked_conversations(
+        self,
+        linked: list[dict[str, Any]],
+        *,
+        link_issues_by_seq: dict[int, str] | None = None,
+    ) -> list[dict[str, Any]]:
+        if not linked:
+            return []
+        issue_map = link_issues_by_seq or {}
+
+        def _enrich_all(_conv_root: Path) -> list[dict[str, Any]]:
+            enriched: list[dict[str, Any]] = []
+            for item in linked:
+                cid = item['conversation_id']
+                expected_sha = item.get('content_sha256') or None
+                expected_size = item.get('byte_size') if is_strict_int(item.get('byte_size')) and item['byte_size'] > 0 else None
+                expected_fmt = item.get('format') if isinstance(item.get('format'), str) and item.get('format') else None
+                expected_src = item.get('source_path') if isinstance(item.get('source_path'), str) and item.get('source_path') else None
+                expected_imp = item.get('imported_at') if isinstance(item.get('imported_at'), str) and item.get('imported_at') else None
+                meta, _, code, err_msg = self._inspect_conversation_archive(
+                    cid,
+                    expected_sha256=expected_sha,
+                    expected_byte_size=expected_size,
+                    expected_format=expected_fmt,
+                    expected_source_path=expected_src,
+                    expected_imported_at=expected_imp,
+                )
+                linked_seq = item.get('linked_seq')
+                link_issue = issue_map.get(linked_seq) if is_strict_int(linked_seq) else None
+                row = dict(item)
+                if meta is not None:
+                    row.setdefault('raw_filename', meta.raw_filename)
+                    row['record_count'] = meta.record_count
+                    row['tool_event_count'] = meta.tool_event_count
+                    row['system_event_count'] = meta.system_event_count
+                    row['telemetry_record_count'] = meta.telemetry_record_count
+                    row['has_truncated_source_fields'] = meta.has_truncated_source_fields
+                row['integrity_valid'] = code is None and link_issue is None
+                row['integrity_error'] = err_msg or link_issue or ''
+                enriched.append(row)
+            return enriched
+
+        return self._read_conversations_synchronized(_enrich_all)
+
     def inspect(self, record_id: str) -> dict[str, Any]:
-        """Return verification status, summary counts, and structurally readable entries."""
+        """Return verification status, summary counts, linked conversations, and readable entries."""
         cleaned = validate_identifier(record_id, 'record')
         record_dir = self._record_dir(cleaned)
         if not record_dir.exists():
@@ -310,10 +939,21 @@ class WorkRecordStore:
             )
         else:
             result, parsed = self._read_and_verify_synchronized(cleaned, record_dir)
+        links = derive_conversation_links(parsed)
+        link_issues_by_seq = {
+            issue.seq: issue.message
+            for issue in result.issues
+            if issue.seq is not None and issue.code == 'invalid_conversation_link'
+        }
         return {
             'record_id': cleaned,
             'verification': result.to_dict(),
             'summary': summarize_entries(parsed),
+            'linked_conversations': self._enrich_linked_conversations(
+                links['linked'],
+                link_issues_by_seq=link_issues_by_seq,
+            ),
+            'conversation_link_history': links['history'],
             'entries': [entry.to_dict() for entry in parsed],
         }
 
@@ -356,11 +996,11 @@ class WorkRecordStore:
         record_dir = self._record_dir(cleaned)
         with self._write_lock(record_dir):
             verification, parsed = self._recover_pending_unlocked(cleaned, record_dir)
-            next_seq = verification.entry_count + 1
-            entry = build_entry(
-                record_id=cleaned,
-                seq=next_seq,
-                prev_hash=verification.head_hash,
+            return self._append_entry_unlocked(
+                cleaned,
+                record_dir,
+                verification,
+                parsed,
                 actor=actor,
                 entry_type=entry_type,
                 summary=summary,
@@ -371,45 +1011,6 @@ class WorkRecordStore:
                 timestamp=timestamp,
                 entry_id=entry_id,
             )
-            if any(existing.entry_id == entry.entry_id for existing in parsed):
-                raise ValueError(
-                    f'Work-record entry identifier {entry.entry_id!r} already exists in record {cleaned!r}.'
-                )
-            log_path = record_dir / LOG_FILENAME
-            head_path = record_dir / HEAD_FILENAME
-            pending_path = record_dir / PENDING_FILENAME
-            _assert_ordinary_file(log_path, 'Work-record log file')
-            _assert_ordinary_file(head_path, 'Work-record head checkpoint')
-            _assert_ordinary_file(pending_path, 'Work-record pending append record')
-
-            serialized_line = (canonical_json(entry.to_dict()) + '\n').encode('utf-8')
-            pending_payload = build_pending(
-                record_id=cleaned,
-                expected_entry_count=verification.entry_count,
-                expected_head_seq=verification.head_seq,
-                expected_head_hash=verification.head_hash,
-                entry=entry,
-            )
-            head_payload = build_head(
-                record_id=cleaned,
-                entry_count=next_seq,
-                head_seq=next_seq,
-                head_hash=entry.content_hash,
-                updated_at=entry.timestamp,
-            )
-
-            _atomic_write_json(pending_path, pending_payload)
-            log_created = not log_path.exists()
-            with log_path.open('ab') as log_stream:
-                log_stream.write(serialized_line)
-                log_stream.flush()
-                os.fsync(log_stream.fileno())
-            if log_created:
-                _fsync_dir(record_dir)
-            _atomic_write_json(head_path, head_payload)
-            pending_path.unlink()
-            _fsync_dir(record_dir)
-            return entry
 
     def add_manual_ai_entry(
         self,
@@ -457,6 +1058,589 @@ class WorkRecordStore:
             timestamp=timestamp,
         )
 
+    # ------------------------------------------------------------------
+    # Whole, byte-identical conversation archival & multi-project linking
+    # ------------------------------------------------------------------
+
+    def import_conversation(
+        self,
+        source_path: Path | str,
+        *,
+        fmt: str = 'auto',
+        title: str = '',
+        imported_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Archive a whole Antigravity or Codex transcript byte-for-byte without modifying source."""
+        cleaned_title_override = validate_conversation_title(title)
+        cleaned_imported_at = utc_imported_timestamp(imported_at)
+        raw_bytes, content_sha256, recorded_source_path, raw_filename = read_transcript_source_file(source_path)
+        parsed = detect_and_parse_transcript(raw_bytes, fmt=fmt)
+
+        conv_id = conversation_id_from_sha256(content_sha256)
+        cleaned_session_id = _sanitize_single_line(parsed.source_session_id, 240)
+        resolved_title = cleaned_title_override or default_conversation_title(
+            parsed, raw_filename, session_id=cleaned_session_id
+        )
+
+        archived = ArchivedConversation.from_dict(
+            ArchivedConversation(
+                schema_version=SCHEMA_VERSION,
+                conversation_id=conv_id,
+                format=parsed.format,
+                content_sha256=content_sha256,
+                byte_size=len(raw_bytes),
+                source_path=recorded_source_path,
+                raw_filename=raw_filename,
+                imported_at=cleaned_imported_at,
+                title=resolved_title,
+                source_session_id=cleaned_session_id,
+                record_count=parsed.record_count,
+                turn_count=len(parsed.turns),
+                user_prompt_count=parsed.user_prompt_count,
+                assistant_response_count=parsed.assistant_response_count,
+                tool_event_count=parsed.tool_event_count,
+                system_event_count=parsed.system_event_count,
+                telemetry_record_count=parsed.telemetry_record_count,
+                has_truncated_source_fields=parsed.has_truncated_source_fields,
+            ).to_dict()
+        )
+
+        conv_root = self._conversations_root()
+        with self._write_lock(conv_root, label='Conversation archive directory'):
+            _cleanup_stale_staging_dirs(conv_root)
+            conv_dir = self._conversation_dir(conv_id)
+            if _lstat_optional(conv_dir) is not None:
+                existing_meta, _, issue_code, issue_msg = self._inspect_conversation_archive(conv_id)
+                if issue_code is not None or existing_meta is None:
+                    raise WorkRecordIntegrityError(
+                        f'Existing archived copy for {conv_id!r} failed integrity verification: {issue_msg}'
+                    )
+                if existing_meta.content_sha256 != content_sha256:
+                    raise ValueError(
+                        f'Conversation archive identifier collision for {conv_id!r} with a different SHA-256 digest.'
+                    )
+                return {
+                    'conversation': existing_meta.to_dict(),
+                    'already_imported': True,
+                }
+
+            # Stage both transcript bytes and metadata inside a hidden temp directory, fsync both
+            # files and the staging directory, then publish atomically via os.rename so readers
+            # never see a partial archive directory and interrupted imports recover cleanly.
+            staging_dir = Path(tempfile.mkdtemp(prefix=f'{_STAGING_PREFIX}{conv_id}-', dir=conv_root))
+            try:
+                staged_raw = staging_dir / CONVERSATION_RAW_FILENAME
+                staged_meta = staging_dir / CONVERSATION_META_FILENAME
+                raw_fd = _open_ordinary_file(
+                    staged_raw,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    'Staged transcript file',
+                    mode=0o600,
+                )
+                with os.fdopen(raw_fd, 'wb') as raw_stream:
+                    os.fchmod(raw_stream.fileno(), 0o600)
+                    raw_stream.write(raw_bytes)
+                    raw_stream.flush()
+                    os.fsync(raw_stream.fileno())
+                meta_fd = _open_ordinary_file(
+                    staged_meta,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    'Staged conversation metadata',
+                    mode=0o600,
+                )
+                with os.fdopen(meta_fd, 'w', encoding='utf-8') as meta_stream:
+                    os.fchmod(meta_stream.fileno(), 0o600)
+                    json.dump(archived.to_dict(), meta_stream, ensure_ascii=False, indent=2, sort_keys=True)
+                    meta_stream.write('\n')
+                    meta_stream.flush()
+                    os.fsync(meta_stream.fileno())
+                _fsync_dir(staging_dir)
+                os.rename(staging_dir, conv_dir)
+                _fsync_dir(conv_root)
+            finally:
+                if _lstat_optional(staging_dir) is not None:
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+            return {
+                'conversation': archived.to_dict(),
+                'already_imported': False,
+            }
+
+    def get_conversation(self, conversation_id: str) -> ArchivedConversation:
+        """Return verified metadata for an archived conversation."""
+        cleaned_id = validate_conversation_id(conversation_id)
+        meta, _, code, msg = self._read_conversations_synchronized(
+            lambda _root: self._inspect_conversation_archive(cleaned_id)
+        )
+        if code == 'missing_conversation_archive':
+            raise ConversationNotFoundError(f'Archived conversation {cleaned_id!r} was not found.')
+        if code is not None or meta is None:
+            raise WorkRecordIntegrityError(msg or f'Archived conversation {cleaned_id!r} failed verification.')
+        return meta
+
+    def read_conversation_bytes(self, conversation_id: str) -> bytes:
+        """Return verified byte-identical raw bytes of an archived conversation."""
+        cleaned_id = validate_conversation_id(conversation_id)
+        _, raw_bytes, code, msg = self._read_conversations_synchronized(
+            lambda _root: self._inspect_conversation_archive(cleaned_id)
+        )
+        if code == 'missing_conversation_archive':
+            raise ConversationNotFoundError(f'Archived conversation {cleaned_id!r} was not found.')
+        if code is not None or raw_bytes is None:
+            raise WorkRecordIntegrityError(msg or f'Archived conversation {cleaned_id!r} failed verification.')
+        return raw_bytes
+
+    def list_conversations(self) -> list[dict[str, Any]]:
+        """List all archived conversations with their currently linked record IDs (read-only)."""
+        def _scan_archive(root: Path) -> list[dict[str, Any]]:
+            if _lstat_optional(root) is None:
+                return []
+            items: list[dict[str, Any]] = []
+            with os.scandir(root) as entries:
+                dir_entries = sorted(entries, key=lambda item: item.name)
+            for entry in dir_entries:
+                if entry.name.startswith('.'):
+                    continue
+                try:
+                    cid = validate_conversation_id(entry.name)
+                except ValueError:
+                    continue
+                meta, _, code, err_msg = self._inspect_conversation_archive(cid)
+                if meta is not None:
+                    row = meta.to_dict()
+                else:
+                    row = {
+                        'conversation_id': cid,
+                        'format': '',
+                        'title': cid,
+                        'content_sha256': '',
+                        'byte_size': 0,
+                        'source_path': '',
+                        'imported_at': '',
+                    }
+                row['integrity_valid'] = code is None
+                row['integrity_error'] = err_msg
+                items.append(row)
+            return items
+
+        items = self._read_conversations_synchronized(_scan_archive)
+        if not items:
+            return []
+
+        linked_by_conv: dict[str, list[str]] = {}
+        for rec_id in self.list_record_ids():
+            try:
+                validate_identifier(rec_id, 'record')
+                rec_dir = self._record_dir(rec_id)
+                _, parsed = self._read_chain_only_synchronized(rec_id, rec_dir)
+            except (OSError, ValueError):
+                continue
+            links = derive_conversation_links(parsed)
+            for cid in links['linked_ids']:
+                linked_by_conv.setdefault(cid, []).append(rec_id)
+
+        for row in items:
+            row['linked_record_ids'] = linked_by_conv.get(row['conversation_id'], [])
+
+        items.sort(key=lambda item: (str(item.get('imported_at') or ''), str(item.get('conversation_id') or '')))
+        return items
+
+    def linked_conversations(self, record_id: str) -> dict[str, Any]:
+        """Return currently linked conversations and link/unlink history for one record."""
+        inspected = self.inspect(record_id)
+        return {
+            'record_id': inspected['record_id'],
+            'linked_conversations': inspected['linked_conversations'],
+            'history': inspected['conversation_link_history'],
+            'verification': inspected['verification'],
+        }
+
+    def _append_multi_record_entries_unlocked(
+        self,
+        *,
+        action_label: str,
+        target_ids: list[str],
+        record_dirs: dict[str, Path],
+        verifications: dict[str, VerificationResult],
+        parsed_by_id: dict[str, list[WorkRecordEntry]],
+        actor: Actor,
+        entry_type: str,
+        summary: str,
+        details: dict[str, Any],
+        producer: str,
+        timestamp: str,
+    ) -> list[WorkRecordEntry]:
+        """Two-phase multi-record append under held sorted exclusive write locks.
+
+        Phase 0 builds and validates every entry/pending/head payload in memory.
+        Phase 1 stages ``pending.json`` on every target, rolling back all staged
+        ``pending.json`` files if staging fails on any target.
+        Phase 2 appends ``entries.jsonl``, commits ``head.json``, and removes
+        ``pending.json`` per target; on mid-commit I/O failure, unstarted
+        targets' ``pending.json`` files are removed, the failing target keeps
+        its ``pending.json`` for crash recovery, and the raised error explicitly
+        names committed vs failed record IDs.
+        """
+        prepared: list[tuple[str, Path, WorkRecordEntry, bytes, dict[str, Any], dict[str, Any]]] = []
+        for rid in target_ids:
+            record_dir = record_dirs[rid]
+            verification = verifications[rid]
+            next_seq = verification.entry_count + 1
+            entry = build_entry(
+                record_id=rid,
+                seq=next_seq,
+                prev_hash=verification.head_hash,
+                actor=actor,
+                entry_type=entry_type,
+                summary=summary,
+                category='ai_assistance',
+                details=details,
+                producer=producer,
+                attestation='system_recorded',
+                timestamp=timestamp,
+            )
+            if any(existing.entry_id == entry.entry_id for existing in parsed_by_id[rid]):
+                raise ValueError(
+                    f'Work-record entry identifier {entry.entry_id!r} already exists in record {rid!r}.'
+                )
+            _assert_ordinary_file(record_dir / LOG_FILENAME, 'Work-record log file')
+            _assert_ordinary_file(record_dir / HEAD_FILENAME, 'Work-record head checkpoint')
+            _assert_ordinary_file(record_dir / PENDING_FILENAME, 'Work-record pending append record')
+            serialized_line = (canonical_json(entry.to_dict()) + '\n').encode('utf-8')
+            pending_payload = build_pending(
+                record_id=rid,
+                expected_entry_count=verification.entry_count,
+                expected_head_seq=verification.head_seq,
+                expected_head_hash=verification.head_hash,
+                entry=entry,
+            )
+            head_payload = build_head(
+                record_id=rid,
+                entry_count=next_seq,
+                head_seq=next_seq,
+                head_hash=entry.content_hash,
+                updated_at=entry.timestamp,
+            )
+            prepared.append((rid, record_dir, entry, serialized_line, pending_payload, head_payload))
+
+        # Phase 1: stage pending.json across all targets before committing any log line.
+        staged: list[tuple[str, Path]] = []
+        try:
+            for rid, record_dir, _, _, pending_payload, _ in prepared:
+                _atomic_write_json(record_dir / PENDING_FILENAME, pending_payload)
+                staged.append((rid, record_dir))
+        except Exception:
+            for _, staged_dir in reversed(staged):
+                try:
+                    (staged_dir / PENDING_FILENAME).unlink(missing_ok=True)
+                    _fsync_dir(staged_dir)
+                except OSError:
+                    pass
+            raise
+
+        # Phase 2: commit log -> head -> unlink(pending) per target.
+        committed_rids: list[str] = []
+        entries_written: list[WorkRecordEntry] = []
+        for idx, (rid, record_dir, entry, serialized_line, _, head_payload) in enumerate(prepared):
+            log_path = record_dir / LOG_FILENAME
+            head_path = record_dir / HEAD_FILENAME
+            pending_path = record_dir / PENDING_FILENAME
+            try:
+                log_fd = _open_ordinary_file(
+                    log_path,
+                    os.O_CREAT | os.O_WRONLY | os.O_APPEND,
+                    'Work-record log file',
+                    mode=0o600,
+                )
+                with os.fdopen(log_fd, 'ab') as log_stream:
+                    if os.fstat(log_stream.fileno()).st_size == 0:
+                        _fsync_dir(record_dir)
+                    log_stream.write(serialized_line)
+                    log_stream.flush()
+                    os.fsync(log_stream.fileno())
+                _atomic_write_json(head_path, head_payload)
+                pending_path.unlink()
+                _fsync_dir(record_dir)
+                committed_rids.append(rid)
+                entries_written.append(entry)
+            except Exception as exc:
+                # Clean up staged pending.json on unstarted targets while preserving the
+                # failing target's pending.json so recover() can complete or discard it.
+                for _, unstarted_dir, _, _, _, _ in prepared[idx + 1 :]:
+                    try:
+                        (unstarted_dir / PENDING_FILENAME).unlink(missing_ok=True)
+                        _fsync_dir(unstarted_dir)
+                    except OSError:
+                        pass
+                if committed_rids:
+                    unstarted_rids = [item[0] for item in prepared[idx + 1 :]]
+                    detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+                    raise OSError(
+                        f'Partial multi-record conversation {action_label}: committed {committed_rids}; '
+                        f'failed on {rid!r} ({detail}); unstarted targets {unstarted_rids} were not modified. '
+                        f'Run recover() on {rid!r} before retrying.'
+                    ) from exc
+                raise
+
+        return entries_written
+
+    def link_conversation(
+        self,
+        conversation_id: str,
+        record_ids: Sequence[str],
+        *,
+        actor: Actor | dict[str, Any] | None = None,
+        producer: str = 'work_record',
+        note: str = '',
+        timestamp: str | None = None,
+    ) -> dict[str, Any]:
+        """Preflight all targets, stage pending records, and append ``conversation_linked`` under sorted locks."""
+        cleaned_cid = validate_conversation_id(conversation_id)
+        target_ids = _normalize_record_ids(record_ids)
+        resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
+        cleaned_producer = validate_producer(producer)
+        cleaned_note = validate_link_note(note, 'Link note')
+        event_timestamp = validate_timestamp(timestamp, 'Entry timestamp') if timestamp is not None else utc_now()
+
+        conv = self.get_conversation(cleaned_cid)
+        record_dirs = {rid: self._record_dir(rid) for rid in target_ids}
+
+        # Read-only preflight before acquiring write locks so rejected targets never create empty lock dirs.
+        for rid in target_ids:
+            if _lstat_optional(record_dirs[rid]) is not None:
+                verification, parsed = self._read_and_verify_synchronized(rid, record_dirs[rid])
+                if not verification.valid:
+                    first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
+                    raise WorkRecordIntegrityError(
+                        f'Cannot link conversation to tampered work record {rid!r}: {first_msg}',
+                        verification=verification,
+                    )
+                if cleaned_cid in derive_conversation_links(parsed)['linked_ids']:
+                    raise ValueError(
+                        f'Conversation {cleaned_cid} is already linked to work record {rid!r}.'
+                    )
+
+        with contextlib.ExitStack() as stack:
+            # Lock in canonical sorted order so concurrent multi-project links cannot deadlock.
+            for rid in sorted(target_ids):
+                stack.enter_context(self._write_lock(record_dirs[rid]))
+
+            # Re-verify archived copy and preflight EVERY target record under exclusive locks.
+            conv = self.get_conversation(cleaned_cid)
+            verifications: dict[str, VerificationResult] = {}
+            parsed_by_id: dict[str, list[WorkRecordEntry]] = {}
+            for rid in target_ids:
+                verification, parsed = self._recover_pending_unlocked(rid, record_dirs[rid])
+                links = derive_conversation_links(parsed)
+                if cleaned_cid in links['linked_ids']:
+                    raise ValueError(
+                        f'Conversation {cleaned_cid} is already linked to work record {rid!r}.'
+                    )
+                verifications[rid] = verification
+                parsed_by_id[rid] = parsed
+
+            fmt_label = conversation_format_label(conv.format)
+            summary_candidate = f'Linked {fmt_label}: {conv.title} ({conv.conversation_id})'
+            if len(summary_candidate) > MAX_SUMMARY:
+                summary_candidate = summary_candidate[: MAX_SUMMARY - 1].rstrip() + '…'
+
+            details: dict[str, Any] = {
+                'conversation_id': conv.conversation_id,
+                'format': conv.format,
+                'title': conv.title,
+                'content_sha256': conv.content_sha256,
+                'byte_size': conv.byte_size,
+                'source_path': conv.source_path,
+                'imported_at': conv.imported_at,
+                'source_session_id': conv.source_session_id,
+                'turn_count': conv.turn_count,
+                'user_prompt_count': conv.user_prompt_count,
+                'assistant_response_count': conv.assistant_response_count,
+                'archive_relpath': f'{CONVERSATIONS_DIRNAME}/{conv.conversation_id}/{CONVERSATION_RAW_FILENAME}',
+            }
+            if cleaned_note:
+                details['note'] = cleaned_note
+
+            entries_written = self._append_multi_record_entries_unlocked(
+                action_label='link',
+                target_ids=target_ids,
+                record_dirs=record_dirs,
+                verifications=verifications,
+                parsed_by_id=parsed_by_id,
+                actor=resolved_actor,
+                entry_type='conversation_linked',
+                summary=summary_candidate,
+                details=details,
+                producer=cleaned_producer,
+                timestamp=event_timestamp,
+            )
+
+        return {
+            'conversation': conv.to_dict(),
+            'linked_record_ids': target_ids,
+            'entries': [entry.to_dict() for entry in entries_written],
+        }
+
+    def unlink_conversation(
+        self,
+        conversation_id: str,
+        record_ids: Sequence[str],
+        *,
+        actor: Actor | dict[str, Any] | None = None,
+        producer: str = 'work_record',
+        reason: str = '',
+        timestamp: str | None = None,
+    ) -> dict[str, Any]:
+        """Preflight all targets, stage pending records, and append ``conversation_unlinked`` without deleting archive."""
+        cleaned_cid = validate_conversation_id(conversation_id)
+        target_ids = _normalize_record_ids(record_ids)
+        resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
+        cleaned_producer = validate_producer(producer)
+        cleaned_reason = validate_link_note(reason, 'Unlink reason')
+        event_timestamp = validate_timestamp(timestamp, 'Entry timestamp') if timestamp is not None else utc_now()
+
+        conv = self.get_conversation(cleaned_cid)
+        record_dirs = {rid: self._record_dir(rid) for rid in target_ids}
+
+        # Read-only preflight before acquiring write locks so unlinked/missing targets never create empty lock dirs.
+        for rid in target_ids:
+            if _lstat_optional(record_dirs[rid]) is None:
+                raise ValueError(
+                    f'Conversation {cleaned_cid} is not currently linked to work record {rid!r}.'
+                )
+            verification, parsed = self._read_and_verify_synchronized(rid, record_dirs[rid])
+            if not verification.valid:
+                first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
+                raise WorkRecordIntegrityError(
+                    f'Cannot unlink conversation on tampered work record {rid!r}: {first_msg}',
+                    verification=verification,
+                )
+            if cleaned_cid not in derive_conversation_links(parsed)['linked_ids']:
+                raise ValueError(
+                    f'Conversation {cleaned_cid} is not currently linked to work record {rid!r}.'
+                )
+
+        with contextlib.ExitStack() as stack:
+            for rid in sorted(target_ids):
+                stack.enter_context(self._write_lock(record_dirs[rid]))
+
+            conv = self.get_conversation(cleaned_cid)
+            verifications: dict[str, VerificationResult] = {}
+            parsed_by_id: dict[str, list[WorkRecordEntry]] = {}
+            for rid in target_ids:
+                verification, parsed = self._recover_pending_unlocked(rid, record_dirs[rid])
+                links = derive_conversation_links(parsed)
+                if cleaned_cid not in links['linked_ids']:
+                    raise ValueError(
+                        f'Conversation {cleaned_cid} is not currently linked to work record {rid!r}.'
+                    )
+                verifications[rid] = verification
+                parsed_by_id[rid] = parsed
+
+            fmt_label = conversation_format_label(conv.format)
+            summary_candidate = (
+                f'Unlinked {fmt_label}: {conv.title} ({conv.conversation_id}). '
+                'Archived transcript copy remains intact.'
+            )
+            if len(summary_candidate) > MAX_SUMMARY:
+                summary_candidate = summary_candidate[: MAX_SUMMARY - 1].rstrip() + '…'
+
+            details: dict[str, Any] = {
+                'conversation_id': conv.conversation_id,
+                'format': conv.format,
+                'title': conv.title,
+                'content_sha256': conv.content_sha256,
+                'archived_copy_retained': True,
+            }
+            if cleaned_reason:
+                details['reason'] = cleaned_reason
+
+            entries_written = self._append_multi_record_entries_unlocked(
+                action_label='unlink',
+                target_ids=target_ids,
+                record_dirs=record_dirs,
+                verifications=verifications,
+                parsed_by_id=parsed_by_id,
+                actor=resolved_actor,
+                entry_type='conversation_unlinked',
+                summary=summary_candidate,
+                details=details,
+                producer=cleaned_producer,
+                timestamp=event_timestamp,
+            )
+
+        return {
+            'conversation': conv.to_dict(),
+            'unlinked_record_ids': target_ids,
+            'entries': [entry.to_dict() for entry in entries_written],
+            'archived_copy_retained': True,
+        }
+
+    def _load_linked_conversations_for_export(
+        self,
+        entries: list[WorkRecordEntry],
+        *,
+        link_issues_by_seq: dict[int, str] | None = None,
+    ) -> list[LinkedConversationExport]:
+        links = derive_conversation_links(entries)
+        if not links['linked']:
+            return []
+        issue_map = link_issues_by_seq or {}
+
+        def _load_all(_conv_root: Path) -> list[LinkedConversationExport]:
+            exports: list[LinkedConversationExport] = []
+            for item in links['linked']:
+                cid = item['conversation_id']
+                expected_sha = item.get('content_sha256') or None
+                expected_size = item.get('byte_size') if is_strict_int(item.get('byte_size')) and item['byte_size'] > 0 else None
+                expected_fmt = item.get('format') if isinstance(item.get('format'), str) and item.get('format') else None
+                expected_src = item.get('source_path') if isinstance(item.get('source_path'), str) and item.get('source_path') else None
+                expected_imp = item.get('imported_at') if isinstance(item.get('imported_at'), str) and item.get('imported_at') else None
+                meta, raw_bytes, code, err_msg = self._inspect_conversation_archive(
+                    cid,
+                    expected_sha256=expected_sha,
+                    expected_byte_size=expected_size,
+                    expected_format=expected_fmt,
+                    expected_source_path=expected_src,
+                    expected_imported_at=expected_imp,
+                )
+                linked_seq = item.get('linked_seq')
+                link_issue = issue_map.get(linked_seq) if is_strict_int(linked_seq) else None
+                parsed_conv = None
+                integrity_error = err_msg or link_issue or ''
+                if code is None and raw_bytes is not None:
+                    expected_fmt = (meta.format if meta is not None else item.get('format')) or 'auto'
+                    try:
+                        parsed_conv = detect_and_parse_transcript(raw_bytes, fmt=expected_fmt)
+                    except ValueError as exc:
+                        if not integrity_error:
+                            integrity_error = f'Archived transcript could not be parsed: {exc}'
+
+                exports.append(
+                    LinkedConversationExport(
+                        conversation_id=cid,
+                        format=(meta.format if meta is not None else item.get('format') or ''),
+                        title=item.get('title') or (meta.title if meta is not None else cid),
+                        source_path=item.get('source_path') or (meta.source_path if meta is not None else ''),
+                        content_sha256=item.get('content_sha256') or (meta.content_sha256 if meta is not None else ''),
+                        byte_size=(
+                            item['byte_size']
+                            if is_strict_int(item.get('byte_size')) and item['byte_size'] > 0
+                            else (meta.byte_size if meta is not None else 0)
+                        ),
+                        imported_at=item.get('imported_at') or (meta.imported_at if meta is not None else ''),
+                        linked_at=item.get('linked_at') or '',
+                        linked_seq=item.get('linked_seq') or 0,
+                        linked_by=item.get('linked_by') or 'Author',
+                        link_note=item.get('note') or '',
+                        source_session_id=item.get('source_session_id') or (meta.source_session_id if meta is not None else ''),
+                        parsed=parsed_conv,
+                        integrity_error=integrity_error,
+                    )
+                )
+            return exports
+
+        return self._read_conversations_synchronized(_load_all)
+
     def export(
         self,
         record_id: str,
@@ -481,8 +1665,56 @@ class WorkRecordStore:
                 has_log_file=False,
                 has_head_file=False,
             )
+            linked_exports: list[LinkedConversationExport] = []
         else:
             verification, parsed = self._read_and_verify_synchronized(cleaned, record_dir)
+            link_issues_by_seq = {
+                issue.seq: issue.message
+                for issue in verification.issues
+                if issue.seq is not None and issue.code == 'invalid_conversation_link'
+            }
+            linked_exports = self._load_linked_conversations_for_export(
+                parsed,
+                link_issues_by_seq=link_issues_by_seq,
+            )
+            extra_issues: list[VerificationIssue] = []
+            for conv in linked_exports:
+                if not conv.integrity_error:
+                    continue
+                already_flagged = any(
+                    conv.conversation_id in issue.message
+                    or (
+                        conv.linked_seq
+                        and issue.seq == conv.linked_seq
+                        and issue.code.startswith(
+                            ('conversation_', 'missing_conversation_', 'invalid_conversation_')
+                        )
+                    )
+                    for issue in verification.issues
+                )
+                if not already_flagged:
+                    detail = (
+                        conv.integrity_error
+                        if conv.conversation_id in conv.integrity_error
+                        else f'Conversation {conv.conversation_id!r}: {conv.integrity_error}'
+                    )
+                    extra_issues.append(
+                        VerificationIssue(
+                            code='conversation_archive_corrupt',
+                            message=detail,
+                            seq=conv.linked_seq or None,
+                        )
+                    )
+            if extra_issues:
+                verification = VerificationResult(
+                    record_id=verification.record_id,
+                    valid=False,
+                    status='tampered',
+                    entry_count=verification.entry_count,
+                    head_seq=verification.head_seq,
+                    head_hash=verification.head_hash,
+                    issues=verification.issues + tuple(extra_issues),
+                )
 
         ctx = context or ExportContext(project_id=cleaned, generated_at=utc_now())
         if ctx.generated_at is None:
@@ -495,9 +1727,9 @@ class WorkRecordStore:
                 generated_at=utc_now(),
             )
         content = (
-            render_html(parsed, verification, context=ctx)
+            render_html(parsed, verification, context=ctx, linked_conversations=linked_exports)
             if cleaned_fmt == 'html'
-            else render_markdown(parsed, verification, context=ctx)
+            else render_markdown(parsed, verification, context=ctx, linked_conversations=linked_exports)
         )
         return {
             'record_id': cleaned,

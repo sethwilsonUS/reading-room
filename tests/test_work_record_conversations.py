@@ -1,0 +1,2528 @@
+"""Tests for whole, byte-identical conversation archival, linking, unlinking, and export.
+
+All test transcripts are 100% synthetic, invented prose — zero real conversation
+text, IDs, or private paths ever enter the repository.
+"""
+from __future__ import annotations
+
+import hashlib
+from html.parser import HTMLParser
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import sys
+
+from fastapi.testclient import TestClient
+import pytest
+
+from book_library.cli import main as cli_main, parser as cli_parser, run as cli_run
+from book_library.service import Library
+from book_library.storage_maintenance import storage
+from book_library.web import create_app
+from book_library.work_record import (
+    Actor,
+    CONVERSATIONS_DIRNAME,
+    CONVERSATION_META_FILENAME,
+    CONVERSATION_RAW_FILENAME,
+    ConversationNotFoundError,
+    ExportContext,
+    LOG_FILENAME,
+    PENDING_FILENAME,
+    WorkRecordIntegrityError,
+    WorkRecordStore,
+    build_entry,
+    build_pending,
+    canonical_json,
+)
+from book_library.work_record.conversations import read_transcript_source_file
+from book_library.work_record.store import LOCK_FILENAME
+from book_library.work_records import WORK_RECORDS_DIRNAME
+from test_service import docx, seed
+
+
+def _write_jsonl(path: Path, records: list[dict]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = '\n'.join(json.dumps(obj, ensure_ascii=False) for obj in records) + '\n'
+    path.write_bytes(text.encode('utf-8'))
+    return path
+
+
+def _synthetic_antigravity_transcript(
+    path: Path,
+    *,
+    include_long_body: bool = False,
+    include_xss: bool = False,
+) -> Path:
+    long_prompt_tail = (
+        ' '.join(f'lighthouse-segment-{i}' for i in range(120)) + ' PROMPT_END_SENTINEL_ALPHA'
+        if include_long_body
+        else ''
+    )
+    long_reply_tail = (
+        ' '.join(f'harbor-analysis-{i}' for i in range(120)) + ' REPLY_END_SENTINEL_OMEGA'
+        if include_long_body
+        else ''
+    )
+    xss_bit = (
+        '\n# Injected Markdown Heading\n<script>window.convXss = true;</script><img src=x onerror=alert(1)>'
+        if include_xss
+        else ''
+    )
+    records = [
+        {
+            'step_index': 0,
+            'type': 'USER_INPUT',
+            'source': 'USER_EXPLICIT',
+            'status': 'DONE',
+            'created_at': '2026-12-01T14:00:00Z',
+            'content': (
+                'Compare two nineteenth-century coastal lantern designs from our synthetic maritime notes. '
+                + long_prompt_tail
+                + xss_bit
+            ).strip(),
+        },
+        {
+            'step_index': 1,
+            'type': 'PLANNER_RESPONSE',
+            'source': 'MODEL',
+            'status': 'DONE',
+            'created_at': '2026-12-01T14:00:05Z',
+            'model': 'synthetic-planner-v1',
+            'thinking': 'Checking Fresnel lens notes and brass reflector entries before summarizing.' + xss_bit,
+            'tool_calls': [
+                {
+                    'name': 'search_synthetic_notes',
+                    'args': {'query': 'coastal lantern optics' + (' <script>alert(2)</script>' if include_xss else '')},
+                }
+            ],
+            'content': (
+                'The parabolic brass reflector concentrated beam light horizontally, while the stepped glass lens '
+                'reduced dispersion across foggy straits. '
+                + long_reply_tail
+                + xss_bit
+            ).strip(),
+            'input_tokens': 140,
+            'output_tokens': 95,
+            'cache_read_tokens': 20,
+        },
+        {
+            'step_index': 2,
+            'type': 'GENERIC',
+            'source': 'MODEL',
+            'status': 'DONE',
+            'created_at': '2026-12-01T14:00:06Z',
+            'content': 'Synthetic tool step returned 2 archival catalog entries.',
+        },
+        {
+            'step_index': 3,
+            'type': 'SYSTEM_MESSAGE',
+            'source': 'SYSTEM',
+            'status': 'DONE',
+            'created_at': '2026-12-01T14:00:10Z',
+            'content': 'Session checkpoint recorded cleanly.',
+        },
+        {
+            'step_index': 4,
+            'type': 'USER_INPUT',
+            'source': 'USER_EXPLICIT',
+            'status': 'DONE',
+            'created_at': '2026-12-01T14:01:00Z',
+            'content': 'Draft two follow-up questions I can verify in the printed harbor almanac.',
+        },
+        {
+            'step_index': 5,
+            'type': 'PLANNER_RESPONSE',
+            'source': 'MODEL',
+            'status': 'DONE',
+            'created_at': '2026-12-01T14:01:08Z',
+            'model': 'synthetic-planner-v1',
+            'content': '1. Which winter storms prompted the 1854 lamp upgrade?\n2. What oil consumption figures appear in the keeper ledger?',
+        },
+    ]
+    return _write_jsonl(path, records)
+
+
+def _synthetic_codex_session(path: Path, *, include_xss: bool = False) -> Path:
+    xss_bit = '\n## Fake Codex Heading\n<script>window.codexXss = true;</script>' if include_xss else ''
+    records = [
+        {
+            'timestamp': '2026-12-01T15:00:00Z',
+            'type': 'session_meta',
+            'payload': {
+                'id': 'syn_codex_session_01',
+                'session_id': 'syn_codex_session_01',
+                'timestamp': '2026-12-01T15:00:00Z',
+                'cli_version': '0.0.1-synthetic',
+                'model_provider': 'synthetic_provider',
+                'originator': 'codex_cli_synthetic',
+            },
+        },
+        {
+            'timestamp': '2026-12-01T15:00:01Z',
+            'type': 'turn_context',
+            'payload': {
+                'turn_id': 'turn_001',
+                'model': 'synthetic-codex-model',
+                'effort': 'medium',
+            },
+        },
+        {
+            'timestamp': '2026-12-01T15:00:02Z',
+            'type': 'response_item',
+            'payload': {
+                'type': 'message',
+                'id': 'msg_dev_1',
+                'role': 'developer',
+                'content': [{'type': 'input_text', 'text': 'Cite only verified passages from the synthetic maritime archive.'}],
+            },
+        },
+        {
+            'timestamp': '2026-12-01T15:00:05Z',
+            'type': 'response_item',
+            'payload': {
+                'type': 'message',
+                'id': 'msg_user_1',
+                'role': 'user',
+                'content': [
+                    {
+                        'type': 'input_text',
+                        'text': 'List three structural motifs in the synthetic tide-table essays.' + xss_bit,
+                    }
+                ],
+            },
+        },
+        # Mirror event_msg item_completed with identical id MUST NOT duplicate the user turn.
+        {
+            'timestamp': '2026-12-01T15:00:05Z',
+            'type': 'event_msg',
+            'payload': {
+                'type': 'item_completed',
+                'item': {
+                    'type': 'UserMessage',
+                    'id': 'msg_user_1',
+                    'content': [{'type': 'input_text', 'text': 'List three structural motifs in the synthetic tide-table essays.' + xss_bit}],
+                },
+            },
+        },
+        {
+            'timestamp': '2026-12-01T15:00:07Z',
+            'type': 'response_item',
+            'payload': {
+                'type': 'reasoning',
+                'id': 'rsn_1',
+                'summary': [{'type': 'summary_text', 'text': 'Inspecting synthetic essay index entries.'}],
+                'content': [],
+            },
+        },
+        # Encrypted-only reasoning placeholder counted as telemetry without cluttering turns.
+        {
+            'timestamp': '2026-12-01T15:00:08Z',
+            'type': 'response_item',
+            'payload': {
+                'type': 'reasoning',
+                'id': 'rsn_enc',
+                'encrypted_content': 'opaque-synthetic-ciphertext',
+                'summary': [],
+            },
+        },
+        {
+            'timestamp': '2026-12-01T15:00:09Z',
+            'type': 'response_item',
+            'payload': {
+                'type': 'function_call',
+                'id': 'fc_1',
+                'call_id': 'call_syn_01',
+                'name': 'lookup_synthetic_index',
+                'arguments': json.dumps({'topic': 'tide tables', 'limit': 3}),
+            },
+        },
+        {
+            'timestamp': '2026-12-01T15:00:10Z',
+            'type': 'response_item',
+            'payload': {
+                'type': 'function_call_output',
+                'id': 'fco_1',
+                'call_id': 'call_syn_01',
+                'name': 'lookup_synthetic_index',
+                'output': 'Found 3 synthetic essays: Lunar Drift, Harbor Gauges, Equinox Charts.',
+            },
+        },
+        {
+            'timestamp': '2026-12-01T15:00:12Z',
+            'type': 'response_item',
+            'payload': {
+                'type': 'message',
+                'id': 'msg_asst_1',
+                'role': 'assistant',
+                'content': [
+                    {
+                        'type': 'output_text',
+                        'text': 'Three recurring motifs appear: lunar periodicity, calibrated brass gauges, and seasonal equinox tables.' + xss_bit,
+                    }
+                ],
+            },
+        },
+        # Mirror event_msg item_completed with identical id MUST NOT duplicate the assistant turn.
+        {
+            'timestamp': '2026-12-01T15:00:12Z',
+            'type': 'event_msg',
+            'payload': {
+                'type': 'item_completed',
+                'item': {
+                    'type': 'AgentMessage',
+                    'id': 'msg_asst_1',
+                    'content': [{'type': 'output_text', 'text': 'Three recurring motifs appear: lunar periodicity, calibrated brass gauges, and seasonal equinox tables.' + xss_bit}],
+                },
+            },
+        },
+        {
+            'timestamp': '2026-12-01T15:00:13Z',
+            'type': 'event_msg',
+            'payload': {
+                'type': 'token_count',
+                'info': {'total_token_usage': {'total_tokens': 320}},
+            },
+        },
+        {
+            'timestamp': '2026-12-01T15:00:14Z',
+            'type': 'token_usage_record',
+            'payload': {'session_id': 'syn_codex_session_01', 'usage': {'total_tokens': 320}},
+        },
+    ]
+    return _write_jsonl(path, records)
+
+
+def _run_cli(root, *argv):
+    return cli_run(cli_parser().parse_args(['--root', str(root), *argv, '--json']))
+
+
+def _cli_main(monkeypatch, capsys, root, *argv):
+    monkeypatch.setattr(sys, 'argv', ['library', '--root', str(root), *argv])
+    code = cli_main()
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def _csrf_headers(client: TestClient) -> dict[str, str]:
+    boot = client.get('/api/ui/bootstrap')
+    assert boot.status_code == 200
+    return {
+        'Origin': 'http://localhost',
+        'X-CSRF-Token': boot.json()['csrf'],
+        'Content-Type': 'application/json',
+    }
+
+
+def test_import_both_formats_byte_identical_dedupe_and_grown_snapshot(tmp_path):
+    store = WorkRecordStore(tmp_path / 'records')
+    ag_src = _synthetic_antigravity_transcript(tmp_path / 'ag' / 'transcript_full.jsonl')
+    cx_src = _synthetic_codex_session(tmp_path / 'codex' / 'rollout-2026-12-01.jsonl')
+
+    ag_original = ag_src.read_bytes()
+    cx_original = cx_src.read_bytes()
+
+    # Auto-detect imports both Antigravity and Codex byte-for-byte identically.
+    ag_res = store.import_conversation(
+        ag_src,
+        fmt='auto',
+        title='Maritime Lantern Brainstorm',
+        imported_at='2026-12-01T16:00:00+00:00',
+    )
+    assert ag_res['already_imported'] is False
+    ag_conv = ag_res['conversation']
+    assert ag_conv['format'] == 'antigravity'
+    assert ag_conv['content_sha256'] == hashlib.sha256(ag_original).hexdigest()
+    assert ag_conv['byte_size'] == len(ag_original)
+    assert ag_conv['source_path'] == str(ag_src)
+    assert ag_conv['imported_at'] == '2026-12-01T16:00:00+00:00'
+    assert ag_conv['user_prompt_count'] == 2
+    assert ag_conv['assistant_response_count'] == 2
+    assert ag_conv['has_truncated_source_fields'] is False
+    assert store.read_conversation_bytes(ag_conv['conversation_id']) == ag_original
+    assert ag_src.read_bytes() == ag_original  # Original source file untouched.
+
+    cx_res = store.import_conversation(
+        cx_src,
+        fmt='codex',
+        imported_at='2026-12-01T16:05:00+00:00',
+    )
+    assert cx_res['already_imported'] is False
+    cx_conv = cx_res['conversation']
+    assert cx_conv['format'] == 'codex'
+    assert cx_conv['source_session_id'] == 'syn_codex_session_01'
+    assert cx_conv['content_sha256'] == hashlib.sha256(cx_original).hexdigest()
+    assert cx_conv['byte_size'] == len(cx_original)
+    assert cx_conv['source_path'] == str(cx_src)
+    assert cx_conv['user_prompt_count'] == 1
+    assert cx_conv['assistant_response_count'] == 2  # 1 reasoning summary + 1 assistant message (no duplicate from item_completed)
+    assert cx_conv['tool_event_count'] == 2  # function_call + function_call_output
+    assert store.read_conversation_bytes(cx_conv['conversation_id']) == cx_original
+    assert cx_src.read_bytes() == cx_original
+
+    # Re-importing identical bytes deduplicates cleanly without mutating the archived copy.
+    ag_dup = store.import_conversation(ag_src, fmt='antigravity')
+    assert ag_dup['already_imported'] is True
+    assert ag_dup['conversation']['conversation_id'] == ag_conv['conversation_id']
+    assert ag_dup['conversation']['imported_at'] == '2026-12-01T16:00:00+00:00'
+
+    # Growing the transcript on disk creates a NEW immutable snapshot without overwriting the first.
+    grown_line = json.dumps({
+        'step_index': 6,
+        'type': 'USER_INPUT',
+        'source': 'USER_EXPLICIT',
+        'status': 'DONE',
+        'created_at': '2026-12-01T14:05:00Z',
+        'content': 'One more follow-up on beacon foghorns.',
+    }) + '\n'
+    ag_src.write_bytes(ag_original + grown_line.encode('utf-8'))
+    ag_v2 = store.import_conversation(ag_src, fmt='auto', title='Maritime Lantern Brainstorm (extended)')
+    assert ag_v2['already_imported'] is False
+    assert ag_v2['conversation']['conversation_id'] != ag_conv['conversation_id']
+    assert store.read_conversation_bytes(ag_conv['conversation_id']) == ag_original
+    assert store.read_conversation_bytes(ag_v2['conversation']['conversation_id']) == ag_src.read_bytes()
+
+    # Format mismatch is rejected cleanly.
+    with pytest.raises(ValueError, match='format mismatch'):
+        store.import_conversation(ag_src, fmt='codex')
+    with pytest.raises(ValueError, match='format mismatch'):
+        store.import_conversation(cx_src, fmt='antigravity')
+
+    # Event-only Codex log (no response_item messages) also parses author prompts and responses.
+    ev_only = _write_jsonl(
+        tmp_path / 'codex' / 'event-only.jsonl',
+        [
+            {'timestamp': '2026-12-01T17:00:00Z', 'type': 'session_meta', 'payload': {'id': 'syn_ev_01'}},
+            {'timestamp': '2026-12-01T17:00:02Z', 'type': 'event_msg', 'payload': {'type': 'user_message', 'message': 'Summarize the synthetic beacon notes.'}},
+            {'timestamp': '2026-12-01T17:00:05Z', 'type': 'event_msg', 'payload': {'type': 'agent_message', 'message': 'Beacon notes describe three coastal signal lamps.'}},
+        ],
+    )
+    ev_res = store.import_conversation(ev_only, fmt='codex')
+    assert ev_res['conversation']['user_prompt_count'] == 1
+    assert ev_res['conversation']['assistant_response_count'] == 1
+
+
+def test_import_security_and_boundary_guards(tmp_path):
+    store = WorkRecordStore(tmp_path / 'records')
+    valid_src = _synthetic_antigravity_transcript(tmp_path / 'valid.jsonl')
+
+    # Reject symlink to file & dangling symlink.
+    sym = tmp_path / 'symlink.jsonl'
+    sym.symlink_to(valid_src)
+    with pytest.raises(ValueError, match='symbolic link'):
+        store.import_conversation(sym)
+
+    dangling = tmp_path / 'dangling.jsonl'
+    dangling.symlink_to(tmp_path / 'missing.jsonl')
+    with pytest.raises(ValueError, match='symbolic link'):
+        store.import_conversation(dangling)
+
+    # Reject directory, traversal, empty, whitespace, binary, corrupt JSON, unrecognized schema, mixed schema, oversize.
+    with pytest.raises(ValueError, match='directory'):
+        store.import_conversation(tmp_path)
+
+    with pytest.raises(ValueError, match='traversal'):
+        store.import_conversation(str(tmp_path / 'sub' / '..' / 'valid.jsonl'))
+
+    empty = tmp_path / 'empty.jsonl'
+    empty.write_bytes(b'')
+    with pytest.raises(ValueError, match='empty'):
+        store.import_conversation(empty)
+
+    blank = tmp_path / 'blank.jsonl'
+    blank.write_text('   \n\n  ', encoding='utf-8')
+    with pytest.raises(ValueError, match='no JSON records'):
+        store.import_conversation(blank)
+
+    binary = tmp_path / 'binary.jsonl'
+    binary.write_bytes(b'\xff\xfe\x00\x01')
+    with pytest.raises(ValueError, match='UTF-8'):
+        store.import_conversation(binary)
+
+    corrupt = tmp_path / 'corrupt.jsonl'
+    corrupt.write_text('{"type":"USER_INPUT"}\nnot-json\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='not valid JSON'):
+        store.import_conversation(corrupt)
+
+    non_obj = tmp_path / 'array.jsonl'
+    non_obj.write_text('[1, 2, 3]\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='JSON object'):
+        store.import_conversation(non_obj)
+
+    unrelated = _write_jsonl(tmp_path / 'unrelated.jsonl', [{'hello': 'world'}])
+    with pytest.raises(ValueError, match='Could not recognize'):
+        store.import_conversation(unrelated)
+
+    mixed = _write_jsonl(
+        tmp_path / 'mixed.jsonl',
+        [
+            {'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'content': 'Hi'},
+            {'type': 'session_meta', 'payload': {'id': 'syn_mix'}},
+        ],
+    )
+    with pytest.raises(ValueError, match='mixes Antigravity and Codex'):
+        store.import_conversation(mixed)
+
+    # Compact Antigravity transcript with truncated_fields MUST be rejected and point to transcript_full.jsonl.
+    compact_ag = _write_jsonl(
+        tmp_path / 'transcript.jsonl',
+        [
+            {
+                'step_index': 0,
+                'type': 'USER_INPUT',
+                'source': 'USER_EXPLICIT',
+                'status': 'DONE',
+                'created_at': '2026-12-01T14:00:00Z',
+                'content': 'Short question.',
+            },
+            {
+                'step_index': 1,
+                'type': 'GENERIC',
+                'source': 'MODEL',
+                'status': 'DONE',
+                'created_at': '2026-12-01T14:00:05Z',
+                'content': 'Truncated synthetic output...',
+                'truncated_fields': ['content'],
+            },
+        ],
+    )
+    with pytest.raises(ValueError, match='transcript_full.jsonl'):
+        store.import_conversation(compact_ag)
+    assert store.list_conversations() == []
+
+    with pytest.raises(ValueError, match='maximum supported size'):
+        read_transcript_source_file(valid_src, max_bytes=32)
+
+    # Reject invalid conversation IDs & symlinked _conversations directory.
+    with pytest.raises(ValueError, match='Invalid conversation identifier'):
+        store.get_conversation('../escape')
+    with pytest.raises(ConversationNotFoundError):
+        store.get_conversation('conv_' + 'a' * 24)
+
+    outside = tmp_path / 'outside-conv'
+    outside.mkdir()
+    store_sym = WorkRecordStore(tmp_path / 'records-sym')
+    (tmp_path / 'records-sym').mkdir()
+    (tmp_path / 'records-sym' / CONVERSATIONS_DIRNAME).symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match='ordinary directory'):
+        store_sym.import_conversation(valid_src)
+
+
+def test_multi_project_link_append_only_unlink_relink_and_archive_tamper(tmp_path):
+    store = WorkRecordStore(tmp_path / 'records')
+    ag_src = _synthetic_antigravity_transcript(tmp_path / 'transcript.jsonl')
+    ag_bytes = ag_src.read_bytes()
+    imported = store.import_conversation(ag_src, title='Shared Maritime Research Chat')
+    cid = imported['conversation']['conversation_id']
+
+    # Link ONE conversation to TWO projects atomically.
+    linked = store.link_conversation(
+        cid,
+        ['proj_alpha', 'proj_beta'],
+        actor=Actor.user('J. Author'),
+        producer='standalone_tool',
+        note='Shared chat covering both papers.',
+        timestamp='2026-12-01T16:10:00+00:00',
+    )
+    assert linked['linked_record_ids'] == ['proj_alpha', 'proj_beta']
+    assert len(linked['entries']) == 2
+    assert store.verify('proj_alpha').valid is True
+    assert store.verify('proj_beta').valid is True
+
+    # Preflight atomicity: attempting to link [proj_gamma, proj_alpha] fails before creating proj_gamma!
+    with pytest.raises(ValueError, match='already linked'):
+        store.link_conversation(cid, ['proj_gamma', 'proj_alpha'])
+    assert not (store.base_dir / 'proj_gamma').exists()
+    assert store.verify('proj_gamma').status == 'empty'
+    assert store.entries('proj_gamma') == []
+
+    # Unlink preflight also refuses without creating an empty directory for an unlinked project!
+    with pytest.raises(ValueError, match='not currently linked'):
+        store.unlink_conversation(cid, ['proj_never_linked'])
+    assert not (store.base_dir / 'proj_never_linked').exists()
+
+    # Archive lists both linked records.
+    all_convs = store.list_conversations()
+    assert len(all_convs) == 1
+    assert all_convs[0]['linked_record_ids'] == ['proj_alpha', 'proj_beta']
+
+    # Unlink from proj_alpha ONLY: appends conversation_unlinked entry, keeps archive intact, keeps proj_beta linked!
+    unlinked = store.unlink_conversation(
+        cid,
+        ['proj_alpha'],
+        actor=Actor.user('J. Author'),
+        producer='standalone_tool',
+        reason='Moved lamp notes solely to Project Beta.',
+        timestamp='2026-12-01T16:20:00+00:00',
+    )
+    assert unlinked['archived_copy_retained'] is True
+    assert store.verify('proj_alpha').valid is True
+    assert [e.entry_type for e in store.entries('proj_alpha')] == [
+        'conversation_linked',
+        'conversation_unlinked',
+    ]
+    assert store.read_conversation_bytes(cid) == ag_bytes  # Archived transcript NEVER deleted!
+
+    # Export of proj_alpha has 0 currently linked transcripts (but keeps link/unlink timeline entries);
+    # Export of proj_beta STILL includes the full transcript!
+    alpha_md = store.export_markdown('proj_alpha')
+    beta_md = store.export_markdown('proj_beta')
+    assert 'No agent conversations are currently linked to this project.' in alpha_md
+    assert 'Moved lamp notes solely to Project Beta.' in alpha_md
+    assert 'Compare two nineteenth-century coastal lantern designs' in beta_md
+
+    # Cannot unlink twice when already unlinked.
+    with pytest.raises(ValueError, match='not currently linked'):
+        store.unlink_conversation(cid, ['proj_alpha'])
+
+    # Re-link back to proj_alpha appends a third chained entry and restores full transcript in export.
+    store.link_conversation(cid, ['proj_alpha'], note='Re-linked for appendix.')
+    assert store.verify('proj_alpha').valid is True
+    assert [e.entry_type for e in store.entries('proj_alpha')] == [
+        'conversation_linked',
+        'conversation_unlinked',
+        'conversation_linked',
+    ]
+    assert 'Compare two nineteenth-century coastal lantern designs' in store.export_markdown('proj_alpha')
+
+    # Tamper with archived transcript bytes on disk: verify() detects mismatch, append() refuses, export() warns safely!
+    archive_file = tmp_path / 'records' / CONVERSATIONS_DIRNAME / cid / CONVERSATION_RAW_FILENAME
+    archive_file.write_bytes(ag_bytes + b' ')
+    tampered_verify = store.verify('proj_beta')
+    assert tampered_verify.valid is False
+    assert tampered_verify.status == 'tampered'
+    assert any(i.code == 'conversation_hash_mismatch' for i in tampered_verify.issues)
+    with pytest.raises(WorkRecordIntegrityError):
+        store.append('proj_beta', actor=Actor.user(), entry_type='author_note', summary='Blocked after archive tamper.')
+    tampered_html = store.export_html('proj_beta')
+    assert 'Integrity warning:' in tampered_html
+    assert 'Archive integrity warning:' in tampered_html
+
+    # Restore bytes, test meta.json provenance tampering detection, then test missing archive after unlink!
+    archive_file.write_bytes(ag_bytes)
+    assert store.verify('proj_beta').valid is True
+
+    meta_file = tmp_path / 'records' / CONVERSATIONS_DIRNAME / cid / 'meta.json'
+    original_meta = meta_file.read_text(encoding='utf-8')
+    tampered_meta = json.loads(original_meta)
+    tampered_meta['source_path'] = '/tampered/fake-path.jsonl'
+    meta_file.write_text(json.dumps(tampered_meta, indent=2) + '\n', encoding='utf-8')
+    meta_verify = store.verify('proj_beta')
+    assert meta_verify.valid is False
+    assert any(i.code == 'conversation_meta_mismatch' for i in meta_verify.issues)
+    # inspect() and export() must agree with verify() and fail closed on meta.json provenance tampering!
+    meta_inspect = store.inspect('proj_beta')
+    assert meta_inspect['verification']['valid'] is False
+    assert meta_inspect['linked_conversations'][0]['integrity_valid'] is False
+    assert 'source_path' in meta_inspect['linked_conversations'][0]['integrity_error']
+    meta_html = store.export_html('proj_beta')
+    meta_md = store.export_markdown('proj_beta')
+    assert 'Archive integrity warning:' in meta_html
+    assert 'Archive integrity warning:' in meta_md
+    meta_file.write_text(original_meta, encoding='utf-8')
+    assert store.verify('proj_beta').valid is True
+
+    store.unlink_conversation(cid, ['proj_alpha', 'proj_beta'])
+    assert store.verify('proj_beta').valid is True
+    archive_file.unlink()
+    missing_verify = store.verify('proj_beta')
+    assert missing_verify.valid is False
+    assert any(i.code == 'missing_conversation_archive' for i in missing_verify.issues)
+
+
+def test_full_export_order_speaker_distinction_no_excerpts_xss_and_outline(tmp_path):
+    store = WorkRecordStore(tmp_path / 'records')
+    ag_src = _synthetic_antigravity_transcript(
+        tmp_path / 'ag_full.jsonl',
+        include_long_body=True,
+        include_xss=True,
+    )
+    cx_src = _synthetic_codex_session(tmp_path / 'codex_full.jsonl', include_xss=True)
+
+    # Record author's own work, manual AI entry, and both linked conversations.
+    store.append(
+        'proj_export',
+        actor=Actor.user('J. Author'),
+        entry_type='author_note',
+        category='author_work',
+        summary='Drafted thesis outline from primary synthetic maritime notes.',
+        timestamp='2026-12-01T13:00:00+00:00',
+    )
+    store.add_manual_ai_entry(
+        'proj_export',
+        event_date='2026-12-01',
+        tool='External Spell Checker',
+        description='Checked hyphenation in section 2.',
+        actor=Actor.user('J. Author'),
+        timestamp='2026-12-01T13:30:00+00:00',
+    )
+    ag_imp = store.import_conversation(ag_src, title='Antigravity Lantern Chat <script>alert(3)</script>')
+    cx_imp = store.import_conversation(cx_src, title='Codex Tide Tables Chat')
+    store.link_conversation(ag_imp['conversation']['conversation_id'], ['proj_export'], note='Primary chat.')
+    store.link_conversation(cx_imp['conversation']['conversation_id'], ['proj_export'], note='Secondary chat.')
+
+    ctx = ExportContext(
+        project_id='proj_export',
+        project_title='Coastal Optics Essay',
+        parent_label='Course: Maritime Studies (Spring 2027)',
+        author_label='Author',
+        generated_at='2026-12-01T18:00:00+00:00',
+    )
+    html_doc = store.export_html('proj_export', context=ctx)
+    md_doc = store.export_markdown('proj_export', context=ctx)
+
+    # 1. Section order preserved: Author's work FIRST -> AI assistance -> Linked conversations -> Timeline -> Verification.
+    assert html_doc.index('id="authors-work"') < html_doc.index('id="ai-assistance"')
+    assert html_doc.index('id="ai-assistance"') < html_doc.index('id="linked-conversations"')
+    assert html_doc.index('id="linked-conversations"') < html_doc.index('id="complete-timeline"')
+    assert html_doc.index('id="complete-timeline"') < html_doc.index('id="chain-verification"')
+
+    assert md_doc.index("## Process summary: Author's work") < md_doc.index('## AI assistance')
+    assert md_doc.index('## AI assistance') < md_doc.index('## Linked agent conversations (full transcripts)')
+    assert md_doc.index('## Linked agent conversations (full transcripts)') < md_doc.index('## Complete evidence timeline')
+    assert md_doc.index('## Complete evidence timeline') < md_doc.index('## Integrity and verification')
+
+    # 2. Conversations are included IN FULL (never excerpted) — end sentinels of >2,000-char turns appear verbatim!
+    for doc in (html_doc, md_doc):
+        assert 'PROMPT_END_SENTINEL_ALPHA' in doc
+        assert 'REPLY_END_SENTINEL_OMEGA' in doc
+        assert 'Draft two follow-up questions I can verify in the printed harbor almanac.' in doc
+        assert 'Three recurring motifs appear: lunar periodicity, calibrated brass gauges, and seasonal equinox tables.' in doc
+        assert 'lookup_synthetic_index' in doc
+        # Codex item_completed mirror must not duplicate the user prompt twice!
+        assert doc.count('List three structural motifs in the synthetic tide-table essays.') == 1
+
+    # 3. Author prompts are structurally and visually distinguished from assistant responses.
+    assert 'transcript-turn--user' in html_doc
+    assert 'data-speaker-role="user"' in html_doc
+    assert 'speaker-badge--user' in html_doc
+    assert 'transcript-turn--assistant' in html_doc
+    assert 'data-speaker-role="assistant"' in html_doc
+    assert 'speaker-badge--assistant' in html_doc
+    assert 'Turn 1 — Author prompt' in html_doc
+    assert 'Turn 2 — Assistant response' in html_doc
+    assert '#### Turn 1 — Author prompt' in md_doc
+    assert '- **Speaker role:** Author prompt' in md_doc
+    assert '- **Speaker role:** Assistant response' in md_doc
+
+    # 4. Complete XSS safety and verbatim Markdown fenced blocks (no raw HTML, no > #, dynamic fences).
+    assert '<script>' not in html_doc
+    assert '<img ' not in html_doc
+    assert '&lt;script&gt;window.convXss = true;&lt;/script&gt;' in html_doc
+    assert '&lt;script&gt;window.codexXss = true;&lt;/script&gt;' in html_doc
+    assert 'http://' not in html_doc and 'https://' not in html_doc
+
+    def assert_verbatim_markdown(markdown_text: str) -> None:
+        in_fence = False
+        fence_len = 0
+        outside_lines: list[str] = []
+        inside_lines: list[str] = []
+        for line in markdown_text.splitlines():
+            assert not line.startswith('> #'), f'Blockquoted heading found in Markdown export: {line!r}'
+            if not in_fence:
+                stripped = line.lstrip()
+                if stripped.startswith('```'):
+                    run = len(stripped) - len(stripped.lstrip('`'))
+                    in_fence = True
+                    fence_len = run
+                    continue
+                outside_lines.append(line)
+            else:
+                stripped = line.strip()
+                if stripped and set(stripped) == {'`'} and len(stripped) >= fence_len:
+                    in_fence = False
+                    fence_len = 0
+                    continue
+                inside_lines.append(line)
+        assert not in_fence, 'Unclosed fenced code block in Markdown export.'
+        outside_text = '\n'.join(outside_lines)
+        inside_text = '\n'.join(inside_lines)
+        assert '<script>' not in outside_text
+        assert '<img ' not in outside_text
+        assert '# Injected Markdown Heading' not in outside_lines
+        assert '## Fake Codex Heading' not in outside_lines
+        assert '<script>window.convXss = true;</script>' in inside_text
+        assert '# Injected Markdown Heading' in inside_text
+        assert '## Fake Codex Heading' in inside_text
+
+    assert_verbatim_markdown(md_doc)
+
+
+def test_codex_harness_wrappers_not_credited_to_author_and_markdown_verbatim_fences(tmp_path):
+    """Codex harness wrappers sent as role=user stay system events, and Markdown fences stay verbatim."""
+    store = WorkRecordStore(tmp_path / 'records')
+    special_body = (
+        '# AGENTS.md synthetic note\n'
+        '<environment_context>keep-visible</environment_context>\n'
+        '<img src=x onerror=alert(1)>\n'
+        'Path C:\\\\notes\\\\draft and *literal* plus snake_case\n'
+        '```python\nprint("nested triple backticks")\n```'
+    )
+    codex_file = _write_jsonl(
+        tmp_path / 'codex_harness.jsonl',
+        [
+            {'timestamp': '2026-12-01T15:00:00Z', 'type': 'session_meta', 'payload': {'id': 'syn_harness_01'}},
+            {'timestamp': '2026-12-01T15:00:01Z', 'type': 'turn_context', 'payload': {'model': 'synthetic-codex-a'}},
+            {
+                'timestamp': '2026-12-01T15:00:02Z',
+                'type': 'response_item',
+                'payload': {
+                    'type': 'message',
+                    'id': 'wrap_agents',
+                    'role': 'user',
+                    'content': [{'type': 'input_text', 'text': '# AGENTS.md instructions for synthetic workspace\nStay local.'}],
+                },
+            },
+            {
+                'timestamp': '2026-12-01T15:00:03Z',
+                'type': 'response_item',
+                'payload': {
+                    'type': 'message',
+                    'id': 'wrap_env',
+                    'role': 'user',
+                    'content': [{'type': 'input_text', 'text': '<environment_context>\n  <shell>zsh</shell>\n</environment_context>'}],
+                },
+            },
+            {
+                'timestamp': '2026-12-01T15:00:04Z',
+                'type': 'response_item',
+                'payload': {
+                    'type': 'message',
+                    'id': 'wrap_user_instr',
+                    'role': 'user',
+                    'content': [{'type': 'input_text', 'text': '<user_instructions>Keep citations verified.</user_instructions>'}],
+                },
+            },
+            {
+                'timestamp': '2026-12-01T15:00:05Z',
+                'type': 'response_item',
+                'payload': {
+                    'type': 'message',
+                    'id': 'wrap_hb',
+                    'role': 'user',
+                    'content': [{'type': 'input_text', 'text': '<heartbeat>tick</heartbeat>'}],
+                },
+            },
+            {
+                'timestamp': '2026-12-01T15:00:06Z',
+                'type': 'response_item',
+                'payload': {
+                    'type': 'message',
+                    'id': 'real_user_1',
+                    'role': 'user',
+                    'content': [{'type': 'input_text', 'text': 'Genuine author prompt:\n' + special_body}],
+                },
+            },
+            {
+                'timestamp': '2026-12-01T15:00:08Z',
+                'type': 'response_item',
+                'payload': {
+                    'type': 'message',
+                    'id': 'real_asst_1',
+                    'role': 'assistant',
+                    'content': [{'type': 'output_text', 'text': 'Genuine assistant answer with <script>alert(9)</script> and ````quad````.'}],
+                },
+            },
+        ],
+    )
+    imp = store.import_conversation(codex_file, fmt='codex', title='Harness Separation Check')
+    conv = imp['conversation']
+    # Only the single genuine author prompt counts as a user prompt; all 4 harness wrappers are system events!
+    assert conv['user_prompt_count'] == 1
+    assert conv['system_event_count'] == 4
+    assert conv['assistant_response_count'] == 1
+
+    store.link_conversation(conv['conversation_id'], ['proj_harness'])
+    md_doc = store.export_markdown('proj_harness')
+    html_doc = store.export_html('proj_harness')
+
+    # Harness wrappers are explicitly labelled and separated from Author prompt.
+    assert html_doc.count('data-speaker-role="user"') == 1
+    assert html_doc.count('data-speaker-role="system"') == 4
+    assert 'Harness context (sent as user role)' in html_doc
+    assert 'Harness context (sent as user role)' in md_doc
+
+    # Dynamic fences: nested ``` uses ```` fence, nested ```` uses ````` fence; no raw HTML or > # outside fences!
+    assert '````text\nGenuine author prompt:' in md_doc
+    assert '`````text\nGenuine assistant answer' in md_doc
+    in_fence = False
+    fence_len = 0
+    outside: list[str] = []
+    inside: list[str] = []
+    for line in md_doc.splitlines():
+        assert not line.startswith('> #')
+        if not in_fence:
+            stripped = line.lstrip()
+            if stripped.startswith('```'):
+                in_fence = True
+                fence_len = len(stripped) - len(stripped.lstrip('`'))
+                continue
+            outside.append(line)
+        else:
+            stripped = line.strip()
+            if stripped and set(stripped) == {'`'} and len(stripped) >= fence_len:
+                in_fence = False
+                fence_len = 0
+                continue
+            inside.append(line)
+    assert not in_fence
+    outside_blob = '\n'.join(outside)
+    inside_blob = '\n'.join(inside)
+    for danger in ('<script>', '<img ', '<environment_context>', '<heartbeat>'):
+        assert danger not in outside_blob
+        assert danger in inside_blob
+    assert 'Path C:\\\\notes\\\\draft and *literal* plus snake_case' in inside_blob
+
+    # 5. Dark-mode @media print resets all new conversation CSS custom properties with paper-safe dark ink.
+    assert '--user-bg: #ffffff;' in html_doc
+    assert '--user-badge-bg: #e6e6e6;' in html_doc
+    assert '--user-badge-ink: #000000;' in html_doc
+    assert 'border: 2px solid #000000;' in html_doc
+    assert '--assistant-bg: #ffffff;' in html_doc
+    assert '--tool-bg: #ffffff;' in html_doc
+
+    # 6. Strict heading hierarchy (single h1, zero skipped levels) & unique DOM IDs.
+    class OutlineParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.headings: list[int] = []
+            self.ids: list[str] = []
+            self.tags: set[str] = set()
+
+        def handle_starttag(self, tag, attrs):
+            self.tags.add(tag)
+            attr_map = dict(attrs)
+            if 'id' in attr_map:
+                self.ids.append(attr_map['id'])
+            if tag in {'h1', 'h2', 'h3', 'h4', 'h5', 'h6'}:
+                self.headings.append(int(tag[1]))
+
+    parser = OutlineParser()
+    parser.feed(html_doc)
+    assert 'script' not in parser.tags
+    assert parser.headings.count(1) == 1
+    assert parser.headings[0] == 1
+    for prev, curr in zip(parser.headings, parser.headings[1:]):
+        assert curr <= prev + 1, f'Skipped heading level: h{prev} -> h{curr}'
+    assert len(parser.ids) == len(set(parser.ids))
+
+
+def test_cli_conversation_import_multi_link_unlink_list_verify_and_export(tmp_path, monkeypatch, capsys):
+    root = tmp_path / 'books'
+    course = _run_cli(root, 'course', 'create', '--term', 'Spring 2027', '--title', 'Maritime History')
+    p1 = _run_cli(root, 'project', 'create', '--title', 'Essay One', '--course', course['id'])
+    p2 = _run_cli(root, 'project', 'create', '--title', 'Essay Two', '--course', course['id'])
+    disabled = _run_cli(root, 'project', 'create', '--title', 'Disabled Standalone')
+
+    ag_src = _synthetic_antigravity_transcript(tmp_path / 'ag.jsonl')
+    cx_src = _synthetic_codex_session(tmp_path / 'codex.jsonl')
+
+    # Importing with a disabled target project OR invalid link note fails cleanly BEFORE archiving!
+    with pytest.raises(ValueError, match='Enable the Project work record'):
+        _run_cli(
+            root,
+            'work-record',
+            'import-conversation',
+            '--file',
+            str(ag_src),
+            '--project',
+            p1['id'],
+            '--project',
+            disabled['id'],
+        )
+    assert _run_cli(root, 'work-record', 'list-conversations')['conversations'] == []
+
+    with pytest.raises(ValueError, match='control characters'):
+        Library(root).import_work_record_conversation(
+            ag_src,
+            project_ids=[p1['id']],
+            note='Bad\x00note',
+        )
+    assert _run_cli(root, 'work-record', 'list-conversations')['conversations'] == []
+
+    # Import Antigravity conversation and link to BOTH p1 and p2 in one CLI command.
+    imp = _run_cli(
+        root,
+        'work-record',
+        'import-conversation',
+        '--file',
+        str(ag_src),
+        '--format',
+        'antigravity',
+        '--title',
+        'Lantern Design Chat',
+        '--project',
+        p1['id'],
+        '--project',
+        p2['id'],
+        '--note',
+        'Covers both essays.',
+    )
+    ag_cid = imp['conversation']['conversation_id']
+    assert imp['linked_project_ids'] == [p1['id'], p2['id']]
+
+    # Import Codex conversation without linking yet, then link via link-conversation as a named agent.
+    cx_imp = _run_cli(
+        root,
+        'work-record',
+        'import-conversation',
+        '--file',
+        str(cx_src),
+        '--format',
+        'codex',
+        '--title',
+        'Tide Table Session',
+    )
+    cx_cid = cx_imp['conversation']['conversation_id']
+    assert cx_imp['linked_project_ids'] == []
+
+    linked_cx = _run_cli(
+        root,
+        'work-record',
+        'link-conversation',
+        p1['id'],
+        '--conversation',
+        cx_cid,
+        '--actor-kind',
+        'agent',
+        '--actor-name',
+        'Codex Assistant',
+    )
+    assert linked_cx['linked_project_ids'] == [p1['id']]
+    assert linked_cx['entries'][0]['actor']['kind'] == 'agent'
+
+    # List conversations library-wide and per-project.
+    all_list = _run_cli(root, 'work-record', 'list-conversations')
+    assert len(all_list['conversations']) == 2
+    p2_list = _run_cli(root, 'work-record', 'list-conversations', p2['id'])
+    assert [c['conversation_id'] for c in p2_list['linked_conversations']] == [ag_cid]
+    assert [c['conversation_id'] for c in p2_list['available_conversations']] == [cx_cid]
+
+    # Unlink Antigravity conversation from p1 via CLI; archive stays intact and p2 stays linked.
+    unlinked = _run_cli(
+        root,
+        'work-record',
+        'unlink-conversation',
+        p1['id'],
+        '--conversation',
+        ag_cid,
+        '--reason',
+        'Moved solely to Essay Two.',
+    )
+    assert unlinked['archived_copy_retained'] is True
+
+    # Verify both chains exit 0 cleanly.
+    for pid in (p1['id'], p2['id']):
+        code, out, err = _cli_main(monkeypatch, capsys, root, 'work-record', 'verify', pid, '--json')
+        assert code == 0 and err == ''
+        assert json.loads(out)['valid'] is True
+
+    # Export Markdown from p1 (has Codex full transcript, NOT Antigravity full transcript) & p2 (has Antigravity full).
+    code1, p1_md, _ = _cli_main(monkeypatch, capsys, root, 'work-record', 'export', p1['id'], '--format', 'md')
+    assert code1 == 0
+    assert 'Tide Table Session' in p1_md
+    assert 'Three recurring motifs appear' in p1_md
+    assert 'Compare two nineteenth-century coastal lantern designs' not in p1_md
+
+    code2, p2_md, _ = _cli_main(monkeypatch, capsys, root, 'work-record', 'export', p2['id'], '--format', 'markdown')
+    assert code2 == 0
+    assert 'Compare two nineteenth-century coastal lantern designs' in p2_md
+
+
+def test_web_conversation_routes_csrf_and_multi_project_workflow(tmp_path):
+    lib = Library(tmp_path / 'books')
+    course = lib.create_course(term='Spring 2027', title='Maritime Seminar')
+    p1 = lib.create_project(title='Paper One', course_id=course['id'])
+    p2 = lib.create_project(title='Paper Two', course_id=course['id'])
+    ag_src = _synthetic_antigravity_transcript(tmp_path / 'ag_web.jsonl')
+    cx_src = _synthetic_codex_session(tmp_path / 'cx_web.jsonl')
+
+    app = create_app(lib, enable_intake_worker=False)
+    with TestClient(app, base_url='http://localhost') as client:
+        headers = _csrf_headers(client)
+
+        # Negative CSRF & cross-origin checks on ALL 3 new conversation POST routes.
+        post_cases = [
+            (
+                f'/api/ui/projects/{p1["id"]}/work-record/conversations/import',
+                {'source_path': str(ag_src), 'format': 'auto'},
+            ),
+            (
+                f'/api/ui/projects/{p1["id"]}/work-record/conversations/link',
+                {'conversation_id': 'conv_' + 'a' * 24},
+            ),
+            (
+                f'/api/ui/projects/{p1["id"]}/work-record/conversations/unlink',
+                {'conversation_id': 'conv_' + 'a' * 24},
+            ),
+        ]
+        for path, fields in post_cases:
+            no_csrf = client.post(
+                path,
+                headers={'Origin': 'http://localhost', 'Content-Type': 'application/json'},
+                json={'fields': fields},
+            )
+            assert no_csrf.status_code == 403, f'Missing CSRF should return 403 on {path}'
+            bad_origin = client.post(
+                path,
+                headers={**headers, 'Origin': 'https://evil.example'},
+                json={'fields': fields},
+            )
+            assert bad_origin.status_code == 403, f'Cross-origin should return 403 on {path}'
+
+        # Import Antigravity & Codex transcripts into Paper One.
+        imp_ag = client.post(
+            f'/api/ui/projects/{p1["id"]}/work-record/conversations/import',
+            headers=headers,
+            json={
+                'fields': {
+                    'source_path': str(ag_src),
+                    'format': 'antigravity',
+                    'title': 'Web Lantern Chat',
+                    'note': 'Imported over UI.',
+                }
+            },
+        )
+        assert imp_ag.status_code == 200
+        wr1 = imp_ag.json()['data']['work_record']
+        assert len(wr1['linked_conversations']) == 1
+        ag_cid = wr1['linked_conversations'][0]['conversation_id']
+
+        imp_cx = client.post(
+            f'/api/ui/projects/{p1["id"]}/work-record/conversations/import',
+            headers=headers,
+            json={'fields': {'source_path': str(cx_src), 'format': 'auto', 'title': 'Web Codex Chat'}},
+        )
+        assert imp_cx.status_code == 200
+        assert len(imp_cx.json()['data']['work_record']['linked_conversations']) == 2
+
+        # Link already-archived Antigravity conversation to Paper Two.
+        link_p2 = client.post(
+            f'/api/ui/projects/{p2["id"]}/work-record/conversations/link',
+            headers=headers,
+            json={'fields': {'conversation_id': ag_cid, 'note': 'Shared with Paper Two.'}},
+        )
+        assert link_p2.status_code == 200
+        assert len(link_p2.json()['data']['work_record']['linked_conversations']) == 1
+
+        # Unlink from Paper One via UI route (appends entry, retains archive).
+        unlink_p1 = client.post(
+            f'/api/ui/projects/{p1["id"]}/work-record/conversations/unlink',
+            headers=headers,
+            json={'fields': {'conversation_id': ag_cid, 'reason': 'Belongs to Paper Two.'}},
+        )
+        assert unlink_p1.status_code == 200
+        assert len(unlink_p1.json()['data']['work_record']['linked_conversations']) == 1
+        assert 'remains intact' in unlink_p1.json()['data']['message'].lower()
+
+        # Read-only JSON APIs report expected linked & available conversations.
+        api_all = client.get('/api/work-record/conversations')
+        assert api_all.status_code == 200
+        assert len(api_all.json()['conversations']) == 2
+        api_p2 = client.get(f'/api/projects/{p2["id"]}/work-record/conversations')
+        assert api_p2.status_code == 200
+        assert len(api_p2.json()['linked_conversations']) == 1
+        assert len(api_p2.json()['available_conversations']) == 1
+
+        # Export HTML from Paper Two includes the full Antigravity conversation.
+        exp = client.post(
+            f'/api/ui/projects/{p2["id"]}/work-record/export',
+            headers=headers,
+            json={'fields': {'format': 'html'}},
+        )
+        assert exp.status_code == 200
+        assert 'Compare two nineteenth-century coastal lantern designs' in exp.text
+        assert 'transcript-turn--user' in exp.text
+        assert 'transcript-turn--assistant' in exp.text
+
+        # Missing conversation ID returns 404; bad source path returns 400.
+        not_found = client.post(
+            f'/api/ui/projects/{p2["id"]}/work-record/conversations/link',
+            headers=headers,
+            json={'fields': {'conversation_id': 'conv_' + 'b' * 24}},
+        )
+        assert not_found.status_code == 404
+        bad_path = client.post(
+            f'/api/ui/projects/{p2["id"]}/work-record/conversations/import',
+            headers=headers,
+            json={'fields': {'source_path': str(tmp_path / 'does-not-exist.jsonl'), 'format': 'auto'}},
+        )
+        assert bad_path.status_code == 400
+
+
+def test_archived_conversations_survive_rebuild_compaction_and_backup_restore(tmp_path):
+    root = tmp_path / 'books'
+    source = docx(root / 'Fixture' / 'Source.docx', [('Heading1', 'Chapter 1'), 'Lantern optics along the coast.'])
+    lib = seed(root, [{'title': 'Coastal Optics', 'author': 'J. Author', 'paths': [source]}])
+    course = lib.create_course(term='Spring 2027', title='Maritime Seminar')
+    project = lib.create_project(title='Final Essay', course_id=course['id'])
+
+    ag_src = _synthetic_antigravity_transcript(tmp_path / 'outside_ag.jsonl')
+    ag_bytes = ag_src.read_bytes()
+    imported = lib.import_work_record_conversation(
+        ag_src,
+        fmt='auto',
+        title='Durable Lantern Chat',
+        project_ids=[project['id']],
+    )
+    cid = imported['conversation']['conversation_id']
+
+    # Delete original source file OUTSIDE the library to prove the archived copy is wholly self-contained!
+    ag_src.unlink()
+
+    archive_file = lib.state / WORK_RECORDS_DIRNAME / CONVERSATIONS_DIRNAME / cid / CONVERSATION_RAW_FILENAME
+    assert archive_file.is_file()
+    assert archive_file.read_bytes() == ag_bytes
+
+    # Rebuild exact index, compact storage, archive/unarchive, pause work record: archived copy never deleted!
+    lib.sync(rebuild=True, semantic=False)
+    report = storage(lib, compact=True)
+    assert report['components']['work-records']['files'] >= 4
+    lib.archive_project(project['id'])
+    lib.unarchive_project(project['id'])
+    lib.set_project_work_record(project['id'], enabled=False)
+
+    assert archive_file.read_bytes() == ag_bytes
+    assert lib.verify_work_record(project['id'])['valid'] is True
+
+    # Backup and restore entire library to a brand-new filesystem path: hashes & full export remain intact!
+    restored_root = tmp_path / 'restored-books'
+    shutil.copytree(root, restored_root)
+    restored = Library(restored_root)
+    assert restored.verify_work_record(project['id'])['valid'] is True
+    assert restored.work_record_store().read_conversation_bytes(cid) == ag_bytes
+    restored_html = restored.export_work_record(project['id'], fmt='html')['content']
+    assert 'Compare two nineteenth-century coastal lantern designs' in restored_html
+
+
+def test_atomic_staged_import_crash_recovery_and_fsync_durability(tmp_path, monkeypatch):
+    """Interrupted archive import leaves no corrupt half-directory and verifies fsync inode ordering."""
+    store = WorkRecordStore(tmp_path / 'work-records')
+    ag_src = _synthetic_antigravity_transcript(tmp_path / 'staged_ag.jsonl')
+    raw_bytes = ag_src.read_bytes()
+
+    real_rename = os.rename
+    real_fsync = os.fsync
+    events: list[tuple[str, tuple[int, int] | None]] = []
+
+    def traced_fsync(fd: int) -> None:
+        st = os.fstat(fd)
+        events.append(('fsync', (st.st_dev, st.st_ino)))
+        real_fsync(fd)
+
+    def traced_rename(src, dst) -> None:
+        events.append(('rename', None))
+        real_rename(src, dst)
+
+    # 1. Simulate crash right at atomic directory publish (os.rename): no partial conv_<id> visible.
+    def failing_rename(src, dst):
+        raise OSError('simulated power loss before archive publish')
+
+    monkeypatch.setattr(os, 'rename', failing_rename)
+    with pytest.raises(OSError, match='simulated power loss'):
+        store.import_conversation(ag_src, title='Interrupted Lantern Import')
+
+    conv_root = store.base_dir / CONVERSATIONS_DIRNAME
+    assert store.list_conversations() == []
+    assert not any(entry.name.startswith('conv_') for entry in os.scandir(conv_root))
+
+    # 2. Leave an abandoned .importing-* staging directory as if the process died mid-write before cleanup.
+    stale_staging = conv_root / '.importing-conv_stale_abandoned'
+    stale_staging.mkdir(parents=True)
+    (stale_staging / CONVERSATION_RAW_FILENAME).write_bytes(b'partial')
+    assert store.list_conversations() == []
+
+    # 3. Retry import cleanly: publishes atomically, verifies exact inode fsync order around os.rename.
+    monkeypatch.setattr(os, 'rename', traced_rename)
+    monkeypatch.setattr(os, 'fsync', traced_fsync)
+    imported = store.import_conversation(ag_src, title='Recovered Lantern Import')
+    cid = imported['conversation']['conversation_id']
+
+    assert imported['already_imported'] is False
+    assert not stale_staging.exists()
+    assert store.read_conversation_bytes(cid) == raw_bytes
+
+    conv_dir = conv_root / cid
+    raw_inode = (os.stat(conv_dir / CONVERSATION_RAW_FILENAME).st_dev, os.stat(conv_dir / CONVERSATION_RAW_FILENAME).st_ino)
+    meta_inode = (os.stat(conv_dir / CONVERSATION_META_FILENAME).st_dev, os.stat(conv_dir / CONVERSATION_META_FILENAME).st_ino)
+    dir_inode = (os.stat(conv_dir).st_dev, os.stat(conv_dir).st_ino)
+    root_inode = (os.stat(conv_root).st_dev, os.stat(conv_root).st_ino)
+
+    rename_idx = [i for i, (kind, _) in enumerate(events) if kind == 'rename']
+    assert len(rename_idx) == 1
+    before_rename = [inode for kind, inode in events[: rename_idx[0]] if kind == 'fsync']
+    after_rename = [inode for kind, inode in events[rename_idx[0] + 1 :] if kind == 'fsync']
+
+    # transcript.jsonl, meta.json, and staging_dir (same inode as conv_dir) MUST fsync BEFORE os.rename!
+    assert raw_inode in before_rename
+    assert meta_inode in before_rename
+    assert dir_inode in before_rename
+    # conv_root MUST fsync AFTER os.rename!
+    assert root_inode in after_rename
+    # Private archived conversation files must be owner-only (0o600).
+    assert stat.S_IMODE(os.stat(conv_dir / CONVERSATION_RAW_FILENAME).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(conv_dir / CONVERSATION_META_FILENAME).st_mode) == 0o600
+
+
+def test_conversation_link_and_unlink_recover_pending_and_flush_governance(tmp_path):
+    """Multi-project link AND unlink recover staged pending.json and flush pending governance events first."""
+    # Part A: Standalone store recovers staged pending.json before BOTH link_conversation AND unlink_conversation.
+    store = WorkRecordStore(tmp_path / 'standalone-records')
+    ag_src = _synthetic_antigravity_transcript(tmp_path / 'pending_ag.jsonl')
+    cid = store.import_conversation(ag_src, title='Pending Recovery Chat')['conversation']['conversation_id']
+
+    first = store.append('proj_alpha', actor=Actor.user(), entry_type='author_note', summary='Opening note.')
+    staged = build_entry(
+        record_id='proj_alpha',
+        seq=2,
+        prev_hash=first.content_hash,
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Interrupted note before head commit.',
+    )
+    pending_payload = build_pending(
+        record_id='proj_alpha',
+        expected_entry_count=1,
+        expected_head_seq=1,
+        expected_head_hash=first.content_hash,
+        entry=staged,
+    )
+    alpha_dir = store.base_dir / 'proj_alpha'
+    (alpha_dir / PENDING_FILENAME).write_text(json.dumps(pending_payload) + '\n', encoding='utf-8')
+    with (alpha_dir / LOG_FILENAME).open('ab') as log_stream:
+        log_stream.write((canonical_json(staged.to_dict()) + '\n').encode('utf-8'))
+
+    linked = store.link_conversation(cid, ['proj_alpha', 'proj_beta'], note='Shared after recovery.')
+    assert linked['linked_record_ids'] == ['proj_alpha', 'proj_beta']
+    assert not (alpha_dir / PENDING_FILENAME).exists()
+    alpha_entries = store.entries('proj_alpha')
+    assert [e.seq for e in alpha_entries] == [1, 2, 3]
+    assert alpha_entries[1].entry_id == staged.entry_id
+    assert alpha_entries[2].entry_type == 'conversation_linked'
+    assert store.verify('proj_alpha').valid is True
+    assert store.verify('proj_beta').valid is True
+
+    # Now leave another staged pending.json on proj_alpha and verify unlink_conversation recovers it before unlinking!
+    staged_before_unlink = build_entry(
+        record_id='proj_alpha',
+        seq=4,
+        prev_hash=alpha_entries[-1].content_hash,
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Interrupted note before unlink.',
+    )
+    pending_unlink_payload = build_pending(
+        record_id='proj_alpha',
+        expected_entry_count=3,
+        expected_head_seq=3,
+        expected_head_hash=alpha_entries[-1].content_hash,
+        entry=staged_before_unlink,
+    )
+    (alpha_dir / PENDING_FILENAME).write_text(json.dumps(pending_unlink_payload) + '\n', encoding='utf-8')
+    with (alpha_dir / LOG_FILENAME).open('ab') as log_stream:
+        log_stream.write((canonical_json(staged_before_unlink.to_dict()) + '\n').encode('utf-8'))
+
+    unlinked = store.unlink_conversation(cid, ['proj_alpha'], reason='Unlinked after recovery.')
+    assert unlinked['unlinked_record_ids'] == ['proj_alpha']
+    assert not (alpha_dir / PENDING_FILENAME).exists()
+    alpha_after = store.entries('proj_alpha')
+    assert [e.seq for e in alpha_after] == [1, 2, 3, 4, 5]
+    assert alpha_after[3].entry_id == staged_before_unlink.entry_id
+    assert alpha_after[4].entry_type == 'conversation_unlinked'
+    assert store.verify('proj_alpha').valid is True
+
+    # Part B: Reading Room flushes work_record_pending_event before BOTH link AND unlink!
+    lib = Library(tmp_path / 'library-books')
+    lib.root.mkdir(parents=True)
+    standalone = lib.create_project(title='Pending Governance Essay')
+    assert standalone['work_record_enabled'] is False
+
+    projects_file = lib.state / 'projects.json'
+    raw_projects = json.loads(projects_file.read_text(encoding='utf-8'))
+    raw_projects['projects'][standalone['id']]['work_record_pending_event'] = {
+        'entry_id': 'wre_pending_enable_01',
+        'entry_type': 'work_record_enabled',
+        'producer': 'reading_room',
+        'summary': 'Enabled Project work record.',
+        'details': {'enabled': True, 'source': 'project'},
+        'target_updates': {'work_record_enabled': True},
+    }
+    projects_file.write_text(json.dumps(raw_projects, indent=2) + '\n', encoding='utf-8')
+
+    imp = lib.import_work_record_conversation(
+        ag_src,
+        title='Governance Flush Chat',
+        project_ids=[standalone['id']],
+    )
+    lib_cid = imp['conversation']['conversation_id']
+    assert imp['linked_project_ids'] == [standalone['id']]
+    reloaded = json.loads(projects_file.read_text(encoding='utf-8'))
+    assert reloaded['projects'][standalone['id']]['work_record_enabled'] is True
+    assert reloaded['projects'][standalone['id']]['work_record_pending_event'] is None
+    wr = lib.project_work_record(standalone['id'])
+    assert [e['entry_type'] for e in wr['entries']] == ['work_record_enabled', 'conversation_linked']
+    assert wr['verification']['valid'] is True
+
+    # Stage a pending re-enable governance event on standalone, then call unlink_work_record_conversation!
+    raw_projects2 = json.loads(projects_file.read_text(encoding='utf-8'))
+    raw_projects2['projects'][standalone['id']]['work_record_pending_event'] = {
+        'entry_id': 'wre_pending_reenable_02',
+        'entry_type': 'work_record_enabled',
+        'producer': 'reading_room',
+        'summary': 'Enabled Project work record.',
+        'details': {'enabled': True, 'source': 'project'},
+        'target_updates': {'work_record_enabled': True, 'title': 'Renamed After Flush'},
+    }
+    projects_file.write_text(json.dumps(raw_projects2, indent=2) + '\n', encoding='utf-8')
+
+    unlinked_lib = lib.unlink_work_record_conversation(
+        lib_cid,
+        [standalone['id']],
+        reason='Flush pending governance before unlink.',
+    )
+    assert unlinked_lib['unlinked_project_ids'] == [standalone['id']]
+    reloaded2 = json.loads(projects_file.read_text(encoding='utf-8'))
+    assert reloaded2['projects'][standalone['id']]['work_record_pending_event'] is None
+    assert reloaded2['projects'][standalone['id']]['title'] == 'Renamed After Flush'
+    wr2 = lib.project_work_record(standalone['id'])
+    assert [e['entry_type'] for e in wr2['entries']] == [
+        'work_record_enabled',
+        'conversation_linked',
+        'work_record_enabled',
+        'conversation_unlinked',
+    ]
+    assert wr2['verification']['valid'] is True
+
+
+def test_conversation_boundary_hardening_surrogates_null_meta_symlinks_and_semantics(tmp_path):
+    """Verify strict handling of surrogates, JSON null metadata, symlinks, semantics, and Markdown & escaping."""
+    store = WorkRecordStore(tmp_path / 'hardening-records')
+    ag_src = _synthetic_antigravity_transcript(tmp_path / 'base_ag.jsonl')
+
+    # 1. Direct user-supplied unpaired UTF-16 surrogates raise ValueError, never UnicodeEncodeError.
+    with pytest.raises(ValueError, match='surrogate'):
+        store.import_conversation(str(tmp_path / 'bad_\ud800.jsonl'))
+    with pytest.raises(ValueError, match='surrogate'):
+        store.import_conversation(ag_src, title='Broken \ud800 title')
+
+    # 2. Byte-identical transcript containing JSON \ud800 escape imports identically & exports valid UTF-8.
+    surrogate_file = tmp_path / 'surrogate_escaped_ag.jsonl'
+    raw_surrogate_bytes = (
+        '{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",'
+        '"created_at":"2026-12-01T14:00:00Z","content":"Inspect glyph \\ud800 in synthetic notes."}\n'
+        '{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",'
+        '"created_at":"2026-12-01T14:00:04Z","model":"synthetic-v1","content":"Reply with \\ud800 glyph."}\n'
+    ).encode('utf-8')
+    surrogate_file.write_bytes(raw_surrogate_bytes)
+    imp = store.import_conversation(surrogate_file, title='Ampersand &lt;script&gt; & Lanterns')
+    cid = imp['conversation']['conversation_id']
+    assert store.read_conversation_bytes(cid) == raw_surrogate_bytes
+
+    # Reject surrogates in link note, unlink reason, and timestamp upfront without creating record dir.
+    with pytest.raises(ValueError, match='surrogate'):
+        store.link_conversation(cid, ['proj_never_created'], note='Bad \ud800 note')
+    with pytest.raises(ValueError, match='ISO-8601'):
+        store.link_conversation(cid, ['proj_never_created'], timestamp='not-a-timestamp')
+    assert not (store.base_dir / 'proj_never_created').exists()
+
+    # 3. Domain attribution semantics forbid recording conversation_linked under author_work or user_attested.
+    with pytest.raises(ValueError, match="category 'ai_assistance'"):
+        store.append(
+            'proj_sem',
+            actor=Actor.user(),
+            entry_type='conversation_linked',
+            category='author_work',
+            summary='Invalid category.',
+        )
+    with pytest.raises(ValueError, match="attestation 'system_recorded'"):
+        store.append(
+            'proj_sem',
+            actor=Actor.user(),
+            entry_type='conversation_unlinked',
+            category='ai_assistance',
+            attestation='user_attested',
+            summary='Invalid attestation.',
+        )
+
+    # 4. Link and export valid UTF-8 HTML & Markdown; Markdown _md_inline escapes & before < and >.
+    store.link_conversation(cid, ['proj_clean'])
+    md_out = store.export_markdown('proj_clean')
+    html_out = store.export_html('proj_clean')
+    md_out.encode('utf-8')
+    html_out.encode('utf-8')
+    assert 'Ampersand &amp;lt;script&amp;gt; &amp; Lanterns' in md_out
+    assert 'Ampersand &amp;lt;script&amp;gt; &amp; Lanterns' in html_out
+
+    # 4b. Codex JSON escapes carrying lone UTF-16 surrogates in role, payload.type, item.type, and exit_code export valid UTF-8.
+    codex_surrogate_file = tmp_path / 'codex_surrogate_fields.jsonl'
+    codex_surrogate_bytes = (
+        '{"timestamp":"2026-12-01T15:00:00Z","type":"session_meta","payload":{"id":"syn_surr_cx"}}\n'
+        '{"timestamp":"2026-12-01T15:00:01Z","type":"response_item","payload":{"type":"message","role":"sys\\ud800role","content":"Check."}}\n'
+        '{"timestamp":"2026-12-01T15:00:02Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","command":"echo hi","exit_code":"err\\ud800"}}}\n'
+    ).encode('utf-8')
+    codex_surrogate_file.write_bytes(codex_surrogate_bytes)
+    cx_surr_cid = store.import_conversation(codex_surrogate_file, fmt='codex')['conversation']['conversation_id']
+    assert store.read_conversation_bytes(cx_surr_cid) == codex_surrogate_bytes
+    store.link_conversation(cx_surr_cid, ['proj_cx_surr'])
+    store.export_html('proj_cx_surr').encode('utf-8')
+    store.export_markdown('proj_cx_surr').encode('utf-8')
+
+    # 5. JSON null meta.json fails closed across verify(), get_conversation(), and list_conversations().
+    conv_dir = store.base_dir / CONVERSATIONS_DIRNAME / cid
+    meta_path = conv_dir / CONVERSATION_META_FILENAME
+    saved_meta = meta_path.read_bytes()
+    meta_path.write_text('null\n', encoding='utf-8')
+    assert store.verify('proj_clean').valid is False
+    with pytest.raises(WorkRecordIntegrityError):
+        store.get_conversation(cid)
+    listed = store.list_conversations()
+    by_id = {row['conversation_id']: row for row in listed}
+    assert set(by_id) == {cid, cx_surr_cid}
+    assert by_id[cid]['integrity_valid'] is False
+    assert by_id[cx_surr_cid]['integrity_valid'] is True
+    meta_path.write_bytes(saved_meta)
+    assert store.verify('proj_clean').valid is True
+
+    # 6. Symlinked transcript.jsonl inside archive and symlinked _conversations/.lock fail closed.
+    decoy = tmp_path / 'decoy.jsonl'
+    decoy.write_bytes(raw_surrogate_bytes)
+    raw_path = conv_dir / CONVERSATION_RAW_FILENAME
+    raw_path.unlink()
+    raw_path.symlink_to(decoy)
+    assert store.verify('proj_clean').valid is False
+    with pytest.raises(WorkRecordIntegrityError, match='ordinary file'):
+        store.read_conversation_bytes(cid)
+    raw_path.unlink()
+    raw_path.write_bytes(raw_surrogate_bytes)
+
+    lock_path = store.base_dir / CONVERSATIONS_DIRNAME / LOCK_FILENAME
+    if lock_path.exists():
+        lock_path.unlink()
+    lock_path.symlink_to(decoy)
+    with pytest.raises(ValueError, match='lock file must be an ordinary file'):
+        store.get_conversation(cid)
+    with pytest.raises(ValueError, match='lock file must be an ordinary file'):
+        store.list_conversations()
+
+
+def test_conversation_web_post_save_refresh_failure_returns_http_200(tmp_path, monkeypatch):
+    """After durable import/link/unlink commits, a post-save refresh error returns HTTP 200 + warning."""
+    lib = Library(tmp_path / 'books')
+    lib.root.mkdir(parents=True)
+    course = lib.create_course(term='Spring 2027', title='Seminar')
+    p1 = lib.create_project(title='Paper Alpha', course_id=course['id'])
+    p2 = lib.create_project(title='Paper Beta', course_id=course['id'])
+    standalone = lib.create_project(title='Standalone Essay')
+
+    ag_src = _synthetic_antigravity_transcript(tmp_path / 'web_refresh_ag.jsonl')
+    app = create_app(lib, enable_intake_worker=False)
+
+    # First verify enabling a standalone project returns available_conversations in its snapshot!
+    pre = lib.import_work_record_conversation(ag_src, title='Pre-Archived Chat')
+    pre_cid = pre['conversation']['conversation_id']
+    toggled = lib.set_project_work_record(standalone['id'], enabled=True)
+    assert toggled['work_record'] is not None
+    assert [c['conversation_id'] for c in toggled['work_record']['available_conversations']] == [pre_cid]
+
+    cx_src = _synthetic_codex_session(tmp_path / 'web_refresh_cx.jsonl')
+
+    def failing_snapshot(_project_id: str):
+        raise RuntimeError('simulated post-save refresh failure')
+
+    with TestClient(app, base_url='http://localhost') as client:
+        headers = _csrf_headers(client)
+
+        monkeypatch.setattr(lib, 'project_work_record', failing_snapshot)
+
+        # 1. Import route commits durably and still returns HTTP 200 with saved_entry + unavailable status.
+        imp_resp = client.post(
+            f'/api/ui/projects/{p1["id"]}/work-record/conversations/import',
+            headers=headers,
+            json={'fields': {'source_path': str(cx_src), 'format': 'codex', 'title': 'Codex Refresh Test'}},
+        )
+        assert imp_resp.status_code == 200
+        imp_data = imp_resp.json()['data']
+        assert 'Imported and linked Codex session log' in imp_data['message']
+        assert 'Your change was saved' in imp_data['error']
+        assert imp_data['work_record']['verification']['status'] == 'unavailable'
+        assert len(imp_data['work_record']['entries']) == 1
+        assert imp_data['work_record']['entries'][0]['entry_type'] == 'conversation_linked'
+
+        # 2. Link route commits durably and still returns HTTP 200 + warning.
+        link_resp = client.post(
+            f'/api/ui/projects/{p2["id"]}/work-record/conversations/link',
+            headers=headers,
+            json={'fields': {'conversation_id': pre_cid, 'note': 'Linked with refresh failure.'}},
+        )
+        assert link_resp.status_code == 200
+        link_data = link_resp.json()['data']
+        assert 'Linked conversation' in link_data['message']
+        assert 'Your change was saved' in link_data['error']
+        assert link_data['work_record']['entries'][0]['entry_type'] == 'conversation_linked'
+
+        # 3. Unlink route commits durably and still returns HTTP 200 + warning.
+        unlink_resp = client.post(
+            f'/api/ui/projects/{p2["id"]}/work-record/conversations/unlink',
+            headers=headers,
+            json={'fields': {'conversation_id': pre_cid, 'reason': 'Unlinked with refresh failure.'}},
+        )
+        assert unlink_resp.status_code == 200
+        unlink_data = unlink_resp.json()['data']
+        assert 'remains intact' in unlink_data['message']
+        assert 'Your change was saved' in unlink_data['error']
+        assert unlink_data['work_record']['entries'][0]['entry_type'] == 'conversation_unlinked'
+
+
+def test_malformed_conversation_link_fails_verify_and_session_id_and_u2028_parse_safely(tmp_path):
+    """Malformed links fail closed, control session IDs sanitize cleanly, and U+2028/U+2029/NEL parse safely."""
+    store = WorkRecordStore(tmp_path / 'records')
+
+    # Malformed conversation_linked entry omitting content_sha256 MUST fail verify() with invalid_conversation_link.
+    store.append(
+        'proj_malformed',
+        actor=Actor.user(),
+        entry_type='conversation_linked',
+        category='ai_assistance',
+        attestation='system_recorded',
+        summary='Malformed conversation link without digest.',
+        details={'conversation_id': 'conv_' + '0' * 24},
+    )
+    malformed_res = store.verify('proj_malformed')
+    assert malformed_res.valid is False
+    assert any(issue.code == 'invalid_conversation_link' for issue in malformed_res.issues)
+
+    # Missing conversation_id or mismatched conversation_id/content_sha256 also fails verify().
+    store.append(
+        'proj_mismatch',
+        actor=Actor.user(),
+        entry_type='conversation_linked',
+        category='ai_assistance',
+        attestation='system_recorded',
+        summary='Mismatched conversation_id vs digest.',
+        details={'conversation_id': 'conv_' + 'a' * 24, 'content_sha256': 'b' * 64},
+    )
+    mismatch_res = store.verify('proj_mismatch')
+    assert mismatch_res.valid is False
+    assert any(issue.code == 'invalid_conversation_link' for issue in mismatch_res.issues)
+
+    # Codex session_meta.payload.id containing newlines/control chars sanitizes before title & meta.json.
+    ctrl_session = _write_jsonl(
+        tmp_path / 'codex_ctrl_session.jsonl',
+        [
+            {
+                'timestamp': '2026-12-01T15:00:00Z',
+                'type': 'session_meta',
+                'payload': {'id': 'sess\n123\tbad\x07id', 'model_provider': 'synthetic_provider'},
+            },
+            {
+                'timestamp': '2026-12-01T15:00:02Z',
+                'type': 'response_item',
+                'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Synthetic check.'}]},
+            },
+        ],
+    )
+    imp_ctrl = store.import_conversation(ctrl_session)
+    ctrl_cid = imp_ctrl['conversation']['conversation_id']
+    assert '\n' not in imp_ctrl['conversation']['title']
+    assert '\t' not in imp_ctrl['conversation']['title']
+    assert '\x07' not in imp_ctrl['conversation']['title']
+    assert store.get_conversation(ctrl_cid).title == imp_ctrl['conversation']['title']
+    store.link_conversation(ctrl_cid, ['proj_ctrl'])
+    assert store.verify('proj_ctrl').valid is True
+
+    # Control-only session ID falls back cleanly to raw_filename.
+    ctrl_only = _write_jsonl(
+        tmp_path / 'fallback_rollout.jsonl',
+        [
+            {
+                'timestamp': '2026-12-01T15:01:00Z',
+                'type': 'session_meta',
+                'payload': {'id': '\n\t\x07\x1f', 'model_provider': 'synthetic_provider'},
+            },
+            {
+                'timestamp': '2026-12-01T15:01:02Z',
+                'type': 'response_item',
+                'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Fallback check.'}]},
+            },
+        ],
+    )
+    imp_fb = store.import_conversation(ctrl_only)
+    assert 'fallback_rollout.jsonl' in imp_fb['conversation']['title']
+    assert store.get_conversation(imp_fb['conversation']['conversation_id']).source_session_id == ''
+
+    # Valid UTF-8 JSONL containing literal U+2028, U+2029, and U+0085 (NEL) inside JSON strings parses cleanly.
+    unicode_sep_file = tmp_path / 'unicode_separators_ag.jsonl'
+    raw_sep_bytes = (
+        '{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",'
+        '"created_at":"2026-12-01T14:00:00Z","content":"Alpha\u2028Beta\u2029Gamma\u0085Delta"}\n'
+        '{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",'
+        '"created_at":"2026-12-01T14:00:04Z","model":"syn-v1","content":"Preserved line separators."}\n'
+    ).encode('utf-8')
+    unicode_sep_file.write_bytes(raw_sep_bytes)
+    imp_sep = store.import_conversation(unicode_sep_file, title='Unicode Separator Notes')
+    sep_cid = imp_sep['conversation']['conversation_id']
+    assert store.read_conversation_bytes(sep_cid) == raw_sep_bytes
+    store.link_conversation(sep_cid, ['proj_sep'])
+    assert 'Alpha\u2028Beta\u2029Gamma\u0085Delta' in store.export_markdown('proj_sep')
+
+
+def test_multi_project_two_phase_rollback_partial_failure_and_nofollow_sync(tmp_path, monkeypatch):
+    """Two-phase pending rollback, honest partial failure reporting, O_NOFOLLOW/O_NONBLOCK guards, and lock-race retry."""
+    import book_library.work_record.store as store_mod
+
+    store = WorkRecordStore(tmp_path / 'records')
+    ag_src = _synthetic_antigravity_transcript(tmp_path / 'two_phase_ag.jsonl')
+    cid = store.import_conversation(ag_src, title='Two-Phase Chat')['conversation']['conversation_id']
+
+    # 1. Phase 1 staging failure on target 2 rolls back target 1's pending.json with zero committed writes.
+    real_atomic_write_json = store_mod._atomic_write_json
+
+    def fail_stage_second(path: Path, payload: dict):
+        if path.name == PENDING_FILENAME and path.parent.name == 'proj_two':
+            raise OSError('simulated staging disk full on proj_two')
+        return real_atomic_write_json(path, payload)
+
+    monkeypatch.setattr(store_mod, '_atomic_write_json', fail_stage_second)
+    with pytest.raises(OSError, match='simulated staging disk full'):
+        store.link_conversation(cid, ['proj_one', 'proj_two'])
+    monkeypatch.setattr(store_mod, '_atomic_write_json', real_atomic_write_json)
+    assert not (store.base_dir / 'proj_one' / PENDING_FILENAME).exists()
+    assert not (store.base_dir / 'proj_two' / PENDING_FILENAME).exists()
+    assert store.entries('proj_one') == []
+    assert store.entries('proj_two') == []
+
+    # 2. Phase 2 append failure on target 2 after target 1 committed cleans target 3's pending,
+    #    retains target 2's pending for recovery, and names committed vs failed vs unstarted records.
+    real_open_ordinary = store_mod._open_ordinary_file
+
+    def fail_append_second(path: Path, flags: int, label: str, *, mode: int = 0o600) -> int:
+        if path.name == LOG_FILENAME and path.parent.name == 'proj_two' and (flags & os.O_APPEND):
+            raise OSError('simulated I/O error appending proj_two')
+        return real_open_ordinary(path, flags, label, mode=mode)
+
+    monkeypatch.setattr(store_mod, '_open_ordinary_file', fail_append_second)
+    with pytest.raises(OSError) as exc_info:
+        store.link_conversation(cid, ['proj_one', 'proj_two', 'proj_three'])
+    monkeypatch.setattr(store_mod, '_open_ordinary_file', real_open_ordinary)
+
+    msg = str(exc_info.value)
+    assert 'proj_one' in msg and 'proj_two' in msg and 'proj_three' in msg
+    assert len(store.entries('proj_one')) == 1
+    assert (store.base_dir / 'proj_two' / PENDING_FILENAME).exists()
+    assert not (store.base_dir / 'proj_three' / PENDING_FILENAME).exists()
+    assert store.entries('proj_three') == []
+    # Recovery on proj_two cleanly discards the unappended staged pending.json!
+    recovered = store.recover('proj_two')
+    assert recovered.valid is True
+    assert not (store.base_dir / 'proj_two' / PENDING_FILENAME).exists()
+
+    # 3. Symlinked target_dir refused before mkdir, and symlinked/FIFO files refused via O_NOFOLLOW|O_NONBLOCK.
+    outside_dir = tmp_path / 'outside_dir'
+    outside_dir.mkdir()
+    sym_rec = store.base_dir / 'proj_symlink'
+    sym_rec.symlink_to(outside_dir)
+    with pytest.raises(ValueError, match='ordinary directory'):
+        store.append('proj_symlink', actor=Actor.user(), entry_type='author_note', summary='Blocked.')
+
+    decoy_file = tmp_path / 'decoy_chain.jsonl'
+    decoy_file.write_text('', encoding='utf-8')
+    sym_log_dir = store.base_dir / 'proj_symlog'
+    sym_log_dir.mkdir()
+    (sym_log_dir / LOG_FILENAME).symlink_to(decoy_file)
+    with pytest.raises(ValueError, match='ordinary file'):
+        store.verify('proj_symlog')
+
+    if hasattr(os, 'mkfifo'):
+        fifo_src = tmp_path / 'transcript.fifo'
+        os.mkfifo(fifo_src)
+        with pytest.raises(ValueError, match='ordinary readable file'):
+            store.import_conversation(fifo_src)
+
+        fifo_dir = store.base_dir / 'proj_fifo'
+        fifo_dir.mkdir()
+        os.mkfifo(fifo_dir / LOG_FILENAME)
+        with pytest.raises(ValueError, match='ordinary file'):
+            store.verify('proj_fifo')
+
+    # 4. _read_conversations_synchronized retries under LOCK_SH if conv_root + .lock appear mid-read.
+    fresh_store = WorkRecordStore(tmp_path / 'race-records')
+    fresh_conv_root = fresh_store.base_dir / CONVERSATIONS_DIRNAME
+    calls = {'count': 0}
+
+    def racing_reader(root: Path) -> str:
+        calls['count'] += 1
+        if calls['count'] == 1:
+            # Simulate concurrent first import creating _conversations/ + .lock mid-read.
+            fresh_conv_root.mkdir(parents=True, exist_ok=True)
+            (fresh_conv_root / LOCK_FILENAME).write_bytes(b'')
+            return 'stale'
+        return 'fresh'
+
+    assert fresh_store._read_conversations_synchronized(racing_reader) == 'fresh'
+    assert calls['count'] == 2
+
+
+def test_export_preserves_codex_reasoning_agent_headings_verbatim_notes_and_not_recorded(tmp_path, monkeypatch):
+    """Export preserves distinct Codex headings, verbatim multiline notes/reasons, Not recorded fallbacks, and archive parse integrity."""
+    import book_library.work_record.store as store_mod
+    from book_library.work_record import LinkedConversationExport, render_markdown
+
+    store = WorkRecordStore(tmp_path / 'export-records')
+    codex_file = _write_jsonl(
+        tmp_path / 'codex_headings.jsonl',
+        [
+            {
+                'timestamp': '2026-12-01T15:00:00Z',
+                'type': 'session_meta',
+                'payload': {'id': 'syn_headings_01', 'model_provider': 'synthetic_provider'},
+            },
+            {
+                'timestamp': '2026-12-01T15:00:01Z',
+                'type': 'turn_context',
+                'payload': {'model': 'gpt-syn'},
+            },
+            {
+                'timestamp': '2026-12-01T15:00:02Z',
+                'type': 'response_item',
+                'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Check motifs.'}]},
+            },
+            {
+                'timestamp': '2026-12-01T15:00:03Z',
+                'type': 'response_item',
+                'payload': {'type': 'reasoning', 'summary': [{'type': 'summary_text', 'text': 'Comparing tide tables.'}]},
+            },
+            {
+                'timestamp': '2026-12-01T15:00:04Z',
+                'type': 'response_item',
+                'payload': {
+                    'type': 'agent_message',
+                    'author': 'alice',
+                    'recipient': 'bob',
+                    'content': [{'type': 'output_text', 'text': 'Delegated check complete.'}],
+                },
+            },
+            {
+                'timestamp': '2026-12-01T15:00:05Z',
+                'type': 'response_item',
+                'payload': {
+                    'type': 'message',
+                    'role': 'assistant',
+                    'content': [{'type': 'output_text', 'text': 'Final summary.'}],
+                },
+            },
+        ],
+    )
+    cid = store.import_conversation(codex_file, title='Headings Fidelity Session')['conversation']['conversation_id']
+    multiline_note = 'Line 1\n# Injected Note Heading\n<script>alert(1)</script>'
+    multiline_reason = 'Reason 1\n# Injected Reason Heading\n<script>alert(2)</script>'
+
+    store.link_conversation(cid, ['proj_exp'], note=multiline_note)
+    store.unlink_conversation(cid, ['proj_exp'], reason=multiline_reason)
+    store.link_conversation(cid, ['proj_exp'], note=multiline_note)
+
+    md_doc = store.export_markdown('proj_exp')
+    html_doc = store.export_html('proj_exp')
+
+    # Reasoning and agent_message preserve their distinct labels while appending (model) once.
+    assert '#### Turn 2 — Assistant reasoning (gpt-syn)' in md_doc
+    assert '#### Turn 3 — Agent message (alice → bob) (gpt-syn)' in md_doc
+    assert '#### Turn 4 — Assistant response (gpt-syn)' in md_doc
+    assert '(gpt-syn) (gpt-syn)' not in md_doc
+    assert 'Turn 2 — Assistant reasoning (gpt-syn)' in html_doc
+    assert 'Turn 3 — Agent message (alice → bob) (gpt-syn)' in html_doc
+
+    # Multiline note/reason in Sections 2, 3, and 4 stay inside fenced code blocks (zero outside leakage).
+    in_fence = False
+    fence_len = 0
+    outside_lines: list[str] = []
+    for line in md_doc.splitlines():
+        stripped = line.lstrip()
+        if not in_fence:
+            if stripped.startswith('```'):
+                in_fence = True
+                fence_len = len(stripped) - len(stripped.lstrip('`'))
+                continue
+            outside_lines.append(line)
+        else:
+            if stripped.startswith('`' * fence_len) and stripped.strip('`') == '':
+                in_fence = False
+                fence_len = 0
+    assert not in_fence
+    outside_blob = '\n'.join(outside_lines)
+    assert '> # Injected Note Heading' not in outside_blob
+    assert '> # Injected Reason Heading' not in outside_blob
+    assert '<script>alert(1)</script>' not in outside_blob
+    assert '<script>alert(2)</script>' not in outside_blob
+    assert '<script>alert(1)</script>' in md_doc
+    assert '<script>alert(2)</script>' in md_doc
+
+    # Empty provenance fields render 'Not recorded' in Markdown (matching HTML) and omit empty linked_at cleanly.
+    empty_md = render_markdown(
+        [],
+        store.verify('proj_empty_fallback'),
+        linked_conversations=[
+            LinkedConversationExport(
+                conversation_id='conv_' + 'f' * 24,
+                format='codex',
+                title='Sparse Metadata Conversation',
+                source_path='',
+                content_sha256='',
+                byte_size=0,
+                imported_at='',
+                linked_at='',
+                linked_seq=1,
+                linked_by='Author',
+            )
+        ],
+    )
+    assert '- **Original source path:** Not recorded' in empty_md
+    assert '- **Content SHA-256:** Not recorded' in empty_md
+    assert '- **Imported (UTC):** Not recorded' in empty_md
+    assert '- **Linked in entry:** #1 (Author)' in empty_md
+    assert '``' not in empty_md
+
+    # Export verification must fail closed if transcript parsing fails during export even when hash checks passed.
+    def fail_parse(*_args, **_kwargs):
+        raise ValueError('simulated malformed archived transcript')
+
+    monkeypatch.setattr(store_mod, 'detect_and_parse_transcript', fail_parse)
+    corrupt_export = store.export('proj_exp', fmt='html')
+    assert corrupt_export['verification']['valid'] is False
+    assert corrupt_export['verification']['status'] == 'tampered'
+    assert any(issue['code'] == 'conversation_archive_corrupt' for issue in corrupt_export['verification']['issues'])
+    assert 'Integrity warning:' in corrupt_export['content']
+    assert 'Archive integrity warning:' in corrupt_export['content']
+
+
+def test_fsync_dir_nofollow_ancestor_symlink_walk_blockquote_escaping_and_strict_json_constants(tmp_path):
+    """Verify _fsync_dir O_NOFOLLOW, ancestor symlink rejection, Markdown blockquote HTML escaping, and strict JSON parsing."""
+    from book_library.work_record.export import _md_blockquote
+    from book_library.work_record.store import HEAD_FILENAME, _fsync_dir
+
+    # 1. _fsync_dir rejects symlinked directories and regular files via O_NOFOLLOW | O_DIRECTORY.
+    outside_base = tmp_path / 'outside_base'
+    outside_base.mkdir()
+    sym_parent = tmp_path / 'sym_parent'
+    sym_parent.symlink_to(outside_base, target_is_directory=True)
+    with pytest.raises(ValueError, match='ordinary directory'):
+        _fsync_dir(sym_parent)
+
+    regular_file = tmp_path / 'plain.txt'
+    regular_file.write_text('plain', encoding='utf-8')
+    with pytest.raises(ValueError, match='ordinary directory'):
+        _fsync_dir(regular_file)
+
+    # 2. Non-existent nested store paths under a symlinked or non-directory ancestor fail closed without creating dirs.
+    nested_store = WorkRecordStore(sym_parent / 'nested_wr')
+    with pytest.raises(ValueError, match='ordinary directory'):
+        nested_store.append('proj_a', actor=Actor.user(), entry_type='author_note', summary='Blocked.')
+    ag_src = _synthetic_antigravity_transcript(tmp_path / 'ancestor_guard_ag.jsonl')
+    with pytest.raises(ValueError, match='ordinary directory'):
+        nested_store.import_conversation(ag_src)
+    assert not (outside_base / 'nested_wr').exists()
+
+    file_parent_store = WorkRecordStore(regular_file / 'nested_wr')
+    with pytest.raises(ValueError, match='ordinary directory'):
+        file_parent_store.append('proj_a', actor=Actor.user(), entry_type='author_note', summary='Blocked.')
+
+    # 3. _md_blockquote escapes &, <, and > so untrusted multiline policy or entry descriptions emit zero raw HTML.
+    quoted = _md_blockquote('A & B <script>alert(1)</script>\nSecond > line')
+    assert quoted == '> A &amp; B &lt;script&gt;alert(1)&lt;/script&gt;\n> Second &gt; line'
+
+    store = WorkRecordStore(tmp_path / 'blockquote-records')
+    store.add_manual_ai_entry(
+        'proj_bq',
+        event_date='2026-12-01',
+        tool='Web Assistant',
+        description='Checked R&D notes\n<script>window.bqXss = true;</script>',
+        timestamp='2026-12-01T15:00:00+00:00',
+    )
+    md_out = store.export_markdown(
+        'proj_bq',
+        context=ExportContext(
+            project_id='proj_bq',
+            project_title='Blockquote Safety',
+            ai_policy='Keep & verify <img src=x onerror=alert(1)>',
+        ),
+    )
+    assert '<script>' not in md_out
+    assert '<img ' not in md_out
+    assert '&lt;script&gt;window.bqXss = true;&lt;/script&gt;' in md_out
+    assert '&lt;img src=x onerror=alert(1)&gt;' in md_out
+
+    # 4. Recovery parses head.json strictly (rejecting NaN) and CLI --details/--details-file reject NaN/Infinity.
+    rec_store = WorkRecordStore(tmp_path / 'strict-json-records')
+    first = rec_store.append('proj_nan', actor=Actor.user(), entry_type='author_note', summary='First entry.')
+    staged = build_entry(
+        record_id='proj_nan',
+        seq=2,
+        prev_hash=first.content_hash,
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Recovered entry.',
+    )
+    pending_payload = build_pending(
+        record_id='proj_nan',
+        expected_entry_count=1,
+        expected_head_seq=1,
+        expected_head_hash=first.content_hash,
+        entry=staged,
+    )
+    rec_dir = rec_store.base_dir / 'proj_nan'
+    (rec_dir / PENDING_FILENAME).write_text(json.dumps(pending_payload) + '\n', encoding='utf-8')
+    with (rec_dir / LOG_FILENAME).open('ab') as log_stream:
+        log_stream.write((canonical_json(staged.to_dict()) + '\n').encode('utf-8'))
+    # Corrupt head.json with non-standard NaN while still structurally matching old count -> verify_chain sees invalid_checkpoint;
+    # confirm parse_strict_json rejects NaN cleanly inside recovery head check.
+    from book_library.work_record.chain import parse_strict_json
+
+    with pytest.raises(ValueError, match='Invalid JSON constant'):
+        parse_strict_json('{"entry_count": 2, "head_hash": "a", "extra": NaN}')
+    assert (rec_dir / HEAD_FILENAME).exists()
+    assert rec_store.recover('proj_nan').valid is True
+
+    root = tmp_path / 'cli-strict-books'
+    course = _run_cli(root, 'course', 'create', '--term', 'Spring 2027', '--title', 'Strict JSON Seminar')
+    proj = _run_cli(root, 'project', 'create', '--title', 'Strict Paper', '--course', course['id'])
+    with pytest.raises(ValueError, match='valid JSON object'):
+        _run_cli(
+            root,
+            'work-record',
+            'add-entry',
+            proj['id'],
+            '--type',
+            'author_note',
+            '--summary',
+            'Reject NaN inline.',
+            '--details',
+            '{"score": NaN}',
+        )
+    bad_details_file = tmp_path / 'bad-details.json'
+    bad_details_file.write_text('{"score": Infinity}\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='valid JSON'):
+        _run_cli(
+            root,
+            'work-record',
+            'add-entry',
+            proj['id'],
+            '--type',
+            'author_note',
+            '--summary',
+            'Reject Infinity file.',
+            '--details-file',
+            str(bad_details_file),
+        )
+
+
+def test_pending_activity_flush_before_conversation_link_zero_len_dir_sync_and_openapi(tmp_path, monkeypatch):
+    """Conversation linking flushes pending dual-log activities, dir-syncs zero-length logs before write, and exposes accurate OpenAPI error responses."""
+    import errno
+    from book_library.work_record import store as store_mod
+    from book_library.work_records import (
+        import_work_record_conversation,
+        link_work_record_conversation,
+        pending_activities_path,
+        work_record_store,
+    )
+
+    # 1. Pending dual-log activity flushes cleanly before linking a conversation to the same project.
+    root = tmp_path / 'flush-books'
+    lib = Library(root)
+    course = _run_cli(root, 'course', 'create', '--term', 'Spring 2027', '--title', 'Activity Flush Seminar')
+    proj = _run_cli(root, 'project', 'create', '--title', 'Flush Paper', '--course', course['id'])
+    ag_src = _synthetic_antigravity_transcript(tmp_path / 'flush_ag.jsonl')
+    imported = import_work_record_conversation(lib, ag_src, title='Flush Conversation')
+    cid = imported['conversation']['conversation_id']
+
+    # Commit a primary usage record while injecting a one-shot failure on WorkRecordStore.append
+    # so the durable pending dual-log activity stays queued in .pending-activities.<project_id>.json.
+    real_append = WorkRecordStore.append
+    failed_once = False
+
+    def fail_append_once(self, *args, **kwargs):
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise OSError(errno.EIO, 'Simulated secondary work-record outage')
+        return real_append(self, *args, **kwargs)
+
+    monkeypatch.setattr(WorkRecordStore, 'append', fail_append_once)
+    with pytest.raises(OSError, match='Simulated secondary work-record outage'):
+        lib.record_usage({
+            'id': 'use_flush_conv_1',
+            'kind': 'inspected',
+            'evidence': 'Draft argument outline for chapter one.',
+            'project_id': proj['id'],
+        })
+    assert failed_once is True
+    assert pending_activities_path(lib, proj['id']).exists()
+    monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+
+    # Linking a conversation now must flush the pending dual-log activity first, then append conversation_linked.
+    linked = link_work_record_conversation(lib, cid, [proj['id']], note='Outline review session')
+    assert linked['linked_project_ids'] == [proj['id']]
+    assert not pending_activities_path(lib, proj['id']).exists()
+
+    inspected = work_record_store(lib).inspect(proj['id'])
+    assert inspected['verification']['valid'] is True
+    types = [entry['entry_type'] for entry in inspected['entries']]
+    assert 'author_note' in types
+    assert 'conversation_linked' in types
+    assert types.index('author_note') < types.index('conversation_linked')
+
+    # 2. First-create entries.jsonl triggers _fsync_dir(record_dir) BEFORE writing bytes on link_conversation.
+    zstore = WorkRecordStore(tmp_path / 'zero-len-records')
+    zconv = zstore.import_conversation(ag_src, title='Zero-Len Sync Check')
+    zcid = zconv['conversation']['conversation_id']
+    rec_dir = zstore.base_dir / 'proj_zero'
+    log_path = rec_dir / LOG_FILENAME
+
+    real_fsync_dir = store_mod._fsync_dir
+    injected_zero_len_failure = False
+
+    def fail_first_log_create_dir_fsync(path):
+        nonlocal injected_zero_len_failure
+        if path == rec_dir and not injected_zero_len_failure and log_path.exists() and (rec_dir / PENDING_FILENAME).exists():
+            injected_zero_len_failure = True
+            raise OSError(errno.EIO, 'Simulated directory sync failure')
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(store_mod, '_fsync_dir', fail_first_log_create_dir_fsync)
+    with pytest.raises(OSError, match='Simulated directory sync failure'):
+        zstore.link_conversation(zcid, ['proj_zero'])
+    assert injected_zero_len_failure is True
+    # Because _fsync_dir ran BEFORE writing bytes, entries.jsonl remained 0 bytes.
+    assert log_path.read_bytes() == b''
+    monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+
+    # Recovery discards the uncommitted 0-byte log + pending record and retry succeeds cleanly.
+    res = zstore.link_conversation(zcid, ['proj_zero'])
+    assert res['linked_record_ids'] == ['proj_zero']
+    assert zstore.verify('proj_zero').valid is True
+
+    # 3. Invalid project_id or conversation_id fails before creating .library/writer.lock on a fresh root.
+    from book_library.work_records import unlink_work_record_conversation
+
+    fresh_root = tmp_path / 'fresh-preguard-books'
+    fresh_lib = Library(fresh_root)
+    with pytest.raises(ValueError, match='project'):
+        import_work_record_conversation(fresh_lib, ag_src, project_ids=['../escape'])
+    with pytest.raises(ValueError, match='Invalid conversation identifier'):
+        link_work_record_conversation(fresh_lib, '../escape', ['proj_01'])
+    with pytest.raises(ValueError, match='Invalid conversation identifier'):
+        unlink_work_record_conversation(fresh_lib, 'bad-cid', ['proj_01'])
+    assert not (fresh_root / '.library').exists()
+
+    # 4. Conversation JSON endpoints declare accurate UiError OpenAPI responses and omit inapplicable 422s.
+    app = create_app(lib)
+    schema = app.openapi()
+    list_responses = schema['paths']['/api/work-record/conversations']['get']['responses']
+    assert '400' in list_responses
+    assert '422' not in list_responses
+    proj_responses = schema['paths']['/api/projects/{project_id}/work-record/conversations']['get']['responses']
+    assert '400' in proj_responses
+    assert '404' in proj_responses
+    assert '422' not in proj_responses
+
+
+def test_path_redaction_cross_project_isolation_manual_link_guard_and_verify_export_parity(tmp_path, monkeypatch):
+    """Sanitize meta.json/multi-record OSErrors, isolate sibling record faults, block manual add-entry links, and align verify/inspect/export on malformed link fields."""
+    import errno
+    from book_library.work_record import store as store_mod
+    from book_library.work_record.conversations import CONVERSATION_META_FILENAME, CONVERSATIONS_DIRNAME
+    from book_library.work_records import (
+        export_project_work_record,
+        import_work_record_conversation,
+        list_work_record_conversations,
+        verify_project_work_record,
+        work_record_store,
+    )
+
+    root = tmp_path / 'audit-hardening-books'
+    lib = Library(root)
+    course = _run_cli(root, 'course', 'create', '--term', 'Spring 2027', '--title', 'Audit Hardening Seminar')
+    proj_a = _run_cli(root, 'project', 'create', '--title', 'Project Alpha', '--course', course['id'])
+    proj_b = _run_cli(root, 'project', 'create', '--title', 'Project Beta', '--course', course['id'])
+    ag_src = _synthetic_antigravity_transcript(tmp_path / 'audit_ag.jsonl')
+    imported = import_work_record_conversation(lib, ag_src, title='Audit Session', project_ids=[proj_a['id']])
+    cid = imported['conversation']['conversation_id']
+    store = work_record_store(lib)
+
+    # 1. meta.json OSError never leaks private library paths in verify/list/API/export, nor in partial multi-record errors.
+    meta_path = store.base_dir / CONVERSATIONS_DIRNAME / cid / CONVERSATION_META_FILENAME
+    meta_path.chmod(0o000)
+    try:
+        verify_res = verify_project_work_record(lib, proj_a['id'])
+        assert verify_res['valid'] is False
+        assert verify_res['status'] == 'tampered'
+        for issue in verify_res['issues']:
+            assert str(root) not in issue['message']
+            assert str(meta_path) not in issue['message']
+
+        listed = list_work_record_conversations(lib)
+        conv_row = next(row for row in listed['conversations'] if row['conversation_id'] == cid)
+        assert conv_row['integrity_valid'] is False
+        assert str(root) not in conv_row['integrity_error']
+        assert str(meta_path) not in conv_row['integrity_error']
+
+        for fmt in ('html', 'markdown'):
+            exported = export_project_work_record(lib, proj_a['id'], fmt=fmt)
+            assert exported['verification']['valid'] is False
+            assert str(root) not in exported['content']
+            assert str(meta_path) not in exported['content']
+
+        with TestClient(create_app(lib), base_url='http://localhost') as client:
+            api_list = client.get('/api/work-record/conversations')
+            assert api_list.status_code == 200
+            assert str(root) not in api_list.text
+            assert str(meta_path) not in api_list.text
+    finally:
+        meta_path.chmod(0o600)
+
+    # Partial multi-record OSError also strips exc.filename from the raised message.
+    pstore = WorkRecordStore(tmp_path / 'partial-err-records')
+    pconv = pstore.import_conversation(ag_src, title='Partial Error Check')
+    pcid = pconv['conversation']['conversation_id']
+    real_atomic_write = store_mod._atomic_write_json
+    head_writes = 0
+
+    def fail_second_head(path, payload):
+        nonlocal head_writes
+        if path.name == store_mod.HEAD_FILENAME:
+            head_writes += 1
+            if head_writes == 2:
+                raise OSError(errno.EACCES, 'Permission denied', '/private/leaked/secret/head.json')
+        return real_atomic_write(path, payload)
+
+    monkeypatch.setattr(store_mod, '_atomic_write_json', fail_second_head)
+    with pytest.raises(OSError) as partial_exc:
+        pstore.link_conversation(pcid, ['proj_one', 'proj_two'])
+    assert '/private/leaked/secret/head.json' not in str(partial_exc.value)
+    assert 'Permission denied' in str(partial_exc.value)
+    monkeypatch.setattr(store_mod, '_atomic_write_json', real_atomic_write)
+
+    # 2. A corrupted/symlinked or unreadable sibling project record does not break list_conversations() or healthy projects.
+    proj_a_log = store.base_dir / proj_a['id'] / LOG_FILENAME
+    original_log_bytes = proj_a_log.read_bytes()
+    decoy = tmp_path / 'decoy_entries.jsonl'
+    decoy.write_bytes(original_log_bytes)
+    proj_a_log.unlink()
+    proj_a_log.symlink_to(decoy)
+    try:
+        # Healthy Project B remains fully accessible via service and HTTP API/UI routes.
+        healthy_rec = lib.project_work_record(proj_b['id'])
+        assert healthy_rec['project_id'] == proj_b['id']
+        assert healthy_rec['verification']['valid'] is True
+
+        with TestClient(create_app(lib), base_url='http://localhost') as client:
+            assert client.get(f'/api/projects/{proj_b["id"]}/work-record').status_code == 200
+            assert client.get(f'/api/ui/projects/{proj_b["id"]}').status_code == 200
+            assert client.get('/api/work-record/conversations').status_code == 200
+
+        # Direct verification of corrupted Project A still fails closed.
+        with pytest.raises(ValueError, match='ordinary file'):
+            verify_project_work_record(lib, proj_a['id'])
+    finally:
+        proj_a_log.unlink()
+        proj_a_log.write_bytes(original_log_bytes)
+
+    proj_a_log.chmod(0o000)
+    try:
+        healthy_rec = lib.project_work_record(proj_b['id'])
+        assert healthy_rec['verification']['valid'] is True
+        with TestClient(create_app(lib), base_url='http://localhost') as client:
+            assert client.get(f'/api/projects/{proj_b["id"]}/work-record').status_code == 200
+            assert client.get('/api/work-record/conversations').status_code == 200
+    finally:
+        proj_a_log.chmod(0o600)
+
+    # 3. record_work_entry / CLI add-entry reject manual conversation_linked / conversation_unlinked entries.
+    before_count = lib.project_work_record(proj_b['id'])['verification']['entry_count']
+    for forbidden_type in ('conversation_linked', 'conversation_unlinked'):
+        with pytest.raises(ValueError, match='import-conversation, link-conversation, or unlink-conversation'):
+            lib.record_work_entry(
+                proj_b['id'],
+                actor=Actor.user(),
+                entry_type=forbidden_type,
+                category='ai_assistance',
+                summary='Should be rejected.',
+                details={},
+            )
+        with pytest.raises(ValueError, match='import-conversation, link-conversation, or unlink-conversation'):
+            _run_cli(
+                root,
+                'work-record',
+                'add-entry',
+                proj_b['id'],
+                '--type',
+                forbidden_type,
+                '--category',
+                'ai_assistance',
+                '--summary',
+                'Should be rejected via CLI.',
+            )
+    after_rec = lib.project_work_record(proj_b['id'])
+    assert after_rec['verification']['valid'] is True
+    assert after_rec['verification']['entry_count'] == before_count
+
+    fresh_root = tmp_path / 'fresh-manual-conv-guard'
+    with pytest.raises(ValueError, match='import-conversation'):
+        Library(fresh_root).record_work_entry(
+            'proj_01',
+            actor=Actor.user(),
+            entry_type='conversation_linked',
+            category='ai_assistance',
+            summary='Blocked before lock.',
+        )
+    assert not (fresh_root / '.library').exists()
+
+    # 4. verify(), inspect(), and export() agree 100% on EACH malformed/empty conversation_linked field independently.
+    mstore = WorkRecordStore(tmp_path / 'malformed-meta-records')
+    mconv = mstore.import_conversation(ag_src, title='Parity Check')
+    mc = mconv['conversation']
+    valid_details = {
+        'conversation_id': mc['conversation_id'],
+        'content_sha256': mc['content_sha256'],
+        'byte_size': mc['byte_size'],
+        'format': mc['format'],
+        'source_path': mc['source_path'],
+        'imported_at': mc['imported_at'],
+        'title': mc['title'],
+    }
+    # Positive control: valid metadata passes verify(), inspect(), and both exports.
+    mstore.append(
+        'proj_parity_ok',
+        actor=Actor.user(),
+        entry_type='conversation_linked',
+        category='ai_assistance',
+        attestation='system_recorded',
+        summary='Valid conversation link metadata.',
+        details=dict(valid_details),
+    )
+    assert mstore.verify('proj_parity_ok').valid is True
+    ok_inspect = mstore.inspect('proj_parity_ok')
+    assert ok_inspect['verification']['valid'] is True
+    assert ok_inspect['linked_conversations'][0]['integrity_valid'] is True
+    assert mstore.export('proj_parity_ok', fmt='html')['verification']['valid'] is True
+    assert mstore.export('proj_parity_ok', fmt='markdown')['verification']['valid'] is True
+
+    # Independent malformed cases: only ONE field is corrupted per record so earlier checks cannot mask later ones.
+    malformed_cases: list[tuple[str, str, Any]] = [
+        ('byte_size_bool', 'byte_size', True),
+        ('byte_size_zero', 'byte_size', 0),
+        ('format_list', 'format', ['bad']),
+        ('format_empty', 'format', ''),
+        ('format_blank', 'format', '   '),
+        ('source_path_int', 'source_path', 12345),
+        ('source_path_empty', 'source_path', ''),
+        ('imported_at_list', 'imported_at', ['2026']),
+        ('imported_at_empty', 'imported_at', ''),
+    ]
+    for case_name, bad_key, bad_val in malformed_cases:
+        rec_id = f'proj_parity_{case_name}'
+        case_details = {**valid_details, bad_key: bad_val}
+        mstore.append(
+            rec_id,
+            actor=Actor.user(),
+            entry_type='conversation_linked',
+            category='ai_assistance',
+            attestation='system_recorded',
+            summary=f'Malformed {bad_key} case ({case_name}).',
+            details=case_details,
+        )
+        v_res = mstore.verify(rec_id)
+        assert v_res.valid is False, case_name
+        assert v_res.status == 'tampered', case_name
+        assert any(issue.code == 'invalid_conversation_link' and bad_key in issue.message for issue in v_res.issues), (
+            case_name,
+            v_res.issues,
+        )
+
+        i_res = mstore.inspect(rec_id)
+        assert i_res['verification']['valid'] is False, case_name
+        assert len(i_res['linked_conversations']) == 1
+        linked_row = i_res['linked_conversations'][0]
+        assert linked_row['integrity_valid'] is False, case_name
+        assert bad_key in linked_row['integrity_error'], case_name
+        if not isinstance(bad_val, str):
+            assert linked_row[bad_key] in ('', 0), case_name
+
+        for fmt in ('html', 'markdown'):
+            e_res = mstore.export(rec_id, fmt=fmt)
+            assert e_res['verification']['valid'] is False, (case_name, fmt)
+            assert e_res['verification']['status'] == 'tampered', (case_name, fmt)
+            assert any(issue['code'] == 'invalid_conversation_link' for issue in e_res['verification']['issues'])
+            assert "['bad']" not in e_res['content']
+            assert "['2026']" not in e_res['content']
+            assert 'Integrity warning:' in e_res['content']
+
+
+def test_corrupt_conversations_dir_isolation_malformed_transcript_fields_and_recovery_fsync(tmp_path, monkeypatch):
+    """Isolate corrupt _conversations/ from unlinked projects, reject blank truncated_fields & non-str Codex meta, and fsync before unlinking pending.json."""
+    import errno
+    from book_library.work_record import store as store_mod
+    from book_library.work_record.conversations import CONVERSATIONS_DIRNAME, detect_and_parse_transcript
+    from book_library.work_records import (
+        import_work_record_conversation,
+        list_work_record_conversations,
+        set_project_work_record,
+        work_record_store,
+    )
+
+    # 1. Corrupt/unreadable _conversations/ does NOT break unrelated projects with 0 linked conversations,
+    #    while direct conversation routes and projects with linked conversations still fail closed.
+    root = tmp_path / 'isolated-conv-dir-books'
+    lib = Library(root)
+    course = _run_cli(root, 'course', 'create', '--term', 'Spring 2027', '--title', 'Isolation Seminar')
+    proj_unlinked = _run_cli(root, 'project', 'create', '--title', 'Unlinked Project', '--course', course['id'])
+    proj_linked = _run_cli(root, 'project', 'create', '--title', 'Linked Project', '--course', course['id'])
+    ag_src = _synthetic_antigravity_transcript(tmp_path / 'iso_ag.jsonl')
+    import_work_record_conversation(lib, ag_src, title='Iso Conv', project_ids=[proj_linked['id']])
+
+    wr_store = work_record_store(lib)
+    conv_root = wr_store.base_dir / CONVERSATIONS_DIRNAME
+    conv_root.chmod(0o000)
+    try:
+        # Unlinked healthy project remains readable via service, HTTP UI/API, and toggle snapshot.
+        snap = lib.project_work_record(proj_unlinked['id'])
+        assert snap['verification']['valid'] is True
+        assert snap['available_conversations'] == []
+
+        with TestClient(create_app(lib), base_url='http://localhost') as client:
+            assert client.get(f'/api/projects/{proj_unlinked["id"]}/work-record').status_code == 200
+            ui_resp = client.get(f'/api/ui/projects/{proj_unlinked["id"]}')
+            assert ui_resp.status_code == 200
+
+        toggled = set_project_work_record(lib, proj_unlinked['id'], enabled=False)
+        assert toggled['work_record'] is not None
+        assert toggled['work_record']['available_conversations'] == []
+        set_project_work_record(lib, proj_unlinked['id'], enabled=True)
+
+        # Direct conversation listing and projects with linked conversations still fail closed.
+        with pytest.raises((OSError, ValueError)):
+            list_work_record_conversations(lib)
+        with pytest.raises((OSError, ValueError)):
+            lib.project_work_record(proj_linked['id'])
+    finally:
+        conv_root.chmod(0o700)
+
+    # Also test _conversations replaced by a regular file on a fresh unlinked-project library.
+    file_root = tmp_path / 'file-conv-dir-books'
+    file_lib = Library(file_root)
+    f_course = _run_cli(file_root, 'course', 'create', '--term', 'Spring 2027', '--title', 'File Conv Seminar')
+    f_proj = _run_cli(file_root, 'project', 'create', '--title', 'Unlinked File Conv Project', '--course', f_course['id'])
+    f_conv_root = work_record_store(file_lib).base_dir / CONVERSATIONS_DIRNAME
+    f_conv_root.write_text('not a directory\n', encoding='utf-8')
+    f_snap = file_lib.project_work_record(f_proj['id'])
+    assert f_snap['verification']['valid'] is True
+    assert f_snap['available_conversations'] == []
+    with pytest.raises(ValueError, match='ordinary directory'):
+        list_work_record_conversations(file_lib)
+
+    # 2. Antigravity blank truncated_fields entries are rejected, and Codex non-string metadata is never stringified.
+    for bad_trunc in ([''], ['  '], '  '):
+        payload = json.dumps({
+            'step_index': 0,
+            'type': 'USER_INPUT',
+            'source': 'USER',
+            'created_at': '2026-12-01T10:00:00Z',
+            'content': 'Check truncated_fields guard.',
+            'truncated_fields': bad_trunc,
+        }).encode('utf-8') + b'\n'
+        with pytest.raises(ValueError, match='truncated_fields'):
+            detect_and_parse_transcript(payload, fmt='antigravity')
+
+    # Positive control: empty list [] and empty string "" are allowed.
+    for ok_trunc in ([], ''):
+        payload = json.dumps({
+            'step_index': 0,
+            'type': 'USER_INPUT',
+            'source': 'USER',
+            'created_at': '2026-12-01T10:00:00Z',
+            'content': 'Whole step with no truncated fields.',
+            'truncated_fields': ok_trunc,
+        }).encode('utf-8') + b'\n'
+        parsed_ok = detect_and_parse_transcript(payload, fmt='antigravity')
+        assert len(parsed_ok.turns) == 1
+
+    codex_bad_meta = '\n'.join([
+        json.dumps({
+            'timestamp': '2026-12-01T10:00:00Z',
+            'type': 'session_meta',
+            'payload': {'id': ['bad', 'list'], 'model_provider': {'bad': 1}},
+        }),
+        json.dumps({
+            'timestamp': '2026-12-01T10:00:01Z',
+            'type': 'turn_context',
+            'payload': {'model': ['m1']},
+        }),
+        json.dumps({
+            'timestamp': '2026-12-01T10:00:02Z',
+            'type': 'response_item',
+            'payload': {
+                'type': 'message',
+                'role': 'user',
+                'content': [{'type': 'input_text', 'text': 'Verify non-string metadata is ignored.'}],
+            },
+        }),
+        json.dumps({
+            'timestamp': '2026-12-01T10:00:03Z',
+            'type': 'response_item',
+            'payload': {
+                'type': 'message',
+                'role': 'assistant',
+                'content': [{'type': 'output_text', 'text': 'Confirmed.'}],
+            },
+        }),
+    ]).encode('utf-8') + b'\n'
+    codex_path = tmp_path / 'codex_non_str_meta.jsonl'
+    codex_path.write_bytes(codex_bad_meta)
+    cstore = WorkRecordStore(tmp_path / 'codex-non-str-records')
+    cimp = cstore.import_conversation(codex_path)
+    assert cimp['conversation']['source_session_id'] == ''
+    assert "['bad'" not in cimp['conversation']['title']
+    assert "['m1']" not in cimp['conversation']['title']
+    parsed_codex = detect_and_parse_transcript(codex_bad_meta, fmt='codex')
+    assert parsed_codex.source_session_id == ''
+    assert parsed_codex.model == ''
+    assert all("['m1']" not in t.speaker_label and "['m1']" not in t.model for t in parsed_codex.turns)
+
+    # 3. _recover_pending_unlocked fsyncs log + head + record_dir BEFORE unlinking pending.json when head already matches.
+    rstore = WorkRecordStore(tmp_path / 'recover-fsync-records')
+    first = rstore.append('proj_rec_sync', actor=Actor.user(), entry_type='author_note', summary='First entry.')
+    second = rstore.append('proj_rec_sync', actor=Actor.user(), entry_type='author_note', summary='Second entry.')
+    rec_dir = rstore.base_dir / 'proj_rec_sync'
+    # Recreate the exact crash state where entries.jsonl AND head.json match entry #2 while pending.json remains.
+    pending_payload = build_pending(
+        record_id='proj_rec_sync',
+        expected_entry_count=1,
+        expected_head_seq=1,
+        expected_head_hash=first.content_hash,
+        entry=second,
+    )
+    pending_path = rec_dir / PENDING_FILENAME
+    pending_path.write_text(json.dumps(pending_payload) + '\n', encoding='utf-8')
+
+    real_fsync_dir = store_mod._fsync_dir
+    injected_recover_error = False
+
+    def fail_recover_dir_fsync(path):
+        nonlocal injected_recover_error
+        if path == rec_dir and not injected_recover_error and pending_path.exists():
+            injected_recover_error = True
+            raise OSError(errno.EIO, 'Simulated recovery dir sync failure')
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(store_mod, '_fsync_dir', fail_recover_dir_fsync)
+    with pytest.raises(OSError, match='Simulated recovery dir sync failure'):
+        rstore.recover('proj_rec_sync')
+    assert injected_recover_error is True
+    # Because _fsync_dir ran BEFORE pending_path.unlink(), pending.json is still present on disk.
+    assert pending_path.exists()
+    monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+
+    recovered = rstore.recover('proj_rec_sync')
+    assert recovered.valid is True
+    assert recovered.entry_count == 2
+    assert not pending_path.exists()
