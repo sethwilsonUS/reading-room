@@ -326,7 +326,7 @@ def test_confirmation_gate_hand_edits_coverage_fidelity_idempotency_and_rollback
     # Verify durable confirmation receipt recorded in history.jsonl.
     history_lines = [
         json.loads(line)
-        for line in (lib.state / MIGRATIONS_DIRNAME / HISTORY_FILENAME).read_text(encoding='utf-8').splitlines()
+        for line in (lib.state / MIGRATIONS_DIRNAME / HISTORY_FILENAME).read_text(encoding='utf-8').split('\n')
         if line.strip()
     ]
     assert len(history_lines) == 1
@@ -335,7 +335,7 @@ def test_confirmation_gate_hand_edits_coverage_fidelity_idempotency_and_rollback
     # Full coverage & original label preservation on disk and via Library.usage().
     raw_events = [
         json.loads(line)
-        for line in (lib.state / USAGE_FILENAME).read_text(encoding='utf-8').splitlines()
+        for line in (lib.state / USAGE_FILENAME).read_text(encoding='utf-8').split('\n')
         if line.strip()
     ]
     assert len(raw_events) == 8
@@ -1257,8 +1257,9 @@ def test_fsync_inodes_error_propagation_and_no_clobber_fallback_ordering(tmp_pat
     monkeypatch.setattr(um, '_fsync_dir', real_fsync_dir)
     monkeypatch.setattr(um.os, 'fsync', real_fsync)
 
-    # 3. Verify _fsync_dir propagates EINVAL, EBADF, and EOPNOTSUPP without swallowing and closes dir_fd.
-    for err_no in (errno.EINVAL, errno.EBADF, errno.EOPNOTSUPP):
+    # 3. Verify _fsync_dir propagates EINVAL, EBADF, EOPNOTSUPP, and EROFS without swallowing,
+    # redacts host paths, and always closes dir_fd.
+    for err_no in (errno.EINVAL, errno.EBADF, errno.EOPNOTSUPP, errno.EROFS):
         opened_fds: list[int] = []
         closed_fds: list[int] = []
         real_open = os.open
@@ -1282,6 +1283,7 @@ def test_fsync_inodes_error_propagation_and_no_clobber_fallback_ordering(tmp_pat
         with pytest.raises(OSError) as exc_info:
             um._fsync_dir(nested_dir)
         assert exc_info.value.errno == err_no
+        assert str(tmp_path) not in str(exc_info.value)
         assert opened_fds and closed_fds == opened_fds
         monkeypatch.setattr(um.os, 'open', real_open)
         monkeypatch.setattr(um.os, 'close', real_close)
@@ -2460,3 +2462,173 @@ def test_non_finite_json_constants_and_unreadable_state_dirs_fail_closed(tmp_pat
             assert by_bak_locked[bak_id] == {'backup_id': bak_id, 'valid': False}
         finally:
             os.chmod(bak_dir, 0o755)
+
+
+def test_jsonl_unicode_line_separators_path_redaction_eio_and_pending_activity_flush(tmp_path, monkeypatch):
+    """JSONL splits strictly on LF, OS errors redact host paths, EIO never skips recovery, and pending work-record activities flush before rollback."""
+    import book_library.usage_migration as um
+    from book_library import work_records
+    from book_library.work_record import WorkRecordStore
+
+    # 1. Unescaped Unicode line/paragraph separators (U+2028 / U+2029) in usage.jsonl and history.jsonl
+    #    must not split physical JSONL records during propose, validate, apply, status, or rollback.
+    lib = Library(tmp_path / 'unicode_sep')
+    sep_note = 'Line A\u2028Line B\u2029End'
+    # Write unescaped U+2028/U+2029 directly into usage.jsonl (valid UTF-8 JSON with ensure_ascii=False).
+    _seed_events(lib, [
+        {
+            'id': 'use_sep_1',
+            'kind': 'inspected',
+            'title': 'Synthetic Study',
+            'project': 'seminar-notes',
+            'purpose': 'Lecture prep',
+            'note': sep_note,
+        },
+    ])
+    raw_usage_before = (lib.state / USAGE_FILENAME).read_text(encoding='utf-8')
+    assert '\u2028' in raw_usage_before and '\u2029' in raw_usage_before
+
+    prop = lib.propose_usage_migration()
+    val = lib.validate_usage_migration(prop['plan_relative_path'])
+    assert val['valid'] is True
+    assert val['target_events'] == 1
+
+    # Include unescaped U+2028/U+2029 in confirmation_note written to history.jsonl.
+    applied = lib.apply_usage_migration(
+        prop['plan_relative_path'],
+        confirm=True,
+        confirmed_by='Tester',
+        confirmation_note='Checked\u2028items\u2029carefully',
+    )
+    assert applied['applied'] is True
+    raw_history = (lib.state / MIGRATIONS_DIRNAME / HISTORY_FILENAME).read_text(encoding='utf-8')
+    assert '\u2028' in raw_history and '\u2029' in raw_history
+
+    st = lib.usage_migration_status()
+    assert st['events']['assigned'] == 1
+    assert st['history'][-1]['confirmation_note'] == 'Checked\u2028items\u2029carefully'
+    migrated_events = lib.usage(limit=10)
+    assert migrated_events[0]['note'] == sep_note
+
+    rb = lib.rollback_usage_migration()
+    assert rb['rolled_back'] is True
+    assert (lib.state / USAGE_FILENAME).read_text(encoding='utf-8') == raw_usage_before
+
+    # 2. Path redaction on OS errors and strict symlink / EIO rejection on migration directories.
+    lib_err = Library(tmp_path / 'err_redact')
+    _seed_events(lib_err, [
+        {'id': 'use_e1', 'kind': 'inspected', 'title': 'Work A', 'project': 'alpha-group'},
+    ])
+    p_err = lib_err.propose_usage_migration()
+    lib_err.apply_usage_migration(p_err['plan_relative_path'], confirm=True)
+
+    # EIO on .pending-rollback.json during recovery raises ValueError instead of silently skipping.
+    pending_rb_path = lib_err.state / MIGRATIONS_DIRNAME / PENDING_ROLLBACK_FILENAME
+    real_lstat = os.lstat
+
+    def fail_eio_on_pending_rb(path, *args, **kwargs):
+        if Path(path) == pending_rb_path:
+            raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(um.os, 'lstat', fail_eio_on_pending_rb)
+    with pytest.raises(ValueError, match='cannot be accessed safely') as eio_exc:
+        lib_err.rollback_usage_migration()
+    assert str(tmp_path) not in str(eio_exc.value)
+    monkeypatch.setattr(um.os, 'lstat', real_lstat)
+
+    # Symlinked usage-migrations and backups directories are rejected by status and rollback BEFORE creating writer.lock.
+    lib_sym = Library(tmp_path / 'sym_mig_dir')
+    outside_dir = tmp_path / 'outside_mig'
+    outside_dir.mkdir()
+    lib_sym.state.mkdir(parents=True, exist_ok=True)
+    os.symlink(outside_dir, lib_sym.state / MIGRATIONS_DIRNAME)
+    with pytest.raises(ValueError, match='ordinary directory|symbolic link'):
+        lib_sym.usage_migration_status()
+    with pytest.raises(ValueError, match='ordinary directory|symbolic link'):
+        lib_sym.rollback_usage_migration()
+    assert not (lib_sym.state / 'writer.lock').exists()
+
+    lib_sym_bak = Library(tmp_path / 'sym_bak_dir')
+    (lib_sym_bak.state / MIGRATIONS_DIRNAME).mkdir(parents=True, exist_ok=True)
+    os.symlink(outside_dir, lib_sym_bak.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME)
+    with pytest.raises(ValueError, match='ordinary directory|symbolic link'):
+        lib_sym_bak.usage_migration_status()
+    with pytest.raises(ValueError, match='ordinary directory|symbolic link'):
+        lib_sym_bak.rollback_usage_migration()
+    assert not (lib_sym_bak.state / 'writer.lock').exists()
+
+    if hasattr(os, 'geteuid') and os.geteuid() != 0:
+        locked_dir = tmp_path / 'locked_dir_redact'
+        locked_dir.mkdir()
+        (locked_dir / 'secret.json').write_text('{}\n', encoding='utf-8')
+        os.chmod(locked_dir, 0o000)
+        try:
+            with pytest.raises(ValueError, match='cannot be listed safely') as list_exc:
+                um._scandir_sorted(locked_dir, label='Test directory')
+            assert str(tmp_path) not in str(list_exc.value)
+
+            with pytest.raises(OSError) as read_exc:
+                um._read_regular_bytes_nofollow(locked_dir / 'secret.json', label='Test file')
+            assert str(tmp_path) not in str(read_exc.value)
+
+            with pytest.raises(ValueError, match='cannot be accessed safely') as mk_exc:
+                um._mkdir_durable(locked_dir / 'child')
+            assert str(tmp_path) not in str(mk_exc.value)
+
+            with pytest.raises(OSError) as fsync_exc:
+                um._fsync_dir(locked_dir)
+            assert str(tmp_path) not in str(fsync_exc.value)
+        finally:
+            os.chmod(locked_dir, 0o755)
+
+    # 3. Pending dual-log work-record activity committed in usage.jsonl is flushed into
+    #    work-records before rollback --force reverts usage.jsonl.
+    lib_wr = Library(tmp_path / 'pending_activity_flush')
+    course = lib_wr.create_course(term='Fall 2027', title='Historical Methods')
+    proj = lib_wr.create_project(title='Seminar Paper', course_id=course['id'])
+    _seed_events(lib_wr, [
+        {'id': 'use_pre', 'kind': 'inspected', 'title': 'Early Source', 'project': 'legacy-group'},
+    ])
+    p_wr = lib_wr.propose_usage_migration()
+    a_wr = lib_wr.apply_usage_migration(p_wr['plan_relative_path'], confirm=True)
+    assert a_wr['applied'] is True
+
+    real_append = WorkRecordStore.append
+    fired = {'flag': False}
+
+    def fail_append_once(self, *args, **kwargs):
+        if not fired['flag']:
+            fired['flag'] = True
+            raise OSError('Simulated work-record write failure')
+        return real_append(self, *args, **kwargs)
+
+    monkeypatch.setattr(WorkRecordStore, 'append', fail_append_once)
+    with pytest.raises(OSError, match='Simulated work-record write failure'):
+        lib_wr.record_usage({
+            'kind': 'inspected',
+            'title': 'Post-Migration Check',
+            'evidence': 'Verified before forced rollback.',
+            'project_id': proj['id'],
+        })
+    assert fired['flag'] is True
+    pending_file = work_records.pending_activities_path(lib_wr, proj['id'])
+    assert pending_file.exists()
+    monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+
+    rb_wr = lib_wr.rollback_usage_migration(force=True)
+    assert rb_wr['rolled_back'] is True
+    assert not pending_file.exists()
+    wr_entries = lib_wr.project_work_record(proj['id'])['entries']
+    assert any('Post-Migration Check' in e['summary'] or 'Verified before forced rollback.' in str(e.get('details', '')) for e in wr_entries)
+    assert lib_wr.verify_work_record(proj['id'])['valid'] is True
+
+    # 4. Corrupt usage.jsonl with a leftover pending activity file must NOT block rollback --force.
+    p_wr2 = lib_wr.propose_usage_migration()
+    lib_wr.apply_usage_migration(p_wr2['plan_relative_path'], confirm=True)
+    pending_file.parent.mkdir(parents=True, exist_ok=True)
+    pending_file.write_text('{corrupt pending json\n', encoding='utf-8')
+    (lib_wr.state / USAGE_FILENAME).write_text('{corrupt usage json\n', encoding='utf-8')
+    rb_rescue = lib_wr.rollback_usage_migration(force=True)
+    assert rb_rescue['rolled_back'] is True
+    assert lib_wr.usage_migration_status()['events']['unmigrated'] == 1

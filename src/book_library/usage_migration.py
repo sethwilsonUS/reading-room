@@ -164,9 +164,16 @@ def _sha256_bytes(data: bytes) -> str:
 def _fsync_dir(path: Path) -> None:
     """Flush directory entry changes (mkdir, link, rename, unlink) to stable storage."""
     flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
-    dir_fd = os.open(path, flags)
+    try:
+        dir_fd = os.open(path, flags)
+    except OSError as exc:
+        detail = exc.strerror or type(exc).__name__
+        raise OSError(exc.errno, f'Directory fsync failed: {detail}') from None
     try:
         os.fsync(dir_fd)
+    except OSError as exc:
+        detail = exc.strerror or type(exc).__name__
+        raise OSError(exc.errno, f'Directory fsync failed: {detail}') from None
     finally:
         os.close(dir_fd)
 
@@ -178,8 +185,23 @@ def _lstat_optional(path: Path, *, label: str) -> os.stat_result | None:
     except FileNotFoundError:
         return None
     except OSError as exc:
-        detail = exc.strerror or str(exc)
+        detail = exc.strerror or type(exc).__name__
         raise ValueError(f'{label} cannot be accessed safely ({detail}).') from None
+
+
+def _scandir_sorted(path: Path, *, label: str) -> list[os.DirEntry[str]]:
+    """List directory entries sorted by name, redacting filesystem paths on OSError."""
+    try:
+        with os.scandir(path) as entries:
+            return sorted(entries, key=lambda item: item.name)
+    except OSError as exc:
+        detail = exc.strerror or type(exc).__name__
+        raise ValueError(f'{label} cannot be listed safely ({detail}).') from None
+
+
+def _split_jsonl_lines(text: str) -> list[str]:
+    """Split JSONL strictly on physical LF boundaries (never Unicode U+2028/U+2029/U+0085)."""
+    return [raw_line.rstrip('\r') for raw_line in text.split('\n')]
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -202,7 +224,7 @@ def _mkdir_durable(path: Path, *, exist_ok: bool = True, stop_at: Path | None = 
             cur = cur.parent
             continue
         except OSError as exc:
-            detail = exc.strerror or str(exc)
+            detail = exc.strerror or type(exc).__name__
             raise ValueError(f'Directory path {cur.name!r} cannot be accessed safely ({detail}).') from None
         if cur_st is not None:
             if stat.S_ISLNK(cur_st.st_mode):
@@ -225,7 +247,7 @@ def _mkdir_durable(path: Path, *, exist_ok: bool = True, stop_at: Path | None = 
                     raise ValueError(f'Directory path {path.name!r} must be a directory, not a file.')
     if not missing:
         if not exist_ok:
-            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(path))
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), path.name)
         return
     for folder in reversed(missing):
         folder.mkdir(exist_ok=(True if folder != path else exist_ok))
@@ -248,16 +270,24 @@ def _atomic_bytes(path: Path, data: bytes) -> None:
         raise ValueError(f'Target path {path.name!r} cannot be a symbolic link.')
     _mkdir_durable(path.parent, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
+    temp_removed = False
     try:
         with os.fdopen(fd, 'wb') as stream:
+            fd = -1
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp_name, path)
+        temp_removed = True
         _fsync_dir(path.parent)
     finally:
-        if os.path.exists(temp_name):
-            os.unlink(temp_name)
+        if fd >= 0:
+            os.close(fd)
+        if not temp_removed:
+            try:
+                os.unlink(temp_name)
+            except FileNotFoundError:
+                pass
 
 
 def _atomic_bytes_no_clobber(path: Path, data: bytes, *, label: str) -> None:
@@ -268,8 +298,10 @@ def _atomic_bytes_no_clobber(path: Path, data: bytes, *, label: str) -> None:
     _mkdir_durable(path.parent, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
     linked = False
+    temp_removed = False
     try:
         with os.fdopen(fd, 'wb') as stream:
+            fd = -1
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
@@ -286,6 +318,7 @@ def _atomic_bytes_no_clobber(path: Path, data: bytes, *, label: str) -> None:
                 raise
             try:
                 _atomic_rename_no_clobber(temp_name, path)
+                temp_removed = True
             except FileExistsError:
                 raise ValueError(
                     f'{label} already exists ({path.name}). Choose a new filename instead of overwriting.'
@@ -298,10 +331,16 @@ def _atomic_bytes_no_clobber(path: Path, data: bytes, *, label: str) -> None:
                 raise
         if linked:
             os.unlink(temp_name)
+            temp_removed = True
         _fsync_dir(path.parent)
     finally:
-        if os.path.exists(temp_name):
-            os.unlink(temp_name)
+        if fd >= 0:
+            os.close(fd)
+        if not temp_removed:
+            try:
+                os.unlink(temp_name)
+            except FileNotFoundError:
+                pass
 
 
 def _atomic_json_fsync(path: Path, data: Any) -> None:
@@ -329,7 +368,10 @@ def _read_regular_bytes_nofollow(
             raise ValueError(f'{label} cannot be a symbolic link.') from None
         if exc.errno == errno.EISDIR:
             raise ValueError(f'{label} must refer to a regular file, not a directory.') from None
-        raise
+        if exc.errno == getattr(errno, 'ENXIO', -1):
+            raise ValueError(f'{label} must refer to a regular file.') from None
+        detail = exc.strerror or type(exc).__name__
+        raise OSError(exc.errno, f'{label}: {detail}') from None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -490,6 +532,58 @@ def _flush_all_pending_work_records_locked(lib, store: dict[str, Any]) -> bool:
     for proj in pending_projects:
         _flush_pending_governance_locked(lib, store, proj, wr_store)
     return True
+
+
+def _flush_all_pending_activities_locked(lib, *, force: bool = False) -> bool:
+    """Flush any staged per-project work-record dual-log activities (caller holds writer(lib.state))."""
+    from .work_record.models import validate_identifier
+    from .work_records import (
+        PENDING_ACTIVITIES_PREFIX,
+        WORK_RECORDS_DIRNAME,
+        _flush_pending_activities_locked,
+        work_record_store,
+    )
+    wr_dir = lib.state / WORK_RECORDS_DIRNAME
+    wr_st = _lstat_optional(wr_dir, label='Work-record store directory')
+    if wr_st is None:
+        return False
+    if stat.S_ISLNK(wr_st.st_mode):
+        raise ValueError('Work-record store directory cannot be a symbolic link.')
+    if not stat.S_ISDIR(wr_st.st_mode):
+        raise ValueError('Work-record store directory must be a directory, not a file.')
+    entries = _scandir_sorted(wr_dir, label='Work-record store directory')
+    pending_project_ids: list[str] = []
+    for entry in entries:
+        name = entry.name
+        if not (name.startswith(PENDING_ACTIVITIES_PREFIX) and name.endswith('.json')):
+            continue
+        candidate_pid = name[len(PENDING_ACTIVITIES_PREFIX):-len('.json')]
+        try:
+            cleaned_pid = validate_identifier(candidate_pid, 'project')
+        except ValueError:
+            continue
+        if cleaned_pid != candidate_pid:
+            continue
+        entry_st = _lstat_optional(Path(entry.path), label='Pending work-record activity file')
+        if entry_st is None:
+            continue
+        if stat.S_ISLNK(entry_st.st_mode):
+            raise ValueError('Pending work-record activity file cannot be a symbolic link.')
+        if not stat.S_ISREG(entry_st.st_mode):
+            continue
+        pending_project_ids.append(cleaned_pid)
+    if not pending_project_ids:
+        return False
+    wr_store = work_record_store(lib)
+    flushed_any = False
+    for pid in pending_project_ids:
+        try:
+            if _flush_pending_activities_locked(lib, wr_store, project_id=pid):
+                flushed_any = True
+        except (ValueError, OSError):
+            if not force:
+                raise
+    return flushed_any
 
 
 def _resolve_plan_path(lib, raw_plan: str | Path, *, for_write: bool = False, label: str = 'Migration plan path') -> Path:
@@ -687,7 +781,7 @@ def _read_usage_events_strict(lib) -> tuple[list[dict[str, Any]], bytes | None]:
     except UnicodeDecodeError:
         raise ValueError('usage.jsonl must be valid UTF-8 before running migration.') from None
     events: list[dict[str, Any]] = []
-    for lineno, line in enumerate(text.splitlines(), 1):
+    for lineno, line in enumerate(_split_jsonl_lines(text), 1):
         if not line.strip():
             continue
         try:
@@ -1887,7 +1981,7 @@ def _parse_history_bytes(raw_bytes: bytes) -> list[dict[str, Any]]:
     except UnicodeDecodeError:
         raise ValueError('Migration history log contains invalid UTF-8.') from None
     records: list[dict[str, Any]] = []
-    for lineno, line in enumerate(text.splitlines(), 1):
+    for lineno, line in enumerate(_split_jsonl_lines(text), 1):
         if not line.strip():
             continue
         try:
@@ -2021,7 +2115,8 @@ def _load_and_verify_backup(lib, backup_id: str) -> tuple[Path, dict[str, Any], 
     """Load a backup manifest and verify every backed-up file via O_NOFOLLOW + SHA-256."""
     rel_backup_dir = Path(MIGRATIONS_DIRNAME) / BACKUPS_DIRNAME / backup_id
     backup_dir = _check_no_symlinks_under(lib.state, rel_backup_dir, 'Migration backup')
-    if not backup_dir.exists() or not backup_dir.is_dir():
+    backup_st = _lstat_optional(backup_dir, label='Migration backup')
+    if backup_st is None or not stat.S_ISDIR(backup_st.st_mode):
         raise ValueError(f'Migration backup {backup_id!r} was not found.')
 
     manifest_path = _check_no_symlinks_under(lib.state, rel_backup_dir / 'manifest.json', 'Backup manifest')
@@ -2051,8 +2146,13 @@ def _recover_pending_migrations_locked(lib, *, allow_diverged_backup_id: str | N
     usage_path = lib.state / USAGE_FILENAME
     projects_path = lib.state / PROJECTS_STORE_FILENAME
     mig_dir = lib.state / MIGRATIONS_DIRNAME
-    if not mig_dir.is_dir():
+    mig_st = _lstat_optional(mig_dir, label=f'Private directory {MIGRATIONS_DIRNAME!r}')
+    if mig_st is None:
         return
+    if stat.S_ISLNK(mig_st.st_mode):
+        raise ValueError(f'Private directory {MIGRATIONS_DIRNAME!r} cannot be a symbolic link.')
+    if not stat.S_ISDIR(mig_st.st_mode):
+        raise ValueError(f'Private directory {MIGRATIONS_DIRNAME!r} must be a directory, not a file.')
 
     history_entries = _read_history_strict(lib)
     committed_receipt_ids = {
@@ -2071,7 +2171,7 @@ def _recover_pending_migrations_locked(lib, *, allow_diverged_backup_id: str | N
 
     # 1. Recover interrupted rollback marker (.pending-rollback.json), if present.
     pending_rb_path = mig_dir / PENDING_ROLLBACK_FILENAME
-    if pending_rb_path.exists():
+    if _lstat_optional(pending_rb_path, label='Pending migration rollback state') is not None:
         _, pending_rb = _read_bounded_json_file(
             pending_rb_path,
             max_bytes=MAX_PLAN_BYTES,
@@ -2154,14 +2254,20 @@ def _recover_pending_migrations_locked(lib, *, allow_diverged_backup_id: str | N
 
     # 2. Recover any interrupted apply backups (manifest status in {'applying', 'failed_revert_error'}).
     backups_dir = mig_dir / BACKUPS_DIRNAME
-    if not backups_dir.is_dir():
+    backups_st = _lstat_optional(backups_dir, label='Migration backups directory')
+    if backups_st is None:
         return
-    with os.scandir(backups_dir) as entries:
-        backup_entries = sorted(entries, key=lambda item: item.name)
+    if stat.S_ISLNK(backups_st.st_mode):
+        raise ValueError('Migration backups directory cannot be a symbolic link.')
+    if not stat.S_ISDIR(backups_st.st_mode):
+        raise ValueError('Migration backups directory must be a directory, not a file.')
+    backup_entries = _scandir_sorted(backups_dir, label='Migration backups directory')
     for child in backup_entries:
-        if child.is_symlink() or not child.is_dir(follow_symlinks=False):
+        child_path = Path(child.path)
+        child_st = _lstat_optional(child_path, label=f'Migration backup {child.name}')
+        if child_st is None or stat.S_ISLNK(child_st.st_mode) or not stat.S_ISDIR(child_st.st_mode):
             continue
-        manifest_path = Path(child.path) / 'manifest.json'
+        manifest_path = child_path / 'manifest.json'
         manifest_st = _lstat_optional(manifest_path, label=f'Backup manifest {child.name}')
         if manifest_st is None or stat.S_ISLNK(manifest_st.st_mode) or not stat.S_ISREG(manifest_st.st_mode):
             continue
@@ -2710,30 +2816,41 @@ def usage_migration_status(lib) -> dict[str, Any]:
     plans: list[str] = []
     backups: list[dict[str, Any]] = []
     history: list[dict[str, Any]] = []
-    if mig_dir.is_dir():
-        with os.scandir(mig_dir) as entries:
-            plans = sorted(
-                f'{MIGRATIONS_DIRNAME}/{entry.name}'
-                for entry in entries
-                if (
-                    not entry.is_symlink()
-                    and entry.is_file(follow_symlinks=False)
-                    and not entry.name.startswith('.')
-                    and entry.name.lower().endswith('.json')
-                )
-            )
+    mig_st = _lstat_optional(mig_dir, label=f'Private directory {MIGRATIONS_DIRNAME!r}')
+    if mig_st is not None:
+        if stat.S_ISLNK(mig_st.st_mode):
+            raise ValueError(f'Private directory {MIGRATIONS_DIRNAME!r} cannot be a symbolic link.')
+        if not stat.S_ISDIR(mig_st.st_mode):
+            raise ValueError(f'Private directory {MIGRATIONS_DIRNAME!r} must be a directory, not a file.')
+        mig_entries = _scandir_sorted(mig_dir, label=f'Private directory {MIGRATIONS_DIRNAME!r}')
+        for entry in mig_entries:
+            if entry.name.startswith('.') or not entry.name.lower().endswith('.json'):
+                continue
+            entry_st = _lstat_optional(Path(entry.path), label=f'Migration plan {entry.name}')
+            if entry_st is not None and not stat.S_ISLNK(entry_st.st_mode) and stat.S_ISREG(entry_st.st_mode):
+                plans.append(f'{MIGRATIONS_DIRNAME}/{entry.name}')
         history = _read_history_strict(lib)
         backups_dir = mig_dir / BACKUPS_DIRNAME
-        if backups_dir.is_dir():
-            with os.scandir(backups_dir) as entries:
-                backup_entries = sorted(entries, key=lambda item: item.name)
+        backups_st = _lstat_optional(backups_dir, label='Migration backups directory')
+        if backups_st is not None:
+            if stat.S_ISLNK(backups_st.st_mode):
+                raise ValueError('Migration backups directory cannot be a symbolic link.')
+            if not stat.S_ISDIR(backups_st.st_mode):
+                raise ValueError('Migration backups directory must be a directory, not a file.')
+            backup_entries = _scandir_sorted(backups_dir, label='Migration backups directory')
             for child in backup_entries:
-                if child.is_symlink() or not child.is_dir(follow_symlinks=False):
-                    continue
-                manifest_path = Path(child.path) / 'manifest.json'
+                child_path = Path(child.path)
                 try:
-                    manifest_st = os.lstat(manifest_path)
-                    if stat.S_ISLNK(manifest_st.st_mode) or not stat.S_ISREG(manifest_st.st_mode):
+                    child_st = _lstat_optional(child_path, label=f'Migration backup {child.name}')
+                except ValueError:
+                    backups.append({'backup_id': child.name, 'valid': False})
+                    continue
+                if child_st is None or stat.S_ISLNK(child_st.st_mode) or not stat.S_ISDIR(child_st.st_mode):
+                    continue
+                manifest_path = child_path / 'manifest.json'
+                try:
+                    manifest_st = _lstat_optional(manifest_path, label=f'Backup manifest {child.name}')
+                    if manifest_st is None or stat.S_ISLNK(manifest_st.st_mode) or not stat.S_ISREG(manifest_st.st_mode):
                         backups.append({'backup_id': child.name, 'valid': False})
                         continue
                     _, raw_manifest = _read_bounded_json_file(
@@ -2972,7 +3089,8 @@ def apply_usage_migration(
 
     # Check state dir, writer.lock, and plan readability BEFORE opening writer(lib.state).
     plan_path = _resolve_plan_path(lib, plan, for_write=False, label='Migration plan')
-    if not lib.state.is_dir():
+    state_st = _lstat_optional(lib.state, label='Library state directory')
+    if state_st is None or not stat.S_ISDIR(state_st.st_mode):
         raise ValueError('Migration plan does not exist or is not a readable regular file.')
     _read_bounded_json_file(plan_path, max_bytes=MAX_PLAN_BYTES, label='Migration plan')
 
@@ -3018,9 +3136,11 @@ def apply_usage_migration(
                 'reason': 'No unmigrated research-use events match this plan.',
             }
 
-        # Flush any pending work-record governance events on existing projects before snapshotting
-        # or mutating projects.json, keeping writer(lib.state) -> WorkRecordStore lock order.
-        if _flush_all_pending_work_records_locked(lib, store):
+        # Flush any pending work-record governance events and staged dual-log activities before
+        # snapshotting or mutating live files, keeping writer(lib.state) -> WorkRecordStore lock order.
+        flushed_governance = _flush_all_pending_work_records_locked(lib, store)
+        flushed_activities = _flush_all_pending_activities_locked(lib, force=False)
+        if flushed_governance or flushed_activities:
             store = _load_projects_store_strict(lib)
             validated = _validate_plan_document(parsed, store=store, events=events)
 
@@ -3372,24 +3492,38 @@ def rollback_usage_migration(
 
     # Reject symlinked .library / writer.lock and missing state/backup BEFORE acquiring writer(lib.state).
     _check_state_dir(lib)
-    if not lib.state.is_dir():
+    state_st = _lstat_optional(lib.state, label='Library state directory')
+    if state_st is None or not stat.S_ISDIR(state_st.st_mode):
         if backup_id is not None:
             raise ValueError(f'Migration backup {backup_id!r} was not found.')
         raise ValueError('No active applied migration backup is available to roll back.')
     mig_dir = lib.state / MIGRATIONS_DIRNAME
-    if not mig_dir.is_dir():
+    mig_st = _lstat_optional(mig_dir, label=f'Private directory {MIGRATIONS_DIRNAME!r}')
+    if mig_st is not None and stat.S_ISLNK(mig_st.st_mode):
+        raise ValueError(f'Private directory {MIGRATIONS_DIRNAME!r} cannot be a symbolic link.')
+    if mig_st is None or not stat.S_ISDIR(mig_st.st_mode):
         if backup_id is not None:
             raise ValueError(f'Migration backup {backup_id!r} was not found.')
         raise ValueError('No active applied migration backup is available to roll back.')
     if backup_id is not None:
         rel_precheck = Path(MIGRATIONS_DIRNAME) / BACKUPS_DIRNAME / backup_id
         precheck_dir = _check_no_symlinks_under(lib.state, rel_precheck, 'Migration backup')
-        if not precheck_dir.exists() or not precheck_dir.is_dir():
+        precheck_st = _lstat_optional(precheck_dir, label=f'Migration backup {backup_id}')
+        if precheck_st is None or not stat.S_ISDIR(precheck_st.st_mode):
             raise ValueError(f'Migration backup {backup_id!r} was not found.')
     else:
-        has_history = (mig_dir / HISTORY_FILENAME).exists()
-        has_pending_rb = (mig_dir / PENDING_ROLLBACK_FILENAME).exists()
-        has_backups_dir = (mig_dir / BACKUPS_DIRNAME).is_dir()
+        history_st = _lstat_optional(mig_dir / HISTORY_FILENAME, label='Migration history')
+        if history_st is not None and stat.S_ISLNK(history_st.st_mode):
+            raise ValueError('Migration history cannot be a symbolic link.')
+        pending_rb_st = _lstat_optional(mig_dir / PENDING_ROLLBACK_FILENAME, label='Pending migration rollback state')
+        if pending_rb_st is not None and stat.S_ISLNK(pending_rb_st.st_mode):
+            raise ValueError('Pending migration rollback state cannot be a symbolic link.')
+        backups_st = _lstat_optional(mig_dir / BACKUPS_DIRNAME, label='Migration backups directory')
+        if backups_st is not None and stat.S_ISLNK(backups_st.st_mode):
+            raise ValueError('Migration backups directory cannot be a symbolic link.')
+        has_history = history_st is not None
+        has_pending_rb = pending_rb_st is not None
+        has_backups_dir = backups_st is not None and stat.S_ISDIR(backups_st.st_mode)
         if not has_history and not has_pending_rb and not has_backups_dir:
             raise ValueError('No active applied migration backup is available to roll back.')
 
@@ -3474,15 +3608,18 @@ def rollback_usage_migration(
                     'Pass --force to restore this backup anyway.'
                 )
 
-        # Flush any staged work-record governance events on live projects.json before checking
-        # divergence or overwriting projects.json so audit entries are never silently lost.
+        # Flush any staged work-record governance events and pending dual-log activities on live
+        # projects.json / usage.jsonl before checking divergence or overwriting live files so audit
+        # entries are never silently lost.
         try:
             live_store = _load_projects_store_strict(lib)
         except (ValueError, OSError):
             if not force:
                 raise
             live_store = None
-        if live_store is not None and _flush_all_pending_work_records_locked(lib, live_store):
+        flushed_governance = bool(live_store is not None and _flush_all_pending_work_records_locked(lib, live_store))
+        flushed_activities = _flush_all_pending_activities_locked(lib, force=force)
+        if flushed_governance or flushed_activities:
             current_state = {
                 USAGE_FILENAME: _file_digest_info(usage_path),
                 PROJECTS_STORE_FILENAME: _file_digest_info(projects_path),
