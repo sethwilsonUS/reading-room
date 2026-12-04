@@ -618,7 +618,8 @@ def update_series(
     with writer(lib.state):
         store = load_store(lib)
         series = _require_series(store, cleaned_id)
-        if work_record_enabled is not _UNSET:
+        previous_enabled = bool(series.get('work_record_enabled', False))
+        if work_record_enabled is not _UNSET and work_record_enabled != previous_enabled:
             series_children = [
                 proj
                 for proj in store['projects'].values()
@@ -634,7 +635,8 @@ def update_series(
                 for child in series_children:
                     if child.get('work_record_pending_event'):
                         _flush_pending_governance_locked(lib, store, child, wr_store)
-                    _flush_pending_activities_locked(lib, wr_store, project_id=child['id'])
+                    if child.get('work_record_enabled') is None:
+                        _flush_pending_activities_locked(lib, wr_store, project_id=child['id'])
         if cleaned_title is not _UNSET:
             series['title'] = cleaned_title
         if cleaned_description is not _UNSET:

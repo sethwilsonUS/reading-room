@@ -28,6 +28,22 @@ def fsync_dir(path):
         os.close(dir_fd)
 
 
+def fsync_file(path):
+    """Flush a regular file's data and metadata to stable storage without following symlinks."""
+    flags = os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('Expected an ordinary file.')
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in _FSYNC_DIR_UNSUPPORTED_ERRNOS:
+                raise
+    finally:
+        os.close(fd)
+
+
 def now():
     return dt.datetime.now(dt.timezone.utc).isoformat()
 
@@ -95,16 +111,27 @@ def writer(state):
 def append_jsonl(path, record):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    created = not path.exists()
-    if not created and path.stat().st_size:
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0), 0o644)
+    except FileExistsError:
+        fd = None
+    if fd is not None:
+        os.close(fd)
+        try:
+            fsync_dir(path.parent)
+        except BaseException:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    elif path.stat().st_size:
         with path.open('rb') as existing:
             existing.seek(-1,2); terminated=existing.read(1)==b'\n'
         if not terminated:
             with path.open('a') as boundary: boundary.write('\n'); boundary.flush(); os.fsync(boundary.fileno())
     with path.open('a') as f:
         f.write(json.dumps(record, ensure_ascii=False) + '\n'); f.flush(); os.fsync(f.fileno())
-    if created:
-        fsync_dir(path.parent)
 
 
 def append_jsonl_batch(path, records):
@@ -141,15 +168,27 @@ def jsonl(path):
         return []
     result = []
     # Split strictly on physical newline bytes so U+2028/U+2029 inside JSON text
-    # never fracture a valid JSONL row into unparseable fragments.
-    for raw_line in path.read_bytes().split(b'\n'):
+    # never fracture a valid JSONL row into unparseable fragments. Report invalid
+    # UTF-8 in any completed row (followed by b'\n'); tolerate torn UTF-8 only on
+    # an unterminated trailing fragment, and skip truncated JSON fragments left
+    # behind by an interrupted append.
+    parts = path.read_bytes().split(b'\n')
+    last_idx = len(parts) - 1
+    for idx, raw_line in enumerate(parts):
         line = raw_line.rstrip(b'\r')
         if not line.strip():
             continue
+        is_incomplete_final = idx == last_idx
         try:
-            result.append(json.loads(line.decode('utf-8')))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            continue  # Interrupted final log line cannot invalidate earlier events.
+            text = line.decode('utf-8')
+        except UnicodeDecodeError:
+            if is_incomplete_final:
+                continue  # Torn trailing UTF-8 sequence cannot invalidate earlier events.
+            raise
+        try:
+            result.append(json.loads(text))
+        except json.JSONDecodeError:
+            continue  # Interrupted log line cannot invalidate earlier events.
     return result
 
 

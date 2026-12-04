@@ -3221,6 +3221,8 @@ def test_actor_scoped_selections_legacy_agent_compat_jsonl_separators_and_usage_
     assert appended_after_legacy.seq == 2
     assert legacy_store.verify(legacy_pid).valid is True
 
+    log_before = (legacy_dir / LOG_FILENAME).read_bytes()
+    head_before = (legacy_dir / HEAD_FILENAME).read_bytes()
     for forbidden_type in ('reading_opened', 'quotation_verified'):
         with pytest.raises(ValueError, match='Author-only'):
             legacy_store.append(
@@ -3230,6 +3232,9 @@ def test_actor_scoped_selections_legacy_agent_compat_jsonl_separators_and_usage_
                 category='ai_assistance',
                 summary='Must be rejected for new agent entries.',
             )
+    assert (legacy_dir / LOG_FILENAME).read_bytes() == log_before
+    assert (legacy_dir / HEAD_FILENAME).read_bytes() == head_before
+    assert legacy_store.verify(legacy_pid).valid is True
 
     # 3. U+2028 / U+2029 inside usage notes never split JSONL rows during storage.jsonl() or crash recovery.
     real_append = WorkRecordStore.append
@@ -3262,6 +3267,7 @@ def test_actor_scoped_selections_legacy_agent_compat_jsonl_separators_and_usage_
     assert sep_rows[0]['notes'] == sep_note
     rec_sep = lib.recover_work_record(proj['id'])
     assert len(rec_sep['recovered_entries']) == 1
+    assert rec_sep['recovered_entries'][0]['details']['note'] == sep_note
 
     # 4. Cross-ID usage reference consistency: mismatched/mixed IDs fail closed; coherent IDs verify cleanly.
     passage_a = env['paged_passage']
@@ -3378,4 +3384,399 @@ def test_actor_scoped_selections_legacy_agent_compat_jsonl_separators_and_usage_
     })
     assert coherent_sec_sel_unit['work_record_entry']['details']['verified_by_library'] is True
     assert 'unresolved_target' not in coherent_sec_sel_unit['work_record_entry']['details']
+    assert lib.verify_work_record(proj['id'])['valid'] is True
+
+
+def test_durability_barriers_jsonl_corruption_selection_ops_and_replay_edge_cases(tmp_path, monkeypatch):
+    """Covers directory-barrier recovery gating, JSONL UTF-8/torn-line boundaries, selection operation IDs and actor keys, concurrent bibliography and removed-source retries, series child isolation, explicit usage target/locator checks, work-only scan skipping, and resolved usage scope."""
+    import errno
+    from fastapi.testclient import TestClient
+    from book_library import storage as storage_mod
+    from book_library import unit_citations as uc_mod
+    from book_library.web import create_app
+    from book_library.work_record import Actor, WorkRecordStore
+
+    env = _seed_library(tmp_path)
+    lib = env['lib']
+    work_a = env['paged_work']['id']
+    unit_a = env['paged_unit_1']
+    passage_a = env['paged_passage']
+    course = lib.create_course(term='Spring 2027', title='Durability & Replay Seminar')
+    proj = lib.create_project(title='Durability Project', course_id=course['id'])
+    real_append = WorkRecordStore.append
+
+    def fail_append_once():
+        fired = {'flag': False}
+
+        def wrapped(self, *args, **kwargs):
+            if not fired['flag']:
+                fired['flag'] = True
+                raise OSError('Simulated work-record append interruption.')
+            return real_append(self, *args, **kwargs)
+
+        return fired, wrapped
+
+    # 1. JSONL reader reports invalid UTF-8 in completed rows, while tolerating
+    #    torn trailing UTF-8 and interrupted JSON fragments.
+    probe_jsonl = tmp_path / 'probe.jsonl'
+    probe_jsonl.write_bytes(b'{"ok":1}\n\xff\xfe{"bad":2}\n{"ok":3}\n')
+    with pytest.raises(UnicodeDecodeError):
+        storage_mod.jsonl(probe_jsonl)
+    probe_jsonl.write_bytes(b'{"ok":1}\n{"torn":')
+    assert storage_mod.jsonl(probe_jsonl) == [{'ok': 1}]
+    probe_jsonl.write_bytes(b'{"ok":1}\n\xff\xfe')
+    assert storage_mod.jsonl(probe_jsonl) == [{'ok': 1}]
+
+    # 2. First-create append_jsonl directory-fsync failure writes zero rows and never completes a Project entry.
+    usage_log = lib.state / 'usage.jsonl'
+    assert not usage_log.exists()
+    real_fsync_dir = storage_mod.fsync_dir
+    dir_fault_usage = False
+
+    def fail_state_dir_fsync(path):
+        nonlocal dir_fault_usage
+        if Path(path) == lib.state:
+            dir_fault_usage = True
+            raise OSError(errno.EIO, 'Simulated state directory fsync failure.')
+        return real_fsync_dir(path)
+
+    count_before_dir_fault = lib.project_work_record(proj['id'])['verification']['entry_count']
+    monkeypatch.setattr(storage_mod, 'fsync_dir', fail_state_dir_fsync)
+    with pytest.raises(OSError, match='Simulated state directory fsync failure'):
+        lib.record_usage({
+            'kind': 'inspected',
+            'work_id': work_a,
+            'evidence': 'Must not survive failed dir fsync.',
+            'project_id': proj['id'],
+            'request_id': 'req_dir_barrier_usage_1',
+        })
+    assert dir_fault_usage is True
+    assert not usage_log.exists()
+    monkeypatch.setattr(storage_mod, 'fsync_dir', real_fsync_dir)
+    rec_after_first_create_fail = lib.recover_work_record(proj['id'])
+    assert rec_after_first_create_fail['recovered_entries'] == []
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_dir_fault
+
+    # 3. append_jsonl_batch directory-fsync failure blocks recovery from completing a Project entry
+    #    until the directory barrier actually succeeds.
+    draft = lib.review_draft(work_a)
+    ctx = lib.review_context(work_a)
+    lib.save_review_draft(
+        work_a,
+        {'bibliography.publisher': {'value': 'Barrier Checked Press', 'evidence': 'Imprint.', 'verified': True}},
+        revision=ctx['revision'],
+        expected_version=draft['version'],
+    )
+    draft_after = lib.review_draft(work_a)
+    ctx_after = lib.review_context(work_a)
+    barrier_calls = 0
+
+    def fail_state_dir_for_batch(path):
+        nonlocal barrier_calls
+        if Path(path) == lib.state:
+            barrier_calls += 1
+            raise OSError(errno.EIO, 'Persistent state dir fsync error.')
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(storage_mod, 'fsync_dir', fail_state_dir_for_batch)
+    with pytest.raises(OSError, match='Persistent state dir fsync error'):
+        lib.apply_review(
+            work_a,
+            ['bibliography.publisher'],
+            revision=ctx_after['revision'],
+            expected_version=draft_after['version'],
+            request_id='req_dir_barrier_batch_1',
+            project_id=proj['id'],
+        )
+    assert barrier_calls == 1
+    assert work_records.pending_activities_path(lib, proj['id']).exists()
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_dir_fault
+
+    # While directory fsync still fails, recover_work_record MUST raise and MUST NOT write a Project entry or clear the marker.
+    with pytest.raises(OSError) as rec_barrier_exc:
+        lib.recover_work_record(proj['id'])
+    assert rec_barrier_exc.value.errno == errno.EIO
+    assert barrier_calls >= 2
+    assert work_records.pending_activities_path(lib, proj['id']).exists()
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_dir_fault
+
+    # Once directory fsync heals, recovery barriers lib.state and completes the Project entry cleanly.
+    monkeypatch.setattr(storage_mod, 'fsync_dir', real_fsync_dir)
+    healed_rec = lib.recover_work_record(proj['id'])
+    assert len(healed_rec['recovered_entries']) == 1
+    assert not work_records.pending_activities_path(lib, proj['id']).exists()
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_dir_fault + 1
+
+    # 4. Series title saves and toggles never fail on an unreadable journal or pending governance belonging to an unaffected child.
+    import os as _os
+    series = lib.create_series(title='Original Series Title', work_record_enabled=True)
+    child_override = lib.create_project(title='Overridden Child', series_id=series['id'], work_record_enabled=True)
+    child_inherit = lib.create_project(title='Inheriting Child', series_id=series['id'])
+    bad_child_pending = work_records.pending_activities_path(lib, child_override['id'])
+    bad_child_pending.parent.mkdir(parents=True, exist_ok=True)
+    bad_child_pending.write_text('{corrupt\n', encoding='utf-8')
+    # Also simulate a broken/tampered pending governance event on child_override:
+    # a title-only series save (with unchanged work_record_enabled=True) MUST NOT touch child governance or journals.
+    store_path = lib.state / 'projects.json'
+    saved_store = json.loads(store_path.read_text(encoding='utf-8'))
+    saved_store['projects'][child_override['id']]['work_record_pending_event'] = {
+        'entry_id': 'wre_stuck_gov_1',
+        'entry_type': 'work_record_disabled',
+        'producer': 'reading_room',
+        'summary': 'Paused Project work record.',
+        'details': {'enabled': False, 'source': 'project'},
+        'target_updates': {'work_record_enabled': False},
+    }
+    storage_mod.atomic_json(store_path, saved_store)
+    child_log = lib.state / WORK_RECORDS_DIRNAME / child_override['id'] / 'entries.jsonl'
+    orig_child_log = child_log.read_bytes()
+    child_log.write_bytes(orig_child_log + b'{"tampered":true}\n')
+    renamed_series = lib.update_series(series['id'], title='Renamed Series Title', work_record_enabled=True)
+    assert renamed_series['title'] == 'Renamed Series Title'
+    # Restore child_override governance/log before testing series toggle with corrupt overridden-child pending journal.
+    child_log.write_bytes(orig_child_log)
+    saved_store['projects'][child_override['id']].pop('work_record_pending_event', None)
+    storage_mod.atomic_json(store_path, saved_store)
+    # Toggling series work_record_enabled flushes inheriting children while leaving overridden child untouched.
+    toggled_series = lib.update_series(series['id'], work_record_enabled=False)
+    assert toggled_series['work_record_enabled'] is False
+    assert lib.project(child_inherit['id'])['work_record_enabled'] is False
+    bad_child_pending.unlink()
+
+    # Non-regular file (FIFO) in place of primary log fails closed without blocking or leaking private filesystem paths.
+    if hasattr(_os, 'mkfifo'):
+        fifo_dir = tmp_path / 'fifo_probe' / '.library'
+        fifo_dir.mkdir(parents=True)
+        fifo_curation = fifo_dir / 'curation.jsonl'
+        _os.mkfifo(fifo_curation)
+
+        class _FifoLib:
+            state = fifo_dir
+
+        with pytest.raises(ValueError, match='Library curation log must be an ordinary file') as fifo_exc:
+            work_records.ensure_primary_log_durable_locked(_FifoLib(), 'annotation')
+        assert str(fifo_dir) not in str(fifo_exc.value)
+
+    # 5. Unambiguous pending-selection actor key + operation-id matching against unlinked selection writes.
+    actor_ab_c = Actor.agent('c', actor_id='a:b')
+    actor_a_bc = Actor.agent('b:c', actor_id='a')
+    assert work_records.selection_actor_key(actor_ab_c) != work_records.selection_actor_key(actor_a_bc)
+
+    unit_blocks = lib.read_unit(unit_a)['blocks']
+    body_block = next(b for b in unit_blocks if 'Copper birds' in b['text'])
+    ranges_unlinked = [{'block_id': body_block['id'], 'start': 0, 'end': 10}]
+    ranges_agent = [{'block_id': body_block['id'], 'start': 0, 'end': 16}]
+
+    # Project-linked selection fails BEFORE selections.jsonl write -> unlinked caller writes same span ->
+    # recover_work_record MUST NOT attribute the unlinked write to proj.
+    real_uc_append = uc_mod.append_jsonl
+    sel_write_failed = False
+
+    def fail_selection_write(*args, **kwargs):
+        nonlocal sel_write_failed
+        sel_write_failed = True
+        raise OSError('Simulated selections.jsonl pre-write crash.')
+
+    count_before_sel_op = lib.project_work_record(proj['id'])['verification']['entry_count']
+    monkeypatch.setattr(uc_mod, 'append_jsonl', fail_selection_write)
+    with pytest.raises(OSError, match='Simulated selections.jsonl pre-write crash'):
+        lib.create_selection(unit_a, ranges_unlinked, project_id=proj['id'])
+    assert sel_write_failed is True
+    assert work_records.pending_activities_path(lib, proj['id']).exists()
+    monkeypatch.setattr(uc_mod, 'append_jsonl', real_uc_append)
+
+    unlinked_sel = lib.create_selection(unit_a, ranges_unlinked)
+    assert 'selection_operation_id' not in unlinked_sel
+    rec_sel_op = lib.recover_work_record(proj['id'])
+    assert rec_sel_op['recovered_entries'] == []
+    assert not work_records.pending_activities_path(lib, proj['id']).exists()
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_sel_op
+
+    # Ambiguous-colon agents cannot hijack each other's pending selection marker.
+    fired_ag, wrapped_ag = fail_append_once()
+    monkeypatch.setattr(WorkRecordStore, 'append', wrapped_ag)
+    with pytest.raises(OSError, match='Simulated work-record append interruption'):
+        lib.create_selection(unit_a, ranges_agent, project_id=proj['id'], actor=actor_ab_c)
+    assert fired_ag['flag'] is True
+    monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+
+    sel_other_agent = lib.create_selection(unit_a, ranges_agent, project_id=proj['id'], actor=actor_a_bc)
+    assert sel_other_agent['work_record_entry']['actor'] == actor_a_bc.to_dict()
+    # Both distinct agents now have their own distinct entries (actor_ab_c flushed + actor_a_bc recorded).
+    agent_entries = [
+        e for e in lib.project_work_record(proj['id'])['entries']
+        if e['entry_type'] == 'agent_selection'
+    ]
+    assert {tuple(e['actor'].items()) for e in agent_entries} >= {
+        tuple(actor_ab_c.to_dict().items()),
+        tuple(actor_a_bc.to_dict().items()),
+    }
+
+    # 6. Explicit target_id preserved with passage_id, locator included in usage replay identity,
+    #    work-only usage skips selections.jsonl scan, and bare unit target_id records scope='unit'.
+    bogus_with_passage = lib.record_usage({
+        'kind': 'inspected',
+        'passage_id': passage_a,
+        'target_id': 'nonexistent_target_id',
+        'evidence': 'Explicit mismatched target alongside passage_id.',
+        'project_id': proj['id'],
+    })
+    assert bogus_with_passage['target_id'] == 'nonexistent_target_id'
+    assert bogus_with_passage['work_record_entry']['details']['verified_by_library'] is False
+    assert bogus_with_passage['work_record_entry']['details']['unresolved_target'] is True
+
+    valid_passage_only = lib.record_usage({
+        'kind': 'inspected',
+        'passage_id': passage_a,
+        'evidence': 'Passage-only request defaults target_id cleanly.',
+        'project_id': proj['id'],
+    })
+    assert valid_passage_only['target_id'] == passage_a
+    assert valid_passage_only['work_record_entry']['details']['verified_by_library'] is True
+
+    loc_first = lib.record_usage({
+        'kind': 'used',
+        'work_id': work_a,
+        'locator': {'type': 'page', 'value': '42', 'verified': True},
+        'evidence': 'Checked p. 42.',
+        'request_id': 'req_locator_replay_1',
+    })
+    assert loc_first.get('duplicate') is not True
+    loc_exact_replay = lib.record_usage({
+        'kind': 'used',
+        'work_id': work_a,
+        'locator': {'type': 'page', 'value': '42', 'verified': True},
+        'evidence': 'Checked p. 42.',
+        'request_id': 'req_locator_replay_1',
+    })
+    assert loc_exact_replay['duplicate'] is True
+    with pytest.raises(ValueError, match='different usage event'):
+        lib.record_usage({
+            'kind': 'used',
+            'work_id': work_a,
+            'locator': {'type': 'page', 'value': '43', 'verified': True},
+            'evidence': 'Checked p. 42.',
+            'request_id': 'req_locator_replay_1',
+        })
+
+    # Explicit target_scope='work' skips scanning selections.jsonl.
+    real_wr_jsonl = work_records.jsonl
+    selections_scanned = False
+
+    def spy_wr_jsonl(path):
+        nonlocal selections_scanned
+        if Path(path).name == 'selections.jsonl':
+            selections_scanned = True
+        return real_wr_jsonl(path)
+
+    monkeypatch.setattr(work_records, 'jsonl', spy_wr_jsonl)
+    work_only_usage = lib.record_usage({
+        'kind': 'inspected',
+        'target_scope': 'work',
+        'work_id': work_a,
+        'evidence': 'Whole-work note.',
+        'project_id': proj['id'],
+    })
+    monkeypatch.setattr(work_records, 'jsonl', real_wr_jsonl)
+    assert selections_scanned is False
+    assert work_only_usage['work_record_entry']['details']['verified_by_library'] is True
+    assert work_only_usage['work_record_entry']['details']['scope'] == 'work'
+
+    # Bare target_id pointing to an indexed unit stores resolved scope='unit' in details and summary.
+    bare_unit_usage = lib.record_usage({
+        'kind': 'inspected',
+        'target_id': unit_a,
+        'evidence': 'Bare unit target_id.',
+        'project_id': proj['id'],
+    })
+    assert bare_unit_usage['work_record_entry']['details']['verified_by_library'] is True
+    assert bare_unit_usage['work_record_entry']['details']['scope'] == 'unit'
+    assert 'reading unit' in bare_unit_usage['work_record_entry']['summary']
+
+    # 7. Concurrent bibliography edit does NOT break an unchanged retry with the same request_id.
+    app = create_app(lib, enable_intake_worker=False)
+    with TestClient(app, base_url='http://localhost') as client:
+        headers = _csrf_headers(client)
+        fired_bib, wrapped_bib = fail_append_once()
+        monkeypatch.setattr(WorkRecordStore, 'append', wrapped_bib)
+        orig_bib_fields = {
+            'title': 'Concurrent Safe Title',
+            'publisher': 'Barrier Checked Press',
+            'evidence': 'Checked title page.',
+            'project_id': proj['id'],
+            'request_id': 'req_bib_concurrent_1',
+        }
+        with pytest.raises(OSError, match='Simulated work-record append interruption'):
+            client.post(
+                f'/api/ui/bibliography/{work_a}',
+                headers=headers,
+                json={'fields': orig_bib_fields},
+            )
+        assert fired_bib['flag'] is True
+        monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+
+        # Concurrent edit changes publisher to a newer value before the first request retries.
+        lib.annotate(
+            work_a,
+            {'field': 'bibliography', 'value': {'publisher': 'Newer Concurrent Press'}, 'origin': 'user', 'status': 'confirmed', 'evidence': 'Later imprint check.'},
+        )
+        bib_retry = client.post(
+            f'/api/ui/bibliography/{work_a}',
+            headers=headers,
+            json={'fields': orig_bib_fields},
+        )
+        assert bib_retry.status_code == 200
+        assert 'saved=true' in bib_retry.json().get('redirect', '')
+        assert not work_records.pending_activities_path(lib, proj['id']).exists()
+        # Concurrent publisher edit is preserved (not overwritten back to Barrier Checked Press).
+        assert lib.bibliography_record(work_a)['record']['publisher'] == 'Newer Concurrent Press'
+
+    # 8. Target-usage and annotate exact replays succeed even after source/target removal, while new writes fail.
+    fired_tu, wrapped_tu = fail_append_once()
+    monkeypatch.setattr(WorkRecordStore, 'append', wrapped_tu)
+    tu_event = {
+        'kind': 'selected',
+        'purpose': 'research',
+        'project_id': proj['id'],
+        'request_id': 'req_removed_source_usage_1',
+        'notes': 'Captured before source removal.',
+    }
+    with pytest.raises(OSError, match='Simulated work-record append interruption'):
+        lib.record_target_usage('unit', unit_a, tu_event, producer='reading_room_ui')
+    assert fired_tu['flag'] is True
+    monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+
+    # Remove the underlying EPUB file so rereading/citing the unit would fail.
+    epub_file = env['root'] / 'Paged' / 'Treatise.epub'
+    epub_file.unlink()
+
+    tu_replay = lib.record_target_usage('unit', unit_a, tu_event, producer='reading_room_ui')
+    assert tu_replay['duplicate'] is True
+    assert tu_replay['work_record_entry']['entry_type'] == 'author_note'
+    with pytest.raises(ValueError, match='different usage event'):
+        lib.record_target_usage('unit', unit_a, {**tu_event, 'notes': 'Changed note'}, producer='reading_room_ui')
+    with pytest.raises(ValueError):
+        lib.record_target_usage('unit', unit_a, {**tu_event, 'request_id': 'req_removed_source_usage_2'}, producer='reading_room_ui')
+
+    # Annotate replay after target disappears from catalog: exact replay recovers, new request fails validation.
+    fired_ann_gone, wrapped_ann_gone = fail_append_once()
+    monkeypatch.setattr(WorkRecordStore, 'append', wrapped_ann_gone)
+    ann_payload = {'field': 'notes', 'value': 'Saved before catalog removal.', 'status': 'confirmed', 'evidence': 'Checked.'}
+    with pytest.raises(OSError, match='Simulated work-record append interruption'):
+        lib.annotate(work_a, ann_payload, project_id=proj['id'], request_id='req_gone_target_ann_1')
+    assert fired_ann_gone['flag'] is True
+    monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+
+    cat_path = lib.state / 'catalog.json'
+    cat_data = json.loads(cat_path.read_text(encoding='utf-8'))
+    cat_data['works'].pop(work_a, None)
+    storage_mod.atomic_json(cat_path, cat_data)
+
+    ann_replay = lib.annotate(work_a, ann_payload, project_id=proj['id'], request_id='req_gone_target_ann_1')
+    assert ann_replay['duplicate'] is True
+    assert ann_replay['work_record_entry']['details']['note'] == 'Saved before catalog removal.'
+    with pytest.raises(ValueError, match='different annotation'):
+        lib.annotate(work_a, {**ann_payload, 'value': 'Modified'}, project_id=proj['id'], request_id='req_gone_target_ann_1')
+    with pytest.raises(ValueError, match='Unknown work'):
+        lib.annotate(work_a, ann_payload, project_id=proj['id'], request_id='req_gone_target_ann_2')
     assert lib.verify_work_record(proj['id'])['valid'] is True

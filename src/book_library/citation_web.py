@@ -159,20 +159,20 @@ def register_citation_routes(app, library, page, form, call, identifier):
             if len(request_id)>160:raise HTTPException(400,'That item identifier is not valid.')
             identifier(request_id)
         full_patch=dict(patch)
+        if request_id and hasattr(library,'recover_annotation_request'):
+            try:
+                recovered=await call('recover_annotation_request',target_id,request_id,field='bibliography',submitted_patch=full_patch,evidence=evidence)
+            except ProjectNotFoundError as exc:
+                raise HTTPException(404,str(exc)) from None
+            except WorkRecordIntegrityError as exc:
+                raise HTTPException(409,str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(400,str(exc)) from None
+            if recovered is not None:
+                if passage:return RedirectResponse('/cite/'+quote(identifier(passage),safe='')+'?saved=true',status_code=303)
+                return RedirectResponse('/bibliography/'+quote(target_id,safe='')+'?saved=true',status_code=303)
         patch={key:value for key,value in full_patch.items() if changed(key,value) or verify_unchanged and displayed_fact(key,value)}
         if not patch:
-            if request_id and hasattr(library,'recover_annotation_request'):
-                try:
-                    recovered=await call('recover_annotation_request',target_id,request_id,field='bibliography',submitted_patch=full_patch,evidence=evidence)
-                except ProjectNotFoundError as exc:
-                    raise HTTPException(404,str(exc)) from None
-                except WorkRecordIntegrityError as exc:
-                    raise HTTPException(409,str(exc)) from None
-                except ValueError as exc:
-                    raise HTTPException(400,str(exc)) from None
-                if recovered is not None:
-                    if passage:return RedirectResponse('/cite/'+quote(identifier(passage),safe='')+'?saved=true',status_code=303)
-                    return RedirectResponse('/bibliography/'+quote(target_id,safe='')+'?saved=true',status_code=303)
             location='/bibliography/'+quote(target_id,safe='')+'?unchanged=true'
             if passage:location+='&passage='+quote(passage,safe='')
             return RedirectResponse(location,status_code=303)

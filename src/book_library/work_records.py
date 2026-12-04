@@ -38,6 +38,7 @@ from .projects import (
     get_project,
     load_store,
 )
+from . import storage as _storage
 from .storage import jsonl, stable, uid, writer
 from .work_record import (
     Actor,
@@ -67,11 +68,6 @@ _PENDING_ACTIVITY_KINDS = frozenset({'review_apply', 'annotation', 'usage', 'sel
 _SUPPORTED_LOCATOR_TYPES = frozenset({'page', 'chapter', 'section', 'paragraph', 'verse'})
 _LOCATOR_DISPLAY_PREFIXES = {'page': '', 'chapter': 'chap. ', 'section': 'sec. ', 'paragraph': 'para. ', 'verse': ''}
 _EXTRACTION_PAGE_RE = re.compile(r'\b(block|paragraph|position|location|offset|rendered)\b', re.IGNORECASE)
-_FSYNC_DIR_UNSUPPORTED_ERRNOS = frozenset({
-    errno.EINVAL,
-    getattr(errno, 'EOPNOTSUPP', errno.EINVAL),
-    getattr(errno, 'ENOTSUP', errno.EINVAL),
-})
 
 
 def pending_activities_path(lib, project_id: str) -> Path:
@@ -283,20 +279,34 @@ def _assert_ordinary_dir_lstat(path: Path, label: str, *, allow_missing: bool = 
 
 
 def _fsync_dir_safe(path: Path, label: str = 'Work-record store directory') -> None:
-    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
     try:
-        dir_fd = os.open(path, flags)
+        _storage.fsync_dir(path)
     except OSError as exc:
-        if exc.errno in _FSYNC_DIR_UNSUPPORTED_ERRNOS:
-            return
         _raise_sanitized_io_error(exc, label, is_dir=True)
+
+
+_PRIMARY_LOG_FOR_KIND = {
+    'review_apply': ('curation.jsonl', 'Library curation log'),
+    'annotation': ('curation.jsonl', 'Library curation log'),
+    'usage': ('usage.jsonl', 'Library usage log'),
+    'selection': ('selections.jsonl', 'Library selections log'),
+}
+
+
+def ensure_primary_log_durable_locked(lib, kind: str) -> None:
+    """Ensure a visible primary log file and its directory entry are durable before completing Project recovery."""
+    entry = _PRIMARY_LOG_FOR_KIND.get(kind)
+    if entry is None:
+        return
+    filename, label = entry
+    primary_path = lib.state / filename
     try:
-        os.fsync(dir_fd)
+        _storage.fsync_file(primary_path)
+    except ValueError:
+        raise ValueError(f'{label} must be an ordinary file.') from None
     except OSError as exc:
-        if exc.errno not in _FSYNC_DIR_UNSUPPORTED_ERRNOS:
-            _raise_sanitized_io_error(exc, label, is_dir=True)
-    finally:
-        os.close(dir_fd)
+        _raise_sanitized_io_error(exc, label, is_dir=False)
+    _fsync_dir_safe(lib.state, 'Library state directory')
 
 
 def _resolve_actor_for_activity(actor: Actor | dict[str, Any] | None) -> Actor:
@@ -304,9 +314,9 @@ def _resolve_actor_for_activity(actor: Actor | dict[str, Any] | None) -> Actor:
 
 
 def selection_actor_key(actor: Actor | dict[str, Any] | None = None) -> str:
-    """Stable actor discriminator so author and agent selections stay distinct per project."""
+    """Collision-free actor discriminator so author and distinct agents never share a pending selection key."""
     resolved = _resolve_actor_for_activity(actor)
-    return f'{resolved.kind}:{resolved.id}:{resolved.name}'
+    return json.dumps([resolved.kind, resolved.id, resolved.name], ensure_ascii=False, separators=(',', ':'))
 
 
 def selection_activity_entry_id(
@@ -362,7 +372,7 @@ def _validate_pending_activity_item(raw: Any, *, expected_project_id: str | None
         'review_apply': {'target_id', 'request_id'},
         'usage': {'usage_id'},
         'annotation': {'annotation_id', 'fingerprint'},
-        'selection': {'selection_id', 'actor_key'},
+        'selection': {'selection_id', 'actor_key', 'operation_id'},
     }[kind]
     if set(pk) != required_pk_keys or any(not isinstance(v, str) or not v.strip() for v in pk.values()):
         raise ValueError(f'Pending work-record activity primary_key is invalid for {kind}.')
@@ -620,7 +630,11 @@ def _is_primary_committed(lib, item: dict[str, Any]) -> bool:
     if kind == 'usage':
         return any(event.get('id') == pk['usage_id'] for event in jsonl(lib.state / 'usage.jsonl'))
     if kind == 'selection':
-        return any(event.get('id') == pk['selection_id'] for event in jsonl(lib.state / 'selections.jsonl'))
+        return any(
+            event.get('id') == pk['selection_id']
+            and event.get('selection_operation_id') == pk['operation_id']
+            for event in jsonl(lib.state / 'selections.jsonl')
+        )
     return False
 
 
@@ -670,6 +684,7 @@ def _flush_pending_activities_locked(
     remaining = list(items)
     for item in items:
         if _is_primary_committed(lib, item):
+            ensure_primary_log_durable_locked(lib, item['kind'])
             completed.append(_complete_pending_activity_locked(lib, item, wr_store))
         remaining = [entry for entry in remaining if entry['pending_id'] != item['pending_id']]
         _write_pending_activities_locked(lib, cleaned_project_id, remaining)
@@ -678,6 +693,7 @@ def _flush_pending_activities_locked(
 
 def _recover_committed_decision_entry_locked(
     lib,
+    kind: str,
     decision: dict[str, Any],
     *,
     match_fn,
@@ -692,6 +708,7 @@ def _recover_committed_decision_entry_locked(
     if decision.get('authorized') is not True:
         return None, None, None
 
+    ensure_primary_log_durable_locked(lib, kind)
     orig_project_id = validate_identifier(decision.get('project_id'), 'project')
     orig_entry_id = validate_identifier(decision.get('entry_id'), 'work-record entry')
     orig_actor = Actor.from_dict(decision.get('actor'))
@@ -780,6 +797,7 @@ def recover_annotation_by_request_id_locked(
     ann_id = str(existing_rec.get('id') or '')
     work_entry, pending_project_id, pending_id = _recover_committed_decision_entry_locked(
         lib,
+        'annotation',
         decision,
         match_fn=lambda item: item['kind'] == 'annotation' and item['primary_key']['annotation_id'] == ann_id,
         rebuild_prepared_fn=lambda pid, act, prod: prepare_annotation_activity(
@@ -830,6 +848,7 @@ def recover_pending_annotation_activity_locked(
     if existing_rec is None:
         clear_pending_activity_locked(lib, cleaned_project_id, match['pending_id'])
         return None
+    ensure_primary_log_durable_locked(lib, 'annotation')
     wr_store = work_record_store(lib)
     work_entry = _complete_pending_activity_locked(lib, match, wr_store)
     clear_pending_activity_locked(lib, cleaned_project_id, match['pending_id'])
@@ -848,6 +867,7 @@ def recover_usage_retry_activity_locked(
     if isinstance(decision, dict):
         work_entry, pending_project_id, pending_id = _recover_committed_decision_entry_locked(
             lib,
+            'usage',
             decision,
             match_fn=lambda item: item['kind'] == 'usage' and item['primary_key']['usage_id'] == usage_id,
             rebuild_prepared_fn=lambda pid, act, prod: prepare_usage_activity(
@@ -876,6 +896,7 @@ def recover_usage_retry_activity_locked(
     )
     if match is None:
         return None
+    ensure_primary_log_durable_locked(lib, 'usage')
     wr_store = work_record_store(lib)
     work_entry = _complete_pending_activity_locked(lib, match, wr_store)
     clear_pending_activity_locked(lib, cleaned_project_id, match['pending_id'])
@@ -888,15 +909,19 @@ def recover_pending_selection_activity_locked(
     selection_id: str,
     *,
     actor: Actor | dict[str, Any] | None = None,
+    existing_operation_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Complete a missing project work-record entry for one actor on retried selection creation (caller holds writer)."""
     if not _has_project_id(project_id):
+        return None
+    if not isinstance(existing_operation_id, str) or not existing_operation_id.strip():
         return None
     try:
         cleaned_project_id = _clean_id(project_id, 'project')
     except ValueError:
         return None
     expected_actor_key = selection_actor_key(actor)
+    expected_entry_id = selection_activity_entry_id(cleaned_project_id, selection_id, actor)
     items = _read_pending_activities_locked(lib, cleaned_project_id)
     match = next(
         (
@@ -904,13 +929,16 @@ def recover_pending_selection_activity_locked(
             for item in items
             if item['kind'] == 'selection'
             and item['project_id'] == cleaned_project_id
+            and item['entry_id'] == expected_entry_id
             and item['primary_key']['selection_id'] == selection_id
             and item['primary_key']['actor_key'] == expected_actor_key
+            and item['primary_key']['operation_id'] == existing_operation_id
         ),
         None,
     )
     if match is None:
         return None
+    ensure_primary_log_durable_locked(lib, 'selection')
     wr_store = work_record_store(lib)
     work_entry = _complete_pending_activity_locked(lib, match, wr_store)
     clear_pending_activity_locked(lib, cleaned_project_id, match['pending_id'])
@@ -941,6 +969,7 @@ def recover_pending_review_apply_activity_locked(
     if saved_decision is not None:
         return _recover_committed_decision_entry_locked(
             lib,
+            'review_apply',
             saved_decision,
             match_fn=lambda item: (
                 item['kind'] == 'review_apply'
@@ -971,6 +1000,7 @@ def recover_pending_review_apply_activity_locked(
     )
     if match is None:
         return None, None, None
+    ensure_primary_log_durable_locked(lib, 'review_apply')
     wr_store = work_record_store(lib)
     work_entry = _complete_pending_activity_locked(lib, match, wr_store)
     return work_entry, cleaned_project_id, match['pending_id']
@@ -2036,37 +2066,55 @@ def _usage_target_verified(
     passage_id: str | None,
     selection_id: str | None,
     target_id: str | None,
-) -> tuple[bool, bool]:
-    """Verify all supplied usage identifiers as ONE coherent source reference."""
+) -> tuple[bool, bool, str | None]:
+    """Verify all supplied usage identifiers as ONE coherent source reference and return its resolved scope."""
     if has_invalid_id:
-        return False, True
-    if citation is not None:
-        return True, False
-
-    has_any_id = any(val is not None for val in (work_id, unit_id, passage_id, selection_id, target_id))
-    if not has_any_id:
-        return False, False
+        return False, True, None
 
     scope_str: str | None = None
     if declared_scope is not None and declared_scope != '':
         if not isinstance(declared_scope, str) or declared_scope not in _KNOWN_USAGE_TARGET_SCOPES:
-            return False, True
+            return False, True, None
         scope_str = declared_scope
+
+    if citation is not None:
+        resolved_citation_scope = (
+            scope_str
+            or (
+                'selection'
+                if selection_id is not None
+                else 'unit'
+                if unit_id is not None
+                else 'passage'
+                if passage_id is not None
+                else 'work'
+            )
+        )
+        return True, False, resolved_citation_scope
+
+    has_any_id = any(val is not None for val in (work_id, unit_id, passage_id, selection_id, target_id))
+    if not has_any_id:
+        return False, False, None
 
     try:
         works_raw = lib._catalog().get('works', {})
         works = works_raw if isinstance(works_raw, dict) else {}
     except (ValueError, OSError):
-        return False, True
+        return False, True, None
 
-    try:
-        selections_by_id = {
-            r['id']: r
-            for r in jsonl(lib.state / 'selections.jsonl')
-            if isinstance(r, dict) and isinstance(r.get('id'), str)
-        }
-    except (ValueError, OSError):
-        return False, True
+    need_selections = selection_id is not None or (
+        target_id is not None and scope_str in ('selection', None)
+    )
+    selections_by_id: dict[str, dict[str, Any]] = {}
+    if need_selections:
+        try:
+            selections_by_id = {
+                r['id']: r
+                for r in jsonl(lib.state / 'selections.jsonl')
+                if isinstance(r, dict) and isinstance(r.get('id'), str)
+            }
+        except (ValueError, OSError):
+            return False, True, None
 
     active_fn = getattr(lib, '_active', None)
     db_available = not callable(active_fn) or active_fn() is not None
@@ -2184,7 +2232,7 @@ def _usage_target_verified(
         need_sections=need_sections,
     )
     if fetched is None:
-        return False, True
+        return False, True, None
     (
         units_map,
         passages_map,
@@ -2203,81 +2251,81 @@ def _usage_target_verified(
 
     if work_id is not None:
         if work_id not in works:
-            return False, True
+            return False, True, None
         resolved_work_ids.add(work_id)
 
     if selection_id is not None:
         resolved_sel = selections_by_id.get(selection_id)
         if resolved_sel is None or not isinstance(resolved_sel.get('work_id'), str):
-            return False, True
+            return False, True, None
         resolved_work_ids.add(resolved_sel['work_id'])
 
     if unit_id is not None:
         resolved_unit = units_map.get(unit_id)
         if resolved_unit is None:
-            return False, True
+            return False, True, None
         resolved_work_ids.add(resolved_unit['work_id'])
 
     if passage_id is not None:
         resolved_passage = passages_map.get(passage_id)
         if resolved_passage is None:
-            return False, True
+            return False, True, None
         resolved_work_ids.add(resolved_passage['work_id'])
 
     if target_id is not None:
         if scope_str == 'selection':
             if selection_id is not None and target_id != selection_id:
-                return False, True
+                return False, True, None
             target_sel = selections_by_id.get(target_id)
             if target_sel is None or not isinstance(target_sel.get('work_id'), str):
-                return False, True
+                return False, True, None
             resolved_sel = target_sel
             resolved_work_ids.add(target_sel['work_id'])
         elif scope_str == 'unit':
             if unit_id is not None and target_id != unit_id:
-                return False, True
+                return False, True, None
             target_unit = units_map.get(target_id)
             if target_unit is None:
-                return False, True
+                return False, True, None
             resolved_unit = target_unit
             resolved_work_ids.add(target_unit['work_id'])
         elif scope_str == 'passage':
             if passage_id is not None and target_id != passage_id:
-                return False, True
+                return False, True, None
             target_passage = passages_map.get(target_id)
             if target_passage is None:
-                return False, True
+                return False, True, None
             resolved_passage = target_passage
             resolved_work_ids.add(target_passage['work_id'])
         elif scope_str == 'section':
             target_section = sections_map.get(target_id)
             if target_section is None:
-                return False, True
+                return False, True, None
             resolved_section = target_section
             resolved_work_ids.add(target_section['work_id'])
         elif scope_str == 'work':
             if work_id is not None and target_id != work_id:
-                return False, True
+                return False, True, None
             if target_id not in works:
-                return False, True
+                return False, True, None
             resolved_work_ids.add(target_id)
         else:
             # Undeclared target_scope: resolve target_id and enforce consistency with any companion IDs.
             if target_id in selections_by_id:
                 if selection_id is not None and target_id != selection_id:
-                    return False, True
+                    return False, True, None
                 resolved_sel = selections_by_id[target_id]
                 if not isinstance(resolved_sel.get('work_id'), str):
-                    return False, True
+                    return False, True, None
                 resolved_work_ids.add(resolved_sel['work_id'])
             elif target_id in units_map:
                 if unit_id is not None and target_id != unit_id:
-                    return False, True
+                    return False, True, None
                 resolved_unit = units_map[target_id]
                 resolved_work_ids.add(resolved_unit['work_id'])
             elif target_id in passages_map:
                 if passage_id is not None and target_id != passage_id:
-                    return False, True
+                    return False, True, None
                 resolved_passage = passages_map[target_id]
                 resolved_work_ids.add(resolved_passage['work_id'])
             elif target_id in sections_map:
@@ -2285,29 +2333,29 @@ def _usage_target_verified(
                 resolved_work_ids.add(resolved_section['work_id'])
             elif target_id in works:
                 if work_id is not None and target_id != work_id:
-                    return False, True
+                    return False, True, None
                 resolved_work_ids.add(target_id)
             else:
-                return False, True
+                return False, True, None
 
     # Every resolved entity must belong to the SAME existing work in the catalog.
     if len(resolved_work_ids) != 1 or next(iter(resolved_work_ids)) not in works:
-        return False, True
+        return False, True, None
 
     # A declared fine-grained target_scope must actually resolve a matching entity.
     if scope_str == 'selection' and resolved_sel is None:
-        return False, True
+        return False, True, None
     if scope_str == 'unit' and resolved_unit is None:
-        return False, True
+        return False, True, None
     if scope_str == 'passage' and resolved_passage is None:
-        return False, True
+        return False, True, None
     if scope_str == 'section' and resolved_section is None:
-        return False, True
+        return False, True, None
 
     # Cross-check containment between finer-grained entities when multiple are supplied.
     if resolved_sel is not None and resolved_unit is not None:
         if resolved_sel.get('unit_id') != resolved_unit['id']:
-            return False, True
+            return False, True, None
     if resolved_sel is not None and resolved_passage is not None:
         sel_blocks = {
             r.get('block_id')
@@ -2316,7 +2364,7 @@ def _usage_target_verified(
         }
         p_blocks = passage_block_ids.get(resolved_passage['id'], set())
         if not sel_blocks or not p_blocks or not sel_blocks.issubset(p_blocks):
-            return False, True
+            return False, True, None
     if resolved_sel is not None and resolved_section is not None:
         sel_blocks = {
             r.get('block_id')
@@ -2325,21 +2373,35 @@ def _usage_target_verified(
         }
         s_blocks = section_block_ids.get(resolved_section['id'], set())
         if not sel_blocks or not s_blocks or not sel_blocks.issubset(s_blocks):
-            return False, True
+            return False, True, None
     if resolved_unit is not None and resolved_passage is not None:
         u_blocks = unit_block_ids.get(resolved_unit['id'], set())
         p_blocks = passage_block_ids.get(resolved_passage['id'], set())
         if not u_blocks or not p_blocks or not (u_blocks & p_blocks):
-            return False, True
+            return False, True, None
     if resolved_unit is not None and resolved_section is not None:
         u_sections = unit_section_ids.get(resolved_unit['id'], set())
         if not u_sections or resolved_section['id'] not in u_sections:
-            return False, True
+            return False, True, None
     if resolved_section is not None and resolved_passage is not None:
         if resolved_passage.get('section_id') != resolved_section['id']:
-            return False, True
+            return False, True, None
 
-    return True, False
+    resolved_scope = (
+        scope_str
+        or (
+            'selection'
+            if resolved_sel is not None
+            else 'passage'
+            if resolved_passage is not None
+            else 'unit'
+            if resolved_unit is not None
+            else 'section'
+            if resolved_section is not None
+            else 'work'
+        )
+    )
+    return True, False, resolved_scope
 
 
 def prepare_usage_activity(
@@ -2367,7 +2429,6 @@ def prepare_usage_activity(
             else 'work'
         )
     )
-    scope = _clip_line(raw_scope, 64) or 'work'
     kind = _clip_line(usage_record.get('kind') or 'inspected', 64) or 'inspected'
 
     usage_id, _ = _preserve_valid_id(usage_record.get('id'))
@@ -2377,7 +2438,7 @@ def prepare_usage_activity(
     selection_id, bad_selection = _preserve_valid_id(usage_record.get('selection_id'))
     target_id, bad_target = _preserve_valid_id(usage_record.get('target_id'))
     has_invalid_id = bad_work or bad_unit or bad_passage or bad_selection or bad_target
-    verified_by_library, unresolved_target = _usage_target_verified(
+    verified_by_library, unresolved_target, resolved_scope = _usage_target_verified(
         lib,
         has_invalid_id=has_invalid_id,
         citation=citation,
@@ -2388,6 +2449,7 @@ def prepare_usage_activity(
         selection_id=selection_id,
         target_id=target_id,
     )
+    scope = resolved_scope or _clip_line(raw_scope, 64) or 'work'
 
     work_title = _clip_line(usage_record.get('title') or work_id or 'source', 300) or 'source'
     unit_title = _clip_line(usage_record.get('unit_title') or '', 300)
@@ -2459,6 +2521,7 @@ def prepare_usage_activity(
         'selection': 'selection',
         'unit': 'reading unit',
         'passage': 'passage',
+        'section': 'section',
     }.get(scope, 'source')
     target_desc = f'“{unit_title}” ({work_title})' if unit_title and unit_title != work_title else f'“{work_title}”'
     summary = _clip_line(f'Recorded {scope_label} research note ({kind}) for {target_desc}.')

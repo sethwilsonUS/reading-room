@@ -930,16 +930,21 @@ class Library:
                 raise ValueError('Annotation request_id must be a valid identifier.')
             cleaned_request_id=raw_request_id
         clean_data={k:v for k,v in data.items() if k not in ('work_record_decision','request_id')}
-        rec=self._validated_annotation(target_id,clean_data)
-        if cleaned_request_id is not None:
-            rec['request_id']=cleaned_request_id
         with writer(self.state):
             if cleaned_request_id is not None:
                 existing_rec=next((e for e in self._curation() if e.get('request_id')==cleaned_request_id),None)
                 if existing_rec is not None:
                     if existing_rec.get('target_id')!=target_id:
                         raise ValueError('That request_id was already used for a different target.')
-                    if any(existing_rec.get(k)!=rec.get(k) for k in ('field','value','status','evidence','origin')):
+                    submitted_origin=clean_data.get('origin','user')
+                    submitted_status=clean_data.get('status','provisional')
+                    if (
+                        existing_rec.get('field')!=clean_data.get('field')
+                        or existing_rec.get('value')!=clean_data.get('value')
+                        or existing_rec.get('status')!=submitted_status
+                        or existing_rec.get('evidence')!=clean_data.get('evidence')
+                        or existing_rec.get('origin')!=submitted_origin
+                    ):
                         raise ValueError('That request_id was already used for a different annotation.')
                     work_entry=work_records.recover_annotation_by_request_id_locked(self,target_id,existing_rec)
                     public_existing={k:v for k,v in existing_rec.items() if k!='work_record_decision'}
@@ -947,7 +952,10 @@ class Library:
                     if work_entry is not None:
                         out['work_record_entry']=work_entry
                     return out
-            else:
+            rec=self._validated_annotation(target_id,clean_data)
+            if cleaned_request_id is not None:
+                rec['request_id']=cleaned_request_id
+            if cleaned_request_id is None:
                 recovered=work_records.recover_pending_annotation_activity_locked(
                     self,project_id,target_id,rec,actor=actor,producer=producer
                 )
@@ -1832,7 +1840,9 @@ class Library:
         if 'project_id' in payload and payload['project_id'] is None:
             del payload['project_id']
         if payload.get('passage_id') and not payload.get('target_scope'):
-            payload = {**payload, 'target_scope': 'passage', 'target_id': payload['passage_id']}
+            payload = {**payload, 'target_scope': 'passage'}
+            if payload.get('target_id') in (None, ''):
+                payload['target_id'] = payload['passage_id']
         rec_id = payload.get('id') or (stable('use', cleaned_request_id) if cleaned_request_id else uid('use'))
         rec = {**payload, 'id': rec_id, 'created_at': payload.get('created_at') or now()}
         with writer(self.state):
@@ -1857,6 +1867,7 @@ class Library:
                         'target_id',
                         'kind',
                         'purpose',
+                        'project',
                         'notes',
                         'evidence',
                         'destination',
@@ -1865,7 +1876,7 @@ class Library:
                         ('' if existing.get(k) is None else existing.get(k))
                         != ('' if rec.get(k) is None else rec.get(k))
                         for k in semantic_usage_keys
-                    ):
+                    ) or existing.get('locator') != rec.get('locator'):
                         raise ValueError('That request_id was already used for a different usage event.')
                 recovered_entry = work_records.recover_usage_retry_activity_locked(
                     self, existing, citation=_citation
@@ -1939,3 +1950,50 @@ class Library:
                 if work_entry is not None:
                     enriched['work_record_entry'] = work_entry
         return enriched
+
+    def recover_target_usage_request(self, scope, target_id, allowed):
+        """Return or recover an already-committed target usage event by request_id without rereading the source."""
+        from . import work_records
+        from .projects import enrich_usage_event, load_store
+
+        raw_request_id = allowed.get('request_id')
+        if raw_request_id is None or raw_request_id == '':
+            return None
+        if not isinstance(raw_request_id, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,160}', raw_request_id):
+            raise ValueError('Usage event request_id must be a valid identifier.')
+        rec_id = stable('use', raw_request_id)
+        with writer(self.state):
+            existing = next(
+                (
+                    e
+                    for e in jsonl(self.state / 'usage.jsonl')
+                    if e.get('id') == rec_id or e.get('request_id') == raw_request_id
+                ),
+                None,
+            )
+            if existing is None:
+                return None
+            scope_id_key = 'selection_id' if scope == 'selection' else 'unit_id'
+            if (
+                existing.get('target_scope') != scope
+                or existing.get('target_id') != target_id
+                or existing.get(scope_id_key) != target_id
+                or any(
+                    ('' if existing.get(k) is None else existing.get(k))
+                    != ('' if allowed.get(k) is None else allowed.get(k))
+                    for k in ('kind', 'purpose', 'project', 'notes', 'evidence', 'destination')
+                )
+                or existing.get('locator') != allowed.get('locator')
+            ):
+                raise ValueError('That request_id was already used for a different usage event.')
+            recovered_entry = work_records.recover_usage_retry_activity_locked(self, existing)
+            store = None
+            if isinstance(existing.get('project_id'), str) and existing.get('project_id'):
+                try:
+                    store = load_store(self)
+                except (ValueError, OSError):
+                    store = None
+            result = {'duplicate': True, **enrich_usage_event(store, existing)}
+            if recovered_entry is not None:
+                result['work_record_entry'] = recovered_entry
+            return result

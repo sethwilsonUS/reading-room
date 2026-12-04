@@ -988,6 +988,7 @@ def apply_review(
             # work-record entry or draft receipt is persisted. Recover the
             # missing work-record entry and receipt without applying or charging
             # for the same changes a second time.
+            work_records.ensure_primary_log_durable_locked(lib, 'review_apply')
             work_entry, pending_project_id, pending_id = work_records.recover_pending_review_apply_activity_locked(
                 lib,
                 target_id,

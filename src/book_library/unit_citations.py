@@ -10,12 +10,13 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 import sqlite3
 from pathlib import Path
 
 from . import block_records, citations
 from .local_server import local_base_url
-from .storage import append_jsonl, digest, jsonl, now, stable, writer
+from .storage import append_jsonl, digest, jsonl, now, stable, uid, writer
 
 MAX_SELECTION_BLOCKS = 2000
 MAX_SELECTION_CHARS = 200000
@@ -149,7 +150,11 @@ def create_selection(
             if not result['available']:
                 raise ValueError(result['error'])
             recovered = work_records.recover_pending_selection_activity_locked(
-                lib, project_id, selection_id, actor=actor
+                lib,
+                project_id,
+                selection_id,
+                actor=actor,
+                existing_operation_id=existing.get('selection_operation_id'),
             )
             if recovered is not None:
                 return {**result, 'work_record_entry': recovered}
@@ -194,6 +199,7 @@ def create_selection(
         prepared = None
         entry_id = None
         pending_id = None
+        operation_id = None
         if project is not None:
             citation = _cite_selection_data(lib, candidate)
             prepared = work_records.prepare_selection_activity(
@@ -207,15 +213,21 @@ def create_selection(
             if prepared is not None:
                 entry_id = work_records.selection_activity_entry_id(project['id'], selection_id, actor)
                 actor_key = work_records.selection_actor_key(actor)
+                operation_id = uid('selop')
                 pending_id = work_records.stage_pending_activity_locked(
                     lib,
                     kind='selection',
                     project_id=project['id'],
                     entry_id=entry_id,
-                    primary_key={'selection_id': selection_id, 'actor_key': actor_key},
+                    primary_key={
+                        'selection_id': selection_id,
+                        'actor_key': actor_key,
+                        'operation_id': operation_id,
+                    },
                     prepared=prepared,
                 )
-        append_jsonl(lib.state / 'selections.jsonl', record)
+        record_to_log = {**record, 'selection_operation_id': operation_id} if operation_id is not None else record
+        append_jsonl(lib.state / 'selections.jsonl', record_to_log)
         result = candidate
         if prepared is not None and project is not None and entry_id is not None and pending_id is not None:
             work_entry = work_records.record_project_activity(
@@ -238,6 +250,7 @@ def selection(lib, selection_id):
     if record is None:
         raise ValueError('Unknown saved selection.')
     result = copy.deepcopy(record)
+    result.pop('selection_operation_id', None)
     try:
         unit, work, blocks, _ = _load_unit(lib, record['unit_id'])
         ranges, chosen = _ranges(blocks, record['source_ranges'])
@@ -500,8 +513,30 @@ def cite_unit(lib, unit_id, locator=None):
 
 def record_target_usage(lib, scope, target_id, event, *, actor=None, producer='reading_room'):
     """Resolve scope server-side; client text cannot choose a source or author."""
+    from .work_record import Actor, validate_producer
+
     if scope not in {'unit', 'selection'} or not isinstance(event, dict):
         raise ValueError('Choose a reading unit or saved selection as the research target.')
+    if actor is not None:
+        Actor.from_dict(actor)
+    validate_producer(producer)
+    allowed = {}
+    for key, limit in [('kind', 40), ('purpose', 100), ('project_id', 160), ('request_id', 160), ('project', 1000), ('destination', 1000), ('notes', 20000), ('evidence', 20000)]:
+        if key in event:
+            if not isinstance(event[key], str) or len(event[key]) > limit:
+                raise ValueError('Invalid research event ' + key + '.')
+            allowed[key] = event[key]
+    if allowed.get('kind') not in ('inspected', 'offered', 'recommended', 'selected', 'used'):
+        raise ValueError('Unknown usage event kind.')
+    allowed.setdefault('evidence', 'User explicitly recorded this ' + scope + ' as ' + allowed.get('kind', '') + ' in the Reading Room.')
+    raw_request_id = allowed.get('request_id')
+    if raw_request_id:
+        if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,160}', raw_request_id):
+            raise ValueError('Usage event request_id must be a valid identifier.')
+        if hasattr(lib, 'recover_target_usage_request'):
+            recovered = lib.recover_target_usage_request(scope, target_id, allowed)
+            if recovered is not None:
+                return recovered
     if scope == 'selection':
         saved = selection(lib, target_id)
         if not saved['available']:
@@ -518,13 +553,6 @@ def record_target_usage(lib, scope, target_id, event, *, actor=None, producer='r
                     'source_block_ids': [b['id'] for b in chosen]}
         extra = {}
         citation = cite_unit(lib, target_id)
-    allowed = {}
-    for key, limit in [('kind', 40), ('purpose', 100), ('project_id', 160), ('request_id', 160), ('project', 1000), ('destination', 1000), ('notes', 20000), ('evidence', 20000)]:
-        if key in event:
-            if not isinstance(event[key], str) or len(event[key]) > limit:
-                raise ValueError('Invalid research event ' + key + '.')
-            allowed[key] = event[key]
-    allowed.setdefault('evidence', 'User explicitly recorded this ' + scope + ' as ' + allowed.get('kind', '') + ' in the Reading Room.')
     def credit(result):
         if result.get('component_citations'):
             return '; '.join(dict.fromkeys(credit(c) for c in result['component_citations']))
