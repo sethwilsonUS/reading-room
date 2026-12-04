@@ -500,6 +500,18 @@ export function WorkRecordSection({
                               <dd>{text(details.work_title)}</dd>
                             </div>
                           )}
+                          {text(details.confirmed_title) && (
+                            <div>
+                              <dt>Confirmed title</dt>
+                              <dd>{text(details.confirmed_title)}</dd>
+                            </div>
+                          )}
+                          {text(details.updated_title) && (
+                            <div>
+                              <dt>Updated title</dt>
+                              <dd>{text(details.updated_title)}</dd>
+                            </div>
+                          )}
                           {text(details.unit_title) && (
                             <div>
                               <dt>Reading unit</dt>
@@ -519,6 +531,12 @@ export function WorkRecordSection({
                                 <dd>{text(details.locator)}</dd>
                               </div>
                             )}
+                          {text(details.usage_location) && (
+                            <div>
+                              <dt>Source context</dt>
+                              <dd>{text(details.usage_location)}</dd>
+                            </div>
+                          )}
                           {verifiedFields.length > 0 && (
                             <div>
                               <dt>Verified fields</dt>
@@ -535,12 +553,7 @@ export function WorkRecordSection({
                             provisionalFields.length === 0 &&
                             updatedFields.length > 0 && (
                               <div>
-                                <dt>
-                                  {text(actor.kind) === 'user' &&
-                                  text(details.status) === 'confirmed'
-                                    ? 'Verified fields'
-                                    : 'Updated fields'}
-                                </dt>
+                                <dt>Updated fields</dt>
                                 <dd>{updatedFields.join(', ')}</dd>
                               </div>
                             )}

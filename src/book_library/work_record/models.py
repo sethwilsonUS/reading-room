@@ -51,6 +51,19 @@ ENTRY_TYPES: dict[str, str] = {
     'record_event': 'Record event',
 }
 
+AUTHOR_ONLY_ENTRY_TYPES: frozenset[str] = frozenset({
+    'author_note',
+    'reading_marked',
+    'reading_opened',
+    'read_aloud',
+    'selection_created',
+    'quotation_verified',
+    'citation_verified',
+    'draft_snapshot',
+    'editorial_decision',
+    'author_action',
+})
+
 EXPECTED_ENTRY_KEYS: frozenset[str] = frozenset({
     'schema_version',
     'record_id',
@@ -163,6 +176,10 @@ def validate_entry_semantics(
     """Enforce domain attribution invariants across both builders and parsers."""
     if actor.kind == 'agent' and category == 'author_work':
         raise ValueError("Agent-attributed entries cannot be recorded under category 'author_work'.")
+    if actor.kind == 'agent' and entry_type in AUTHOR_ONLY_ENTRY_TYPES:
+        raise ValueError(
+            f"Author-only entry type {entry_type!r} requires a user actor, not an agent."
+        )
     if entry_type == 'manual_ai_entry':
         if actor.kind != 'user':
             raise ValueError('A Manual AI entry must be attributed to a user actor, not an agent.')

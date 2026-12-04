@@ -813,8 +813,11 @@ def test_tampered_work_record_blocks_author_actions_cleanly_without_partial_writ
         )
         assert r_usage.status_code == 409
 
-    # Tampered log remains untouched (never silently overwritten).
+    # Tampered log and primary event logs all remain untouched after the rejected HTTP requests.
     assert log_path.read_text(encoding='utf-8') == tampered_bytes
+    assert ((lib.state / 'selections.jsonl').read_text() if (lib.state / 'selections.jsonl').exists() else '') == selections_before
+    assert ((lib.state / 'usage.jsonl').read_text() if (lib.state / 'usage.jsonl').exists() else '') == usage_before
+    assert ((lib.state / 'curation.jsonl').read_text() if (lib.state / 'curation.jsonl').exists() else '') == curation_before
 
 
 def test_upfront_validation_rejects_bad_inputs_before_state_mutation(tmp_path, monkeypatch, capsys):
@@ -1059,6 +1062,7 @@ def test_guided_review_web_apply_exposes_projects_records_enabled_skips_disabled
         )
         assert r_apply_off.status_code == 200
         assert not (lib.state / WORK_RECORDS_DIRNAME / disabled_proj['id']).exists()
+        assert lib.bibliography_record(work_id)['record'].get('year') == '2026'
 
         # Tamper tampered_proj and attempt apply -> HTTP 409, curation.jsonl unmutated, draft preserved.
         tampered_log = lib.state / WORK_RECORDS_DIRNAME / tampered_proj['id'] / LOG_FILENAME
@@ -1107,7 +1111,8 @@ def test_record_usage_sanitizes_control_chars_and_never_leaves_partial_writes(tm
     course = lib.create_course(term='Spring 2027', title='Ethics')
     project = lib.create_project(title='Atomicity Check', course_id=course['id'])
 
-    # Control characters in passage_id/notes are sanitized cleanly and both usage + work record stay valid.
+    # Control characters in notes/evidence are stripped cleanly, and invalid source IDs are
+    # omitted and flagged as unresolved rather than rewritten into different identifiers.
     res = lib.record_usage({
         'kind': 'inspected',
         'evidence': 'Checked source\x00carefully.',
@@ -1115,10 +1120,32 @@ def test_record_usage_sanitizes_control_chars_and_never_leaves_partial_writes(tm
         'project_id': project['id'],
         'passage_id': 'bad\x00id',
     })
-    assert res['work_record_entry']['entry_type'] == 'author_note'
-    assert '\x00' not in json.dumps(res['work_record_entry'])
-    assert '\x07' not in json.dumps(res['work_record_entry'])
+    entry = res['work_record_entry']
+    details = entry['details']
+    assert entry['entry_type'] == 'author_note'
+    assert details['note'] == 'Noteline'
+    assert details['evidence'] == 'Checked sourcecarefully.'
+    assert 'passage_id' not in details
+    assert 'target_id' not in details
+    assert details['unresolved_target'] is True
+    assert details['verified_by_library'] is False
     assert lib.verify_work_record(project['id'])['valid'] is True
+
+    # Valid source identifiers are preserved verbatim with verified_by_library=True.
+    valid_res = lib.record_usage({
+        'kind': 'inspected',
+        'evidence': 'Verified valid source passage.',
+        'notes': 'Clean note.',
+        'project_id': project['id'],
+        'work_id': env['paged_work']['id'],
+        'passage_id': env['paged_passage'],
+    })
+    valid_details = valid_res['work_record_entry']['details']
+    assert valid_details['passage_id'] == env['paged_passage']
+    assert valid_details['target_id'] == env['paged_passage']
+    assert valid_details['work_id'] == env['paged_work']['id']
+    assert valid_details['verified_by_library'] is True
+    assert 'unresolved_target' not in valid_details
 
     # If upfront payload validation raises, usage.jsonl must NOT be partially mutated.
     usage_before = (lib.state / 'usage.jsonl').read_text(encoding='utf-8')
@@ -1200,8 +1227,14 @@ def test_multi_component_passage_verification_requires_explicit_segment(tmp_path
     mixed_cit = lib.cite_selection(mixed_sel['id'])
     assert mixed_cit['metadata_scope'] == 'mixed'
     assert len(mixed_cit['component_citations']) == 2
+    assert lib.selection_has_multiple_components(mixed_sel['id']) is True
+    assert lib.unit_has_multiple_components(env['paged_unit_1']) is True
+    assert lib.unit_has_multiple_components(env['unpaged_unit_1']) is False
     with pytest.raises(ValueError, match='multiple separately credited source components'):
         lib.record_quotation_verification(project['id'], selection_id=mixed_sel['id'])
+    # Multi-component reading unit MUST also be refused by service, CLI, and HTTP.
+    with pytest.raises(ValueError, match='separately credited source components'):
+        lib.record_quotation_verification(project['id'], unit_id=env['paged_unit_1'])
 
     app = create_app(lib, enable_intake_worker=False)
     with TestClient(app, base_url='http://localhost') as client:
@@ -1221,6 +1254,27 @@ def test_multi_component_passage_verification_requires_explicit_segment(tmp_path
         )
         assert r_mixed.status_code == 400
         assert 'multiple separately credited source components' in r_mixed.json()['error']
+
+        r_unit_multi = client.post(
+            f"/api/projects/{project['id']}/work-record/verify-quotation",
+            headers=headers,
+            json={'fields': {'scope': 'unit', 'target_id': env['paged_unit_1']}},
+        )
+        assert r_unit_multi.status_code == 400
+        assert 'separately credited source components' in r_unit_multi.json()['error']
+
+        # UI payloads expose multiple_components so SelectionPage and CitationPage hide impossible verify controls.
+        r_sel_page = client.get(f"/api/ui/selections/{mixed_sel['id']}")
+        assert r_sel_page.status_code == 200
+        assert r_sel_page.json()['data']['multiple_components'] is True
+
+        r_unit_cite_page = client.get(f"/api/ui/cite/unit/{env['paged_unit_1']}")
+        assert r_unit_cite_page.status_code == 200
+        assert r_unit_cite_page.json()['data']['multiple_components'] is True
+
+        r_plain_unit_cite = client.get(f"/api/ui/cite/unit/{env['unpaged_unit_1']}")
+        assert r_plain_unit_cite.status_code == 200
+        assert r_plain_unit_cite.json()['data']['multiple_components'] is False
 
     assert lib.project_work_record(project['id'])['verification']['entry_count'] == 1
 
@@ -1825,3 +1879,675 @@ def test_post_commit_work_record_confirmation_preserved_on_disk_guard_warnings(t
         assert 'Your correction was saved' in err_msg
         assert 'Recorded in Project work record (entry #3).' in err_msg
         assert 'Need more free disk space.' in err_msg
+
+    # Verify both work-record entries persisted intact on disk at the reported sequence numbers.
+    persisted = lib.project_work_record(proj['id'])
+    assert persisted['verification']['valid'] is True
+    assert persisted['verification']['entry_count'] == 3
+    by_seq = {entry['seq']: entry for entry in persisted['entries']}
+    assert by_seq[2]['entry_type'] == 'citation_verified'
+    assert by_seq[2]['details']['confirmed_title'] == 'Synthetic Paged Treatise Revised'
+    assert by_seq[3]['entry_type'] == 'author_note'
+    assert by_seq[3]['details']['note'] == 'Saved note before disk guard.'
+
+
+def test_shared_recorder_enforces_author_only_entry_types_and_cli_openapi_contracts(
+    tmp_path, monkeypatch, capsys
+):
+    """Shared recorder rejects agent actors for author-only types, CLI rejects inapplicable mark-read options, and OpenAPI documents actual error shapes."""
+    env = _seed_library(tmp_path)
+    lib = env['lib']
+    root = env['root']
+    course = lib.create_course(term='Spring 2027', title='Church History')
+    proj = lib.create_project(title='Contract Checks', course_id=course['id'])
+
+    # 1. Shared recorder rejects Agent actor for all author-only entry types while allowing agent_citation.
+    for author_only_type in (
+        'quotation_verified',
+        'reading_marked',
+        'citation_verified',
+        'selection_created',
+        'author_note',
+    ):
+        with pytest.raises(ValueError, match='user actor'):
+            lib.record_project_activity(
+                proj['id'],
+                actor=Actor.agent('Codex'),
+                entry_type=author_only_type,
+                summary=f'Attempted agent {author_only_type}.',
+                producer='mcp_server',
+            )
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == 1
+
+    agent_entry = lib.record_project_activity(
+        proj['id'],
+        actor=Actor.agent('Codex'),
+        entry_type='agent_citation',
+        summary='Drafted candidate Chicago citation for review.',
+        producer='mcp_server',
+    )
+    assert agent_entry is not None
+    assert agent_entry['category'] == 'ai_assistance'
+    assert agent_entry['entry_type'] == 'agent_citation'
+
+    # 2. CLI mark-read rejects --selection, --segment, --locator, and --evidence before recording.
+    unit_blocks = lib.read_unit(env['paged_unit_1'])['blocks']
+    body_block = next(b for b in unit_blocks if 'Copper birds' in b['text'])
+    sel = lib.create_selection(
+        env['paged_unit_1'],
+        [{'block_id': body_block['id'], 'start': 0, 'end': 12}],
+    )
+    count_before = lib.project_work_record(proj['id'])['verification']['entry_count']
+    for bad_args, expected_flag in (
+        (['--unit', env['paged_unit_1'], '--selection', sel['id']], '--selection'),
+        (['--passage', env['paged_passage'], '--segment', 'seg_1'], '--segment'),
+        (['--unit', env['paged_unit_1'], '--locator', '42'], '--locator'),
+        (['--unit', env['paged_unit_1'], '--evidence', 'Checked page'], '--evidence'),
+    ):
+        code, _, err = _cli_main(
+            monkeypatch,
+            capsys,
+            root,
+            'work-record',
+            'mark-read',
+            proj['id'],
+            *bad_args,
+        )
+        assert code == 1
+        assert expected_flag in err
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before
+
+    # 3. OpenAPI schema declares actual 400/403/404/409 UiError responses and omits inapplicable 422.
+    app = create_app(lib, enable_intake_worker=False)
+    schema = app.openapi()
+    for path in (
+        '/api/projects/{project_id}/work-record/mark-read',
+        '/api/projects/{project_id}/work-record/verify-quotation',
+    ):
+        responses = schema['paths'][path]['post']['responses']
+        assert '422' not in responses
+        for status_code in ('400', '403', '404', '409'):
+            assert status_code in responses
+            ref = responses[status_code]['content']['application/json']['schema']['$ref']
+            assert ref == '#/components/schemas/UiError'
+
+
+def test_confirmed_title_and_untyped_usage_location_provenance(tmp_path):
+    """Confirmed title annotations capture the new title, and untyped usage locations stay separate from citation locators."""
+    env = _seed_library(tmp_path)
+    lib = env['lib']
+    work_id = env['paged_work']['id']
+    old_title = env['paged_work']['title']
+    course = lib.create_course(term='Spring 2027', title='Exegesis')
+    proj = lib.create_project(title='Provenance Study', course_id=course['id'])
+
+    # 1. Replacing Old Title with New Confirmed Title records confirmed_title and names it in summary & export.
+    ann = lib.annotate(
+        work_id,
+        {
+            'field': 'title',
+            'value': 'Confirmed Revised Title',
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Verified on title page.',
+        },
+        project_id=proj['id'],
+        producer='reading_room_ui',
+    )
+    entry = ann['work_record_entry']
+    assert entry['entry_type'] == 'citation_verified'
+    assert entry['details']['confirmed_title'] == 'Confirmed Revised Title'
+    assert 'Confirmed Revised Title' in entry['summary']
+    assert old_title in entry['summary']
+
+    # Provisional title update uses updated_title, not confirmed_title.
+    prov_ann = lib.annotate(
+        work_id,
+        {
+            'field': 'title',
+            'value': 'Draft Working Title',
+            'origin': 'user',
+            'status': 'provisional',
+            'evidence': 'Tentative catalog check.',
+        },
+        project_id=proj['id'],
+    )
+    assert prov_ann['work_record_entry']['entry_type'] == 'author_note'
+    assert prov_ann['work_record_entry']['details']['updated_title'] == 'Draft Working Title'
+    assert 'confirmed_title' not in prov_ann['work_record_entry']['details']
+
+    # 2. Untyped usage location ("Character offset 120") stays in usage_location, NEVER details['locator'].
+    offset_usage = lib.record_usage({
+        'kind': 'inspected',
+        'work_id': work_id,
+        'location': 'Character offset 120',
+        'evidence': 'Inspected passage text.',
+        'project_id': proj['id'],
+    })
+    offset_details = offset_usage['work_record_entry']['details']
+    assert 'locator' not in offset_details
+    assert offset_details['usage_location'] == 'Character offset 120'
+
+    # 3. Supported typed locator from record_target_usage populates details['locator'] and printed_page.
+    paged_usage = lib.record_target_usage(
+        'unit',
+        env['paged_unit_1'],
+        {'kind': 'used', 'project_id': proj['id'], 'notes': 'Cited paged EPUB unit.'},
+    )
+    paged_details = paged_usage['work_record_entry']['details']
+    assert paged_details['locator']
+    assert paged_details['locator_type'] == 'page'
+    assert paged_details['printed_page']
+    assert 'usage_location' not in paged_details
+
+    html_export = lib.export_work_record(proj['id'], fmt='html')['content']
+    assert 'Confirmed title' in html_export
+    assert 'Confirmed Revised Title' in html_export
+    assert 'Source context' in html_export
+    assert 'Character offset 120' in html_export
+    assert lib.verify_work_record(proj['id'])['valid'] is True
+
+
+def test_dual_log_crash_recovery_prevents_orphaned_entries_and_duplicates(tmp_path, monkeypatch):
+    """Simulated work-record append failures across review apply, annotate, usage, and selections recover idempotently without losing entries or duplicating rows."""
+    from book_library import review as review_mod
+    from book_library.work_record import WorkRecordStore
+
+    env = _seed_library(tmp_path)
+    lib = env['lib']
+    work_id = env['paged_work']['id']
+    course = lib.create_course(term='Spring 2027', title='Systematic Theology')
+    proj = lib.create_project(title='Crash Recovery Paper', course_id=course['id'])
+    pending_file = lib.state / WORK_RECORDS_DIRNAME / work_records.PENDING_ACTIVITIES_FILENAME
+
+    real_append = WorkRecordStore.append
+
+    def fail_append_once():
+        state = {'fired': False}
+
+        def wrapped(self, *args, **kwargs):
+            if not state['fired']:
+                state['fired'] = True
+                raise OSError('Simulated work-record disk write failure.')
+            return real_append(self, *args, **kwargs)
+
+        return state, wrapped
+
+    # 1. Guided Review apply_review: failure during work-record append leaves curation saved,
+    #    does NOT save draft receipt, and retries recover the missing entry once (even without project_id).
+    draft = lib.review_draft(work_id)
+    ctx = lib.review_context(work_id)
+    lib.save_review_draft(
+        work_id,
+        {
+            'bibliography.publisher': {
+                'value': 'Crash Safe Press',
+                'evidence': 'Verified on imprint page.',
+                'verified': True,
+            },
+        },
+        revision=ctx['revision'],
+        expected_version=draft['version'],
+    )
+    draft_after = lib.review_draft(work_id)
+    ctx_after = lib.review_context(work_id)
+    fault1, wrapped1 = fail_append_once()
+    monkeypatch.setattr(WorkRecordStore, 'append', wrapped1)
+    with pytest.raises(OSError, match='Simulated work-record disk write failure'):
+        lib.apply_review(
+            work_id,
+            ['bibliography.publisher'],
+            revision=ctx_after['revision'],
+            expected_version=draft_after['version'],
+            request_id='req_crash_recover_1',
+            project_id=proj['id'],
+            producer='reading_room_ui',
+        )
+    assert fault1['fired'] is True
+    assert pending_file.exists()
+    assert not any(
+        r.get('request_id') == 'req_crash_recover_1'
+        for r in lib.review_draft(work_id).get('applications', [])
+    )
+
+    # Persistent failure on retry MUST still raise and NEVER report success or save draft receipt.
+    def always_fail(self, *args, **kwargs):
+        raise OSError('Persistent work-record write failure.')
+
+    monkeypatch.setattr(WorkRecordStore, 'append', always_fail)
+    with pytest.raises(OSError, match='Persistent work-record write failure'):
+        lib.apply_review(
+            work_id,
+            ['bibliography.publisher'],
+            revision=ctx_after['revision'],
+            expected_version=draft_after['version'],
+            request_id='req_crash_recover_1',
+            project_id=proj['id'],
+            producer='reading_room_ui',
+        )
+    assert not any(
+        r.get('request_id') == 'req_crash_recover_1'
+        for r in lib.review_draft(work_id).get('applications', [])
+    )
+
+    # Restoring WorkRecordStore.append lets retry recover the missing entry once (even if project_id omitted).
+    monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+    recovered_receipt = lib.apply_review(
+        work_id,
+        ['bibliography.publisher'],
+        revision=ctx_after['revision'],
+        expected_version=draft_after['version'],
+        request_id='req_crash_recover_1',
+        producer='reading_room_ui',
+    )
+    assert recovered_receipt['duplicate'] is True
+    assert recovered_receipt['work_record_entry']['entry_type'] == 'citation_verified'
+    assert recovered_receipt['work_record_entry']['details']['verified_fields'] == ['bibliography.publisher']
+    assert not pending_file.exists()
+
+    # Repeated replay returns same work_record_entry without duplicating entries.
+    count_after_review = lib.project_work_record(proj['id'])['verification']['entry_count']
+    replay_receipt = lib.apply_review(
+        work_id,
+        ['bibliography.publisher'],
+        revision=ctx_after['revision'],
+        expected_version=draft_after['version'],
+        request_id='req_crash_recover_1',
+        project_id=proj['id'],
+        producer='reading_room_ui',
+    )
+    assert replay_receipt['duplicate'] is True
+    assert replay_receipt['work_record_entry']['entry_id'] == recovered_receipt['work_record_entry']['entry_id']
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_after_review
+
+    # 2. Library.record_usage with stable id: failure during work-record append recovers on duplicate-id retry.
+    fault2, wrapped2 = fail_append_once()
+    monkeypatch.setattr(WorkRecordStore, 'append', wrapped2)
+    with pytest.raises(OSError, match='Simulated work-record disk write failure'):
+        lib.record_usage({
+            'id': 'use_crash_stable_1',
+            'kind': 'selected',
+            'work_id': work_id,
+            'evidence': 'Selected for seminar outline.',
+            'project_id': proj['id'],
+        })
+    assert fault2['fired'] is True
+    assert pending_file.exists()
+    monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+
+    usage_retry = lib.record_usage({
+        'id': 'use_crash_stable_1',
+        'kind': 'selected',
+        'work_id': work_id,
+        'evidence': 'Selected for seminar outline.',
+        'project_id': proj['id'],
+    })
+    assert usage_retry['duplicate'] is True
+    assert usage_retry['work_record_entry']['entry_type'] == 'author_note'
+    assert usage_retry['work_record_entry']['details']['usage_id'] == 'use_crash_stable_1'
+    assert not pending_file.exists()
+    count_after_usage = lib.project_work_record(proj['id'])['verification']['entry_count']
+
+    # Second duplicate retry adds zero extra work-record entries.
+    usage_retry_2 = lib.record_usage({
+        'id': 'use_crash_stable_1',
+        'kind': 'selected',
+        'work_id': work_id,
+        'evidence': 'Selected for seminar outline.',
+        'project_id': proj['id'],
+    })
+    assert usage_retry_2['duplicate'] is True
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_after_usage
+
+    # 3. Library.annotate: failure during work-record append recovers on retry without duplicating curation.jsonl.
+    curation_count_before = len(lib._curation())
+    fault3, wrapped3 = fail_append_once()
+    monkeypatch.setattr(WorkRecordStore, 'append', wrapped3)
+    with pytest.raises(OSError, match='Simulated work-record disk write failure'):
+        lib.annotate(
+            work_id,
+            {'field': 'notes', 'value': 'Crash-safe note.', 'status': 'confirmed', 'evidence': 'Checked.'},
+            project_id=proj['id'],
+        )
+    assert fault3['fired'] is True
+    assert pending_file.exists()
+    assert len(lib._curation()) == curation_count_before + 1
+    monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+
+    ann_retry = lib.annotate(
+        work_id,
+        {'field': 'notes', 'value': 'Crash-safe note.', 'status': 'confirmed', 'evidence': 'Checked.'},
+        project_id=proj['id'],
+    )
+    assert ann_retry['duplicate'] is True
+    assert ann_retry['work_record_entry']['details']['note'] == 'Crash-safe note.'
+    assert len(lib._curation()) == curation_count_before + 1
+    assert not pending_file.exists()
+
+    # 4. create_selection: failure during work-record append recovers on retry without duplicating entries.
+    unit_blocks = lib.read_unit(env['paged_unit_1'])['blocks']
+    body_block = next(b for b in unit_blocks if 'Copper birds' in b['text'])
+    sel_ranges = [{'block_id': body_block['id'], 'start': 0, 'end': 15}]
+    fault4, wrapped4 = fail_append_once()
+    monkeypatch.setattr(WorkRecordStore, 'append', wrapped4)
+    with pytest.raises(OSError, match='Simulated work-record disk write failure'):
+        lib.create_selection(env['paged_unit_1'], sel_ranges, project_id=proj['id'])
+    assert fault4['fired'] is True
+    assert pending_file.exists()
+    monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+
+    count_before_sel_retry = lib.project_work_record(proj['id'])['verification']['entry_count']
+    sel_retry = lib.create_selection(env['paged_unit_1'], sel_ranges, project_id=proj['id'])
+    assert sel_retry['work_record_entry']['entry_type'] == 'selection_created'
+    assert not pending_file.exists()
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_sel_retry + 1
+
+    # 5. Crash BEFORE primary log write discards uncommitted pending marker with ZERO phantom entries.
+    from book_library import service as service_mod
+
+    real_append_jsonl = service_mod.append_jsonl
+    pre_primary_fired = False
+
+    def fail_primary_append(*args, **kwargs):
+        nonlocal pre_primary_fired
+        pre_primary_fired = True
+        raise OSError('Simulated primary curation write failure.')
+
+    monkeypatch.setattr(service_mod, 'append_jsonl', fail_primary_append)
+    count_before_phantom = lib.project_work_record(proj['id'])['verification']['entry_count']
+    with pytest.raises(OSError, match='Simulated primary curation write failure'):
+        lib.annotate(
+            work_id,
+            {'field': 'notes', 'value': 'Never committed.', 'status': 'confirmed', 'evidence': 'Never written.'},
+            project_id=proj['id'],
+        )
+    assert pre_primary_fired is True
+    assert pending_file.exists()
+    monkeypatch.setattr(service_mod, 'append_jsonl', real_append_jsonl)
+
+    recovery = lib.recover_work_record(proj['id'])
+    assert recovery['valid'] is True
+    assert recovery['recovered_entries'] == []
+    assert not pending_file.exists()
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_phantom
+
+    # 6. Crash AFTER work-record append and BEFORE draft atomic_json save recovers receipt without duplicating work-record entry.
+    work2_id = env['unpaged_work']['id']
+    draft2 = lib.review_draft(work2_id)
+    ctx2 = lib.review_context(work2_id)
+    lib.save_review_draft(
+        work2_id,
+        {
+            'bibliography.year': {
+                'value': '2026',
+                'evidence': 'Checked copyright page.',
+                'verified': True,
+            },
+        },
+        revision=ctx2['revision'],
+        expected_version=draft2['version'],
+    )
+    draft2_after = lib.review_draft(work2_id)
+    ctx2_after = lib.review_context(work2_id)
+    real_atomic_json = review_mod.atomic_json
+    draft_fault = False
+
+    def fail_draft_write_once(*args, **kwargs):
+        nonlocal draft_fault
+        if not draft_fault:
+            draft_fault = True
+            raise OSError('Simulated draft save crash after work-record append.')
+        return real_atomic_json(*args, **kwargs)
+
+    count_before_draft_crash = lib.project_work_record(proj['id'])['verification']['entry_count']
+    monkeypatch.setattr(review_mod, 'atomic_json', fail_draft_write_once)
+    with pytest.raises(OSError, match='Simulated draft save crash'):
+        lib.apply_review(
+            work2_id,
+            ['bibliography.year'],
+            revision=ctx2_after['revision'],
+            expected_version=draft2_after['version'],
+            request_id='req_draft_crash_2',
+            project_id=proj['id'],
+        )
+    assert draft_fault is True
+    assert pending_file.exists()
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_draft_crash + 1
+    monkeypatch.setattr(review_mod, 'atomic_json', real_atomic_json)
+
+    retry_after_draft_crash = lib.apply_review(
+        work2_id,
+        ['bibliography.year'],
+        revision=ctx2_after['revision'],
+        expected_version=draft2_after['version'],
+        request_id='req_draft_crash_2',
+        project_id=proj['id'],
+    )
+    assert retry_after_draft_crash['duplicate'] is True
+    assert retry_after_draft_crash['work_record_entry']['entry_type'] == 'citation_verified'
+    assert not pending_file.exists()
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_draft_crash + 1
+
+    # 7. Corrupt or symlinked pending activity file fails closed.
+    pending_file.write_text('{"schema_version": 1, "items": null}\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='list'):
+        lib.recover_work_record(proj['id'])
+    pending_file.unlink()
+
+    outside = tmp_path / 'outside.json'
+    outside.write_text('{"schema_version": 1, "items": []}\n', encoding='utf-8')
+    pending_file.symlink_to(outside)
+    with pytest.raises(ValueError, match='ordinary file'):
+        lib.recover_work_record(proj['id'])
+    pending_file.unlink()
+    assert lib.verify_work_record(proj['id'])['valid'] is True
+
+
+def test_usage_target_verification_pending_io_safety_and_transition_recovery(tmp_path, monkeypatch):
+    """Unindexed libraries and spoofed source_identity never overclaim verification, pending I/O maps errors without path leaks, selection recovery is idempotent, and pause/archive/series transitions flush pending entries."""
+    import os
+    from book_library.service import Library
+    from book_library.work_record import WorkRecordStore
+
+    # 1. Unindexed fresh library does not crash on record_usage with an unknown passage_id,
+    #    and spoofed caller source_identity never sets verified_by_library=True.
+    empty_root = tmp_path / 'unindexed_books'
+    empty_root.mkdir()
+    empty_lib = Library(empty_root)
+    empty_course = empty_lib.create_course(term='Spring 2027', title='Fresh Library')
+    empty_proj = empty_lib.create_project(title='Pre-Sync Notes', course_id=empty_course['id'])
+    unindexed_res = empty_lib.record_usage({
+        'kind': 'inspected',
+        'evidence': 'Manual pre-sync note.',
+        'project_id': empty_proj['id'],
+        'passage_id': 'passage_does_not_exist',
+    })
+    assert unindexed_res['work_record_entry']['details']['verified_by_library'] is False
+    assert unindexed_res['work_record_entry']['details']['unresolved_target'] is True
+
+    env = _seed_library(tmp_path / 'indexed')
+    lib = env['lib']
+    work_id = env['paged_work']['id']
+    course = lib.create_course(term='Spring 2027', title='Historical Theology')
+    proj = lib.create_project(title='Primary Project', course_id=course['id'])
+    proj2 = lib.create_project(title='Secondary Project', course_id=course['id'])
+
+    spoofed_res = lib.record_usage({
+        'kind': 'inspected',
+        'evidence': 'Spoofed identity check.',
+        'project_id': proj['id'],
+        'passage_id': 'passage_fake_123',
+        'source_identity': {'fake': 'yes'},
+    })
+    assert spoofed_res['work_record_entry']['details']['verified_by_library'] is False
+    assert spoofed_res['work_record_entry']['details']['unresolved_target'] is True
+
+    # 2. Pending activity I/O maps permission errors (0o000), directories (EISDIR), and oversized files
+    #    to safe ValueErrors without leaking private filesystem paths.
+    wr_dir = lib.state / WORK_RECORDS_DIRNAME
+    pending_file = wr_dir / work_records.PENDING_ACTIVITIES_FILENAME
+
+    # Directory in place of pending file -> path-free ValueError.
+    pending_file.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(ValueError, match='ordinary file') as dir_exc:
+        lib.recover_work_record(proj['id'])
+    assert str(lib.state) not in str(dir_exc.value)
+    pending_file.rmdir()
+
+    # Oversized pending file -> bounded read rejects cleanly without path leak.
+    pending_file.write_text('{"schema_version": 1, "items": []}\n', encoding='utf-8')
+    monkeypatch.setattr(work_records, 'MAX_PENDING_ACTIVITIES_BYTES', 16)
+    with pytest.raises(ValueError, match='maximum allowed size') as size_exc:
+        lib.recover_work_record(proj['id'])
+    assert str(lib.state) not in str(size_exc.value)
+    monkeypatch.undo()
+    pending_file.unlink()
+
+    # Inaccessible work-records directory (0o000) -> path-free permission ValueError (skip if root).
+    if hasattr(os, 'geteuid') and os.geteuid() != 0:
+        original_mode = wr_dir.stat().st_mode & 0o777
+        try:
+            os.chmod(wr_dir, 0o000)
+            with pytest.raises(ValueError, match='filesystem permissions') as perm_exc:
+                lib.recover_work_record(proj['id'])
+            assert str(lib.state) not in str(perm_exc.value)
+        finally:
+            os.chmod(wr_dir, original_mode)
+
+    real_append = WorkRecordStore.append
+
+    def fail_append_once():
+        state = {'fired': False}
+
+        def wrapped(self, *args, **kwargs):
+            if not state['fired']:
+                state['fired'] = True
+                raise OSError('Simulated work-record append error.')
+            return real_append(self, *args, **kwargs)
+
+        return state, wrapped
+
+    # 3. create_selection crash -> recover_work_record -> retry create_selection in same project is idempotent
+    #    (zero duplicates), while creating the same selection in a second project still records cleanly.
+    unit_blocks = lib.read_unit(env['paged_unit_1'])['blocks']
+    body_block = next(b for b in unit_blocks if 'Copper birds' in b['text'])
+    sel_ranges = [{'block_id': body_block['id'], 'start': 0, 'end': 18}]
+    count_before_sel = lib.project_work_record(proj['id'])['verification']['entry_count']
+    fault_sel, wrapped_sel = fail_append_once()
+    monkeypatch.setattr(WorkRecordStore, 'append', wrapped_sel)
+    with pytest.raises(OSError, match='Simulated work-record append error'):
+        lib.create_selection(env['paged_unit_1'], sel_ranges, project_id=proj['id'])
+    assert fault_sel['fired'] is True
+    assert pending_file.exists()
+    monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+
+    rec_sel = lib.recover_work_record(proj['id'])
+    assert len(rec_sel['recovered_entries']) == 1
+    assert not pending_file.exists()
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_sel + 1
+
+    # Retrying create_selection in the same project must NOT create a duplicate selection_created entry.
+    retried_sel = lib.create_selection(env['paged_unit_1'], sel_ranges, project_id=proj['id'])
+    assert retried_sel['work_record_entry']['entry_id'] == rec_sel['recovered_entries'][0]['entry_id']
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_sel + 1
+
+    # Selecting the same span in a different project records a distinct entry in proj2.
+    other_proj_sel = lib.create_selection(env['paged_unit_1'], sel_ranges, project_id=proj2['id'])
+    assert other_proj_sel['work_record_entry']['entry_type'] == 'selection_created'
+    assert lib.project_work_record(proj2['id'])['verification']['entry_count'] == 2
+
+    # 4. apply_review crash -> pause project (flushes committed entry & disables) -> retry apply_review
+    #    still attaches the durable work_record_entry onto the recovered receipt without duplicating.
+    draft = lib.review_draft(work_id)
+    ctx = lib.review_context(work_id)
+    lib.save_review_draft(
+        work_id,
+        {
+            'bibliography.publisher': {
+                'value': 'Paused Recovery Press',
+                'evidence': 'Checked title page.',
+                'verified': True,
+            },
+        },
+        revision=ctx['revision'],
+        expected_version=draft['version'],
+    )
+    draft_after = lib.review_draft(work_id)
+    ctx_after = lib.review_context(work_id)
+    fault_rev, wrapped_rev = fail_append_once()
+    monkeypatch.setattr(WorkRecordStore, 'append', wrapped_rev)
+    with pytest.raises(OSError, match='Simulated work-record append error'):
+        lib.apply_review(
+            work_id,
+            ['bibliography.publisher'],
+            revision=ctx_after['revision'],
+            expected_version=draft_after['version'],
+            request_id='req_pause_recover_1',
+            project_id=proj['id'],
+        )
+    assert fault_rev['fired'] is True
+    assert pending_file.exists()
+    monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+
+    lib.update_project(proj['id'], work_record_enabled=False)
+    assert not pending_file.exists()
+    entries_after_pause = lib.project_work_record(proj['id'])['entries']
+    assert entries_after_pause[-2]['entry_type'] == 'citation_verified'
+    assert entries_after_pause[-1]['entry_type'] == 'work_record_disabled'
+    count_after_pause = len(entries_after_pause)
+
+    recovered_after_pause = lib.apply_review(
+        work_id,
+        ['bibliography.publisher'],
+        revision=ctx_after['revision'],
+        expected_version=draft_after['version'],
+        request_id='req_pause_recover_1',
+        project_id=proj['id'],
+    )
+    assert recovered_after_pause['duplicate'] is True
+    assert recovered_after_pause['work_record_entry']['entry_id'] == entries_after_pause[-2]['entry_id']
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_after_pause
+
+    # 5. archive_project and update_series(work_record_enabled=False) both flush committed pending activities.
+    fault_arch, wrapped_arch = fail_append_once()
+    monkeypatch.setattr(WorkRecordStore, 'append', wrapped_arch)
+    with pytest.raises(OSError, match='Simulated work-record append error'):
+        lib.annotate(
+            work_id,
+            {'field': 'notes', 'value': 'Note before archive.', 'status': 'confirmed', 'evidence': 'Checked.'},
+            project_id=proj2['id'],
+        )
+    assert fault_arch['fired'] is True
+    assert pending_file.exists()
+    monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+
+    lib.archive_project(proj2['id'])
+    assert not pending_file.exists()
+    assert any(
+        e['details'].get('note') == 'Note before archive.'
+        for e in lib.project_work_record(proj2['id'])['entries']
+    )
+
+    series = lib.create_series(title='Study Series', work_record_enabled=True)
+    series_proj = lib.create_project(title='Series Essay', series_id=series['id'])
+    fault_ser, wrapped_ser = fail_append_once()
+    monkeypatch.setattr(WorkRecordStore, 'append', wrapped_ser)
+    with pytest.raises(OSError, match='Simulated work-record append error'):
+        lib.annotate(
+            work_id,
+            {'field': 'notes', 'value': 'Note before series toggle.', 'status': 'confirmed', 'evidence': 'Checked.'},
+            project_id=series_proj['id'],
+        )
+    assert fault_ser['fired'] is True
+    assert pending_file.exists()
+    monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+
+    lib.update_series(series['id'], work_record_enabled=False)
+    assert not pending_file.exists()
+    assert any(
+        e['details'].get('note') == 'Note before series toggle.'
+        for e in lib.project_work_record(series_proj['id'])['entries']
+    )
+    assert lib.verify_work_record(proj['id'])['valid'] is True
+    assert lib.verify_work_record(proj2['id'])['valid'] is True
+    assert lib.verify_work_record(series_proj['id'])['valid'] is True

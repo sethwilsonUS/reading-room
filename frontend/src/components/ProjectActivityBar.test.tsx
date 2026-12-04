@@ -4,7 +4,7 @@ import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useState as useStateReact, type ReactNode } from 'react';
 import { apiWorkRecordActivity, pageKey, type Fields, type UiPage } from '../api';
-import { CitationPage, PassagePage, UnitPage } from '../pages/ReadingPages';
+import { CitationPage, PassagePage, SelectionPage, UnitPage } from '../pages/ReadingPages';
 import { useActiveProject } from './ProjectActivityBar';
 
 function makeProjects() {
@@ -242,6 +242,7 @@ describe('ProjectActivityBar and explicit Mark as read controls', () => {
         target_id: 'sel_1',
         target_title: 'Chapter One',
         back_url: '/units/unit_1',
+        multiple_components: false,
         locator: {},
         projects: makeProjects(),
         projects_error: '',
@@ -380,6 +381,45 @@ describe('ProjectActivityBar and explicit Mark as read controls', () => {
       <CitationPage />,
       unverifiedPreviewPage,
       '/cite/p1?locator_type=page&locator_value=888',
+    );
+
+    fireEvent.change(screen.getByLabelText('Active project'), {
+      target: { value: 'project_on' },
+    });
+    expect(screen.getByText(/previewing an unverified citation location/i)).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Record passage citation verification' }),
+    ).not.toBeInTheDocument();
+    expect(requests).toHaveLength(0);
+    unmount();
+
+    // Once the author verifies the preview with source evidence, verification is enabled and sends the verified locator.
+    const verifiedPreviewPage: UiPage = {
+      ...unverifiedPreviewPage,
+      data: {
+        ...unverifiedPreviewPage.data,
+        locator: {
+          type: 'page',
+          value: '888',
+          verified: true,
+          evidence: 'Checked printed edition page 888.',
+        },
+        citation: {
+          ...(unverifiedPreviewPage.data.citation as Record<string, unknown>),
+          locator: {
+            type: 'page',
+            value: '888',
+            display: '888',
+            verified: true,
+            origin: 'supplied_override',
+          },
+        },
+      },
+    } as UiPage;
+    const verifiedRender = renderReading(
+      <CitationPage />,
+      verifiedPreviewPage,
+      '/cite/p1?locator_type=page&locator_value=888',
       (_url, fields) =>
         Response.json({
           recorded: true,
@@ -392,21 +432,18 @@ describe('ProjectActivityBar and explicit Mark as read controls', () => {
           entry: { seq: 4, entry_type: 'quotation_verified' },
         }),
     );
-
-    fireEvent.change(screen.getByLabelText('Active project'), {
-      target: { value: 'project_on' },
-    });
     fireEvent.click(screen.getByRole('button', { name: 'Record passage citation verification' }));
-
-    await waitFor(() => expect(requests).toHaveLength(1));
-    expect(requests[0]?.fields).toEqual({
+    await waitFor(() => expect(verifiedRender.requests).toHaveLength(1));
+    expect(verifiedRender.requests[0]?.fields).toEqual({
       scope: 'passage',
       target_id: 'p1',
       note: '',
+      locator_type: 'page',
+      locator_value: '888',
+      locator_verified: 'yes',
+      locator_evidence: 'Checked printed edition page 888.',
     });
-    expect(requests[0]?.fields).not.toHaveProperty('locator_value');
-    expect(requests[0]?.fields).not.toHaveProperty('locator_verified');
-    unmount();
+    verifiedRender.unmount();
 
     // Multi-component passage hides verification button until a specific component is selected.
     const multiComponentPage: UiPage = {
@@ -690,6 +727,7 @@ describe('ProjectActivityBar and explicit Mark as read controls', () => {
         target_id: 'sel_mixed_1',
         target_title: 'Chapter One',
         back_url: '/units/unit_1',
+        multiple_components: true,
         citation: {
           metadata_scope: 'mixed',
           full_note: '',
@@ -877,5 +915,164 @@ describe('ProjectActivityBar and explicit Mark as read controls', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Change preview locator' }));
     await waitFor(() => expect(signals[0]?.aborted).toBe(true));
     expect(screen.getByRole('alert')).toHaveTextContent('');
+  });
+
+  it('keeps stored Project ID distinct as unresolved on degraded first load and hides verify controls for mixed selections, multi-component units, and unverified locator previews', async () => {
+    // 1. Degraded first load with stored sessionStorage project keeps unresolvedProjectId distinct from validatedProjectId.
+    sessionStorage.setItem('reading-room:active-project', 'project_on');
+    function DegradedProbe({
+      projects,
+      ready,
+      degraded,
+    }: {
+      projects: Record<string, unknown>[];
+      ready: boolean;
+      degraded: boolean;
+    }) {
+      const { activeProjectId, validatedProjectId, unresolvedProjectId, setActiveProjectId } =
+        useActiveProject(projects, ready, degraded);
+      return (
+        <div>
+          <span data-testid="active">{activeProjectId}</span>
+          <span data-testid="validated">{validatedProjectId}</span>
+          <span data-testid="unresolved">{unresolvedProjectId}</span>
+          <button type="button" onClick={() => setActiveProjectId('')}>
+            Clear project
+          </button>
+        </div>
+      );
+    }
+    const router1 = createMemoryRouter(
+      [{ path: '*', element: <DegradedProbe projects={[]} ready={false} degraded /> }],
+      { initialEntries: ['/units/unit_1'] },
+    );
+    const view1 = render(<RouterProvider router={router1} />);
+    expect(screen.getByTestId('active')).toHaveTextContent('project_on');
+    expect(screen.getByTestId('validated')).toHaveTextContent('');
+    expect(screen.getByTestId('unresolved')).toHaveTextContent('project_on');
+    fireEvent.click(screen.getByRole('button', { name: 'Clear project' }));
+    expect(screen.getByTestId('active')).toHaveTextContent('');
+    expect(screen.getByTestId('unresolved')).toHaveTextContent('');
+    expect(sessionStorage.getItem('reading-room:active-project')).toBeNull();
+    view1.unmount();
+
+    // 2. SelectionPage with multiple_components=true hides verify button and shows component guidance.
+    sessionStorage.setItem('reading-room:active-project', 'project_on');
+    const mixedSelectionPage: UiPage = {
+      page: 'selection',
+      title: 'Review selected text',
+      nav: 'books',
+      data: {
+        action: 'cite',
+        saved: false,
+        multiple_components: true,
+        selection: {
+          id: 'sel_mixed',
+          unit_id: 'unit_1',
+          work_id: 'work_1',
+          title: 'Mixed Anthology Selection',
+          quotation: 'Heading and body across two components.',
+          available: true,
+        },
+        projects: makeProjects(),
+        projects_error: '',
+      },
+    };
+    const selView = renderReading(<SelectionPage />, mixedSelectionPage, '/selections/sel_mixed');
+    expect(
+      screen.getByText(/spans multiple separately credited source components/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /Record quotation verification/i }),
+    ).not.toBeInTheDocument();
+    selView.unmount();
+
+    // 3. CitationPage with unverified locator preview disables/hides verify action so it cannot record a different source locator.
+    const unverifiedPreviewPage: UiPage = {
+      page: 'citation',
+      title: 'Cite this passage',
+      nav: 'books',
+      data: {
+        passage: {
+          id: 'p_1',
+          work_id: 'work_1',
+          title: 'Test Book',
+          attribution: 'J. Synthetic',
+          location: 'Test.epub · page 42',
+        },
+        section: { id: 'sec_1', title: 'Chapter One' },
+        segment_id: '',
+        locator: { type: 'page', value: '888', verified: false, evidence: '' },
+        locator_type: 'page',
+        locator_value: '888',
+        citation: {
+          full_note: 'J. Synthetic, Test Book, 888.',
+          short_note: 'Synthetic, Test Book, 888.',
+          bibliography: 'Synthetic, J. Test Book.',
+          locator: {
+            type: 'page',
+            value: '888',
+            display: '888',
+            origin: 'supplied_override',
+            verified: false,
+          },
+          component_citations: [],
+          warnings: [],
+          missing_fields: [],
+          review_fields: [],
+        },
+        saved: false,
+        projects: makeProjects(),
+        projects_error: '',
+        message: '',
+      },
+    };
+    const previewView = renderReading(<CitationPage />, unverifiedPreviewPage, '/cite/p_1');
+    expect(screen.getByText(/previewing an unverified citation location/i)).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /Record passage citation verification/i }),
+    ).not.toBeInTheDocument();
+    previewView.unmount();
+
+    // 4. CitationPage for a multi-component reading unit hides verify button and shows component guidance.
+    const multiUnitCitePage: UiPage = {
+      page: 'unit_citation',
+      title: 'Cite this reading unit',
+      nav: 'books',
+      data: {
+        scope: 'unit',
+        target_id: 'unit_multi',
+        target_title: 'Anthology Chapter',
+        back_url: '/units/unit_multi',
+        multiple_components: true,
+        locator: {},
+        locator_type: '',
+        locator_value: '',
+        citation: {
+          full_note: 'Anthology Volume, 12.',
+          short_note: 'Anthology Volume, 12.',
+          bibliography: 'Anthology Volume.',
+          locator: {
+            type: 'page',
+            value: '12',
+            display: '12',
+            origin: 'source_page_markers',
+            verified: true,
+          },
+          component_citations: [],
+          warnings: [],
+          missing_fields: [],
+          review_fields: [],
+        },
+        projects: makeProjects(),
+        projects_error: '',
+        message: '',
+      },
+    };
+    renderReading(<CitationPage />, multiUnitCitePage, '/cite/unit/unit_multi');
+    expect(screen.getByText(/contains separately credited source components/i)).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /Record reading-unit citation verification/i }),
+    ).not.toBeInTheDocument();
   });
 });

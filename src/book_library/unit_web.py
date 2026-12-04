@@ -113,20 +113,55 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
         if action not in ('cite', 'record'):
             raise HTTPException(400, 'Choose citation or research use for this selection.')
         selection = await call('selection', identifier(selection_id))
+        multiple_components = (
+            bool(await call('selection_has_multiple_components', selection['id']))
+            if selection.get('available') and hasattr(library, 'selection_has_multiple_components')
+            else False
+        )
         projects, projects_error = await optional_project_choices(library, call)
-        return page(request, 'selection.html', title='Review selected text', nav='books', selection=selection, action=action, saved=saved, projects=projects, projects_error=projects_error)
+        return page(
+            request,
+            'selection.html',
+            title='Review selected text',
+            nav='books',
+            selection=selection,
+            action=action,
+            saved=saved,
+            multiple_components=multiple_components,
+            projects=projects,
+            projects_error=projects_error,
+        )
 
     async def citation_page(request, scope, target_id, locator=None, *, message=''):
         citation = await call('cite_unit' if scope == 'unit' else 'cite_selection', identifier(target_id), locator=locator)
+        multiple_components = False
         if scope == 'selection':
             selection = await call('selection', target_id)
             title = selection.get('title') or 'Selected source text'
             back = '/units/' + quote(selection['unit_id'], safe='') + '?' + urlencode({'selection': target_id})
+            multiple_components = bool(citation.get('component_citations') or citation.get('metadata_scope') == 'mixed')
         else:
             unit = (await call('read_unit', target_id, max_chars=500))['unit']
             title, back = unit['title'], '/units/' + quote(target_id, safe='')
+            if hasattr(library, 'unit_has_multiple_components'):
+                multiple_components = bool(await call('unit_has_multiple_components', target_id))
         projects, projects_error = await optional_project_choices(library, call)
-        return page(request, 'unit_citation.html', title='Cite selected text' if scope == 'selection' else 'Cite this reading unit', nav='books', citation=citation, scope=scope, target_id=target_id, target_title=title, back_url=back, locator=locator or {}, projects=projects, projects_error=projects_error, message=message)
+        return page(
+            request,
+            'unit_citation.html',
+            title='Cite selected text' if scope == 'selection' else 'Cite this reading unit',
+            nav='books',
+            citation=citation,
+            scope=scope,
+            target_id=target_id,
+            target_title=title,
+            back_url=back,
+            locator=locator or {},
+            multiple_components=multiple_components,
+            projects=projects,
+            projects_error=projects_error,
+            message=message,
+        )
 
     @app.get('/cite/unit/{unit_id}')
     async def cite_unit(request: Request, unit_id: str):

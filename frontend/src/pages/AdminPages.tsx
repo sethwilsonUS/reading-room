@@ -981,9 +981,10 @@ export function MetadataPage() {
   const s = useAdminPage();
   const projects = records(s.data.projects);
   const projectsError = text(s.data.projects_error);
-  const { activeProjectId, setActiveProjectId } = useActiveProject(
+  const { activeProjectId, unresolvedProjectId, setActiveProjectId } = useActiveProject(
     projects,
     Boolean(s.page) && !projectsError,
+    Boolean(s.page) && Boolean(projectsError),
   );
   const [chosen, setChosen] = useState('');
   const [json, setJson] = useState(false);
@@ -1160,6 +1161,7 @@ export function MetadataPage() {
           projects={projects}
           projectsError={projectsError}
           activeProjectId={activeProjectId}
+          unresolvedProjectId={unresolvedProjectId}
           onSelectProject={setActiveProjectId}
         />
         <div className="form-actions">
@@ -1262,9 +1264,10 @@ export function BibliographyPage() {
   const s = useAdminPage();
   const projects = records(s.data.projects);
   const projectsError = text(s.data.projects_error);
-  const { activeProjectId, setActiveProjectId } = useActiveProject(
+  const { activeProjectId, unresolvedProjectId, setActiveProjectId } = useActiveProject(
     projects,
     Boolean(s.page) && !projectsError,
+    Boolean(s.page) && Boolean(projectsError),
   );
   if (!s.page) return <PageLoading query={s.query} />;
   const target = object(s.data.target),
@@ -1446,6 +1449,7 @@ export function BibliographyPage() {
           projects={projects}
           projectsError={projectsError}
           activeProjectId={activeProjectId}
+          unresolvedProjectId={unresolvedProjectId}
           onSelectProject={setActiveProjectId}
         />
         <button type="submit" disabled={s.busy}>

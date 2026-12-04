@@ -913,24 +913,54 @@ class Library:
 
     def annotate(self,target_id,data,*,project_id=None,actor=None,producer='reading_room'):
         from . import work_records
+        from .work_record import Actor, validate_producer
+        if actor is not None:
+            Actor.from_dict(actor)
+        validate_producer(producer)
         rec=self._validated_annotation(target_id,data)
         with writer(self.state):
+            recovered=work_records.recover_pending_annotation_activity_locked(
+                self,project_id,target_id,rec,actor=actor,producer=producer
+            )
+            if recovered is not None:
+                existing_rec,work_entry=recovered
+                return {**existing_rec,'index_refresh_required':True,'duplicate':True,'work_record_entry':work_entry}
             project=work_records.preflight_project_activity(
                 self,project_id,actor=actor,producer=producer,_writer_held=True
             )
-            prepared=(
-                work_records.prepare_annotation_activity(
+            prepared=None
+            entry_id=None
+            pending_id=None
+            if project is not None:
+                prepared=work_records.prepare_annotation_activity(
                     self,project['id'],target_id,rec,actor=actor,producer=producer
                 )
-                if project is not None
-                else None
-            )
+                if prepared is not None:
+                    entry_id=stable('wre_ann',project['id'],rec['id'])
+                    fingerprint=work_records.annotation_recovery_fingerprint(
+                        project['id'],target_id,rec,actor=actor,producer=producer
+                    )
+                    pending_id=work_records.stage_pending_activity_locked(
+                        self,
+                        kind='annotation',
+                        project_id=project['id'],
+                        entry_id=entry_id,
+                        primary_key={'annotation_id':rec['id'],'fingerprint':fingerprint},
+                        prepared=prepared,
+                    )
             append_jsonl(self.state/'curation.jsonl',rec)
             result={**rec,'index_refresh_required':True}
-            if prepared is not None:
+            if prepared is not None and project is not None and entry_id is not None and pending_id is not None:
                 work_entry=work_records.record_project_activity(
-                    self,project['id'],**prepared,_writer_held=True
+                    self,
+                    project['id'],
+                    **prepared,
+                    entry_id=entry_id,
+                    _writer_held=True,
+                    _idempotent=True,
+                    _flush_pending=False,
                 )
+                work_records.clear_pending_activity_locked(self,pending_id)
                 if work_entry is not None:
                     result['work_record_entry']=work_entry
         return result
@@ -1458,6 +1488,14 @@ class Library:
         from .unit_citations import cite_selection
         return cite_selection(self,selection_id,locator=locator)
 
+    def unit_has_multiple_components(self,unit_id):
+        from .unit_citations import unit_has_multiple_components
+        return unit_has_multiple_components(self,unit_id)
+
+    def selection_has_multiple_components(self,selection_id):
+        from .unit_citations import selection_has_multiple_components
+        return selection_has_multiple_components(self,selection_id)
+
     def record_target_usage(self,scope,target_id,event,*,actor=None,producer='reading_room'):
         from .unit_citations import record_target_usage
         return record_target_usage(self,scope,target_id,event,actor=actor,producer=producer)
@@ -1681,6 +1719,10 @@ class Library:
         from .work_records import verify_project_work_record
         return verify_project_work_record(self, project_id)
 
+    def recover_work_record(self, project_id):
+        from .work_records import recover_project_work_record
+        return recover_project_work_record(self, project_id)
+
     def export_work_record(self, project_id, *, fmt='html'):
         from .work_records import export_project_work_record
         return export_project_work_record(self, project_id, fmt=fmt)
@@ -1699,7 +1741,7 @@ class Library:
                 store = None
         return [enrich_usage_event(store, event) for event in bounded]
 
-    def record_usage(self, data, *, actor=None, producer='reading_room'):
+    def record_usage(self, data, *, actor=None, producer='reading_room', _citation=None):
         from . import work_records
         from .projects import enrich_usage_event, load_store, validate_usage_project
         from .work_record import Actor, validate_producer
@@ -1721,16 +1763,27 @@ class Library:
         with writer(self.state):
             existing = next((e for e in jsonl(self.state / 'usage.jsonl') if e.get('id') == rec['id']), None)
             if existing is not None:
+                recovered_entry = None
+                if (
+                    (isinstance(existing.get('project_id'), str) and existing.get('project_id'))
+                    or (isinstance(rec.get('project_id'), str) and rec.get('project_id'))
+                ):
+                    recovered_entry = work_records.recover_pending_usage_activity_locked(self, existing['id'])
                 store = None
                 if isinstance(existing.get('project_id'), str) and existing.get('project_id'):
                     try:
                         store = load_store(self)
                     except (ValueError, OSError):
                         store = None
-                return {'duplicate': True, **enrich_usage_event(store, existing)}
+                result = {'duplicate': True, **enrich_usage_event(store, existing)}
+                if recovered_entry is not None:
+                    result['work_record_entry'] = recovered_entry
+                return result
             store = None
             prepared = None
             project = None
+            entry_id = None
+            pending_id = None
             if 'project_id' in rec:
                 store = load_store(self)
                 validate_usage_project(store, rec['project_id'])
@@ -1740,14 +1793,36 @@ class Library:
                 store = load_store(self)
                 if project is not None:
                     prepared = work_records.prepare_usage_activity(
-                        self, project['id'], rec, actor=actor, producer=producer
+                        self,
+                        project['id'],
+                        rec,
+                        citation=_citation,
+                        actor=actor,
+                        producer=producer,
                     )
+                    if prepared is not None:
+                        entry_id = stable('wre_use', project['id'], rec['id'])
+                        pending_id = work_records.stage_pending_activity_locked(
+                            self,
+                            kind='usage',
+                            project_id=project['id'],
+                            entry_id=entry_id,
+                            primary_key={'usage_id': rec['id']},
+                            prepared=prepared,
+                        )
             append_jsonl(self.state / 'usage.jsonl', rec)
             enriched = enrich_usage_event(store, rec)
-            if prepared is not None and project is not None:
+            if prepared is not None and project is not None and entry_id is not None and pending_id is not None:
                 work_entry = work_records.record_project_activity(
-                    self, project['id'], **prepared, _writer_held=True
+                    self,
+                    project['id'],
+                    **prepared,
+                    entry_id=entry_id,
+                    _writer_held=True,
+                    _idempotent=True,
+                    _flush_pending=False,
                 )
+                work_records.clear_pending_activity_locked(self, pending_id)
                 if work_entry is not None:
                     enriched['work_record_entry'] = work_entry
         return enriched

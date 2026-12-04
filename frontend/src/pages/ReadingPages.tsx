@@ -231,6 +231,7 @@ function ResearchForm({
   projectsError,
   saved,
   selectedProjectId,
+  unresolvedProjectId = '',
   onSelectProject,
 }: {
   scope: 'passage' | 'unit' | 'selection';
@@ -239,6 +240,7 @@ function ResearchForm({
   projectsError?: string;
   saved?: boolean;
   selectedProjectId?: string;
+  unresolvedProjectId?: string;
   onSelectProject?: (projectId: string) => void;
 }) {
   const [saveTick, setSaveTick] = useState(0);
@@ -342,10 +344,13 @@ function ResearchForm({
               <option value="">No project selected</option>
               {currentProjectId && !selectedInList && (
                 <option value={currentProjectId}>
-                  {selectedProjectLabel || currentProjectId}
-                  {hasProjectsError
-                    ? ' (selection preserved — project choices unavailable)'
-                    : ' (previously selected)'}
+                  {currentProjectId === unresolvedProjectId
+                    ? `${currentProjectId} (unverified saved selection — project choices unavailable)`
+                    : `${selectedProjectLabel || currentProjectId}${
+                        hasProjectsError
+                          ? ' (selection preserved — project choices unavailable)'
+                          : ' (previously selected)'
+                      }`}
                 </option>
               )}
               {projects.map((project) => (
@@ -778,7 +783,11 @@ function PassageContent({ data }: { data: DataRecord }) {
   const section = record(reading.section);
   const projects = array(data.projects).map(record);
   const projectsError = text(data.projects_error);
-  const { activeProjectId, setActiveProjectId } = useActiveProject(projects, !projectsError);
+  const { activeProjectId, unresolvedProjectId, setActiveProjectId } = useActiveProject(
+    projects,
+    !projectsError,
+    Boolean(projectsError),
+  );
   const context = number(data.context, 3);
   const id = encode(passage.id);
   const readAloud = useReadAloud({
@@ -805,7 +814,10 @@ function PassageContent({ data }: { data: DataRecord }) {
     ? `${text(passage.title)} — ${text(section.title)}`
     : text(passage.title);
   const rawLocation = text(passage.location);
-  const safeLocator = rawLocation && !/\bblock\s+\d+\b/i.test(rawLocation) ? rawLocation : '';
+  const safeLocator =
+    rawLocation && !/\b(block|paragraph|position|location|offset|rendered)\b/i.test(rawLocation)
+      ? rawLocation
+      : '';
   function updateContext(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const values = new URLSearchParams();
@@ -867,6 +879,7 @@ function PassageContent({ data }: { data: DataRecord }) {
         projectsError={projectsError}
         showProjectsErrorAlert={false}
         activeProjectId={activeProjectId}
+        unresolvedProjectId={unresolvedProjectId}
         onSelectProject={setActiveProjectId}
       />
       <div className="reading-toolbar">
@@ -930,6 +943,7 @@ function PassageContent({ data }: { data: DataRecord }) {
         projectsError={projectsError}
         saved={data.saved === true}
         selectedProjectId={activeProjectId}
+        unresolvedProjectId={unresolvedProjectId}
         onSelectProject={setActiveProjectId}
       />
     </>
@@ -947,7 +961,11 @@ function UnitContent({ data }: { data: DataRecord }) {
   const selection = record(reading.selection);
   const projects = array(data.projects).map(record);
   const projectsError = text(data.projects_error);
-  const { activeProjectId, setActiveProjectId } = useActiveProject(projects, !projectsError);
+  const { activeProjectId, unresolvedProjectId, setActiveProjectId } = useActiveProject(
+    projects,
+    !projectsError,
+    Boolean(projectsError),
+  );
   const root = useRef<HTMLElement>(null);
   const [ranges, setRanges] = useState<SourceRange[]>([]);
   const [message, setMessage] = useState('');
@@ -1092,6 +1110,7 @@ function UnitContent({ data }: { data: DataRecord }) {
         projectsError={projectsError}
         showProjectsErrorAlert={false}
         activeProjectId={activeProjectId}
+        unresolvedProjectId={unresolvedProjectId}
         onSelectProject={setActiveProjectId}
       />
       <ReadingDisplayControls />
@@ -1199,6 +1218,7 @@ function UnitContent({ data }: { data: DataRecord }) {
         projectsError={projectsError}
         saved={data.saved === true}
         selectedProjectId={activeProjectId}
+        unresolvedProjectId={unresolvedProjectId}
         onSelectProject={setActiveProjectId}
       />
     </>
@@ -1214,7 +1234,16 @@ function SelectionContent({ data }: { data: DataRecord }) {
   const available = selection.available !== false;
   const projects = array(data.projects).map(record);
   const projectsError = text(data.projects_error);
-  const { activeProjectId, setActiveProjectId } = useActiveProject(projects, !projectsError);
+  const { activeProjectId, unresolvedProjectId, setActiveProjectId } = useActiveProject(
+    projects,
+    !projectsError,
+    Boolean(projectsError),
+  );
+  const isMixedSelection =
+    data.multiple_components === true || selection.multiple_components === true;
+  const mixedSelectionHint = isMixedSelection
+    ? 'This selection spans multiple separately credited source components. Create a selection within a single source component before recording quotation verification.'
+    : undefined;
   return (
     <>
       <p className="breadcrumb">
@@ -1253,19 +1282,22 @@ function SelectionContent({ data }: { data: DataRecord }) {
           projectsError={projectsError}
           saved={data.saved === true}
           selectedProjectId={activeProjectId}
+          unresolvedProjectId={unresolvedProjectId}
           onSelectProject={setActiveProjectId}
         />
       ) : (
         <>
           <ProjectActivityBar
-            mode="verify"
+            mode={isMixedSelection ? 'context' : 'verify'}
             scope="selection"
             targetId={text(selection.id)}
             targetLabel={text(selection.title) || 'Selected text'}
             projects={projects}
             projectsError={projectsError}
             activeProjectId={activeProjectId}
+            unresolvedProjectId={unresolvedProjectId}
             onSelectProject={setActiveProjectId}
+            contextHint={mixedSelectionHint}
           />
           <p>
             <Link className="button" to={`/cite/selection/${encode(selection.id)}`}>
@@ -1461,7 +1493,11 @@ function CitationContent({ data }: { data: DataRecord }) {
   const locator = record(data.locator);
   const projects = array(data.projects).map(record);
   const projectsError = text(data.projects_error);
-  const { activeProjectId, setActiveProjectId } = useActiveProject(projects, !projectsError);
+  const { activeProjectId, unresolvedProjectId, setActiveProjectId } = useActiveProject(
+    projects,
+    !projectsError,
+    Boolean(projectsError),
+  );
   const passageScope = Boolean(passage.id);
   const scope = passageScope ? 'passage' : text(data.scope);
   const target = passageScope ? text(passage.id) : text(data.target_id);
@@ -1487,16 +1523,28 @@ function CitationContent({ data }: { data: DataRecord }) {
       ? ''
       : text(citLocator.display);
   const suppliedLocatorVerified = locator.verified === true && Boolean(text(locator.value));
+  const hasUnverifiedLocatorPreview =
+    (Boolean(text(locator.value)) && locator.verified !== true) ||
+    (citLocator.origin === 'supplied_override' && citLocator.verified !== true);
   const isMixedSelection =
-    scope === 'selection' && (components.length > 0 || text(citation.metadata_scope) === 'mixed');
-  const needsComponentChoice = components.length > 0 || isMixedSelection;
-  const componentContextHint = isMixedSelection
+    scope === 'selection' &&
+    (data.multiple_components === true ||
+      components.length > 0 ||
+      text(citation.metadata_scope) === 'mixed');
+  const isMultiComponentUnit = scope === 'unit' && data.multiple_components === true;
+  const needsComponentChoice = components.length > 0 || isMixedSelection || isMultiComponentUnit;
+  const verifyDisabled = needsComponentChoice || hasUnverifiedLocatorPreview;
+  const activityContextHint = isMixedSelection
     ? 'This selection spans multiple separately credited source components. Create a selection within a single source component before recording quotation verification.'
-    : needsComponentChoice
-      ? passageScope
-        ? 'This passage has multiple separately credited components. Choose a specific component below before recording a quotation or citation verification.'
-        : 'This source item spans multiple separately credited components. Cite a single component before recording a quotation or citation verification.'
-      : undefined;
+    : isMultiComponentUnit
+      ? 'This reading unit contains separately credited source components. Verify a specific passage component or a single-component selection instead of the whole unit.'
+      : needsComponentChoice
+        ? passageScope
+          ? 'This passage has multiple separately credited components. Choose a specific component below before recording a quotation or citation verification.'
+          : 'This source item spans multiple separately credited components. Cite a single component before recording a quotation or citation verification.'
+        : hasUnverifiedLocatorPreview
+          ? 'You are previewing an unverified citation location. Check “I checked this locator against the source” with source evidence and preview again, or clear the location preview to use source markers before recording citation verification.'
+          : undefined;
   return (
     <>
       <p className="breadcrumb">
@@ -1528,7 +1576,7 @@ function CitationContent({ data }: { data: DataRecord }) {
         </p>
       )}
       <ProjectActivityBar
-        mode={needsComponentChoice ? 'context' : 'verify'}
+        mode={verifyDisabled ? 'context' : 'verify'}
         scope={citationScope}
         targetId={target}
         targetLabel={passageScope ? text(passage.title) : text(data.target_title)}
@@ -1536,8 +1584,9 @@ function CitationContent({ data }: { data: DataRecord }) {
         projects={projects}
         projectsError={projectsError}
         activeProjectId={activeProjectId}
+        unresolvedProjectId={unresolvedProjectId}
         onSelectProject={setActiveProjectId}
-        contextHint={componentContextHint}
+        contextHint={activityContextHint}
         locatorFields={{
           segmentId: passageScope ? text(data.segment_id) : '',
           ...(suppliedLocatorVerified

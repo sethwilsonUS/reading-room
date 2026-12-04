@@ -8,13 +8,19 @@ from fastapi import HTTPException, Query, Request
 from fastapi.responses import Response
 
 from .projects import ProjectNotFoundError
-from .ui_models import UiAction, WorkRecordActivityResponse
+from .ui_models import UiAction, UiError, WorkRecordActivityResponse
 from .work_record import MAX_DESCRIPTION, MAX_TOOL, WorkRecordIntegrityError
 from .work_records import MAX_NOTE
 
 _WORK_RECORD_POST_OPENAPI: dict[str, Any] = {
     'requestBody': {'required': True, 'content': {'application/json': {'schema': deepcopy(UiAction.model_json_schema())}}},
     'parameters': [{'in': 'header', 'name': 'X-CSRF-Token', 'required': True, 'schema': {'type': 'string'}}],
+}
+_WORK_RECORD_ACTIVITY_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'model': UiError, 'description': 'Invalid request, unsupported scope, or unavailable project store'},
+    403: {'model': UiError, 'description': 'CSRF or origin check failed'},
+    404: {'model': UiError, 'description': 'Unknown project or target'},
+    409: {'model': UiError, 'description': 'Tampered Project work record'},
 }
 
 
@@ -239,6 +245,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
     @app.post(
         '/api/projects/{project_id}/work-record/mark-read',
         response_model=WorkRecordActivityResponse,
+        responses=deepcopy(_WORK_RECORD_ACTIVITY_RESPONSES),
         openapi_extra=deepcopy(_WORK_RECORD_POST_OPENAPI),
     )
     async def api_mark_read(request: Request, project_id: str) -> Any:
@@ -263,6 +270,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
     @app.post(
         '/api/projects/{project_id}/work-record/verify-quotation',
         response_model=WorkRecordActivityResponse,
+        responses=deepcopy(_WORK_RECORD_ACTIVITY_RESPONSES),
         openapi_extra=deepcopy(_WORK_RECORD_POST_OPENAPI),
     )
     async def api_verify_quotation(request: Request, project_id: str) -> Any:

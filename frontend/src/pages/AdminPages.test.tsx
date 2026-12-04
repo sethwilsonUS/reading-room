@@ -885,4 +885,114 @@ describe('disk space reporting and refusal announcements', () => {
       sessionStorage.clear();
     }
   });
+
+  it('preserves stored Project context visibly on a degraded first load in MetadataPage and BibliographyPage until cleared', async () => {
+    const errorNotice = 'Project choices could not be loaded from the private projects store.';
+    try {
+      // 1. MetadataPage cold load with sessionStorage Project ID and initial projects_error.
+      sessionStorage.setItem('reading-room:active-project', 'project_on');
+      const degradedMetaPage: UiPage = {
+        page: 'metadata',
+        title: 'Edit information',
+        nav: 'books',
+        data: {
+          target_id: 'book-1',
+          work: { id: 'book-1', title: 'Book', author: '' },
+          target: { title: 'Book' },
+          section_offset: 0,
+          saved: false,
+          fields: ['notes'],
+          suggestion_kinds: {},
+          text_types: [],
+          projects: [],
+          projects_error: errorNotice,
+        },
+      };
+      const metaRender = renderPage(
+        <MetadataPage />,
+        degradedMetaPage,
+        '/metadata/book-1?work=book-1',
+        () => Response.json(degradedMetaPage),
+      );
+      const metaPicker = screen.getByLabelText(/Project/i);
+      expect(metaPicker).toHaveValue('project_on');
+      expect(
+        screen.getByRole('option', {
+          name: /project_on \(unverified saved selection — project choices unavailable\)/i,
+        }),
+      ).toBeInTheDocument();
+      fireEvent.change(screen.getByRole('textbox', { name: 'Correct value' }), {
+        target: { value: 'Note text.' },
+      });
+      fireEvent.change(
+        screen.getByRole('textbox', { name: 'Source or reason for the correction' }),
+        { target: { value: 'Title page.' } },
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Save correction' }));
+      await waitFor(() => expect(metaRender.requests).toHaveLength(1));
+      expect(metaRender.requests[0].fields.project_id).toBe('project_on');
+
+      // Clearing explicitly allows saving unlinked.
+      fireEvent.change(metaPicker, { target: { value: '' } });
+      expect(metaPicker).toHaveValue('');
+      fireEvent.click(screen.getByRole('button', { name: 'Save correction' }));
+      await waitFor(() => expect(metaRender.requests).toHaveLength(2));
+      expect(metaRender.requests[1].fields.project_id).toBe('');
+      metaRender.unmount();
+
+      // 2. BibliographyPage cold load with sessionStorage Project ID and initial projects_error.
+      sessionStorage.setItem('reading-room:active-project', 'project_on');
+      const degradedBibPage: UiPage = {
+        page: 'bibliography',
+        title: 'Citation details',
+        nav: 'books',
+        data: {
+          target: {
+            id: 'book-1',
+            work_id: 'book-1',
+            work_title: 'Book',
+            title: 'Book',
+            is_section: false,
+            is_passage: false,
+            record: { title: 'Book', authors: [], editors: [], translators: [] },
+          },
+          passage_id: '',
+          fields: { publisher: 'Publisher' },
+          roles: ['authors'],
+          inherited_translators: [],
+          saved: false,
+          unchanged: false,
+          projects: [],
+          projects_error: errorNotice,
+        },
+      };
+      const bibRender = renderPage(
+        <BibliographyPage />,
+        degradedBibPage,
+        '/bibliography/book-1',
+        () => Response.json(degradedBibPage),
+      );
+      const bibPicker = screen.getByLabelText(/Project/i);
+      expect(bibPicker).toHaveValue('project_on');
+      expect(
+        screen.getByRole('option', {
+          name: /project_on \(unverified saved selection — project choices unavailable\)/i,
+        }),
+      ).toBeInTheDocument();
+      fireEvent.change(
+        screen.getByRole('textbox', { name: 'What source details did you verify?' }),
+        { target: { value: 'Copyright page.' } },
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Save citation details' }));
+      await waitFor(() => expect(bibRender.requests).toHaveLength(1));
+      expect(bibRender.requests[0].fields.project_id).toBe('project_on');
+
+      fireEvent.change(bibPicker, { target: { value: '' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Save citation details' }));
+      await waitFor(() => expect(bibRender.requests).toHaveLength(2));
+      expect(bibRender.requests[1].fields.project_id).toBe('');
+    } finally {
+      sessionStorage.clear();
+    }
+  });
 });

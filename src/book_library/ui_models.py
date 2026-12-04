@@ -141,6 +141,7 @@ class SelectionData(Record):
     selection: dict[str, JsonValue]
     action: Literal["cite", "record"]
     saved: bool
+    multiple_components: bool = False
     projects: list[dict[str, JsonValue]] = Field(default_factory=list)
     projects_error: str = ""
 
@@ -166,6 +167,7 @@ class UnitCitationData(Record):
     target_title: str
     back_url: str
     locator: dict[str, JsonValue]
+    multiple_components: bool = False
     projects: list[dict[str, JsonValue]] = Field(default_factory=list)
     projects_error: str = ""
     message: str = ""

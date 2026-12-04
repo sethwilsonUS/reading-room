@@ -44,12 +44,16 @@ export function projectOptionLabel(
 }
 
 /**
- * Manage validated active project context across reading, selection, and citation pages.
+ * Manage active project context across reading, selection, citation, and review pages.
  *
  * Strictly validates URL `?project_id=` and sessionStorage values against the server-supplied
- * active `projects` list so an archived or removed project ID is never silently retained.
+ * active `projects` list once loaded. When `degraded` is true because the projects store could
+ * not be loaded (`projects_error`), keeps any stored/URL project ID distinct in
+ * `unresolvedProjectId` (never claiming it is validated) while preserving it visibly in
+ * `activeProjectId` so forms do not silently submit unlinked saves until the user explicitly
+ * clears the selection.
  */
-export function useActiveProject(projects: DataRecord[], ready = true) {
+export function useActiveProject(projects: DataRecord[], ready = true, degraded = false) {
   const location = useLocation();
   const validIds = new Set(projects.map((p) => text(p.id)).filter(Boolean));
   const projectsKey = projects.map((p) => text(p.id)).join('\0');
@@ -61,7 +65,7 @@ export function useActiveProject(projects: DataRecord[], ready = true) {
   });
 
   // Track the most recently confirmed valid project ID in this view so a transient
-  // projects-store load error preserves an active user choice instead of silently dropping it.
+  // projects-store load error keeps validated selections distinct from unverified stored ones.
   const validatedIdRef = useRef<string>(
     ready && selectedId && validIds.has(selectedId) ? selectedId : '',
   );
@@ -75,19 +79,25 @@ export function useActiveProject(projects: DataRecord[], ready = true) {
   // server's active project list is ready, without masking subsequent explicit user choices or
   // letting an invalid URL param wipe a valid stored project.
   const lastSyncedUrlParamRef = useRef<string>('');
+  const lastPreReadyUrlParamRef = useRef<string>(urlParam);
 
   useEffect(() => {
     if (!ready) {
-      if (urlParam && urlParam !== lastSyncedUrlParamRef.current) {
+      if (urlParam && urlParam !== lastPreReadyUrlParamRef.current) {
+        lastPreReadyUrlParamRef.current = urlParam;
         setSelectedId(urlParam);
+      } else if (!urlParam) {
+        lastPreReadyUrlParamRef.current = '';
       }
       return;
     }
 
     if (!urlParam) {
       lastSyncedUrlParamRef.current = '';
+      lastPreReadyUrlParamRef.current = '';
     } else if (urlParam !== lastSyncedUrlParamRef.current) {
       lastSyncedUrlParamRef.current = urlParam;
+      lastPreReadyUrlParamRef.current = urlParam;
       if (validIds.has(urlParam)) {
         validatedIdRef.current = urlParam;
         setSelectedId(urlParam);
@@ -125,21 +135,27 @@ export function useActiveProject(projects: DataRecord[], ready = true) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [urlParam, ready, selectedId, projectsKey]);
 
-  // Expose validated active project ID when ready, or preserve an already-confirmed selection
-  // during a transient projects-store load error.
-  const activeProjectId = ready
+  // Keep validated project IDs distinct from unresolved stored/URL IDs on a degraded load.
+  const validatedProjectId = ready
     ? selectedId && validIds.has(selectedId)
       ? selectedId
       : ''
     : selectedId && selectedId === validatedIdRef.current
       ? selectedId
       : '';
+  const unresolvedProjectId =
+    !ready && degraded && selectedId && selectedId !== validatedIdRef.current ? selectedId : '';
+  const activeProjectId = validatedProjectId || unresolvedProjectId;
   const activeProject =
-    projects.find((p) => text(p.id) === activeProjectId && Boolean(activeProjectId)) ?? null;
+    projects.find((p) => text(p.id) === validatedProjectId && Boolean(validatedProjectId)) ?? null;
 
   function setActiveProjectId(nextId: string) {
     if (!nextId) {
       validatedIdRef.current = '';
+      if (urlParam) {
+        lastSyncedUrlParamRef.current = urlParam;
+        lastPreReadyUrlParamRef.current = urlParam;
+      }
       setSelectedId('');
       writeStoredProject('');
       return;
@@ -151,13 +167,15 @@ export function useActiveProject(projects: DataRecord[], ready = true) {
       writeStoredProject(cleaned);
       return;
     }
-    if (nextId === validatedIdRef.current) {
+    if (nextId === validatedIdRef.current || (degraded && nextId === selectedId)) {
       setSelectedId(nextId);
     }
   }
 
   return {
     activeProjectId,
+    validatedProjectId,
+    unresolvedProjectId,
     activeProject,
     setActiveProjectId,
   };
@@ -173,6 +191,7 @@ export function ProjectActivityBar({
   projectsError = '',
   showProjectsErrorAlert = true,
   activeProjectId,
+  unresolvedProjectId = '',
   onSelectProject,
   locatorFields,
   contextHint,
@@ -186,6 +205,7 @@ export function ProjectActivityBar({
   projectsError?: string;
   showProjectsErrorAlert?: boolean;
   activeProjectId: string;
+  unresolvedProjectId?: string;
   onSelectProject: (projectId: string) => void;
   locatorFields?: {
     segmentId?: string;
@@ -384,10 +404,13 @@ export function ProjectActivityBar({
           <option value="">No active project (do not record to a work record)</option>
           {activeProjectId && !activeProject && (
             <option value={activeProjectId}>
-              {preservedLabel || activeProjectId}
-              {hasProjectsError
-                ? ' (selection preserved — project choices unavailable)'
-                : ' (previously selected)'}
+              {activeProjectId === unresolvedProjectId
+                ? `${activeProjectId} (unverified saved selection — project choices unavailable)`
+                : `${preservedLabel || activeProjectId}${
+                    hasProjectsError
+                      ? ' (selection preserved — project choices unavailable)'
+                      : ' (previously selected)'
+                  }`}
             </option>
           )}
           {projects.map((project) => (
@@ -504,6 +527,7 @@ export function OptionalProjectPicker({
   projects,
   projectsError = '',
   activeProjectId,
+  unresolvedProjectId = '',
   onSelectProject,
   wrapperClassName,
 }: {
@@ -511,6 +535,7 @@ export function OptionalProjectPicker({
   projects: DataRecord[];
   projectsError?: string;
   activeProjectId: string;
+  unresolvedProjectId?: string;
   onSelectProject: (projectId: string) => void;
   wrapperClassName?: string;
 }) {
@@ -532,7 +557,14 @@ export function OptionalProjectPicker({
   if (!showSelect) return null;
 
   const errorId = `${id}-error`;
+  const unresolvedHelpId = `${id}-unresolved`;
   const selectedInList = Boolean(matched);
+  const isUnresolved =
+    Boolean(activeProjectId) && !selectedInList && activeProjectId === unresolvedProjectId;
+  const describedBy =
+    [hasProjectsError ? errorId : '', isUnresolved ? unresolvedHelpId : '']
+      .filter(Boolean)
+      .join(' ') || undefined;
   const content = (
     <>
       <label htmlFor={id}>
@@ -543,15 +575,18 @@ export function OptionalProjectPicker({
         name="project_id"
         value={activeProjectId}
         onChange={(event) => onSelectProject(event.target.value)}
-        aria-describedby={hasProjectsError ? errorId : undefined}
+        aria-describedby={describedBy}
       >
         <option value="">No project selected</option>
         {Boolean(activeProjectId) && !selectedInList && (
           <option value={activeProjectId}>
-            {preservedLabel || activeProjectId}
-            {hasProjectsError
-              ? ' (selection preserved — project choices unavailable)'
-              : ' (previously selected)'}
+            {isUnresolved
+              ? `${activeProjectId} (unverified saved selection — project choices unavailable)`
+              : `${preservedLabel || activeProjectId}${
+                  hasProjectsError
+                    ? ' (selection preserved — project choices unavailable)'
+                    : ' (previously selected)'
+                }`}
           </option>
         )}
         {projects.map((project) => (
@@ -563,6 +598,13 @@ export function OptionalProjectPicker({
       {hasProjectsError && (
         <p id={errorId} className="notice error" role="alert">
           {projectsError}
+        </p>
+      )}
+      {isUnresolved && (
+        <p id={unresolvedHelpId} className="hint">
+          Your saved project selection could not be verified while project choices are unavailable.
+          Keep it selected to preserve that project context, or choose “No project selected” to save
+          without linking a project.
         </p>
       )}
     </>

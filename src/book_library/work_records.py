@@ -17,7 +17,13 @@ nothing and create no files on disk.
 from __future__ import annotations
 
 import copy
+import errno
+import json
+import os
+from pathlib import Path
 import re
+import stat
+import tempfile
 from typing import Any
 
 from .projects import (
@@ -31,13 +37,14 @@ from .projects import (
     get_project,
     load_store,
 )
-from .storage import uid, writer
+from .storage import jsonl, stable, uid, writer
 from .work_record import (
     Actor,
     ExportContext,
     MAX_SUMMARY,
     WorkRecordIntegrityError,
     WorkRecordStore,
+    parse_strict_json,
     validate_attestation,
     validate_category,
     validate_details,
@@ -51,9 +58,21 @@ from .work_record import (
 )
 
 WORK_RECORDS_DIRNAME = 'work-records'
+PENDING_ACTIVITIES_FILENAME = '.pending-activities.json'
+MAX_PENDING_ACTIVITIES_BYTES = 16 * 1024 * 1024
 MAX_NOTE = 4_000
 MAX_QUOTATION_EXCERPT = 500
-_BLOCK_ORDINAL_RE = re.compile(r'\bblock\s+\d+\b', re.IGNORECASE)
+_PENDING_ACTIVITY_KINDS = frozenset({'review_apply', 'annotation', 'usage', 'selection'})
+_SUPPORTED_LOCATOR_TYPES = frozenset({'page', 'chapter', 'section', 'paragraph', 'verse'})
+_LOCATOR_DISPLAY_PREFIXES = {'page': '', 'chapter': 'chap. ', 'section': 'sec. ', 'paragraph': 'para. ', 'verse': ''}
+_EXTRACTION_PAGE_RE = re.compile(r'\b(block|paragraph|position|location|offset|rendered)\b', re.IGNORECASE)
+_FSYNC_DIR_IGNORED_ERRNOS = frozenset({
+    errno.EINVAL,
+    errno.EBADF,
+    errno.EROFS,
+    getattr(errno, 'EOPNOTSUPP', errno.EINVAL),
+    getattr(errno, 'ENOTSUP', errno.EINVAL),
+})
 
 
 def _has_project_id(project_id: Any) -> bool:
@@ -168,22 +187,44 @@ def _clip_multiline(value: Any, maximum: int = MAX_QUOTATION_EXCERPT) -> str:
     return cleaned[: max(1, maximum - 1)].rstrip() + '…'
 
 
+def _preserve_valid_id(value: Any) -> tuple[str | None, bool]:
+    """Return ``(exact_id, had_invalid)`` without ever rewriting a source identifier."""
+    if value is None or value == '':
+        return None, False
+    if isinstance(value, str):
+        try:
+            return validate_identifier(value, 'source'), False
+        except ValueError:
+            return None, True
+    return None, True
+
+
 def _extract_locator_info(
     citation: dict[str, Any] | None,
 ) -> tuple[str, str | None, str | None, str | None]:
-    """Return ``(display, type, origin, printed_page)`` from a source-backed citation locator.
+    """Return ``(display, type, origin, printed_page)`` from a supported citation locator.
 
-    Never fabricates a printed page or treats extraction block ordinals as citation locators.
+    Never fabricates a printed page or treats extraction ordinals or untyped layout
+    positions as citation locators.
     """
     loc = (citation or {}).get('locator')
     if not isinstance(loc, dict):
         return '', None, None, None
-    loc_type = _clip_line(loc.get('type'), 100) if isinstance(loc.get('type'), str) and loc.get('type').strip() else None
+    raw_type = loc.get('type')
+    if not isinstance(raw_type, str) or raw_type not in _SUPPORTED_LOCATOR_TYPES:
+        return '', None, None, None
+    loc_type = raw_type
     loc_origin = _clip_line(loc.get('origin'), 100) if isinstance(loc.get('origin'), str) and loc.get('origin').strip() else None
     loc_value = _clip_line(loc.get('value'), 200) if isinstance(loc.get('value'), str) and loc.get('value').strip() else None
+    if not loc_value:
+        return '', None, None, None
+    if loc_type == 'page' and _EXTRACTION_PAGE_RE.search(loc_value):
+        return '', None, None, None
     loc_display = _clip_line(loc.get('display') or '', 400)
+    if not loc_display:
+        loc_display = _clip_line(_LOCATOR_DISPLAY_PREFIXES[loc_type] + loc_value, 400)
     printed_page: str | None = None
-    if loc_type == 'page' and loc_value and (loc_origin == 'source_page_markers' or loc.get('verified') is True):
+    if loc_type == 'page' and (loc_origin == 'source_page_markers' or loc.get('verified') is True):
         printed_page = loc_value
     return loc_display, loc_type, loc_origin, printed_page
 
@@ -194,6 +235,627 @@ def _locator_suffix(locator_display: str, printed_page: str | None) -> str:
     if locator_display:
         return f' ({locator_display})'
     return ''
+
+
+_ORDINARY_TYPE_ERRNOS = frozenset({
+    errno.ELOOP,
+    errno.EISDIR,
+    errno.ENOTDIR,
+    getattr(errno, 'ENXIO', errno.EINVAL),
+})
+_PERMISSION_ERRNOS = frozenset({errno.EACCES, errno.EPERM})
+
+
+def _map_pending_io_error(exc: OSError, label: str, *, is_dir: bool) -> ValueError | None:
+    if exc.errno in _ORDINARY_TYPE_ERRNOS:
+        kind = 'directory' if is_dir else 'file'
+        return ValueError(f'{label} must be an ordinary {kind}.')
+    if exc.errno in _PERMISSION_ERRNOS:
+        return ValueError(f'{label} is not accessible due to filesystem permissions.')
+    return None
+
+
+def _raise_sanitized_io_error(exc: OSError, label: str, *, is_dir: bool) -> None:
+    mapped = _map_pending_io_error(exc, label, is_dir=is_dir)
+    if mapped is not None:
+        raise mapped from None
+    detail = os.strerror(exc.errno) if exc.errno else 'filesystem I/O error'
+    raise OSError(exc.errno, f'{label}: {detail}') from None
+
+
+def _assert_ordinary_dir_lstat(path: Path, label: str, *, allow_missing: bool = False) -> bool:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        if allow_missing:
+            return False
+        raise ValueError(f'{label} does not exist.') from None
+    except OSError as exc:
+        _raise_sanitized_io_error(exc, label, is_dir=True)
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f'{label} must be an ordinary directory.')
+    return True
+
+
+def _fsync_dir_safe(path: Path, label: str = 'Work-record store directory') -> None:
+    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        dir_fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in _FSYNC_DIR_IGNORED_ERRNOS:
+            return
+        _raise_sanitized_io_error(exc, label, is_dir=True)
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        if exc.errno not in _FSYNC_DIR_IGNORED_ERRNOS:
+            _raise_sanitized_io_error(exc, label, is_dir=True)
+    finally:
+        os.close(dir_fd)
+
+
+def _validate_pending_activity_item(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError('Pending work-record activity item must be a JSON object.')
+    expected_keys = {'pending_id', 'kind', 'project_id', 'entry_id', 'primary_key', 'payload'}
+    if set(raw) != expected_keys:
+        raise ValueError('Pending work-record activity item has invalid keys.')
+    pending_id = validate_identifier(raw['pending_id'], 'pending activity')
+    kind = raw['kind']
+    if not isinstance(kind, str) or kind not in _PENDING_ACTIVITY_KINDS:
+        raise ValueError('Pending work-record activity has an unsupported kind.')
+    project_id = validate_identifier(raw['project_id'], 'project')
+    entry_id = validate_identifier(raw['entry_id'], 'work-record entry')
+    pk = raw['primary_key']
+    if not isinstance(pk, dict):
+        raise ValueError('Pending work-record activity primary_key must be a JSON object.')
+    required_pk_keys = {
+        'review_apply': {'target_id', 'request_id'},
+        'usage': {'usage_id'},
+        'annotation': {'annotation_id', 'fingerprint'},
+        'selection': {'selection_id'},
+    }[kind]
+    if set(pk) != required_pk_keys or any(not isinstance(v, str) or not v.strip() for v in pk.values()):
+        raise ValueError(f'Pending work-record activity primary_key is invalid for {kind}.')
+    payload = raw['payload']
+    if not isinstance(payload, dict):
+        raise ValueError('Pending work-record activity payload must be a JSON object.')
+    expected_payload_keys = {
+        'actor',
+        'entry_type',
+        'category',
+        'summary',
+        'details',
+        'producer',
+        'attestation',
+        'timestamp',
+    }
+    if set(payload) != expected_payload_keys:
+        raise ValueError('Pending work-record activity payload has invalid keys.')
+    resolved_actor = Actor.from_dict(payload['actor'])
+    cleaned_entry_type = validate_entry_type(payload['entry_type'])
+    cleaned_attestation = validate_attestation(payload['attestation'])
+    cleaned_category = _resolve_validated_category(
+        actor=resolved_actor,
+        entry_type=cleaned_entry_type,
+        category=payload['category'],
+        attestation=cleaned_attestation,
+    )
+    cleaned_summary = validate_line(payload['summary'], 'Entry summary', maximum=MAX_SUMMARY, required=True)
+    cleaned_details = validate_details(payload['details'])
+    cleaned_producer = validate_producer(payload['producer'])
+    raw_ts = payload['timestamp']
+    cleaned_timestamp = validate_timestamp(raw_ts, 'Entry timestamp') if raw_ts is not None else None
+    return {
+        'pending_id': pending_id,
+        'kind': kind,
+        'project_id': project_id,
+        'entry_id': entry_id,
+        'primary_key': dict(pk),
+        'payload': {
+            'actor': resolved_actor.to_dict(),
+            'entry_type': cleaned_entry_type,
+            'category': cleaned_category,
+            'summary': cleaned_summary,
+            'details': cleaned_details,
+            'producer': cleaned_producer,
+            'attestation': cleaned_attestation,
+            'timestamp': cleaned_timestamp,
+        },
+    }
+
+
+def _read_pending_activities_locked(lib) -> list[dict[str, Any]]:
+    """Read durable pending dual-log activities without following symlinks (caller holds writer)."""
+    label = 'Pending work-record activity file'
+    _assert_ordinary_dir_lstat(lib.state, 'Library state directory')
+    wr_dir = lib.state / WORK_RECORDS_DIRNAME
+    if not _assert_ordinary_dir_lstat(wr_dir, 'Work-record store directory', allow_missing=True):
+        return []
+    path = wr_dir / PENDING_ACTIVITIES_FILENAME
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        _raise_sanitized_io_error(exc, label, is_dir=False)
+    stream = None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f'{label} must be an ordinary file.')
+        if st.st_size > MAX_PENDING_ACTIVITIES_BYTES:
+            raise ValueError(f'{label} exceeds the maximum allowed size.')
+        stream = os.fdopen(fd, 'rb')
+    except OSError as exc:
+        if stream is None:
+            os.close(fd)
+        _raise_sanitized_io_error(exc, label, is_dir=False)
+    except BaseException:
+        if stream is None:
+            os.close(fd)
+        raise
+    try:
+        with stream:
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = stream.read(65_536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_PENDING_ACTIVITIES_BYTES:
+                    raise ValueError(f'{label} exceeds the maximum allowed size.')
+                chunks.append(chunk)
+            raw_bytes = b''.join(chunks)
+    except OSError as exc:
+        _raise_sanitized_io_error(exc, label, is_dir=False)
+    try:
+        raw_text = raw_bytes.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ValueError(f'{label} is not valid UTF-8.') from exc
+    try:
+        parsed = parse_strict_json(raw_text)
+    except ValueError as exc:
+        raise ValueError(f'{label} is corrupt: {exc}') from exc
+    if not isinstance(parsed, dict) or set(parsed) != {'schema_version', 'items'}:
+        raise ValueError(f'{label} has invalid structure.')
+    if type(parsed['schema_version']) is not int or parsed['schema_version'] != 1:
+        raise ValueError(f'{label} has an unsupported schema version.')
+    if not isinstance(parsed['items'], list):
+        raise ValueError('Pending work-record activity items must be a list.')
+    return [_validate_pending_activity_item(item) for item in parsed['items']]
+
+
+def _write_pending_activities_locked(lib, items: list[dict[str, Any]]) -> None:
+    """Atomically write or remove durable pending dual-log activities (caller holds writer)."""
+    label = 'Pending work-record activity file'
+    _assert_ordinary_dir_lstat(lib.state, 'Library state directory')
+    wr_dir = lib.state / WORK_RECORDS_DIRNAME
+    path = wr_dir / PENDING_ACTIVITIES_FILENAME
+    if not items:
+        if not _assert_ordinary_dir_lstat(wr_dir, 'Work-record store directory', allow_missing=True):
+            return
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            _raise_sanitized_io_error(exc, label, is_dir=False)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f'{label} must be an ordinary file.')
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            _raise_sanitized_io_error(exc, label, is_dir=False)
+        _fsync_dir_safe(wr_dir, 'Work-record store directory')
+        return
+
+    existed = _assert_ordinary_dir_lstat(wr_dir, 'Work-record store directory', allow_missing=True)
+    if not existed:
+        try:
+            wr_dir.mkdir(exist_ok=True)
+        except OSError as exc:
+            _raise_sanitized_io_error(exc, 'Work-record store directory', is_dir=True)
+        _assert_ordinary_dir_lstat(wr_dir, 'Work-record store directory')
+        _fsync_dir_safe(lib.state, 'Library state directory')
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    except OSError as exc:
+        _raise_sanitized_io_error(exc, label, is_dir=False)
+    if st is not None and not stat.S_ISREG(st.st_mode):
+        raise ValueError(f'{label} must be an ordinary file.')
+
+    validated_items = [_validate_pending_activity_item(item) for item in items]
+    payload = {'schema_version': 1, 'items': validated_items}
+    try:
+        fd, temp_name = tempfile.mkstemp(prefix='.pending-activities.', dir=wr_dir)
+    except OSError as exc:
+        _raise_sanitized_io_error(exc, label, is_dir=False)
+    stream = None
+    try:
+        try:
+            stream = os.fdopen(fd, 'w', encoding='utf-8')
+        except BaseException:
+            if stream is None:
+                os.close(fd)
+            raise
+        with stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
+            stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, path)
+        _fsync_dir_safe(wr_dir, 'Work-record store directory')
+    except OSError as exc:
+        _raise_sanitized_io_error(exc, label, is_dir=False)
+    finally:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+
+
+def stage_pending_activity_locked(
+    lib,
+    *,
+    kind: str,
+    project_id: str,
+    entry_id: str,
+    primary_key: dict[str, str],
+    prepared: dict[str, Any],
+) -> str:
+    """Persist a bound recovery record BEFORE appending to a primary library log (caller holds writer)."""
+    actor_value = prepared['actor']
+    actor_dict = actor_value.to_dict() if isinstance(actor_value, Actor) else Actor.from_dict(actor_value).to_dict()
+    pending_id = uid('wpa')
+    item = _validate_pending_activity_item({
+        'pending_id': pending_id,
+        'kind': kind,
+        'project_id': project_id,
+        'entry_id': entry_id,
+        'primary_key': dict(primary_key),
+        'payload': {
+            'actor': actor_dict,
+            'entry_type': prepared['entry_type'],
+            'category': prepared['category'],
+            'summary': prepared['summary'],
+            'details': prepared['details'],
+            'producer': prepared['producer'],
+            'attestation': prepared.get('attestation', 'system_recorded'),
+            'timestamp': prepared.get('timestamp'),
+        },
+    })
+    items = _read_pending_activities_locked(lib)
+    items.append(item)
+    _write_pending_activities_locked(lib, items)
+    return pending_id
+
+
+def clear_pending_activity_locked(lib, pending_id: str) -> None:
+    """Remove a completed or superseded pending activity record (caller holds writer)."""
+    items = _read_pending_activities_locked(lib)
+    remaining = [item for item in items if item['pending_id'] != pending_id]
+    if len(remaining) != len(items):
+        _write_pending_activities_locked(lib, remaining)
+
+
+def _is_primary_committed(lib, item: dict[str, Any]) -> bool:
+    kind = item['kind']
+    pk = item['primary_key']
+    if kind == 'review_apply':
+        return any(
+            event.get('review_request_id') == pk['request_id'] and event.get('target_id') == pk['target_id']
+            for event in lib._curation()
+        )
+    if kind == 'annotation':
+        return any(event.get('id') == pk['annotation_id'] for event in lib._curation())
+    if kind == 'usage':
+        return any(event.get('id') == pk['usage_id'] for event in jsonl(lib.state / 'usage.jsonl'))
+    if kind == 'selection':
+        return any(event.get('id') == pk['selection_id'] for event in jsonl(lib.state / 'selections.jsonl'))
+    return False
+
+
+def _complete_pending_activity_locked(
+    lib,
+    item: dict[str, Any],
+    wr_store: WorkRecordStore,
+) -> dict[str, Any]:
+    """Append an already-committed pending activity idempotently under ``writer(lib.state)``."""
+    project_id = item['project_id']
+    projects_store = load_store(lib)
+    project = projects_store.get('projects', {}).get(project_id)
+    if project is not None and project.get('work_record_pending_event'):
+        _flush_pending_governance_locked(lib, projects_store, project, wr_store)
+    wr_store.recover(project_id)
+    existing = next((entry for entry in wr_store.entries(project_id) if entry.entry_id == item['entry_id']), None)
+    if existing is not None:
+        return existing.to_dict()
+    payload = item['payload']
+    entry = wr_store.append(
+        project_id,
+        actor=Actor.from_dict(payload['actor']),
+        entry_type=payload['entry_type'],
+        category=payload['category'],
+        summary=payload['summary'],
+        details=payload['details'],
+        producer=payload['producer'],
+        attestation=payload['attestation'],
+        timestamp=payload['timestamp'],
+        entry_id=item['entry_id'],
+    )
+    return entry.to_dict()
+
+
+def _flush_pending_activities_locked(
+    lib,
+    wr_store: WorkRecordStore,
+    *,
+    project_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Complete committed pending dual-log activities and discard uncommitted ones (caller holds writer)."""
+    items = _read_pending_activities_locked(lib)
+    if not items:
+        return []
+    completed: list[dict[str, Any]] = []
+    remaining = list(items)
+    for item in items:
+        if project_id is not None and item['project_id'] != project_id:
+            continue
+        if _is_primary_committed(lib, item):
+            completed.append(_complete_pending_activity_locked(lib, item, wr_store))
+        remaining = [entry for entry in remaining if entry['pending_id'] != item['pending_id']]
+        _write_pending_activities_locked(lib, remaining)
+    return completed
+
+
+def annotation_recovery_fingerprint(
+    project_id: str,
+    target_id: str,
+    rec: dict[str, Any],
+    *,
+    actor: Actor | dict[str, Any] | None = None,
+    producer: str = 'reading_room',
+) -> str:
+    """Compute a deterministic fingerprint to match an interrupted annotation retry."""
+    if actor is not None:
+        resolved_actor = Actor.from_dict(actor)
+    elif rec.get('origin') == 'codex':
+        resolved_actor = Actor.agent('Codex')
+    else:
+        resolved_actor = Actor.user()
+    cleaned_producer = validate_producer(producer)
+    body = {
+        'field': rec.get('field'),
+        'value': rec.get('value'),
+        'status': rec.get('status'),
+        'evidence': rec.get('evidence'),
+        'origin': rec.get('origin'),
+        'actor': resolved_actor.to_dict(),
+        'producer': cleaned_producer,
+    }
+    return stable(
+        'annfp',
+        project_id,
+        str(target_id),
+        json.dumps(body, sort_keys=True, ensure_ascii=False),
+    )
+
+
+def recover_pending_annotation_activity_locked(
+    lib,
+    project_id: str | None,
+    target_id: str,
+    rec: dict[str, Any],
+    *,
+    actor: Actor | dict[str, Any] | None = None,
+    producer: str = 'reading_room',
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Recover an interrupted project-linked annotation retry without duplicating curation.jsonl."""
+    if not _has_project_id(project_id):
+        return None
+    try:
+        cleaned_project_id = _clean_id(project_id, 'project')
+    except ValueError:
+        return None
+    fingerprint = annotation_recovery_fingerprint(
+        cleaned_project_id, target_id, rec, actor=actor, producer=producer
+    )
+    items = _read_pending_activities_locked(lib)
+    match = next(
+        (
+            item
+            for item in items
+            if item['kind'] == 'annotation'
+            and item['project_id'] == cleaned_project_id
+            and item['primary_key']['fingerprint'] == fingerprint
+        ),
+        None,
+    )
+    if match is None:
+        return None
+    existing_rec = next(
+        (event for event in lib._curation() if event.get('id') == match['primary_key']['annotation_id']),
+        None,
+    )
+    if existing_rec is None:
+        clear_pending_activity_locked(lib, match['pending_id'])
+        return None
+    wr_store = work_record_store(lib)
+    work_entry = _complete_pending_activity_locked(lib, match, wr_store)
+    clear_pending_activity_locked(lib, match['pending_id'])
+    return existing_rec, work_entry
+
+
+def recover_pending_usage_activity_locked(
+    lib,
+    usage_id: str,
+) -> dict[str, Any] | None:
+    """Complete a missing project work-record entry on duplicate usage_id retry (caller holds writer)."""
+    items = _read_pending_activities_locked(lib)
+    match = next(
+        (
+            item
+            for item in items
+            if item['kind'] == 'usage' and item['primary_key']['usage_id'] == usage_id
+        ),
+        None,
+    )
+    if match is None:
+        return None
+    wr_store = work_record_store(lib)
+    work_entry = _complete_pending_activity_locked(lib, match, wr_store)
+    clear_pending_activity_locked(lib, match['pending_id'])
+    return work_entry
+
+
+def recover_pending_selection_activity_locked(
+    lib,
+    project_id: str | None,
+    selection_id: str,
+) -> dict[str, Any] | None:
+    """Complete a missing project work-record entry on retried selection creation (caller holds writer)."""
+    if not _has_project_id(project_id):
+        return None
+    try:
+        cleaned_project_id = _clean_id(project_id, 'project')
+    except ValueError:
+        return None
+    items = _read_pending_activities_locked(lib)
+    match = next(
+        (
+            item
+            for item in items
+            if item['kind'] == 'selection'
+            and item['project_id'] == cleaned_project_id
+            and item['primary_key']['selection_id'] == selection_id
+        ),
+        None,
+    )
+    if match is None:
+        return None
+    wr_store = work_record_store(lib)
+    work_entry = _complete_pending_activity_locked(lib, match, wr_store)
+    clear_pending_activity_locked(lib, match['pending_id'])
+    return work_entry
+
+
+def recover_pending_review_apply_activity_locked(
+    lib,
+    target_id: str,
+    request_id: str,
+    *,
+    project_id: str | None = None,
+    prior: list[dict[str, Any]] | None = None,
+    actor: Actor | dict[str, Any] | None = None,
+    producer: str = 'reading_room',
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Recover a missing or in-flight work-record entry for an interrupted review apply (caller holds writer).
+
+    Returns ``(work_record_entry, pending_id_to_clear_after_draft_save)``.
+    Raises if recovery or chain verification fails so the caller never reports false success.
+    """
+    wr_store = work_record_store(lib)
+    items = _read_pending_activities_locked(lib)
+    match = next(
+        (
+            item
+            for item in items
+            if item['kind'] == 'review_apply'
+            and item['primary_key']['target_id'] == target_id
+            and item['primary_key']['request_id'] == request_id
+        ),
+        None,
+    )
+    if match is not None:
+        work_entry = _complete_pending_activity_locked(lib, match, wr_store)
+        return work_entry, match['pending_id']
+
+    if not _has_project_id(project_id):
+        return None, None
+
+    assert project_id is not None
+    cleaned_project_id = _clean_id(project_id, 'project')
+    deterministic_entry_id = stable('wre_rev', cleaned_project_id, str(target_id), str(request_id))
+    store = load_store(lib)
+    raw_project = store.get('projects', {}).get(cleaned_project_id)
+    if raw_project is not None:
+        if raw_project.get('work_record_pending_event'):
+            _flush_pending_governance_locked(lib, store, raw_project, wr_store)
+        _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_project_id)
+        wr_store.recover(cleaned_project_id)
+        existing = next(
+            (entry for entry in wr_store.entries(cleaned_project_id) if entry.entry_id == deterministic_entry_id),
+            None,
+        )
+        if existing is not None:
+            return existing.to_dict(), None
+
+    project = _preflight_project_activity_locked(
+        lib, cleaned_project_id, wr_store, require_enabled=False, flush_pending=False
+    )
+    if project is None:
+        return None, None
+    if not prior:
+        return None, None
+    prepared = prepare_review_apply_activity(
+        lib, project['id'], target_id, prior, actor=actor, producer=producer
+    )
+    if prepared is None:
+        return None, None
+    work_entry = record_project_activity(
+        lib,
+        project['id'],
+        **prepared,
+        entry_id=deterministic_entry_id,
+        _writer_held=True,
+        _idempotent=True,
+        _flush_pending=False,
+    )
+    return work_entry, None
+
+
+def clear_pending_review_apply_activity_locked(lib, target_id: str, request_id: str) -> None:
+    """Clear any leftover pending review-apply recovery marker once the draft receipt is saved."""
+    items = _read_pending_activities_locked(lib)
+    remaining = [
+        item
+        for item in items
+        if not (
+            item['kind'] == 'review_apply'
+            and item['primary_key']['target_id'] == target_id
+            and item['primary_key']['request_id'] == request_id
+        )
+    ]
+    if len(remaining) != len(items):
+        _write_pending_activities_locked(lib, remaining)
+
+
+def recover_project_work_record(lib, project_id: str) -> dict[str, Any]:
+    """Recover interrupted governance events, dual-log activities, and pending appends for a project."""
+    cleaned_id = _clean_id(project_id, 'project')
+    wr_store = work_record_store(lib)
+    with writer(lib.state):
+        store = load_store(lib)
+        project = _require_project(store, cleaned_id)
+        if project.get('work_record_pending_event'):
+            _flush_pending_governance_locked(lib, store, project, wr_store)
+        recovered_entries = _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
+        verification = wr_store.recover(cleaned_id)
+        decorated = _decorate_project(store, project)
+        return {
+            **verification.to_dict(),
+            'project_id': decorated['id'],
+            'project_title': decorated['title'],
+            'enabled': bool(decorated.get('work_record_enabled')),
+            'recovered_entries': recovered_entries,
+        }
 
 
 def initialize_project_work_record(
@@ -289,9 +951,10 @@ def _toggle_and_update_project_locked(
         store = load_store(lib)
         project = _require_project(store, cleaned_id)
 
-        # 1. Recover any previously interrupted governance transition before evaluating the new update.
+        # 1. Recover any previously interrupted governance transition or committed activity before evaluating the new update.
         if project.get('work_record_pending_event'):
             _flush_pending_governance_locked(lib, store, project, wr_store)
+        _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
 
         before_decorated = _decorate_project(store, project)
         effective_before = bool(before_decorated['work_record_enabled'])
@@ -460,7 +1123,7 @@ def _prepare_writable_work_record_locked(
     project_id: str,
     wr_store: WorkRecordStore,
 ) -> dict[str, Any]:
-    """Verify project is active & enabled, flushing any pending governance event first (caller holds writer)."""
+    """Verify project is active & enabled, flushing pending governance/activities first (caller holds writer)."""
     cleaned_id = _clean_id(project_id, 'project')
     store = load_store(lib)
     project = _require_project(store, cleaned_id)
@@ -468,6 +1131,7 @@ def _prepare_writable_work_record_locked(
         raise ValueError('Cannot add work-record entries to an archived project. Restore the project first.')
     if project.get('work_record_pending_event'):
         _flush_pending_governance_locked(lib, store, project, wr_store)
+    _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
     decorated = _decorate_project(store, project)
     if not decorated.get('work_record_enabled'):
         raise ValueError('Enable the Project work record for this project before recording entries.')
@@ -480,8 +1144,9 @@ def _preflight_project_activity_locked(
     wr_store: WorkRecordStore,
     *,
     require_enabled: bool = False,
+    flush_pending: bool = True,
 ) -> dict[str, Any] | None:
-    """Validate project state, flush pending governance, and verify chain integrity (caller holds writer)."""
+    """Validate project state, flush pending governance/activities, and verify chain integrity (caller holds writer)."""
     cleaned_id = _clean_id(project_id, 'project')
     store = load_store(lib)
     project = _require_project(store, cleaned_id)
@@ -489,6 +1154,8 @@ def _preflight_project_activity_locked(
         raise ValueError('Cannot add work-record entries to an archived project. Restore the project first.')
     if project.get('work_record_pending_event'):
         _flush_pending_governance_locked(lib, store, project, wr_store)
+    if flush_pending:
+        _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
     decorated = _decorate_project(store, project)
     if not decorated.get('work_record_enabled'):
         if require_enabled:
@@ -515,11 +1182,14 @@ def preflight_project_activity(
 ) -> dict[str, Any] | None:
     """Validate actor, producer, project state, and chain integrity BEFORE mutating library state.
 
-    Acquires ``writer(lib.state)`` before inspecting/flushing pending governance and
-    verifying ``WorkRecordStore`` (unless ``_writer_held=True`` because the caller
-    already holds ``writer(lib.state)``). Returns ``None`` when no project was supplied
-    or the target project's work record is disabled (leaving disk untouched with zero
-    side effects).
+    Acquires ``writer(lib.state)`` before inspecting/flushing pending governance or
+    committed dual-log activities and verifying ``WorkRecordStore`` (unless
+    ``_writer_held=True`` because the caller already holds ``writer(lib.state)``).
+    Returns ``None`` when no project was supplied or the target project's work record
+    is disabled. Returning ``None`` means no new activity will be recorded; if an
+    interrupted governance transition (such as a pause) or an already-committed
+    pending activity had to be recovered first, preflight may finish writing that
+    recovery entry and updating ``projects.json`` before returning ``None``.
     """
     if actor is not None:
         Actor.from_dict(actor)
@@ -575,13 +1245,21 @@ def record_project_activity(
     attestation: str = 'system_recorded',
     timestamp: str | None = None,
     require_enabled: bool = False,
+    entry_id: str | None = None,
     _writer_held: bool = False,
+    _idempotent: bool = False,
+    _flush_pending: bool = True,
 ) -> dict[str, Any] | None:
     """Single shared recording function across UI, CLI, service hooks, and MCP/agent callers.
 
     Core invariant: when ``project_id`` is omitted or the target project does
-    not have ``work_record_enabled == True``, records NOTHING (no-op, no
-    work-record directory or file created) unless ``require_enabled=True``.
+    not have ``work_record_enabled == True``, no new activity entry is recorded
+    (and never-enabled projects create no work-record directory or file) unless
+    ``require_enabled=True``. Returning ``None`` means no new activity was
+    recorded, not necessarily that disk was untouched: when recovering an
+    interrupted governance transition (such as a pause) or an already-committed
+    pending activity, preflight may finish appending that recovery entry and
+    saving ``projects.json`` before returning ``None``.
     Acquires ``writer(lib.state)`` before ``WorkRecordStore`` (unless ``_writer_held=True``).
     """
     resolved_actor = Actor.from_dict(actor)
@@ -597,6 +1275,7 @@ def record_project_activity(
         attestation=cleaned_attestation,
     )
     cleaned_timestamp = validate_timestamp(timestamp, 'Entry timestamp') if timestamp is not None else None
+    cleaned_entry_id = validate_identifier(entry_id, 'work-record entry') if entry_id is not None else None
 
     if not _has_project_id(project_id):
         if require_enabled:
@@ -607,10 +1286,22 @@ def record_project_activity(
 
     def _execute_locked() -> dict[str, Any] | None:
         project = _preflight_project_activity_locked(
-            lib, project_id, wr_store, require_enabled=require_enabled
+            lib,
+            project_id,
+            wr_store,
+            require_enabled=require_enabled,
+            flush_pending=_flush_pending,
         )
         if project is None:
             return None
+        if _idempotent and cleaned_entry_id is not None:
+            wr_store.recover(project['id'])
+            existing = next(
+                (entry for entry in wr_store.entries(project['id']) if entry.entry_id == cleaned_entry_id),
+                None,
+            )
+            if existing is not None:
+                return existing.to_dict()
         entry = wr_store.append(
             project['id'],
             actor=resolved_actor,
@@ -621,6 +1312,7 @@ def record_project_activity(
             producer=cleaned_producer,
             attestation=cleaned_attestation,
             timestamp=cleaned_timestamp,
+            entry_id=cleaned_entry_id,
         )
         return entry.to_dict()
 
@@ -928,6 +1620,14 @@ def record_quotation_verification(
         target_id = validate_identifier(unit_id, 'reading unit')
         reading = lib.read_unit(target_id, max_chars=500)
         citation = lib.cite_unit(target_id, locator=locator)
+        from .unit_citations import unit_has_multiple_components
+
+        if unit_has_multiple_components(lib, target_id):
+            raise ValueError(
+                'This reading unit contains separately credited source components. '
+                'Verify a specific passage component (--passage with --segment) or '
+                'a single-component selection instead of the whole unit.'
+            )
         unit = reading['unit']
         work = reading['work']
         work_id = _clip_line(work['id'], 200)
@@ -1088,24 +1788,30 @@ def prepare_selection_activity(
     if not _has_project_id(project_id):
         return None
     resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
-    selection_id = _clip_line(selection_record.get('id'), 200)
-    unit_id = _clip_line(selection_record.get('unit_id'), 200)
-    work_id = _clip_line(selection_record.get('work_id'), 200)
+    selection_id, bad_sel = _preserve_valid_id(selection_record.get('id'))
+    unit_id, bad_unit = _preserve_valid_id(selection_record.get('unit_id'))
+    work_id, bad_work = _preserve_valid_id(selection_record.get('work_id'))
+    unresolved_target = bad_sel or bad_unit or bad_work
     work_title = _clip_line(selection_record.get('work_title') or work_id or 'source', 300)
     unit_title = _clip_line(selection_record.get('title') or unit_id or 'section', 300)
     quotation = _clip_multiline(selection_record.get('quotation', ''), MAX_QUOTATION_EXCERPT)
     locator_display, loc_type, loc_origin, printed_page = _extract_locator_info(citation)
     details: dict[str, Any] = {
         'scope': 'selection',
-        'selection_id': selection_id,
-        'unit_id': unit_id,
         'unit_title': unit_title,
-        'work_id': work_id,
         'work_title': work_title,
         'char_count': len(str(selection_record.get('quotation', ''))),
         'quotation': quotation,
-        'verified_by_library': True,
+        'verified_by_library': not unresolved_target,
     }
+    if selection_id:
+        details['selection_id'] = selection_id
+    if unit_id:
+        details['unit_id'] = unit_id
+    if work_id:
+        details['work_id'] = work_id
+    if unresolved_target:
+        details['unresolved_target'] = True
     if locator_display:
         details['locator'] = locator_display
         if loc_type:
@@ -1151,16 +1857,86 @@ def record_selection_activity(
     return record_project_activity(lib, project_id, **prepared)
 
 
+def _usage_target_verified(
+    lib,
+    *,
+    has_invalid_id: bool,
+    citation: dict[str, Any] | None,
+    work_id: str | None,
+    unit_id: str | None,
+    passage_id: str | None,
+    selection_id: str | None,
+    target_id: str | None,
+) -> tuple[bool, bool]:
+    """Return ``(verified_by_library, unresolved_target)`` for a usage record."""
+    if has_invalid_id:
+        return False, True
+    if citation is not None:
+        return True, False
+
+    def _catalog_works() -> dict[str, Any]:
+        try:
+            works = lib._catalog().get('works', {})
+            return works if isinstance(works, dict) else {}
+        except (ValueError, OSError):
+            return {}
+
+    def _has_selection(candidate_id: str) -> bool:
+        try:
+            return any(r.get('id') == candidate_id for r in jsonl(lib.state / 'selections.jsonl'))
+        except (ValueError, OSError):
+            return False
+
+    def _db_has_rows(queries: list[tuple[str, str]]) -> list[bool]:
+        active_fn = getattr(lib, '_active', None)
+        if callable(active_fn) and active_fn() is None:
+            return [False] * len(queries)
+        try:
+            with lib._db() as db:
+                return [bool(db.execute(sql, (param,)).fetchone()) for sql, param in queries]
+        except (ValueError, OSError):
+            return [False] * len(queries)
+
+    checks: list[bool] = []
+    if work_id is not None:
+        checks.append(work_id in _catalog_works())
+    if selection_id is not None:
+        checks.append(_has_selection(selection_id))
+    db_queries: list[tuple[str, str]] = []
+    if unit_id is not None:
+        db_queries.append(('SELECT 1 FROM reading_units WHERE id=?', unit_id))
+    if passage_id is not None:
+        db_queries.append(('SELECT 1 FROM passages WHERE id=?', passage_id))
+    if db_queries:
+        checks.extend(_db_has_rows(db_queries))
+    if not checks and target_id is not None:
+        found = target_id in _catalog_works() or _has_selection(target_id)
+        if not found:
+            found = any(
+                _db_has_rows([
+                    ('SELECT 1 FROM reading_units WHERE id=?', target_id),
+                    ('SELECT 1 FROM passages WHERE id=?', target_id),
+                    ('SELECT 1 FROM sections WHERE id=?', target_id),
+                ])
+            )
+        checks.append(found)
+    if not checks:
+        return False, False
+    if all(checks):
+        return True, False
+    return False, True
+
+
 def prepare_usage_activity(
     lib,
     project_id: str | None,
     usage_record: dict[str, Any],
     *,
+    citation: dict[str, Any] | None = None,
     actor: Actor | dict[str, Any] | None = None,
     producer: str = 'reading_room',
 ) -> dict[str, Any] | None:
     """Build and validate a project-linked usage/note work-record payload before disk mutation."""
-    del lib
     if not _has_project_id(project_id):
         return None
     resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
@@ -1178,15 +1954,36 @@ def prepare_usage_activity(
     )
     scope = _clip_line(raw_scope, 64) or 'work'
     kind = _clip_line(usage_record.get('kind') or 'inspected', 64) or 'inspected'
-    work_id = _clip_line(usage_record.get('work_id'), 200)
+
+    usage_id, _ = _preserve_valid_id(usage_record.get('id'))
+    work_id, bad_work = _preserve_valid_id(usage_record.get('work_id'))
+    unit_id, bad_unit = _preserve_valid_id(usage_record.get('unit_id'))
+    passage_id, bad_passage = _preserve_valid_id(usage_record.get('passage_id'))
+    selection_id, bad_selection = _preserve_valid_id(usage_record.get('selection_id'))
+    target_id, bad_target = _preserve_valid_id(usage_record.get('target_id'))
+    has_invalid_id = bad_work or bad_unit or bad_passage or bad_selection or bad_target
+    verified_by_library, unresolved_target = _usage_target_verified(
+        lib,
+        has_invalid_id=has_invalid_id,
+        citation=citation,
+        work_id=work_id,
+        unit_id=unit_id,
+        passage_id=passage_id,
+        selection_id=selection_id,
+        target_id=target_id,
+    )
+
     work_title = _clip_line(usage_record.get('title') or work_id or 'source', 300) or 'source'
     unit_title = _clip_line(usage_record.get('unit_title') or '', 300)
     details: dict[str, Any] = {
         'scope': scope,
-        'usage_id': _clip_line(usage_record.get('id'), 200),
         'usage_kind': kind,
-        'verified_by_library': True,
+        'verified_by_library': verified_by_library,
     }
+    if usage_id:
+        details['usage_id'] = usage_id
+    if unresolved_target:
+        details['unresolved_target'] = True
     purpose = _clip_line(usage_record.get('purpose'), 100)
     if purpose:
         details['purpose'] = purpose
@@ -1194,26 +1991,44 @@ def prepare_usage_activity(
         details['work_id'] = work_id
     if work_title:
         details['work_title'] = work_title
-    unit_id = _clip_line(usage_record.get('unit_id'), 200)
     if unit_id:
         details['unit_id'] = unit_id
     if unit_title:
         details['unit_title'] = unit_title
-    passage_id = _clip_line(usage_record.get('passage_id'), 200)
     if passage_id:
         details['passage_id'] = passage_id
-    selection_id = _clip_line(usage_record.get('selection_id'), 200)
     if selection_id:
         details['selection_id'] = selection_id
-    target_id = _clip_line(usage_record.get('target_id'), 200)
     if target_id:
         details['target_id'] = target_id
     attribution = _clip_line(usage_record.get('attribution'), 300)
     if attribution:
         details['attribution'] = attribution
+
+    locator_display, loc_type, loc_origin, printed_page = _extract_locator_info(citation)
+    if not locator_display and isinstance(usage_record.get('locator'), dict):
+        from .citations import validate_locator
+
+        try:
+            validate_locator(usage_record['locator'])
+        except ValueError:
+            pass
+        else:
+            locator_display, loc_type, loc_origin, printed_page = _extract_locator_info(
+                {'locator': usage_record['locator']}
+            )
+    if locator_display:
+        details['locator'] = locator_display
+        if loc_type:
+            details['locator_type'] = loc_type
+        if loc_origin:
+            details['locator_origin'] = loc_origin
+    if printed_page:
+        details['printed_page'] = printed_page
     raw_loc = _clip_line(usage_record.get('location'), 400)
-    if raw_loc and not _BLOCK_ORDINAL_RE.search(raw_loc):
-        details['locator'] = raw_loc
+    if raw_loc and raw_loc != locator_display:
+        details['usage_location'] = raw_loc
+
     quotation = _clip_multiline(usage_record.get('quotation'), MAX_QUOTATION_EXCERPT)
     if quotation:
         details['quotation'] = quotation
@@ -1246,6 +2061,7 @@ def record_usage_activity(
     project_id: str | None,
     usage_record: dict[str, Any],
     *,
+    citation: dict[str, Any] | None = None,
     actor: Actor | dict[str, Any] | None = None,
     producer: str = 'reading_room',
 ) -> dict[str, Any] | None:
@@ -1254,6 +2070,7 @@ def record_usage_activity(
         lib,
         project_id,
         usage_record,
+        citation=citation,
         actor=actor,
         producer=producer,
     )
@@ -1276,6 +2093,21 @@ def _event_field_family(event: dict[str, Any]) -> str:
     return _clip_line(raw_family, 120)
 
 
+def _is_verified_curation_event(event: dict[str, Any]) -> bool:
+    """Match repository verification predicates: confirmed status AND non-empty evidence."""
+    return event.get('status') == 'confirmed' and bool(_clip_multiline(event.get('evidence'), MAX_NOTE))
+
+
+def _submitted_title_from_annotation(annotation_record: dict[str, Any]) -> str:
+    field = annotation_record.get('field')
+    value = annotation_record.get('value')
+    if field == 'title' and isinstance(value, str):
+        return _clip_line(value, 300)
+    if field == 'bibliography' and isinstance(value, dict) and isinstance(value.get('title'), str):
+        return _clip_line(value['title'], 300)
+    return ''
+
+
 def prepare_annotation_activity(
     lib,
     project_id: str | None,
@@ -1295,21 +2127,30 @@ def prepare_annotation_activity(
     else:
         resolved_actor = Actor.user()
 
+    resolved_meta = True
     try:
         meta = lib.bibliography_record(target_id)
     except (ValueError, LookupError):
-        meta = {'id': target_id, 'scope': 'target', 'title': target_id, 'work_id': '', 'work_title': ''}
+        resolved_meta = False
+        meta = {'id': target_id, 'scope': 'target', 'title': '', 'work_id': '', 'work_title': ''}
 
-    cleaned_target_id = _clip_line(target_id, 200)
+    exact_target_id, bad_target = _preserve_valid_id(target_id)
+    exact_annotation_id, _ = _preserve_valid_id(annotation_record.get('id'))
+    exact_work_id, bad_work = _preserve_valid_id(meta.get('work_id'))
+    unresolved_target = bad_target or bad_work or not resolved_meta
+
     field = _clip_line(annotation_record.get('field') or '', 100)
     status = _clip_line(annotation_record.get('status') or 'provisional', 64) or 'provisional'
     target_scope = _clip_line(meta.get('scope') or 'target', 64) or 'target'
-    work_title = _clip_line(meta.get('work_title') or meta.get('title') or cleaned_target_id, 300)
-    target_title = _clip_line(meta.get('title') or cleaned_target_id, 300)
+    work_title = _clip_line(meta.get('work_title') or meta.get('title') or exact_target_id or 'source', 300)
+    target_title = _clip_line(meta.get('title') or exact_target_id or 'source', 300)
+    evidence_text = _clip_multiline(annotation_record.get('evidence'), MAX_NOTE)
+    submitted_title = _submitted_title_from_annotation(annotation_record)
 
     is_citation_verification = (
         resolved_actor.kind == 'user'
         and status == 'confirmed'
+        and bool(evidence_text)
         and field in _CITATION_ANNOTATION_FIELDS
     )
     if resolved_actor.kind == 'agent':
@@ -1321,21 +2162,24 @@ def prepare_annotation_activity(
 
     details: dict[str, Any] = {
         'target_scope': target_scope,
-        'target_id': cleaned_target_id,
         'field': field,
         'status': status,
-        'verified_by_library': True,
+        'verified_by_library': not unresolved_target,
     }
-    annotation_id = _clip_line(annotation_record.get('id'), 200)
-    if annotation_id:
-        details['annotation_id'] = annotation_id
-    work_id = _clip_line(meta.get('work_id'), 200)
-    if work_id:
-        details['work_id'] = work_id
+    if exact_target_id:
+        details['target_id'] = exact_target_id
+    if unresolved_target:
+        details['unresolved_target'] = True
+    if exact_annotation_id:
+        details['annotation_id'] = exact_annotation_id
+    if exact_work_id:
+        details['work_id'] = exact_work_id
     if work_title:
         details['work_title'] = work_title
-    if target_scope == 'passage':
-        details['passage_id'] = cleaned_target_id
+    if target_scope == 'passage' and exact_target_id:
+        details['passage_id'] = exact_target_id
+    if submitted_title:
+        details['confirmed_title' if is_citation_verification else 'updated_title'] = submitted_title
     if field == 'bibliography' and isinstance(annotation_record.get('value'), dict):
         bib_fields = sorted(
             cleaned for k in annotation_record['value'].keys() if (cleaned := _clip_line(k, 120))
@@ -1346,16 +2190,20 @@ def prepare_annotation_activity(
         note_text = _clip_multiline(annotation_record['value'], MAX_NOTE)
         if note_text:
             details['note'] = note_text
-    evidence_text = _clip_multiline(annotation_record.get('evidence'), MAX_NOTE)
     if evidence_text:
         details['evidence'] = evidence_text
 
+    title_clause = f' as “{submitted_title}”' if submitted_title and submitted_title != target_title else ''
     if field == 'notes':
         summary = _clip_line(f'Saved note on {target_scope} “{target_title}” ({work_title}).')
     elif is_citation_verification:
-        summary = _clip_line(f'Verified {field} citation details for {target_scope} “{target_title}” ({work_title}).')
+        summary = _clip_line(
+            f'Verified {field} citation details{title_clause} for {target_scope} “{target_title}” ({work_title}).'
+        )
     else:
-        summary = _clip_line(f'Recorded {field} annotation ({status}) for {target_scope} “{target_title}” ({work_title}).')
+        summary = _clip_line(
+            f'Recorded {field} annotation ({status}){title_clause} for {target_scope} “{target_title}” ({work_title}).'
+        )
 
     return _validated_activity_payload(
         actor=resolved_actor,
@@ -1402,15 +2250,20 @@ def prepare_review_apply_activity(
     if not _has_project_id(project_id) or not events:
         return None
     resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
+    resolved_meta = True
     try:
         meta = lib.bibliography_record(target_id)
     except (ValueError, LookupError):
-        meta = {'id': target_id, 'scope': 'target', 'title': target_id, 'work_id': '', 'work_title': ''}
+        resolved_meta = False
+        meta = {'id': target_id, 'scope': 'target', 'title': '', 'work_id': '', 'work_title': ''}
 
-    cleaned_target_id = _clip_line(target_id, 200)
+    exact_target_id, bad_target = _preserve_valid_id(target_id)
+    exact_work_id, bad_work = _preserve_valid_id(meta.get('work_id'))
+    unresolved_target = bad_target or bad_work or not resolved_meta
+
     target_scope = _clip_line(meta.get('scope') or 'target', 64) or 'target'
-    work_title = _clip_line(meta.get('work_title') or meta.get('title') or cleaned_target_id, 300)
-    target_title = _clip_line(meta.get('title') or cleaned_target_id, 300)
+    work_title = _clip_line(meta.get('work_title') or meta.get('title') or exact_target_id or 'source', 300)
+    target_title = _clip_line(meta.get('title') or exact_target_id or 'source', 300)
     all_fields = list(
         dict.fromkeys(
             field_name
@@ -1422,7 +2275,7 @@ def prepare_review_apply_activity(
         dict.fromkeys(
             field_name
             for e in events
-            if e.get('status') == 'confirmed'
+            if _is_verified_curation_event(e)
             and (field_name := _clip_line(e.get('review_field') or e.get('field') or '', 120))
         )
     )
@@ -1430,7 +2283,7 @@ def prepare_review_apply_activity(
         dict.fromkeys(
             field_name
             for e in events
-            if e.get('status') != 'confirmed'
+            if not _is_verified_curation_event(e)
             and (field_name := _clip_line(e.get('review_field') or e.get('field') or '', 120))
         )
     )
@@ -1443,23 +2296,40 @@ def prepare_review_apply_activity(
     )
 
     is_user_actor = resolved_actor.kind == 'user'
+    confirmed_title = ''
+    updated_title = ''
+    for event in events:
+        candidate_title = _submitted_title_from_annotation(event)
+        if not candidate_title:
+            continue
+        if is_user_actor and _is_verified_curation_event(event):
+            confirmed_title = candidate_title
+        else:
+            updated_title = candidate_title
+
     details: dict[str, Any] = {
         'target_scope': target_scope,
-        'target_id': cleaned_target_id,
         'fields': all_fields,
-        'verified_by_library': True,
+        'verified_by_library': not unresolved_target,
     }
+    if exact_target_id:
+        details['target_id'] = exact_target_id
+    if unresolved_target:
+        details['unresolved_target'] = True
     if is_user_actor and verified_fields:
         details['verified_fields'] = verified_fields
     if is_user_actor and provisional_fields:
         details['provisional_fields'] = provisional_fields
-    work_id = _clip_line(meta.get('work_id'), 200)
-    if work_id:
-        details['work_id'] = work_id
+    if exact_work_id:
+        details['work_id'] = exact_work_id
     if work_title:
         details['work_title'] = work_title
-    if target_scope == 'passage':
-        details['passage_id'] = cleaned_target_id
+    if target_scope == 'passage' and exact_target_id:
+        details['passage_id'] = exact_target_id
+    if confirmed_title:
+        details['confirmed_title'] = confirmed_title
+    elif updated_title:
+        details['updated_title'] = updated_title
     if verified_fields and not provisional_fields:
         details['status'] = 'confirmed'
     elif verified_fields and provisional_fields:
@@ -1471,7 +2341,7 @@ def prepare_review_apply_activity(
 
     has_citation_field = any(_event_field_family(e) in _CITATION_ANNOTATION_FIELDS for e in events)
     has_verified_citation_field = any(
-        e.get('status') == 'confirmed' and _event_field_family(e) in _CITATION_ANNOTATION_FIELDS
+        _is_verified_curation_event(e) and _event_field_family(e) in _CITATION_ANNOTATION_FIELDS
         for e in events
     )
     if not is_user_actor:
@@ -1481,21 +2351,23 @@ def prepare_review_apply_activity(
     else:
         entry_type = 'author_note'
 
+    submitted_title = confirmed_title or updated_title
+    title_clause = f' (title “{submitted_title}”)' if submitted_title and submitted_title != target_title else ''
     if not is_user_actor:
         field_list = ', '.join(all_fields) or 'metadata'
         summary = _clip_line(
-            f'Recorded {field_list} ({details["status"]}) for {target_scope} “{target_title}” ({work_title}).'
+            f'Recorded {field_list} ({details["status"]}){title_clause} for {target_scope} “{target_title}” ({work_title}).'
         )
     elif verified_fields and provisional_fields:
         summary = _clip_line(
-            f'Verified {", ".join(verified_fields)} and saved provisional {", ".join(provisional_fields)} '
+            f'Verified {", ".join(verified_fields)} and saved provisional {", ".join(provisional_fields)}{title_clause} '
             f'for {target_scope} “{target_title}” ({work_title}).'
         )
     else:
         verb = 'Verified' if verified_fields else 'Saved'
         field_list = ', '.join(verified_fields or all_fields) or 'metadata'
         summary = _clip_line(
-            f'{verb} {field_list} for {target_scope} “{target_title}” ({work_title}).'
+            f'{verb} {field_list}{title_clause} for {target_scope} “{target_title}” ({work_title}).'
         )
     return _validated_activity_payload(
         actor=resolved_actor,

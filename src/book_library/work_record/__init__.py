@@ -15,12 +15,14 @@ from .chain import (
     compute_content_hash,
     compute_pending_hash,
     parse_pending,
+    parse_strict_json,
     verify_chain,
 )
 from .export import render_html, render_markdown, safe_export_filename, summarize_entries
 from .models import (
     ACTOR_KINDS,
     ATTESTATIONS,
+    AUTHOR_ONLY_ENTRY_TYPES,
     Actor,
     CATEGORIES,
     ENTRY_TYPES,
@@ -58,6 +60,7 @@ from .store import HEAD_FILENAME, LOG_FILENAME, PENDING_FILENAME, WorkRecordStor
 __all__ = [
     'ACTOR_KINDS',
     'ATTESTATIONS',
+    'AUTHOR_ONLY_ENTRY_TYPES',
     'Actor',
     'CATEGORIES',
     'ENTRY_TYPES',
@@ -91,6 +94,7 @@ __all__ = [
     'compute_pending_hash',
     'entry_type_label',
     'parse_pending',
+    'parse_strict_json',
     'render_html',
     'render_markdown',
     'safe_export_filename',

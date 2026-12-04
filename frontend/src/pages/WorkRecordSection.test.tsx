@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -645,5 +645,78 @@ describe('Project work record UI controls', () => {
     ).rejects.toThrow(/aborted/i);
     expect(createObjectUrl).not.toHaveBeenCalled();
     expect(anchorClick).not.toHaveBeenCalled();
+  });
+
+  it('labels saved bibliography fields as Updated fields unless backend explicitly lists verified_fields, and renders confirmed_title and usage_location', () => {
+    const page = makeProjectPage({
+      work_record: {
+        summary: {
+          total_entries: 2,
+          author_work_count: 2,
+          ai_assistance_count: 0,
+          manual_ai_count: 0,
+          agent_action_count: 0,
+          record_event_count: 0,
+        },
+        entries: [
+          {
+            schema_version: 1,
+            record_id: 'project_01',
+            seq: 1,
+            entry_id: 'wre_saved_bib',
+            timestamp: '2026-12-03T10:00:00+00:00',
+            actor: { kind: 'user', id: 'author', label: 'Author' },
+            category: 'author_work',
+            entry_type: 'citation_verified',
+            producer: 'reading_room_ui',
+            attestation: 'system_recorded',
+            summary: 'Verified bibliography citation details for work “Old Title”.',
+            details: {
+              status: 'confirmed',
+              fields: ['publisher', 'year'],
+              confirmed_title: 'Confirmed Revised Title',
+              usage_location: 'Character offset 120',
+            },
+            prev_hash: '0'.repeat(64),
+            content_hash: 'a'.repeat(64),
+          },
+          {
+            schema_version: 1,
+            record_id: 'project_01',
+            seq: 2,
+            entry_id: 'wre_verified_review',
+            timestamp: '2026-12-03T10:05:00+00:00',
+            actor: { kind: 'user', id: 'author', label: 'Author' },
+            category: 'author_work',
+            entry_type: 'citation_verified',
+            producer: 'reading_room_ui',
+            attestation: 'system_recorded',
+            summary: 'Verified bibliography.publisher for work “Old Title”.',
+            details: {
+              status: 'confirmed',
+              fields: ['bibliography.publisher'],
+              verified_fields: ['bibliography.publisher'],
+              evidence: 'Checked copyright page.',
+            },
+            prev_hash: 'a'.repeat(64),
+            content_hash: 'b'.repeat(64),
+          },
+        ],
+      },
+    });
+    renderWithMockFetch(<ProjectDetailPage />, page, '/projects/project_01', () =>
+      Response.json(page),
+    );
+    const items = screen.getAllByRole('article');
+    // Entry #1 has status='confirmed' and fields=['publisher','year'] WITHOUT verified_fields -> Updated fields, NEVER Verified fields.
+    expect(within(items[0]).getByText('Updated fields')).toBeInTheDocument();
+    expect(within(items[0]).queryByText('Verified fields')).not.toBeInTheDocument();
+    expect(within(items[0]).getByText('Confirmed title')).toBeInTheDocument();
+    expect(within(items[0]).getByText('Confirmed Revised Title')).toBeInTheDocument();
+    expect(within(items[0]).getByText('Source context')).toBeInTheDocument();
+    expect(within(items[0]).getByText('Character offset 120')).toBeInTheDocument();
+    // Entry #2 explicitly lists verified_fields -> renders Verified fields.
+    expect(within(items[1]).getByText('Verified fields')).toBeInTheDocument();
+    expect(within(items[1]).getByText('bibliography.publisher')).toBeInTheDocument();
   });
 });

@@ -3457,6 +3457,11 @@ export interface components {
             action: "cite" | "record";
             /** Saved */
             saved: boolean;
+            /**
+             * Multiple Components
+             * @default false
+             */
+            multiple_components: boolean;
             /** Projects */
             projects?: {
                 [key: string]: components["schemas"]["JsonValue"];
@@ -3714,6 +3719,11 @@ export interface components {
             locator: {
                 [key: string]: components["schemas"]["JsonValue"];
             };
+            /**
+             * Multiple Components
+             * @default false
+             */
+            multiple_components: boolean;
             /** Projects */
             projects?: {
                 [key: string]: components["schemas"]["JsonValue"];
@@ -6076,13 +6086,40 @@ export interface operations {
                     "application/json": components["schemas"]["WorkRecordActivityResponse"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Invalid request, unsupported scope, or unavailable project store */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description CSRF or origin check failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unknown project or target */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Tampered Project work record */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
                 };
             };
         };
@@ -6118,13 +6155,40 @@ export interface operations {
                     "application/json": components["schemas"]["WorkRecordActivityResponse"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Invalid request, unsupported scope, or unavailable project store */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description CSRF or origin check failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unknown project or target */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Tampered Project work record */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
                 };
             };
         };

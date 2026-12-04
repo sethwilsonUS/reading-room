@@ -129,11 +129,13 @@ def create_selection(
 ):
     """Persist an explicitly selected, validated source extent; no usage event."""
     from . import work_records
+    from .work_record import Actor, validate_producer
+
+    if actor is not None:
+        Actor.from_dict(actor)
+    validate_producer(producer)
 
     with writer(lib.state):
-        project = work_records.preflight_project_activity(
-            lib, project_id, actor=actor, producer=producer, _writer_held=True
-        )
         unit, work, blocks, _ = _load_unit(lib, unit_id)
         ranges, chosen = _ranges(blocks, source_ranges)
         files = _verify_files(lib, work, chosen)
@@ -146,37 +148,87 @@ def create_selection(
             result = selection(lib, selection_id)
             if not result['available']:
                 raise ValueError(result['error'])
-        else:
-            record = {'id': selection_id, 'target_scope': 'selection', 'unit_id': unit_id,
-                      'work_id': work['id'], 'title': unit['title'], 'work_title': work['title'],
-                      'source_ranges': ranges, 'quotation': '\n\n'.join(b['text'] for b in chosen),
-                      'source_files': files, 'source_identity': identity,
-                      'source_anchors': [{'block_id': r['block_id'], 'locator': lookup[r['block_id']]['locator'],
-                                          'text_sha256': _hash(lookup[r['block_id']]['text'])} for r in ranges],
-                      'created_at': now(), 'offset_unit': 'unicode_code_points'}
+            recovered = work_records.recover_pending_selection_activity_locked(
+                lib, project_id, selection_id
+            )
+            if recovered is not None:
+                return {**result, 'work_record_entry': recovered}
+            project = work_records.preflight_project_activity(
+                lib, project_id, actor=actor, producer=producer, _writer_held=True
+            )
             if project is not None:
-                # Validate work-record payload before appending to selections.jsonl.
-                work_records.prepare_selection_activity(
-                    lib, project['id'], record, citation=None, actor=actor, producer=producer
+                citation = _cite_selection_data(lib, result)
+                prepared = work_records.prepare_selection_activity(
+                    lib,
+                    project['id'],
+                    result,
+                    citation=citation,
+                    actor=actor,
+                    producer=producer,
                 )
-            append_jsonl(lib.state / 'selections.jsonl', record)
-            result = {**record, 'available': True, 'links': _selection_links(lib, unit_id, selection_id)}
+                if prepared is not None:
+                    entry_id = stable('wre_sel', project['id'], selection_id)
+                    work_entry = work_records.record_project_activity(
+                        lib,
+                        project['id'],
+                        **prepared,
+                        entry_id=entry_id,
+                        _writer_held=True,
+                        _idempotent=True,
+                    )
+                    if work_entry is not None:
+                        result = {**result, 'work_record_entry': work_entry}
+            return result
+
+        project = work_records.preflight_project_activity(
+            lib, project_id, actor=actor, producer=producer, _writer_held=True
+        )
+        record = {'id': selection_id, 'target_scope': 'selection', 'unit_id': unit_id,
+                  'work_id': work['id'], 'title': unit['title'], 'work_title': work['title'],
+                  'source_ranges': ranges, 'quotation': '\n\n'.join(b['text'] for b in chosen),
+                  'source_files': files, 'source_identity': identity,
+                  'source_anchors': [{'block_id': r['block_id'], 'locator': lookup[r['block_id']]['locator'],
+                                      'text_sha256': _hash(lookup[r['block_id']]['text'])} for r in ranges],
+                  'created_at': now(), 'offset_unit': 'unicode_code_points'}
+        candidate = {**record, 'available': True, 'links': _selection_links(lib, unit_id, selection_id)}
+        prepared = None
+        entry_id = None
+        pending_id = None
         if project is not None:
-            citation = cite_selection(lib, result['id'])
+            citation = _cite_selection_data(lib, candidate)
             prepared = work_records.prepare_selection_activity(
                 lib,
                 project['id'],
-                result,
+                candidate,
                 citation=citation,
                 actor=actor,
                 producer=producer,
             )
             if prepared is not None:
-                work_entry = work_records.record_project_activity(
-                    lib, project['id'], **prepared, _writer_held=True
+                entry_id = stable('wre_sel', project['id'], selection_id)
+                pending_id = work_records.stage_pending_activity_locked(
+                    lib,
+                    kind='selection',
+                    project_id=project['id'],
+                    entry_id=entry_id,
+                    primary_key={'selection_id': selection_id},
+                    prepared=prepared,
                 )
-                if work_entry is not None:
-                    result = {**result, 'work_record_entry': work_entry}
+        append_jsonl(lib.state / 'selections.jsonl', record)
+        result = candidate
+        if prepared is not None and project is not None and entry_id is not None and pending_id is not None:
+            work_entry = work_records.record_project_activity(
+                lib,
+                project['id'],
+                **prepared,
+                entry_id=entry_id,
+                _writer_held=True,
+                _idempotent=True,
+                _flush_pending=False,
+            )
+            work_records.clear_pending_activity_locked(lib, pending_id)
+            if work_entry is not None:
+                result = {**result, 'work_record_entry': work_entry}
     return result
 
 
@@ -369,10 +421,35 @@ def _mixed_result(components):
     return result
 
 
-def cite_selection(lib, selection_id, locator=None):
+def unit_has_multiple_components(lib, unit_id):
+    """Return True when a reading unit spans separately credited source components.
+
+    Detects both multi-group units and units whose blocks carry component,
+    passage, or sub-section credits that a root-section unit citation would omit.
+    """
+    unit, _, blocks, sections = _load_unit(lib, unit_id)
+    _, edits = lib._effective(lib._catalog())
+    groups = _credit_groups(lib, unit, blocks, sections, edits)
+    if len(groups) > 1:
+        return True
+    if len(groups) == 1 and groups[0]['key'] != ('section', unit['root_section_id']):
+        return True
+    return False
+
+
+def selection_has_multiple_components(lib, selection_id):
+    """Return True when an available saved selection spans multiple credit scopes."""
     saved = selection(lib, selection_id)
     if not saved['available']:
-        raise ValueError(saved['error'])
+        return False
+    unit, _, blocks, sections = _load_unit(lib, saved['unit_id'])
+    _, chosen = _ranges(blocks, saved['source_ranges'])
+    _, edits = lib._effective(lib._catalog())
+    return len(_credit_groups(lib, unit, chosen, sections, edits)) > 1
+
+
+def _cite_selection_data(lib, saved, locator=None):
+    selection_id = saved['id']
     unit, work, blocks, sections = _load_unit(lib, saved['unit_id'])
     ranges, chosen = _ranges(blocks, saved['source_ranges'])
     _, edits = lib._effective(lib._catalog())
@@ -395,6 +472,13 @@ def cite_selection(lib, selection_id, locator=None):
         components.append(result)
     result = components[0] if len(components) == 1 else _mixed_result(components)
     return _decorate(lib, result, unit, 'selection', selection_id, chosen, ranges, saved['quotation'])
+
+
+def cite_selection(lib, selection_id, locator=None):
+    saved = selection(lib, selection_id)
+    if not saved['available']:
+        raise ValueError(saved['error'])
+    return _cite_selection_data(lib, saved, locator=locator)
 
 
 def cite_unit(lib, unit_id, locator=None):
@@ -465,4 +549,5 @@ def record_target_usage(lib, scope, target_id, event, *, actor=None, producer='r
         },
         actor=actor,
         producer=producer,
+        _citation=citation,
     )

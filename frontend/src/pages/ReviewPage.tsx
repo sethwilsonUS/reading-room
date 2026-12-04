@@ -609,6 +609,7 @@ function PendingChanges({
   projects,
   projectsError,
   activeProjectId,
+  unresolvedProjectId,
   onSelectProject,
 }: {
   data: JsonObject;
@@ -616,6 +617,7 @@ function PendingChanges({
   projects: JsonObject[];
   projectsError: string;
   activeProjectId: string;
+  unresolvedProjectId: string;
   onSelectProject: (projectId: string) => void;
 }) {
   const pending = records(data.pending),
@@ -706,6 +708,7 @@ function PendingChanges({
               projects={projects}
               projectsError={projectsError}
               activeProjectId={activeProjectId}
+              unresolvedProjectId={unresolvedProjectId}
               onSelectProject={onSelectProject}
             />
             <ActionButton
@@ -1494,7 +1497,11 @@ function ReviewSession({ initialPage }: { initialPage: UiPage }) {
     fieldMap = object(data.field_map),
     projects = records(data.projects),
     projectsError = text(data.projects_error);
-  const { activeProjectId, setActiveProjectId } = useActiveProject(projects, !projectsError);
+  const { activeProjectId, unresolvedProjectId, setActiveProjectId } = useActiveProject(
+    projects,
+    !projectsError,
+    Boolean(projectsError),
+  );
   const activeProjectIdRef = useRef(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
   const selectActiveProject = useCallback(
@@ -2019,6 +2026,7 @@ function ReviewSession({ initialPage }: { initialPage: UiPage }) {
         projects={projects}
         projectsError={projectsError}
         activeProjectId={activeProjectId}
+        unresolvedProjectId={unresolvedProjectId}
         onSelectProject={selectActiveProject}
       />
       <div id="review-history">
