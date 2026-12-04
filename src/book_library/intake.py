@@ -16,6 +16,20 @@ from pathlib import Path
 
 from .storage import atomic_json, digest, now, read_json, stable, uid, writer
 from .intake_scope import capture_scope, scope_current
+from .ai_permissions import (
+    ExternalAIProhibitedError,
+    LOCAL_ONLY,
+    acquisition_permission,
+    bind_acquisition_to_work,
+    is_external_semantic_engine,
+    is_licensed_library_context,
+    is_local_only_work,
+    normalize_permission,
+    parse_context_permission,
+    plan_intake_initial_permission,
+    set_acquisition_permission,
+    set_intake_initial_permission,
+)
 
 POLICY_VERSION = 'intake-1'
 REFRESH_BATCH_SIZE = 25
@@ -52,17 +66,34 @@ def _check_version(job, expected_version):
         raise ValueError('Intake progress changed. Reload before making this choice.')
 
 
-def _summary(job, *, detail=False):
+def _job_permission(lib, job, *, catalog=None):
+    raw_work_ids = job.get('work_ids')
+    work_ids = [w for w in raw_work_ids if isinstance(w, str) and w] if isinstance(raw_work_ids, list) else None
+    raw_acq_id = job.get('acquisition_id')
+    acq_id = raw_acq_id if isinstance(raw_acq_id, str) and raw_acq_id else None
+    return acquisition_permission(
+        lib,
+        acq_id,
+        work_ids=work_ids,
+        catalog=catalog,
+    )
+
+
+def _summary(job, *, detail=False, permission=None):
     result = copy.deepcopy(job)
     targets = result.get('targets', [])
     result['counts'] = {
         'total': len(targets), 'reviewed': sum(t['status'] in TERMINAL for t in targets),
         'queued': sum(t['status'] in {'queued', 'running', 'generated'} for t in targets),
         'needs_attention': sum(t['status'] in {'needs_evidence', 'incomplete', 'failed', 'stale'} for t in targets),
+        'skipped_local_only': sum(t['status'] == 'skipped_local_only' for t in targets),
+        'eligible_unreviewed': sum(t['status'] in {'not_requested', 'queued', 'running', 'generated'} for t in targets),
         'automatic_changes': sum(len(t.get('application', {}).get('fields', [])) for t in targets),
         'attempted': sum(t.get('attempts', 0) > 0 for t in targets),
         'fully_inspected': sum(t.get('coverage', {}).get('complete') is True and t['status'] in {'applied', 'no_change', 'needs_evidence'} for t in targets),
     }
+    if permission is not None:
+        result['ai_processing_permission'] = copy.deepcopy(permission)
     result['url'] = '/intake/' + result['id']
     result['status_label'] = {'queued': 'Waiting to start', 'running': 'In progress', 'paused': 'Paused',
                               'complete': 'Finished', 'needs_attention': 'Needs attention'}.get(result['status'], result['status'])
@@ -81,6 +112,7 @@ def _paid_blocker(jobs):
 
 def _with_blocker(result, blocker):
     if (blocker and result.get('id') != blocker['id'] and result.get('status') in {'queued', 'running'}
+            and not result.get('ai_processing_permission', {}).get('is_local_only')
             and (_review_authorized(result) or _semantic_authorized(result))):
         result['paid_blocked_by'] = {'id': blocker['id'], 'url': '/intake/' + blocker['id'],
                                      'reason': blocker['reason'], 'reason_code': blocker['reason_code']}
@@ -92,9 +124,11 @@ def intake_status(lib, intake_id=None):
     jobs = [read_json(path) for path in sorted((lib.state / 'intakes').glob('*.json'))]
     jobs = sorted((job for job in jobs if isinstance(job, dict)), key=lambda j: j['created_at'], reverse=True)
     blocker = _paid_blocker(jobs)
+    cat = lib._catalog()
     if intake_id:
-        return _with_blocker(_summary(_load(lib, intake_id), detail=True), blocker)
-    return {'intakes': [_with_blocker(_summary(job), blocker) for job in jobs],
+        job = _load(lib, intake_id)
+        return _with_blocker(_summary(job, detail=True, permission=_job_permission(lib, job, catalog=cat)), blocker)
+    return {'intakes': [_with_blocker(_summary(job, permission=_job_permission(lib, job, catalog=cat)), blocker) for job in jobs],
             **({'paid_blocked_by': {'id': blocker['id'], 'url': '/intake/' + blocker['id'], 'reason': blocker['reason']}} if blocker else {})}
 
 
@@ -108,45 +142,219 @@ def _semantic_authorized(job):
     return job.get('authorization', {}).get('semantic', True) is True
 
 
-def enqueue_intake(lib, path, context=None, *, review_metadata=None, local_only=False):
+def _semantic_config(state) -> dict:
+    """Safely read semantic settings; return {} if missing, null, or malformed."""
+    try:
+        cfg = read_json(Path(state) / 'config.json', {})
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(cfg, dict):
+        return {}
+    sem = cfg.get('semantic')
+    return sem if isinstance(sem, dict) else {}
+
+
+def _semantic_engine_from_config(state) -> str | None:
+    engine = _semantic_config(state).get('engine')
+    return engine if isinstance(engine, str) else None
+
+
+def _apply_local_only_to_job(job, semantic_engine):
+    """Ensure queued/pending external AI work is honestly marked skipped_local_only."""
+    changed = False
+    readiness = job.get('readiness')
+    if is_external_semantic_engine(semantic_engine):
+        if isinstance(readiness, dict) and readiness.get('semantic') in ('pending', 'not_requested'):
+            readiness['semantic'] = 'skipped_local_only'
+            changed = True
+        if job.get('semantic_refresh_pending'):
+            job['semantic_refresh_pending'] = False
+            changed = True
+    if isinstance(readiness, dict) and readiness.get('metadata_review') in ('pending', 'not_requested'):
+        readiness['metadata_review'] = 'skipped_local_only'
+        changed = True
+    for target in job.get('targets', []):
+        if isinstance(target, dict) and target.get('status') in ('queued', 'not_requested'):
+            target['status'] = 'skipped_local_only'
+            target['reason'] = 'Skipped because this source is marked local-only (AI processing permission).'
+            changed = True
+    return changed
+
+
+def _reconcile_job_permission(job, is_local_only, semantic_engine):
+    """Keep a job's readiness and targets aligned with its AI processing permission."""
+    if is_local_only:
+        return _apply_local_only_to_job(job, semantic_engine)
+    changed = False
+    readiness = job.get('readiness')
+    if isinstance(readiness, dict) and readiness.get('semantic') == 'skipped_local_only':
+        readiness['semantic'] = 'not_requested'
+        changed = True
+    if isinstance(readiness, dict) and readiness.get('metadata_review') == 'skipped_local_only':
+        readiness['metadata_review'] = 'not_requested'
+        changed = True
+    for target in job.get('targets', []):
+        if isinstance(target, dict) and target.get('status') == 'skipped_local_only':
+            target['status'] = 'not_requested'
+            target.pop('reason', None)
+            changed = True
+    return changed
+
+
+def reconcile_intake_jobs_for_work(lib, work_id, *, catalog=None, locked=False, exclude_intake_id=None):
+    """Reconcile linked intake jobs when a work's AI permission changes via Book page, intake, or CLI."""
+    from .ai_permissions import _MISSING, _iter_json_dir, _read_json_nofollow
+    with contextlib.nullcontext() if locked else writer(lib.state):
+        cat = catalog if catalog is not None else lib._catalog()
+        cat_acquisitions = cat.get('acquisitions') if isinstance(cat, dict) else {}
+        if not isinstance(cat_acquisitions, dict):
+            cat_acquisitions = {}
+        acq_ids = {
+            acq['id']
+            for acq in cat_acquisitions.values()
+            if isinstance(acq, dict) and acq.get('work_id') == work_id and isinstance(acq.get('id'), str) and acq['id']
+        }
+        semantic_engine = _semantic_engine_from_config(lib.state)
+        for path in _iter_json_dir(Path(lib.state) / 'intakes', label='Intake directory'):
+            try:
+                job = _read_json_nofollow(path, _MISSING, label='Intake record')
+            except (OSError, ValueError):
+                continue
+            if not isinstance(job, dict) or not job.get('id'):
+                continue
+            if exclude_intake_id and job.get('id') == exclude_intake_id:
+                continue
+            job_work_ids = job.get('work_ids')
+            job_acq_id = job.get('acquisition_id')
+            in_works = isinstance(job_work_ids, list) and any(
+                isinstance(wid, str) and wid == work_id for wid in job_work_ids
+            )
+            in_acqs = isinstance(job_acq_id, str) and job_acq_id in acq_ids
+            if not in_works and not in_acqs:
+                continue
+            effective = _job_permission(lib, job, catalog=cat)
+            if _reconcile_job_permission(job, effective['is_local_only'], semantic_engine):
+                _save(lib, job)
+
+
+def enqueue_intake(
+    lib,
+    path,
+    context=None,
+    *,
+    review_metadata=None,
+    local_only=False,
+    ai_permission=None,
+    ai_permission_reason=None,
+    ai_permission_origin=None,
+    confirm_less_restrictive=False,
+):
     from .public_config import initialize, read_settings, require_budget
     if review_metadata is not None and type(review_metadata) is not bool:
         raise ValueError('Choose whether metadata review is requested.')
     if type(local_only) is not bool or (local_only and review_metadata is not None):
         raise ValueError('Use --local-only by itself, without metadata-review overrides.')
-    initialize(lib)
-    config = read_settings(lib.state)
-    review_requested = False if local_only else (review_metadata if review_metadata is not None else config.get('metadata_review', {}).get('enabled') is True)
-    semantic_settings = config.get('semantic', {})
-    semantic_requested = not local_only and bool(semantic_settings.get('enabled') and semantic_settings.get('full_build_approved'))
-    if review_requested:
-        require_budget(lib.state)
-    from .intake_registration import register_intake
-    acquisition = register_intake(lib, path, context)
-    identity = acquisition.get('identity') or acquisition['id']
-    intake_id = stable('intake', identity, POLICY_VERSION)
+    normalized_ai_permission = normalize_permission(ai_permission) if ai_permission is not None else None
+    if normalized_ai_permission == LOCAL_ONLY and review_metadata is True:
+        raise ExternalAIProhibitedError(
+            'Cannot request external AI metadata review for a source marked local-only.'
+        )
+    if ai_permission is None and (ai_permission_reason is not None or ai_permission_origin is not None):
+        raise ValueError('Supply --ai-permission when setting an AI permission reason or origin.')
+    context_perm = parse_context_permission(context.get('ai_processing_permission')) if isinstance(context, dict) else None
+    if normalized_ai_permission is None and context_perm and context_perm['permission'] == LOCAL_ONLY and review_metadata is True:
+        raise ExternalAIProhibitedError(
+            'Cannot request external AI metadata review for a source marked local-only.'
+        )
+    from .intake_registration import (
+        _prepare_intake_files,
+        commit_intake_registration,
+        resolve_intake_registration,
+    )
+    prepared = _prepare_intake_files(lib, path, context)
     with writer(lib.state):
+        config = read_settings(lib.state)
+        review_requested = False if local_only else (review_metadata if review_metadata is not None else (config.get('metadata_review') or {}).get('enabled') is True)
+        semantic_settings = config.get('semantic') if isinstance(config.get('semantic'), dict) else {}
+        semantic_requested = not local_only and bool(semantic_settings.get('enabled') and semantic_settings.get('full_build_approved'))
+        acquisition, pending_registration = resolve_intake_registration(lib, prepared)
+        perm_plan = plan_intake_initial_permission(
+            lib,
+            acquisition,
+            permission=ai_permission,
+            reason=ai_permission_reason,
+            origin=ai_permission_origin,
+            confirm_less_restrictive=confirm_less_restrictive,
+        )
+        if perm_plan['effective']['is_local_only']:
+            if review_metadata is True:
+                raise ExternalAIProhibitedError(
+                    'Cannot request external AI metadata review for a local-only source.'
+                )
+            review_requested = False
+            if is_external_semantic_engine(semantic_settings.get('engine')):
+                semantic_requested = False
+        elif review_requested:
+            require_budget(lib.state)
+        # All validation passed; now persist initialization, registration, permission, and job atomically.
+        initialize(lib, locked=True)
+        config = read_settings(lib.state)
+        semantic_settings = config.get('semantic') if isinstance(config.get('semantic'), dict) else {}
+        commit_intake_registration(lib, pending_registration)
+        resolved_perm = set_intake_initial_permission(
+            lib,
+            acquisition,
+            permission=ai_permission,
+            reason=ai_permission_reason,
+            origin=ai_permission_origin,
+            confirm_less_restrictive=confirm_less_restrictive,
+            locked=True,
+        )
+        identity = acquisition.get('identity') or acquisition['id']
+        intake_id = stable('intake', identity, POLICY_VERSION)
         existing = read_json(_path(lib, intake_id))
-        if existing:
+        if isinstance(existing, dict):
+            changed = False
             if not _sources_current(existing, lib):
                 _pause(existing, 'source_changed', 'The source changed since this intake. Resume explicitly to review the updated book.')
+                changed = True
+            if _reconcile_job_permission(existing, resolved_perm['is_local_only'], semantic_settings.get('engine')):
+                changed = True
+            if changed:
                 _save(lib, existing)
-            return _summary(existing, detail=True)
+            return _summary(existing, detail=True, permission=resolved_perm)
         existing_work_ids = set(acquisition.get('existing_work_ids', []))
         monitored_files = copy.deepcopy(acquisition['files'])
         if existing_work_ids:
             catalog_files = [file for file in lib._catalog()['files'].values() if file['work_id'] in existing_work_ids]
             requested_hashes = {(file['path'], digest(file['path']) if Path(file['path']).is_file() else None) for file in catalog_files}
             monitored_files = [{'path': file['path'], 'sha256': digest(file['path']), 'sequence': file.get('sequence', 0)} for file in catalog_files]
-            for prior_path in (lib.state / 'intakes').glob('*.json'):
-                prior = read_json(prior_path, {})
-                if (set(prior.get('work_ids', [])) == existing_work_ids and
-                        {(file['path'], file.get('sha256')) for file in prior.get('files', [])} == requested_hashes):
-                    return _summary(prior, detail=True)
+            for prior_path in sorted((lib.state / 'intakes').glob('*.json')):
+                try:
+                    prior = read_json(prior_path, {})
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(prior, dict):
+                    continue
+                if (set(prior.get('work_ids') or []) == existing_work_ids and
+                        {(file['path'], file.get('sha256')) for file in (prior.get('files') or []) if isinstance(file, dict) and 'path' in file} == requested_hashes):
+                    if _reconcile_job_permission(prior, resolved_perm['is_local_only'], semantic_settings.get('engine')):
+                        _save(lib, prior)
+                    return _summary(prior, detail=True, permission=resolved_perm)
+        semantic_readiness = (
+            'skipped_local_only'
+            if resolved_perm['is_local_only'] and is_external_semantic_engine(semantic_settings.get('engine'))
+            else ('pending' if semantic_requested else 'not_requested')
+        )
+        review_readiness = (
+            'skipped_local_only'
+            if resolved_perm['is_local_only']
+            else ('pending' if review_requested else 'not_requested')
+        )
         job = {'id': intake_id, 'version': 0, 'policy_version': POLICY_VERSION,
                'authorization': {'kind': 'explicit_intake', 'review': 'every_indexed_heading' if review_requested else None,
                                  'semantic': semantic_requested, 'local_only': local_only,
-                                 'review_source': 'local_only' if local_only else 'explicit_override' if review_metadata is not None else 'library_default',
+                                 'review_source': 'source_local_only' if resolved_perm['is_local_only'] else 'local_only' if local_only else 'explicit_override' if review_metadata is not None else 'library_default',
                                  'review_approval_evidence': (config.get('metadata_review', {}).get('approval_evidence') if review_metadata is None else 'Explicit per-intake review choice') if review_requested else None,
                                  'automatic_changes': 'supported_provisional' if review_requested else None, 'created_at': now()},
                'status': 'queued', 'stage': 'registered', 'reason': '', 'reason_code': None,
@@ -158,11 +366,11 @@ def enqueue_intake(lib, path, context=None, *, review_metadata=None, local_only=
                'source_scope': capture_scope(lib, monitored_files, requested_path=path),
                'requested_files': copy.deepcopy(acquisition.get('requested_files', acquisition['files'])),
                'work_ids': [], 'work_titles': [], 'targets': [], 'history': [],
-               'readiness': {'text': 'pending', 'semantic': 'pending' if semantic_requested else 'not_requested',
-                             'metadata_review': 'pending' if review_requested else 'not_requested'},
+               'readiness': {'text': 'pending', 'semantic': semantic_readiness,
+                             'metadata_review': review_readiness},
                'refresh_pending': False, 'reviewed_since_refresh': 0, 'active_operation': None}
         _save(lib, job)
-    return _summary(job, detail=True)
+    return _summary(job, detail=True, permission=resolved_perm)
 
 
 def _sources_current(job, lib=None):
@@ -200,7 +408,8 @@ def pause_intake(lib, intake_id, expected_version=None):
         if job['status'] != 'complete':
             _pause(job, 'user', 'Paused at your request. Any request already in progress may finish; no next paid request will start.')
             _save(lib, job)
-    return _summary(job, detail=True)
+        perm = _job_permission(lib, job)
+    return _summary(job, detail=True, permission=perm)
 
 
 def resume_intake(lib, intake_id, expected_version=None):
@@ -211,12 +420,15 @@ def resume_intake(lib, intake_id, expected_version=None):
             raise ValueError('Unselected book files appeared beside this intake. Move them out of this book’s folder or submit a new intake with an explicit complete selection before resuming.')
         if job.get('active_operation') and _worker_busy(lib):
             raise ValueError('The current intake request is still finishing. Resume after it completes.')
+        perm = _job_permission(lib, job)
+        sem_cfg = _semantic_config(lib.state)
+        semantic_engine = sem_cfg.get('engine') if isinstance(sem_cfg.get('engine'), str) else None
         sources_current = _sources_current(job, lib)
         if job['status'] == 'complete' and sources_current:
-            if job.get('readiness', {}).get('semantic') == 'pending':
+            if job.get('readiness', {}).get('semantic') == 'pending' and not (perm['is_local_only'] and is_external_semantic_engine(semantic_engine)):
                 job['stage'] = 'semantic'
             else:
-                return _summary(job, detail=True)
+                return _summary(job, detail=True, permission=perm)
         if not sources_current:
             # This explicit resume authorizes examining the new bytes, without
             # transferring old target identities or results onto new content.
@@ -229,8 +441,11 @@ def resume_intake(lib, intake_id, expected_version=None):
                 updated.append({**source, 'sha256': digest(path)})
             job['history'].append({'finished_at': now(), 'reason': 'source_changed', 'targets': job['targets'], 'files': job['files']})
             job.update(files=updated, targets=[], stage='registered', work_ids=[], work_titles=[])
-            job['readiness'] = {'text': 'pending', 'semantic': 'pending' if _semantic_authorized(job) else 'not_requested',
-                                'metadata_review': 'pending' if _review_authorized(job) else 'not_requested'}
+            job['readiness'] = {
+                'text': 'pending',
+                'semantic': 'skipped_local_only' if perm['is_local_only'] and is_external_semantic_engine(semantic_engine) else ('pending' if _semantic_authorized(job) else 'not_requested'),
+                'metadata_review': 'skipped_local_only' if perm['is_local_only'] else ('pending' if _review_authorized(job) else 'not_requested'),
+            }
         elif job.get('reason_code') == 'source_changed':
             # A timestamp-only change still needs the exact index's source
             # stat refreshed, but must not repeat completed paid reviews.
@@ -239,19 +454,26 @@ def resume_intake(lib, intake_id, expected_version=None):
             if target['status'] in {'interrupted', 'retry_pending'}:
                 # Every retry has a fresh durable request identity. Previous
                 # uncertain reservations remain in the shared provider ledger.
-                target['status'] = 'queued'
+                target['status'] = 'skipped_local_only' if perm['is_local_only'] else 'queued'
                 target['continuation_pending'] = False
+        if perm['is_local_only']:
+            _apply_local_only_to_job(job, semantic_engine)
         if job.get('stage') == 'semantic_running':
             job['stage'] = 'semantic'
         if job.get('semantic_refresh_pending') and job['stage'] not in ('registered', 'indexing'):
-            job['stage'] = 'semantic'
+            if not (perm['is_local_only'] and is_external_semantic_engine(semantic_engine)):
+                job['stage'] = 'semantic'
         from .disk_guard import check_build_space, exact_build_needed, semantic_build_needed
         if job.get('stage') in ('registered', 'indexing') or job.get('refresh_pending'):
             if exact_build_needed(lib):
                 check_build_space(lib, 'exact')
         elif job.get('stage') == 'semantic':
-            sem_cfg = read_json(lib.state / 'config.json', {}).get('semantic', {})
-            if _semantic_authorized(job) and sem_cfg.get('enabled') and sem_cfg.get('full_build_approved'):
+            if (
+                not (perm['is_local_only'] and is_external_semantic_engine(semantic_engine))
+                and _semantic_authorized(job)
+                and sem_cfg.get('enabled')
+                and sem_cfg.get('full_build_approved')
+            ):
                 from .semantic_library import intake_source_bindings
                 try:
                     bindings = intake_source_bindings(lib, job['files'])
@@ -277,19 +499,29 @@ def resume_intake(lib, intake_id, expected_version=None):
         job.pop('disk_guard', None)
         job.update(status='queued', reason='', reason_code=None, active_operation=None)
         _save(lib, job)
-    return _summary(job, detail=True)
-
+    return _summary(job, detail=True, permission=perm)
 
 
 def authorize_review(lib, intake_id, expected_version=None):
     """Explicitly add review to an existing intake without changing its identity."""
     from .public_config import require_budget
-    require_budget(lib.state)
     with writer(lib.state):
         job = _load(lib, intake_id)
         _check_version(job, expected_version)
-        if _review_authorized(job):
-            return _summary(job, detail=True)
+        perm = _job_permission(lib, job)
+        if perm['is_local_only']:
+            raise ExternalAIProhibitedError(
+                'Cannot authorize external AI metadata review for a local-only source '
+                f"({perm['origin_label']}: {perm['reason']}). Change its AI processing "
+                'permission with explicit confirmation before requesting AI review.'
+            )
+        require_budget(lib.state)
+        has_unrequested = any(
+            target.get('status') in ('not_requested', 'skipped_local_only')
+            for target in job.get('targets', [])
+        )
+        if _review_authorized(job) and not has_unrequested and job.get('readiness', {}).get('metadata_review') != 'not_requested':
+            return _summary(job, detail=True, permission=perm)
         if job.get('active_operation'):
             raise ValueError('Wait for the current intake operation to finish before requesting metadata review.')
         if not scope_current(lib, job) or not _sources_current(job, lib):
@@ -298,14 +530,59 @@ def authorize_review(lib, intake_id, expected_version=None):
                                     review_source='explicit_later_request', review_authorized_at=now(),
                                     review_approval_evidence='Explicit request to review this existing intake')
         for target in job['targets']:
-            if target['status'] == 'not_requested':
+            if target['status'] in ('not_requested', 'skipped_local_only'):
                 target['status'] = 'queued'
+                target.pop('reason', None)
         job['readiness']['metadata_review'] = 'pending'
         if job['status'] == 'complete':
             job.update(status='queued', stage='reviewing', reason='', reason_code=None)
             job.pop('finished_at', None)
         _save(lib, job)
-    return _summary(job, detail=True)
+    return _summary(job, detail=True, permission=perm)
+
+
+def set_intake_permission(
+    lib,
+    intake_id,
+    permission,
+    *,
+    reason,
+    origin='user_choice',
+    confirm_less_restrictive=False,
+    expected_version=None,
+):
+    """Update the durable source AI processing permission from an intake view.
+
+    Changing to less restrictive requires explicit confirmation and never
+    automatically starts paid semantic indexing or AI metadata review.
+    """
+    with writer(lib.state):
+        job = _load(lib, intake_id)
+        raw_job_wids = job.get('work_ids')
+        safe_job_wids = [w for w in raw_job_wids if isinstance(w, str) and w] if isinstance(raw_job_wids, list) else []
+        updated = set_acquisition_permission(
+            lib,
+            job['acquisition_id'],
+            permission,
+            reason=reason,
+            origin=origin,
+            confirm_less_restrictive=confirm_less_restrictive,
+            expected_version=expected_version,
+            work_ids=safe_job_wids,
+            locked=True,
+        )
+        semantic_engine = _semantic_engine_from_config(lib.state)
+        if _reconcile_job_permission(job, updated['is_local_only'], semantic_engine):
+            _save(lib, job)
+        cat = lib._catalog()
+        linked_works = list(dict.fromkeys(safe_job_wids))
+        cat_acquisitions = cat.get('acquisitions') if isinstance(cat, dict) else {}
+        cat_acq = cat_acquisitions.get(job['acquisition_id']) if isinstance(cat_acquisitions, dict) else None
+        if isinstance(cat_acq, dict) and isinstance(cat_acq.get('work_id'), str) and cat_acq['work_id'] and cat_acq['work_id'] not in linked_works:
+            linked_works.append(cat_acq['work_id'])
+        for wid in linked_works:
+            reconcile_intake_jobs_for_work(lib, wid, catalog=cat, locked=True, exclude_intake_id=job['id'])
+    return _summary(job, detail=True, permission=updated)
 
 
 def undo_intake(lib, intake_id, event_id=None, expected_version=None):
@@ -387,7 +664,18 @@ def _targets(lib, job):
     if job.pop('preserve_targets_on_index', False):
         previous = {target['id']: target for target in job['targets']}
         targets = [copy.deepcopy(previous.get(target['id'], target)) for target in targets]
-    if not _review_authorized(job):
+    for work_id in work_ids:
+        bind_acquisition_to_work(lib, job.get('acquisition_id'), work_id, locked=True)
+    perm = _job_permission(lib, job, catalog=catalog)
+    if perm['is_local_only']:
+        targets = [
+            {**target, 'status': 'skipped_local_only',
+             'reason': 'Skipped because this source is marked local-only (AI processing permission).'}
+            if target.get('status') in ('queued', 'not_requested') else target
+            for target in targets
+        ]
+        job['readiness']['metadata_review'] = 'skipped_local_only'
+    elif not _review_authorized(job):
         targets = [{**target, 'status': 'not_requested'} for target in targets]
     job['targets'] = targets
     ready = [f for f in files if f.get('available') and f.get('state') == 'ready']
@@ -472,8 +760,12 @@ def _refresh(lib, intake_id):
         job.update(refresh_pending=False, reviewed_since_refresh=0, active_operation=None)
         job.pop('refresh_error', None)
         job.pop('disk_guard', None)
-        settings = read_json(lib.state / 'config.json', {}).get('semantic', {})
-        if _semantic_authorized(job) and settings.get('enabled') and settings.get('full_build_approved'):
+        settings = _semantic_config(lib.state)
+        perm = _job_permission(lib, job)
+        if perm['is_local_only'] and is_external_semantic_engine(settings.get('engine')):
+            job['readiness']['semantic'] = 'skipped_local_only'
+            job['semantic_refresh_pending'] = False
+        elif _semantic_authorized(job) and settings.get('enabled') and settings.get('full_build_approved'):
             job['readiness']['semantic'] = 'pending'
             job['semantic_refresh_pending'] = True
             if job['status'] in {'queued', 'running'} and not job.get('semantic_retry_required'):
@@ -527,10 +819,17 @@ def _index(lib, intake_id):
 
 
 def _semantic(lib, intake_id):
-    settings = read_json(lib.state / 'config.json', {}).get('semantic', {})
+    settings = _semantic_config(lib.state)
     with writer(lib.state):
         job = _load(lib, intake_id)
         if job['status'] == 'paused':
+            return
+        perm = _job_permission(lib, job)
+        if perm['is_local_only'] and is_external_semantic_engine(settings.get('engine')):
+            job['readiness']['semantic'] = 'skipped_local_only'
+            job['semantic_refresh_pending'] = False
+            job['stage'] = 'reviewing'
+            _save(lib, job)
             return
         if not _semantic_authorized(job) or not settings.get('enabled') or not settings.get('full_build_approved'):
             job['readiness']['semantic'] = 'not_requested' if not _semantic_authorized(job) else 'disabled'
@@ -544,7 +843,8 @@ def _semantic(lib, intake_id):
     try:
         from .semantic_library import build_index, intake_source_bindings
         bindings = intake_source_bindings(lib, job['files'])
-        build_index(lib, should_continue=lambda: _may_continue(lib, intake_id), budget_scope='monthly',
+        external_semantic = is_external_semantic_engine(settings.get('engine'))
+        build_index(lib, should_continue=lambda: _may_continue(lib, intake_id, external_provider=external_semantic), budget_scope='monthly',
                     allowed_file_ids=sorted(bindings), source_bindings=bindings)
     except InsufficientDiskSpace as exc:
         with writer(lib.state):
@@ -555,6 +855,15 @@ def _semantic(lib, intake_id):
             job['semantic_reason'] = str(exc)
             job['disk_guard'] = exc.details
             _pause(job, 'disk_space', str(exc))
+            _save(lib, job)
+        return
+    except ExternalAIProhibitedError:
+        with writer(lib.state):
+            job = _load(lib, intake_id)
+            job['readiness']['semantic'] = 'skipped_local_only'
+            job['semantic_refresh_pending'] = False
+            job.pop('disk_guard', None)
+            job.update(stage='reviewing', active_operation=None)
             _save(lib, job)
         return
     except Exception as exc:
@@ -620,11 +929,13 @@ def _finish_target(lib, intake_id, target_id, **updates):
         _save(lib, job)
 
 
-def _may_continue(lib, intake_id):
+def _may_continue(lib, intake_id, *, external_provider=True):
     """Recheck authorization between provider stages, never during a request."""
     with writer(lib.state):
         job = _load(lib, intake_id)
         if job['status'] == 'paused':
+            return False
+        if external_provider and _job_permission(lib, job)['is_local_only']:
             return False
         if _paid_blocker([read_json(path, {}) for path in (lib.state / 'intakes').glob('*.json')]):
             return False
@@ -647,6 +958,16 @@ def _review(lib, intake_id, target_id):
         if not _review_authorized(job):
             return
         target = _target(job, target_id)
+        if _job_permission(lib, job)['is_local_only'] or is_local_only_work(lib, target['work_id']):
+            target.update(
+                status='skipped_local_only',
+                reason='Skipped because this source is marked local-only (AI processing permission).',
+                finished_at=now(),
+            )
+            job['readiness']['metadata_review'] = 'skipped_local_only'
+            job['active_operation'] = None
+            _save(lib, job)
+            return
         continuing = bool(target.get('continuation_pending'))
         checkpoint = _checkpoint(lib, job, target) if continuing else None
         if target['status'] == 'generated':
@@ -719,6 +1040,22 @@ def _review(lib, intake_id, target_id):
             result = suggest(lib, context, allow_external=target['scope'] == 'work',
                              should_continue=lambda: _may_continue(lib, intake_id), checkpoint=checkpoint,
                              on_checkpoint=lambda value: _persist_checkpoint(lib, intake_id, target_id, value))
+        except ExternalAIProhibitedError:
+            try:
+                finish_generation(lib, target_id, generation_id, status='skipped_local_only')
+            except Exception:
+                pass
+            with writer(lib.state):
+                job = _load(lib, intake_id)
+                _target(job, target_id).update(
+                    status='skipped_local_only',
+                    reason='Skipped because this source is marked local-only (AI processing permission).',
+                    finished_at=now(),
+                )
+                job['readiness']['metadata_review'] = 'skipped_local_only'
+                job['active_operation'] = None
+                _save(lib, job)
+            return
         except Exception:
             with writer(lib.state):
                 job = _load(lib, intake_id)
@@ -776,7 +1113,8 @@ def _review(lib, intake_id, target_id):
         _finish_target(lib, intake_id, target_id, status='stale', reason='The information changed before automatic saving. Suggestions remain available for review.')
         return
     failure = result.get('failure_reason')
-    failed_request = result.get('status') in ('partial', 'unavailable', 'failed') or failure
+    local_only_stopped = failure == 'local_only'
+    failed_request = (not local_only_stopped) and (result.get('status') in ('partial', 'unavailable', 'failed') or bool(failure))
     if receipt.get('needs_review') or result.get('unresolved'):
         outcome = 'needs_evidence'
     elif not target.get('coverage', {}).get('complete'):
@@ -787,9 +1125,18 @@ def _review(lib, intake_id, target_id):
     with writer(lib.state):
         job = _load(lib, intake_id)
         target = _target(job, target_id)
-        target.update(status='retry_pending' if failed_request else outcome, application=compact_receipt,
-                      reason='Partial results were preserved. Resume explicitly to try the unfinished review again.' if failed_request else '',
-                      finished_at=now())
+        target.update(
+            status='retry_pending' if failed_request else outcome,
+            application=compact_receipt,
+            reason=(
+                'Partial results were preserved. Resume explicitly to try the unfinished review again.'
+                if failed_request
+                else 'Remaining external review stages were skipped because this source is now local-only; saved local-stage results were preserved.'
+                if local_only_stopped
+                else ''
+            ),
+            finished_at=now(),
+        )
         job['reviewed_since_refresh'] += 1
         job['refresh_pending'] = job['refresh_pending'] or bool(receipt.get('refresh_required'))
         job['active_operation'] = None
@@ -854,14 +1201,17 @@ def run_next(lib):
                 _index(lib, job['id'])
                 return True
             if job['stage'] == 'semantic':
-                configured = read_json(lib.state / 'config.json', {}).get('semantic', {})
-                if blocker and _semantic_authorized(job) and configured.get('enabled') and configured.get('full_build_approved'):
+                configured = _semantic_config(lib.state)
+                if (blocker and _semantic_authorized(job) and configured.get('enabled')
+                        and configured.get('full_build_approved')
+                        and not _job_permission(lib, job)['is_local_only']):
                     continue
                 _semantic(lib, job['id'])
                 return True
             pending = next((target for target in job['targets'] if target['status'] in ('queued', 'generated')), None)
             if pending:
-                if blocker and (pending['status'] != 'generated' or pending.get('continuation_pending')):
+                if (blocker and (pending['status'] != 'generated' or pending.get('continuation_pending'))
+                        and not _job_permission(lib, job)['is_local_only']):
                     continue
                 _review(lib, job['id'], pending['id'])
                 return True
@@ -870,8 +1220,14 @@ def run_next(lib):
                 return True
             with writer(lib.state):
                 job = _load(lib, job['id'])
+                perm = _job_permission(lib, job)
                 job.update(status='complete', stage='complete', active_operation=None, finished_at=now())
-                job['readiness']['metadata_review'] = 'complete' if _review_authorized(job) else 'not_requested'
+                if perm['is_local_only']:
+                    job['readiness']['metadata_review'] = 'skipped_local_only'
+                    if is_external_semantic_engine(_semantic_engine_from_config(lib.state)):
+                        job['readiness']['semantic'] = 'skipped_local_only'
+                else:
+                    job['readiness']['metadata_review'] = 'complete' if _review_authorized(job) else 'not_requested'
                 _save(lib, job)
             return True
         return False

@@ -194,6 +194,8 @@ class Library:
                 aid=b.get('_intake_acquisition_id') or uid('acquisition'); acquisition={'id':aid,'work_id':workid,'edition_id':editionid,'provider':provider,'provider_id':provider_id,'record':enriched,'stage':'downloaded','created_at':now()};cat['acquisitions'][aid]=acquisition
             elif acquisition['record']!=enriched:
                 acquisition.setdefault('previous_records',[]).append(acquisition['record']); acquisition['record']=enriched
+            from .ai_permissions import bind_acquisition_to_work
+            bind_acquisition_to_work(self, acquisition['id'], workid, acquisition_record=acquisition, locked=True)
             for order,metadata in enumerate(b.get('files',[])):
                 path=metadata['path']
                 file=next((f for f in cat['files'].values() if f['path']==path or path in f.get('previous_paths',[])),None) or rename_matches.get(path)
@@ -821,8 +823,11 @@ class Library:
         result['semantic']=semantic_status(self)
         from .disk_guard import disk_space_report
         result['disk']=disk_space_report(self)
+        from .ai_permissions import permission_summary, review_coverage_summary
+        result['ai_permissions']=permission_summary(self,catalog=cat)
+        result['ai_review']=review_coverage_summary(self,works,catalog=cat)
         from .citation_status import metadata_coverage
-        result['citations']=metadata_coverage(works,edits)
+        result['citations']=metadata_coverage(works,edits,local_only_work_ids=result['ai_permissions']['local_only_work_ids'])
         source_signature=catalog_signature(cat)
         from .structure import ANALYZER_VERSION
         result['index_pending']=bool(current and (current.get('source_signature')!=source_signature or current.get('index_version')!=INDEX_VERSION or current.get('structure_version')!=ANALYZER_VERSION))
@@ -1062,9 +1067,21 @@ class Library:
                 out['work_record_entry']=work_entry
             return out
 
-    def intake(self,path,context=None,*,review_metadata=None,local_only=False):
+    def intake(self,path,context=None,*,review_metadata=None,local_only=False,ai_permission=None,ai_permission_reason=None,ai_permission_origin=None,confirm_less_restrictive=False):
         from .intake import enqueue_intake
-        return enqueue_intake(self,path,context,review_metadata=review_metadata,local_only=local_only)
+        return enqueue_intake(self,path,context,review_metadata=review_metadata,local_only=local_only,ai_permission=ai_permission,ai_permission_reason=ai_permission_reason,ai_permission_origin=ai_permission_origin,confirm_less_restrictive=confirm_less_restrictive)
+
+    def ai_permission(self,work_id):
+        from .ai_permissions import work_permission
+        return work_permission(self,work_id)
+
+    def set_ai_permission(self,work_id,permission,*,reason,origin='user_choice',confirm_less_restrictive=False,expected_version=None):
+        from .ai_permissions import set_work_permission
+        return set_work_permission(self,work_id,permission,reason=reason,origin=origin,confirm_less_restrictive=confirm_less_restrictive,expected_version=expected_version)
+
+    def set_intake_ai_permission(self,intake_id,permission,*,reason,origin='user_choice',confirm_less_restrictive=False,expected_version=None):
+        from .intake import set_intake_permission
+        return set_intake_permission(self,intake_id,permission,reason=reason,origin=origin,confirm_less_restrictive=confirm_less_restrictive,expected_version=expected_version)
 
     def review_intake(self,intake_id,*,expected_version=None):
         from .intake import authorize_review
@@ -1186,6 +1203,8 @@ class Library:
             w['sections_total']=db.execute('SELECT count(*) FROM sections WHERE work_id=?',(id,)).fetchone()[0]
             w['next_section_offset']=section_offset+section_limit if section_offset+section_limit<w['sections_total'] else None
             w['previous_section_offset']=max(0,section_offset-section_limit) if section_offset else None
+        from .ai_permissions import work_permission
+        w['ai_processing_permission']=work_permission(self,id)
         return w
 
     def _filter_work(self,w,filters):
@@ -1308,6 +1327,9 @@ class Library:
                     from .semantic_library import search as semantic_search
                     semantic_results=semantic_search(self,query,limit=60)
                     if semcoverage.get('pending'):warnings.append('Semantic indexing has pending changes; exact search includes the current text index. Stale semantic candidates are excluded.')
+                    if semcoverage.get('local_only_skipped_books',0)>0:
+                        skipped=semcoverage['local_only_skipped_books']
+                        warnings.append(f"{skipped} local-only {'source is' if skipped==1 else 'sources are'} excluded from external semantic search; exact search covers {'it' if skipped==1 else 'them'} locally.")
                 else:
                     from .semantic import semantic_search
                     semantic_results=semantic_search(self,query,engine,limit=60)
@@ -1414,61 +1436,54 @@ class Library:
     }
 
     def _reading_ai_permission(self,work_id,work=None,*,include_default=True):
+        unreadable={
+            'permission':'local_only',
+            'is_local_only':True,
+            'allows_external_ai':False,
+            'reason':'Source AI processing permissions could not be read; keeping cloud services disabled.',
+        }
         if callable(getattr(self,'ai_permission',None)):
-            return self.ai_permission(work_id)
+            try:
+                perm=self.ai_permission(work_id)
+            except (OSError,ValueError):
+                return dict(unreadable)
+            if isinstance(perm,dict):
+                is_local=perm.get('is_local_only')
+                perm_val=perm.get('permission')
+                if is_local is True or perm_val=='local_only':
+                    return perm
+                if perm_val=='external_allowed' and (is_local is False or is_local is None):
+                    if isinstance(work,dict) and work.get('local_only') is True:
+                        return {'permission':'local_only','is_local_only':True,'allows_external_ai':False,'reason':'This source is marked local-only.'}
+                    return perm
+                return dict(unreadable)
+            if perm is not None:
+                return dict(unreadable)
         if isinstance(work,dict) and work.get('ai_processing_permission') is not None:
             return work['ai_processing_permission']
         if isinstance(work,dict) and work.get('local_only') is True:
-            return {'permission':'local_only','is_local_only':True,'reason':'This source is marked local-only.'}
-        work_paths=set()
-        if isinstance(work,dict):
-            for entry in work.get('files',[]):
-                if not isinstance(entry,dict): continue
-                if entry.get('path'): work_paths.add(entry['path'])
-                for prev in entry.get('previous_paths',[]):
-                    if prev: work_paths.add(prev)
-        intakes_dir=self.state/'intakes'
-        unreadable={'permission':'local_only','is_local_only':True,'reason':'Source intake permissions could not be read; keeping cloud services disabled.'}
-        # Enumerate explicitly: Path.glob() silently skips unreadable directories on newer Pythons.
-        try:
-            with os.scandir(intakes_dir) as entries:
-                job_names=sorted(e.name for e in entries if e.name.endswith('.json') and not e.name.startswith('.'))
-        except FileNotFoundError:
-            job_names=[]
-        except OSError:
-            return unreadable
-        missing=object()
-        for job_name in job_names:
-            try:
-                job=read_json(intakes_dir/job_name,missing)
-            except (OSError,ValueError):
-                return unreadable
-            if job is missing:
-                continue  # Removed between listing and reading.
-            if not isinstance(job,dict):
-                return unreadable
-            auth=job.get('authorization')
-            if not isinstance(auth,dict) or auth.get('local_only') is not True:
-                continue
-            job_work_ids=job.get('work_ids')
-            if isinstance(job_work_ids,list) and work_id in job_work_ids:
-                return {'permission':'local_only','is_local_only':True,'reason':'This source was added as a local-only intake.'}
-            job_files=job.get('files')
-            job_paths={f.get('path') for f in job_files if isinstance(f,dict) and f.get('path')} if isinstance(job_files,list) else set()
-            if work_paths and work_paths.intersection(job_paths):
-                return {'permission':'local_only','is_local_only':True,'reason':'This source was added as a local-only intake.'}
+            return {'permission':'local_only','is_local_only':True,'allows_external_ai':False,'reason':'This source is marked local-only.'}
         if include_default:
             return dict(self._DEFAULT_EXTERNAL_ALLOWED_PERMISSION)
         return None
 
     def _ensure_http_ai_permission(self,reading):
         if (
-            not callable(getattr(self,'ai_permission',None))
-            and isinstance(reading,dict)
+            isinstance(reading,dict)
             and isinstance(reading.get('work'),dict)
             and 'ai_processing_permission' not in reading['work']
         ):
-            reading['work']['ai_processing_permission']=dict(self._DEFAULT_EXTERNAL_ALLOWED_PERMISSION)
+            work=reading['work']
+            work_id=work.get('id')
+            if isinstance(work_id,str) and work_id:
+                reading['work']['ai_processing_permission']=self._reading_ai_permission(work_id,work,include_default=True)
+            else:
+                reading['work']['ai_processing_permission']={
+                    'permission':'local_only',
+                    'is_local_only':True,
+                    'allows_external_ai':False,
+                    'reason':'Source AI processing permission could not be verified; keeping cloud services disabled.',
+                }
         return reading
 
     def read(self,passage_id,context=3,offset=0,max_chars=20000):

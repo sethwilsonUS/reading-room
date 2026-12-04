@@ -20,6 +20,7 @@ STATUS_LABELS = {
     'reviewed': 'Reviewed', 'applied': 'Automatic changes saved',
     'saved': 'Automatic changes saved', 'result_saved': 'Review saved; changes pending',
     'suggestions_saved': 'Suggestions ready', 'skipped': 'No readable content to review',
+    'skipped_local_only': 'Skipped (local-only source)',
     'non_substantive': 'Heading or navigation only', 'failed': 'Could not finish',
     'stale': 'Source changed; recheck needed', 'budget_blocked': 'Paused at the monthly allowance',
     'ready': 'Ready', 'available': 'Ready', 'not_started': 'Waiting to start',
@@ -121,6 +122,76 @@ def _change(change):
     return change
 
 
+NEEDS_ATTENTION_STATUSES = {
+    'needs_attention', 'needs_review', 'needs_evidence', 'incomplete',
+    'failed', 'stale', 'budget_blocked', 'interrupted', 'retry_pending',
+}
+
+
+def _intake_view_state(job, ai_permission, *, work='', view='all', offset=0, identity='', terminal=None):
+    if terminal is None:
+        from .intake import TERMINAL
+        terminal = TERMINAL
+    all_targets = [_target(target) for target in job.get('targets', [])]
+    work_ids = job.get('work_ids') or list(dict.fromkeys(target.get('work_id') for target in all_targets if target.get('work_id')))
+    effective_work = work if work and work in work_ids else ''
+    targets = [target for target in all_targets if not effective_work or target.get('work_id') == effective_work]
+    headings = [target for target in targets if target.get('scope') == 'section']
+    counts = {
+        'total': len(headings),
+        'reviewed': sum(target.get('status') in terminal for target in headings),
+        'skipped_local_only': sum(target.get('status') == 'skipped_local_only' for target in headings),
+        'eligible_unreviewed': sum(target.get('status') in {'not_requested', 'queued', 'running', 'generated'} for target in headings),
+        'needs_attention': sum(target.get('status') in NEEDS_ATTENTION_STATUSES for target in targets),
+        'incomplete': sum(target['incomplete'] for target in targets),
+    }
+    target_page = _page(
+        [target for target in targets if view == 'all' or target.get('status') in NEEDS_ATTENTION_STATUSES],
+        offset,
+    )
+    if identity:
+        for direction in ('previous', 'next'):
+            target_page[direction + '_url'] = (
+                _url(identity, work=effective_work, view=view, offset=target_page[direction])
+                if target_page[direction] is not None
+                else ''
+            )
+    else:
+        target_page['previous_url'] = ''
+        target_page['next_url'] = ''
+    can_pause = job.get('status') in {'queued', 'running'}
+    retry_semantic = (
+        job.get('status') == 'complete'
+        and (job.get('readiness') or {}).get('semantic') == 'pending'
+        and not ai_permission.get('is_local_only')
+    )
+    can_resume = job.get('status') in {'paused', 'needs_attention'} or retry_semantic
+    has_unrequested_targets = any(
+        target.get('status') in {'not_requested', 'skipped_local_only'}
+        for target in all_targets
+    )
+    can_request_review = (
+        (
+            job.get('authorization', {}).get('review') != 'every_indexed_heading'
+            or has_unrequested_targets
+            or (job.get('readiness') or {}).get('metadata_review') in {'not_requested', 'skipped_local_only'}
+        )
+        and not ai_permission.get('is_local_only')
+    )
+    return {
+        'all_targets': all_targets,
+        'work_ids': work_ids,
+        'targets': targets,
+        'counts': counts,
+        'target_page': target_page,
+        'work_targets': [target for target in all_targets if target.get('scope') == 'work'],
+        'can_pause': can_pause,
+        'retry_semantic': retry_semantic,
+        'can_resume': can_resume,
+        'can_request_review': can_request_review,
+    }
+
+
 def register_intake_routes(app, library, page, form, call, identifier):
     async def status(identity=None):
         from .intake import intake_status
@@ -136,7 +207,7 @@ def register_intake_routes(app, library, page, form, call, identifier):
         listing = _page([_summary(row) for row in rows], offset)
         return page(request, 'intake_list.html', title='Book intake', nav='intake', listing=listing)
 
-    async def render(request, identity, *, offset=0, changes_offset=0, work='', view='all', message='', error='', status_code=200, skipped=None):
+    async def render(request, identity, *, offset=0, changes_offset=0, work='', view='all', message='', error='', permission_message='', permission_error='', status_code=200, skipped=None):
         from .intake_curation import automatic_changes
         from .intake import TERMINAL
         if view not in {'all', 'attention'}:
@@ -148,36 +219,31 @@ def register_intake_routes(app, library, page, form, call, identifier):
                             'url': '/books/' + quote(candidate, safe='')} for candidate in candidates[:10]]
         discrepancies = [str(item.get('reason') or item.get('message') or item.get('description') or display_value(item))
                          if isinstance(item, dict) else str(item) for item in job.get('discrepancies', [])[:20]]
-        all_targets = [_target(target) for target in job.get('targets', [])]
-        work_ids = job.get('work_ids') or list(dict.fromkeys(target.get('work_id') for target in all_targets if target.get('work_id')))
-        if work and work not in work_ids:
+        ai_permission = job.get('ai_processing_permission') or {}
+        view_state = _intake_view_state(
+            job, ai_permission, work=work, view=view, offset=offset, identity=identity, terminal=TERMINAL,
+        )
+        if work and work not in view_state['work_ids']:
             raise HTTPException(404, 'This book is not part of this intake.')
-        targets = [target for target in all_targets if not work or target.get('work_id') == work]
-        headings = [target for target in targets if target.get('scope') == 'section']
-        needs_attention = {'needs_attention', 'needs_review', 'needs_evidence', 'incomplete', 'failed', 'stale', 'budget_blocked', 'interrupted', 'retry_pending'}
-        counts = {'total': len(headings), 'reviewed': sum(target.get('status') in TERMINAL for target in headings),
-                  'needs_attention': sum(target.get('status') in needs_attention for target in targets),
-                  'incomplete': sum(target['incomplete'] for target in targets)}
+        targets = view_state['targets']
+        counts = view_state['counts']
+        target_page = view_state['target_page']
         changes = [_change(change) for change in await run_in_threadpool(automatic_changes, library, identity)]
         if work:
             target_ids = {target['id'] for target in targets}
             changes = [change for change in changes if change.get('target_id') in target_ids]
-        target_page = _page([target for target in targets if view == 'all' or target.get('status') in needs_attention], offset)
         change_page = _page(changes, changes_offset)
-        for listing, key in ((target_page, 'offset'), (change_page, 'changes_offset')):
-            for direction in ('previous', 'next'):
-                listing[direction + '_url'] = _url(identity, work=work, view=view, **{key: listing[direction]}) if listing[direction] is not None else ''
-        can_pause = job.get('status') in {'queued', 'running'}
-        retry_semantic = job.get('status') == 'complete' and (job.get('readiness') or {}).get('semantic') == 'pending'
-        can_resume = job.get('status') in {'paused', 'needs_attention'} or retry_semantic
+        for direction in ('previous', 'next'):
+            change_page[direction + '_url'] = _url(identity, work=work, view=view, changes_offset=change_page[direction]) if change_page[direction] is not None else ''
         return page(request, 'intake_detail.html', status_code=status_code, title='Book intake', nav='intake',
-                    job=job, counts=counts, target_page=target_page, change_page=change_page, work=work, view=view,
+                    job=job, ai_permission=ai_permission, counts=counts, target_page=target_page, change_page=change_page, work=work, view=view,
                     duplicate_links=duplicate_links, duplicate_count=len(candidates), discrepancies=discrepancies,
-                    work_targets=[target for target in all_targets if target.get('scope') == 'work'],
-                    can_pause=can_pause, can_resume=can_resume, retry_semantic=retry_semantic,
-                    can_request_review=job.get('authorization', {}).get('review') != 'every_indexed_heading',
+                    work_targets=view_state['work_targets'],
+                    can_pause=view_state['can_pause'], can_resume=view_state['can_resume'],
+                    retry_semantic=view_state['retry_semantic'],
+                    can_request_review=view_state['can_request_review'],
                     can_undo=any(change.get('undoable') for change in changes),
-                    message=message, error=error, skipped=skipped or [],
+                    message=message, error=error, permission_message=permission_message, permission_error=permission_error, skipped=skipped or [],
                     attention_url=_url(identity, work=work, view='attention') + '#intake-targets',
                     all_outcomes_url=_url(identity, work=work) + '#intake-targets',
                     refresh_url=_url(identity, offset=target_page['offset'], changes_offset=change_page['offset'], work=work, view=view))
@@ -202,10 +268,118 @@ def register_intake_routes(app, library, page, form, call, identifier):
     @app.post('/intake/{intake_id}/{action}')
     async def intake_action(request: Request, intake_id: str, action: str):
         identifier(intake_id)
-        if action not in {'pause', 'resume', 'undo', 'review'}:
+        if action not in {'pause', 'resume', 'undo', 'review', 'ai-permission'}:
             raise HTTPException(404, 'That intake action is not available.')
         data = await form(request)
         current = await status(intake_id)
+        if action == 'ai-permission':
+            from .ai_permissions import PermissionConflictError
+            def _nonneg_int(raw_value):
+                try:
+                    parsed = int(raw_value or '0')
+                    return parsed if parsed >= 0 else 0
+                except (ValueError, TypeError):
+                    return 0
+            view_offset = _nonneg_int(data.get('offset', request.query_params.get('offset', '0')))
+            view_changes_offset = _nonneg_int(data.get('changes_offset', request.query_params.get('changes_offset', '0')))
+            view_work = str(data.get('work', request.query_params.get('work', '')) or '')
+            raw_view = str(data.get('view', request.query_params.get('view', 'all')) or 'all')
+            view_mode = raw_view if raw_view in {'all', 'attention'} else 'all'
+            render_kwargs = {
+                'offset': view_offset,
+                'changes_offset': view_changes_offset,
+                'work': view_work,
+                'view': view_mode,
+            }
+            try:
+                perm_version = int(data.get('version', ''))
+                if perm_version < 0:
+                    raise ValueError
+            except (ValueError, TypeError):
+                return await render(
+                    request, intake_id,
+                    **render_kwargs,
+                    permission_error='Reload this intake before changing its AI processing permission.',
+                    status_code=409,
+                )
+            permission = data.get('permission', '')
+            origin = data.get('origin', 'user_choice')
+            reason = data.get('reason', '').strip()
+            confirm = data.get('confirm_less_restrictive') == 'yes'
+            try:
+                updated_job = await run_in_threadpool(
+                    library.set_intake_ai_permission,
+                    intake_id,
+                    permission,
+                    reason=reason,
+                    origin=origin,
+                    confirm_less_restrictive=confirm,
+                    expected_version=perm_version,
+                )
+            except PermissionConflictError as exc:
+                return await render(request, intake_id, **render_kwargs, permission_error=str(exc), status_code=409)
+            except ValueError as exc:
+                return await render(request, intake_id, **render_kwargs, permission_error=str(exc), status_code=400)
+            updated_perm = updated_job.get('ai_processing_permission') or {}
+            msg = (
+                'AI processing permission saved as Local only. This source will not be sent to external AI providers.'
+                if updated_perm.get('is_local_only')
+                else 'AI processing permission saved as External AI allowed. No paid processing was started automatically.'
+            )
+            try:
+                return await render(request, intake_id, **render_kwargs, permission_message=msg)
+            except Exception as exc:
+                from pydantic import ValidationError
+                if isinstance(exc, ValidationError):
+                    raise
+                summary_job = _summary(updated_job)
+                fallback_state = _intake_view_state(
+                    summary_job,
+                    updated_perm,
+                    work=view_work,
+                    view=view_mode,
+                    offset=view_offset,
+                    identity=intake_id,
+                )
+                empty_changes = {**_page([], 0), 'previous_url': '', 'next_url': ''}
+                fallback_discrepancies = [
+                    str(item.get('reason') or item.get('message') or item.get('description') or display_value(item))
+                    if isinstance(item, dict) else str(item)
+                    for item in summary_job.get('discrepancies', [])[:20]
+                ]
+                fallback_work = view_work if view_work in fallback_state['work_ids'] else ''
+                return page(
+                    request,
+                    'intake_detail.html',
+                    status_code=200,
+                    title='Book intake',
+                    nav='intake',
+                    job=summary_job,
+                    ai_permission=updated_perm,
+                    counts=fallback_state['counts'],
+                    target_page=fallback_state['target_page'],
+                    change_page=empty_changes,
+                    work=fallback_work,
+                    view=view_mode,
+                    duplicate_links=[],
+                    duplicate_count=0,
+                    discrepancies=fallback_discrepancies,
+                    work_targets=fallback_state['work_targets'],
+                    can_pause=fallback_state['can_pause'],
+                    can_resume=fallback_state['can_resume'],
+                    retry_semantic=fallback_state['retry_semantic'],
+                    can_request_review=fallback_state['can_request_review'],
+                    can_undo=False,
+                    message='',
+                    error='',
+                    permission_message=msg + ' The page could not refresh every detail; reload before making another change.',
+                    permission_error='',
+                    refresh_failed=True,
+                    skipped=[],
+                    attention_url=_url(intake_id, work=fallback_work, view='attention') + '#intake-targets',
+                    all_outcomes_url=_url(intake_id, work=fallback_work) + '#intake-targets',
+                    refresh_url=_url(intake_id, offset=fallback_state['target_page']['offset'], changes_offset=view_changes_offset, work=fallback_work, view=view_mode),
+                )
         try:
             version = _version(data)
             notice, undone, protected = '', 0, 0

@@ -120,6 +120,12 @@ class BookData(Record):
     work: Book
     section_offset: int
     outline: dict[str, JsonValue] | None
+    ai_permission: dict[str, JsonValue] | None = None
+    message: str = ""
+    error: str = ""
+    permission_message: str = ""
+    permission_error: str = ""
+    refresh_failed: bool = False
 
 
 class ReadData(Record):
@@ -191,6 +197,7 @@ class ReviewData(Record):
     draft: ReviewDraft
     groups: dict[str, list[ReviewField]]
     field_map: dict[str, ReviewField]
+    ai_permission: dict[str, JsonValue] | None = None
     guidance: list[dict[str, JsonValue]]
     current_recommendation: dict[str, JsonValue] | None
     pending: list[dict[str, JsonValue]]
@@ -209,6 +216,7 @@ class IntakeListData(Record):
 
 class IntakeDetailData(Record):
     job: dict[str, JsonValue]
+    ai_permission: dict[str, JsonValue] | None = None
     counts: dict[str, int]
     target_page: dict[str, JsonValue]
     change_page: dict[str, JsonValue]
@@ -219,6 +227,9 @@ class IntakeDetailData(Record):
     refresh_url: str
     message: str
     error: str
+    permission_message: str = ""
+    permission_error: str = ""
+    refresh_failed: bool = False
 
 
 class TaxonomyData(Record):

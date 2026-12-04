@@ -488,6 +488,7 @@ it('keeps intake progress manual and submits the job version with an undo', asyn
         text_label: 'Ready',
         semantic_label: 'Ready',
       },
+      ai_permission: null,
       counts: { reviewed: 1, total: 1 },
       change_page: {
         total: 1,
@@ -520,9 +521,13 @@ it('keeps intake progress manual and submits the job version with an undo', asyn
       refresh_url: '/intake/intake-1',
       message: '',
       error: '',
+      permission_message: '',
+      permission_error: '',
+      refresh_failed: false,
     },
   } as UiPage;
   const { requests, container } = renderPage(<IntakeDetailPage />, page, '/intake/intake-1');
+  expect(screen.getAllByText('Local only (unverified)').length).toBeGreaterThanOrEqual(1);
   expect(screen.getByRole('button', { name: 'Refresh progress' })).toBeEnabled();
   fireEvent.click(screen.getByText('Automatic changes (1)'));
   fireEvent.click(
@@ -675,8 +680,12 @@ describe('disk space reporting and refusal announcements', () => {
         discrepancies: [],
         view: 'all',
         refresh_url: '/intake/intake-disk',
+        ai_permission: null,
         message: '',
         error: '',
+        permission_message: '',
+        permission_error: '',
+        refresh_failed: false,
       },
     } as UiPage;
     const refused = { ...page, data: { ...page.data, error: refusal } } as UiPage;
@@ -685,20 +694,20 @@ describe('disk space reporting and refusal announcements', () => {
     );
     const progressRegion = screen.getByRole('status', { name: 'Intake progress' });
     expect(progressRegion).toHaveTextContent(refusal);
-    const alertRegion = screen.getByRole('alert');
+    const alertRegion = screen.getByRole('alert', { name: '' });
     expect(alertRegion).toHaveTextContent('');
     const resumeButton = screen.getByRole('button', { name: 'Resume this intake' });
     resumeButton.focus();
     expect(resumeButton).toHaveFocus();
     fireEvent.click(resumeButton);
-    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(refusal));
-    expect(screen.getByRole('alert')).toBe(alertRegion);
+    await waitFor(() => expect(screen.getByRole('alert', { name: '' })).toHaveTextContent(refusal));
+    expect(screen.getByRole('alert', { name: '' })).toBe(alertRegion);
     expect(resumeButton).toHaveFocus();
 
     const refreshButton = screen.getByRole('button', { name: 'Refresh progress' });
     refreshButton.focus();
     fireEvent.click(refreshButton);
-    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(''));
+    await waitFor(() => expect(screen.getByRole('alert', { name: '' })).toHaveTextContent(''));
     expect(refreshButton).toHaveFocus();
   });
 
@@ -1129,4 +1138,150 @@ describe('disk space reporting and refusal announcements', () => {
     expect(rotatedBibKey).toMatch(/^bib_[A-Za-z0-9_.:-]+$/);
     expect(rotatedBibKey).not.toBe(editedBibKey);
   });
+});
+
+it('status page distinguishes skipped local-only sources from eligible unindexed and unreviewed books', () => {
+  const page: UiPage = {
+    page: 'status',
+    title: 'Library status',
+    nav: 'status',
+    data: {
+      synced: false,
+      error: '',
+      status: {
+        books: 3,
+        ready_files: 3,
+        sections: 6,
+        passages: 12,
+        semantic: {
+          state: 'pending_update',
+          coverage_books: 1,
+          total_books: 3,
+          eligible_books: 2,
+          eligible_unindexed_books: 1,
+          local_only_books: 1,
+          local_only_skipped_books: 1,
+        },
+        ai_permissions: {
+          total_books: 3,
+          local_only_books: 1,
+          external_allowed_books: 2,
+        },
+        ai_review: {
+          total_books: 3,
+          eligible_books: 2,
+          ai_reviewed_books: 1,
+          eligible_unreviewed_books: 1,
+          local_only_skipped_books: 1,
+        },
+      },
+    },
+  };
+  renderPage(<StatusPage />, page, '/status');
+  expect(
+    screen.getByText(
+      /1 eligible book is not yet semantically indexed; 1 local-only source is skipped/i,
+    ),
+  ).toBeVisible();
+  expect(
+    screen.getByText(
+      /1 eligible book has not been AI-reviewed; 1 local-only source is skipped by external AI review/i,
+    ),
+  ).toBeVisible();
+  expect(screen.getByRole('heading', { name: 'AI processing permissions' })).toBeVisible();
+});
+
+it('intake AI permission panel preserves query params and renders a single clearable alert on error', async () => {
+  const baseData = {
+    job: {
+      id: 'intake-2',
+      display_title: 'A filtered book',
+      version: 2,
+      status_label: 'Finished',
+      text_label: 'Ready',
+      semantic_label: 'Skipped (local-only source)',
+    },
+    ai_permission: {
+      permission: 'local_only',
+      permission_label: 'Local only',
+      is_local_only: true,
+      origin: 'institutional_license',
+      origin_label: 'Institutional or library license',
+      reason: 'Licensed library e-resource.',
+      recorded: true,
+      version: 1,
+    },
+    counts: { reviewed: 0, total: 1, skipped_local_only: 1 },
+    change_page: { total: 0, offset: 5, items: [] },
+    target_page: { total: 1, offset: 15, items: [] },
+    can_undo: false,
+    can_pause: false,
+    can_request_review: false,
+    can_resume: false,
+    work: 'work_9',
+    work_targets: [],
+    skipped: [],
+    duplicate_links: [],
+    discrepancies: [],
+    view: 'attention',
+    refresh_url: '/intake/intake-2?view=attention&offset=15&changes_offset=5&work=work_9',
+    message: '',
+    error: '',
+    permission_message: '',
+    permission_error: '',
+    refresh_failed: false,
+  };
+  const page = {
+    page: 'intake_detail',
+    title: 'Intake',
+    nav: 'intake',
+    data: baseData,
+  } as UiPage;
+  const { requests } = renderPage(
+    <IntakeDetailPage />,
+    page,
+    '/intake/intake-2?view=attention&offset=15&changes_offset=5&work=work_9',
+    () =>
+      Response.json(
+        {
+          page: 'intake_detail',
+          title: 'Intake',
+          nav: 'intake',
+          data: {
+            ...baseData,
+            error: '',
+            permission_error: 'AI processing permission changed while this view was open.',
+          },
+        } satisfies UiPage,
+        { status: 409 },
+      ),
+  );
+
+  fireEvent.click(screen.getByRole('button', { name: 'Change AI processing permission' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save AI processing permission' }));
+
+  await waitFor(() => expect(requests).toHaveLength(1));
+  expect(requests[0].path).toBe('/api/ui/intake/intake-2/ai-permission');
+  expect(requests[0].fields).toMatchObject({
+    offset: '15',
+    changes_offset: '5',
+    work: 'work_9',
+    view: 'attention',
+  });
+
+  // Exactly one role="alert" displays the error (never duplicated in PageMessages).
+  await waitFor(() => {
+    const nonEmptyAlerts = screen
+      .getAllByRole('alert')
+      .filter((el) => (el.textContent ?? '').trim().length > 0);
+    expect(nonEmptyAlerts).toHaveLength(1);
+    expect(nonEmptyAlerts[0]).toHaveTextContent(/changed while this view was open/i);
+  });
+
+  // Canceling clears the error completely with no stuck PageMessages alert.
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  const remainingAlerts = screen
+    .getAllByRole('alert')
+    .filter((el) => (el.textContent ?? '').trim().length > 0);
+  expect(remainingAlerts).toHaveLength(0);
 });

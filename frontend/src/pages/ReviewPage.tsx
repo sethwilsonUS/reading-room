@@ -11,6 +11,7 @@ import {
   type Fields,
   type UiPage,
 } from '../api';
+import { hasKnownAiPermission, isExplicitExternalAllowed } from '../components/AiPermissionPanel';
 import {
   DefinitionList,
   Message,
@@ -1956,19 +1957,51 @@ function ReviewSession({ initialPage }: { initialPage: UiPage }) {
           openWhen={!records(data.guidance).length}
           summary="AI help for this review"
         >
-          <ActionButton
-            controller={controller}
-            action="suggest"
-            fields={{ generation_request_id: text(data.request_id) }}
-            disabled={Boolean(data.busy || draft.stale)}
-          >
-            {data.busy ? 'AI review is running…' : 'Review with AI'}
-          </ActionButton>
-          <p className="hint">
-            AI can inspect the source and recommend what to keep or change. A request temporarily
-            reserves $0.75 from the shared monthly allowance; simply opening this page costs
-            nothing.
-          </p>
+          {(() => {
+            const reviewAiPermission = object(
+              data.ai_permission ?? object(data.review).ai_processing_permission,
+            );
+            if (!isExplicitExternalAllowed(reviewAiPermission)) {
+              const known = hasKnownAiPermission(reviewAiPermission);
+              return (
+                <div className="notice">
+                  <p>
+                    <strong>
+                      {known
+                        ? 'AI metadata review is disabled for this local-only source.'
+                        : 'AI metadata review is disabled until this source’s AI processing permission is verified.'}
+                    </strong>{' '}
+                    {text(reviewAiPermission.reason)}
+                  </p>
+                  <p className="hint">
+                    Manual editing and source verification remain available below. To inspect or
+                    change this source’s AI processing permission, open{' '}
+                    <Link to={`/books/${encodeURIComponent(text(target.work_id))}#ai-permission`}>
+                      the book page
+                    </Link>
+                    .
+                  </p>
+                </div>
+              );
+            }
+            return (
+              <>
+                <ActionButton
+                  controller={controller}
+                  action="suggest"
+                  fields={{ generation_request_id: text(data.request_id) }}
+                  disabled={Boolean(data.busy || draft.stale)}
+                >
+                  {data.busy ? 'AI review is running…' : 'Review with AI'}
+                </ActionButton>
+                <p className="hint">
+                  AI can inspect the source and recommend what to keep or change. A request
+                  temporarily reserves $0.75 from the shared monthly allowance; simply opening this
+                  page costs nothing.
+                </p>
+              </>
+            );
+          })()}
           <Disclosure summary="AI review limits and consulted sources">
             <p>
               Uses the configured monthly library allowance. Known costs replace the temporary

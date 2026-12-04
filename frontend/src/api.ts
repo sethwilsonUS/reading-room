@@ -60,7 +60,11 @@ function uiUrl(path: string) {
 async function failure(response: Response): Promise<never> {
   const payload: unknown = await response.json().catch(() => null);
   const page = isPage(payload) ? payload : undefined;
-  let message = page?.data.error || page?.data.message;
+  const permissionError =
+    page && 'permission_error' in page.data && typeof page.data.permission_error === 'string'
+      ? page.data.permission_error
+      : undefined;
+  let message = page?.data.error || permissionError || page?.data.message;
   if (
     payload &&
     typeof payload === 'object' &&
@@ -146,8 +150,12 @@ async function actionResponse(
   return response;
 }
 
-export async function apiAction(path: string, fields: Fields = {}): Promise<ActionResponse> {
-  const response = await actionResponse(path, fields);
+export async function apiAction(
+  path: string,
+  fields: Fields = {},
+  signal?: AbortSignal,
+): Promise<ActionResponse> {
+  const response = await actionResponse(path, fields, signal);
   return response.json() as Promise<ActionResponse>;
 }
 

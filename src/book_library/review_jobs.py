@@ -86,7 +86,7 @@ def begin_generation(library, target_id, revision, request_id):
 
 def finish_generation(library, target_id, request_id, status='complete'):
     """Record an outcome without treating an interrupted request as refunded."""
-    if status not in ('complete', 'partial', 'unavailable', 'interrupted', 'failed'):
+    if status not in ('complete', 'partial', 'unavailable', 'interrupted', 'failed', 'skipped_local_only'):
         raise ValueError('Unknown AI review outcome.')
     _identifier(request_id)
     path = _path(library, target_id)

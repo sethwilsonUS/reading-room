@@ -1,4 +1,10 @@
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
+import {
+  AiPermissionPanel,
+  aiPermissionBadgeLabel,
+  hasKnownAiPermission,
+  isExplicitExternalAllowed,
+} from '../components/AiPermissionPanel';
 import {
   DefinitionList,
   PageLoading,
@@ -16,8 +22,13 @@ import {
 } from './AdminShared';
 
 function Readiness({ job }: { job: JsonObject }) {
+  const aiPermission = object(job.ai_processing_permission);
   return (
     <dl className="intake-readiness">
+      <div>
+        <dt>AI processing permission</dt>
+        <dd>{aiPermissionBadgeLabel(aiPermission)}</dd>
+      </div>
       <div>
         <dt>Reading and text search</dt>
         <dd>{text(job.text_label)}</dd>
@@ -100,6 +111,8 @@ export function IntakeListPage() {
                     {Object.keys(counts).length > 0 && (
                       <p className="hint">
                         {number(counts.reviewed)} of {number(counts.total)} review targets processed
+                        {number(counts.skipped_local_only) > 0 &&
+                          ` · ${number(counts.skipped_local_only)} skipped (local-only source)`}
                         {number(counts.needs_attention) > 0 &&
                           ` · ${number(counts.needs_attention)} need attention`}
                         .
@@ -140,10 +153,12 @@ export function IntakeListPage() {
 }
 
 export function IntakeDetailPage() {
+  const [searchParams] = useSearchParams();
   const state = useAdminPage();
   if (!state.page) return <PageLoading query={state.query} />;
   const d = state.data;
   const job = object(d.job),
+    aiPermission = object(d.ai_permission ?? job.ai_processing_permission),
     counts = object(d.counts),
     changePage = object(d.change_page),
     targetPage = object(d.target_page);
@@ -205,7 +220,10 @@ export function IntakeDetailPage() {
         <QueuePause job={job} />
         <Readiness job={job} />
         <p>
-          {number(counts.reviewed)} of {number(counts.total)} heading outcomes accounted for.
+          {number(counts.reviewed)} of {number(counts.total)} heading outcomes accounted for
+          {number(counts.skipped_local_only) > 0 &&
+            `; ${number(counts.skipped_local_only)} skipped because this source is local-only`}
+          .
         </p>
         <p className="hint">
           An outcome does not always mean fully inspected or verified.{' '}
@@ -284,11 +302,30 @@ export function IntakeDetailPage() {
             word or change the original book.
           </p>
         )}
+        {!isExplicitExternalAllowed(aiPermission) && (
+          <p className="hint">
+            {hasKnownAiPermission(aiPermission)
+              ? 'External semantic indexing and AI metadata review are skipped for this source because its AI processing permission is Local only. Local reading, exact search, and manual editing remain available.'
+              : 'External semantic indexing and AI metadata review are unavailable while this source’s AI processing permission is unverified. Local reading, exact search, and manual editing remain available.'}
+          </p>
+        )}
         <p className="hint">
           Reviews share the library’s configured monthly allowance. A budget pause waits for you to
           resume, even after a new month begins. Refreshing this page does not start another review.
         </p>
       </section>
+      <AiPermissionPanel
+        entityId={text(job.id)}
+        actionPath={`${base}/ai-permission`}
+        permission={aiPermission}
+        extraFields={{
+          offset: searchParams.get('offset') ?? String(number(targetPage.offset)),
+          changes_offset: searchParams.get('changes_offset') ?? String(number(changePage.offset)),
+          work: searchParams.get('work') ?? text(d.work),
+          view: searchParams.get('view') ?? text(d.view, 'all'),
+        }}
+        headingLevel="h2"
+      />
       {records(d.work_targets).length > 0 && (
         <nav className="intake-books" aria-label="Books in this intake">
           <h2>Read or review the book</h2>

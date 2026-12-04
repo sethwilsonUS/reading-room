@@ -399,8 +399,11 @@ def review_context(lib, target_id):
     revision = _fingerprint({'target': target_id, 'membership': membership, 'sources': source_signature,
                              'fields': [{k: f[k] for k in ('key', 'value', 'raw_value', 'status', 'origin', 'evidence', 'annotation_id', 'inherited')} for f in fields],
                              'work_title': target['work_title']})
+    from .ai_permissions import work_permission
+    ai_permission = work_permission(lib, work_id, catalog=catalog)
     return {'target': target, 'fields': fields, 'groups': list(GROUPS), 'evidence': evidence, 'revision': revision,
             'book_revision': book_revision, 'inspection_leads': inspection_leads,
+            'ai_processing_permission': ai_permission,
             'target_evidence_ids': [e['id'] for e in ordered_target],
             'supporting_evidence_ids': [e['id'] for e in evidence if not e['in_target']],
             'coverage': {'target_blocks_total': len(content_rows), 'target_blocks_supplied': len(ordered_target),

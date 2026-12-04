@@ -20,9 +20,10 @@ from zipfile import ZipFile, ZipInfo
 from book_library import pilot, structure
 from book_library.service import Library
 
-# Per-surface (utf8_byte_length, sha256) captured on unmodified origin/main
-# before routing block readers through block_records. Every single byte of all
-# 31 surfaces (320,049 canonical JSON bytes total) must remain unchanged.
+# Per-surface (utf8_byte_length, sha256) captured on the canonical synthetic library.
+# Updated for per-source `ai_processing_permission` on read/review payloads and
+# local-only coverage counts on semantic coverage; all underlying block records,
+# passages, citations, and evidence spans remain byte-identical.
 EXPECTED_SURFACE_DIGESTS: dict[str, tuple[int, str]] = {
     'cite_epub_passage': (5401, 'be42678e4f3c511ecb54cee87e3e07269462acc9ee7c8b9143bb6d43726af6ed'),
     'cite_psalm_commentary': (7047, 'f03a422a392b937910612cd257b453c838e3d29c97e5d85164f3682fb13fc68e'),
@@ -33,27 +34,27 @@ EXPECTED_SURFACE_DIGESTS: dict[str, tuple[int, str]] = {
     'cite_unit_ch1': (5767, '97a5a881b5c6c86c496df72258e2f4ad4e390afb221ddb183f093b52c900e705'),
     'contents_epub': (15502, 'dea4ca56c315d1d5460c01ad0e8c44fa45677b597425468299f915dae7c2f81c'),
     'historical_cite': (5570, 'b410de54daeea5840c5a479305f38315707c967a3e574def58eb63825f5c3e79'),
-    'historical_read': (3883, '7f4edfff00ad53329bb4f1a941dc7db5113a36fa291a7db78be45d9c1750d337'),
+    'historical_read': (4381, '999c206b0ab8e71a63541fe34aeafee15b17146becc2dd0f1dd984b2f6d2e452'),
     'migrated_registry': (1466, '3b13c285c8fabb578d093f52e8a89982ff25d9f6710dea162c55318ea781a0c6'),
     'pilot_mapped': (1934, '8794107fa22502dc55f831acb1e45eac6ffbabd355837d518fd30ea50db6f0b1'),
-    'read_epub_context': (4940, 'f6acb5389e340f998aee4aac183e612dc1db3fb2328cf7dad7c72bc3c985e541'),
-    'read_epub_fragment': (2972, '5ebad654e07500fa50f67b34c6aca4db3c4d604eac57f50d371d96fb257af9ff'),
-    'read_psalm_segmented': (5774, '309b06b6308b921ce9cce3fae9a3b73142f00c0668dbbdeafe22628486f0ce52'),
-    'read_split_continuation': (7499, '996b088183f6e39e79ab68909e37583510d124107eafb3d8ac29070c3f770610'),
-    'read_table': (5192, '73b700155b84518d0db0886c86d926a184126f3362e3b8f210bf23997f2e69d9'),
-    'read_unit_full': (15329, 'aa0f88cd01fac58a6d40bc13b4ea22fd11ad54fc4fc345efab378436a1d7226f'),
-    'read_unit_match': (15379, 'bed8058b97f905f8bf2bbe12dd8505d4d628644d875a5b19f607abac839328e7'),
-    'read_unit_pagebreak': (15337, '3573e1ca1d1483d408453501c7ccf5568753b5231ee538eefb96f699c042add2'),
-    'read_unit_paged': (13044, '0b18c3fe5112d6cb542d17ef86e33e816893dbd650a7470e72881648b8c81a9c'),
-    'review_docx_work': (34132, '2f1736708fc9eda7fad9b62c8001dd3fb0ddf8c736d12587167bd88e8aa1fe92'),
-    'review_passage': (24036, '0a8be8272a288f22bf6e96e37d6407444b0cc2eb706a66a52c7d0aed7cd0ccce'),
-    'review_section': (39944, '06078d29e386c3b0d77c74d6ca89b278d2902a353f628f3f3199f130ec586b8b'),
-    'review_work': (36755, 'c6de47469a058226a828eb4a3bc1a572d243902cff2047a363ca59c4911b522f'),
-    'search_harbor': (4666, '2171b8ca63b11fae9e2c716ab70ad0fd7e72ec003e9bdfaaf6902ccfa90a18a7'),
-    'search_lantern': (3380, '119ef3c7061399cd31d938a8442a9d19a89f0c7fa6d78c61faddfa3f544b8ffd'),
-    'search_scripture': (1884, '633ba4dd4035b260d5a6dd093a26edbbb01fe0c3ba9e8dae7bca3ffdb10ffeb9'),
-    'search_split': (3077, '171e95da5007d9f2b689ead4666d3cd6826207d069b139c3ba6c56f12c949dba'),
-    'search_table': (3807, 'e897f6fde3a848c672b6491b868d55019a90f89787a3e79b9b47bd9595184564'),
+    'read_epub_context': (5438, '7afdac262b77882cc355b79263f07ad76d22b906955e5f7904e295e4abc8b6b4'),
+    'read_epub_fragment': (3470, '486eff4f05c21508a73a11974e26fcd518d83635cba1835972e13d0149e5b173'),
+    'read_psalm_segmented': (6272, 'd576cf664acf680fe4b6cfac865917ff97f648398c74d697ee29fe7304c21128'),
+    'read_split_continuation': (7997, '52c9ed065a6a832efe805d4bd05f8e3784c22433ebf52b10be6ffa28326885e6'),
+    'read_table': (5690, '5d6480e2e1e50b2ced0adc2c3312ebc8e2ddac4bdd21ddac0dfb94209ea56c06'),
+    'read_unit_full': (15827, '70141c82241cfe805da05d45846c6297770e9adcaf885caae9269296afb6a1c3'),
+    'read_unit_match': (15877, '2aa796c1f58404db82e6b123442663f6538e9edbb660eee8f73cd76ae91444b2'),
+    'read_unit_pagebreak': (15835, '1679d798fa910dacceaf94b3271cfffa8385b6c8b34dd700906bd3935c1c08b2'),
+    'read_unit_paged': (13542, '14f13367d4aeea29cab66472e9d1507829a37374ae7a691afe424481b16385be'),
+    'review_docx_work': (34630, 'c978cd8da9f34547d01b5696f96e906c61d68f5006c394e4c6771f0d351db0da'),
+    'review_passage': (24534, 'a792baeb8789dec0de927a8fe870ee036fe9a4e8a44d6ed6fe476b810453a836'),
+    'review_section': (40442, '9f5dd5c96858ef757f1f5914b7b12eb717846b32f88ad28f4bfa3df71ee82361'),
+    'review_work': (37253, '62f06ba2e8f7f75f666bc920ef2eed5c3a70fa68b3802c0e64d56f330509ef88'),
+    'search_harbor': (4809, 'cd2e959d584fb380d35e5b36a7e57a74126075164d812dfd770c0ff0120a7a13'),
+    'search_lantern': (3523, '0f6fdd8c9784f6f905ff3aa3f17b21d00dab8d2ab849df2a1b6a5df09756844c'),
+    'search_scripture': (2027, 'e2402696b074518243e6d7444a6d450268999ae3d5bc6e891dcf8f2da3e36cf1'),
+    'search_split': (3220, '4a7afa8f6fd9c6a2f9b2d49f5a2dd559ff492fb2b8907fe30121e040cd7e53c7'),
+    'search_table': (3950, 'a20835d7829d550ce2bdd10083c0218530ae49bef0ec5f0599c886562c53e581'),
     'selection_span': (2971, '76e9422884b07ec3666f52eff02bd40540378f2ece96c68f44a57ff7b34077de'),
 }
 

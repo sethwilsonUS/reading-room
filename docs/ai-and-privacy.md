@@ -15,6 +15,21 @@ Codex is another tool with its own data handling. If you ask an agent to read lo
 
 The application is a local service, not a cloud library account. Review the provider's current [API data controls](https://platform.openai.com/docs/guides/your-data) and the rights that apply to your own materials before enabling external processing.
 
+## Per-source AI processing permission
+
+Every source carries an **AI processing permission** stored in durable private state (`local-only` or `external-allowed`) together with its recorded origin (for example, `institutional_license`, `publisher_terms`, or `user_choice`) and reason. It follows the source across index rebuilds, storage compaction, and migrations.
+
+Sources marked **Local only** are never sent to an external AI provider — neither for external semantic embeddings, AI metadata review, nor cloud read-aloud voices — regardless of library defaults or saved authorizations. Local reading, on-device read-aloud voices, exact-text search, manual editing, and citation verification remain available. Coverage reports in `library status`, `library semantic status`, and the Reading Room **Library status** and **Book intake** screens distinguish skipped local-only sources from eligible unindexed or unreviewed books.
+
+New intakes of licensed library e-resources (such as institutional library copies, interlibrary loans, or licensed library database downloads) default safely to **Local only**. You can inspect or change a source's AI processing permission on its **Book** page, on its **Book intake** page, or from the command line:
+
+```sh
+./bin/library ai-permission status --json
+./bin/library ai-permission set WORK_ID --permission local-only --origin institutional_license --reason "Licensed library e-resource" --json
+```
+
+Changing a source from **Local only** to **External AI allowed** is less restrictive and requires explicit confirmation (the confirmation step in the interface, or `--confirm-less-restrictive` on the command line). Allowing external AI on a source never starts paid processing automatically; semantic indexing and metadata review still require separate feature authorization and accepted spending limits. Existing authorizations and cached embeddings are preserved when permissions change.
+
 ## Configure credentials
 
 Use your own OpenAI API key. Reading Room checks `OPENAI_API_KEY`, then the file named by `LIBRARY_OPENAI_ENV`, then `openai_env_file` in the library's private configuration. See the [configuration reference](configuration.md#credentials) for safe file setup and precedence.

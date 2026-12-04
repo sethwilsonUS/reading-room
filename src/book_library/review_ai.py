@@ -660,7 +660,15 @@ async def _make_client(key):
 
 
 async def _suggest(library, context, *, allow_external=True, should_continue=None, checkpoint=None, on_checkpoint=None):
+    from .ai_permissions import ExternalAIProhibitedError, require_external_ai_allowed
     from .review_assessments import validate_assessments, local_isbns, isbn, local_edition_fallback
+    target = context.get('target') if isinstance(context, dict) else None
+    work_id = target.get('work_id') if isinstance(target, dict) else None
+    if not isinstance(work_id, str) or not work_id.strip():
+        raise ExternalAIProhibitedError(
+            'Cannot run AI metadata review without a verified source work identifier.'
+        )
+    require_external_ai_allowed(library, work_id, operation='AI metadata review')
     section_only = not allow_external and context['target'].get('scope') != 'work'
     context = {**context, 'intake_section_review': section_only}
     result = {'suggestions': [], 'unresolved': [], 'assessments': [], 'book_revision': context.get('book_revision'),
@@ -752,6 +760,7 @@ async def _suggest(library, context, *, allow_external=True, should_continue=Non
                     raise ValueError('Saved provider response has an unexpected price tier.')
                 sources, _ = _external_sources(response, domains) if domains else ([], 0)
                 return response, sources
+            local_call(lambda: require_external_ai_allowed(library, work_id, operation='AI metadata review'))
             if should_continue is not None and not local_call(should_continue):
                 raise ReviewPaused()
             request_window()
@@ -774,8 +783,14 @@ async def _suggest(library, context, *, allow_external=True, should_continue=Non
                 pending = [name for name in possible if name not in checkpoint['responses']]
                 # The initial complete review retains the conservative $0.75
                 # reserve; continuation holds only stages never requested.
-                reservation = local_call(budget.reserve_review, stages=pending if checkpoint['responses'] else None)
+                before_review_reserve = lambda: require_external_ai_allowed(library, work_id, operation='AI metadata review')
+                reservation = local_call(
+                    budget.reserve_review,
+                    stages=pending if checkpoint['responses'] else None,
+                    before_reserve=before_review_reserve,
+                )
                 checkpoint['reservations'].append(reservation)
+            local_call(lambda: require_external_ai_allowed(library, work_id, operation='AI metadata review'))
             if should_continue is not None and not local_call(should_continue):
                 raise ReviewPaused()
             checkpoint['in_flight'] = stage
@@ -784,10 +799,11 @@ async def _suggest(library, context, *, allow_external=True, should_continue=Non
             remaining = None
             def before_start():
                 nonlocal remaining
+                require_external_ai_allowed(library, work_id, operation='AI metadata review')
                 remaining = request_window()
             try:
                 local_call(budget.begin_review_stage, reservation, stage, before_start=before_start)
-            except (ReviewPaused, TimeoutError):
+            except (ReviewPaused, TimeoutError, ExternalAIProhibitedError):
                 # The locked preflight ran before the ledger's start marker;
                 # this stage was never dispatched and needs no uncertain hold.
                 checkpoint['in_flight'] = None
@@ -930,6 +946,12 @@ async def _suggest(library, context, *, allow_external=True, should_continue=Non
             result['unresolved'] = [item for item in result['unresolved'] if item['field'] not in resolved]+unresolved
             # Preserve the cited report, not an alleged copy of the web page.
             result['external_report'] = {'text': _response_text(web_response), 'sources': sources}
+    except ExternalAIProhibitedError as exc:
+        if not checkpoint.get('responses') and result['status'] != 'complete' and not result['suggestions']:
+            raise
+        result['failure_reason'] = 'local_only'
+        result['status'] = 'partial' if (result['status'] == 'complete' or result['suggestions']) else 'unavailable'
+        result['warnings'].append(str(exc))
     except ReviewPaused:
         result['failure_reason'] = 'paused'
         result['status'] = 'partial' if result['status'] == 'complete' or result['suggestions'] else 'unavailable'
