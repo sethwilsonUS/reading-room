@@ -2632,3 +2632,92 @@ def test_jsonl_unicode_line_separators_path_redaction_eio_and_pending_activity_f
     rb_rescue = lib_wr.rollback_usage_migration(force=True)
     assert rb_rescue['rolled_back'] is True
     assert lib_wr.usage_migration_status()['events']['unmigrated'] == 1
+
+    # 5. Tampered work-record entries.jsonl (WorkRecordIntegrityError) with a pending dual-log activity
+    #    raises on normal rollback, but rollback --force skips the tampered project and still flushes healthy siblings.
+    from book_library.work_record.models import WorkRecordIntegrityError
+
+    lib_tamper_act = Library(tmp_path / 'tamper_pending_activity')
+    c_act = lib_tamper_act.create_course(term='Spring 2028', title='Archival Studies')
+    proj_bad = lib_tamper_act.create_project(title='Tampered Project', course_id=c_act['id'])
+    proj_good = lib_tamper_act.create_project(title='Healthy Project', course_id=c_act['id'])
+    _seed_events(lib_tamper_act, [
+        {'id': 'use_ta_pre', 'kind': 'inspected', 'title': 'Source One', 'project': 'archive-legacy'},
+    ])
+    p_ta = lib_tamper_act.propose_usage_migration()
+    lib_tamper_act.apply_usage_migration(p_ta['plan_relative_path'], confirm=True)
+
+    for target_proj, title_text in ((proj_bad, 'Bad Pending Usage'), (proj_good, 'Good Pending Usage')):
+        fired_local = {'flag': False}
+
+        def fail_once(self, *args, _f=fired_local, **kwargs):
+            if not _f['flag']:
+                _f['flag'] = True
+                raise OSError('Simulated write error')
+            return real_append(self, *args, **kwargs)
+
+        monkeypatch.setattr(WorkRecordStore, 'append', fail_once)
+        with pytest.raises(OSError, match='Simulated write error'):
+            lib_tamper_act.record_usage({
+                'kind': 'inspected',
+                'title': title_text,
+                'evidence': f'Evidence for {title_text}.',
+                'project_id': target_proj['id'],
+            })
+        monkeypatch.setattr(WorkRecordStore, 'append', real_append)
+
+    bad_log_path = lib_tamper_act.state / work_records.WORK_RECORDS_DIRNAME / proj_bad['id'] / 'entries.jsonl'
+    bad_rows = [json.loads(line) for line in bad_log_path.read_text(encoding='utf-8').split('\n') if line.strip()]
+    bad_rows[0]['summary'] = 'Tampered summary breaking hash chain'
+    bad_log_path.write_text('\n'.join(json.dumps(r) for r in bad_rows) + '\n', encoding='utf-8')
+
+    with pytest.raises(WorkRecordIntegrityError):
+        lib_tamper_act.rollback_usage_migration(force=False)
+
+    rb_ta = lib_tamper_act.rollback_usage_migration(force=True)
+    assert rb_ta['rolled_back'] is True
+    assert lib_tamper_act.usage_migration_status()['events']['unmigrated'] == 1
+    assert not work_records.pending_activities_path(lib_tamper_act, proj_good['id']).exists()
+    good_entries = lib_tamper_act.project_work_record(proj_good['id'])['entries']
+    assert any('Good Pending Usage' in e['summary'] for e in good_entries)
+    assert lib_tamper_act.verify_work_record(proj_good['id'])['valid'] is True
+
+    # 6. Tampered work-record entries.jsonl (WorkRecordIntegrityError) with a staged governance event
+    #    raises on normal rollback, but rollback --force skips the tampered project and still flushes healthy siblings.
+    lib_tamper_gov = Library(tmp_path / 'tamper_pending_gov')
+    c_gov = lib_tamper_gov.create_course(term='Fall 2028', title='Textual Criticism')
+    proj_bad_g = lib_tamper_gov.create_project(title='Tampered Gov Project', course_id=c_gov['id'])
+    proj_good_g = lib_tamper_gov.create_project(title='Healthy Gov Project', course_id=c_gov['id'])
+    _seed_events(lib_tamper_gov, [
+        {'id': 'use_tg_pre', 'kind': 'inspected', 'title': 'Source Two', 'project': 'textual-legacy'},
+    ])
+    p_tg = lib_tamper_gov.propose_usage_migration()
+    lib_tamper_gov.apply_usage_migration(p_tg['plan_relative_path'], confirm=True)
+
+    gov_projects_path = lib_tamper_gov.state / PROJECTS_STORE_FILENAME
+    gov_store_raw = json.loads(gov_projects_path.read_text(encoding='utf-8'))
+    for idx, pid in enumerate((proj_bad_g['id'], proj_good_g['id']), start=1):
+        gov_store_raw['projects'][pid]['work_record_pending_event'] = {
+            'entry_id': f'wre_tamper_gov_{idx:03d}',
+            'entry_type': 'work_record_disabled',
+            'producer': 'reading_room',
+            'summary': f'Paused work record {idx}.',
+            'details': {'enabled': False, 'retained': True},
+            'target_updates': {'work_record_enabled': False, 'updated_at': '2026-12-02T10:00:00+00:00'},
+        }
+    gov_projects_path.write_text(json.dumps(gov_store_raw, indent=2) + '\n', encoding='utf-8')
+
+    bad_gov_log = lib_tamper_gov.state / work_records.WORK_RECORDS_DIRNAME / proj_bad_g['id'] / 'entries.jsonl'
+    bad_gov_rows = [json.loads(line) for line in bad_gov_log.read_text(encoding='utf-8').split('\n') if line.strip()]
+    bad_gov_rows[0]['summary'] = 'Tampered governance log breaking hash chain'
+    bad_gov_log.write_text('\n'.join(json.dumps(r) for r in bad_gov_rows) + '\n', encoding='utf-8')
+
+    with pytest.raises(WorkRecordIntegrityError):
+        lib_tamper_gov.rollback_usage_migration(force=False)
+
+    rb_tg = lib_tamper_gov.rollback_usage_migration(force=True)
+    assert rb_tg['rolled_back'] is True
+    assert lib_tamper_gov.usage_migration_status()['events']['unmigrated'] == 1
+    good_gov_entries = lib_tamper_gov.project_work_record(proj_good_g['id'])['entries']
+    assert any(e['entry_id'] == 'wre_tamper_gov_002' for e in good_gov_entries)
+    assert lib_tamper_gov.verify_work_record(proj_good_g['id'])['valid'] is True

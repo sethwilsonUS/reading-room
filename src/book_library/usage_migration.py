@@ -520,23 +520,30 @@ def _load_projects_store_strict(lib) -> dict[str, Any]:
     return validate_projects_store_data(parsed)
 
 
-def _flush_all_pending_work_records_locked(lib, store: dict[str, Any]) -> bool:
+def _flush_all_pending_work_records_locked(lib, store: dict[str, Any], *, force: bool = False) -> bool:
     """Flush any pending work-record governance events on existing projects (caller holds writer(lib.state))."""
     pending_projects = [
         proj for proj in store['projects'].values() if proj.get('work_record_pending_event')
     ]
     if not pending_projects:
         return False
+    from .work_record.models import WorkRecordIntegrityError
     from .work_records import _flush_pending_governance_locked, work_record_store
     wr_store = work_record_store(lib)
+    flushed_any = False
     for proj in pending_projects:
-        _flush_pending_governance_locked(lib, store, proj, wr_store)
-    return True
+        try:
+            _flush_pending_governance_locked(lib, store, proj, wr_store)
+            flushed_any = True
+        except (ValueError, OSError, WorkRecordIntegrityError):
+            if not force:
+                raise
+    return flushed_any
 
 
 def _flush_all_pending_activities_locked(lib, *, force: bool = False) -> bool:
     """Flush any staged per-project work-record dual-log activities (caller holds writer(lib.state))."""
-    from .work_record.models import validate_identifier
+    from .work_record.models import WorkRecordIntegrityError, validate_identifier
     from .work_records import (
         PENDING_ACTIVITIES_PREFIX,
         WORK_RECORDS_DIRNAME,
@@ -580,7 +587,7 @@ def _flush_all_pending_activities_locked(lib, *, force: bool = False) -> bool:
         try:
             if _flush_pending_activities_locked(lib, wr_store, project_id=pid):
                 flushed_any = True
-        except (ValueError, OSError):
+        except (ValueError, OSError, WorkRecordIntegrityError):
             if not force:
                 raise
     return flushed_any
@@ -3617,7 +3624,9 @@ def rollback_usage_migration(
             if not force:
                 raise
             live_store = None
-        flushed_governance = bool(live_store is not None and _flush_all_pending_work_records_locked(lib, live_store))
+        flushed_governance = bool(
+            live_store is not None and _flush_all_pending_work_records_locked(lib, live_store, force=force)
+        )
         flushed_activities = _flush_all_pending_activities_locked(lib, force=force)
         if flushed_governance or flushed_activities:
             current_state = {
