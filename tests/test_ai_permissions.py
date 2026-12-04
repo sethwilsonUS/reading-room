@@ -5677,22 +5677,93 @@ def test_exact_sync_builds_acquisition_lookup_once_across_multiple_bindings(tmp_
             fail_once['armed'] = False
             raise OSError('synthetic post-replace fsync failure')
 
-    reloads = 0
+    seen_reload_stores: list[object] = []
 
-    def count_reloads(state):
-        nonlocal reloads
-        reloads += 1
-        return real_read_store(state)
+    def spy_reload_bind(*args, **kwargs):
+        seen_reload_stores.append(kwargs.get('store'))
+        return real_bind(*args, **kwargs)
 
     monkeypatch.setattr(ai_permissions, '_write_store', fail_after_store_replace)
-    monkeypatch.setattr(ai_permissions, '_read_store', count_reloads)
+    monkeypatch.setattr(ai_permissions, 'bind_acquisition_to_work', spy_reload_bind)
     sync_res = lib_fail.sync(semantic=False)
     assert any(w.get('kind') == 'ai_permission_bind' for w in sync_res.get('warnings', []))
-    assert reloads >= 2
+    assert len(seen_reload_stores) >= 2
+    assert seen_reload_stores[0] is not None and seen_reload_stores[1] is not None
+    assert seen_reload_stores[1] is not seen_reload_stores[0]
     saved_after_reload = read_json(lib_fail.state / 'ai-permissions.json')
     assert saved_after_reload['works'][open_a]['permission'] == 'local_only'
     assert saved_after_reload['works'][extra_wid]['permission'] == 'local_only'
     assert 'pending_history' not in saved_after_reload
+
+    # Pre-write failure: if Bind #1 raises BEFORE writing ai-permissions.json, invalidating
+    # perm_store ensures Bind #2 reloads clean disk state and does NOT commit Bind #1's
+    # failed in-memory mutation.
+    monkeypatch.setattr(ai_permissions, '_write_store', real_write_store)
+    monkeypatch.setattr(ai_permissions, 'bind_acquisition_to_work', real_bind)
+    lib_pre, open_p, _, _, _ = two_book_library(tmp_path / 'sync_pre_write_err')
+    extra_p = docx(lib_pre.root / 'ExtraPre' / 'extra_pre.docx', [('Heading1', 'Ch 1'), 'Extra pre-write prose.'])
+    lib_pre.sync(semantic=False)
+    cat_p = lib_pre._catalog()
+    open_p_path = Path(next(rec['path'] for rec in cat_p['files'].values() if rec['work_id'] == open_p))
+    extra_p_wid = next(rec['work_id'] for rec in cat_p['files'].values() if rec['path'] == str(extra_p))
+    (lib_pre.state / 'acquisitions').mkdir(parents=True, exist_ok=True)
+    atomic_json(
+        lib_pre.state / 'acquisitions' / 'acq_pre_1.json',
+        {
+            'schema_version': 1,
+            'id': 'acq_pre_1',
+            'folder': str(open_p_path.parent),
+            'provider': 'university_library',
+            'provider_id': 'pre-1',
+            'source_label': 'University Library e-resource',
+            'metadata': {'title': 'Open Public Domain Volume'},
+            'files': [{'path': str(open_p_path), 'sequence': 0}],
+            'provenance': {'institutional_license': True},
+            'inspection_evidence': [],
+            'discrepancies': [],
+        },
+    )
+    atomic_json(
+        lib_pre.state / 'acquisitions' / 'acq_pre_2.json',
+        {
+            'schema_version': 1,
+            'id': 'acq_pre_2',
+            'folder': str(extra_p.parent),
+            'provider': 'university_library',
+            'provider_id': 'pre-2',
+            'source_label': 'University Library e-resource',
+            'metadata': {'title': 'Extra Pre'},
+            'files': [{'path': str(extra_p), 'sequence': 0}],
+            'provenance': {'institutional_license': True},
+            'inspection_evidence': [],
+            'discrepancies': [],
+        },
+    )
+    seen_pre_stores: list[object] = []
+    pre_fail_once = {'armed': True}
+
+    def fail_before_first_write(state, store_arg):
+        if pre_fail_once['armed']:
+            pre_fail_once['armed'] = False
+            raise OSError('synthetic pre-write failure')
+        return real_write_store(state, store_arg)
+
+    def spy_pre_bind(*args, **kwargs):
+        seen_pre_stores.append((args[2], kwargs.get('store')))
+        return real_bind(*args, **kwargs)
+
+    monkeypatch.setattr(ai_permissions, '_write_store', fail_before_first_write)
+    monkeypatch.setattr(ai_permissions, 'bind_acquisition_to_work', spy_pre_bind)
+    pre_res = lib_pre.sync(semantic=False)
+    assert any(w.get('kind') == 'ai_permission_bind' for w in pre_res.get('warnings', []))
+    assert len(seen_pre_stores) >= 2
+    failed_wid = seen_pre_stores[0][0]
+    succeeded_wid = seen_pre_stores[1][0]
+    assert failed_wid != succeeded_wid
+    assert seen_pre_stores[1][1] is not seen_pre_stores[0][1]
+    saved_pre = read_json(lib_pre.state / 'ai-permissions.json')
+    assert failed_wid not in saved_pre['works']
+    assert saved_pre['works'][succeeded_wid]['permission'] == 'local_only'
 
 
 def test_semantic_engine_flip_from_local_to_openai_enforces_paid_blocker_before_batch(tmp_path, monkeypatch):
@@ -6095,6 +6166,38 @@ def test_other_source_becoming_local_only_keeps_eligible_intake_semantic_retryab
     published = semantic_library._current(lib)
     assert wid_b in published.get('works', {})
     assert wid_a not in published.get('works', {})
+
+    # Contrast: if THIS intake's own work is restricted (raising ExternalAIProhibitedError)
+    # and then loosened with confirmation (setting semantic_disarmed_by_permission_change)
+    # before the handler runs, it must stay not_requested and advance to reviewing (not paused).
+    root2 = tmp_path / 'disarmed_prohibited'
+    src_c = docx(root2 / 'DisarmedC' / 'c.docx', [('Heading1', 'Ch 1'), 'SOURCE_C_PROSE_4103'])
+    lib2 = Library(root2)
+    accept_budget(lib2)
+    semantic_library.configure_engine(lib2, 'openai', approval_evidence='Synthetic OpenAI approval')
+    job_c = lib2.intake(src_c.parent, review_metadata=False)
+    assert intake.run_next(lib2) is True  # _index C
+    jc_path = lib2.state / 'intakes' / (job_c['id'] + '.json')
+    wid_c = read_json(jc_path)['work_ids'][0]
+
+    def restrict_loosen_and_raise(lib_arg, **_kwargs):
+        lib_arg.set_ai_permission(wid_c, 'local_only', reason='Temporarily local.', origin='user_choice')
+        lib_arg.set_ai_permission(
+            wid_c,
+            'external_allowed',
+            reason='Restored with confirmation.',
+            origin='user_choice',
+            confirm_less_restrictive=True,
+        )
+        raise ExternalAIProhibitedError('Stopped while temporarily local-only.')
+
+    monkeypatch.setattr(semantic_library, 'build_index', restrict_loosen_and_raise)
+    intake._semantic(lib2, job_c['id'])
+    after_c = read_json(jc_path)
+    assert after_c['readiness']['semantic'] == 'not_requested'
+    assert after_c['stage'] == 'reviewing'
+    assert after_c['status'] != 'paused'
+    assert not after_c.get('semantic_retry_required')
 
 
 def test_snapshot_single_permission_read_allowed_set_unchanged_recheck_and_atomic_rollback(tmp_path, monkeypatch):

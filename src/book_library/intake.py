@@ -1273,6 +1273,13 @@ def _semantic(lib, intake_id):
                 job.update(stage='reviewing', active_operation=None)
                 _save(lib, job)
                 return
+            if job.get('semantic_disarmed_by_permission_change'):
+                job['readiness']['semantic'] = 'not_requested'
+                job['semantic_refresh_pending'] = False
+                job.pop('disk_guard', None)
+                job.update(stage='reviewing', active_operation=None)
+                _save(lib, job)
+                return
             job['readiness']['semantic'] = 'pending'
             job['semantic_retry_required'] = True
             job['semantic_reason'] = (
