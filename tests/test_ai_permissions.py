@@ -6208,7 +6208,7 @@ def test_snapshot_single_permission_read_allowed_set_unchanged_recheck_and_atomi
     accept_budget(lib)
     semantic_library.configure_engine(lib, 'openai', approval_evidence='Synthetic OpenAI approval')
     monkeypatch.setattr(semantic, 'api_key', lambda _state: 'synthetic-key-never-sent')
-    fake_openai_embeddings(monkeypatch)
+    embed_calls = fake_openai_embeddings(monkeypatch)
 
     # 1. _snapshot_identity reads local_only_work_ids only ONCE and derives restricted_files from that set.
     real_local_only_works = semantic_library.local_only_work_ids
@@ -6310,6 +6310,9 @@ def test_snapshot_single_permission_read_allowed_set_unchanged_recheck_and_atomi
     assert rolled['generation'] == gen1['generation']
     assert semantic_library._current(lib)['generation'] == gen1['generation']
     assert read_json(lib.state / 'semantic.json')['generation'] == gen1['generation']
+    submitted_texts = [t for call in embed_calls for t in call['texts']]
+    assert any('OPEN_PUBLIC_CANARY_1001' in t for t in submitted_texts)
+    assert not any('SECRET_LOCAL_ONLY_CANARY_94721' in t for t in submitted_texts)
 
 
 def test_semantic_build_needed_and_sync_rebuild_malformed_work_id_metadata(tmp_path, monkeypatch):
@@ -6317,15 +6320,23 @@ def test_semantic_build_needed_and_sync_rebuild_malformed_work_id_metadata(tmp_p
     accept_budget(lib)
     semantic_library.configure_engine(lib, 'openai', approval_evidence='Synthetic OpenAI approval')
     monkeypatch.setattr(semantic, 'api_key', lambda _state: 'synthetic-key-never-sent')
-    fake_openai_embeddings(monkeypatch)
+    embed_calls = fake_openai_embeddings(monkeypatch)
 
     gen1 = semantic_library.build_index(lib)
     assert gen1['changed'] is True
     assert open_id in gen1['works']
     assert gen1['excluded_local_only_work_ids'] == [restricted_id]
+    cat = lib._catalog()
+    open_fid = next(fid for fid, rec in cat['files'].items() if rec.get('work_id') == open_id)
+    restricted_fid = next(fid for fid, rec in cat['files'].items() if rec.get('work_id') == restricted_id)
+    assert gen1['excluded_local_only_file_ids'] == [restricted_fid]
 
     # Control: valid matching sharded metadata preserves the unchanged preflight path.
     assert disk_guard.semantic_build_needed(lib) is False
+
+    # Valid legacy files map (without authorized_files) stays accepted by _generation_authorized_files().
+    legacy_valid_only_files = {'files': {open_fid: {'sha256': cat['files'][open_fid]['sha256']}}}
+    assert semantic_library._generation_authorized_files(legacy_valid_only_files) == {open_fid}
 
     # Malformed legacy work_ids=[{}] must NOT raise TypeError in semantic_build_needed(),
     # lib.sync(semantic=True), or build_index(); it must trigger a clean rebuild.
@@ -6341,6 +6352,7 @@ def test_semantic_build_needed_and_sync_rebuild_malformed_work_id_metadata(tmp_p
         'exact_generation': gen1['exact_generation'],
         'allowed_file_ids': None,
         'excluded_local_only_work_ids': [restricted_id],
+        'excluded_local_only_file_ids': [restricted_fid],
         'work_ids': [{}],
         'windows': 1,
     }
@@ -6354,6 +6366,7 @@ def test_semantic_build_needed_and_sync_rebuild_malformed_work_id_metadata(tmp_p
     assert open_id in rebuilt_sync['works']
     assert restricted_id not in rebuilt_sync['works']
     assert rebuilt_sync['excluded_local_only_work_ids'] == [restricted_id]
+    assert rebuilt_sync['excluded_local_only_file_ids'] == [restricted_fid]
     assert disk_guard.semantic_build_needed(lib) is False
 
     # Malformed excluded_local_only_work_ids=[{}] must also require a rebuild without TypeError.
@@ -6368,11 +6381,23 @@ def test_semantic_build_needed_and_sync_rebuild_malformed_work_id_metadata(tmp_p
     assert rebuilt_direct['excluded_local_only_work_ids'] == [restricted_id]
     assert disk_guard.semantic_build_needed(lib) is False
 
-    # Malformed authorized_files=[{}] or files=[{}] must NOT pass the unchanged shortcut;
-    # both semantic_build_needed() and build_index() must require and perform a clean rebuild.
-    for bad_key in ('authorized_files', 'files'):
-        prev_gen = read_json(current_path)['generation']
-        atomic_json(current_path, {**read_json(current_path), bad_key: [{}]})
+    # Malformed authorized_files=[{}], files=[{}], missing files, files missing sha256,
+    # or stale/malformed excluded_local_only_file_ids must NOT pass the unchanged shortcut
+    # (nor crash _validate_files with KeyError); each triggers a clean rebuild.
+    bad_mutations = [
+        lambda cur: {**cur, 'authorized_files': [{}]},
+        lambda cur: {**cur, 'files': [{}]},
+        lambda cur: {k: v for k, v in cur.items() if k != 'files'},
+        lambda cur: {**cur, 'files': {open_fid: {}}},
+        lambda cur: {**cur, 'authorized_files': {open_fid: {'sha256': ''}}},
+        lambda cur: {**cur, 'excluded_local_only_file_ids': [{}]},
+        lambda cur: {**cur, 'excluded_local_only_file_ids': [restricted_fid, 'file_stale_0001']},
+        lambda cur: {**cur, 'excluded_local_only_file_ids': []},
+    ]
+    for mutate in bad_mutations:
+        cur_before = read_json(current_path)
+        prev_gen = cur_before['generation']
+        atomic_json(current_path, mutate(cur_before))
         assert disk_guard.semantic_build_needed(lib) is True
         est = semantic_library.estimate_update_disk(lib)
         assert est['estimated_written_bytes'] > 0
@@ -6382,7 +6407,90 @@ def test_semantic_build_needed_and_sync_rebuild_malformed_work_id_metadata(tmp_p
         assert isinstance(rebuilt_bad['authorized_files'], dict)
         assert isinstance(rebuilt_bad['files'], dict)
         assert open_id in rebuilt_bad['works']
+        assert rebuilt_bad['excluded_local_only_file_ids'] == [restricted_fid]
         assert disk_guard.semantic_build_needed(lib) is False
+
+    submitted_texts = [t for call in embed_calls for t in call['texts']]
+    assert any('OPEN_PUBLIC_CANARY_1001' in t for t in submitted_texts)
+    assert not any('SECRET_LOCAL_ONLY_CANARY_94721' in t for t in submitted_texts)
+
+
+def test_merge_intake_scope_recovers_prior_files_when_authorized_files_malformed(tmp_path, monkeypatch):
+    lib, work_a, restricted_id, _, _ = two_book_library(tmp_path / 'scoped_repair')
+    book_b = docx(
+        lib.root / 'SecondOpen' / 'second.docx',
+        [('Heading1', 'Ch 1'), 'SECOND_OPEN_CANARY_7788'],
+    )
+    lib.sync(semantic=False)
+    accept_budget(lib)
+    semantic_library.configure_engine(lib, 'openai', approval_evidence='Synthetic OpenAI approval')
+    monkeypatch.setattr(semantic, 'api_key', lambda _state: 'synthetic-key-never-sent')
+    embed_calls = fake_openai_embeddings(monkeypatch)
+
+    cat = lib._catalog()
+    fid_a = next(fid for fid, rec in cat['files'].items() if rec.get('work_id') == work_a)
+    fid_b = next(fid for fid, rec in cat['files'].items() if rec['path'] == str(book_b))
+    work_b = cat['files'][fid_b]['work_id']
+    sha_a = cat['files'][fid_a]['sha256']
+    sha_b = cat['files'][fid_b]['sha256']
+
+    # Build an initial intake-scoped generation containing Book A only.
+    gen_a = semantic_library.build_index(
+        lib,
+        allowed_file_ids=[fid_a],
+        source_bindings={fid_a: {'sha256': sha_a}},
+    )
+    assert work_a in gen_a['works']
+    assert work_b not in gen_a['works']
+    assert restricted_id not in gen_a['works']
+
+    # Corrupt authorized_files while leaving files intact for Book A, then run a scoped build for Book B.
+    current_path = lib.state / 'semantic' / 'current.json'
+    corrupted = {**read_json(current_path), 'authorized_files': [{}]}
+    atomic_json(current_path, corrupted)
+    assert disk_guard.semantic_build_needed(
+        lib,
+        allowed_file_ids=[fid_b],
+        source_bindings={fid_b: {'sha256': sha_b}},
+    ) is True
+
+    gen_ab = semantic_library.build_index(
+        lib,
+        allowed_file_ids=[fid_b],
+        source_bindings={fid_b: {'sha256': sha_b}},
+    )
+    assert gen_ab['changed'] is True
+    assert work_a in gen_ab['works']
+    assert work_b in gen_ab['works']
+    assert fid_a in gen_ab['authorized_files'] and fid_b in gen_ab['authorized_files']
+    assert fid_a in gen_ab['files'] and fid_b in gen_ab['files']
+    assert restricted_id not in gen_ab['works']
+
+    # Partially malformed authorized_files dict also recovers valid entries from files alongside valid auth entries.
+    partial_bad = {**gen_ab, 'authorized_files': {fid_a: {}}}
+    merged_partial, _ = semantic_library._merge_intake_scope(
+        lib, [fid_b], partial_bad, 'openai', {fid_b: {'sha256': sha_b}}
+    )
+    assert sorted(merged_partial) == sorted([fid_a, fid_b])
+
+    # Cross-engine and local-only protections still apply during fallback recovery.
+    wrong_engine_cur = {**gen_ab, 'engine': 'local', 'authorized_files': [{}]}
+    merged_wrong_eng, _ = semantic_library._merge_intake_scope(
+        lib, [fid_b], wrong_engine_cur, 'openai', {fid_b: {'sha256': sha_b}}
+    )
+    assert merged_wrong_eng == [fid_b]
+
+    lib.set_ai_permission(work_a, 'local_only', reason='A became restricted.', origin='institutional_license')
+    restricted_fallback_cur = {**gen_ab, 'authorized_files': [{}]}
+    merged_restricted, _ = semantic_library._merge_intake_scope(
+        lib, [fid_b], restricted_fallback_cur, 'openai', {fid_b: {'sha256': sha_b}}
+    )
+    assert merged_restricted == [fid_b]
+
+    submitted_texts = [t for call in embed_calls for t in call['texts']]
+    assert any('OPEN_PUBLIC_CANARY_1001' in t for t in submitted_texts)
+    assert any('SECOND_OPEN_CANARY_7788' in t for t in submitted_texts)
+    assert not any('SECRET_LOCAL_ONLY_CANARY_94721' in t for t in submitted_texts)
 
 
 def test_build_index_prepublish_checks_empty_work_and_exclusion_drift(tmp_path, monkeypatch):
@@ -6395,7 +6503,7 @@ def test_build_index_prepublish_checks_empty_work_and_exclusion_drift(tmp_path, 
     accept_budget(lib)
     semantic_library.configure_engine(lib, 'openai', approval_evidence='Synthetic OpenAI approval')
     monkeypatch.setattr(semantic, 'api_key', lambda _state: 'synthetic-key-never-sent')
-    fake_openai_embeddings(monkeypatch)
+    embed_calls = fake_openai_embeddings(monkeypatch)
 
     cat = lib._catalog()
     by_name = {Path(rec['path']).name: (fid, rec['work_id']) for fid, rec in cat['files'].items()}
@@ -6471,6 +6579,12 @@ def test_build_index_prepublish_checks_empty_work_and_exclusion_drift(tmp_path, 
     assert fired['loosen_restricted'] is True
     assert semantic_library._current(lib)['generation'] == gen2['generation']
 
+    # While restricted_id was local-only (including through gen1, gen2, and the aborted build),
+    # no request to the external embedder ever contained its canary text.
+    pre_loosen_texts = [t for call in embed_calls for t in call['texts']]
+    assert any('NORMAL_PREPUBLISH_PROSE_8801' in t for t in pre_loosen_texts)
+    assert not any('RESTRICTED_PROSE_8802' in t for t in pre_loosen_texts)
+
     # Retrying replans cleanly and publishes the newly eligible work while keeping empty_id excluded.
     monkeypatch.setattr(semantic_library, '_build_semantic_shard', real_build_shard)
     gen3 = semantic_library.build_index(lib)
@@ -6480,6 +6594,8 @@ def test_build_index_prepublish_checks_empty_work_and_exclusion_drift(tmp_path, 
     assert empty_id not in gen3['works']
     assert empty_fid not in gen3['authorized_files']
     assert gen3['excluded_local_only_work_ids'] == [empty_id]
+    post_loosen_texts = [t for call in embed_calls for t in call['texts']]
+    assert any('RESTRICTED_PROSE_8802' in t for t in post_loosen_texts)
 
 
 def test_intake_semantic_finalizer_rechecks_local_only_and_disarmed_state(tmp_path, monkeypatch):

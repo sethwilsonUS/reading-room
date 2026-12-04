@@ -140,20 +140,29 @@ def _generation_work_ids(info, *, allow_empty: bool = False) -> set[str] | None:
     return _valid_work_id_set(info.get('work_ids'), allow_empty=allow_empty)
 
 
+def _valid_file_bindings(raw) -> bool:
+    return isinstance(raw, dict) and all(
+        isinstance(fid, str)
+        and bool(fid)
+        and isinstance(binding, dict)
+        and isinstance(binding.get('sha256'), str)
+        and bool(binding.get('sha256'))
+        for fid, binding in raw.items()
+    )
+
+
 def _generation_authorized_files(info) -> set[str] | None:
     if not isinstance(info, dict):
         return None
-    result: set[str] = set()
-    for key in ('authorized_files', 'files'):
-        if key not in info:
-            continue
-        raw = info[key]
-        if not isinstance(raw, dict):
+    raw_files = info.get('files')
+    if not _valid_file_bindings(raw_files):
+        return None
+    result = set(raw_files)
+    if 'authorized_files' in info:
+        raw_auth = info['authorized_files']
+        if not _valid_file_bindings(raw_auth):
             return None
-        for fid, binding in raw.items():
-            if not isinstance(fid, str) or not fid or not isinstance(binding, dict):
-                return None
-            result.add(fid)
+        result.update(raw_auth)
     return result
 
 
@@ -2023,15 +2032,23 @@ def _merge_intake_scope(lib, file_ids, current, engine, source_bindings=None):
         bindings[fid] = {'sha256': binding['sha256']}
     # Reuse already-published permission only for the same provider and exact
     # same source bytes. Retain these bindings through snapshot construction.
-    raw_prior = current.get('authorized_files') if 'authorized_files' in current else current.get('files', {})
-    prior_bindings = raw_prior if (current.get('engine') == engine and isinstance(raw_prior, dict)) else {}
-    for fid, binding in prior_bindings.items():
-        if not isinstance(fid, str) or not fid or not isinstance(binding, dict) or fid in restricted_files:
-            continue
-        record = catalog.get(fid, {})
-        if (record.get('sha256') == binding.get('sha256') and record.get('available')
-                and record.get('state') == 'ready'):
-            bindings[fid] = {'sha256': binding['sha256']}
+    prior_sources = []
+    if current.get('engine') == engine:
+        for key in ('files', 'authorized_files'):
+            raw_map = current.get(key)
+            if isinstance(raw_map, dict):
+                prior_sources.append(raw_map)
+    for source_map in prior_sources:
+        for fid, binding in source_map.items():
+            if not isinstance(fid, str) or not fid or not isinstance(binding, dict) or fid in restricted_files:
+                continue
+            sha = binding.get('sha256')
+            if not isinstance(sha, str) or not sha:
+                continue
+            record = catalog.get(fid, {})
+            if (record.get('sha256') == sha and record.get('available')
+                    and record.get('state') == 'ready'):
+                bindings[fid] = {'sha256': sha}
     return sorted(bindings), bindings
 
 
@@ -2145,8 +2162,10 @@ def estimate_update_disk(
     restricted_works = local_only_work_ids(lib, catalog=cat) if external else set()
     restricted_files = local_only_file_ids(lib, catalog=cat, restricted_works=restricted_works) if external else set()
     current_excluded = sorted(restricted_works)
+    current_excluded_files = sorted(restricted_files)
     current_indexed_works = _generation_work_ids(current, allow_empty=not bool(current.get('windows')))
     current_excluded_valid = _valid_work_id_set(current.get('excluded_local_only_work_ids', []), allow_empty=True)
+    current_excluded_files_valid = _valid_work_id_set(current.get('excluded_local_only_file_ids', []), allow_empty=True)
     current_auth_files = _generation_authorized_files(current)
 
     # When not forced and all published artifacts are intact for the matching exact
@@ -2157,10 +2176,12 @@ def estimate_update_disk(
         and current_ready
         and current_indexed_works is not None
         and current_excluded_valid is not None
+        and current_excluded_files_valid is not None
         and current_auth_files is not None
         and current.get('exact_generation') == exact_active.get('generation')
         and current.get('allowed_file_ids') == allowed_file_ids
         and sorted(current_excluded_valid) == current_excluded
+        and sorted(current_excluded_files_valid) == current_excluded_files
         and not (current_indexed_works & restricted_works)
         and not (current_auth_files & restricted_files)
         and (allowed_file_ids is None or current.get('authorized_files') == source_bindings)
@@ -2762,14 +2783,17 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                 current_excluded = []
             current_indexed_works = _generation_work_ids(current, allow_empty=not bool(current.get('windows')))
             current_excluded_valid = _valid_work_id_set(current.get('excluded_local_only_work_ids', []), allow_empty=True)
+            current_excluded_files_valid = _valid_work_id_set(current.get('excluded_local_only_file_ids', []), allow_empty=True)
             current_auth_files = _generation_authorized_files(current)
             if (not force and current.get('engine') == engine
                     and current_indexed_works is not None
                     and current_excluded_valid is not None
+                    and current_excluded_files_valid is not None
                     and current_auth_files is not None
                     and current.get('exact_generation') == lib._active().get('generation')
                     and current.get('allowed_file_ids') == allowed_file_ids
                     and sorted(current_excluded_valid) == current_excluded
+                    and sorted(current_excluded_files_valid) == sorted(current_restricted_files)
                     and not (current_indexed_works & current_restricted_works)
                     and not (current_auth_files & current_restricted_files)
                     and (allowed_file_ids is None or current.get('authorized_files') == source_bindings)):
@@ -2790,6 +2814,7 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                         if (
                             current.get('exact_generation') == lib._active().get('generation')
                             and sorted(current_excluded_valid) == sorted(live_restricted_works)
+                            and sorted(current_excluded_files_valid) == sorted(live_restricted_files)
                             and not (current_indexed_works & live_restricted_works)
                             and not (current_auth_files & live_restricted_files)
                         ):

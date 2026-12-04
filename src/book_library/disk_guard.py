@@ -2145,6 +2145,7 @@ def semantic_build_needed(lib, *, force: bool = False, allowed_file_ids=None, so
         return True
     current_indexed_works = _generation_work_ids(current, allow_empty=not bool(current.get('windows')))
     current_excluded_valid = _valid_work_id_set(current.get('excluded_local_only_work_ids', []), allow_empty=True)
+    current_excluded_files_valid = _valid_work_id_set(current.get('excluded_local_only_file_ids', []), allow_empty=True)
     current_auth_files = _generation_authorized_files(current)
     exact_gen = lib._active().get('generation')
     if (
@@ -2152,10 +2153,12 @@ def semantic_build_needed(lib, *, force: bool = False, allowed_file_ids=None, so
         and exact_gen
         and current_indexed_works is not None
         and current_excluded_valid is not None
+        and current_excluded_files_valid is not None
         and current_auth_files is not None
         and current.get('exact_generation') == exact_gen
         and current.get('allowed_file_ids') == merged_ids
         and sorted(current_excluded_valid) == current_excluded
+        and sorted(current_excluded_files_valid) == sorted(restricted_files)
         and not (current_indexed_works & restricted_works)
         and not (current_auth_files & restricted_files)
         and (merged_ids is None or current.get('authorized_files') == merged_bindings)
