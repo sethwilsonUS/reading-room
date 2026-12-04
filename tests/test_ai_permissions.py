@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 import numpy as np
 import pytest
 
-from book_library import ai_permissions, cli, intake, public_config, review_ai, review_jobs, semantic, semantic_library
+from book_library import ai_permissions, cli, disk_guard, intake, public_config, review_ai, review_jobs, semantic, semantic_library
 from book_library.ai_permissions import (
     ExternalAIProhibitedError,
     PermissionConfirmationRequiredError,
@@ -6246,27 +6246,54 @@ def test_snapshot_single_permission_read_allowed_set_unchanged_recheck_and_atomi
     assert effective_calls == 3  # once in planning, once in embedding, once in shard build
 
     # 3. Unchanged-build acceptance rechecks permission exclusions under writer(lib.state) after _generation_ready.
+    # Keep semantic_build_needed() preflight intact and trigger the edit ONLY when build_index() validates
+    # its unchanged candidate, so removing the locked recheck inside build_index() fails this test.
     monkeypatch.setattr(semantic_library, '_effective_allowed_files', real_effective_allowed)
     real_gen_ready = semantic_library._generation_ready
-    restricted_during_ready = {'done': False}
+    real_build_needed = disk_guard.semantic_build_needed
+    unchanged_probe = {
+        'in_preflight': False,
+        'preflight_result': None,
+        'ready_calls': 0,
+        'restricted_on_call': None,
+    }
+
+    def spy_build_needed(*args, **kwargs):
+        unchanged_probe['in_preflight'] = True
+        try:
+            needed = real_build_needed(*args, **kwargs)
+            unchanged_probe['preflight_result'] = needed
+            return needed
+        finally:
+            unchanged_probe['in_preflight'] = False
 
     def restrict_during_ready(root_arg, current_arg):
         ok = real_gen_ready(root_arg, current_arg)
-        if ok and not restricted_during_ready['done']:
-            restricted_during_ready['done'] = True
-            lib.set_ai_permission(open_id_2, 'local_only', reason='Restricted during _generation_ready.', origin='user_choice')
+        unchanged_probe['ready_calls'] += 1
+        if ok and not unchanged_probe['in_preflight'] and unchanged_probe['restricted_on_call'] is None:
+            unchanged_probe['restricted_on_call'] = unchanged_probe['ready_calls']
+            lib.set_ai_permission(
+                open_id_2,
+                'local_only',
+                reason='Restricted during unchanged candidate validation.',
+                origin='user_choice',
+            )
         return ok
 
+    monkeypatch.setattr(disk_guard, 'semantic_build_needed', spy_build_needed)
     monkeypatch.setattr(semantic_library, '_generation_ready', restrict_during_ready)
     gen2 = semantic_library.build_index(lib)
-    assert restricted_during_ready['done'] is True
+    assert unchanged_probe['preflight_result'] is False
+    assert unchanged_probe['restricted_on_call'] == 2
     assert gen2['changed'] is True
     assert gen2['generation'] != gen1['generation']
     assert open_id_2 not in gen2['works']
     assert open_id in gen2['works']
+    assert open_id_2 in gen2['excluded_local_only_work_ids']
 
     # 4. Rollback computes permission-dependent coverage BEFORE publishing current.json so a malformed
     # permission store leaves the active generation and semantic.json untouched.
+    monkeypatch.setattr(disk_guard, 'semantic_build_needed', real_build_needed)
     monkeypatch.setattr(semantic_library, '_generation_ready', real_gen_ready)
     perm_path = lib.state / 'ai-permissions.json'
     original_perm_text = perm_path.read_text(encoding='utf-8')
@@ -6283,3 +6310,282 @@ def test_snapshot_single_permission_read_allowed_set_unchanged_recheck_and_atomi
     assert rolled['generation'] == gen1['generation']
     assert semantic_library._current(lib)['generation'] == gen1['generation']
     assert read_json(lib.state / 'semantic.json')['generation'] == gen1['generation']
+
+
+def test_semantic_build_needed_and_sync_rebuild_malformed_work_id_metadata(tmp_path, monkeypatch):
+    lib, open_id, restricted_id, _, _ = two_book_library(tmp_path / 'malformed_gen_meta')
+    accept_budget(lib)
+    semantic_library.configure_engine(lib, 'openai', approval_evidence='Synthetic OpenAI approval')
+    monkeypatch.setattr(semantic, 'api_key', lambda _state: 'synthetic-key-never-sent')
+    fake_openai_embeddings(monkeypatch)
+
+    gen1 = semantic_library.build_index(lib)
+    assert gen1['changed'] is True
+    assert open_id in gen1['works']
+    assert gen1['excluded_local_only_work_ids'] == [restricted_id]
+
+    # Control: valid matching sharded metadata preserves the unchanged preflight path.
+    assert disk_guard.semantic_build_needed(lib) is False
+
+    # Malformed legacy work_ids=[{}] must NOT raise TypeError in semantic_build_needed(),
+    # lib.sync(semantic=True), or build_index(); it must trigger a clean rebuild.
+    current_path = lib.state / 'semantic' / 'current.json'
+    legacy_gen_id = 'sem_' + 'a' * 20
+    malformed_legacy = {
+        'generation': legacy_gen_id,
+        'engine': 'openai',
+        'config': gen1['config'],
+        'window_tokenizer': gen1['window_tokenizer'],
+        'window_tokenizer_revision': gen1['window_tokenizer_revision'],
+        'window_max_tokens': gen1['window_max_tokens'],
+        'exact_generation': gen1['exact_generation'],
+        'allowed_file_ids': None,
+        'excluded_local_only_work_ids': [restricted_id],
+        'work_ids': [{}],
+        'windows': 1,
+    }
+    atomic_json(current_path, malformed_legacy)
+    assert disk_guard.semantic_build_needed(lib) is True
+
+    sync_result = lib.sync(semantic=True)
+    rebuilt_sync = sync_result['semantic']
+    assert rebuilt_sync['changed'] is True
+    assert rebuilt_sync['generation'] != legacy_gen_id
+    assert open_id in rebuilt_sync['works']
+    assert restricted_id not in rebuilt_sync['works']
+    assert rebuilt_sync['excluded_local_only_work_ids'] == [restricted_id]
+    assert disk_guard.semantic_build_needed(lib) is False
+
+    # Malformed excluded_local_only_work_ids=[{}] must also require a rebuild without TypeError.
+    malformed_excluded = {**read_json(current_path), 'excluded_local_only_work_ids': [{}]}
+    atomic_json(current_path, malformed_excluded)
+    assert disk_guard.semantic_build_needed(lib) is True
+
+    rebuilt_direct = semantic_library.build_index(lib)
+    assert rebuilt_direct['changed'] is True
+    assert rebuilt_direct['generation'] != rebuilt_sync['generation']
+    assert open_id in rebuilt_direct['works']
+    assert rebuilt_direct['excluded_local_only_work_ids'] == [restricted_id]
+    assert disk_guard.semantic_build_needed(lib) is False
+
+
+def test_build_index_prepublish_checks_empty_work_and_exclusion_drift(tmp_path, monkeypatch):
+    root = tmp_path / 'empty_work_prepublish'
+    p_normal = docx(root / 'NormalVol' / 'normal.docx', [('Heading1', 'Ch 1'), 'NORMAL_PREPUBLISH_PROSE_8801'])
+    p_empty = docx(root / 'BlankVol' / 'blank.docx', [])
+    p_restricted = docx(root / 'RestrictedVol' / 'restricted.docx', [('Heading1', 'Ch 1'), 'RESTRICTED_PROSE_8802'])
+    lib = Library(root)
+    lib.sync(semantic=False)
+    accept_budget(lib)
+    semantic_library.configure_engine(lib, 'openai', approval_evidence='Synthetic OpenAI approval')
+    monkeypatch.setattr(semantic, 'api_key', lambda _state: 'synthetic-key-never-sent')
+    fake_openai_embeddings(monkeypatch)
+
+    cat = lib._catalog()
+    by_name = {Path(rec['path']).name: (fid, rec['work_id']) for fid, rec in cat['files'].items()}
+    normal_fid, normal_id = by_name['normal.docx']
+    empty_fid, empty_id = by_name['blank.docx']
+    _, restricted_id = by_name['restricted.docx']
+    assert cat['files'][empty_fid]['state'] == 'ready' and cat['files'][empty_fid]['available']
+
+    lib.set_ai_permission(restricted_id, 'local_only', reason='Initially local-only.', origin='institutional_license')
+
+    # 1. With unchanged permissions, the eligible empty work's ready file stays in authorized_files
+    # even though it produces no shard in works.
+    gen1 = semantic_library.build_index(lib)
+    assert gen1['changed'] is True
+    assert normal_id in gen1['works']
+    assert empty_id not in gen1['works']
+    assert restricted_id not in gen1['works']
+    assert normal_fid in gen1['files'] and normal_fid in gen1['authorized_files']
+    assert empty_fid not in gen1['files'] and empty_fid in gen1['authorized_files']
+    assert gen1['excluded_local_only_work_ids'] == [restricted_id]
+
+    # 2. If the empty work becomes local-only after planning and before publication,
+    # build_index refuses to publish stale authorized_files containing empty_fid.
+    real_build_shard = semantic_library._build_semantic_shard
+    fired = {'restrict_empty': False, 'loosen_restricted': False}
+
+    def restrict_empty_before_publish(*args, **kwargs):
+        result = real_build_shard(*args, **kwargs)
+        if not fired['restrict_empty']:
+            fired['restrict_empty'] = True
+            lib.set_ai_permission(
+                empty_id,
+                'local_only',
+                reason='Empty work became local-only before publication.',
+                origin='institutional_license',
+            )
+        return result
+
+    monkeypatch.setattr(semantic_library, '_build_semantic_shard', restrict_empty_before_publish)
+    with pytest.raises(ExternalAIProhibitedError):
+        semantic_library.build_index(lib, force=True)
+    assert fired['restrict_empty'] is True
+    assert semantic_library._current(lib)['generation'] == gen1['generation']
+
+    # Retrying after the refusal replans cleanly without empty_fid in authorized_files.
+    monkeypatch.setattr(semantic_library, '_build_semantic_shard', real_build_shard)
+    gen2 = semantic_library.build_index(lib)
+    assert gen2['changed'] is True
+    assert gen2['generation'] != gen1['generation']
+    assert empty_fid not in gen2['authorized_files']
+    assert sorted(gen2['excluded_local_only_work_ids']) == sorted([empty_id, restricted_id])
+
+    # 3. If a previously restricted work becomes external_allowed after planning and before publication,
+    # build_index refuses to publish stale exclusions (retryable ValueError, not ExternalAIProhibitedError).
+    def loosen_restricted_before_publish(*args, **kwargs):
+        result = real_build_shard(*args, **kwargs)
+        if not fired['loosen_restricted']:
+            fired['loosen_restricted'] = True
+            lib.set_ai_permission(
+                restricted_id,
+                'external_allowed',
+                reason='Loosened before publication.',
+                origin='user_choice',
+                confirm_less_restrictive=True,
+            )
+        return result
+
+    monkeypatch.setattr(semantic_library, '_build_semantic_shard', loosen_restricted_before_publish)
+    with pytest.raises(semantic_library.SemanticPermissionChanged) as exc_info:
+        semantic_library.build_index(lib, force=True)
+    assert isinstance(exc_info.value, ValueError)
+    assert not isinstance(exc_info.value, ExternalAIProhibitedError)
+    assert fired['loosen_restricted'] is True
+    assert semantic_library._current(lib)['generation'] == gen2['generation']
+
+    # Retrying replans cleanly and publishes the newly eligible work while keeping empty_id excluded.
+    monkeypatch.setattr(semantic_library, '_build_semantic_shard', real_build_shard)
+    gen3 = semantic_library.build_index(lib)
+    assert gen3['changed'] is True
+    assert gen3['generation'] != gen2['generation']
+    assert restricted_id in gen3['works']
+    assert empty_id not in gen3['works']
+    assert empty_fid not in gen3['authorized_files']
+    assert gen3['excluded_local_only_work_ids'] == [empty_id]
+
+
+def test_intake_semantic_finalizer_rechecks_local_only_and_disarmed_state(tmp_path, monkeypatch):
+    # 1. External engine: if source becomes local-only right after build_index() returns and before
+    # _semantic's finalizer reloads the job, semantic readiness stays skipped_local_only (not ready).
+    root1 = tmp_path / 'finalizer_local_only'
+    src1 = docx(root1 / 'BookOne' / 'one.docx', [('Heading1', 'Ch 1'), 'FINALIZER_RESTRICTED_PROSE_9101'])
+    lib1 = Library(root1)
+    accept_budget(lib1)
+    semantic_library.configure_engine(lib1, 'openai', approval_evidence='Synthetic OpenAI approval')
+    monkeypatch.setattr(semantic, 'api_key', lambda _state: 'synthetic-key-never-sent')
+    fake_openai_embeddings(monkeypatch)
+
+    job1 = lib1.intake(src1.parent, review_metadata=True)
+    assert intake.run_next(lib1) is True  # _index
+    j1_path = lib1.state / 'intakes' / (job1['id'] + '.json')
+    wid1 = read_json(j1_path)['work_ids'][0]
+
+    real_build_index = semantic_library.build_index
+    hooks_fired = {'restricted': False, 'disarmed': False, 'local_engine': False}
+
+    def build_then_restrict(lib_arg, *args, **kwargs):
+        res = real_build_index(lib_arg, *args, **kwargs)
+        hooks_fired['restricted'] = True
+        lib_arg.set_ai_permission(
+            wid1,
+            'local_only',
+            reason='Restricted after build_index returned.',
+            origin='institutional_license',
+        )
+        return res
+
+    monkeypatch.setattr(semantic_library, 'build_index', build_then_restrict)
+    intake._semantic(lib1, job1['id'])
+    assert hooks_fired['restricted'] is True
+    after1 = read_json(j1_path)
+    assert after1['stage'] == 'reviewing'
+    assert after1['readiness']['semantic'] == 'skipped_local_only'
+
+    # 2. External engine: if source is restricted then loosened (disarming semantic) right after
+    # build_index() returns, finalizer preserves not_requested rather than overwriting with ready.
+    root2 = tmp_path / 'finalizer_disarmed'
+    src2 = docx(root2 / 'BookTwo' / 'two.docx', [('Heading1', 'Ch 1'), 'FINALIZER_DISARMED_PROSE_9102'])
+    lib2 = Library(root2)
+    accept_budget(lib2)
+    semantic_library.configure_engine(lib2, 'openai', approval_evidence='Synthetic OpenAI approval')
+
+    job2 = lib2.intake(src2.parent, review_metadata=True)
+    assert intake.run_next(lib2) is True  # _index
+    j2_path = lib2.state / 'intakes' / (job2['id'] + '.json')
+    wid2 = read_json(j2_path)['work_ids'][0]
+
+    def build_then_restrict_and_loosen(lib_arg, *args, **kwargs):
+        res = real_build_index(lib_arg, *args, **kwargs)
+        hooks_fired['disarmed'] = True
+        lib_arg.set_ai_permission(wid2, 'local_only', reason='Temporarily restricted.', origin='user_choice')
+        lib_arg.set_ai_permission(
+            wid2,
+            'external_allowed',
+            reason='Restored with confirmation.',
+            origin='user_choice',
+            confirm_less_restrictive=True,
+        )
+        return res
+
+    monkeypatch.setattr(semantic_library, 'build_index', build_then_restrict_and_loosen)
+    intake._semantic(lib2, job2['id'])
+    assert hooks_fired['disarmed'] is True
+    after2 = read_json(j2_path)
+    assert after2['stage'] == 'reviewing'
+    assert after2.get('semantic_disarmed_by_permission_change') is True
+    assert after2['readiness']['semantic'] == 'not_requested'
+
+    # 3. Local semantic engine: marking the source local-only after build_index() returns still
+    # records semantic readiness as ready because local semantic does not use external AI.
+    root3 = tmp_path / 'finalizer_local_engine'
+    src3 = docx(root3 / 'BookThree' / 'three.docx', [('Heading1', 'Ch 1'), 'FINALIZER_LOCAL_PROSE_9103'])
+    lib3 = Library(root3)
+    accept_budget(lib3)
+    semantic_library.configure_engine(lib3, 'local', approval_evidence='Synthetic local semantic')
+
+    job3 = lib3.intake(src3.parent, review_metadata=True)
+    assert intake.run_next(lib3) is True  # _index
+    j3_path = lib3.state / 'intakes' / (job3['id'] + '.json')
+    wid3 = read_json(j3_path)['work_ids'][0]
+
+    def local_build_then_restrict(lib_arg, *args, **kwargs):
+        hooks_fired['local_engine'] = True
+        lib_arg.set_ai_permission(
+            wid3,
+            'local_only',
+            reason='Restricted after local build_index returned.',
+            origin='institutional_license',
+        )
+        return {'generation': 'gen_local_finalizer', 'windows': 1}
+
+    monkeypatch.setattr(semantic_library, 'build_index', local_build_then_restrict)
+    intake._semantic(lib3, job3['id'])
+    assert hooks_fired['local_engine'] is True
+    after3 = read_json(j3_path)
+    assert after3['stage'] == 'reviewing'
+    assert after3['readiness']['semantic'] == 'ready'
+
+    # 4. If build_index raises SemanticPermissionChanged (exclusions drifted mid-build),
+    # _semantic pauses retryably with semantic_permission_changed rather than a provider error.
+    root4 = tmp_path / 'finalizer_perm_drift'
+    src4 = docx(root4 / 'BookFour' / 'four.docx', [('Heading1', 'Ch 1'), 'FINALIZER_DRIFT_PROSE_9104'])
+    lib4 = Library(root4)
+    accept_budget(lib4)
+    semantic_library.configure_engine(lib4, 'openai', approval_evidence='Synthetic OpenAI approval')
+    job4 = lib4.intake(src4.parent, review_metadata=False)
+    assert intake.run_next(lib4) is True  # _index
+    j4_path = lib4.state / 'intakes' / (job4['id'] + '.json')
+
+    def raise_perm_drift(_lib_arg, **_kwargs):
+        raise semantic_library.SemanticPermissionChanged('Source AI permissions changed during build.')
+
+    monkeypatch.setattr(semantic_library, 'build_index', raise_perm_drift)
+    intake._semantic(lib4, job4['id'])
+    after4 = read_json(j4_path)
+    assert after4['status'] == 'paused'
+    assert after4['stage'] == 'semantic'
+    assert after4['reason_code'] == 'semantic_permission_changed'
+    assert after4['readiness']['semantic'] == 'pending'
+    assert after4['semantic_retry_required'] is True

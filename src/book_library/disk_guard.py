@@ -2116,29 +2116,50 @@ def semantic_build_needed(lib, *, force: bool = False, allowed_file_ids=None, so
     """Read-only check for whether build_index would write a new semantic index."""
     if force:
         return True
-    from .ai_permissions import is_external_semantic_engine, local_only_work_ids
-    from .semantic_library import _approved, _current, _generation_ready, _merge_intake_scope, _root, is_sharded_generation
+    from .ai_permissions import is_external_semantic_engine, local_only_file_ids, local_only_work_ids
+    from .semantic_library import (
+        _approved,
+        _current,
+        _generation_ready,
+        _generation_work_ids,
+        _merge_intake_scope,
+        _root,
+        _valid_work_id_set,
+    )
 
     engine, _ = _approved(lib)
     current = _current(lib)
     merged_ids, merged_bindings = _merge_intake_scope(lib, allowed_file_ids, current, engine, source_bindings)
     try:
-        current_excluded = sorted(local_only_work_ids(lib)) if is_external_semantic_engine(engine) else []
+        if is_external_semantic_engine(engine):
+            cat = lib._catalog()
+            restricted_works = local_only_work_ids(lib, catalog=cat)
+            restricted_files = local_only_file_ids(lib, catalog=cat, restricted_works=restricted_works)
+            current_excluded = sorted(restricted_works)
+        else:
+            restricted_works = set()
+            restricted_files = set()
+            current_excluded = []
     except (OSError, ValueError):
         return True
-    current_indexed_works = (
-        set(current.get('works', {}))
-        if is_sharded_generation(current)
-        else set(current.get('work_ids', ()))
+    current_indexed_works = _generation_work_ids(current, allow_empty=not bool(current.get('windows')))
+    current_excluded_valid = _valid_work_id_set(current.get('excluded_local_only_work_ids', []), allow_empty=True)
+    current_auth_files = (
+        set(current.get('authorized_files', ()))
+        if isinstance(current.get('authorized_files'), dict)
+        else set()
     )
     exact_gen = lib._active().get('generation')
     if (
         current.get('engine') == engine
         and exact_gen
+        and current_indexed_works is not None
+        and current_excluded_valid is not None
         and current.get('exact_generation') == exact_gen
         and current.get('allowed_file_ids') == merged_ids
-        and sorted(current.get('excluded_local_only_work_ids', [])) == current_excluded
-        and not (current_indexed_works & set(current_excluded))
+        and sorted(current_excluded_valid) == current_excluded
+        and not (current_indexed_works & restricted_works)
+        and not (current_auth_files & restricted_files)
         and (merged_ids is None or current.get('authorized_files') == merged_bindings)
     ):
         root = _root(lib)

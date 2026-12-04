@@ -91,6 +91,10 @@ class ExactGenerationChanged(RuntimeError):
     """The exact-text index changed while preparing a semantic build or estimate."""
 
 
+class SemanticPermissionChanged(ValueError):
+    """Source AI permission exclusions changed during semantic processing."""
+
+
 def _accepts_engine_kwarg(fn) -> bool:
     try:
         params = inspect.signature(fn).parameters
@@ -2125,6 +2129,11 @@ def estimate_update_disk(
     current_excluded = sorted(restricted_works)
     current_indexed_works = _generation_work_ids(current, allow_empty=not bool(current.get('windows')))
     current_excluded_valid = _valid_work_id_set(current.get('excluded_local_only_work_ids', []), allow_empty=True)
+    current_auth_files = (
+        set(current.get('authorized_files', ()))
+        if isinstance(current.get('authorized_files'), dict)
+        else set()
+    )
 
     # When not forced and all published artifacts are intact for the matching exact
     # generation and scope, build_index(force=False) returns unchanged without opening
@@ -2138,6 +2147,7 @@ def estimate_update_disk(
         and current.get('allowed_file_ids') == allowed_file_ids
         and sorted(current_excluded_valid) == current_excluded
         and not (current_indexed_works & restricted_works)
+        and not (current_auth_files & restricted_files)
         and (allowed_file_ids is None or current.get('authorized_files') == source_bindings)
     ):
         shared_existing = (
@@ -2724,30 +2734,52 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
             allowed_file_ids, source_bindings = _merge_intake_scope(
                 lib, orig_allowed_file_ids, current, engine, orig_source_bindings
             )
-            current_excluded = sorted(local_only_work_ids(lib)) if is_external_semantic_engine(engine) else []
+            if is_external_semantic_engine(engine):
+                initial_cat = lib._catalog()
+                current_restricted_works = local_only_work_ids(lib, catalog=initial_cat)
+                current_restricted_files = local_only_file_ids(
+                    lib, catalog=initial_cat, restricted_works=current_restricted_works
+                )
+                current_excluded = sorted(current_restricted_works)
+            else:
+                current_restricted_works = set()
+                current_restricted_files = set()
+                current_excluded = []
             current_indexed_works = _generation_work_ids(current, allow_empty=not bool(current.get('windows')))
             current_excluded_valid = _valid_work_id_set(current.get('excluded_local_only_work_ids', []), allow_empty=True)
+            current_auth_files = (
+                set(current.get('authorized_files', ()))
+                if isinstance(current.get('authorized_files'), dict)
+                else set()
+            )
             if (not force and current.get('engine') == engine
                     and current_indexed_works is not None
                     and current_excluded_valid is not None
                     and current.get('exact_generation') == lib._active().get('generation')
                     and current.get('allowed_file_ids') == allowed_file_ids
                     and sorted(current_excluded_valid) == current_excluded
-                    and not (current_indexed_works & set(current_excluded))
+                    and not (current_indexed_works & current_restricted_works)
+                    and not (current_auth_files & current_restricted_files)
                     and (allowed_file_ids is None or current.get('authorized_files') == source_bindings)):
                 if _generation_ready(root, current):
                     unchanged_result = None
                     with writer(lib.state):
                         cat = lib._catalog()
-                        live_excluded = (
-                            sorted(local_only_work_ids(lib, catalog=cat))
+                        live_restricted_works = (
+                            local_only_work_ids(lib, catalog=cat)
                             if is_external_semantic_engine(engine)
-                            else []
+                            else set()
+                        )
+                        live_restricted_files = (
+                            local_only_file_ids(lib, catalog=cat, restricted_works=live_restricted_works)
+                            if is_external_semantic_engine(engine)
+                            else set()
                         )
                         if (
                             current.get('exact_generation') == lib._active().get('generation')
-                            and sorted(current_excluded_valid) == live_excluded
-                            and not (current_indexed_works & set(live_excluded))
+                            and sorted(current_excluded_valid) == sorted(live_restricted_works)
+                            and not (current_indexed_works & live_restricted_works)
+                            and not (current_auth_files & live_restricted_files)
                         ):
                             _validate_files(lib, current)
                             if refresh_acquisition_statuses(lib, cat, published=current):
@@ -3081,10 +3113,32 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                 if lib._active().get('generation') != snapshot['exact_generation']:
                     raise ValueError('The exact index changed during semantic processing. Cached vectors are safe; resume to publish a current index.')
                 if is_external_semantic_engine(engine):
-                    live_restricted_works = local_only_work_ids(lib)
-                    if set(works_entries) & live_restricted_works:
+                    live_cat = lib._catalog()
+                    live_restricted_works = local_only_work_ids(lib, catalog=live_cat)
+                    snapshot_excluded = set(snapshot.get('excluded_local_only_work_ids', ()))
+                    live_restricted_files = local_only_file_ids(
+                        lib, catalog=live_cat, restricted_works=live_restricted_works
+                    )
+                    snapshot_excluded_files = set(snapshot.get('excluded_local_only_file_ids', ()))
+                    snapshot_authorized_files = (
+                        set(snapshot.get('authorized_files', ()))
+                        | set(snapshot.get('files', ()))
+                    )
+                    if (
+                        (set(works_entries) & live_restricted_works)
+                        or (snapshot_authorized_files & live_restricted_files)
+                        or (live_restricted_works - snapshot_excluded)
+                        or (live_restricted_files - snapshot_excluded_files)
+                    ):
                         raise ExternalAIProhibitedError(
-                            'Cannot publish external semantic shards for a source marked local-only.'
+                            'Cannot publish external semantic generation because a source was marked local-only during the build.'
+                        )
+                    if (
+                        live_restricted_works != snapshot_excluded
+                        or live_restricted_files != snapshot_excluded_files
+                    ):
+                        raise SemanticPermissionChanged(
+                            'Source AI permissions changed during semantic processing. Cached vectors are safe; resume to publish a current index.'
                         )
                 _validate_files(lib, snapshot)
                 _ensure_readers_lock(root)

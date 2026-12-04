@@ -1298,7 +1298,7 @@ def _semantic(lib, intake_id):
         return
     except Exception as exc:
         from .budget import BudgetExceeded
-        from .semantic_library import ExactGenerationChanged, SemanticPaused
+        from .semantic_library import ExactGenerationChanged, SemanticPaused, SemanticPermissionChanged
         from .semantic_retention import SemanticJournalError
         with writer(lib.state):
             job = _load(lib, intake_id)
@@ -1328,6 +1328,35 @@ def _semantic(lib, intake_id):
                     _pause(job, 'user', 'Semantic indexing paused. Completed indexing work is retained.')
                 _save(lib, job)
                 return
+            if isinstance(exc, SemanticPermissionChanged):
+                is_ext_now = is_external_semantic_engine(_semantic_engine_from_config(lib.state))
+                if is_ext_now and _safe_job_permission(lib, job)['is_local_only']:
+                    job['readiness']['semantic'] = 'skipped_local_only'
+                    job['semantic_refresh_pending'] = False
+                    job.pop('disk_guard', None)
+                    job.update(stage='reviewing', active_operation=None)
+                    _save(lib, job)
+                    return
+                if is_ext_now and job.get('semantic_disarmed_by_permission_change'):
+                    job['readiness']['semantic'] = 'not_requested'
+                    job['semantic_refresh_pending'] = False
+                    job.pop('disk_guard', None)
+                    job.update(stage='reviewing', active_operation=None)
+                    _save(lib, job)
+                    return
+                job['readiness']['semantic'] = 'pending'
+                job['semantic_retry_required'] = True
+                job['semantic_reason'] = str(exc)
+                job.pop('disk_guard', None)
+                job.update(stage='semantic', active_operation=None)
+                _pause(
+                    job,
+                    'semantic_permission_changed',
+                    'Semantic indexing paused because source AI permissions changed during indexing. '
+                    'Cached vectors are safe; resume to publish a current index.',
+                )
+                _save(lib, job)
+                return
             job['readiness']['semantic'] = 'pending'
             job.update(stage='semantic', active_operation=None)
             if isinstance(exc, ExactGenerationChanged):
@@ -1355,7 +1384,13 @@ def _semantic(lib, intake_id):
         return
     with writer(lib.state):
         job = _load(lib, intake_id)
-        job['readiness']['semantic'] = 'ready'
+        is_ext_now = is_external_semantic_engine(_semantic_engine_from_config(lib.state))
+        if is_ext_now and _safe_job_permission(lib, job)['is_local_only']:
+            job['readiness']['semantic'] = 'skipped_local_only'
+        elif is_ext_now and job.get('semantic_disarmed_by_permission_change'):
+            job['readiness']['semantic'] = 'not_requested'
+        else:
+            job['readiness']['semantic'] = 'ready'
         job['semantic_refresh_pending'] = False
         job.pop('semantic_retry_required', None)
         job.pop('semantic_reason', None)
