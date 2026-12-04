@@ -264,7 +264,7 @@ def resume_intake(lib, intake_id, expected_version=None):
                 except ValueError:
                     file_ids = None
                     need_sem = False
-                if need_sem and file_ids is not None:
+                if (need_sem or job.get('reason_code') == 'semantic_journal') and file_ids is not None:
                     check_build_space(
                         lib,
                         'semantic',
@@ -560,6 +560,7 @@ def _semantic(lib, intake_id):
     except Exception as exc:
         from .budget import BudgetExceeded
         from .semantic_library import ExactGenerationChanged, SemanticPaused
+        from .semantic_retention import SemanticJournalError
         with writer(lib.state):
             job = _load(lib, intake_id)
             job['readiness']['semantic'] = 'pending'
@@ -573,6 +574,17 @@ def _semantic(lib, intake_id):
                 job['semantic_retry_required'] = True
                 job['semantic_reason'] = str(exc)
                 _pause(job, 'exact_index_changed', 'The exact text index changed before semantic indexing started. Existing text remains available and no paid requests were started; resume to check disk space and continue.')
+                _save(lib, job)
+                return
+            if isinstance(exc, SemanticJournalError):
+                job['semantic_retry_required'] = True
+                safe_reason = (
+                    'Semantic indexing paused because semantic operation journals could not be verified. '
+                    'Existing text remains available. Inspect or repair semantic state and resume explicitly; '
+                    'uncertain provider charges remain reserved.'
+                )
+                job['semantic_reason'] = safe_reason
+                _pause(job, 'semantic_journal', safe_reason)
                 _save(lib, job)
                 return
             job['semantic_retry_required'] = True

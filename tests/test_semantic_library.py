@@ -156,6 +156,7 @@ def test_queries_cached_and_source_archives_never_opened(library, monkeypatch):
 
 
 def test_new_generations_share_snapshot_map_and_legacy_maps_still_query(library):
+    from usearch.index import Index
     lib, _, _, _ = library
     def hits():
         # The synthetic one-hot vectors can tie. ANN rebuilds need not return
@@ -165,26 +166,56 @@ def test_new_generations_share_snapshot_map_and_legacy_maps_still_query(library)
     approve(lib)
     first = sem.build_index(lib)
     root = lib.state / 'semantic'
-    assert first['windows_file'] == f"snapshots/{first['snapshot_id']}.sqlite3"
+    assert first['format'] == sem.GENERATION_FORMAT
+    assert len(first['works']) == 2
     assert not (root / 'generations' / first['generation'] / 'windows.sqlite3').exists()
+    assert not (root / 'snapshots').exists() or not list((root / 'snapshots').glob('*.sqlite3'))
     expected = hits()
     assert len(expected) == 2
-    second = sem.build_index(lib, force=True)
-    assert second['windows_file'] == first['windows_file']
-    assert hits() == expected
-    assert len(list((root / 'snapshots').glob('*.sqlite3'))) == 1
 
-    # An existing installation's generation-local map remains supported.
-    legacy = root / 'generations' / second['generation'] / 'windows.sqlite3'
-    with open_sqlite(root / second['windows_file']) as source, open_sqlite(legacy) as target:
+    # Force rebuild creates fresh shards from cache with identical search parity.
+    second = sem.build_index(lib, force=True)
+    assert second['format'] == sem.GENERATION_FORMAT
+    assert second['embedded_windows'] == 0
+    assert hits() == expected
+
+    # Existing installations with legacy monolithic shared-snapshot or generation-local
+    # maps remain fully supported and readable.
+    with sem._cache(root, first['config']) as cache:
+        legacy_snap, legacy_snap_path = sem._snapshot(lib, first['config'], cache, sharded=False)
+        dims = first['config']['dimensions']
+        idx = Index(ndim=dims, metric='cos', dtype='f32', connectivity=16, expansion_add=128, expansion_search=128)
+        with open_sqlite(legacy_snap_path) as wdb:
+            rows = wdb.execute('SELECT ordinal, text_hash FROM windows ORDER BY ordinal').fetchall()
+        vecs = np.vstack([sem._get_vector(cache, th, dims) for _, th in rows])
+        idx.add(np.asarray([o for o, _ in rows], dtype=np.uint64), vecs)
+
+    legacy_gen = 'sem_' + 'a' * 20
+    legacy_folder = root / 'generations' / legacy_gen
+    legacy_folder.mkdir(parents=True, exist_ok=True)
+    idx.save(str(legacy_folder / 'index.usearch'))
+    idx.reset()
+    legacy_shared_info = {
+        **legacy_snap, **first['config'], 'generation': legacy_gen, 'engine': 'local',
+        'scope': 'whole library', 'coverage_books': len(legacy_snap['work_ids']),
+        'total_books': 2, 'built_at': first['built_at'],
+        'index_file': f'generations/{legacy_gen}/index.usearch',
+        'windows_file': f"snapshots/{legacy_snap['snapshot_id']}.sqlite3",
+    }
+    atomic_json(legacy_folder / 'generation.json', legacy_shared_info)
+    atomic_json(root / 'current.json', legacy_shared_info)
+    assert hits() == expected
+
+    legacy_local = legacy_folder / 'windows.sqlite3'
+    with open_sqlite(legacy_snap_path) as source, open_sqlite(legacy_local) as target:
         source.backup(target)
-    second['windows_file'] = str(legacy.relative_to(root))
-    atomic_json(legacy.parent / 'generation.json', second)
-    atomic_json(root / 'current.json', second)
+    legacy_local_info = {**legacy_shared_info, 'windows_file': str(legacy_local.relative_to(root))}
+    atomic_json(legacy_folder / 'generation.json', legacy_local_info)
+    atomic_json(root / 'current.json', legacy_local_info)
     assert hits() == expected
     result = sem.build_index(lib)
     assert not result['changed'] and result['retention']['applied']
-    assert legacy.is_file()
+    assert legacy_local.is_file()
 
 
 def test_paid_initial_build_then_monthly_updates_and_queries(library, monkeypatch):
@@ -375,7 +406,8 @@ def test_missing_full_index_does_not_charge_for_an_unusable_query(library, monke
     calls = fake_openai(monkeypatch, lib.state)
     approve(lib, 'openai'); info = sem.build_index(lib)
     count = len(calls)
-    (sem._root(lib) / info['index_file']).unlink()
+    first_shard = next(iter(info['works'].values()))
+    (sem._root(lib) / first_shard['index_file']).unlink()
     assert sem.status(lib)['pending'] is True
     with pytest.raises(ValueError, match='unavailable'):
         sem.search(lib, 'a new research question')
