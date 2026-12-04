@@ -2721,3 +2721,167 @@ def test_jsonl_unicode_line_separators_path_redaction_eio_and_pending_activity_f
     good_gov_entries = lib_tamper_gov.project_work_record(proj_good_g['id'])['entries']
     assert any(e['entry_id'] == 'wre_tamper_gov_002' for e in good_gov_entries)
     assert lib_tamper_gov.verify_work_record(proj_good_g['id'])['valid'] is True
+
+
+def test_dot_segment_id_traversal_and_plan_path_resolution_guards(tmp_path):
+    """Dot/dot-dot IDs cannot escape backups/ and dot/reserved plan paths raise ValueError instead of IndexError or misresolution."""
+    import book_library.usage_migration as um
+
+    # 1. Craft real pre-migration state + decoy manifest/usage directly inside usage-migrations/ and backups/.
+    lib = Library(tmp_path / 'dot_escape')
+    _seed_events(lib, [
+        {'id': 'u_orig', 'kind': 'inspected', 'title': 'Original Work', 'project': 'legacy-alpha'},
+    ])
+    prop = lib.propose_usage_migration()
+    applied = lib.apply_usage_migration(prop['plan_relative_path'], confirm=True)
+    assert applied['applied'] is True
+    live_usage_after_apply = (lib.state / USAGE_FILENAME).read_bytes()
+    real_bak_id = applied['backup_id']
+    mig_dir = lib.state / MIGRATIONS_DIRNAME
+    backups_dir = mig_dir / BACKUPS_DIRNAME
+    real_manifest = json.loads((backups_dir / real_bak_id / 'manifest.json').read_text(encoding='utf-8'))
+
+    decoy_usage = b'{"id":"decoy","kind":"inspected","title":"Decoy"}\n'
+    decoy_usage_info = {
+        'existed': True,
+        'sha256': hashlib.sha256(decoy_usage).hexdigest(),
+        'size': len(decoy_usage),
+    }
+    no_projects_info = {'existed': False, 'sha256': None, 'size': 0}
+
+    # 1a. Decoy manifest in usage-migrations/ with backup_id=".." + history.jsonl pointing to ".." must fail closed.
+    (mig_dir / USAGE_FILENAME).write_bytes(decoy_usage)
+    decoy_parent_manifest = {
+        **real_manifest,
+        'backup_id': '..',
+        'files': {USAGE_FILENAME: decoy_usage_info, PROJECTS_STORE_FILENAME: no_projects_info},
+    }
+    (mig_dir / 'manifest.json').write_text(json.dumps(decoy_parent_manifest, indent=2) + '\n', encoding='utf-8')
+    history_path = mig_dir / HISTORY_FILENAME
+    orig_history_bytes = history_path.read_bytes()
+    escaped_history_entry = {
+        **applied['receipt'],
+        'backup_id': '..',
+    }
+    history_path.write_text(json.dumps(escaped_history_entry) + '\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='backup_id is invalid'):
+        lib.rollback_usage_migration(force=True)
+    assert (lib.state / USAGE_FILENAME).read_bytes() == live_usage_after_apply
+    history_path.write_bytes(orig_history_bytes)
+
+    # 1b. Decoy .pending-rollback.json with backup_id=".." must be rejected by recovery without modifying live usage.jsonl.
+    pending_rb_path = mig_dir / PENDING_ROLLBACK_FILENAME
+    live_usage_info = {
+        'existed': True,
+        'sha256': hashlib.sha256(live_usage_after_apply).hexdigest(),
+        'size': len(live_usage_after_apply),
+    }
+    pending_rb_payload = {
+        'schema_version': real_manifest['schema_version'],
+        'backup_id': '..',
+        'created_at': real_manifest['created_at'],
+        'expected_restored_files': {
+            USAGE_FILENAME: decoy_usage_info,
+            PROJECTS_STORE_FILENAME: no_projects_info,
+        },
+        'live_before_files': {
+            USAGE_FILENAME: live_usage_info,
+            PROJECTS_STORE_FILENAME: real_manifest['post_apply_files'][PROJECTS_STORE_FILENAME],
+        },
+        'pending_receipt': {
+            'receipt_id': 'receipt_decoy_rb',
+            'action': 'rollback',
+            'migration_id': real_manifest['migration_id'],
+            'backup_id': '..',
+            'plan_sha256': real_manifest['plan_sha256'],
+        },
+    }
+    pending_rb_path.write_text(json.dumps(pending_rb_payload, indent=2) + '\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='invalid backup_id'):
+        lib.rollback_usage_migration(force=True)
+    assert (lib.state / USAGE_FILENAME).read_bytes() == live_usage_after_apply
+    pending_rb_path.unlink()
+
+    # 1c. Decoy backups/manifest.json with backup_id="." must be rejected by explicit rollback and _load_and_verify_backup.
+    (backups_dir / USAGE_FILENAME).write_bytes(decoy_usage)
+    decoy_dot_manifest = {
+        **real_manifest,
+        'backup_id': '.',
+        'files': {USAGE_FILENAME: decoy_usage_info, PROJECTS_STORE_FILENAME: no_projects_info},
+    }
+    (backups_dir / 'manifest.json').write_text(json.dumps(decoy_dot_manifest, indent=2) + '\n', encoding='utf-8')
+    for bad_id in ('.', '..', 'a..b', '.hidden', ' bak_001', 'bak_001 '):
+        with pytest.raises(ValueError, match='Invalid backup identifier'):
+            lib.rollback_usage_migration(backup_id=bad_id, force=True)
+        with pytest.raises(ValueError, match='Invalid backup identifier'):
+            um._load_and_verify_backup(lib, bad_id)
+    assert (lib.state / USAGE_FILENAME).read_bytes() == live_usage_after_apply
+
+    # 1d. Manifest/history prior_active_backup_id and migration_id reject dot/dot-dot IDs.
+    for bad_id in ('.', '..', 'a..b', '.hidden'):
+        with pytest.raises(ValueError, match='migration_id is invalid'):
+            um._validate_backup_manifest({**real_manifest, 'migration_id': bad_id}, expected_backup_id=real_bak_id)
+        with pytest.raises(ValueError, match='prior_active_backup_id is invalid'):
+            um._validate_backup_manifest(
+                {**real_manifest, 'prior_active_backup_id': bad_id},
+                expected_backup_id=real_bak_id,
+            )
+        with pytest.raises(ValueError, match='prior_active_backup_id is invalid'):
+            um._validate_history_entry(
+                {**applied['receipt'], 'prior_active_backup_id': bad_id},
+                label='Test history',
+            )
+        with pytest.raises(ValueError, match='migration_id is invalid'):
+            um._validate_history_entry(
+                {**applied['receipt'], 'migration_id': bad_id},
+                label='Test history',
+            )
+
+    # 1e. Plan document migration_id rejects ".", "..", "a..b", and ".hidden".
+    lib_plan = Library(tmp_path / 'bad_plan_id')
+    _seed_events(lib_plan, [
+        {'id': 'u_p1', 'kind': 'inspected', 'title': 'Plan Check', 'project': 'legacy-beta'},
+    ])
+    p_good = lib_plan.propose_usage_migration()
+    raw_plan = json.loads(Path(p_good['plan_path']).read_text(encoding='utf-8'))
+    for idx, bad_mig_id in enumerate(('.', '..', 'a..b', '.hidden')):
+        bad_plan_path = lib_plan.state / MIGRATIONS_DIRNAME / f'bad-mig-{idx}.json'
+        bad_plan_path.write_text(json.dumps({**raw_plan, 'migration_id': bad_mig_id}, indent=2) + '\n', encoding='utf-8')
+        with pytest.raises(ValueError, match='Invalid migration identifier'):
+            lib_plan.validate_usage_migration(f'{MIGRATIONS_DIRNAME}/bad-mig-{idx}.json')
+
+    # 2. _resolve_plan_path rejects ".", "./", "usage-migrations/.", reserved directory names, and "a..b"
+    #    with ValueError (never IndexError, never silently creating usage-migrations-plan.json).
+    bad_plan_inputs = (
+        '.',
+        './',
+        './/.',
+        '..',
+        '../plan.json',
+        'usage-migrations/.',
+        'usage-migrations/./plan.json',
+        '.library/usage-migrations/.',
+        'usage-migrations',
+        'usage-migrations/',
+        '.library',
+        '.library/',
+        'backups',
+        'a..b',
+        '.hidden',
+        'valid-id/',
+    )
+    for bad_input in bad_plan_inputs:
+        with pytest.raises(ValueError):
+            lib_plan.propose_usage_migration(out=bad_input)
+        with pytest.raises(ValueError):
+            lib_plan.validate_usage_migration(bad_input)
+        with pytest.raises(ValueError):
+            lib_plan.apply_usage_migration(bad_input, confirm=True)
+
+    assert not (lib_plan.state / MIGRATIONS_DIRNAME / 'usage-migrations-plan.json').exists()
+    assert not (lib_plan.state / MIGRATIONS_DIRNAME / 'backups-plan.json').exists()
+
+    # Positive control: valid bare migration ID and relative path continue to resolve cleanly.
+    good_out = lib_plan.propose_usage_migration(out='mig_safe_01')
+    assert good_out['plan_relative_path'] == f'{MIGRATIONS_DIRNAME}/mig_safe_01-plan.json'
+    assert lib_plan.validate_usage_migration('mig_safe_01')['valid'] is True

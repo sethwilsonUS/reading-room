@@ -593,6 +593,28 @@ def _flush_all_pending_activities_locked(lib, *, force: bool = False) -> bool:
     return flushed_any
 
 
+_RESERVED_PLAN_NAMES = frozenset({'.library', MIGRATIONS_DIRNAME.casefold(), BACKUPS_DIRNAME.casefold()})
+
+
+def _validate_safe_id(value: Any, label: str) -> str:
+    """Validate an identifier used in migration records and filesystem paths."""
+    if not isinstance(value, str):
+        raise ValueError(f'Invalid {label} identifier.')
+    if (
+        not value
+        or value != value.strip()
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+        or '/' in value
+        or '\\' in value
+        or '..' in value
+        or value in ('.', '..')
+        or value.startswith('.')
+        or not _ID_RE.fullmatch(value)
+    ):
+        raise ValueError(f'Invalid {label} identifier.')
+    return value
+
+
 def _resolve_plan_path(lib, raw_plan: str | Path, *, for_write: bool = False, label: str = 'Migration plan path') -> Path:
     """Resolve a migration plan path strictly inside `lib.state`, rejecting traversal and symlinks."""
     _check_state_dir(lib)
@@ -602,13 +624,19 @@ def _resolve_plan_path(lib, raw_plan: str | Path, *, for_write: bool = False, la
         raw_text = raw_plan
     else:
         raise ValueError(f'{label} must be a path or migration ID.')
-    if not raw_text.strip():
+    stripped = raw_text.strip()
+    if not stripped:
         raise ValueError(f'{label} is required.')
     _check_utf8_text(raw_text, label)
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_text):
         raise ValueError(f'{label} cannot contain control characters.')
+    if stripped.endswith(('/', '\\')):
+        raise ValueError(f'{label} must name a file or migration ID, not a directory.')
+    raw_segments = [seg for seg in re.split(r'[/\\]+', stripped) if seg != '']
+    if not raw_segments or any(seg in ('.', '..') for seg in raw_segments):
+        raise ValueError(f'{label} cannot contain dot (.) or parent-directory traversal (..) segments.')
 
-    candidate_input = Path(raw_text.strip())
+    candidate_input = Path(stripped)
     if '..' in candidate_input.parts:
         raise ValueError(f'{label} cannot contain parent-directory traversal (..).')
 
@@ -623,11 +651,17 @@ def _resolve_plan_path(lib, raw_plan: str | Path, *, for_write: bool = False, la
             raise ValueError(f'{label} must stay inside the library private .library directory.')
     else:
         parts = candidate_input.parts
+        if not parts:
+            raise ValueError(f'{label} must name a file inside .library.')
         if len(parts) == 1:
             name = parts[0]
+            if name.casefold() in _RESERVED_PLAN_NAMES:
+                raise ValueError(f'{label} cannot use reserved directory name {name!r}.')
             if not name.lower().endswith('.json'):
-                if not _ID_RE.fullmatch(name):
-                    raise ValueError(f'{label} must be a valid migration ID or .json filename.')
+                try:
+                    name = _validate_safe_id(name, 'migration')
+                except ValueError:
+                    raise ValueError(f'{label} must be a valid migration ID or .json filename.') from None
                 name = f'{name}-plan.json'
             rel = Path(MIGRATIONS_DIRNAME) / name
         elif parts[0] == '.library' and len(parts) >= 2:
@@ -1919,6 +1953,7 @@ def _validate_file_digest_spec(spec: Any, *, label: str) -> dict[str, Any]:
 
 
 def _validate_backup_manifest(manifest: Any, *, expected_backup_id: str) -> dict[str, Any]:
+    expected_backup_id = _validate_safe_id(expected_backup_id, 'backup')
     if not isinstance(manifest, dict):
         raise ValueError('Backup manifest must be a JSON object.')
     if not _is_non_bool_int(manifest.get('schema_version')) or manifest.get('schema_version') != BACKUP_SCHEMA_VERSION:
@@ -1926,8 +1961,10 @@ def _validate_backup_manifest(manifest: Any, *, expected_backup_id: str) -> dict
     if manifest.get('backup_id') != expected_backup_id:
         raise ValueError('Backup manifest backup_id does not match the requested backup.')
     migration_id = manifest.get('migration_id')
-    if not isinstance(migration_id, str) or not _ID_RE.fullmatch(migration_id):
-        raise ValueError('Backup manifest migration_id is invalid.')
+    try:
+        _validate_safe_id(migration_id, 'migration')
+    except ValueError:
+        raise ValueError('Backup manifest migration_id is invalid.') from None
     _parse_iso_timestamp(manifest.get('created_at'), 'Backup manifest created_at')
     status = manifest.get('status')
     if not isinstance(status, str) or status not in VALID_BACKUP_STATUSES:
@@ -1947,9 +1984,10 @@ def _validate_backup_manifest(manifest: Any, *, expected_backup_id: str) -> dict
         for filename in (USAGE_FILENAME, PROJECTS_STORE_FILENAME):
             _validate_file_digest_spec(post_apply.get(filename), label=f'Backup manifest post_apply entry for {filename!r}')
     if 'prior_active_backup_id' in manifest and manifest['prior_active_backup_id'] is not None:
-        prior_id = manifest['prior_active_backup_id']
-        if not isinstance(prior_id, str) or prior_id != prior_id.strip() or not _ID_RE.fullmatch(prior_id):
-            raise ValueError('Backup manifest prior_active_backup_id is invalid.')
+        try:
+            _validate_safe_id(manifest['prior_active_backup_id'], 'prior_active_backup_id')
+        except ValueError:
+            raise ValueError('Backup manifest prior_active_backup_id is invalid.') from None
     return manifest
 
 
@@ -1960,9 +1998,15 @@ def _validate_history_entry(item: Any, *, label: str) -> dict[str, Any]:
     action = item.get('action')
     if action not in ('apply', 'rollback'):
         raise ValueError(f"{label} action must be 'apply' or 'rollback'.")
-    backup_id = item.get('backup_id')
-    if not isinstance(backup_id, str) or backup_id != backup_id.strip() or not _ID_RE.fullmatch(backup_id):
-        raise ValueError(f'{label} backup_id is invalid.')
+    try:
+        _validate_safe_id(item.get('backup_id'), 'backup')
+    except ValueError:
+        raise ValueError(f'{label} backup_id is invalid.') from None
+    if 'migration_id' in item and item['migration_id'] is not None:
+        try:
+            _validate_safe_id(item['migration_id'], 'migration')
+        except ValueError:
+            raise ValueError(f'{label} migration_id is invalid.') from None
     plan_sha256 = item.get('plan_sha256')
     if not isinstance(plan_sha256, str) or not _SHA256_RE.fullmatch(plan_sha256):
         raise ValueError(f'{label} plan_sha256 is invalid.')
@@ -1971,9 +2015,10 @@ def _validate_history_entry(item: Any, *, label: str) -> dict[str, Any]:
         if not isinstance(receipt_id, str) or not receipt_id.strip():
             raise ValueError(f'{label} receipt_id must be a non-empty string.')
     if 'prior_active_backup_id' in item and item['prior_active_backup_id'] is not None:
-        prior_id = item['prior_active_backup_id']
-        if not isinstance(prior_id, str) or prior_id != prior_id.strip() or not _ID_RE.fullmatch(prior_id):
-            raise ValueError(f'{label} prior_active_backup_id is invalid.')
+        try:
+            _validate_safe_id(item['prior_active_backup_id'], 'prior_active_backup_id')
+        except ValueError:
+            raise ValueError(f'{label} prior_active_backup_id is invalid.') from None
     if action == 'apply':
         for field in ('created_series_ids', 'reused_series_ids', 'created_project_ids', 'reused_project_ids'):
             values = item.get(field)
@@ -2120,6 +2165,7 @@ def _restore_file(target: Path, payload: bytes | None) -> None:
 
 def _load_and_verify_backup(lib, backup_id: str) -> tuple[Path, dict[str, Any], dict[str, bytes | None]]:
     """Load a backup manifest and verify every backed-up file via O_NOFOLLOW + SHA-256."""
+    backup_id = _validate_safe_id(backup_id, 'backup')
     rel_backup_dir = Path(MIGRATIONS_DIRNAME) / BACKUPS_DIRNAME / backup_id
     backup_dir = _check_no_symlinks_under(lib.state, rel_backup_dir, 'Migration backup')
     backup_st = _lstat_optional(backup_dir, label='Migration backup')
@@ -2191,8 +2237,10 @@ def _recover_pending_migrations_locked(lib, *, allow_diverged_backup_id: str | N
         ):
             raise ValueError('Pending migration rollback state is invalid.')
         pending_backup_id = pending_rb.get('backup_id')
-        if not isinstance(pending_backup_id, str) or not _ID_RE.fullmatch(pending_backup_id):
-            raise ValueError('Pending migration rollback state has an invalid backup_id.')
+        try:
+            pending_backup_id = _validate_safe_id(pending_backup_id, 'backup')
+        except ValueError:
+            raise ValueError('Pending migration rollback state has an invalid backup_id.') from None
         exp_files = pending_rb.get('expected_restored_files')
         pre_files = pending_rb.get('live_before_files')
         if not isinstance(exp_files, dict) or not isinstance(pre_files, dict):
@@ -2381,7 +2429,7 @@ def _validate_plan_document(
     if not _is_non_bool_int(schema_version) or schema_version != PLAN_SCHEMA_VERSION:
         raise ValueError(f'Migration plan schema_version must be integer {PLAN_SCHEMA_VERSION}.')
 
-    migration_id = _clean_id(plan.get('migration_id'), 'migration')
+    migration_id = _validate_safe_id(plan.get('migration_id'), 'migration')
     created_at = _parse_iso_timestamp(plan.get('created_at'), 'Migration plan created_at')
 
     status = plan.get('status')
@@ -3487,15 +3535,7 @@ def rollback_usage_migration(
 ) -> dict[str, Any]:
     """Verify backup integrity and restore pre-migration `usage.jsonl` and `projects.json`."""
     if backup_id is not None:
-        if (
-            not isinstance(backup_id, str)
-            or any(ord(ch) < 32 or ord(ch) == 127 for ch in backup_id)
-            or '/' in backup_id
-            or '\\' in backup_id
-            or '..' in backup_id
-        ):
-            raise ValueError('Invalid backup identifier.')
-        backup_id = _clean_id(backup_id, 'backup')
+        backup_id = _validate_safe_id(backup_id, 'backup')
 
     # Reject symlinked .library / writer.lock and missing state/backup BEFORE acquiring writer(lib.state).
     _check_state_dir(lib)
