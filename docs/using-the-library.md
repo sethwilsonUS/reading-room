@@ -129,20 +129,25 @@ All Course, Series, and Project records stay in your library's private `.library
 A **Project work record** is a private, append-only, SHA-256 hash-chained log stored under `.library/work-records/`. It attributes every entry to its actor (the author or a named agent), puts a process summary of the author's own work before AI assistance in exports, and is never deleted automatically.
 
 - **Course projects** enable the Project work record by default.
-- **Standalone Projects** and **Series** start with recording off and can enable it at any time (enabling it on a Series turns it on by default for projects in that Series).
+- **Standalone Projects** and **Series** start with recording off and can enable it at any time (enabling it on a Series turns it on by default for projects in that Series). Projects with recording off record no library activity.
+- **Explicit “Mark as read” (unit or passage scope only):** Opening a page, reading in context, or starting read-aloud never records reading automatically. Select an active Project with recording enabled on a reading unit or passage page—or run `library work-record mark-read`—to mark that specific reading unit or passage as read with its exact source locator (never marking a whole book from one section or passage).
+- **Selections, verifications, and notes in a Project context:** When you create a source selection, verify a quotation or citation locator, save verified citation/bibliography details, or record a research note linked to an enabled Project, the library appends a library-recorded entry under **Author's work** attributed to the author.
 - A **Manual AI entry** records AI use on a platform that left no importable trace (date, tool, and description). It is explicitly labelled as attested by the author, not verified by the library.
 - Pausing a Project work record stops new recording while keeping all existing entries intact, verifiable, and exportable.
 
 ```sh
 ./bin/library work-record show PROJECT_ID --json
 ./bin/library work-record enable PROJECT_ID --json
+./bin/library work-record mark-read PROJECT_ID --unit UNIT_ID --note 'Read closely for seminar.' --json
+./bin/library work-record mark-read PROJECT_ID --passage PASSAGE_ID --json
+./bin/library work-record verify-quotation PROJECT_ID --selection SELECTION_ID --evidence 'Checked against printed page 42.' --json
 ./bin/library work-record add-manual PROJECT_ID --date 2026-12-01 --tool 'Web assistant' --description 'Checked outline flow.' --json
 ./bin/library work-record verify PROJECT_ID --json
 ./bin/library work-record export PROJECT_ID --format html --output work-record.html --json
 ./bin/library work-record export PROJECT_ID --format markdown --output work-record.md --json
 ```
 
-You can manage the same controls—toggling recording, adding Manual AI entries, verifying the hash chain, and exporting HTML or Markdown timelines—from any Project page under **Courses & projects**. Work records remain in private `.library` state, survive rebuilds and storage compaction, and are included when you back up your books directory and `.library`.
+You can also pass `--project PROJECT_ID` on `create-selection`, `annotate`, `correction apply`, `usage record`, and verified `cite` / `cite-unit` / `cite-selection` commands to record those author actions when the project's work record is enabled. You can manage the same controls—selecting an active project while reading or citing, toggling recording, adding Manual AI entries, verifying the hash chain, and exporting HTML or Markdown timelines—in the browser interface. Work records remain in private `.library` state, survive rebuilds and storage compaction, and are included when you back up your books directory and `.library`.
 
 ## Record research use deliberately
 

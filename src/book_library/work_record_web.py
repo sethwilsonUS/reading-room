@@ -1,13 +1,27 @@
 """Local-only web and JSON routes for Project work records."""
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 from fastapi import HTTPException, Query, Request
 from fastapi.responses import Response
 
 from .projects import ProjectNotFoundError
+from .ui_models import UiAction, UiError, WorkRecordActivityResponse
 from .work_record import MAX_DESCRIPTION, MAX_TOOL, WorkRecordIntegrityError
+from .work_records import MAX_NOTE
+
+_WORK_RECORD_POST_OPENAPI: dict[str, Any] = {
+    'requestBody': {'required': True, 'content': {'application/json': {'schema': deepcopy(UiAction.model_json_schema())}}},
+    'parameters': [{'in': 'header', 'name': 'X-CSRF-Token', 'required': True, 'schema': {'type': 'string'}}],
+}
+_WORK_RECORD_ACTIVITY_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'model': UiError, 'description': 'Invalid request, unsupported scope, or unavailable project store'},
+    403: {'model': UiError, 'description': 'CSRF or origin check failed'},
+    404: {'model': UiError, 'description': 'Unknown project or target'},
+    409: {'model': UiError, 'description': 'Tampered Project work record'},
+}
 
 
 def register_work_record_routes(app, library, page, form, call, identifier):
@@ -227,3 +241,76 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             return await call('verify_work_record', identifier(project_id))
         except ProjectNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
+
+    @app.post(
+        '/api/projects/{project_id}/work-record/mark-read',
+        response_model=WorkRecordActivityResponse,
+        responses=deepcopy(_WORK_RECORD_ACTIVITY_RESPONSES),
+        openapi_extra=deepcopy(_WORK_RECORD_POST_OPENAPI),
+    )
+    async def api_mark_read(request: Request, project_id: str) -> Any:
+        data = await form(request)
+        scope = data.get('scope', '').strip().lower()
+        if scope not in ('unit', 'passage'):
+            raise HTTPException(
+                400,
+                'Mark as read applies strictly to one reading unit or passage, never a whole book.',
+            )
+        target_id = identifier(data.get('target_id', '').strip())
+        note = clean(data.get('note', ''), MAX_NOTE)
+        return await run_mutation(
+            'mark_read',
+            identifier(project_id),
+            unit_id=target_id if scope == 'unit' else None,
+            passage_id=target_id if scope == 'passage' else None,
+            note=note,
+            producer='reading_room_ui',
+        )
+
+    @app.post(
+        '/api/projects/{project_id}/work-record/verify-quotation',
+        response_model=WorkRecordActivityResponse,
+        responses=deepcopy(_WORK_RECORD_ACTIVITY_RESPONSES),
+        openapi_extra=deepcopy(_WORK_RECORD_POST_OPENAPI),
+    )
+    async def api_verify_quotation(request: Request, project_id: str) -> Any:
+        data = await form(request)
+        scope = data.get('scope', '').strip().lower()
+        if scope not in ('selection', 'passage', 'unit'):
+            raise HTTPException(400, 'Choose a selection, passage, or reading unit to verify.')
+        target_id = identifier(data.get('target_id', '').strip())
+        raw_segment = clean(data.get('segment_id', ''), 160)
+        segment_id = identifier(raw_segment) if raw_segment else None
+        locator_value = clean(data.get('locator_value', ''), 300)
+        locator: dict[str, Any] | None = None
+        if locator_value:
+            locator_type = clean(data.get('locator_type', 'page'), 20) or 'page'
+            locator_verified = data.get('locator_verified', '').strip().lower() in ('yes', 'true', '1', 'on')
+            locator_evidence = clean(data.get('locator_evidence', ''), MAX_NOTE)
+            locator = {
+                'type': locator_type,
+                'value': locator_value,
+                'verified': locator_verified,
+                'evidence': locator_evidence,
+            }
+        evidence = clean(data.get('evidence', ''), MAX_NOTE)
+        note = clean(data.get('note', ''), MAX_NOTE)
+        raw_request_id = clean(data.get('request_id', ''), 160)
+        request_id = identifier(raw_request_id) if raw_request_id else None
+        verify_kwargs: dict[str, Any] = {
+            'selection_id': target_id if scope == 'selection' else None,
+            'passage_id': target_id if scope == 'passage' else None,
+            'unit_id': target_id if scope == 'unit' else None,
+            'segment_id': segment_id,
+            'locator': locator,
+            'evidence': evidence,
+            'note': note,
+            'producer': 'reading_room_ui',
+        }
+        if request_id is not None:
+            verify_kwargs['request_id'] = request_id
+        return await run_mutation(
+            'record_quotation_verification',
+            identifier(project_id),
+            **verify_kwargs,
+        )

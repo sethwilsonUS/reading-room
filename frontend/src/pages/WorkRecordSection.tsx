@@ -22,10 +22,12 @@ const CATEGORY_LABELS: Record<string, string> = {
 
 const ENTRY_TYPE_LABELS: Record<string, string> = {
   author_note: 'Author note',
+  reading_marked: 'Marked as read',
   reading_opened: 'Reading session',
   read_aloud: 'Read-aloud session',
   selection_created: 'Selection created',
   quotation_verified: 'Quotation verified',
+  citation_verified: 'Citation details verified',
   draft_snapshot: 'Draft snapshot',
   editorial_decision: 'Editorial decision',
   author_action: 'Author action',
@@ -413,6 +415,15 @@ export function WorkRecordSection({
               const contentHash = text(entry.content_hash);
               const isManual = text(entry.entry_type) === 'manual_ai_entry';
               const eventDate = text(details.event_date);
+              const verifiedFields = Array.isArray(details.verified_fields)
+                ? details.verified_fields.map((item) => text(item)).filter(Boolean)
+                : [];
+              const provisionalFields = Array.isArray(details.provisional_fields)
+                ? details.provisional_fields.map((item) => text(item)).filter(Boolean)
+                : [];
+              const updatedFields = Array.isArray(details.fields)
+                ? details.fields.map((item) => text(item)).filter(Boolean)
+                : [];
               return (
                 <li key={`${text(entry.entry_id, 'entry')}-${idx}`}>
                   <article className="project-card work-record-entry">
@@ -472,10 +483,93 @@ export function WorkRecordSection({
                           </div>
                         </>
                       ) : (
-                        <div>
-                          <dt>Summary</dt>
-                          <dd>{text(entry.summary)}</dd>
-                        </div>
+                        <>
+                          <div>
+                            <dt>Summary</dt>
+                            <dd>{text(entry.summary)}</dd>
+                          </div>
+                          {text(details.scope) && (
+                            <div>
+                              <dt>Scope</dt>
+                              <dd>{humanize(text(details.scope))}</dd>
+                            </div>
+                          )}
+                          {text(details.work_title) && (
+                            <div>
+                              <dt>Book</dt>
+                              <dd>{text(details.work_title)}</dd>
+                            </div>
+                          )}
+                          {text(details.confirmed_title) && (
+                            <div>
+                              <dt>Confirmed title</dt>
+                              <dd>{text(details.confirmed_title)}</dd>
+                            </div>
+                          )}
+                          {text(details.updated_title) && (
+                            <div>
+                              <dt>Updated title</dt>
+                              <dd>{text(details.updated_title)}</dd>
+                            </div>
+                          )}
+                          {text(details.unit_title) && (
+                            <div>
+                              <dt>Reading unit</dt>
+                              <dd>{text(details.unit_title)}</dd>
+                            </div>
+                          )}
+                          {text(details.printed_page) && (
+                            <div>
+                              <dt>Printed page</dt>
+                              <dd>{text(details.printed_page)}</dd>
+                            </div>
+                          )}
+                          {text(details.locator) &&
+                            text(details.locator) !== text(details.printed_page) && (
+                              <div>
+                                <dt>Citation locator</dt>
+                                <dd>{text(details.locator)}</dd>
+                              </div>
+                            )}
+                          {text(details.usage_location) && (
+                            <div>
+                              <dt>Source context</dt>
+                              <dd>{text(details.usage_location)}</dd>
+                            </div>
+                          )}
+                          {verifiedFields.length > 0 && (
+                            <div>
+                              <dt>Verified fields</dt>
+                              <dd>{verifiedFields.join(', ')}</dd>
+                            </div>
+                          )}
+                          {provisionalFields.length > 0 && (
+                            <div>
+                              <dt>Provisional fields</dt>
+                              <dd>{provisionalFields.join(', ')}</dd>
+                            </div>
+                          )}
+                          {verifiedFields.length === 0 &&
+                            provisionalFields.length === 0 &&
+                            updatedFields.length > 0 && (
+                              <div>
+                                <dt>Updated fields</dt>
+                                <dd>{updatedFields.join(', ')}</dd>
+                              </div>
+                            )}
+                          {text(details.evidence) && (
+                            <div>
+                              <dt>Source evidence</dt>
+                              <dd className="policy-text">{text(details.evidence)}</dd>
+                            </div>
+                          )}
+                          {text(details.note) && (
+                            <div>
+                              <dt>Note</dt>
+                              <dd className="policy-text">{text(details.note)}</dd>
+                            </div>
+                          )}
+                        </>
                       )}
                       {contentHash && (
                         <div>

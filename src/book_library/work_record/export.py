@@ -118,6 +118,9 @@ def _detail_str(details: dict[str, Any], key: str, fallback: str = '') -> str:
     return fallback
 
 
+_INTERNAL_DETAIL_KEYS: frozenset[str] = frozenset({'request_fingerprint'})
+
+
 def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str, str]]:
     if not entry.details:
         return []
@@ -127,12 +130,51 @@ def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str, str]]:
         'description': 'Description',
         'attested_by': 'Attested by',
         'verified_by_library': 'Verified by library',
+        'scope': 'Scope',
+        'work_title': 'Book',
+        'work_id': 'Book ID',
+        'unit_title': 'Reading unit',
+        'unit_id': 'Reading unit ID',
+        'section_title': 'Section',
+        'section_id': 'Section ID',
+        'passage_id': 'Passage ID',
+        'segment_id': 'Component segment ID',
+        'selection_id': 'Selection ID',
+        'target_scope': 'Target scope',
+        'target_id': 'Target ID',
+        'locator': 'Citation locator',
+        'locator_type': 'Locator type',
+        'locator_origin': 'Locator source',
+        'printed_page': 'Printed page',
+        'usage_location': 'Source context',
+        'unresolved_target': 'Unresolved target reference',
+        'attribution': 'Attribution',
+        'confirmed_title': 'Confirmed title',
+        'updated_title': 'Updated title',
+        'quotation': 'Quotation excerpt',
+        'char_count': 'Selected characters',
+        'usage_kind': 'Research activity',
+        'purpose': 'Purpose',
+        'usage_id': 'Research-use record ID',
+        'annotation_id': 'Annotation ID',
+        'field': 'Field',
+        'fields': 'Fields',
+        'verified_fields': 'Verified fields',
+        'provisional_fields': 'Provisional fields',
+        'status': 'Verification status',
+        'evidence': 'Source evidence',
+        'note': 'Note',
+        'full_note': 'Citation note',
         'enabled': 'Recording enabled',
         'source': 'Setting source',
         'reason': 'Reason',
         'retained': 'Existing entries retained',
     }
-    ordered_keys = [k for k in label_map if k in entry.details] + [k for k in sorted(entry.details) if k not in label_map]
+    ordered_keys = [
+        k for k in label_map if k in entry.details and k not in _INTERNAL_DETAIL_KEYS
+    ] + [
+        k for k in sorted(entry.details) if k not in label_map and k not in _INTERNAL_DETAIL_KEYS
+    ]
     pairs: list[tuple[str, str, str]] = []
     for key in ordered_keys:
         label = label_map.get(key, key.replace('_', ' ').capitalize())

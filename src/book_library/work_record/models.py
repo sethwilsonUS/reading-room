@@ -24,10 +24,12 @@ ATTESTATIONS: tuple[str, ...] = ('system_recorded', 'user_attested')
 ENTRY_TYPES: dict[str, str] = {
     # Author's own work
     'author_note': 'Author note',
+    'reading_marked': 'Marked as read',
     'reading_opened': 'Reading session',
     'read_aloud': 'Read-aloud session',
     'selection_created': 'Selection created',
     'quotation_verified': 'Quotation verified',
+    'citation_verified': 'Citation details verified',
     'draft_snapshot': 'Draft snapshot',
     'editorial_decision': 'Editorial decision',
     'author_action': 'Author action',
@@ -48,6 +50,19 @@ ENTRY_TYPES: dict[str, str] = {
     'submission_seal': 'Submission seal',
     'record_event': 'Record event',
 }
+
+AUTHOR_ONLY_ENTRY_TYPES: frozenset[str] = frozenset({
+    'author_note',
+    'reading_marked',
+    'reading_opened',
+    'read_aloud',
+    'selection_created',
+    'quotation_verified',
+    'citation_verified',
+    'draft_snapshot',
+    'editorial_decision',
+    'author_action',
+})
 
 EXPECTED_ENTRY_KEYS: frozenset[str] = frozenset({
     'schema_version',
@@ -157,10 +172,21 @@ def validate_entry_semantics(
     category: str,
     entry_type: str,
     attestation: str,
+    strict_author_types: bool = True,
 ) -> None:
-    """Enforce domain attribution invariants across both builders and parsers."""
+    """Enforce domain attribution invariants.
+
+    ``strict_author_types=True`` rejects agent actors for author-only entry types
+    when constructing or recording new entries. Deserializing historical schema-v1
+    records passes ``strict_author_types=False`` so previously accepted logs remain
+    readable and verifiable without rewriting their bytes.
+    """
     if actor.kind == 'agent' and category == 'author_work':
         raise ValueError("Agent-attributed entries cannot be recorded under category 'author_work'.")
+    if strict_author_types and actor.kind == 'agent' and entry_type in AUTHOR_ONLY_ENTRY_TYPES:
+        raise ValueError(
+            f"Author-only entry type {entry_type!r} requires a user actor, not an agent."
+        )
     if entry_type == 'manual_ai_entry':
         if actor.kind != 'user':
             raise ValueError('A Manual AI entry must be attributed to a user actor, not an agent.')
@@ -353,6 +379,7 @@ class WorkRecordEntry:
             category=self.category,
             entry_type=self.entry_type,
             attestation=self.attestation,
+            strict_author_types=False,
         )
 
     def to_dict(self) -> dict[str, Any]:

@@ -64,6 +64,7 @@ function reviewPage(
       handled: [],
       important_guidance: [],
       optional_guidance: [],
+      projects_error: '',
     },
   };
 }
@@ -378,5 +379,212 @@ describe('review drafts', () => {
       await new Promise((resolve) => setTimeout(resolve, 30));
     });
     expect(fetcher.mock.calls.some(([input]) => String(input).endsWith('/state'))).toBe(false);
+  });
+
+  it('wires optional Project selection into Guided Review apply and surfaces 409 tamper errors cleanly', async () => {
+    sessionStorage.clear();
+    const page = reviewPage(2, 'Updated title');
+    const titleField = page.data.field_map.title;
+    page.data.draft.changes = {
+      title: { value: 'Updated title', evidence: 'Checked title page.', verified: true },
+    };
+    page.data.pending = [
+      {
+        field: titleField,
+        change: { value: 'Updated title', evidence: 'Checked title page.', verified: true },
+        proposed_display: 'Updated title',
+      },
+    ];
+    page.data.summary_open = true;
+    page.data.projects = [
+      {
+        id: 'project_on',
+        title: 'Ethics Midterm',
+        parent_type: 'course',
+        parent_title: 'Moral Theology',
+        parent_term: 'Spring 2027',
+        work_record_enabled: true,
+      },
+    ];
+
+    let returnTamper = false;
+    const { requests } = setup(page, async () => {
+      if (returnTamper) {
+        const errPage = reviewPage(2, 'Updated title');
+        errPage.data.pending = page.data.pending;
+        errPage.data.summary_open = true;
+        errPage.data.projects = page.data.projects;
+        errPage.data.error =
+          'Cannot record activity on a tampered Project work record for “Ethics Midterm”.';
+        return Response.json(errPage, { status: 409 });
+      }
+      const okPage = reviewPage(3, 'Updated title');
+      okPage.data.projects = page.data.projects;
+      okPage.data.message =
+        'Selected corrections saved to the library. Recorded in Project work record (entry #2).';
+      return Response.json(okPage);
+    });
+
+    const picker = screen.getByLabelText(/Project/i);
+    fireEvent.change(picker, { target: { value: 'project_on' } });
+    expect(sessionStorage.getItem('reading-room:active-project')).toBe('project_on');
+
+    // First test 409 tamper error preserves pending changes and announces the error.
+    returnTamper = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(requests).toHaveLength(1));
+    expect(requests[0].path).toBe('/api/ui/review/book-1/apply');
+    expect(requests[0].fields.project_id).toBe('project_on');
+    expect(await screen.findByText(/tampered Project work record/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeInTheDocument();
+
+    // Retry when healthy succeeds and reports work-record capture.
+    returnTamper = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[1].fields.project_id).toBe('project_on');
+    expect(
+      await screen.findByText(/Recorded in Project work record \(entry #2\)/),
+    ).toBeInTheDocument();
+  });
+
+  it('keeps the project picker visible on projects_error so users can clear a preserved project and save unlinked', async () => {
+    sessionStorage.clear();
+    const errorNotice = 'Project choices could not be loaded from the private projects store.';
+    const page = reviewPage(2, 'Updated title');
+    const titleField = page.data.field_map.title;
+    page.data.draft.changes = {
+      title: { value: 'Updated title', evidence: 'Checked title page.', verified: true },
+    };
+    page.data.pending = [
+      {
+        field: titleField,
+        change: { value: 'Updated title', evidence: 'Checked title page.', verified: true },
+        proposed_display: 'Updated title',
+      },
+    ];
+    page.data.summary_open = true;
+    page.data.projects = [
+      {
+        id: 'project_on',
+        title: 'Ethics Midterm',
+        parent_type: 'course',
+        parent_title: 'Moral Theology',
+        parent_term: 'Spring 2027',
+        work_record_enabled: true,
+      },
+    ];
+
+    let phase = 0;
+    const { requests } = setup(page, async () => {
+      phase += 1;
+      if (phase === 1) {
+        // First apply fails with degraded projects store; response clears projects and sets projects_error.
+        const degraded = reviewPage(2, 'Updated title');
+        degraded.data.pending = page.data.pending;
+        degraded.data.summary_open = true;
+        degraded.data.projects = [];
+        degraded.data.projects_error = errorNotice;
+        degraded.data.error =
+          'Projects store is unavailable; clear project selection to save unlinked.';
+        return Response.json(degraded, { status: 400 });
+      }
+      const saved = reviewPage(3, 'Updated title');
+      saved.data.projects = [];
+      saved.data.projects_error = errorNotice;
+      saved.data.message = 'Selected corrections saved to the library.';
+      return Response.json(saved);
+    });
+
+    const picker = screen.getByLabelText(/Project/i);
+    fireEvent.change(picker, { target: { value: 'project_on' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(requests).toHaveLength(1));
+    expect(requests[0].fields.project_id).toBe('project_on');
+
+    // Picker stays mounted with preserved selection + alert linked via aria-describedby.
+    const degradedPicker = await screen.findByLabelText(/Project/i);
+    expect(degradedPicker).toHaveValue('project_on');
+    expect(degradedPicker).toHaveAccessibleDescription(errorNotice);
+    expect(
+      screen.getByRole('option', {
+        name: /Ethics Midterm.*selection preserved — project choices unavailable/i,
+      }),
+    ).toBeInTheDocument();
+
+    // Clearing to "No project selected" keeps focus on the picker and lets the user save unlinked cleanly.
+    degradedPicker.focus();
+    fireEvent.change(degradedPicker, { target: { value: '' } });
+    expect(degradedPicker).toHaveValue('');
+    expect(degradedPicker).toHaveFocus();
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[1].fields).not.toHaveProperty('project_id');
+    expect(
+      await screen.findByText(/Selected corrections saved to the library\./),
+    ).toBeInTheDocument();
+  });
+
+  it('preserves stored Project context visibly on a degraded first load in Guided Review until cleared', async () => {
+    const errorNotice = 'Project choices could not be loaded from the private projects store.';
+    try {
+      sessionStorage.setItem('reading-room:active-project', 'project_on');
+      const page = reviewPage(2, 'Updated title');
+      const titleField = page.data.field_map.title;
+      page.data.draft.changes = {
+        title: { value: 'Updated title', evidence: 'Checked title page.', verified: true },
+      };
+      page.data.pending = [
+        {
+          field: titleField,
+          change: { value: 'Updated title', evidence: 'Checked title page.', verified: true },
+          proposed_display: 'Updated title',
+        },
+      ];
+      page.data.summary_open = true;
+      page.data.projects = [];
+      page.data.projects_error = errorNotice;
+
+      let step = 0;
+      const { requests } = setup(page, async () => {
+        step += 1;
+        if (step === 1) {
+          const errPage = reviewPage(2, 'Updated title');
+          errPage.data.pending = page.data.pending;
+          errPage.data.summary_open = true;
+          errPage.data.projects = [];
+          errPage.data.projects_error = errorNotice;
+          errPage.data.error = 'Projects store unavailable; clear selection to save unlinked.';
+          return Response.json(errPage, { status: 400 });
+        }
+        const ok = reviewPage(3, 'Updated title');
+        ok.data.projects = [];
+        ok.data.projects_error = errorNotice;
+        ok.data.message = 'Selected corrections saved to the library.';
+        return Response.json(ok);
+      });
+
+      const picker = screen.getByLabelText(/Project/i);
+      expect(picker).toHaveValue('project_on');
+      expect(
+        screen.getByRole('option', {
+          name: /project_on \(unverified saved selection — project choices unavailable\)/i,
+        }),
+      ).toBeInTheDocument();
+
+      // Submitting without clearing preserves stored project_id (does NOT silently send unlinked save).
+      fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+      await waitFor(() => expect(requests).toHaveLength(1));
+      expect(requests[0].fields.project_id).toBe('project_on');
+
+      // Clearing explicitly lets the author save unlinked.
+      fireEvent.change(picker, { target: { value: '' } });
+      expect(picker).toHaveValue('');
+      fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+      await waitFor(() => expect(requests).toHaveLength(2));
+      expect(requests[1].fields).not.toHaveProperty('project_id');
+    } finally {
+      sessionStorage.clear();
+    }
   });
 });

@@ -204,15 +204,18 @@ class Library:
                 file.update(acquisition_id=acquisition['id'],sequence=metadata.get('sequence',order),catalog_metadata=metadata)
         return compact(cat)!=before
 
+    _INTERNAL_CURATION_KEYS = frozenset({'work_record_decision', 'request_signature'})
+
     def _effective(self,cat):
         from .intake_curation import active_curation
         result=copy.deepcopy(cat['works']); slots={}
         for event in active_curation(self._curation()):
-            fields=event['value'].items() if event['field'] in ('profile','bibliography') else [(None,event['value'])]
+            public_event={k:v for k,v in event.items() if k not in self._INTERNAL_CURATION_KEYS}
+            fields=public_event['value'].items() if public_event['field'] in ('profile','bibliography') else [(None,public_event['value'])]
             for subfield,value in fields:
-                key=(event['target_id'],event['field'],subfield); old=slots.get(key)
-                if old and old['origin']=='user' and event['origin']!='user': continue
-                slots[key]={**event,'value':value}
+                key=(public_event['target_id'],public_event['field'],subfield); old=slots.get(key)
+                if old and old['origin']=='user' and public_event['origin']!='user': continue
+                slots[key]={**public_event,'value':value}
         edits={}
         for (target,field,subfield),event in slots.items():
             if field in ('profile','bibliography'):
@@ -911,10 +914,153 @@ class Library:
         rec={**data,'id':uid('edit'),'target_id':target_id,'origin':data.get('origin','user'),'status':data.get('status','provisional'),'created_at':now()}
         return rec
 
-    def annotate(self,target_id,data):
-        rec=self._validated_annotation(target_id,data)
-        with writer(self.state): append_jsonl(self.state/'curation.jsonl',rec)
-        return {**rec,'index_refresh_required':True}
+    def annotate(self,target_id,data,*,project_id=None,actor=None,producer='reading_room',request_id=None,request_signature=None):
+        from . import work_records
+        from .work_record import Actor, validate_producer
+        if not isinstance(data,dict):
+            raise ValueError('Annotation must be a JSON object.')
+        if actor is not None:
+            Actor.from_dict(actor)
+        validate_producer(producer)
+        data_request_id=data.get('request_id')
+        if request_id is not None and data_request_id not in (None,'',request_id):
+            raise ValueError('Conflicting annotation request_id values.')
+        raw_request_id=request_id if request_id is not None else data_request_id
+        cleaned_request_id=None
+        if raw_request_id is not None and raw_request_id!='':
+            if not isinstance(raw_request_id,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,160}',raw_request_id):
+                raise ValueError('Annotation request_id must be a valid identifier.')
+            cleaned_request_id=raw_request_id
+        cleaned_signature=None
+        if request_signature is not None and request_signature!='':
+            if not isinstance(request_signature,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,160}',request_signature):
+                raise ValueError('Annotation request_signature must be a valid identifier.')
+            cleaned_signature=request_signature
+        clean_data={k:v for k,v in data.items() if k not in (*self._INTERNAL_CURATION_KEYS,'request_id')}
+        with writer(self.state):
+            if cleaned_request_id is not None:
+                existing_rec=next((e for e in self._curation() if e.get('request_id')==cleaned_request_id),None)
+                if existing_rec is not None:
+                    if existing_rec.get('target_id')!=target_id:
+                        raise ValueError('That request_id was already used for a different target.')
+                    submitted_origin=clean_data.get('origin','user')
+                    submitted_status=clean_data.get('status','provisional')
+                    existing_sig=existing_rec.get('request_signature')
+                    payload_mismatch=(
+                        existing_sig!=cleaned_signature
+                        if (cleaned_signature is not None and existing_sig is not None)
+                        else existing_rec.get('value')!=clean_data.get('value')
+                    )
+                    if (
+                        existing_rec.get('field')!=clean_data.get('field')
+                        or payload_mismatch
+                        or existing_rec.get('status')!=submitted_status
+                        or existing_rec.get('evidence')!=clean_data.get('evidence')
+                        or existing_rec.get('origin')!=submitted_origin
+                    ):
+                        raise ValueError('That request_id was already used for a different annotation.')
+                    work_entry=work_records.recover_annotation_by_request_id_locked(self,target_id,existing_rec)
+                    public_existing={k:v for k,v in existing_rec.items() if k not in self._INTERNAL_CURATION_KEYS}
+                    out={**public_existing,'index_refresh_required':True,'duplicate':True}
+                    if work_entry is not None:
+                        out['work_record_entry']=work_entry
+                    return out
+            rec=self._validated_annotation(target_id,clean_data)
+            if cleaned_request_id is not None:
+                rec['request_id']=cleaned_request_id
+                if cleaned_signature is not None:
+                    rec['request_signature']=cleaned_signature
+            if cleaned_request_id is None:
+                recovered=work_records.recover_pending_annotation_activity_locked(
+                    self,project_id,target_id,rec,actor=actor,producer=producer
+                )
+                if recovered is not None:
+                    existing_rec,work_entry=recovered
+                    public_existing={k:v for k,v in existing_rec.items() if k not in self._INTERNAL_CURATION_KEYS}
+                    return {**public_existing,'index_refresh_required':True,'duplicate':True,'work_record_entry':work_entry}
+            project=work_records.preflight_project_activity(
+                self,project_id,actor=actor,producer=producer,_writer_held=True
+            )
+            prepared=None
+            entry_id=None
+            pending_id=None
+            if project is not None:
+                prepared=work_records.prepare_annotation_activity(
+                    self,project['id'],target_id,rec,actor=actor,producer=producer
+                )
+                if prepared is not None:
+                    entry_id=stable('wre_ann',project['id'],rec['id'])
+                    fingerprint=work_records.annotation_recovery_fingerprint(
+                        project['id'],target_id,rec,actor=actor,producer=producer
+                    )
+                    pending_id=work_records.stage_pending_activity_locked(
+                        self,
+                        kind='annotation',
+                        project_id=project['id'],
+                        entry_id=entry_id,
+                        primary_key={'annotation_id':rec['id'],'fingerprint':fingerprint},
+                        prepared=prepared,
+                    )
+            decision_actor=actor if actor is not None else (Actor.agent('Codex') if rec.get('origin')=='codex' else None)
+            decision_project_id=project['id'] if project is not None else (project_id if isinstance(project_id,str) and project_id.strip() else None)
+            rec['work_record_decision']=work_records.build_work_record_decision(
+                project_id=decision_project_id,
+                authorized=bool(prepared is not None and project is not None and entry_id is not None),
+                entry_id=entry_id,
+                actor=decision_actor,
+                producer=producer,
+            )
+            append_jsonl(self.state/'curation.jsonl',rec)
+            result={**{k:v for k,v in rec.items() if k not in self._INTERNAL_CURATION_KEYS},'index_refresh_required':True}
+            if prepared is not None and project is not None and entry_id is not None and pending_id is not None:
+                work_entry=work_records.record_project_activity(
+                    self,
+                    project['id'],
+                    **prepared,
+                    entry_id=entry_id,
+                    _writer_held=True,
+                    _idempotent=True,
+                    _flush_pending=False,
+                )
+                work_records.clear_pending_activity_locked(self,project['id'],pending_id)
+                if work_entry is not None:
+                    result['work_record_entry']=work_entry
+        return result
+
+    def recover_annotation_request(self,target_id,request_id,*,field=None,submitted_patch=None,evidence=None,request_signature=None):
+        """Recover a previously committed annotation request when a form retry computes no net diff."""
+        from . import work_records
+        if not isinstance(request_id,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,160}',request_id):
+            raise ValueError('Annotation request_id must be a valid identifier.')
+        cleaned_signature=None
+        if request_signature is not None and request_signature!='':
+            if not isinstance(request_signature,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,160}',request_signature):
+                raise ValueError('Annotation request_signature must be a valid identifier.')
+            cleaned_signature=request_signature
+        with writer(self.state):
+            existing_rec=next((e for e in self._curation() if e.get('request_id')==request_id),None)
+            if existing_rec is None:
+                return None
+            if existing_rec.get('target_id')!=target_id:
+                raise ValueError('That request_id was already used for a different target.')
+            if field is not None and existing_rec.get('field')!=field:
+                raise ValueError('That request_id was already used for a different annotation.')
+            if evidence is not None and existing_rec.get('evidence')!=evidence:
+                raise ValueError('That request_id was already used for a different annotation.')
+            existing_sig=existing_rec.get('request_signature')
+            if cleaned_signature is not None and existing_sig is not None:
+                if existing_sig!=cleaned_signature:
+                    raise ValueError('That request_id was already used for a different annotation.')
+            elif submitted_patch is not None:
+                existing_value=existing_rec.get('value')
+                if not isinstance(existing_value,dict) or any(submitted_patch.get(k)!=v for k,v in existing_value.items()):
+                    raise ValueError('That request_id was already used for a different annotation.')
+            work_entry=work_records.recover_annotation_by_request_id_locked(self,target_id,existing_rec)
+            public_existing={k:v for k,v in existing_rec.items() if k not in self._INTERNAL_CURATION_KEYS}
+            out={**public_existing,'index_refresh_required':True,'duplicate':True}
+            if work_entry is not None:
+                out['work_record_entry']=work_entry
+            return out
 
     def intake(self,path,context=None,*,review_metadata=None,local_only=False):
         from .intake import enqueue_intake
@@ -985,9 +1131,9 @@ class Library:
         from .review import store_suggestions
         return store_suggestions(self,target_id,result,revision=revision)
 
-    def apply_review(self,target_id,selected_fields,*,revision,expected_version,request_id,changes=None):
+    def apply_review(self,target_id,selected_fields,*,revision,expected_version,request_id,changes=None,project_id=None,actor=None,producer='reading_room'):
         from .review import apply_review
-        return apply_review(self,target_id,selected_fields,revision=revision,expected_version=expected_version,request_id=request_id,changes=changes)
+        return apply_review(self,target_id,selected_fields,revision=revision,expected_version=expected_version,request_id=request_id,changes=changes,project_id=project_id,actor=actor,producer=producer)
 
     def books(self,query='',facet=None,limit=50,offset=0):
         limit=max(1,min(int(limit),100)); offset=max(0,int(offset))
@@ -1423,9 +1569,9 @@ class Library:
         from .unit_reading import read_unit
         return read_unit(self,unit_id,anchor,cursor,max_chars,match=match,anchor_offset=anchor_offset)
 
-    def create_selection(self,unit_id,source_ranges):
+    def create_selection(self,unit_id,source_ranges,*,project_id=None,actor=None,producer='reading_room'):
         from .unit_citations import create_selection
-        return create_selection(self,unit_id,source_ranges)
+        return create_selection(self,unit_id,source_ranges,project_id=project_id,actor=actor,producer=producer)
 
     def selection(self,selection_id):
         from .unit_citations import selection
@@ -1439,9 +1585,17 @@ class Library:
         from .unit_citations import cite_selection
         return cite_selection(self,selection_id,locator=locator)
 
-    def record_target_usage(self,scope,target_id,event):
+    def unit_has_multiple_components(self,unit_id):
+        from .unit_citations import unit_has_multiple_components
+        return unit_has_multiple_components(self,unit_id)
+
+    def selection_has_multiple_components(self,selection_id):
+        from .unit_citations import selection_has_multiple_components
+        return selection_has_multiple_components(self,selection_id)
+
+    def record_target_usage(self,scope,target_id,event,*,actor=None,producer='reading_room'):
         from .unit_citations import record_target_usage
-        return record_target_usage(self,scope,target_id,event)
+        return record_target_usage(self,scope,target_id,event,actor=actor,producer=producer)
 
     def bibliography_record(self,target_id):
         works,edits=self._effective(self._catalog())
@@ -1584,6 +1738,53 @@ class Library:
         from .work_records import set_project_work_record
         return set_project_work_record(self, project_id, enabled=enabled, producer=producer)
 
+    def record_project_activity(self, project_id, *, actor, entry_type, summary, details=None, producer='reading_room', category=None, attestation='system_recorded', timestamp=None, require_enabled=False):
+        from .work_records import record_project_activity
+        return record_project_activity(
+            self,
+            project_id,
+            actor=actor,
+            entry_type=entry_type,
+            summary=summary,
+            details=details,
+            producer=producer,
+            category=category,
+            attestation=attestation,
+            timestamp=timestamp,
+            require_enabled=require_enabled,
+        )
+
+    def mark_read(self, project_id, *, unit_id=None, passage_id=None, note='', actor=None, producer='reading_room', timestamp=None):
+        from .work_records import mark_source_read
+        return mark_source_read(
+            self,
+            project_id,
+            unit_id=unit_id,
+            passage_id=passage_id,
+            note=note,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+
+    def record_quotation_verification(self, project_id, *, selection_id=None, passage_id=None, unit_id=None, segment_id=None, locator=None, evidence='', note='', actor=None, producer='reading_room', timestamp=None, request_id=None):
+        from .work_records import record_quotation_verification
+        return record_quotation_verification(
+            self,
+            project_id,
+            selection_id=selection_id,
+            passage_id=passage_id,
+            unit_id=unit_id,
+            segment_id=segment_id,
+            locator=locator,
+            evidence=evidence,
+            note=note,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+            request_id=request_id,
+        )
+
     def record_work_entry(self, project_id, *, actor, entry_type, summary, category=None, details=None, producer='reading_room', attestation='system_recorded', timestamp=None):
         from .work_records import record_project_entry
         return record_project_entry(
@@ -1616,6 +1817,10 @@ class Library:
         from .work_records import verify_project_work_record
         return verify_project_work_record(self, project_id)
 
+    def recover_work_record(self, project_id):
+        from .work_records import recover_project_work_record
+        return recover_project_work_record(self, project_id)
+
     def export_work_record(self, project_id, *, fmt='html'):
         from .work_records import export_project_work_record
         return export_project_work_record(self, project_id, fmt=fmt)
@@ -1634,33 +1839,184 @@ class Library:
                 store = None
         return [enrich_usage_event(store, event) for event in bounded]
 
-    def record_usage(self, data):
+    def record_usage(self, data, *, actor=None, producer='reading_room', _citation=None):
+        from . import work_records
         from .projects import enrich_usage_event, load_store, validate_usage_project
+        from .work_record import Actor, validate_producer
         if not isinstance(data, dict):
             raise ValueError('Usage event must be a JSON object.')
         if data.get('kind') not in ('inspected', 'offered', 'recommended', 'selected', 'used'):
             raise ValueError('Unknown usage event kind.')
         if not data.get('evidence'):
             raise ValueError('Usage events need an evidence link or explicit action.')
-        payload = {k: v for k, v in data.items() if k not in ('project_summary', 'legacy_project_label')}
+        if actor is not None:
+            Actor.from_dict(actor)
+        validate_producer(producer)
+        payload = {k: v for k, v in data.items() if k not in ('project_summary', 'legacy_project_label', 'work_record_decision')}
+        raw_request_id = payload.get('request_id')
+        cleaned_request_id = None
+        if raw_request_id is not None and raw_request_id != '':
+            if not isinstance(raw_request_id, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,160}', raw_request_id):
+                raise ValueError('Usage event request_id must be a valid identifier.')
+            cleaned_request_id = raw_request_id
+            payload['request_id'] = cleaned_request_id
+        else:
+            payload.pop('request_id', None)
         if 'project_id' in payload and payload['project_id'] is None:
             del payload['project_id']
-        if payload.get('passage_id') and not payload.get('target_scope'):
+        if payload.get('passage_id') and not payload.get('target_scope') and payload.get('target_id') in (None, ''):
             payload = {**payload, 'target_scope': 'passage', 'target_id': payload['passage_id']}
-        rec = {**payload, 'id': payload.get('id') or uid('use'), 'created_at': payload.get('created_at') or now()}
+        rec_id = payload.get('id') or (stable('use', cleaned_request_id) if cleaned_request_id else uid('use'))
+        rec = {**payload, 'id': rec_id, 'created_at': payload.get('created_at') or now()}
         with writer(self.state):
-            existing = next((e for e in jsonl(self.state / 'usage.jsonl') if e.get('id') == rec['id']), None)
+            existing = next(
+                (
+                    e
+                    for e in jsonl(self.state / 'usage.jsonl')
+                    if e.get('id') == rec['id'] or (cleaned_request_id and e.get('request_id') == cleaned_request_id)
+                ),
+                None,
+            )
             if existing is not None:
+                if payload.get('id') and existing.get('id') != payload.get('id'):
+                    raise ValueError('That request_id was already used for a different usage event.')
+                if cleaned_request_id:
+                    semantic_usage_keys = (
+                        'work_id',
+                        'unit_id',
+                        'passage_id',
+                        'selection_id',
+                        'target_scope',
+                        'target_id',
+                        'kind',
+                        'purpose',
+                        'project',
+                        'notes',
+                        'evidence',
+                        'destination',
+                    )
+                    if any(
+                        ('' if existing.get(k) is None else existing.get(k))
+                        != ('' if rec.get(k) is None else rec.get(k))
+                        for k in semantic_usage_keys
+                    ) or existing.get('locator') != rec.get('locator'):
+                        raise ValueError('That request_id was already used for a different usage event.')
+                recovered_entry = work_records.recover_usage_retry_activity_locked(
+                    self, existing, citation=_citation
+                )
                 store = None
                 if isinstance(existing.get('project_id'), str) and existing.get('project_id'):
                     try:
                         store = load_store(self)
                     except (ValueError, OSError):
                         store = None
-                return {'duplicate': True, **enrich_usage_event(store, existing)}
+                result = {'duplicate': True, **enrich_usage_event(store, existing)}
+                if recovered_entry is not None:
+                    result['work_record_entry'] = recovered_entry
+                return result
             store = None
+            prepared = None
+            project = None
+            entry_id = None
+            pending_id = None
             if 'project_id' in rec:
                 store = load_store(self)
                 validate_usage_project(store, rec['project_id'])
+                project = work_records.preflight_project_activity(
+                    self, rec['project_id'], actor=actor, producer=producer, _writer_held=True
+                )
+                store = load_store(self)
+                if project is not None:
+                    prepared = work_records.prepare_usage_activity(
+                        self,
+                        project['id'],
+                        rec,
+                        citation=_citation,
+                        actor=actor,
+                        producer=producer,
+                    )
+                    if prepared is not None:
+                        entry_id = stable('wre_use', project['id'], rec['id'])
+                        pending_id = work_records.stage_pending_activity_locked(
+                            self,
+                            kind='usage',
+                            project_id=project['id'],
+                            entry_id=entry_id,
+                            primary_key={'usage_id': rec['id']},
+                            prepared=prepared,
+                        )
+            decision_project_id = (
+                project['id']
+                if project is not None
+                else (rec.get('project_id') if isinstance(rec.get('project_id'), str) and rec.get('project_id').strip() else None)
+            )
+            rec['work_record_decision'] = work_records.build_work_record_decision(
+                project_id=decision_project_id,
+                authorized=bool(prepared is not None and project is not None and entry_id is not None),
+                entry_id=entry_id,
+                actor=actor,
+                producer=producer,
+            )
             append_jsonl(self.state / 'usage.jsonl', rec)
-            return enrich_usage_event(store, rec)
+            enriched = enrich_usage_event(store, rec)
+            if prepared is not None and project is not None and entry_id is not None and pending_id is not None:
+                work_entry = work_records.record_project_activity(
+                    self,
+                    project['id'],
+                    **prepared,
+                    entry_id=entry_id,
+                    _writer_held=True,
+                    _idempotent=True,
+                    _flush_pending=False,
+                )
+                work_records.clear_pending_activity_locked(self, project['id'], pending_id)
+                if work_entry is not None:
+                    enriched['work_record_entry'] = work_entry
+        return enriched
+
+    def recover_target_usage_request(self, scope, target_id, allowed):
+        """Return or recover an already-committed target usage event by request_id without rereading the source."""
+        from . import work_records
+        from .projects import enrich_usage_event, load_store
+
+        raw_request_id = allowed.get('request_id')
+        if raw_request_id is None or raw_request_id == '':
+            return None
+        if not isinstance(raw_request_id, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,160}', raw_request_id):
+            raise ValueError('Usage event request_id must be a valid identifier.')
+        rec_id = stable('use', raw_request_id)
+        with writer(self.state):
+            existing = next(
+                (
+                    e
+                    for e in jsonl(self.state / 'usage.jsonl')
+                    if e.get('id') == rec_id or e.get('request_id') == raw_request_id
+                ),
+                None,
+            )
+            if existing is None:
+                return None
+            scope_id_key = 'selection_id' if scope == 'selection' else 'unit_id'
+            if (
+                existing.get('target_scope') != scope
+                or existing.get('target_id') != target_id
+                or existing.get(scope_id_key) != target_id
+                or any(
+                    ('' if existing.get(k) is None else existing.get(k))
+                    != ('' if allowed.get(k) is None else allowed.get(k))
+                    for k in ('kind', 'purpose', 'project', 'notes', 'evidence', 'destination')
+                )
+                or existing.get('locator') != allowed.get('locator')
+            ):
+                raise ValueError('That request_id was already used for a different usage event.')
+            recovered_entry = work_records.recover_usage_retry_activity_locked(self, existing)
+            store = None
+            if isinstance(existing.get('project_id'), str) and existing.get('project_id'):
+                try:
+                    store = load_store(self)
+                except (ValueError, OSError):
+                    store = None
+            result = {'duplicate': True, **enrich_usage_event(store, existing)}
+            if recovered_entry is not None:
+                result['work_record_entry'] = recovered_entry
+            return result

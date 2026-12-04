@@ -3,6 +3,46 @@ from __future__ import annotations
 import contextlib, datetime as dt, errno, fcntl, hashlib, json, os, sqlite3, stat, tempfile, uuid
 from pathlib import Path
 
+_FSYNC_DIR_UNSUPPORTED_ERRNOS = frozenset({
+    errno.EINVAL,
+    getattr(errno, 'EOPNOTSUPP', errno.EINVAL),
+    getattr(errno, 'ENOTSUP', errno.EINVAL),
+})
+
+
+def fsync_dir(path):
+    """Flush directory entry changes (file creation or atomic replace) to stable storage."""
+    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        dir_fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in _FSYNC_DIR_UNSUPPORTED_ERRNOS:
+            return
+        raise
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        if exc.errno not in _FSYNC_DIR_UNSUPPORTED_ERRNOS:
+            raise
+    finally:
+        os.close(dir_fd)
+
+
+def fsync_file(path):
+    """Flush a regular file's data and metadata to stable storage without following symlinks."""
+    flags = os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('Expected an ordinary file.')
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in _FSYNC_DIR_UNSUPPORTED_ERRNOS:
+                raise
+    finally:
+        os.close(fd)
+
 
 def now():
     return dt.datetime.now(dt.timezone.utc).isoformat()
@@ -35,6 +75,7 @@ def atomic_json(path, data):
         with os.fdopen(fd, 'w') as f:
             json.dump(data, f, ensure_ascii=False, indent=2); f.write('\n'); f.flush(); os.fsync(f.fileno())
         os.replace(name, path)
+        fsync_dir(path.parent)
     finally:
         if os.path.exists(name): os.unlink(name)
 
@@ -67,15 +108,56 @@ def writer(state):
         finally: fcntl.flock(lock, fcntl.LOCK_UN)
 
 
+def _is_valid_jsonl_tail(tail: bytes) -> bool:
+    """Return True when an unterminated trailing fragment is a complete UTF-8 JSON row."""
+    stripped = tail.rstrip(b'\r')
+    if not stripped.strip():
+        return False
+    try:
+        json.loads(stripped.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return True
+
+
 def append_jsonl(path, record):
+    encoded = (json.dumps(record, ensure_ascii=False) + '\n').encode('utf-8')
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists() and path.stat().st_size:
-        with path.open('rb') as existing:
-            existing.seek(-1,2); terminated=existing.read(1)==b'\n'
-        if not terminated:
-            with path.open('a') as boundary: boundary.write('\n'); boundary.flush(); os.fsync(boundary.fileno())
-    with path.open('a') as f:
-        f.write(json.dumps(record, ensure_ascii=False) + '\n'); f.flush(); os.fsync(f.fileno())
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0), 0o644)
+    except FileExistsError:
+        fd = None
+    if fd is not None:
+        os.close(fd)
+        try:
+            fsync_dir(path.parent)
+        except BaseException:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    elif path.stat().st_size:
+        with path.open('r+b') as existing:
+            existing.seek(-1, os.SEEK_END)
+            if existing.read(1) != b'\n':
+                existing.seek(0)
+                raw = existing.read()
+                tail_start = raw.rfind(b'\n') + 1
+                if _is_valid_jsonl_tail(raw[tail_start:]):
+                    existing.seek(0, os.SEEK_END)
+                    existing.write(b'\n')
+                else:
+                    existing.truncate(tail_start)
+                existing.flush()
+                os.fsync(existing.fileno())
+    else:
+        fsync_dir(path.parent)
+    with path.open('ab') as f:
+        f.write(encoded)
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def append_jsonl_batch(path, records):
@@ -86,12 +168,16 @@ def append_jsonl_batch(path, records):
     """
     if not records:
         return
+    appended = ''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in records).encode('utf-8')
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     previous = path.read_bytes() if path.exists() else b''
     if previous and not previous.endswith(b'\n'):
-        previous += b'\n'
-    appended = ''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in records).encode('utf-8')
+        tail_start = previous.rfind(b'\n') + 1
+        if _is_valid_jsonl_tail(previous[tail_start:]):
+            previous += b'\n'
+        else:
+            previous = previous[:tail_start]
     fd, name = tempfile.mkstemp(prefix='.' + path.name, dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as stream:
@@ -100,17 +186,39 @@ def append_jsonl_batch(path, records):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, path)
+        fsync_dir(path.parent)
     finally:
         if os.path.exists(name):
             os.unlink(name)
 
 
 def jsonl(path):
-    if not path.exists(): return []
-    result=[]
-    for line in path.read_text().splitlines():
-        try: result.append(json.loads(line))
-        except json.JSONDecodeError: continue  # Interrupted final log line cannot invalidate earlier events.
+    path = Path(path)
+    if not path.exists():
+        return []
+    result = []
+    # Split strictly on physical newline bytes so U+2028/U+2029 inside JSON text
+    # never fracture a valid JSONL row into unparseable fragments. Report invalid
+    # UTF-8 in any completed row (followed by b'\n'); tolerate torn UTF-8 only on
+    # an unterminated trailing fragment, and skip truncated JSON fragments left
+    # behind by an interrupted append.
+    parts = path.read_bytes().split(b'\n')
+    last_idx = len(parts) - 1
+    for idx, raw_line in enumerate(parts):
+        line = raw_line.rstrip(b'\r')
+        if not line.strip():
+            continue
+        is_incomplete_final = idx == last_idx
+        try:
+            text = line.decode('utf-8')
+        except UnicodeDecodeError:
+            if is_incomplete_final:
+                continue  # Torn trailing UTF-8 sequence cannot invalidate earlier events.
+            raise
+        try:
+            result.append(json.loads(text))
+        except json.JSONDecodeError:
+            continue  # Interrupted log line cannot invalidate earlier events.
     return result
 
 

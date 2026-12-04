@@ -141,6 +141,7 @@ class SelectionData(Record):
     selection: dict[str, JsonValue]
     action: Literal["cite", "record"]
     saved: bool
+    multiple_components: bool = False
     projects: list[dict[str, JsonValue]] = Field(default_factory=list)
     projects_error: str = ""
 
@@ -154,6 +155,9 @@ class CitationData(Record):
     locator_value: str
     saved: bool
     segment_id: str
+    projects: list[dict[str, JsonValue]] = Field(default_factory=list)
+    projects_error: str = ""
+    message: str = ""
 
 
 class UnitCitationData(Record):
@@ -163,6 +167,10 @@ class UnitCitationData(Record):
     target_title: str
     back_url: str
     locator: dict[str, JsonValue]
+    multiple_components: bool = False
+    projects: list[dict[str, JsonValue]] = Field(default_factory=list)
+    projects_error: str = ""
+    message: str = ""
 
 
 class BibliographyData(Record):
@@ -173,6 +181,8 @@ class BibliographyData(Record):
     passage_id: str
     saved: bool
     unchanged: bool
+    projects: list[dict[str, JsonValue]] = Field(default_factory=list)
+    projects_error: str = ""
 
 
 class ReviewData(Record):
@@ -189,6 +199,8 @@ class ReviewData(Record):
     review_url: str
     request_id: str
     busy: bool
+    projects: list[dict[str, JsonValue]] = Field(default_factory=list)
+    projects_error: str = ""
 
 
 class IntakeListData(Record):
@@ -264,6 +276,8 @@ class MetadataData(Record):
     section_offset: int
     suggestion_kinds: dict[str, str]
     text_types: list[str]
+    projects: list[dict[str, JsonValue]] = Field(default_factory=list)
+    projects_error: str = ""
 
 
 class HistoryData(Record):
@@ -486,6 +500,17 @@ class UiAction(BaseModel):
 
 class UiError(BaseModel):
     error: str
+
+
+class WorkRecordActivityResponse(BaseModel):
+    recorded: bool
+    project_id: str
+    project_title: str = ""
+    work_record_enabled: bool
+    scope: str
+    target_id: str
+    message: str
+    entry: dict[str, JsonValue] | None = None
 
 
 UiResponse = Union[UiPage, UiRedirect]

@@ -79,7 +79,7 @@ test('courses, series, projects lifecycle, reading list, project-linked usage, a
 
   // Record research use referencing the Project identity.
   await page.goto(`/read/${state.hit.id}`);
-  const projectSelect = page.getByLabel('Project', { exact: false });
+  const projectSelect = page.locator('#research-record').getByLabel('Project', { exact: false });
   await expect(projectSelect).toContainText('Midterm Essay — Course: Ethics Seminar (Spring 2027)');
   const optionValue = await projectSelect
     .locator('option', { hasText: 'Midterm Essay' })

@@ -7,15 +7,17 @@ unit does not borrow the first search passage's corrections or page locator.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
+import re
 import sqlite3
 from pathlib import Path
 
 from . import block_records, citations
 from .local_server import local_base_url
-from .storage import append_jsonl, digest, jsonl, now, stable, writer
+from .storage import append_jsonl, digest, jsonl, now, open_sqlite, stable, uid, writer
 
 MAX_SELECTION_BLOCKS = 2000
 MAX_SELECTION_CHARS = 200000
@@ -118,8 +120,23 @@ def _selection_links(lib, unit_id, selection_id):
             'local_citation': base + '/cite/selection/' + selection_id}
 
 
-def create_selection(lib, unit_id, source_ranges):
+def create_selection(
+    lib,
+    unit_id,
+    source_ranges,
+    *,
+    project_id=None,
+    actor=None,
+    producer='reading_room',
+):
     """Persist an explicitly selected, validated source extent; no usage event."""
+    from . import work_records
+    from .work_record import Actor, validate_producer
+
+    if actor is not None:
+        Actor.from_dict(actor)
+    validate_producer(producer)
+
     with writer(lib.state):
         unit, work, blocks, _ = _load_unit(lib, unit_id)
         ranges, chosen = _ranges(blocks, source_ranges)
@@ -130,10 +147,48 @@ def create_selection(lib, unit_id, source_ranges):
         selection_id = stable('selection', json.dumps(identity, sort_keys=True, ensure_ascii=False))
         existing = next((r for r in jsonl(lib.state / 'selections.jsonl') if r['id'] == selection_id), None)
         if existing:
-            checked = selection(lib, selection_id)
-            if not checked['available']:
-                raise ValueError(checked['error'])
-            return checked
+            result = selection(lib, selection_id)
+            if not result['available']:
+                raise ValueError(result['error'])
+            recovered = work_records.recover_pending_selection_activity_locked(
+                lib,
+                project_id,
+                selection_id,
+                actor=actor,
+                existing_operation_id=existing.get('selection_operation_id'),
+            )
+            if recovered is not None:
+                return {**result, 'work_record_entry': recovered}
+            project = work_records.preflight_project_activity(
+                lib, project_id, actor=actor, producer=producer, _writer_held=True
+            )
+            if project is not None:
+                citation = _cite_selection_data(lib, result)
+                prepared = work_records.prepare_selection_activity(
+                    lib,
+                    project['id'],
+                    result,
+                    citation=citation,
+                    actor=actor,
+                    producer=producer,
+                )
+                if prepared is not None:
+                    entry_id = work_records.selection_activity_entry_id(project['id'], selection_id, actor)
+                    work_entry = work_records.record_project_activity(
+                        lib,
+                        project['id'],
+                        **prepared,
+                        entry_id=entry_id,
+                        _writer_held=True,
+                        _idempotent=True,
+                    )
+                    if work_entry is not None:
+                        result = {**result, 'work_record_entry': work_entry}
+            return result
+
+        project = work_records.preflight_project_activity(
+            lib, project_id, actor=actor, producer=producer, _writer_held=True
+        )
         record = {'id': selection_id, 'target_scope': 'selection', 'unit_id': unit_id,
                   'work_id': work['id'], 'title': unit['title'], 'work_title': work['title'],
                   'source_ranges': ranges, 'quotation': '\n\n'.join(b['text'] for b in chosen),
@@ -141,8 +196,54 @@ def create_selection(lib, unit_id, source_ranges):
                   'source_anchors': [{'block_id': r['block_id'], 'locator': lookup[r['block_id']]['locator'],
                                       'text_sha256': _hash(lookup[r['block_id']]['text'])} for r in ranges],
                   'created_at': now(), 'offset_unit': 'unicode_code_points'}
-        append_jsonl(lib.state / 'selections.jsonl', record)
-        return {**record, 'available': True, 'links': _selection_links(lib, unit_id, selection_id)}
+        candidate = {**record, 'available': True, 'links': _selection_links(lib, unit_id, selection_id)}
+        prepared = None
+        entry_id = None
+        pending_id = None
+        operation_id = None
+        if project is not None:
+            citation = _cite_selection_data(lib, candidate)
+            prepared = work_records.prepare_selection_activity(
+                lib,
+                project['id'],
+                candidate,
+                citation=citation,
+                actor=actor,
+                producer=producer,
+            )
+            if prepared is not None:
+                entry_id = work_records.selection_activity_entry_id(project['id'], selection_id, actor)
+                actor_key = work_records.selection_actor_key(actor)
+                operation_id = uid('selop')
+                pending_id = work_records.stage_pending_activity_locked(
+                    lib,
+                    kind='selection',
+                    project_id=project['id'],
+                    entry_id=entry_id,
+                    primary_key={
+                        'selection_id': selection_id,
+                        'actor_key': actor_key,
+                        'operation_id': operation_id,
+                    },
+                    prepared=prepared,
+                )
+        record_to_log = {**record, 'selection_operation_id': operation_id} if operation_id is not None else record
+        append_jsonl(lib.state / 'selections.jsonl', record_to_log)
+        result = candidate
+        if prepared is not None and project is not None and entry_id is not None and pending_id is not None:
+            work_entry = work_records.record_project_activity(
+                lib,
+                project['id'],
+                **prepared,
+                entry_id=entry_id,
+                _writer_held=True,
+                _idempotent=True,
+                _flush_pending=False,
+            )
+            work_records.clear_pending_activity_locked(lib, project['id'], pending_id)
+            if work_entry is not None:
+                result = {**result, 'work_record_entry': work_entry}
+    return result
 
 
 def selection(lib, selection_id):
@@ -150,6 +251,7 @@ def selection(lib, selection_id):
     if record is None:
         raise ValueError('Unknown saved selection.')
     result = copy.deepcopy(record)
+    result.pop('selection_operation_id', None)
     try:
         unit, work, blocks, _ = _load_unit(lib, record['unit_id'])
         ranges, chosen = _ranges(blocks, record['source_ranges'])
@@ -173,11 +275,11 @@ class _CitationContext:
     The private SQLite database contains only the actual chosen blocks, with
     temporary sequential ordinals. No source or published index is modified.
     """
-    def __init__(self, lib, work, section, blocks, passage_id, edits, attribution=None):
+    def __init__(self, lib, work, section, blocks, passage_id, edits, *, db, attribution=None):
         self.lib = lib
         self.edits = edits
         self.work = work
-        self.db = sqlite3.connect(':memory:')
+        self.db = db
         self.db.row_factory = sqlite3.Row
         self.db.executescript('''CREATE TABLE passages(id,work_id,section_id,first_ordinal,last_ordinal,data);
             CREATE TABLE sections(id,data);''')
@@ -192,7 +294,7 @@ class _CitationContext:
         return getattr(self.lib, name)
 
     def _db(self):
-        return self.db
+        return contextlib.nullcontext(self.db)
 
     def _effective(self, cat):
         works, _ = self.lib._effective(cat)
@@ -204,38 +306,36 @@ class _CitationContext:
 
 def _render_extent(lib, work, section, blocks, edits, *, passage_id=None, component=None, locator=None):
     fake_id = passage_id or stable('extent', section['id'], *(b['id'] for b in blocks))
-    context = _CitationContext(lib, work, section, blocks, fake_id, edits)
-    # A source-marked pinpoint takes priority over a broader inherited section
-    # locator for selected prose. Scripture still needs its canonical reference.
-    event, bibliography = citations._annotation(edits, section['id'], section.get('source_bibliography'))
-    if passage_id and edits.get((passage_id, 'bibliography')):
-        event, bibliography = citations._annotation(edits, passage_id, event)
-    if component:
-        bibliography = component['bibliography']
-    resolved = None
-    if locator is None and bibliography.get('type') != 'scripture':
-        candidate = citations._locator(lib, {}, blocks, section, None, [])
-        if candidate['origin'] == 'source_page_markers':
-            # Verified endnotes may be far from the body. Express disjoint
-            # printed pages as disjoint ranges, never a misleading envelope.
-            pages = list(dict.fromkeys(str(b['locator']['page']) for b in blocks
-                         if Path(b.get('path', '')).suffix.lower() == '.epub' and b.get('locator', {}).get('page')))
-            if pages and all(p.isdecimal() for p in pages) and [int(p) for p in pages] == sorted(int(p) for p in pages):
-                runs = []
-                for page in pages:
-                    if runs and int(page) == int(runs[-1][-1]) + 1:
-                        runs[-1].append(page)
-                    else:
-                        runs.append([page])
-                value = ', '.join(run[0] if len(run) == 1 else run[0] + '–' + run[-1] for run in runs)
-                if len(value) <= 500:
-                    candidate.update(value=value, display=value, source_labels=pages)
-            resolved = candidate
-            locator = {k: candidate[k] for k in ('type', 'value', 'verified', 'evidence')}
-    try:
+    with open_sqlite(':memory:') as db:
+        context = _CitationContext(lib, work, section, blocks, fake_id, edits, db=db)
+        # A source-marked pinpoint takes priority over a broader inherited section
+        # locator for selected prose. Scripture still needs its canonical reference.
+        event, bibliography = citations._annotation(edits, section['id'], section.get('source_bibliography'))
+        if passage_id and edits.get((passage_id, 'bibliography')):
+            event, bibliography = citations._annotation(edits, passage_id, event)
+        if component:
+            bibliography = component['bibliography']
+        resolved = None
+        if locator is None and bibliography.get('type') != 'scripture':
+            candidate = citations._locator(lib, {}, blocks, section, None, [])
+            if candidate['origin'] == 'source_page_markers':
+                # Verified endnotes may be far from the body. Express disjoint
+                # printed pages as disjoint ranges, never a misleading envelope.
+                pages = list(dict.fromkeys(str(b['locator']['page']) for b in blocks
+                             if Path(b.get('path', '')).suffix.lower() == '.epub' and b.get('locator', {}).get('page')))
+                if pages and all(p.isdecimal() for p in pages) and [int(p) for p in pages] == sorted(int(p) for p in pages):
+                    runs = []
+                    for page in pages:
+                        if runs and int(page) == int(runs[-1][-1]) + 1:
+                            runs[-1].append(page)
+                        else:
+                            runs.append([page])
+                    value = ', '.join(run[0] if len(run) == 1 else run[0] + '–' + run[-1] for run in runs)
+                    if len(value) <= 500:
+                        candidate.update(value=value, display=value, source_labels=pages)
+                resolved = candidate
+                locator = {k: candidate[k] for k in ('type', 'value', 'verified', 'evidence')}
         result = citations._cite_passage(context, fake_id, locator, _segment=component)
-    finally:
-        context.db.close()
     if resolved:
         result['locator'] = resolved
         result['metadata']['locator'] = resolved
@@ -334,10 +434,35 @@ def _mixed_result(components):
     return result
 
 
-def cite_selection(lib, selection_id, locator=None):
+def unit_has_multiple_components(lib, unit_id):
+    """Return True when a reading unit spans separately credited source components.
+
+    Detects both multi-group units and units whose blocks carry component,
+    passage, or sub-section credits that a root-section unit citation would omit.
+    """
+    unit, _, blocks, sections = _load_unit(lib, unit_id)
+    _, edits = lib._effective(lib._catalog())
+    groups = _credit_groups(lib, unit, blocks, sections, edits)
+    if len(groups) > 1:
+        return True
+    if len(groups) == 1 and groups[0]['key'] != ('section', unit['root_section_id']):
+        return True
+    return False
+
+
+def selection_has_multiple_components(lib, selection_id):
+    """Return True when an available saved selection spans multiple credit scopes."""
     saved = selection(lib, selection_id)
     if not saved['available']:
-        raise ValueError(saved['error'])
+        return False
+    unit, _, blocks, sections = _load_unit(lib, saved['unit_id'])
+    _, chosen = _ranges(blocks, saved['source_ranges'])
+    _, edits = lib._effective(lib._catalog())
+    return len(_credit_groups(lib, unit, chosen, sections, edits)) > 1
+
+
+def _cite_selection_data(lib, saved, locator=None):
+    selection_id = saved['id']
     unit, work, blocks, sections = _load_unit(lib, saved['unit_id'])
     ranges, chosen = _ranges(blocks, saved['source_ranges'])
     _, edits = lib._effective(lib._catalog())
@@ -362,6 +487,13 @@ def cite_selection(lib, selection_id, locator=None):
     return _decorate(lib, result, unit, 'selection', selection_id, chosen, ranges, saved['quotation'])
 
 
+def cite_selection(lib, selection_id, locator=None):
+    saved = selection(lib, selection_id)
+    if not saved['available']:
+        raise ValueError(saved['error'])
+    return _cite_selection_data(lib, saved, locator=locator)
+
+
 def cite_unit(lib, unit_id, locator=None):
     unit, work, blocks, sections = _load_unit(lib, unit_id)
     _verify_files(lib, work, blocks)
@@ -378,10 +510,32 @@ def cite_unit(lib, unit_id, locator=None):
     return _decorate(lib, result, unit, 'unit', unit_id, blocks)
 
 
-def record_target_usage(lib, scope, target_id, event):
+def record_target_usage(lib, scope, target_id, event, *, actor=None, producer='reading_room'):
     """Resolve scope server-side; client text cannot choose a source or author."""
+    from .work_record import Actor, validate_producer
+
     if scope not in {'unit', 'selection'} or not isinstance(event, dict):
         raise ValueError('Choose a reading unit or saved selection as the research target.')
+    if actor is not None:
+        Actor.from_dict(actor)
+    validate_producer(producer)
+    allowed = {}
+    for key, limit in [('kind', 40), ('purpose', 100), ('project_id', 160), ('request_id', 160), ('project', 1000), ('destination', 1000), ('notes', 20000), ('evidence', 20000)]:
+        if key in event:
+            if not isinstance(event[key], str) or len(event[key]) > limit:
+                raise ValueError('Invalid research event ' + key + '.')
+            allowed[key] = event[key]
+    if allowed.get('kind') not in ('inspected', 'offered', 'recommended', 'selected', 'used'):
+        raise ValueError('Unknown usage event kind.')
+    allowed.setdefault('evidence', 'User explicitly recorded this ' + scope + ' as ' + allowed.get('kind', '') + ' in the Reading Room.')
+    raw_request_id = allowed.get('request_id')
+    if raw_request_id:
+        if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,160}', raw_request_id):
+            raise ValueError('Usage event request_id must be a valid identifier.')
+        if hasattr(lib, 'recover_target_usage_request'):
+            recovered = lib.recover_target_usage_request(scope, target_id, allowed)
+            if recovered is not None:
+                return recovered
     if scope == 'selection':
         saved = selection(lib, target_id)
         if not saved['available']:
@@ -398,13 +552,6 @@ def record_target_usage(lib, scope, target_id, event):
                     'source_block_ids': [b['id'] for b in chosen]}
         extra = {}
         citation = cite_unit(lib, target_id)
-    allowed = {}
-    for key, limit in [('kind', 40), ('purpose', 100), ('project_id', 160), ('project', 1000), ('destination', 1000), ('notes', 20000), ('evidence', 20000)]:
-        if key in event:
-            if not isinstance(event[key], str) or len(event[key]) > limit:
-                raise ValueError('Invalid research event ' + key + '.')
-            allowed[key] = event[key]
-    allowed.setdefault('evidence', 'User explicitly recorded this ' + scope + ' as ' + allowed.get('kind', '') + ' in the Reading Room.')
     def credit(result):
         if result.get('component_citations'):
             return '; '.join(dict.fromkeys(credit(c) for c in result['component_citations']))
@@ -414,8 +561,21 @@ def record_target_usage(lib, scope, target_id, event):
         if result.get('citation_extent') == 'containing_work' and metadata.get('editors'):
             return 'Contributor unverified; edited by ' + '; '.join(citations._display(person) for person in metadata['editors'])
         return result.get('attribution', '')
-    return lib.record_usage({**allowed, 'target_scope': scope, 'target_id': target_id, 'unit_id': unit['id'],
-                             'work_id': work['id'], 'title': work['title'], 'unit_title': unit['title'],
-                             'location': citation.get('locator', {}).get('display') or chosen[0].get('location', ''),
-                             'attribution': credit(citation),
-                             'source_identity': identity, **extra})
+    return lib.record_usage(
+        {
+            **allowed,
+            'target_scope': scope,
+            'target_id': target_id,
+            'unit_id': unit['id'],
+            'work_id': work['id'],
+            'title': work['title'],
+            'unit_title': unit['title'],
+            'location': citation.get('locator', {}).get('display') or chosen[0].get('location', ''),
+            'attribution': credit(citation),
+            'source_identity': identity,
+            **extra,
+        },
+        actor=actor,
+        producer=producer,
+        _citation=citation,
+    )

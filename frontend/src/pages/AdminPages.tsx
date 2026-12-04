@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
+import { OptionalProjectPicker, useActiveProject } from '../components/ProjectActivityBar';
 import { appendSuggestion, SuggestionInput } from '../components/SuggestionInput';
 import { StructuralIssues } from './ReadingPages';
 import {
@@ -978,6 +979,13 @@ export function StatusPage() {
 
 export function MetadataPage() {
   const s = useAdminPage();
+  const projects = records(s.data.projects);
+  const projectsError = text(s.data.projects_error);
+  const { activeProjectId, unresolvedProjectId, setActiveProjectId } = useActiveProject(
+    projects,
+    Boolean(s.page) && !projectsError,
+    Boolean(s.page) && Boolean(projectsError),
+  );
   const [chosen, setChosen] = useState('');
   const [json, setJson] = useState(false);
   const [value, setValue] = useState(''),
@@ -1020,7 +1028,9 @@ export function MetadataPage() {
         to see current values, source evidence, draft changes, and optional AI suggestions.
       </p>
       <form
-        onSubmit={s.submit(`/metadata/${encodeURIComponent(targetId)}`)}
+        onSubmit={s.submit(`/metadata/${encodeURIComponent(targetId)}`, {
+          requestIdPrefix: 'ann',
+        })}
         className="editor-form"
       >
         <input type="hidden" name="work_id" value={text(work.id)} />
@@ -1148,6 +1158,14 @@ export function MetadataPage() {
           For example, “Contributor name on the chapter title page,” with a page or section
           location.
         </p>
+        <OptionalProjectPicker
+          id="metadata-project-id"
+          projects={projects}
+          projectsError={projectsError}
+          activeProjectId={activeProjectId}
+          unresolvedProjectId={unresolvedProjectId}
+          onSelectProject={setActiveProjectId}
+        />
         <div className="form-actions">
           <button type="submit" aria-disabled={s.busy || undefined}>
             Save correction
@@ -1246,6 +1264,13 @@ function NameRole({
 
 export function BibliographyPage() {
   const s = useAdminPage();
+  const projects = records(s.data.projects);
+  const projectsError = text(s.data.projects_error);
+  const { activeProjectId, unresolvedProjectId, setActiveProjectId } = useActiveProject(
+    projects,
+    Boolean(s.page) && !projectsError,
+    Boolean(s.page) && Boolean(projectsError),
+  );
   if (!s.page) return <PageLoading query={s.query} />;
   const target = object(s.data.target),
     record = object(target.record);
@@ -1313,7 +1338,9 @@ export function BibliographyPage() {
         to see current values, source evidence, draft changes, and optional AI suggestions.
       </p>
       <form
-        onSubmit={s.submit(`/bibliography/${encodeURIComponent(text(target.id))}`)}
+        onSubmit={s.submit(`/bibliography/${encodeURIComponent(text(target.id))}`, {
+          requestIdPrefix: 'bib',
+        })}
         className="editor-form"
       >
         <input type="hidden" name="passage_id" value={text(s.data.passage_id)} />
@@ -1421,6 +1448,14 @@ export function BibliographyPage() {
           location. This evidence verifies your changed fields, plus unchanged displayed details
           only when you explicitly check the option above.
         </p>
+        <OptionalProjectPicker
+          id="bibliography-project-id"
+          projects={projects}
+          projectsError={projectsError}
+          activeProjectId={activeProjectId}
+          unresolvedProjectId={unresolvedProjectId}
+          onSelectProject={setActiveProjectId}
+        />
         <button type="submit" disabled={s.busy}>
           Save citation details
         </button>

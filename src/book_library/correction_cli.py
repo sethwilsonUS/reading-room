@@ -47,6 +47,7 @@ def add_parser(subparsers):
     command.add_argument('--revision', help='Revision from `show`')
     command.add_argument('--version', type=int, help='Draft version from `show`')
     command.add_argument('--request-id', help='apply: idempotency key; repeating it never saves twice')
+    command.add_argument('--project', dest='project_id', help='apply: optional Project ID to record verified changes in its Project work record')
 
 
 def show(lib, target_id):
@@ -141,7 +142,8 @@ def run(lib, args):
             # The service checks saved receipts before validating the current
             # draft: a successful retry may have no pending fields left.
             result = lib.apply_review(target, selected, revision=revision, expected_version=version,
-                                      request_id=args.request_id or 'cli-' + uuid.uuid4().hex, changes=changes)
+                                      request_id=args.request_id or 'cli-' + uuid.uuid4().hex, changes=changes,
+                                      project_id=args.project_id, producer='reading_room_cli')
         case 'discard':
             lib.discard_review_draft(target, expected_version=version)
         case 'rebase':

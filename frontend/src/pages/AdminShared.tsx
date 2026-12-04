@@ -11,7 +11,18 @@ import {
   type JsonObject,
   type UiPage,
 } from '../api';
-import { humanize, list, number, object, records, safeHref, strings, text } from '../data';
+import {
+  fieldsSignature,
+  humanize,
+  list,
+  newRequestId,
+  number,
+  object,
+  records,
+  safeHref,
+  strings,
+  text,
+} from '../data';
 
 export { humanize, list, number, object, records, safeHref, strings, text };
 export type { Fields, JsonObject, UiPage };
@@ -79,9 +90,11 @@ export function useAdminPage() {
   const navigate = useNavigate();
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
+  const lastAttempt = useRef<{ path: string; signature: string; requestId: string } | null>(null);
   const [error, setError] = useState('');
   useEffect(() => {
     setError('');
+    lastAttempt.current = null;
   }, [location.key]);
   const mutation = useMutation({
     mutationFn: ({ path, fields }: { path: string; fields: Fields }) => apiAction(path, fields),
@@ -119,13 +132,27 @@ export function useAdminPage() {
       setBusy(false);
     }
   }
-  function submit(path: string) {
+  function submit(path: string, options?: { requestIdPrefix?: string }) {
     return (event: FormEvent<HTMLFormElement>) => {
       event.preventDefault();
-      void action(
-        path,
-        formFields(event.currentTarget, (event.nativeEvent as SubmitEvent).submitter),
-      );
+      if (busyRef.current) return;
+      const fields = formFields(event.currentTarget, (event.nativeEvent as SubmitEvent).submitter);
+      let payload = fields;
+      if (options?.requestIdPrefix) {
+        const signature = fieldsSignature(fields);
+        const prior = lastAttempt.current;
+        const requestId =
+          prior && prior.path === path && prior.signature === signature
+            ? prior.requestId
+            : newRequestId(options.requestIdPrefix);
+        lastAttempt.current = { path, signature, requestId };
+        payload = { ...fields, request_id: requestId };
+      }
+      void action(path, payload).then((response) => {
+        if (response && options?.requestIdPrefix) {
+          lastAttempt.current = null;
+        }
+      });
     };
   }
   return {

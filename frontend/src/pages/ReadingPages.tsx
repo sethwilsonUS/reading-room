@@ -32,7 +32,13 @@ import {
 } from '../components/SourceBlocks';
 import { ReadAloudControls, useReadAloud } from '../components/ReadAloudControls';
 import { ReadingDisplayControls } from '../components/ReadingDisplayControls';
+import { fieldsSignature, newRequestId } from '../data';
 import { SOURCE_NOTES_HEADING_ID, isLocalOnlySource, sourceLocalOnlyReason } from '../readAloud';
+import {
+  ProjectActivityBar,
+  projectOptionLabel,
+  useActiveProject,
+} from '../components/ProjectActivityBar';
 
 const labels = [
   ['full_note', 'Full footnote or endnote'],
@@ -164,12 +170,14 @@ function LocalForm({
   action,
   children,
   className,
+  requestIdPrefix,
   onStart,
   onSaved,
 }: {
   action: string;
   children: ReactNode;
   className?: string;
+  requestIdPrefix?: string;
   onStart?: () => void;
   onSaved?: (page?: UiPage) => void;
 }) {
@@ -177,6 +185,7 @@ function LocalForm({
   const location = useLocation();
   const client = useQueryClient();
   const pending = useRef(false);
+  const lastAttempt = useRef<{ action: string; signature: string; requestId: string } | null>(null);
   const mutation = useMutation({
     mutationFn: (fields: Fields) => apiAction(action, fields),
     retry: false,
@@ -185,6 +194,7 @@ function LocalForm({
       pending.current = false;
     },
     onSuccess: async (result) => {
+      lastAttempt.current = null;
       await client.invalidateQueries({ queryKey: ['page'], refetchType: 'none' });
       if ('redirect' in result) {
         const target = new URL(result.redirect, window.location.origin);
@@ -202,7 +212,19 @@ function LocalForm({
     if (pending.current) return;
     pending.current = true;
     onStart?.();
-    mutation.mutate(formFields(event.currentTarget, (event.nativeEvent as SubmitEvent).submitter));
+    const fields = formFields(event.currentTarget, (event.nativeEvent as SubmitEvent).submitter);
+    let payload = fields;
+    if (requestIdPrefix) {
+      const signature = fieldsSignature(fields);
+      const prior = lastAttempt.current;
+      const requestId =
+        prior && prior.action === action && prior.signature === signature
+          ? prior.requestId
+          : newRequestId(requestIdPrefix);
+      lastAttempt.current = { action, signature, requestId };
+      payload = { ...fields, request_id: requestId };
+    }
+    mutation.mutate(payload);
   }
   return (
     <form
@@ -219,40 +241,45 @@ function LocalForm({
   );
 }
 
-function projectOptionLabel(project: DataRecord): string {
-  const parentType = text(project.parent_type);
-  const parentTitle = text(project.parent_title);
-  const parentTerm = text(project.parent_term);
-  const context =
-    parentType === 'course'
-      ? `Course: ${parentTitle}${parentTerm ? ` (${parentTerm})` : ''}`
-      : parentType === 'series'
-        ? `Series: ${parentTitle}`
-        : 'Standalone project';
-  return `${text(project.title)} — ${context}`;
-}
-
 function ResearchForm({
   scope,
   target,
   projects,
   projectsError,
   saved,
+  selectedProjectId,
+  unresolvedProjectId = '',
+  onSelectProject,
 }: {
   scope: 'passage' | 'unit' | 'selection';
   target: string;
   projects: DataRecord[];
   projectsError?: string;
   saved?: boolean;
+  selectedProjectId?: string;
+  unresolvedProjectId?: string;
+  onSelectProject?: (projectId: string) => void;
 }) {
   const [saveTick, setSaveTick] = useState(0);
   const [announcedSaved, setAnnouncedSaved] = useState(false);
-  const [selectedProjectId, setSelectedProjectId] = useState('');
+  const [localProjectId, setLocalProjectId] = useState('');
   const [selectedProjectLabel, setSelectedProjectLabel] = useState('');
+  const isControlled = selectedProjectId !== undefined && Boolean(onSelectProject);
+  const currentProjectId = isControlled ? selectedProjectId : localProjectId;
   useEffect(() => {
-    setSelectedProjectId('');
+    setLocalProjectId('');
     setSelectedProjectLabel('');
   }, [scope, target]);
+  useEffect(() => {
+    if (!currentProjectId) {
+      setSelectedProjectLabel('');
+      return;
+    }
+    const matched = projects.find((project) => text(project.id) === currentProjectId);
+    if (matched) {
+      setSelectedProjectLabel(projectOptionLabel(matched, { includeWorkRecordState: false }));
+    }
+  }, [currentProjectId, projects]);
   useEffect(() => {
     if (saved !== true && saveTick === 0) {
       setAnnouncedSaved(false);
@@ -264,7 +291,7 @@ function ResearchForm({
   }, [saved, saveTick]);
   const hasProjectsError = Boolean(projectsError);
   const selectedInList =
-    Boolean(selectedProjectId) && projects.some((p) => text(p.id) === selectedProjectId);
+    Boolean(currentProjectId) && projects.some((p) => text(p.id) === currentProjectId);
   return (
     <section className="research-record" id="research-record" aria-labelledby="record-heading">
       <h2 id="record-heading">Keep a research note</h2>
@@ -282,6 +309,7 @@ function ResearchForm({
       </p>
       <LocalForm
         action={scope === 'passage' ? '/usage' : '/usage/target'}
+        requestIdPrefix="use"
         onStart={() => setAnnouncedSaved(false)}
         onSaved={() => setSaveTick((count) => count + 1)}
       >
@@ -310,13 +338,21 @@ function ResearchForm({
             <select
               id="project-id"
               name="project_id"
-              value={selectedProjectId}
+              value={currentProjectId}
               onChange={(event) => {
                 const nextId = event.currentTarget.value;
-                setSelectedProjectId(nextId);
+                if (isControlled && onSelectProject) {
+                  onSelectProject(nextId);
+                } else {
+                  setLocalProjectId(nextId);
+                }
                 const matched = projects.find((project) => text(project.id) === nextId);
                 setSelectedProjectLabel(
-                  matched ? projectOptionLabel(matched) : nextId ? selectedProjectLabel : '',
+                  matched
+                    ? projectOptionLabel(matched, { includeWorkRecordState: false })
+                    : nextId
+                      ? selectedProjectLabel
+                      : '',
                 );
               }}
               aria-describedby={
@@ -324,17 +360,20 @@ function ResearchForm({
               }
             >
               <option value="">No project selected</option>
-              {selectedProjectId && !selectedInList && (
-                <option value={selectedProjectId}>
-                  {selectedProjectLabel || selectedProjectId}
-                  {hasProjectsError
-                    ? ' (selection preserved — project choices unavailable)'
-                    : ' (previously selected)'}
+              {currentProjectId && !selectedInList && (
+                <option value={currentProjectId}>
+                  {currentProjectId === unresolvedProjectId
+                    ? `${currentProjectId} (unverified saved selection — project choices unavailable)`
+                    : `${selectedProjectLabel || currentProjectId}${
+                        hasProjectsError
+                          ? ' (selection preserved — project choices unavailable)'
+                          : ' (previously selected)'
+                      }`}
                 </option>
               )}
               {projects.map((project) => (
                 <option key={text(project.id)} value={text(project.id)}>
-                  {projectOptionLabel(project)}
+                  {projectOptionLabel(project, { includeWorkRecordState: false })}
                 </option>
               ))}
             </select>
@@ -353,7 +392,7 @@ function ResearchForm({
                 </>
               ) : projects.length > 0 ? (
                 <>
-                  Link this note to a Project identity.{' '}
+                  Link this note to a Project identity (and its Project work record when enabled).{' '}
                   <Link to="/projects">Manage courses, series, and projects</Link>.
                 </>
               ) : (
@@ -759,6 +798,14 @@ function PassageContent({ data }: { data: DataRecord }) {
   const passageRoot = useRef<HTMLElement>(null);
   const reading = record(data.reading);
   const passage = record(reading.passage);
+  const section = record(reading.section);
+  const projects = array(data.projects).map(record);
+  const projectsError = text(data.projects_error);
+  const { activeProjectId, unresolvedProjectId, setActiveProjectId } = useActiveProject(
+    projects,
+    !projectsError,
+    Boolean(projectsError),
+  );
   const context = number(data.context, 3);
   const id = encode(passage.id);
   const readAloud = useReadAloud({
@@ -781,6 +828,14 @@ function PassageContent({ data }: { data: DataRecord }) {
     },
     containerRef: passageRoot,
   });
+  const passageLabel = text(section.title)
+    ? `${text(passage.title)} — ${text(section.title)}`
+    : text(passage.title);
+  const rawLocation = text(passage.location);
+  const safeLocator =
+    rawLocation && !/\b(block|paragraph|position|location|offset|rendered)\b/i.test(rawLocation)
+      ? rawLocation
+      : '';
   function updateContext(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const values = new URLSearchParams();
@@ -832,6 +887,19 @@ function PassageContent({ data }: { data: DataRecord }) {
           Cite this passage
         </Link>
       </p>
+      <ProjectActivityBar
+        mode="read"
+        scope="passage"
+        targetId={text(passage.id)}
+        targetLabel={passageLabel}
+        locatorDisplay={safeLocator}
+        projects={projects}
+        projectsError={projectsError}
+        showProjectsErrorAlert={false}
+        activeProjectId={activeProjectId}
+        unresolvedProjectId={unresolvedProjectId}
+        onSelectProject={setActiveProjectId}
+      />
       <div className="reading-toolbar">
         <a href="#selected-passage">Jump to the matched passage</a>
         <form method="get" onSubmit={updateContext}>
@@ -889,9 +957,12 @@ function PassageContent({ data }: { data: DataRecord }) {
       <ResearchForm
         scope="passage"
         target={text(passage.id)}
-        projects={array(data.projects).map(record)}
-        projectsError={text(data.projects_error)}
+        projects={projects}
+        projectsError={projectsError}
         saved={data.saved === true}
+        selectedProjectId={activeProjectId}
+        unresolvedProjectId={unresolvedProjectId}
+        onSelectProject={setActiveProjectId}
       />
     </>
   );
@@ -906,6 +977,13 @@ function UnitContent({ data }: { data: DataRecord }) {
   const unit = record(reading.unit);
   const work = record(reading.work);
   const selection = record(reading.selection);
+  const projects = array(data.projects).map(record);
+  const projectsError = text(data.projects_error);
+  const { activeProjectId, unresolvedProjectId, setActiveProjectId } = useActiveProject(
+    projects,
+    !projectsError,
+    Boolean(projectsError),
+  );
   const root = useRef<HTMLElement>(null);
   const [ranges, setRanges] = useState<SourceRange[]>([]);
   const [message, setMessage] = useState('');
@@ -1041,11 +1119,24 @@ function UnitContent({ data }: { data: DataRecord }) {
           <a href={`#${encode(reading.anchor)}`}>Jump to the matched text</a>
         )}
       </div>
+      <ProjectActivityBar
+        mode="read"
+        scope="unit"
+        targetId={text(unit.id)}
+        targetLabel={text(unit.contextual_title) || text(unit.title)}
+        projects={projects}
+        projectsError={projectsError}
+        showProjectsErrorAlert={false}
+        activeProjectId={activeProjectId}
+        unresolvedProjectId={unresolvedProjectId}
+        onSelectProject={setActiveProjectId}
+      />
       <ReadingDisplayControls />
       <ReadAloudControls controller={readAloud} />
       <LocalForm className="selection-toolbar" action="/selections">
         <input type="hidden" name="unit_id" value={text(unit.id)} />
         <input type="hidden" name="source_ranges" value={JSON.stringify(ranges)} />
+        {activeProjectId ? <input type="hidden" name="project_id" value={activeProjectId} /> : null}
         <p>
           Highlight source text, then choose an action. You’ll review the exact words before citing
           or recording use.
@@ -1141,9 +1232,12 @@ function UnitContent({ data }: { data: DataRecord }) {
       <ResearchForm
         scope="unit"
         target={text(unit.id)}
-        projects={array(data.projects).map(record)}
-        projectsError={text(data.projects_error)}
+        projects={projects}
+        projectsError={projectsError}
         saved={data.saved === true}
+        selectedProjectId={activeProjectId}
+        unresolvedProjectId={unresolvedProjectId}
+        onSelectProject={setActiveProjectId}
       />
     </>
   );
@@ -1153,69 +1247,94 @@ export function UnitPage() {
   return <Resource>{(data) => <UnitContent data={data} />}</Resource>;
 }
 
-export function SelectionPage() {
-  return (
-    <Resource>
-      {(data) => {
-        const selection = record(data.selection);
-        const available = selection.available !== false;
-        return (
-          <>
-            <p className="breadcrumb">
-              {available ? (
-                <Link to={`/units/${encode(selection.unit_id)}?selection=${encode(selection.id)}`}>
-                  Back to the selected text in context
-                </Link>
-              ) : selection.work_id ? (
-                <Link to={`/books/${encode(selection.work_id)}`}>View current book contents</Link>
-              ) : null}
-            </p>
-            <section className="page-intro">
-              <p className="eyebrow">Exact source selection</p>
-              <h1>Review selected text.</h1>
-              <p className="lede">{text(selection.title) || 'Source quotation'}</p>
-            </section>
-            <p>
-              Check the words and boundaries below. This selection retains its original source
-              location; it does not create or verify printed page numbers.
-            </p>
-            <blockquote className="selection-quotation">
-              {text(selection.quotation) || text(selection.text)}
-            </blockquote>
-            {Boolean(selection.location) && <p>{text(selection.location)}</p>}
-            <Limitations value={selection.warnings} />
-            {!available ? (
-              <p className="notice">
-                <strong>This saved selection needs source review.</strong> {text(selection.error)}{' '}
-                Its saved quotation remains here; it has not been transferred to different text.
-              </p>
-            ) : data.action === 'record' ? (
-              <ResearchForm
-                scope="selection"
-                target={text(selection.id)}
-                projects={array(data.projects).map(record)}
-                projectsError={text(data.projects_error)}
-                saved={data.saved === true}
-              />
-            ) : (
-              <>
-                <p>
-                  <Link className="button" to={`/cite/selection/${encode(selection.id)}`}>
-                    Confirm selection and show citation
-                  </Link>
-                </p>
-                <p>
-                  <Link to={`/selections/${encode(selection.id)}?action=record`}>
-                    Record use of this selection
-                  </Link>
-                </p>
-              </>
-            )}
-          </>
-        );
-      }}
-    </Resource>
+function SelectionContent({ data }: { data: DataRecord }) {
+  const selection = record(data.selection);
+  const available = selection.available !== false;
+  const projects = array(data.projects).map(record);
+  const projectsError = text(data.projects_error);
+  const { activeProjectId, unresolvedProjectId, setActiveProjectId } = useActiveProject(
+    projects,
+    !projectsError,
+    Boolean(projectsError),
   );
+  const isMixedSelection =
+    data.multiple_components === true || selection.multiple_components === true;
+  const mixedSelectionHint = isMixedSelection
+    ? 'This selection spans multiple separately credited source components. Create a selection within a single source component before recording quotation verification.'
+    : undefined;
+  return (
+    <>
+      <p className="breadcrumb">
+        {available ? (
+          <Link to={`/units/${encode(selection.unit_id)}?selection=${encode(selection.id)}`}>
+            Back to the selected text in context
+          </Link>
+        ) : selection.work_id ? (
+          <Link to={`/books/${encode(selection.work_id)}`}>View current book contents</Link>
+        ) : null}
+      </p>
+      <section className="page-intro">
+        <p className="eyebrow">Exact source selection</p>
+        <h1>Review selected text.</h1>
+        <p className="lede">{text(selection.title) || 'Source quotation'}</p>
+      </section>
+      <p>
+        Check the words and boundaries below. This selection retains its original source location;
+        it does not create or verify printed page numbers.
+      </p>
+      <blockquote className="selection-quotation">
+        {text(selection.quotation) || text(selection.text)}
+      </blockquote>
+      {Boolean(selection.location) && <p>{text(selection.location)}</p>}
+      <Limitations value={selection.warnings} />
+      {!available ? (
+        <p className="notice">
+          <strong>This saved selection needs source review.</strong> {text(selection.error)} Its
+          saved quotation remains here; it has not been transferred to different text.
+        </p>
+      ) : data.action === 'record' ? (
+        <ResearchForm
+          scope="selection"
+          target={text(selection.id)}
+          projects={projects}
+          projectsError={projectsError}
+          saved={data.saved === true}
+          selectedProjectId={activeProjectId}
+          unresolvedProjectId={unresolvedProjectId}
+          onSelectProject={setActiveProjectId}
+        />
+      ) : (
+        <>
+          <ProjectActivityBar
+            mode={isMixedSelection ? 'context' : 'verify'}
+            scope="selection"
+            targetId={text(selection.id)}
+            targetLabel={text(selection.title) || 'Selected text'}
+            projects={projects}
+            projectsError={projectsError}
+            activeProjectId={activeProjectId}
+            unresolvedProjectId={unresolvedProjectId}
+            onSelectProject={setActiveProjectId}
+            contextHint={mixedSelectionHint}
+          />
+          <p>
+            <Link className="button" to={`/cite/selection/${encode(selection.id)}`}>
+              Confirm selection and show citation
+            </Link>
+          </p>
+          <p>
+            <Link to={`/selections/${encode(selection.id)}?action=record`}>
+              Record use of this selection
+            </Link>
+          </p>
+        </>
+      )}
+    </>
+  );
+}
+
+export function SelectionPage() {
+  return <Resource>{(data) => <SelectionContent data={data} />}</Resource>;
 }
 
 function decodeCitationText(value: string): string {
@@ -1390,6 +1509,13 @@ function CitationContent({ data }: { data: DataRecord }) {
   const passage = record(data.passage);
   const section = record(data.section);
   const locator = record(data.locator);
+  const projects = array(data.projects).map(record);
+  const projectsError = text(data.projects_error);
+  const { activeProjectId, unresolvedProjectId, setActiveProjectId } = useActiveProject(
+    projects,
+    !projectsError,
+    Boolean(projectsError),
+  );
   const passageScope = Boolean(passage.id);
   const scope = passageScope ? 'passage' : text(data.scope);
   const target = passageScope ? text(passage.id) : text(data.target_id);
@@ -1407,6 +1533,36 @@ function CitationContent({ data }: { data: DataRecord }) {
     if (!download.isPending) download.mutate(formFields(event.currentTarget));
   }
   const back = passageScope ? `/read/${encode(target)}` : text(data.back_url, '/books');
+  const citationScope: 'selection' | 'unit' | 'passage' =
+    scope === 'selection' ? 'selection' : scope === 'unit' ? 'unit' : 'passage';
+  const citLocator = record(citation.locator);
+  const citationLocatorDisplay =
+    citLocator.origin === 'supplied_override' && citLocator.verified !== true
+      ? ''
+      : text(citLocator.display);
+  const suppliedLocatorVerified = locator.verified === true && Boolean(text(locator.value));
+  const hasUnverifiedLocatorPreview =
+    (Boolean(text(locator.value)) && locator.verified !== true) ||
+    (citLocator.origin === 'supplied_override' && citLocator.verified !== true);
+  const isMixedSelection =
+    scope === 'selection' &&
+    (data.multiple_components === true ||
+      components.length > 0 ||
+      text(citation.metadata_scope) === 'mixed');
+  const isMultiComponentUnit = scope === 'unit' && data.multiple_components === true;
+  const needsComponentChoice = components.length > 0 || isMixedSelection || isMultiComponentUnit;
+  const verifyDisabled = needsComponentChoice || hasUnverifiedLocatorPreview;
+  const activityContextHint = isMixedSelection
+    ? 'This selection spans multiple separately credited source components. Create a selection within a single source component before recording quotation verification.'
+    : isMultiComponentUnit
+      ? 'This reading unit contains separately credited source components. Verify a specific passage component or a single-component selection instead of the whole unit.'
+      : needsComponentChoice
+        ? passageScope
+          ? 'This passage has multiple separately credited components. Choose a specific component below before recording a quotation or citation verification.'
+          : 'This source item spans multiple separately credited components. Cite a single component before recording a quotation or citation verification.'
+        : hasUnverifiedLocatorPreview
+          ? 'You are previewing an unverified citation location. Check “I checked this locator against the source” with source evidence and preview again, or clear the location preview to use source markers before recording citation verification.'
+          : undefined;
   return (
     <>
       <p className="breadcrumb">
@@ -1429,11 +1585,38 @@ function CitationContent({ data }: { data: DataRecord }) {
             : `This citation targets ${scope === 'selection' ? 'only your confirmed selection' : 'the whole reading unit'}.`}
         </p>
       </section>
+      <div className="live-region" role="status" aria-live="polite" aria-atomic="true">
+        {text(data.message) ? <p className="notice">{text(data.message)}</p> : null}
+      </div>
       {data.saved === true && (
         <p role="status" className="notice">
           Citation details saved. The formats below use your correction.
         </p>
       )}
+      <ProjectActivityBar
+        mode={verifyDisabled ? 'context' : 'verify'}
+        scope={citationScope}
+        targetId={target}
+        targetLabel={passageScope ? text(passage.title) : text(data.target_title)}
+        locatorDisplay={citationLocatorDisplay}
+        projects={projects}
+        projectsError={projectsError}
+        activeProjectId={activeProjectId}
+        unresolvedProjectId={unresolvedProjectId}
+        onSelectProject={setActiveProjectId}
+        contextHint={activityContextHint}
+        locatorFields={{
+          segmentId: passageScope ? text(data.segment_id) : '',
+          ...(suppliedLocatorVerified
+            ? {
+                locatorType: text(locator.type) || 'page',
+                locatorValue: text(locator.value),
+                locatorVerified: true,
+                locatorEvidence: text(locator.evidence),
+              }
+            : {}),
+        }}
+      />
       {Boolean(citation.quotation) && (
         <blockquote className="selection-quotation">{text(citation.quotation)}</blockquote>
       )}
@@ -1539,8 +1722,11 @@ function CitationContent({ data }: { data: DataRecord }) {
                 ? 'Source page markers can support page citations. Word layout pages and extraction block numbers are navigation aids, not printed pages.'
                 : 'Text selection preserves the exact words. Printed pages and other bibliographic locators still require source evidence.'}
             </p>
-            <LocalForm action={`${base}/preview`}>
+            <LocalForm action={`${base}/preview`} requestIdPrefix="citeprev">
               {passageScope && <input type="hidden" name="segment" value={text(data.segment_id)} />}
+              {activeProjectId ? (
+                <input type="hidden" name="project_id" value={activeProjectId} />
+              ) : null}
               <label htmlFor="locator-type">Locator type</label>
               <select
                 id="locator-type"

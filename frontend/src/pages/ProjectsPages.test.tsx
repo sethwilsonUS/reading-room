@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -750,18 +750,21 @@ describe('Courses, Series, and Projects pages', () => {
       </QueryClientProvider>,
     );
 
-    const select = (await screen.findByLabelText(/Project/i)) as HTMLSelectElement;
+    const researchSection = document.getElementById('research-record');
+    expect(researchSection).not.toBeNull();
+    const research = within(researchSection!);
+    const select = (await research.findByLabelText(/Project/i)) as HTMLSelectElement;
     fireEvent.change(select, { target: { value: 'project_1' } });
     expect(select.value).toBe('project_1');
 
     // Simulate a refetch after projects.json becomes malformed.
     client.setQueryData(pageKey('/read/p1'), degradedPage);
-    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(errorMessage));
+    await waitFor(() => expect(research.getByRole('alert')).toHaveTextContent(errorMessage));
     expect(screen.queryByText(/No active projects yet/i)).not.toBeInTheDocument();
     expect(select.value).toBe('project_1');
 
     // Submitting must preserve the selected project_id instead of silently dropping it.
-    fireEvent.click(screen.getByRole('button', { name: 'Save research note' }));
+    fireEvent.click(research.getByRole('button', { name: 'Save research note' }));
     await waitFor(() => expect(submittedBodies).toHaveLength(1));
     expect((submittedBodies[0].fields as Record<string, unknown>).project_id).toBe('project_1');
   });

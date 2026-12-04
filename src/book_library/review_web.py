@@ -12,6 +12,9 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from .citations import _display as contributor_name
+from .project_web import optional_project_choices
+from .projects import ProjectNotFoundError
+from .work_record import WorkRecordIntegrityError
 
 
 def display_value(value):
@@ -361,6 +364,7 @@ def register_review_routes(app, library, page, form, call, identifier):
             item['proposal_edit_url'] = url(target_id, {**nav, 'step': guided_step, 'edit': item['field'], 'proposal': item['id']}, field_map[item['field']]['dom_id'])
         from .review_jobs import generation_status
         generation = await run_in_threadpool(generation_status, library, target_id)
+        projects, projects_error = await optional_project_choices(library, call)
         return page(request, 'review.html', status_code=status_code, title='Review and edit information', nav='books',
                     review=context, target=context['target'], draft=draft, groups=grouped, field_map=field_map,
                     proposals=proposals, pending=pending, message=message, error=error, error_field=error_field,
@@ -378,8 +382,8 @@ def register_review_routes(app, library, page, form, call, identifier):
                     has_remaining_recommendations=any(rec['status'] in ('pending', 'partial', 'later') for rec in guidance),
                     important_guidance=[rec for rec in guidance if rec['priority'] != 'optional'],
                     optional_guidance=[rec for rec in guidance if rec['priority'] == 'optional'],
-                    request_id=secrets.token_hex(20), busy=target_id in inflight or generation.get('running', False), safe_link=safe_link,
-                    display_value=display_value)
+                    request_id=secrets.token_hex(20), busy=target_id in inflight or generation.get('running', False),
+                    projects=projects, projects_error=projects_error, safe_link=safe_link, display_value=display_value)
 
     @app.get('/review/{target_id}')
     async def review_page(request: Request, target_id: str, work: str = Query('', max_length=160),
@@ -573,17 +577,38 @@ def register_review_routes(app, library, page, form, call, identifier):
                     changes[key]['verified'] = data.get(f'verified_{i}') == 'yes'
                 if data.get(f'selected_{i}') == 'yes':
                     selected.append(key)
-            result = await call('apply_review', target_id, selected, revision=data.get('revision', ''),
-                                expected_version=_integer(data, 'version'), request_id=data.get('request_id', ''), changes=changes)
+            project_id = data.get('project_id', '').strip()
+            if project_id:
+                identifier(project_id)
+                result = await call('apply_review', target_id, selected, revision=data.get('revision', ''),
+                                    expected_version=_integer(data, 'version'), request_id=data.get('request_id', ''), changes=changes,
+                                    project_id=project_id, producer='reading_room_ui')
+            else:
+                result = await call('apply_review', target_id, selected, revision=data.get('revision', ''),
+                                    expected_version=_integer(data, 'version'), request_id=data.get('request_id', ''), changes=changes)
             message = 'No information changed. Existing verification and evidence were preserved.'
             if result.get('saved'):
-                message = 'Selected corrections saved to the library.'
+                work_record_note = (
+                    f" Recorded in Project work record (entry #{result['work_record_entry']['seq']})."
+                    if result.get('work_record_entry')
+                    else ''
+                )
                 if result.get('refresh_pending'):
                     if result.get('disk_guard') and result.get('refresh_error'):
-                        message = result['refresh_error']
+                        message = result['refresh_error'] + work_record_note
                     else:
-                        message += ' Search refresh is pending; your corrections are saved. Retry the refresh from Library status.'
+                        message = (
+                            'Selected corrections saved to the library.'
+                            + work_record_note
+                            + ' Search refresh is pending; your corrections are saved. Retry the refresh from Library status.'
+                        )
+                else:
+                    message = 'Selected corrections saved to the library.' + work_record_note
             return await render(request, target_id, nav=nav, message=message, saved_fields=result.get('fields', []))
+        except ProjectNotFoundError as exc:
+            return await render(request, target_id, nav=nav, error=str(exc), pending_override=changes if 'changes' in locals() else None, status_code=404)
+        except WorkRecordIntegrityError as exc:
+            return await render(request, target_id, nav=nav, error=str(exc), pending_override=changes if 'changes' in locals() else None, status_code=409)
         except ValueError as exc:
             # Keep submitted evidence visible, but do not overwrite a newer persisted draft.
             response = await render(request, target_id, nav=nav, error=str(exc), pending_override=changes if 'changes' in locals() else None, status_code=400)

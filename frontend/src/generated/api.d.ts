@@ -1230,6 +1230,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{project_id}/work-record/mark-read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Mark Read */
+        post: operations["api_mark_read_api_projects__project_id__work_record_mark_read_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/work-record/verify-quotation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Verify Quotation */
+        post: operations["api_verify_quotation_api_projects__project_id__work_record_verify_quotation_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/bootstrap": {
         parameters: {
             query?: never;
@@ -2490,6 +2524,15 @@ export interface components {
             saved: boolean;
             /** Unchanged */
             unchanged: boolean;
+            /** Projects */
+            projects?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            }[];
+            /**
+             * Projects Error
+             * @default
+             */
+            projects_error: string;
         } & {
             [key: string]: components["schemas"]["JsonValue"];
         };
@@ -2653,6 +2696,20 @@ export interface components {
             saved: boolean;
             /** Segment Id */
             segment_id: string;
+            /** Projects */
+            projects?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            }[];
+            /**
+             * Projects Error
+             * @default
+             */
+            projects_error: string;
+            /**
+             * Message
+             * @default
+             */
+            message: string;
         } & {
             [key: string]: components["schemas"]["JsonValue"];
         };
@@ -3021,6 +3078,15 @@ export interface components {
             };
             /** Text Types */
             text_types: string[];
+            /** Projects */
+            projects?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            }[];
+            /**
+             * Projects Error
+             * @default
+             */
+            projects_error: string;
         } & {
             [key: string]: components["schemas"]["JsonValue"];
         };
@@ -3222,6 +3288,15 @@ export interface components {
             request_id: string;
             /** Busy */
             busy: boolean;
+            /** Projects */
+            projects?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            }[];
+            /**
+             * Projects Error
+             * @default
+             */
+            projects_error: string;
         } & {
             [key: string]: components["schemas"]["JsonValue"];
         };
@@ -3382,6 +3457,11 @@ export interface components {
             action: "cite" | "record";
             /** Saved */
             saved: boolean;
+            /**
+             * Multiple Components
+             * @default false
+             */
+            multiple_components: boolean;
             /** Projects */
             projects?: {
                 [key: string]: components["schemas"]["JsonValue"];
@@ -3639,6 +3719,25 @@ export interface components {
             locator: {
                 [key: string]: components["schemas"]["JsonValue"];
             };
+            /**
+             * Multiple Components
+             * @default false
+             */
+            multiple_components: boolean;
+            /** Projects */
+            projects?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            }[];
+            /**
+             * Projects Error
+             * @default
+             */
+            projects_error: string;
+            /**
+             * Message
+             * @default
+             */
+            message: string;
         } & {
             [key: string]: components["schemas"]["JsonValue"];
         };
@@ -3703,6 +3802,30 @@ export interface components {
             input?: unknown;
             /** Context */
             ctx?: Record<string, never>;
+        };
+        /** WorkRecordActivityResponse */
+        WorkRecordActivityResponse: {
+            /** Recorded */
+            recorded: boolean;
+            /** Project Id */
+            project_id: string;
+            /**
+             * Project Title
+             * @default
+             */
+            project_title: string;
+            /** Work Record Enabled */
+            work_record_enabled: boolean;
+            /** Scope */
+            scope: string;
+            /** Target Id */
+            target_id: string;
+            /** Message */
+            message: string;
+            /** Entry */
+            entry?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
         };
         UiPage: components["schemas"]["SearchPage"] | components["schemas"]["BooksPage"] | components["schemas"]["BookPage"] | components["schemas"]["ReadPage"] | components["schemas"]["UnitPage"] | components["schemas"]["SelectionPage"] | components["schemas"]["CitationPage"] | components["schemas"]["UnitCitationPage"] | components["schemas"]["BibliographyPage"] | components["schemas"]["ReviewPage"] | components["schemas"]["IntakeListPage"] | components["schemas"]["IntakeDetailPage"] | components["schemas"]["TaxonomyPage"] | components["schemas"]["TaxonomyBooksPage"] | components["schemas"]["TaxonomyTermPage"] | components["schemas"]["FocusesPage"] | components["schemas"]["FocusPage"] | components["schemas"]["FocusBooksPage"] | components["schemas"]["MetadataPage"] | components["schemas"]["HistoryPage"] | components["schemas"]["ProjectsPage"] | components["schemas"]["CoursePage"] | components["schemas"]["SeriesPage"] | components["schemas"]["ProjectPage"] | components["schemas"]["StatusPage"] | components["schemas"]["IllustrationPage"] | components["schemas"]["ErrorPage"];
         /** UiAction */
@@ -5928,6 +6051,144 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_mark_read_api_projects__project_id__work_record_mark_read_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Fields */
+                    fields?: {
+                        [key: string]: string | string[];
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkRecordActivityResponse"];
+                };
+            };
+            /** @description Invalid request, unsupported scope, or unavailable project store */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description CSRF or origin check failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unknown project or target */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Tampered Project work record */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+        };
+    };
+    api_verify_quotation_api_projects__project_id__work_record_verify_quotation_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Fields */
+                    fields?: {
+                        [key: string]: string | string[];
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkRecordActivityResponse"];
+                };
+            };
+            /** @description Invalid request, unsupported scope, or unavailable project store */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description CSRF or origin check failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unknown project or target */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Tampered Project work record */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
                 };
             };
         };

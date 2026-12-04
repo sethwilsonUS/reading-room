@@ -113,10 +113,17 @@ def add_parsers(subparsers):
     )
     wr.add_argument(
         'action',
-        choices=['show', 'enable', 'disable', 'default', 'add-manual', 'add-entry', 'verify', 'export'],
+        choices=['show', 'enable', 'disable', 'default', 'mark-read', 'verify-quotation', 'add-manual', 'add-entry', 'verify', 'export'],
         help='Work-record action to run',
     )
     wr.add_argument('project_id', help='Project ID')
+    wr.add_argument('--unit', dest='unit_id', default=None, help='Reading unit ID (mark-read / verify-quotation)')
+    wr.add_argument('--passage', dest='passage_id', default=None, help='Passage ID (mark-read / verify-quotation)')
+    wr.add_argument('--selection', dest='selection_id', default=None, help='Selection ID (verify-quotation)')
+    wr.add_argument('--segment', dest='segment_id', default=None, help='Source component segment ID for multi-component passages (verify-quotation)')
+    wr.add_argument('--note', default='', help='Optional author note (mark-read / verify-quotation)')
+    wr.add_argument('--evidence', default=None, help='Verification evidence (verify-quotation)')
+    wr.add_argument('--locator', default=None, help='Optional JSON verified locator object (verify-quotation)')
     wr.add_argument('--date', dest='event_date', default=None, help='Date of AI use in YYYY-MM-DD format (add-manual)')
     wr.add_argument('--tool', default=None, help='AI tool or platform name (add-manual)')
     wr.add_argument('--description', default=None, help='Description of AI assistance (add-manual)')
@@ -149,6 +156,43 @@ def run(lib, args) -> dict[str, Any]:
         return lib.set_project_work_record(project_id, enabled=None, producer=args.producer)
     if action == 'verify':
         return lib.verify_work_record(project_id)
+
+    if action == 'mark-read':
+        if args.selection_id is not None:
+            raise ValueError('--selection is not supported for mark-read; specify --unit or --passage.')
+        if args.segment_id is not None:
+            raise ValueError('--segment is not supported for mark-read; specify --unit or --passage.')
+        if args.locator is not None or args.evidence is not None:
+            raise ValueError('--locator and --evidence apply to verify-quotation, not mark-read.')
+        return lib.mark_read(
+            project_id,
+            unit_id=args.unit_id,
+            passage_id=args.passage_id,
+            note=args.note,
+            producer=args.producer,
+        )
+
+    if action == 'verify-quotation':
+        locator: dict[str, Any] | None = None
+        if args.locator is not None:
+            try:
+                parsed_locator = json.loads(args.locator)
+            except ValueError:
+                raise ValueError('--locator must be a valid JSON object.') from None
+            if not isinstance(parsed_locator, dict):
+                raise ValueError('--locator must be a valid JSON object.')
+            locator = parsed_locator
+        return lib.record_quotation_verification(
+            project_id,
+            selection_id=args.selection_id,
+            passage_id=args.passage_id,
+            unit_id=args.unit_id,
+            segment_id=args.segment_id,
+            locator=locator,
+            evidence=args.evidence or '',
+            note=args.note,
+            producer=args.producer,
+        )
 
     if action == 'add-manual':
         if args.description is not None and args.description_file is not None:

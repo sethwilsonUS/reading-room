@@ -140,7 +140,7 @@ async function actionResponse(
     body: JSON.stringify({ fields }),
   });
   if (!response.ok) {
-    if (response.status === 403) token = undefined;
+    if (response.status === 403 && !signal?.aborted) token = undefined;
     return failure(response);
   }
   return response;
@@ -149,6 +149,64 @@ async function actionResponse(
 export async function apiAction(path: string, fields: Fields = {}): Promise<ActionResponse> {
   const response = await actionResponse(path, fields);
   return response.json() as Promise<ActionResponse>;
+}
+
+export interface WorkRecordActivityResult {
+  recorded: boolean;
+  project_id: string;
+  project_title: string;
+  work_record_enabled: boolean;
+  scope: string;
+  target_id: string;
+  message: string;
+  entry: JsonObject | null;
+}
+
+export async function apiWorkRecordActivity(
+  path: string,
+  fields: Fields = {},
+  signal?: AbortSignal,
+): Promise<WorkRecordActivityResult> {
+  const response = await actionResponse(path, fields, signal);
+  const raw: unknown = await response.json();
+  if (signal?.aborted) {
+    throw new DOMException('The request was aborted.', 'AbortError');
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ApiError('Unexpected work-record response from the library.', response.status);
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.recorded !== 'boolean' ||
+    typeof obj.project_id !== 'string' ||
+    typeof obj.work_record_enabled !== 'boolean' ||
+    typeof obj.scope !== 'string' ||
+    typeof obj.target_id !== 'string' ||
+    typeof obj.message !== 'string'
+  ) {
+    throw new ApiError('Incomplete work-record response from the library.', response.status);
+  }
+  const rawEntry = obj.entry;
+  const entryIsObject = Boolean(
+    rawEntry && typeof rawEntry === 'object' && !Array.isArray(rawEntry),
+  );
+  if (rawEntry !== null && rawEntry !== undefined && !entryIsObject) {
+    throw new ApiError('Incomplete work-record response from the library.', response.status);
+  }
+  if (obj.recorded && !entryIsObject) {
+    throw new ApiError('Incomplete work-record response from the library.', response.status);
+  }
+  const entry = entryIsObject ? (rawEntry as JsonObject) : null;
+  return {
+    recorded: obj.recorded,
+    project_id: obj.project_id,
+    project_title: typeof obj.project_title === 'string' ? obj.project_title : '',
+    work_record_enabled: obj.work_record_enabled,
+    scope: obj.scope,
+    target_id: obj.target_id,
+    message: obj.message,
+    entry,
+  };
 }
 
 export async function apiDownload(

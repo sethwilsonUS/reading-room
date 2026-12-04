@@ -239,6 +239,15 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
         components.update(page_schema.pop("$defs", {}))
         components["UiPage"] = page_schema
         components["UiAction"] = deepcopy(_UI_ACTION_SCHEMA)
+        # Activity POST endpoints handle validation through form() + RequestValidationError -> HTTP 400 UiError,
+        # never HTTP 422 HTTPValidationError; remove FastAPI's auto-injected 422 from those two operations.
+        for activity_path in (
+            "/api/projects/{project_id}/work-record/mark-read",
+            "/api/projects/{project_id}/work-record/verify-quotation",
+        ):
+            post_op = schema.get("paths", {}).get(activity_path, {}).get("post")
+            if isinstance(post_op, dict) and isinstance(post_op.get("responses"), dict):
+                post_op["responses"].pop("422", None)
         app.openapi_schema = schema
         cached_routes = current_routes
         return schema

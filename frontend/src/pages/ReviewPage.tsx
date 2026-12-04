@@ -24,6 +24,7 @@ import {
   text,
   type JsonObject,
 } from './AdminShared';
+import { OptionalProjectPicker, useActiveProject } from '../components/ProjectActivityBar';
 
 type DraftEdit = {
   action: 'draft' | 'draft-evidence';
@@ -602,7 +603,23 @@ function PendingEvidence({ item, controller }: { item: JsonObject; controller: R
   );
 }
 
-function PendingChanges({ data, controller }: { data: JsonObject; controller: ReviewController }) {
+function PendingChanges({
+  data,
+  controller,
+  projects,
+  projectsError,
+  activeProjectId,
+  unresolvedProjectId,
+  onSelectProject,
+}: {
+  data: JsonObject;
+  controller: ReviewController;
+  projects: JsonObject[];
+  projectsError: string;
+  activeProjectId: string;
+  unresolvedProjectId: string;
+  onSelectProject: (projectId: string) => void;
+}) {
   const pending = records(data.pending),
     draft = object(data.draft),
     fieldMap = object(data.field_map);
@@ -611,6 +628,9 @@ function PendingChanges({ data, controller }: { data: JsonObject; controller: Re
     applyFields[`field_${i}`] = text(object(item.field).key);
     applyFields[`selected_${i}`] = 'yes';
   });
+  if (activeProjectId) {
+    applyFields.project_id = activeProjectId;
+  }
   return (
     <section
       id="pending-review"
@@ -682,6 +702,15 @@ function PendingChanges({ data, controller }: { data: JsonObject; controller: Re
                 </article>
               );
             })}
+            <OptionalProjectPicker
+              id="review-project-id"
+              wrapperClassName="review-project-picker"
+              projects={projects}
+              projectsError={projectsError}
+              activeProjectId={activeProjectId}
+              unresolvedProjectId={unresolvedProjectId}
+              onSelectProject={onSelectProject}
+            />
             <ActionButton
               controller={controller}
               action="apply"
@@ -1465,7 +1494,23 @@ function ReviewSession({ initialPage }: { initialPage: UiPage }) {
     draft = object(data.draft),
     review = object(data.review),
     navigation = object(data.navigation),
-    fieldMap = object(data.field_map);
+    fieldMap = object(data.field_map),
+    projects = records(data.projects),
+    projectsError = text(data.projects_error);
+  const { activeProjectId, unresolvedProjectId, setActiveProjectId } = useActiveProject(
+    projects,
+    !projectsError,
+    Boolean(projectsError),
+  );
+  const activeProjectIdRef = useRef(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
+  const selectActiveProject = useCallback(
+    (projectId: string) => {
+      activeProjectIdRef.current = projectId;
+      setActiveProjectId(projectId);
+    },
+    [setActiveProjectId],
+  );
 
   const applyPage = useCallback(
     (next: UiPage) => {
@@ -1648,6 +1693,9 @@ function ReviewSession({ initialPage }: { initialPage: UiPage }) {
             fields[`field_${index}`] = text(object(item.field).key);
             fields[`selected_${index}`] = 'yes';
           });
+          if (activeProjectIdRef.current) {
+            fields.project_id = activeProjectIdRef.current;
+          }
         }
         setStatus(
           action === 'suggest'
@@ -1972,7 +2020,15 @@ function ReviewSession({ initialPage }: { initialPage: UiPage }) {
           <IndividualFindings data={data} controller={controller} />
         </div>
       </section>
-      <PendingChanges data={data} controller={controller} />
+      <PendingChanges
+        data={data}
+        controller={controller}
+        projects={projects}
+        projectsError={projectsError}
+        activeProjectId={activeProjectId}
+        unresolvedProjectId={unresolvedProjectId}
+        onSelectProject={selectActiveProject}
+      />
       <div id="review-history">
         <Disclosure
           id="deferred-review"
