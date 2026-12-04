@@ -189,17 +189,25 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
         project_id = clean(data.get('project_id', ''), 160)
         if project_id:
             identifier(project_id)
+        request_id = clean(data.get('request_id', ''), 160)
+        if request_id:
+            identifier(request_id)
         message = ''
         if project_id and locator and locator.get('verified') is True and hasattr(library, 'record_quotation_verification'):
             try:
+                verify_kwargs = {
+                    'selection_id': identifier(target_id) if scope == 'selection' else None,
+                    'unit_id': identifier(target_id) if scope == 'unit' else None,
+                    'locator': locator,
+                    'evidence': locator.get('evidence', ''),
+                    'producer': 'reading_room_ui',
+                }
+                if request_id:
+                    verify_kwargs['request_id'] = request_id
                 recorded = await call(
                     'record_quotation_verification',
                     project_id,
-                    selection_id=identifier(target_id) if scope == 'selection' else None,
-                    unit_id=identifier(target_id) if scope == 'unit' else None,
-                    locator=locator,
-                    evidence=locator.get('evidence', ''),
-                    producer='reading_room_ui',
+                    **verify_kwargs,
                 )
             except ProjectNotFoundError as exc:
                 raise HTTPException(404, str(exc)) from None

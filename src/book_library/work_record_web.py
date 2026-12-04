@@ -295,15 +295,22 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             }
         evidence = clean(data.get('evidence', ''), MAX_NOTE)
         note = clean(data.get('note', ''), MAX_NOTE)
+        raw_request_id = clean(data.get('request_id', ''), 160)
+        request_id = identifier(raw_request_id) if raw_request_id else None
+        verify_kwargs: dict[str, Any] = {
+            'selection_id': target_id if scope == 'selection' else None,
+            'passage_id': target_id if scope == 'passage' else None,
+            'unit_id': target_id if scope == 'unit' else None,
+            'segment_id': segment_id,
+            'locator': locator,
+            'evidence': evidence,
+            'note': note,
+            'producer': 'reading_room_ui',
+        }
+        if request_id is not None:
+            verify_kwargs['request_id'] = request_id
         return await run_mutation(
             'record_quotation_verification',
             identifier(project_id),
-            selection_id=target_id if scope == 'selection' else None,
-            passage_id=target_id if scope == 'passage' else None,
-            unit_id=target_id if scope == 'unit' else None,
-            segment_id=segment_id,
-            locator=locator,
-            evidence=evidence,
-            note=note,
-            producer='reading_room_ui',
+            **verify_kwargs,
         )

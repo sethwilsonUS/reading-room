@@ -16,6 +16,7 @@ nothing and create no files on disk.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import copy
 import errno
 import json
@@ -1464,6 +1465,7 @@ def record_project_activity(
     entry_id: str | None = None,
     _writer_held: bool = False,
     _idempotent: bool = False,
+    _idempotent_conflict_check: Callable[[dict[str, Any]], None] | None = None,
     _flush_pending: bool = True,
 ) -> dict[str, Any] | None:
     """Single shared recording function across UI, CLI, service hooks, and MCP/agent callers.
@@ -1517,7 +1519,10 @@ def record_project_activity(
                 None,
             )
             if existing is not None:
-                return existing.to_dict()
+                existing_dict = existing.to_dict()
+                if _idempotent_conflict_check is not None:
+                    _idempotent_conflict_check(existing_dict)
+                return existing_dict
         entry = wr_store.append(
             project['id'],
             actor=resolved_actor,
@@ -1744,6 +1749,7 @@ def record_quotation_verification(
     actor: Actor | dict[str, Any] | None = None,
     producer: str = 'reading_room',
     timestamp: str | None = None,
+    request_id: str | None = None,
 ) -> dict[str, Any]:
     """Record an author's explicit quotation or citation verification for a specific target."""
     resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
@@ -1758,6 +1764,11 @@ def record_quotation_verification(
     )
     cleaned_note = validate_multiline('' if note is None else note, 'Verification note', maximum=MAX_NOTE, required=False)
     cleaned_timestamp = validate_timestamp(timestamp, 'Entry timestamp') if timestamp is not None else None
+    cleaned_request_id: str | None = None
+    if request_id is not None and request_id != '':
+        if not isinstance(request_id, str):
+            raise ValueError('Invalid request identifier.')
+        cleaned_request_id = validate_identifier(request_id, 'request')
 
     for raw_val, label in (
         (selection_id, 'selection'),
@@ -1920,6 +1931,36 @@ def record_quotation_verification(
         details['note'] = cleaned_note
 
     entry_type = 'quotation_verified'
+    entry_id = (
+        stable('wre_qv', project['id'], cleaned_request_id)
+        if cleaned_request_id is not None
+        else None
+    )
+
+    def _check_quotation_conflict(existing_entry: dict[str, Any]) -> None:
+        existing_details = existing_entry.get('details')
+        if (
+            existing_entry.get('entry_type') != entry_type
+            or existing_entry.get('actor') != resolved_actor.to_dict()
+            or not isinstance(existing_details, dict)
+        ):
+            raise ValueError('That request_id was already used for a different quotation verification.')
+        identity_keys = (
+            'scope',
+            'selection_id',
+            'unit_id',
+            'passage_id',
+            'segment_id',
+            'locator',
+            'locator_type',
+            'locator_origin',
+            'printed_page',
+            'evidence',
+            'note',
+        )
+        if any(existing_details.get(k) != details.get(k) for k in identity_keys):
+            raise ValueError('That request_id was already used for a different quotation verification.')
+
     entry = record_project_activity(
         lib,
         project['id'],
@@ -1931,6 +1972,9 @@ def record_quotation_verification(
         attestation='system_recorded',
         timestamp=cleaned_timestamp,
         require_enabled=False,
+        entry_id=entry_id,
+        _idempotent=entry_id is not None,
+        _idempotent_conflict_check=_check_quotation_conflict if entry_id is not None else None,
     )
     try:
         current_project = get_project(lib, project['id'])

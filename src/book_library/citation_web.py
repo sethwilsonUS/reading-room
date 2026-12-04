@@ -43,10 +43,18 @@ def register_citation_routes(app, library, page, form, call, identifier):
         if project_id:
             if len(project_id)>160:raise HTTPException(400,'That item identifier is not valid.')
             identifier(project_id)
+        request_id = data.get('request_id', '').strip()
+        if request_id:
+            if len(request_id) > 160:
+                raise HTTPException(400, 'That item identifier is not valid.')
+            identifier(request_id)
         message=''
         if project_id and locator and locator.get('verified') is True and hasattr(library,'record_quotation_verification'):
             try:
-                recorded=await call('record_quotation_verification',project_id,passage_id=identifier(passage_id),segment_id=identifier(segment) if segment else None,locator=locator,evidence=locator.get('evidence',''),producer='reading_room_ui')
+                verify_kwargs={'passage_id':identifier(passage_id),'segment_id':identifier(segment) if segment else None,'locator':locator,'evidence':locator.get('evidence',''),'producer':'reading_room_ui'}
+                if request_id:
+                    verify_kwargs['request_id']=request_id
+                recorded=await call('record_quotation_verification',project_id,**verify_kwargs)
             except ProjectNotFoundError as exc:
                 raise HTTPException(404,str(exc)) from None
             except WorkRecordIntegrityError as exc:
@@ -161,9 +169,10 @@ def register_citation_routes(app, library, page, form, call, identifier):
         if project_id:
             if len(project_id)>160:raise HTTPException(400,'That item identifier is not valid.')
             identifier(project_id)
-        request_id=data.get('request_id','').strip()
+        request_id = data.get('request_id', '').strip()
         if request_id:
-            if len(request_id)>160:raise HTTPException(400,'That item identifier is not valid.')
+            if len(request_id) > 160:
+                raise HTTPException(400, 'That item identifier is not valid.')
             identifier(request_id)
         full_patch=dict(patch)
         normalized_form={

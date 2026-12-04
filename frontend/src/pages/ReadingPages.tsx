@@ -1722,7 +1722,7 @@ function CitationContent({ data }: { data: DataRecord }) {
                 ? 'Source page markers can support page citations. Word layout pages and extraction block numbers are navigation aids, not printed pages.'
                 : 'Text selection preserves the exact words. Printed pages and other bibliographic locators still require source evidence.'}
             </p>
-            <LocalForm action={`${base}/preview`}>
+            <LocalForm action={`${base}/preview`} requestIdPrefix="citeprev">
               {passageScope && <input type="hidden" name="segment" value={text(data.segment_id)} />}
               {activeProjectId ? (
                 <input type="hidden" name="project_id" value={activeProjectId} />

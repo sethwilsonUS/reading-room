@@ -4323,3 +4323,270 @@ def test_preview_messages_form_signatures_review_safety_jsonl_repair_and_recover
             locator={'type': ['page'], 'value': '12', 'verified': True, 'evidence': 'Checked.'},
         )
     assert lib.verify_work_record(proj['id'])['valid'] is True
+
+
+def test_append_jsonl_syncs_parent_dir_for_zero_length_leftover_and_preview_verification_idempotency(tmp_path, monkeypatch):
+    """Prove zero-length JSONL leftovers sync their parent directory and verified previews/verifications are idempotent by request_id."""
+    from book_library import storage as storage_mod
+
+    # 1. append_jsonl and append_jsonl_batch sync path.parent when writing to a 0-byte leftover file.
+    real_fsync_dir = storage_mod.fsync_dir
+    synced_dirs: list[Path] = []
+
+    def spy_fsync_dir(path):
+        synced_dirs.append(Path(path))
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(storage_mod, 'fsync_dir', spy_fsync_dir)
+
+    zero_single = tmp_path / 'zero_leftover' / 'usage.jsonl'
+    zero_single.parent.mkdir(parents=True, exist_ok=True)
+    zero_single.write_bytes(b'')
+    synced_dirs.clear()
+    storage_mod.append_jsonl(zero_single, {'id': 'first_after_zero'})
+    assert zero_single.parent in synced_dirs
+    assert storage_mod.jsonl(zero_single) == [{'id': 'first_after_zero'}]
+
+    # Subsequent append to an already non-empty newline-terminated file does not redundantly fsync_dir.
+    synced_dirs.clear()
+    storage_mod.append_jsonl(zero_single, {'id': 'second_row'})
+    assert zero_single.parent not in synced_dirs
+    assert [r['id'] for r in storage_mod.jsonl(zero_single)] == ['first_after_zero', 'second_row']
+
+    # Zero-length leftover parity for append_jsonl_batch.
+    zero_batch = tmp_path / 'zero_leftover_batch' / 'curation.jsonl'
+    zero_batch.parent.mkdir(parents=True, exist_ok=True)
+    zero_batch.write_bytes(b'')
+    synced_dirs.clear()
+    storage_mod.append_jsonl_batch(zero_batch, [{'id': 'batch_after_zero'}])
+    assert zero_batch.parent in synced_dirs
+    assert storage_mod.jsonl(zero_batch) == [{'id': 'batch_after_zero'}]
+    monkeypatch.setattr(storage_mod, 'fsync_dir', real_fsync_dir)
+
+    # 2. Idempotent quotation verification with semantic conflict detection across service and HTTP preview/API routes.
+    env = _seed_library(tmp_path)
+    lib = env['lib']
+    unit_a = env['paged_unit_1']
+    passage_a = env['paged_passage']
+    course = lib.create_course(term='Spring 2027', title='Preview Idempotency')
+    proj = lib.create_project(title='Idempotent Verification Project', course_id=course['id'])
+    unit_blocks = lib.read_unit(unit_a)['blocks']
+    body_block = next(b for b in unit_blocks if 'Copper birds' in b['text'])
+    sel_a = lib.create_selection(unit_a, [{'block_id': body_block['id'], 'start': 0, 'end': 12}])
+
+    # Invalid request_id rejected upfront.
+    with pytest.raises(ValueError, match='Invalid request identifier'):
+        lib.record_quotation_verification(proj['id'], unit_id=unit_a, request_id='bad id!')
+
+    # Service-level idempotency and conflict guards.
+    loc_42 = {'type': 'page', 'value': '42', 'verified': True, 'evidence': 'Checked printed page 42.'}
+    count_0 = lib.project_work_record(proj['id'])['verification']['entry_count']
+    first = lib.record_quotation_verification(
+        proj['id'],
+        passage_id=passage_a,
+        locator=loc_42,
+        evidence='Checked printed page 42.',
+        note='First check.',
+        request_id='req_qv_svc_1',
+    )
+    assert first['recorded'] is True
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_0 + 1
+
+    # Exact retry returns the same entry without duplicating.
+    replay = lib.record_quotation_verification(
+        proj['id'],
+        passage_id=passage_a,
+        locator=loc_42,
+        evidence='Checked printed page 42.',
+        note='First check.',
+        request_id='req_qv_svc_1',
+    )
+    assert replay['recorded'] is True
+    assert replay['entry']['entry_id'] == first['entry']['entry_id']
+    assert replay['entry']['seq'] == first['entry']['seq']
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_0 + 1
+
+    # Reusing the same request_id for a different target, locator, evidence, or note raises ValueError.
+    with pytest.raises(ValueError, match='different quotation verification'):
+        lib.record_quotation_verification(
+            proj['id'],
+            passage_id=passage_a,
+            locator={'type': 'page', 'value': '43', 'verified': True, 'evidence': 'Checked printed page 42.'},
+            evidence='Checked printed page 42.',
+            note='First check.',
+            request_id='req_qv_svc_1',
+        )
+    with pytest.raises(ValueError, match='different quotation verification'):
+        lib.record_quotation_verification(
+            proj['id'],
+            passage_id=passage_a,
+            locator={'type': 'section', 'value': '42', 'verified': True, 'evidence': 'Checked printed page 42.'},
+            evidence='Checked printed page 42.',
+            note='First check.',
+            request_id='req_qv_svc_1',
+        )
+    with pytest.raises(ValueError, match='different quotation verification'):
+        lib.record_quotation_verification(
+            proj['id'],
+            passage_id=passage_a,
+            locator=loc_42,
+            evidence='Different evidence.',
+            note='First check.',
+            request_id='req_qv_svc_1',
+        )
+    with pytest.raises(ValueError, match='different quotation verification'):
+        lib.record_quotation_verification(
+            proj['id'],
+            passage_id=passage_a,
+            locator=loc_42,
+            evidence='Checked printed page 42.',
+            note='Different note.',
+            request_id='req_qv_svc_1',
+        )
+    with pytest.raises(ValueError, match='different quotation verification'):
+        lib.record_quotation_verification(
+            proj['id'],
+            unit_id=unit_a,
+            locator=loc_42,
+            evidence='Checked printed page 42.',
+            note='First check.',
+            request_id='req_qv_svc_1',
+        )
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_0 + 1
+
+    # A distinct intentional request_id records a separate entry.
+    second = lib.record_quotation_verification(
+        proj['id'],
+        passage_id=passage_a,
+        locator=loc_42,
+        evidence='Checked printed page 42.',
+        note='First check.',
+        request_id='req_qv_svc_2',
+    )
+    assert second['entry']['entry_id'] != first['entry']['entry_id']
+    assert second['entry']['seq'] == first['entry']['seq'] + 1
+    assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_0 + 2
+
+    # HTTP citation preview routes (passage, unit, selection) and direct verify-quotation API route.
+    app = create_app(lib, enable_intake_worker=False)
+    with TestClient(app, base_url='http://localhost') as client:
+        headers = _csrf_headers(client)
+        count_before_http = lib.project_work_record(proj['id'])['verification']['entry_count']
+
+        passage_preview_fields = {
+            'project_id': proj['id'],
+            'locator_type': 'page',
+            'locator_value': '42',
+            'locator_verified': 'yes',
+            'locator_evidence': 'Verified on p. 42.',
+            'request_id': 'citeprev_passage_1',
+        }
+        r_p1 = client.post(f'/api/ui/cite/{passage_a}/preview', headers=headers, json={'fields': passage_preview_fields})
+        assert r_p1.status_code == 200
+        msg_p1 = r_p1.json()['data']['message']
+        assert 'Recorded verification' in msg_p1
+        assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_http + 1
+
+        # Exact resubmit returns the same entry message and adds zero duplicate entries.
+        r_p1_retry = client.post(f'/api/ui/cite/{passage_a}/preview', headers=headers, json={'fields': passage_preview_fields})
+        assert r_p1_retry.status_code == 200
+        assert r_p1_retry.json()['data']['message'] == msg_p1
+        assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_http + 1
+
+        # Reusing the same request_id with a changed locator or different target returns HTTP 400.
+        r_p1_conflict = client.post(
+            f'/api/ui/cite/{passage_a}/preview',
+            headers=headers,
+            json={'fields': {**passage_preview_fields, 'locator_value': '43'}},
+        )
+        assert r_p1_conflict.status_code == 400
+        r_cross_target = client.post(
+            f'/api/ui/cite/unit/{unit_a}/preview',
+            headers=headers,
+            json={'fields': passage_preview_fields},
+        )
+        assert r_cross_target.status_code == 400
+        assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_http + 1
+
+        # Unit preview idempotency, conflict 400, and distinct intentional verification.
+        unit_preview_fields = {
+            'project_id': proj['id'],
+            'locator_type': 'page',
+            'locator_value': '42',
+            'locator_verified': 'yes',
+            'locator_evidence': 'Unit page check.',
+            'request_id': 'citeprev_unit_1',
+        }
+        r_u1 = client.post(f'/api/ui/cite/unit/{unit_a}/preview', headers=headers, json={'fields': unit_preview_fields})
+        assert r_u1.status_code == 200
+        msg_u1 = r_u1.json()['data']['message']
+        assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_http + 2
+
+        r_u1_retry = client.post(f'/api/ui/cite/unit/{unit_a}/preview', headers=headers, json={'fields': unit_preview_fields})
+        assert r_u1_retry.status_code == 200
+        assert r_u1_retry.json()['data']['message'] == msg_u1
+        assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_http + 2
+
+        r_u1_conflict = client.post(
+            f'/api/ui/cite/unit/{unit_a}/preview',
+            headers=headers,
+            json={'fields': {**unit_preview_fields, 'locator_evidence': 'Changed evidence.'}},
+        )
+        assert r_u1_conflict.status_code == 400
+
+        r_u2 = client.post(
+            f'/api/ui/cite/unit/{unit_a}/preview',
+            headers=headers,
+            json={'fields': {**unit_preview_fields, 'request_id': 'citeprev_unit_2'}},
+        )
+        assert r_u2.status_code == 200
+        assert r_u2.json()['data']['message'] != msg_u1
+        assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_http + 3
+
+        # Selection preview idempotency.
+        sel_preview_fields = {
+            'project_id': proj['id'],
+            'locator_type': 'page',
+            'locator_value': '42',
+            'locator_verified': 'yes',
+            'locator_evidence': 'Selection page check.',
+            'request_id': 'citeprev_sel_1',
+        }
+        r_s1 = client.post(f'/api/ui/cite/selection/{sel_a["id"]}/preview', headers=headers, json={'fields': sel_preview_fields})
+        assert r_s1.status_code == 200
+        r_s1_retry = client.post(f'/api/ui/cite/selection/{sel_a["id"]}/preview', headers=headers, json={'fields': sel_preview_fields})
+        assert r_s1_retry.status_code == 200
+        assert r_s1_retry.json()['data']['message'] == r_s1.json()['data']['message']
+        assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_http + 4
+
+        # Direct JSON verify-quotation endpoint supports optional request_id idempotency & conflict 400.
+        api_qv_fields = {
+            'scope': 'selection',
+            'target_id': sel_a['id'],
+            'note': 'API verification note.',
+            'request_id': 'req_api_qv_1',
+        }
+        r_api_1 = client.post(
+            f"/api/projects/{proj['id']}/work-record/verify-quotation",
+            headers=headers,
+            json={'fields': api_qv_fields},
+        )
+        assert r_api_1.status_code == 200
+        r_api_retry = client.post(
+            f"/api/projects/{proj['id']}/work-record/verify-quotation",
+            headers=headers,
+            json={'fields': api_qv_fields},
+        )
+        assert r_api_retry.status_code == 200
+        assert r_api_retry.json()['entry']['entry_id'] == r_api_1.json()['entry']['entry_id']
+        assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_http + 5
+
+        r_api_conflict = client.post(
+            f"/api/projects/{proj['id']}/work-record/verify-quotation",
+            headers=headers,
+            json={'fields': {**api_qv_fields, 'note': 'Different note.'}},
+        )
+        assert r_api_conflict.status_code == 400
+        assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_http + 5
+
+    assert lib.verify_work_record(proj['id'])['valid'] is True

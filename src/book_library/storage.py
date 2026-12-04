@@ -152,8 +152,12 @@ def append_jsonl(path, record):
                     existing.truncate(tail_start)
                 existing.flush()
                 os.fsync(existing.fileno())
+    else:
+        fsync_dir(path.parent)
     with path.open('ab') as f:
-        f.write(encoded); f.flush(); os.fsync(f.fileno())
+        f.write(encoded)
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def append_jsonl_batch(path, records):

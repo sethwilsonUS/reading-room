@@ -367,4 +367,109 @@ describe('reading page behavior carried forward from server-rendered markup', ()
       fetchMock.mockRestore();
     }
   });
+
+  it('deduplicates in-flight double-clicks and failed retries with request_id on citation preview and rotates on edits or after success', async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    let postCount = 0;
+    const firstPostGate: { release: (() => void) | null } = { release: null };
+    const citation = {
+      full_note: 'Jane Doe, A Book, 42.',
+      short_note: 'Doe, Book, 42.',
+      bibliography: 'Doe, Jane. A Book.',
+      html: { full_note: 'Jane Doe, <i>A Book</i>, 42.' },
+      needs_review: false,
+      warnings: [],
+    };
+    const baseData = {
+      passage: { id: 'p1', work_id: 'w1', title: 'A Book' },
+      citation,
+      locator: { type: 'page', value: '42', verified: true, evidence: 'Printed p. 42.' },
+      projects: [{ id: 'proj_1', title: 'Sermon', work_record_enabled: true }],
+    };
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/ui/bootstrap') {
+        return Response.json({ csrf: 'tok-prev' });
+      }
+      if (url === '/api/ui/cite/p1/preview' && init?.method === 'POST') {
+        const parsed = JSON.parse(String(init.body || '{}')) as {
+          fields?: Record<string, unknown>;
+        };
+        sent.push(parsed.fields ?? {});
+        postCount += 1;
+        if (postCount === 1) {
+          await new Promise<void>((resolve) => {
+            firstPostGate.release = resolve;
+          });
+          return Response.json({ error: 'Simulated lost preview response.' }, { status: 500 });
+        }
+        if (postCount === 2) {
+          return Response.json({ error: 'Simulated lost preview response.' }, { status: 500 });
+        }
+        return Response.json({
+          page: 'citation',
+          title: 'Cite this passage',
+          nav: 'books',
+          data: {
+            ...baseData,
+            message: `Recorded verification (entry #${postCount}).`,
+          },
+        });
+      }
+      return Response.json({
+        page: 'citation',
+        title: 'Cite this passage',
+        nav: 'books',
+        data: baseData,
+      });
+    });
+
+    try {
+      view('/cite/p1?project=proj_1', 'citation', baseData, <CitationPage />);
+      const previewButton = screen.getByRole('button', { name: 'Preview this location' });
+
+      // Double-click while the first request is in flight sends only ONE request.
+      fireEvent.click(previewButton);
+      await waitFor(() => expect(sent).toHaveLength(1));
+      fireEvent.click(previewButton);
+      expect(sent).toHaveLength(1);
+
+      firstPostGate.release?.();
+      await waitFor(() =>
+        expect(screen.getByText(/Simulated lost preview response/i)).toBeInTheDocument(),
+      );
+      const firstKey = String(sent[0].request_id || '');
+      expect(firstKey).toMatch(/^citeprev_[A-Za-z0-9_.:-]+$/);
+
+      // Unchanged retry after a failed/lost response reuses the exact same request_id.
+      fireEvent.click(previewButton);
+      await waitFor(() => expect(sent).toHaveLength(2));
+      expect(sent[1].request_id).toBe(firstKey);
+      await waitFor(() =>
+        expect(screen.getByText(/Simulated lost preview response/i)).toBeInTheDocument(),
+      );
+
+      // Editing locator input rotates to a fresh request_id.
+      fireEvent.change(screen.getByLabelText(/Citation location/i), {
+        target: { value: '43' },
+      });
+      fireEvent.click(previewButton);
+      await waitFor(() => expect(sent).toHaveLength(3));
+      const editedKey = String(sent[2].request_id || '');
+      expect(editedKey).toMatch(/^citeprev_[A-Za-z0-9_.:-]+$/);
+      expect(editedKey).not.toBe(firstKey);
+      await waitFor(() =>
+        expect(screen.getByText(/Recorded verification \(entry #3\)/i)).toBeInTheDocument(),
+      );
+
+      // A new intentional verification after success rotates to a fresh request_id.
+      fireEvent.click(previewButton);
+      await waitFor(() => expect(sent).toHaveLength(4));
+      const nextIntentionalKey = String(sent[3].request_id || '');
+      expect(nextIntentionalKey).toMatch(/^citeprev_[A-Za-z0-9_.:-]+$/);
+      expect(nextIntentionalKey).not.toBe(editedKey);
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
 });

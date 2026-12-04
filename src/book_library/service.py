@@ -1767,7 +1767,7 @@ class Library:
             timestamp=timestamp,
         )
 
-    def record_quotation_verification(self, project_id, *, selection_id=None, passage_id=None, unit_id=None, segment_id=None, locator=None, evidence='', note='', actor=None, producer='reading_room', timestamp=None):
+    def record_quotation_verification(self, project_id, *, selection_id=None, passage_id=None, unit_id=None, segment_id=None, locator=None, evidence='', note='', actor=None, producer='reading_room', timestamp=None, request_id=None):
         from .work_records import record_quotation_verification
         return record_quotation_verification(
             self,
@@ -1782,6 +1782,7 @@ class Library:
             actor=actor,
             producer=producer,
             timestamp=timestamp,
+            request_id=request_id,
         )
 
     def record_work_entry(self, project_id, *, actor, entry_type, summary, category=None, details=None, producer='reading_room', attestation='system_recorded', timestamp=None):
