@@ -2913,7 +2913,7 @@ def test_build_and_cleanup_refuse_symlinked_generations_and_shards_parents(tmp_p
     shard_sym = 'semshard_' + 'd' * 20
     (sem_root / 'generations').mkdir()
     (sem_root / 'generations' / gen_ok).mkdir()
-    (sem_root / 'generations' / gen_ok / 'draft.json').write_text('{}')
+    (sem_root / 'generations' / gen_ok / '.generation.json.tmp').write_text('{}')
     (sem_root / 'shards').rmdir()
     sentinel_shard = outside_shards / f'{shard_sym}.usearch'
     sentinel_shard.write_bytes(b'keep-outside')
@@ -2948,7 +2948,7 @@ def test_cleanup_uncommitted_build_preserves_journal_on_lstat_eio_while_cleaning
     shard_ok1 = 'semshard_' + '2' * 20
     gen_folder = gen_dir / gen_eio
     gen_folder.mkdir()
-    (gen_folder / 'draft.json').write_text('{}')
+    (gen_folder / 'generation.json').write_text('{}')
     (shards_dir / f'{shard_ok1}.usearch').write_bytes(b'idx1')
     (shards_dir / f'{shard_ok1}.sqlite3').write_bytes(b'win1')
     begin_operation(sem_root, 'generation', gen_eio, snapshot_id='1' * 64, action='build')
@@ -2980,7 +2980,7 @@ def test_cleanup_uncommitted_build_preserves_journal_on_lstat_eio_while_cleaning
     shard_ok2 = 'semshard_' + '5' * 20
     gen_folder2 = gen_dir / gen_ok2
     gen_folder2.mkdir()
-    (gen_folder2 / 'draft.json').write_text('{}')
+    (gen_folder2 / 'generation.json').write_text('{}')
     bad_shard_file = shards_dir / f'{shard_eio}.usearch'
     bad_shard_file.write_bytes(b'bad-shard')
     (shards_dir / f'{shard_ok2}.usearch').write_bytes(b'idx2')
@@ -3008,3 +3008,51 @@ def test_cleanup_uncommitted_build_preserves_journal_on_lstat_eio_while_cleaning
     assert not (sem_root / 'operations' / f'generation-{gen_ok2}.json').exists()
     assert not list(shards_dir.glob(f'{shard_ok2}*'))
     assert not (sem_root / 'operations' / f'shard-{shard_ok2}.json').exists()
+
+
+def test_cleanup_uncommitted_build_preserves_unrecognized_generation_files_and_cleans_shards(tmp_path):
+    from book_library.semantic_retention import begin_operation
+
+    sem_root = tmp_path / 'semantic'
+    gen_dir = sem_root / 'generations'
+    shards_dir = sem_root / 'shards'
+    gen_dir.mkdir(parents=True)
+    shards_dir.mkdir(parents=True)
+
+    gen_id = 'sem_' + '7' * 20
+    shard_id = 'semshard_' + '8' * 20
+    gen_folder = gen_dir / gen_id
+    gen_folder.mkdir()
+    owned_manifest = gen_folder / 'generation.json'
+    owned_tmp = gen_folder / '.generation.json.tmp123'
+    operator_notes = gen_folder / 'operator-notes.txt'
+    owned_manifest.write_text('{}')
+    owned_tmp.write_text('{}')
+    operator_notes.write_text('keep-operator-notes')
+
+    pending_idx = shards_dir / f'{shard_id}.pending.usearch'
+    pending_win = shards_dir / f'{shard_id}.pending.sqlite3'
+    pending_idx.write_bytes(b'pending-idx')
+    pending_win.write_bytes(b'pending-win')
+
+    begin_operation(sem_root, 'generation', gen_id, snapshot_id='7' * 64, action='build')
+    begin_operation(sem_root, 'shard', shard_id, action='build')
+
+    # Unrecognized operator-notes.txt MUST leave ALL children, the generation folder, and its journal intact,
+    # while independent pending shard cleanup still succeeds.
+    sem._cleanup_uncommitted_build(sem_root, gen_id, [shard_id])
+
+    assert operator_notes.is_file() and operator_notes.read_text() == 'keep-operator-notes'
+    assert owned_manifest.is_file()
+    assert owned_tmp.is_file()
+    assert gen_folder.is_dir()
+    assert (sem_root / 'operations' / f'generation-{gen_id}.json').is_file()
+    assert not pending_idx.exists() and not pending_win.exists()
+    assert not (sem_root / 'operations' / f'shard-{shard_id}.json').exists()
+
+    # Positive control: once only owned generation artifacts remain, cleanup removes the folder and journal.
+    operator_notes.unlink()
+    sem._cleanup_uncommitted_build(sem_root, gen_id, [])
+
+    assert not gen_folder.exists()
+    assert not (sem_root / 'operations' / f'generation-{gen_id}.json').exists()

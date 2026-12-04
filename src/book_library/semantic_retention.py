@@ -411,17 +411,17 @@ def _generation_info(root: Path, folder: Path) -> tuple[dict[str, Any], dt.datet
     return info, _timestamp(info['built_at'])
 
 
+def _is_owned_generation_child_name(name: str) -> bool:
+    return name in GENERATION_FILES or name == '.DS_Store' or name.startswith('.generation.json')
+
+
 def _owned_generation_dir(folder: Path) -> bool:
     if not _plain(folder, directory=True):
         return False
     for child in folder.iterdir():
         if not _plain(child):
             return False
-        if not (
-            child.name in GENERATION_FILES
-            or child.name == '.DS_Store'
-            or child.name.startswith('.generation.json')
-        ):
+        if not _is_owned_generation_child_name(child.name):
             return False
     return True
 

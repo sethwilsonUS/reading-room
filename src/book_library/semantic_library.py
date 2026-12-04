@@ -39,6 +39,7 @@ from .semantic_retention import (
     SemanticJournalError,
     _fsync_dir,
     _generation_info,
+    _is_owned_generation_child_name,
     _operation_path,
     _operations,
     _plain,
@@ -2256,13 +2257,15 @@ def _cleanup_uncommitted_build(root: Path, generation: str | None, created_shard
                     children = list(folder.iterdir())
                 except OSError:
                     children = None
-                if children is not None:
+                if children is not None and all(
+                    _lstat_path_kind(child) == 'file' and _is_owned_generation_child_name(child.name)
+                    for child in children
+                ):
                     for child in children:
-                        if _lstat_path_kind(child) == 'file':
-                            try:
-                                child.unlink()
-                            except OSError:
-                                pass
+                        try:
+                            child.unlink()
+                        except OSError:
+                            pass
                     try:
                         folder.rmdir()
                     except OSError:
