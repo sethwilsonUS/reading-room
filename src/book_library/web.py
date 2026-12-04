@@ -347,11 +347,28 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
                     f"Your AI processing permission change was saved, but a newer edit superseded it; "
                     f"showing the current permission ({current_label})."
                 )
-        outline = await call("contents", work_id, offset=outline_offset, limit=100) if hasattr(library, "contents") else None
+        outline = None
+        refresh_failed = False
+        if hasattr(library, "contents"):
+            if saved_permission is not None:
+                try:
+                    outline = await call("contents", work_id, offset=outline_offset, limit=100)
+                except OSError:
+                    LOG.exception("Book outline refresh failed after saving AI processing permission for %s", work_id)
+                    outline = None
+                    refresh_failed = True
+                    if permission_message and "reload before making another change" not in permission_message.lower():
+                        permission_message = (
+                            permission_message
+                            + " The page could not refresh every detail; reload before making another change."
+                        )
+            else:
+                outline = await call("contents", work_id, offset=outline_offset, limit=100)
         return page(request, "book.html", status_code=status_code, title=work.get("title", "Book"), nav="books",
                     work=work, section_offset=section_offset, outline=outline,
                     ai_permission=ai_permission, message=message, error=error,
-                    permission_message=permission_message, permission_error=permission_error)
+                    permission_message=permission_message, permission_error=permission_error,
+                    **({"refresh_failed": True} if refresh_failed else {}))
 
     @app.get("/books/{work_id}", response_class=HTMLResponse)
     async def book_page(request: Request, work_id: str, section_offset: int = Query(0, ge=0, le=100000), outline_offset: int = Query(0, ge=0, le=100000)) -> HTMLResponse:
@@ -420,13 +437,47 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
             if isinstance(exc, ValidationError):
                 raise
             LOG.exception("Book page refresh failed after saving AI processing permission for %s", work_id)
+            from .ai_permissions import unavailable_permission
+            refreshed_permission = None
+            if hasattr(library, "ai_permission"):
+                try:
+                    refreshed_permission = await call("ai_permission", work_id)
+                except (OSError, ValueError):
+                    refreshed_permission = None
+            if isinstance(refreshed_permission, dict) and not refreshed_permission.get("unavailable"):
+                fallback_permission = refreshed_permission
+                if (
+                    refreshed_permission.get("version") != updated.get("version")
+                    or refreshed_permission.get("permission") != updated.get("permission")
+                ):
+                    current_label = refreshed_permission.get("permission_label") or (
+                        "Local only" if refreshed_permission.get("is_local_only") else "External AI allowed"
+                    )
+                    fallback_message = (
+                        f"Your AI processing permission change was saved, but a newer edit superseded it; "
+                        f"showing the current permission ({current_label}). "
+                        "The page could not refresh every detail; reload before making another change."
+                    )
+                else:
+                    fallback_message = (
+                        notice + " The page could not refresh every detail; reload before making another change."
+                    )
+            else:
+                fallback_permission = unavailable_permission(
+                    "Your AI processing permission change was saved, but the current permission state "
+                    "could not be verified on refresh. Reload before making another change."
+                )
+                fallback_message = (
+                    "Your AI processing permission change was saved, but the current permission state "
+                    "could not be verified on refresh. Reload before making another change."
+                )
             fallback_work = {
                 "id": work_id,
                 "title": work_id,
                 "author": "",
                 "files": [],
                 "sections": [],
-                "ai_processing_permission": updated,
+                "ai_processing_permission": fallback_permission,
             }
             return page(
                 request,
@@ -437,10 +488,10 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
                 work=fallback_work,
                 section_offset=section_offset,
                 outline=None,
-                ai_permission=updated,
+                ai_permission=fallback_permission,
                 message="",
                 error="",
-                permission_message=notice + " The page could not refresh every detail; reload before making another change.",
+                permission_message=fallback_message,
                 permission_error=reconcile_warning,
                 refresh_failed=True,
             )

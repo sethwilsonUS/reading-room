@@ -128,9 +128,9 @@ NEEDS_ATTENTION_STATUSES = {
 }
 
 
-def _intake_view_state(job, ai_permission, *, work='', view='all', offset=0, identity='', terminal=None):
+def _intake_view_state(job, ai_permission, *, work='', view='all', offset=0, identity='', terminal=None, semantic_engine=None):
+    from .intake import TERMINAL, can_request_review as _can_request_review, can_retry_semantic
     if terminal is None:
-        from .intake import TERMINAL
         terminal = TERMINAL
     all_targets = [_target(target) for target in job.get('targets', [])]
     work_ids = job.get('work_ids') or list(dict.fromkeys(target.get('work_id') for target in all_targets if target.get('work_id')))
@@ -160,24 +160,9 @@ def _intake_view_state(job, ai_permission, *, work='', view='all', offset=0, ide
         target_page['previous_url'] = ''
         target_page['next_url'] = ''
     can_pause = job.get('status') in {'queued', 'running'}
-    retry_semantic = (
-        job.get('status') == 'complete'
-        and (job.get('readiness') or {}).get('semantic') == 'pending'
-        and not ai_permission.get('is_local_only')
-    )
+    retry_semantic = can_retry_semantic(job, ai_permission, semantic_engine)
     can_resume = job.get('status') in {'paused', 'needs_attention'} or retry_semantic
-    has_unrequested_targets = any(
-        target.get('status') in {'not_requested', 'skipped_local_only'}
-        for target in all_targets
-    )
-    can_request_review = (
-        (
-            job.get('authorization', {}).get('review') != 'every_indexed_heading'
-            or has_unrequested_targets
-            or (job.get('readiness') or {}).get('metadata_review') in {'not_requested', 'skipped_local_only'}
-        )
-        and not ai_permission.get('is_local_only')
-    )
+    can_request_review = _can_request_review(job, ai_permission)
     return {
         'all_targets': all_targets,
         'work_ids': work_ids,
@@ -209,10 +194,11 @@ def register_intake_routes(app, library, page, form, call, identifier):
 
     async def render(request, identity, *, offset=0, changes_offset=0, work='', view='all', message='', error='', permission_message='', permission_error='', saved_permission=None, allow_stale_work=False, status_code=200, skipped=None):
         from .intake_curation import automatic_changes
-        from .intake import TERMINAL
+        from .intake import TERMINAL, _semantic_engine_from_config
         if view not in {'all', 'attention'}:
             raise HTTPException(404, 'Choose all outcomes or questions needing attention.')
         job = _summary(await status(identity))
+        semantic_engine = await run_in_threadpool(_semantic_engine_from_config, library.state)
         catalog = await run_in_threadpool(library._catalog) if job.get('duplicate_candidates') else {'works': {}}
         candidates = [candidate for candidate in job.get('duplicate_candidates', []) if candidate in catalog['works']]
         duplicate_links = [{'title': catalog['works'][candidate].get('title') or 'Existing library record',
@@ -238,20 +224,35 @@ def register_intake_routes(app, library, page, form, call, identifier):
                     f'showing the current permission ({current_label}).'
                 )
         view_state = _intake_view_state(
-            job, ai_permission, work=work, view=view, offset=offset, identity=identity, terminal=TERMINAL,
+            job, ai_permission, work=work, view=view, offset=offset, identity=identity,
+            terminal=TERMINAL, semantic_engine=semantic_engine,
         )
         if work and work not in view_state['work_ids']:
             if allow_stale_work:
                 work = ''
                 view_state = _intake_view_state(
-                    job, ai_permission, work=work, view=view, offset=offset, identity=identity, terminal=TERMINAL,
+                    job, ai_permission, work=work, view=view, offset=offset, identity=identity,
+                    terminal=TERMINAL, semantic_engine=semantic_engine,
                 )
             else:
                 raise HTTPException(404, 'This book is not part of this intake.')
         targets = view_state['targets']
         counts = view_state['counts']
         target_page = view_state['target_page']
-        changes = [_change(change) for change in await run_in_threadpool(automatic_changes, library, identity)]
+        refresh_failed = False
+        if saved_permission is not None:
+            try:
+                changes = [_change(change) for change in await run_in_threadpool(automatic_changes, library, identity)]
+            except OSError:
+                changes = []
+                refresh_failed = True
+                if permission_message and 'reload before making another change' not in permission_message.lower():
+                    permission_message = (
+                        permission_message
+                        + ' The page could not refresh every detail; reload before making another change.'
+                    )
+        else:
+            changes = [_change(change) for change in await run_in_threadpool(automatic_changes, library, identity)]
         if work:
             target_ids = {target['id'] for target in targets}
             changes = [change for change in changes if change.get('target_id') in target_ids]
@@ -267,6 +268,7 @@ def register_intake_routes(app, library, page, form, call, identifier):
                     can_request_review=view_state['can_request_review'],
                     can_undo=any(change.get('undoable') for change in changes),
                     message=message, error=error, permission_message=permission_message, permission_error=permission_error, skipped=skipped or [],
+                    **({'refresh_failed': True} if refresh_failed else {}),
                     attention_url=_url(identity, work=work, view='attention') + '#intake-targets',
                     all_outcomes_url=_url(identity, work=work) + '#intake-targets',
                     refresh_url=_url(identity, offset=target_page['offset'], changes_offset=change_page['offset'], work=work, view=view))
@@ -281,6 +283,7 @@ def register_intake_routes(app, library, page, form, call, identifier):
             'resumed': 'Intake resumed. Only unfinished, authorized work will continue within the shared allowance.',
             'semantic_retry': 'Semantic indexing queued to retry. Completed heading reviews are kept.',
             'review_requested': 'Metadata review authorized for this intake. Saved results and source scope are preserved.',
+            'review_unchanged': 'No additional metadata review work needed to be queued for this intake.',
             'undone': f'{undone} automatic change' + ('s' if undone != 1 else '') + ' undone. Later edits are preserved.',
         }
         skipped = ([{'reason': f'{protected} change' + ('s were' if protected != 1 else ' was') + ' kept because later edits are protected.'}]
@@ -384,13 +387,56 @@ def register_intake_routes(app, library, page, form, call, identifier):
                 if isinstance(exc, ValidationError):
                     raise
                 summary_job = _summary(updated_job)
+                from .ai_permissions import acquisition_permission, unavailable_permission
+                from .intake import _semantic_engine_from_config
+                fallback_semantic_engine = await run_in_threadpool(_semantic_engine_from_config, library.state)
+                raw_fallback_wids = updated_job.get('work_ids')
+                fallback_wids = [w for w in raw_fallback_wids if isinstance(w, str) and w] if isinstance(raw_fallback_wids, list) else None
+                try:
+                    refreshed_perm = await run_in_threadpool(
+                        acquisition_permission,
+                        library,
+                        updated_job.get('acquisition_id'),
+                        work_ids=fallback_wids,
+                    )
+                except (OSError, ValueError):
+                    refreshed_perm = None
+                if isinstance(refreshed_perm, dict) and not refreshed_perm.get('unavailable'):
+                    fallback_perm = refreshed_perm
+                    if (
+                        refreshed_perm.get('version') != updated_perm.get('version')
+                        or refreshed_perm.get('permission') != updated_perm.get('permission')
+                    ):
+                        current_label = refreshed_perm.get('permission_label') or (
+                            'Local only' if refreshed_perm.get('is_local_only') else 'External AI allowed'
+                        )
+                        fallback_msg = (
+                            f'Your AI processing permission change was saved, but a newer edit superseded it; '
+                            f'showing the current permission ({current_label}). '
+                            'The page could not refresh every detail; reload before making another change.'
+                        )
+                    else:
+                        fallback_msg = (
+                            msg + ' The page could not refresh every detail; reload before making another change.'
+                        )
+                else:
+                    fallback_perm = unavailable_permission(
+                        'Your AI processing permission change was saved, but the current permission state '
+                        'could not be verified on refresh. Reload before making another change.'
+                    )
+                    fallback_msg = (
+                        'Your AI processing permission change was saved, but the current permission state '
+                        'could not be verified on refresh. Reload before making another change.'
+                    )
+                summary_job['ai_processing_permission'] = fallback_perm
                 fallback_state = _intake_view_state(
                     summary_job,
-                    updated_perm,
+                    fallback_perm,
                     work=view_work,
                     view=view_mode,
                     offset=view_offset,
                     identity=intake_id,
+                    semantic_engine=fallback_semantic_engine,
                 )
                 empty_changes = {**_page([], 0), 'previous_url': '', 'next_url': ''}
                 fallback_discrepancies = [
@@ -406,7 +452,7 @@ def register_intake_routes(app, library, page, form, call, identifier):
                     title='Book intake',
                     nav='intake',
                     job=summary_job,
-                    ai_permission=updated_perm,
+                    ai_permission=fallback_perm,
                     counts=fallback_state['counts'],
                     target_page=fallback_state['target_page'],
                     change_page=empty_changes,
@@ -423,7 +469,7 @@ def register_intake_routes(app, library, page, form, call, identifier):
                     can_undo=False,
                     message='',
                     error='',
-                    permission_message=msg + ' The page could not refresh every detail; reload before making another change.',
+                    permission_message=fallback_msg,
                     permission_error=reconcile_warning,
                     refresh_failed=True,
                     skipped=[],
@@ -435,8 +481,8 @@ def register_intake_routes(app, library, page, form, call, identifier):
             version = _version(data)
             notice, undone, protected = '', 0, 0
             if action == 'review':
-                await run_in_threadpool(library.review_intake, intake_id, expected_version=version)
-                notice = 'review_requested'
+                updated = await run_in_threadpool(library.review_intake, intake_id, expected_version=version)
+                notice = 'review_requested' if updated.get('version') != version else 'review_unchanged'
             elif action == 'undo':
                 from .intake import undo_intake
                 event = data.get('event_id') or None
@@ -445,10 +491,17 @@ def register_intake_routes(app, library, page, form, call, identifier):
                 result = await run_in_threadpool(undo_intake, library, intake_id, event_id=event, expected_version=version)
                 notice, undone, protected = 'undone', len(result.get('undone', [])), len(result.get('skipped', []))
             else:
-                from .intake import pause_intake, resume_intake
+                from .intake import _semantic_engine_from_config, can_retry_semantic, pause_intake, resume_intake
                 await run_in_threadpool(pause_intake if action == 'pause' else resume_intake, library, intake_id, expected_version=version)
-                notice = ('paused' if action == 'pause' else 'semantic_retry' if current.get('status') == 'complete' and
-                          (current.get('readiness') or {}).get('semantic') == 'pending' else 'resumed')
+                if action == 'pause':
+                    notice = 'paused'
+                else:
+                    sem_engine = await run_in_threadpool(_semantic_engine_from_config, library.state)
+                    notice = (
+                        'semantic_retry'
+                        if can_retry_semantic(current, current.get('ai_processing_permission') or {}, sem_engine)
+                        else 'resumed'
+                    )
             return RedirectResponse(_url(intake_id, notice=notice, undone=undone, protected=protected) + '#intake-feedback', status_code=303)
         except Exception as exc:
             from .disk_guard import InsufficientDiskSpace

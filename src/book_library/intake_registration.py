@@ -48,7 +48,11 @@ def _context(value):
             from .ai_permissions import parse_context_permission
             if parse_context_permission(outer_perm) != parse_context_permission(inner_perm):
                 raise ValueError('Conflicting ai_processing_permission values in intake context wrapper and book entry.')
-        merged_provenance = {**raw.get('provenance', {}), **book.get('provenance', {})}
+        raw_outer_prov = raw['provenance'] if 'provenance' in raw else {}
+        raw_inner_prov = book['provenance'] if 'provenance' in book else {}
+        if not isinstance(raw_outer_prov, dict) or not isinstance(raw_inner_prov, dict):
+            raise ValueError('Acquisition provenance must be an object.')
+        merged_provenance = {**raw_outer_prov, **raw_inner_prov}
         for key in ('licensed_library', 'institutional_license', 'license', 'license_type', 'source_type'):
             if key in raw and key not in book and key not in merged_provenance:
                 merged_provenance[key] = raw[key]
@@ -271,10 +275,32 @@ def resolve_intake_registration(lib, prepared):
     folder = catalog['works'][next(iter(work_ids))]['folder'] if work_ids else str(path.parent if path.is_file() else path)
     identity = stable('source', folder, *[f['sha256'] for f in files])
     if not context:
+        prior_acquisitions = []
         for prior_path in sorted((lib.state / 'acquisitions').glob('*.json')):
             prior = read_json(prior_path, {})
+            if not isinstance(prior, dict):
+                continue
             if prior.get('identity') == identity:
                 return prior, pending
+            prior_acquisitions.append(prior)
+        if work_ids:
+            sorted_work_ids = sorted(work_ids)
+            work_matches = [
+                prior for prior in prior_acquisitions
+                if prior.get('provider') == supplied['provider']
+                and prior.get('provider_id') == supplied.get('provider_id')
+                and (
+                    prior.get('existing_work_ids') == sorted_work_ids
+                    or (
+                        len(work_ids) == 1
+                        and isinstance(prior.get('id'), str)
+                        and isinstance(catalog['acquisitions'].get(prior['id']), dict)
+                        and catalog['acquisitions'][prior['id']].get('work_id') in work_ids
+                    )
+                )
+            ]
+            if len(work_matches) == 1:
+                return work_matches[0], pending
     record_id = stable('acquisition', identity, supplied['provider'], supplied.get('provider_id') or '')
     record_path = lib.state / 'acquisitions' / (record_id + '.json')
     existing = read_json(record_path)
@@ -337,6 +363,8 @@ def acquisition_books(lib):
                         acquisition_context={'inspection_evidence': record.get('inspection_evidence', []),
                                              'discrepancies': record.get('discrepancies', [])},
                         _intake_acquisition_id=record['id'], _provider=record['provider'], _provider_id=record.get('provider_id'))
+        if isinstance(record.get('provenance'), dict) and record['provenance']:
+            metadata['_provenance'] = copy.deepcopy(record['provenance'])
         if record['provider'] == 'bookshare' and record.get('provider_id'):
             metadata['bookshare_id'] = record['provider_id']
         result.append(metadata)

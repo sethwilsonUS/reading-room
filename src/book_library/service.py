@@ -109,7 +109,7 @@ class Library:
                     found[str(p)]={'size':st.st_size,'mtime_ns':st.st_mtime_ns}
         return found
 
-    def _bootstrap(self,cat,*,warnings=None):
+    def _bootstrap(self,cat,*,pending_bindings=None):
         before=compact(cat)
         source=read_json(self.root/'.catalog/library.json',{})
         books=source.get('books',[]) if isinstance(source,dict) else source
@@ -194,21 +194,8 @@ class Library:
                 aid=b.get('_intake_acquisition_id') or uid('acquisition'); acquisition={'id':aid,'work_id':workid,'edition_id':editionid,'provider':provider,'provider_id':provider_id,'record':enriched,'stage':'downloaded','created_at':now()};cat['acquisitions'][aid]=acquisition
             elif acquisition['record']!=enriched:
                 acquisition.setdefault('previous_records',[]).append(acquisition['record']); acquisition['record']=enriched
-            from .ai_permissions import bind_acquisition_to_work
-            try:
-                bind_acquisition_to_work(self, acquisition['id'], workid, acquisition_record=acquisition, locked=True)
-            except (OSError, ValueError) as exc:
-                if warnings is not None:
-                    warnings.append({
-                        'kind': 'ai_permission_bind',
-                        'work_id': workid,
-                        'acquisition_id': acquisition['id'],
-                        'message': (
-                            'Could not bind durable AI processing permission for this acquisition '
-                            'because the permission store needs repair. External AI processing remains '
-                            f'blocked until repaired ({type(exc).__name__}).'
-                        ),
-                    })
+            if pending_bindings is not None:
+                pending_bindings.append((acquisition['id'], workid, acquisition))
             for order,metadata in enumerate(b.get('files',[])):
                 path=metadata['path']
                 file=next((f for f in cat['files'].values() if f['path']==path or path in f.get('previous_paths',[])),None) or rename_matches.get(path)
@@ -305,10 +292,28 @@ class Library:
             hint=Path(path).expanduser().resolve()
             if hint!=self.root and self.root not in hint.parents: raise ValueError('sync --path must be inside the library.')
         if not self.root.is_dir(): raise ValueError('Library root does not exist: '+str(self.root))
-        from .disk_guard import InsufficientDiskSpace, check_build_space, exact_build_needed, reword_refusal
+        from .ai_permissions import permission_write_guard
+        from .disk_guard import check_build_space, exact_build_needed
         if exact_build_needed(self,rebuild=rebuild):
             check_build_space(self,'exact')
         lock_created=not (self.state/'writer.lock').exists()
+        locked_wids: list[str]=[]
+        while True:
+            with permission_write_guard(self.state,locked_wids):
+                missing_or_result=self._sync_exact_under_locks(
+                    path=path,
+                    rebuild=rebuild,
+                    start=start,
+                    lock_created=lock_created,
+                    locked_wids=locked_wids,
+                )
+            if isinstance(missing_or_result,list):
+                locked_wids=sorted(set(locked_wids)|set(missing_or_result))
+                continue
+            return missing_or_result
+
+    def _sync_exact_under_locks(self,*,path,rebuild,start,lock_created,locked_wids):
+        from .disk_guard import InsufficientDiskSpace, check_build_space, exact_build_needed, reword_refusal
         with writer(self.state):
             checked_exact=False
             def _check_exact_space(*,post_init=False):
@@ -347,8 +352,40 @@ class Library:
             old_catalog_signature=catalog_signature(cat)
             old_file_fingerprints=_work_file_fingerprints(cat)
             old_work_records=copy.deepcopy(cat.get('works',{}))
+            existing_work_ids=set(old_work_records)
             permission_warnings=[]
-            bootstrapped=self._bootstrap(cat,warnings=permission_warnings)
+            pending_bindings=[]
+            bootstrapped=self._bootstrap(cat,pending_bindings=pending_bindings)
+            if pending_bindings:
+                from .ai_permissions import bind_acquisition_to_work, restrictive_bind_work_ids
+                try:
+                    need_locks=restrictive_bind_work_ids(self,pending_bindings,existing_work_ids=existing_work_ids)
+                except (OSError,ValueError):
+                    need_locks=[]
+                missing=[wid for wid in need_locks if wid not in locked_wids]
+                if missing:
+                    return missing
+                for bind_aid,bind_wid,bind_acq in pending_bindings:
+                    try:
+                        bind_acquisition_to_work(
+                            self,
+                            bind_aid,
+                            bind_wid,
+                            acquisition_record=bind_acq,
+                            locked=True,
+                            require_write_lock=bind_wid in existing_work_ids,
+                        )
+                    except (OSError,ValueError) as exc:
+                        permission_warnings.append({
+                            'kind': 'ai_permission_bind',
+                            'work_id': bind_wid,
+                            'acquisition_id': bind_aid,
+                            'message': (
+                                'Could not bind durable AI processing permission for this acquisition '
+                                'because the permission store needs repair. External AI processing remains '
+                                f'blocked until repaired ({type(exc).__name__}).'
+                            ),
+                        })
             inventory=self._inventory()  # Complete scan must succeed before missing-file tombstones.
             bypath={f['path']:f for f in cat['files'].values()}
             missing=[f for f in cat['files'].values() if f['path'] not in inventory]

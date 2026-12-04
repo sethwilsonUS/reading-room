@@ -659,7 +659,7 @@ async def _make_client(key):
     return AsyncOpenAI(api_key=key, base_url='https://api.openai.com/v1', max_retries=0, timeout=STAGE_TIMEOUT)
 
 
-async def _suggest(library, context, *, allow_external=True, should_continue=None, checkpoint=None, on_checkpoint=None):
+async def _suggest(library, context, *, allow_external=True, should_continue=None, should_start_locked=None, checkpoint=None, on_checkpoint=None):
     from .ai_permissions import (
         ExternalAIProhibitedError,
         external_ai_dispatch_guard,
@@ -672,7 +672,14 @@ async def _suggest(library, context, *, allow_external=True, should_continue=Non
         raise ExternalAIProhibitedError(
             'Cannot run AI metadata review without a verified source work identifier.'
         )
-    require_external_ai_allowed(library, work_id, operation='AI metadata review')
+    has_reusable_checkpoint = (
+        isinstance(checkpoint, dict)
+        and not checkpoint.get('in_flight')
+        and isinstance(checkpoint.get('responses'), dict)
+        and bool(checkpoint.get('responses'))
+    )
+    if not has_reusable_checkpoint:
+        require_external_ai_allowed(library, work_id, operation='AI metadata review')
     section_only = not allow_external and context['target'].get('scope') != 'work'
     context = {**context, 'intake_section_review': section_only}
     result = {'suggestions': [], 'unresolved': [], 'assessments': [], 'book_revision': context.get('book_revision'),
@@ -811,6 +818,8 @@ async def _suggest(library, context, *, allow_external=True, should_continue=Non
                 def before_start():
                     nonlocal remaining
                     require_external_ai_allowed(library, work_id, operation='AI metadata review')
+                    if should_start_locked is not None and not should_start_locked():
+                        raise ReviewPaused()
                     remaining = request_window()
                 try:
                     local_call(dispatch_guard.__enter__)
@@ -966,7 +975,7 @@ async def _suggest(library, context, *, allow_external=True, should_continue=Non
             # Preserve the cited report, not an alleged copy of the web page.
             result['external_report'] = {'text': _response_text(web_response), 'sources': sources}
     except ExternalAIProhibitedError as exc:
-        if not checkpoint.get('responses') and result['status'] != 'complete' and not result['suggestions']:
+        if result['status'] != 'complete' and not result['suggestions']:
             raise
         result['failure_reason'] = 'local_only'
         result['status'] = 'partial' if (result['status'] == 'complete' or result['suggestions']) else 'unavailable'
@@ -1007,7 +1016,7 @@ async def _suggest(library, context, *, allow_external=True, should_continue=Non
     return result
 
 
-def suggest(library, context, *, allow_external=True, should_continue=None, checkpoint=None, on_checkpoint=None):
+def suggest(library, context, *, allow_external=True, should_continue=None, should_start_locked=None, checkpoint=None, on_checkpoint=None):
     """Called only by the protected, explicit review action in a worker thread."""
     return asyncio.run(_suggest(library, copy.deepcopy(context), allow_external=allow_external, should_continue=should_continue,
-                               checkpoint=checkpoint, on_checkpoint=on_checkpoint))
+                               should_start_locked=should_start_locked, checkpoint=checkpoint, on_checkpoint=on_checkpoint))

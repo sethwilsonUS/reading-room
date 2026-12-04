@@ -49,9 +49,11 @@ def run(lib, args):
                     'Use `library ai-permission set` to change an AI processing permission; `status` is read-only.'
                 )
             if not args.target_id:
+                cat = lib._catalog()
+                perm_store = ai_permissions._read_store(lib.state)
                 return {
-                    'summary': ai_permissions.permission_summary(lib),
-                    'books': ai_permissions.list_work_permissions(lib),
+                    'summary': ai_permissions.permission_summary(lib, catalog=cat, store=perm_store),
+                    'books': ai_permissions.list_work_permissions(lib, catalog=cat, store=perm_store),
                 }
             if args.target_id.startswith('intake_'):
                 job = lib.intake_status(args.target_id)

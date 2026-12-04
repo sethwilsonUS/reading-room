@@ -3318,7 +3318,8 @@ def _search(lib, query, *, limit=60):
         limit = max(1, min(int(limit), 200))
         total_windows = info['windows']
         candidate_k = min(total_windows, max(100, limit * 5))
-        seen = set(); seen_ordinals = set(); result = []
+        best_by_passage: dict[str, dict] = {}
+        seen_ordinals: set[int] = set()
         exact_fallback = False
         with open_sqlite(windows_path.as_uri() + '?mode=ro', uri=True) as windows:
             while True:
@@ -3329,29 +3330,35 @@ def _search(lib, query, *, limit=60):
                         continue
                     seen_ordinals.add(ordinal)
                     row = windows.execute('SELECT passage_id,work_id,id,char_start,char_end FROM windows WHERE ordinal=?', (ordinal,)).fetchone()
-                    if not row or row[0] in seen or row[1] in restricted_works:
+                    if not row or row[1] in restricted_works:
                         continue
-                    seen.add(row[0])
+                    passage_id = row[0]
+                    distance = float(match.distance)
+                    existing = best_by_passage.get(passage_id)
+                    if existing is not None and existing['distance'] <= distance:
+                        continue
                     try:
-                        lib.read(row[0], context=0, offset=row[3], max_chars=500)
+                        lib.read(passage_id, context=0, offset=row[3], max_chars=500)
                     except ValueError:
                         continue
-                    result.append({'passage_id': row[0], 'work_id': row[1], 'window_id': row[2],
-                                   'char_start': row[3], 'char_end': row[4],
-                                   'distance': float(match.distance), 'scope': info.get('scope', 'whole library')})
-                    if len(result) >= limit:
+                    best_by_passage[passage_id] = {
+                        'passage_id': passage_id, 'work_id': row[1], 'window_id': row[2],
+                        'char_start': row[3], 'char_end': row[4],
+                        'distance': distance, 'scope': info.get('scope', 'whole library'),
+                    }
+                    if not restricted_works and len(best_by_passage) >= limit:
                         break
-                if len(result) >= limit or not restricted_works:
+                if len(best_by_passage) >= limit or not restricted_works:
                     break
                 if candidate_k >= total_windows:
                     if exact_fallback:
                         break
                     exact_fallback = True
-                    seen.clear()
+                    best_by_passage.clear()
                     seen_ordinals.clear()
-                    result.clear()
                     continue
                 candidate_k = min(total_windows, candidate_k * 2)
+        result = sorted(best_by_passage.values(), key=lambda item: item['distance'])[:limit]
     finally:
         index.reset()
     return result
