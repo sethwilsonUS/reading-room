@@ -4327,14 +4327,20 @@ def test_preview_messages_form_signatures_review_safety_jsonl_repair_and_recover
 
 def test_append_jsonl_syncs_parent_dir_for_zero_length_leftover_and_preview_verification_idempotency(tmp_path, monkeypatch):
     """Prove zero-length JSONL leftovers sync their parent directory and verified previews/verifications are idempotent by request_id."""
+    import errno
     from book_library import storage as storage_mod
 
-    # 1. append_jsonl and append_jsonl_batch sync path.parent when writing to a 0-byte leftover file.
+    # 1. append_jsonl and append_jsonl_batch sync path.parent BEFORE writing to a 0-byte leftover file.
     real_fsync_dir = storage_mod.fsync_dir
     synced_dirs: list[Path] = []
+    injected_zero_fault = {'fail_next': False, 'fired': False}
 
     def spy_fsync_dir(path):
         synced_dirs.append(Path(path))
+        if injected_zero_fault['fail_next']:
+            injected_zero_fault['fail_next'] = False
+            injected_zero_fault['fired'] = True
+            raise OSError(errno.EIO, 'Simulated empty-log directory sync failure')
         return real_fsync_dir(path)
 
     monkeypatch.setattr(storage_mod, 'fsync_dir', spy_fsync_dir)
@@ -4342,6 +4348,16 @@ def test_append_jsonl_syncs_parent_dir_for_zero_length_leftover_and_preview_veri
     zero_single = tmp_path / 'zero_leftover' / 'usage.jsonl'
     zero_single.parent.mkdir(parents=True, exist_ok=True)
     zero_single.write_bytes(b'')
+    synced_dirs.clear()
+    injected_zero_fault['fail_next'] = True
+    with pytest.raises(OSError, match='Simulated empty-log directory sync failure'):
+        storage_mod.append_jsonl(zero_single, {'id': 'first_after_zero'})
+    assert injected_zero_fault['fired'] is True
+    assert zero_single.parent in synced_dirs
+    assert zero_single.stat().st_size == 0
+    assert storage_mod.jsonl(zero_single) == []
+
+    # After directory sync heals, retrying appends exactly one row cleanly.
     synced_dirs.clear()
     storage_mod.append_jsonl(zero_single, {'id': 'first_after_zero'})
     assert zero_single.parent in synced_dirs
@@ -4588,5 +4604,174 @@ def test_append_jsonl_syncs_parent_dir_for_zero_length_leftover_and_preview_veri
         )
         assert r_api_conflict.status_code == 400
         assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_http + 5
+
+        # 3. Unclipped 500-char locator conflict detection & bibliography-change exact replay without override.
+        long_prefix = 'Section ' + ('A' * 491)
+        loc_500_a = {'type': 'section', 'value': long_prefix + '1', 'verified': True, 'evidence': 'Checked long section 1.'}
+        loc_500_b = {'type': 'section', 'value': long_prefix + '2', 'verified': True, 'evidence': 'Checked long section 1.'}
+        assert len(loc_500_a['value']) == 500 and len(loc_500_b['value']) == 500
+        long_first = lib.record_quotation_verification(
+            proj['id'],
+            passage_id=passage_a,
+            locator=loc_500_a,
+            evidence='Checked long section 1.',
+            request_id='req_long_loc_500',
+        )
+        assert long_first['recorded'] is True
+        long_replay = lib.record_quotation_verification(
+            proj['id'],
+            passage_id=passage_a,
+            locator=loc_500_a,
+            evidence='Checked long section 1.',
+            request_id='req_long_loc_500',
+        )
+        assert long_replay['entry']['entry_id'] == long_first['entry']['entry_id']
+        with pytest.raises(ValueError, match='different quotation verification'):
+            lib.record_quotation_verification(
+                proj['id'],
+                passage_id=passage_a,
+                locator=loc_500_b,
+                evidence='Checked long section 1.',
+                request_id='req_long_loc_500',
+            )
+
+        # Exports omit internal request_fingerprint metadata cleanly.
+        html_exp = lib.export_work_record(proj['id'], fmt='html')['content']
+        md_exp = lib.export_work_record(proj['id'], fmt='markdown')['content']
+        assert 'request_fingerprint' not in html_exp and 'qvfp_' not in html_exp
+        assert 'request_fingerprint' not in md_exp and 'qvfp_' not in md_exp
+
+        # Omitted locator override: bibliography edit changes derived citation/locator metadata,
+        # yet exact retry with no override still succeeds while supplying an override conflicts.
+        no_override_first = lib.record_quotation_verification(
+            proj['id'],
+            passage_id=passage_a,
+            note='Checked source page markers.',
+            request_id='req_no_override_1',
+        )
+        assert no_override_first['recorded'] is True
+        lib.annotate(
+            env['paged_work']['id'],
+            {
+                'field': 'bibliography',
+                'value': {'publisher': 'Post-Verification Press'},
+                'origin': 'user',
+                'status': 'confirmed',
+                'evidence': 'Imprint update.',
+            },
+        )
+        no_override_replay = lib.record_quotation_verification(
+            proj['id'],
+            passage_id=passage_a,
+            note='Checked source page markers.',
+            request_id='req_no_override_1',
+        )
+        assert no_override_replay['entry']['entry_id'] == no_override_first['entry']['entry_id']
+        with pytest.raises(ValueError, match='different quotation verification'):
+            lib.record_quotation_verification(
+                proj['id'],
+                passage_id=passage_a,
+                locator=loc_42,
+                note='Checked source page markers.',
+                request_id='req_no_override_1',
+            )
+
+        # 4. Paused-project retry returns the earlier saved verification separately from current paused state,
+        #    while conflicting retries reject (400) and unmatched requests remain blocked.
+        lib.set_project_work_record(proj['id'], enabled=False)
+        count_when_paused = lib.project_work_record(proj['id'])['verification']['entry_count']
+        paused_replay = lib.record_quotation_verification(
+            proj['id'],
+            passage_id=passage_a,
+            locator=loc_42,
+            evidence='Checked printed page 42.',
+            note='First check.',
+            request_id='req_qv_svc_1',
+        )
+        assert paused_replay['recorded'] is True
+        assert paused_replay['work_record_enabled'] is False
+        assert paused_replay['entry']['entry_id'] == first['entry']['entry_id']
+        assert 'currently off' in paused_replay['message'].lower()
+        assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_when_paused
+
+        with pytest.raises(ValueError, match='different quotation verification'):
+            lib.record_quotation_verification(
+                proj['id'],
+                passage_id=passage_a,
+                locator={'type': 'page', 'value': '99', 'verified': True, 'evidence': 'p. 99'},
+                evidence='p. 99',
+                request_id='req_qv_svc_1',
+            )
+        paused_unmatched = lib.record_quotation_verification(
+            proj['id'],
+            passage_id=passage_a,
+            locator=loc_42,
+            evidence='Checked printed page 42.',
+            request_id='req_qv_unmatched_while_paused',
+        )
+        assert paused_unmatched['recorded'] is False
+        assert paused_unmatched['work_record_enabled'] is False
+        assert paused_unmatched['entry'] is None
+        assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_when_paused
+
+        # Re-enable before testing removed-source recovery across service, /verify-quotation, and preview routes.
+        lib.set_project_work_record(proj['id'], enabled=True)
+        epub_path = env['root'] / 'Paged' / 'Treatise.epub'
+        epub_path.unlink()
+
+        # 5. Exact retry after source removal recovers saved entry BEFORE lib.read() on service, API, and preview routes.
+        gone_svc = lib.record_quotation_verification(
+            proj['id'],
+            passage_id=passage_a,
+            locator=loc_42,
+            evidence='Checked printed page 42.',
+            note='First check.',
+            request_id='req_qv_svc_1',
+        )
+        assert gone_svc['recorded'] is True
+        assert gone_svc['entry']['entry_id'] == first['entry']['entry_id']
+
+        gone_api = client.post(
+            f"/api/projects/{proj['id']}/work-record/verify-quotation",
+            headers=headers,
+            json={'fields': api_qv_fields},
+        )
+        assert gone_api.status_code == 200
+        assert gone_api.json()['recorded'] is True
+        assert gone_api.json()['entry']['entry_id'] == r_api_1.json()['entry']['entry_id']
+
+        gone_passage_preview = client.post(
+            f'/api/ui/cite/{passage_a}/preview',
+            headers=headers,
+            json={'fields': passage_preview_fields},
+        )
+        assert gone_passage_preview.status_code == 200
+        assert gone_passage_preview.json()['data']['message'] == msg_p1
+        assert gone_passage_preview.json()['data']['citation']['warnings']
+        assert str(tmp_path) not in json.dumps(gone_passage_preview.json())
+
+        gone_unit_preview = client.post(
+            f'/api/ui/cite/unit/{unit_a}/preview',
+            headers=headers,
+            json={'fields': unit_preview_fields},
+        )
+        assert gone_unit_preview.status_code == 200
+        assert gone_unit_preview.json()['data']['message'] == msg_u1
+        assert gone_unit_preview.json()['data']['citation']['warnings']
+        assert str(tmp_path) not in json.dumps(gone_unit_preview.json())
+
+        # Conflicting retry and brand-new request_id after source removal still reject cleanly (HTTP 400).
+        gone_conflict = client.post(
+            f'/api/ui/cite/{passage_a}/preview',
+            headers=headers,
+            json={'fields': {**passage_preview_fields, 'locator_value': '44'}},
+        )
+        assert gone_conflict.status_code == 400
+        gone_new = client.post(
+            f"/api/projects/{proj['id']}/work-record/verify-quotation",
+            headers=headers,
+            json={'fields': {**api_qv_fields, 'request_id': 'req_api_qv_after_delete'}},
+        )
+        assert gone_new.status_code == 400
 
     assert lib.verify_work_record(proj['id'])['valid'] is True

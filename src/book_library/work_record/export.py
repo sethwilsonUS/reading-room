@@ -118,6 +118,9 @@ def _detail_str(details: dict[str, Any], key: str, fallback: str = '') -> str:
     return fallback
 
 
+_INTERNAL_DETAIL_KEYS: frozenset[str] = frozenset({'request_fingerprint'})
+
+
 def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str, str]]:
     if not entry.details:
         return []
@@ -167,7 +170,11 @@ def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str, str]]:
         'reason': 'Reason',
         'retained': 'Existing entries retained',
     }
-    ordered_keys = [k for k in label_map if k in entry.details] + [k for k in sorted(entry.details) if k not in label_map]
+    ordered_keys = [
+        k for k in label_map if k in entry.details and k not in _INTERNAL_DETAIL_KEYS
+    ] + [
+        k for k in sorted(entry.details) if k not in label_map and k not in _INTERNAL_DETAIL_KEYS
+    ]
     pairs: list[tuple[str, str, str]] = []
     for key in ordered_keys:
         label = label_map.get(key, key.replace('_', ' ').capitalize())

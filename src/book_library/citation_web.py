@@ -49,6 +49,7 @@ def register_citation_routes(app, library, page, form, call, identifier):
                 raise HTTPException(400, 'That item identifier is not valid.')
             identifier(request_id)
         message=''
+        recorded=None
         if project_id and locator and locator.get('verified') is True and hasattr(library,'record_quotation_verification'):
             try:
                 verify_kwargs={'passage_id':identifier(passage_id),'segment_id':identifier(segment) if segment else None,'locator':locator,'evidence':locator.get('evidence',''),'producer':'reading_room_ui'}
@@ -62,7 +63,54 @@ def register_citation_routes(app, library, page, form, call, identifier):
             except ValueError as exc:
                 raise HTTPException(400,str(exc)) from None
             message=recorded.get('message') or ''
-        return await render_citation(request,passage_id,locator,segment=segment,message=message)
+        try:
+            return await render_citation(request,passage_id,locator,segment=segment,message=message)
+        except (ValueError,LookupError,OSError) as exc:
+            if isinstance(recorded,dict) and recorded.get('recorded'):
+                projects,projects_error=await optional_project_choices(library,call)
+                entry=recorded.get('entry')
+                details=entry.get('details') if isinstance(entry,dict) and isinstance(entry.get('details'),dict) else {}
+                warning_text=(
+                    'The source file is currently unavailable; your earlier verification remains saved.'
+                    if isinstance(exc,OSError)
+                    else str(exc)
+                )
+                fallback_citation={
+                    'full_note':details.get('full_note',''),
+                    'short_note':'',
+                    'bibliography':'',
+                    'needs_review':True,
+                    'missing_fields':[],
+                    'review_fields':[],
+                    'warnings':[warning_text],
+                    'locator':locator or {},
+                }
+                clean_passage_id=identifier(passage_id)
+                fallback_passage={
+                    'id':clean_passage_id,
+                    'work_id':details.get('work_id',''),
+                    'title':details.get('work_title') or details.get('section_title') or clean_passage_id,
+                    'location':details.get('locator',''),
+                }
+                fallback_section={'id':'','title':details.get('section_title','')}
+                return page(
+                    request,
+                    'citation.html',
+                    title='Cite this passage',
+                    nav='books',
+                    citation=fallback_citation,
+                    passage=fallback_passage,
+                    section=fallback_section,
+                    locator=locator or {},
+                    locator_type=(locator or {}).get('type',''),
+                    locator_value=(locator or {}).get('value',''),
+                    saved=False,
+                    segment_id=segment or '',
+                    projects=projects,
+                    projects_error=projects_error,
+                    message=message,
+                )
+            raise
 
     @app.get('/api/cite/{passage_id}')
     async def api_citation(passage_id:str,segment:str=Query('',max_length=160)):

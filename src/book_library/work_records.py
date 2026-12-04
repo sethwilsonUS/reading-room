@@ -1449,6 +1449,72 @@ def _resolve_validated_category(
     return resolved_category
 
 
+def _find_committed_entry_locked(
+    wr_store: WorkRecordStore,
+    project_id: str,
+    entry_id: str,
+) -> dict[str, Any] | None:
+    """Recover store state and return an existing verified entry by ID without creating directories."""
+    wr_store.recover(project_id)
+    existing = next(
+        (entry for entry in wr_store.entries(project_id) if entry.entry_id == entry_id),
+        None,
+    )
+    return existing.to_dict() if existing is not None else None
+
+
+def _quotation_verification_fingerprint(
+    *,
+    actor: Actor,
+    scope: str,
+    target_id: str,
+    segment_id: str | None,
+    locator: dict[str, Any] | None,
+    evidence: str,
+    note: str,
+) -> str:
+    """Hash normalized unclipped submitted fields for idempotent quotation verification checks."""
+    payload = {
+        'actor': actor.to_dict(),
+        'scope': scope,
+        'target_id': target_id,
+        'segment_id': segment_id,
+        'locator_supplied': locator is not None,
+        'locator': (
+            {
+                'type': locator['type'],
+                'value': validate_line(locator['value'], 'Locator value', maximum=500, required=True),
+                'evidence': validate_multiline(
+                    locator.get('evidence', ''), 'Locator evidence', maximum=MAX_NOTE, required=True
+                ),
+            }
+            if locator is not None
+            else None
+        ),
+        'evidence': evidence,
+        'note': note,
+    }
+    return stable(
+        'qvfp',
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':')),
+    )
+
+
+def _saved_quotation_scope_phrase(existing_entry: dict[str, Any], scope: str, target_id: str) -> str:
+    details = existing_entry.get('details')
+    info = details if isinstance(details, dict) else {}
+    if scope == 'selection':
+        label = str(info.get('unit_title') or info.get('work_title') or target_id)
+        return f'selection from “{label}”'
+    if scope == 'unit':
+        label = str(info.get('unit_title') or target_id)
+        return f'citation for reading unit “{label}”'
+    work_title = str(info.get('work_title') or target_id)
+    section_title = str(info.get('section_title') or '')
+    section_part = f' — {section_title}' if section_title else ''
+    return f'citation for passage in “{work_title}”{section_part}'
+
+
 def record_project_activity(
     lib,
     project_id: str | None,
@@ -1503,6 +1569,19 @@ def record_project_activity(
     wr_store = work_record_store(lib)
 
     def _execute_locked() -> dict[str, Any] | None:
+        if _idempotent and cleaned_entry_id is not None:
+            cleaned_pid = _clean_id(project_id, 'project')
+            store = load_store(lib)
+            raw_project = _require_project(store, cleaned_pid)
+            if not raw_project.get('archived') and raw_project.get('work_record_pending_event'):
+                _flush_pending_governance_locked(lib, store, raw_project, wr_store)
+            if not raw_project.get('archived') and _flush_pending:
+                _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_pid)
+            existing_dict = _find_committed_entry_locked(wr_store, cleaned_pid, cleaned_entry_id)
+            if existing_dict is not None:
+                if _idempotent_conflict_check is not None:
+                    _idempotent_conflict_check(existing_dict)
+                return existing_dict
         project = _preflight_project_activity_locked(
             lib,
             project_id,
@@ -1512,17 +1591,6 @@ def record_project_activity(
         )
         if project is None:
             return None
-        if _idempotent and cleaned_entry_id is not None:
-            wr_store.recover(project['id'])
-            existing = next(
-                (entry for entry in wr_store.entries(project['id']) if entry.entry_id == cleaned_entry_id),
-                None,
-            )
-            if existing is not None:
-                existing_dict = existing.to_dict()
-                if _idempotent_conflict_check is not None:
-                    _idempotent_conflict_check(existing_dict)
-                return existing_dict
         entry = wr_store.append(
             project['id'],
             actor=resolved_actor,
@@ -1809,14 +1877,97 @@ def record_quotation_verification(
         validate_line(locator['value'], 'Locator value', maximum=500, required=True)
         validate_multiline(locator.get('evidence', ''), 'Locator evidence', maximum=MAX_NOTE, required=True)
 
-    project = get_project(lib, project_id)
-    if project.get('archived'):
-        raise ValueError('Cannot add work-record entries to an archived project. Restore the project first.')
-
+    cleaned_project_id = _clean_id(project_id, 'project')
     scope = provided[0]
+    raw_target = {'selection': selection_id, 'unit': unit_id, 'passage': passage_id}[scope]
+    target_label = {'selection': 'selection', 'unit': 'reading unit', 'passage': 'passage'}[scope]
+    assert raw_target is not None
+    target_id = validate_identifier(raw_target, target_label)
+
+    entry_type = 'quotation_verified'
+    entry_id = (
+        stable('wre_qv', cleaned_project_id, cleaned_request_id)
+        if cleaned_request_id is not None
+        else None
+    )
+    request_fingerprint = (
+        _quotation_verification_fingerprint(
+            actor=resolved_actor,
+            scope=scope,
+            target_id=target_id,
+            segment_id=cleaned_segment_id,
+            locator=locator,
+            evidence=cleaned_evidence,
+            note=cleaned_note,
+        )
+        if cleaned_request_id is not None
+        else None
+    )
+
+    def _check_quotation_conflict(existing_entry: dict[str, Any]) -> None:
+        existing_details = existing_entry.get('details')
+        if (
+            existing_entry.get('entry_type') != entry_type
+            or existing_entry.get('actor') != resolved_actor.to_dict()
+            or not isinstance(existing_details, dict)
+        ):
+            raise ValueError('That request_id was already used for a different quotation verification.')
+        saved_fp = existing_details.get('request_fingerprint')
+        if isinstance(saved_fp, str) and saved_fp:
+            if saved_fp != request_fingerprint:
+                raise ValueError('That request_id was already used for a different quotation verification.')
+            return
+        expected_target_key = {'selection': 'selection_id', 'unit': 'unit_id', 'passage': 'passage_id'}[scope]
+        expected_evidence = cleaned_evidence or (
+            validate_multiline(locator.get('evidence', ''), 'Locator evidence', maximum=MAX_NOTE, required=True)
+            if locator is not None
+            else ''
+        )
+        if (
+            existing_details.get('scope') != scope
+            or existing_details.get(expected_target_key) != target_id
+            or existing_details.get('segment_id') != cleaned_segment_id
+            or existing_details.get('note', '') != cleaned_note
+            or existing_details.get('evidence', '') != expected_evidence
+        ):
+            raise ValueError('That request_id was already used for a different quotation verification.')
+
+    if entry_id is not None:
+        wr_store = work_record_store(lib)
+        with writer(lib.state):
+            store = load_store(lib)
+            raw_project = _require_project(store, cleaned_project_id)
+            if not raw_project.get('archived') and raw_project.get('work_record_pending_event'):
+                _flush_pending_governance_locked(lib, store, raw_project, wr_store)
+            decorated = _decorate_project(store, raw_project)
+            existing_entry = _find_committed_entry_locked(wr_store, decorated['id'], entry_id)
+            if existing_entry is not None:
+                _check_quotation_conflict(existing_entry)
+                current_enabled = bool(decorated.get('work_record_enabled', False))
+                project_title = str(decorated.get('title') or decorated['id'])
+                saved_phrase = _saved_quotation_scope_phrase(existing_entry, scope, target_id)
+                msg = f"Recorded verification of {saved_phrase} in “{project_title}” (entry #{existing_entry['seq']})."
+                if not current_enabled:
+                    msg += ' (Project work record is currently off; this earlier verification remains saved.)'
+                return {
+                    'recorded': True,
+                    'project_id': decorated['id'],
+                    'project_title': project_title,
+                    'work_record_enabled': current_enabled,
+                    'scope': scope,
+                    'target_id': target_id,
+                    'message': msg,
+                    'entry': existing_entry,
+                }
+            if raw_project.get('archived'):
+                raise ValueError('Cannot add work-record entries to an archived project. Restore the project first.')
+            project = decorated
+    else:
+        project = get_project(lib, cleaned_project_id)
+        if project.get('archived'):
+            raise ValueError('Cannot add work-record entries to an archived project. Restore the project first.')
+
     if scope == 'selection':
-        assert selection_id is not None
-        target_id = validate_identifier(selection_id, 'selection')
         saved = lib.selection(target_id)
         if not saved.get('available'):
             raise ValueError(saved.get('error') or 'Saved selection is unavailable.')
@@ -1846,8 +1997,6 @@ def record_quotation_verification(
             f'{_locator_suffix(locator_display, printed_page)}.'
         )
     elif scope == 'unit':
-        assert unit_id is not None
-        target_id = validate_identifier(unit_id, 'reading unit')
         reading = lib.read_unit(target_id, max_chars=500)
         citation = lib.cite_unit(target_id, locator=locator)
         from .unit_citations import unit_has_multiple_components
@@ -1878,8 +2027,6 @@ def record_quotation_verification(
             f'{_locator_suffix(locator_display, printed_page)}.'
         )
     else:
-        assert passage_id is not None
-        target_id = validate_identifier(passage_id, 'passage')
         reading = lib.read(target_id, context=0)
         citation = lib.cite(target_id, locator=locator, segment_id=cleaned_segment_id)
         if citation.get('component_citations') and not cleaned_segment_id:
@@ -1929,37 +2076,8 @@ def record_quotation_verification(
         details['evidence'] = resolved_evidence
     if cleaned_note:
         details['note'] = cleaned_note
-
-    entry_type = 'quotation_verified'
-    entry_id = (
-        stable('wre_qv', project['id'], cleaned_request_id)
-        if cleaned_request_id is not None
-        else None
-    )
-
-    def _check_quotation_conflict(existing_entry: dict[str, Any]) -> None:
-        existing_details = existing_entry.get('details')
-        if (
-            existing_entry.get('entry_type') != entry_type
-            or existing_entry.get('actor') != resolved_actor.to_dict()
-            or not isinstance(existing_details, dict)
-        ):
-            raise ValueError('That request_id was already used for a different quotation verification.')
-        identity_keys = (
-            'scope',
-            'selection_id',
-            'unit_id',
-            'passage_id',
-            'segment_id',
-            'locator',
-            'locator_type',
-            'locator_origin',
-            'printed_page',
-            'evidence',
-            'note',
-        )
-        if any(existing_details.get(k) != details.get(k) for k in identity_keys):
-            raise ValueError('That request_id was already used for a different quotation verification.')
+    if request_fingerprint is not None:
+        details['request_fingerprint'] = request_fingerprint
 
     entry = record_project_activity(
         lib,
@@ -1981,6 +2099,7 @@ def record_quotation_verification(
     except (OSError, ValueError, LookupError):
         current_project = project
     project_title = str(current_project.get('title') or project['title'])
+    current_enabled = bool(current_project.get('work_record_enabled', False))
     if entry is None:
         return {
             'recorded': False,
@@ -1992,14 +2111,17 @@ def record_quotation_verification(
             'message': f'Project work record is off for “{project_title}”; nothing was recorded.',
             'entry': None,
         }
+    msg = f"Recorded verification of {scope_phrase} in “{project_title}” (entry #{entry['seq']})."
+    if not current_enabled:
+        msg += ' (Project work record is currently off; this earlier verification remains saved.)'
     return {
         'recorded': True,
         'project_id': project['id'],
         'project_title': project_title,
-        'work_record_enabled': True,
+        'work_record_enabled': current_enabled,
         'scope': scope,
         'target_id': target_id,
-        'message': f"Recorded verification of {scope_phrase} in “{project_title}” (entry #{entry['seq']}).",
+        'message': msg,
         'entry': entry,
     }
 
