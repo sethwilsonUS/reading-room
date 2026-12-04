@@ -3445,6 +3445,7 @@ def _query_vector(
                 'cached-only mode makes no provider requests.'
             )
     else:
+        _assert_ordinary_cache_dir(root, 'Semantic cache directory')
         _assert_ordinary_cache_dir(queries_root, 'Semantic query cache directory')
         _assert_ordinary_cache_dir(cache, 'Semantic query cache directory')
         _assert_ordinary_cache_file(cache / 'writer.lock', 'Semantic query cache lock file')

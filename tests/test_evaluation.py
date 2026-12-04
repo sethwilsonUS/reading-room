@@ -608,7 +608,9 @@ def test_combined_fallback_engine_switch_concurrent_budget_and_generation_change
     fake_openai(monkeypatch, lib.state)
     approve(lib, 'openai')
     info = sem.build_index(lib)
-    (lib.state / 'semantic' / info['index_file']).unlink()
+    assert sem.is_sharded_generation(info)
+    first_index = next(iter(info['works'].values()))['index_file']
+    (lib.state / 'semantic' / first_index).unlink()
     monkeypatch.setattr(provider, 'embed_openai', lambda *a, **kw: pytest.fail('Paid OpenAI called'))
     rep_broken = ev.evaluate_golden_set(lib, engines=['combined'], resamples=50, save=False)
     assert rep_broken['engines']['combined']['overall']['evaluated_queries'] == 0
@@ -1400,3 +1402,76 @@ def test_ancestor_symlink_walk_unreadable_dirs_fifo_locks_and_strict_passage_jso
     monkeypatch.setattr(lib, '_db', lambda: _NanDb())
     with pytest.raises(ValueError, match='Non-finite JSON constant'):
         ev._passage_metadata(lib, [p_water])
+
+
+def test_cached_only_evaluation_works_on_sharded_and_legacy_monolithic_generations(synthetic_library, monkeypatch):
+    import shutil
+
+    lib, passages = synthetic_library
+    p_water = passages['Water and memory']['id']
+    w_water = passages['Water and memory']['work_id']
+
+    fake_openai(monkeypatch, lib.state)
+    approve(lib, 'openai')
+    sharded_info = sem.build_index(lib)
+    assert sem.is_sharded_generation(sharded_info)
+
+    # Cache exactly ONE query vector while leaving the second uncached.
+    cached_hits_sharded = sem.search(lib, 'copper birds beside the river')
+    assert cached_hits_sharded
+    ev.add_query(lib, 'copper birds beside the river', query_type='direct', relevant_passage_ids=[p_water], status='approved', populate_candidates=False)
+    ev.add_query(lib, 'uncached sharded and legacy question', query_type='direct', relevant_passage_ids=[p_water], status='approved', populate_candidates=False)
+
+    monkeypatch.setattr(provider, 'embed_openai', lambda *a, **kw: pytest.fail('Unexpected paid OpenAI call in cached-only mode'))
+
+    # 1. Sharded sharded_v1 generation: cached query succeeds with 0 spend; uncached fails closed with CachedQueryMissing.
+    assert sem.search(lib, 'copper birds beside the river', cached_only=True) == cached_hits_sharded
+    with pytest.raises(sem.CachedQueryMissing):
+        sem.search(lib, 'uncached sharded and legacy question', cached_only=True)
+    rep_sharded = ev.evaluate_golden_set(lib, engines=['semantic', 'combined'], resamples=0, save=False)
+    assert rep_sharded['paid_requests_made'] == 0
+    assert rep_sharded['engines']['semantic']['overall']['evaluated_queries'] == 1
+    assert rep_sharded['engines']['semantic']['overall']['uncached_queries'] == 1
+    assert rep_sharded['engines']['combined']['overall']['evaluated_queries'] == 1
+    assert rep_sharded['engines']['combined']['overall']['uncached_queries'] == 1
+
+    # 2. Convert to a valid legacy monolithic generation (schema_version=1, is_sharded_generation=False)
+    #    and verify identical cached-only retrieval and fail-closed CachedQueryMissing behavior.
+    sem_root = lib.state / 'semantic'
+    entry_w = sharded_info['works'][w_water]
+    legacy_id = 'sem_' + '7' * 20
+    legacy_dir = sem_root / 'generations' / legacy_id
+    legacy_dir.mkdir(parents=True)
+    shutil.copyfile(sem_root / entry_w['index_file'], legacy_dir / 'index.usearch')
+    snap_dir = sem_root / 'snapshots'
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    snap_id = '7' * 64
+    shutil.copyfile(sem_root / entry_w['windows_file'], snap_dir / f'{snap_id}.sqlite3')
+    legacy_meta = {
+        'schema_version': 1,
+        'generation': legacy_id,
+        'snapshot_id': snap_id,
+        'exact_generation': sharded_info['exact_generation'],
+        'engine': 'openai',
+        'config': sharded_info['config'],
+        'index_file': f'generations/{legacy_id}/index.usearch',
+        'windows_file': f'snapshots/{snap_id}.sqlite3',
+        'windows': entry_w['windows'],
+        'work_ids': [w_water],
+        'coverage_books': 1,
+        'built_at': sharded_info['built_at'],
+    }
+    assert not sem.is_sharded_generation(legacy_meta)
+    atomic_json(legacy_dir / 'generation.json', legacy_meta)
+    atomic_json(sem_root / 'current.json', legacy_meta)
+
+    legacy_hits = sem.search(lib, 'copper birds beside the river', cached_only=True)
+    assert any(h['passage_id'] == p_water for h in legacy_hits)
+    with pytest.raises(sem.CachedQueryMissing):
+        sem.search(lib, 'uncached sharded and legacy question', cached_only=True)
+    rep_legacy = ev.evaluate_golden_set(lib, engines=['semantic', 'combined'], resamples=0, save=False)
+    assert rep_legacy['paid_requests_made'] == 0
+    assert rep_legacy['engines']['semantic']['overall']['evaluated_queries'] == 1
+    assert rep_legacy['engines']['semantic']['overall']['uncached_queries'] == 1
+    assert rep_legacy['engines']['combined']['overall']['evaluated_queries'] == 1
+    assert rep_legacy['engines']['combined']['overall']['uncached_queries'] == 1
