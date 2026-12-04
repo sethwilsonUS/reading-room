@@ -581,12 +581,20 @@ def test_reading_endpoints_forward_source_ai_processing_permission(tmp_path, mon
                     assert bad_perm['is_local_only'] is True, payload
 
             # Unreadable permission store (OSError / PermissionError) fails closed.
+            store_path.write_text(saved_store)
+            for path in (f'/api/units/{open_unit_id}', f'/api/read/{open_hit_id}'):
+                restored_perm = client.get(path).json()['work']['ai_processing_permission']
+                assert restored_perm['permission'] == 'external_allowed'
+                assert restored_perm['is_local_only'] is False
+
             import book_library.ai_permissions as ai_perm_module
 
             real_open = ai_perm_module.os.open
+            intercepted_store_reads: list[str] = []
 
             def unreadable_open(path, *args, **kwargs):
                 if str(path) == str(store_path):
+                    intercepted_store_reads.append(str(path))
                     raise PermissionError('synthetic unreadable permission store')
                 return real_open(path, *args, **kwargs)
 
@@ -598,6 +606,7 @@ def test_reading_endpoints_forward_source_ai_processing_permission(tmp_path, mon
                     assert denied_perm['is_local_only'] is True
             finally:
                 monkeypatch.setattr(ai_perm_module.os, 'open', real_open)
+            assert len(intercepted_store_reads) >= 2
 
             # A directory or symlink at ai-permissions.json fails closed; only a missing store uses default.
             store_path.unlink()

@@ -8,17 +8,22 @@ requires explicit confirmation and never automatically starts paid work.
 """
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import copy
 import errno
+import fcntl
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import stat
+import threading
 from urllib.parse import urlsplit
 
-from .storage import append_jsonl, atomic_json, now, writer
+from .storage import append_jsonl, atomic_json, now, uid, writer
+
+LOG = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
 LOCAL_ONLY = 'local_only'
@@ -62,8 +67,8 @@ DEFAULT_UNRESTRICTED_REASON = (
     'separate feature authorization and accepted spending limits.'
 )
 LICENSED_LIBRARY_DEFAULT_REASON = (
-    'Licensed library e-resource; institutional license terms restrict '
-    'external AI processing.'
+    'Precautionary local-only default triggered by licensed-library acquisition '
+    'metadata; license terms have not been verified for external AI processing.'
 )
 DEFAULT_LOCAL_ONLY_REASON = 'Marked local-only to keep extracted text off external AI providers.'
 DEFAULT_EXTERNAL_ALLOWED_REASON = 'Confirmed eligible for separately authorized external AI processing.'
@@ -160,6 +165,7 @@ class PermissionConflictError(ValueError):
 _MISSING = object()
 _NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
 _NONBLOCK = getattr(os, 'O_NONBLOCK', 0)
+_ACTIVE_DISPATCH_LOCKS = threading.local()
 
 
 def _store_path(state):
@@ -168,6 +174,35 @@ def _store_path(state):
 
 def _history_path(state):
     return Path(state) / 'ai-permissions-history.jsonl'
+
+
+def _dispatch_locks_dir(state):
+    return Path(state) / 'permission-locks'
+
+
+def unavailable_permission(
+    reason: str = (
+        'AI processing permission state could not be read or verified. '
+        'External AI processing is blocked until the permission store is repaired.'
+    ),
+) -> dict:
+    """Explicit fail-closed permission state when durable permission data is unreadable."""
+    return {
+        'permission': LOCAL_ONLY,
+        'permission_label': 'Local only (unavailable)',
+        'is_local_only': True,
+        'allows_external_ai': False,
+        'unavailable': True,
+        'reason': reason,
+        'origin': 'unavailable',
+        'origin_label': 'Unavailable permission state',
+        'recorded': False,
+        'inferred_licensed_default': False,
+        'version': 0,
+        'confirmed_less_restrictive': False,
+        'created_at': None,
+        'updated_at': None,
+    }
 
 
 def _empty_store():
@@ -198,6 +233,13 @@ _UNSUPPORTED_FSYNC_ERRNOS = frozenset({
 })
 
 
+def _safe_error_detail(exc: BaseException) -> str:
+    """Format an error detail without leaking host filesystem paths from OSError."""
+    if isinstance(exc, OSError):
+        return exc.strerror or type(exc).__name__
+    return str(exc) or type(exc).__name__
+
+
 def _str_list(value) -> list[str]:
     if not isinstance(value, list):
         return []
@@ -226,7 +268,7 @@ def _assert_not_symlink(
                     cur = parent
                     continue
                 except OSError as exc:
-                    raise ValueError(f'{label} parent could not be inspected: {exc}') from None
+                    raise ValueError(f'{label} parent could not be inspected: {_safe_error_detail(exc)}') from None
                 if stat.S_ISLNK(pst.st_mode):
                     raise ValueError(f'{label} cannot be created inside a symbolic link.')
                 if not stat.S_ISDIR(pst.st_mode):
@@ -234,7 +276,7 @@ def _assert_not_symlink(
                 return
         return
     except OSError as exc:
-        raise ValueError(f'{label} could not be inspected: {exc}') from None
+        raise ValueError(f'{label} could not be inspected: {_safe_error_detail(exc)}') from None
     if stat.S_ISLNK(st.st_mode):
         raise ValueError(f'{label} cannot be a symbolic link.')
     if require_dir and not stat.S_ISDIR(st.st_mode):
@@ -247,8 +289,178 @@ def _assert_ordinary_state(state) -> None:
     state_path = Path(state)
     _assert_not_symlink(state_path, 'Library state directory', require_dir=True)
     _assert_not_symlink(state_path / 'writer.lock', 'Library writer lock', require_regular=True)
+    _assert_not_symlink(_dispatch_locks_dir(state_path), 'AI permission dispatch lock directory', require_dir=True)
     _assert_not_symlink(_store_path(state_path), 'AI processing permission store', require_regular=True)
     _assert_not_symlink(_history_path(state_path), 'AI processing permission history log', require_regular=True)
+
+
+def _active_dispatch_held() -> dict[tuple[str, str], int]:
+    held = getattr(_ACTIVE_DISPATCH_LOCKS, 'held', None)
+    if held is None:
+        held = {}
+        _ACTIVE_DISPATCH_LOCKS.held = held
+    return held
+
+
+def _open_work_dispatch_lock(state_path: Path, work_id: str) -> int:
+    _require_safe_id(work_id, 'book identifier')
+    _assert_not_symlink(state_path, 'Library state directory', require_dir=True)
+    locks_dir = _dispatch_locks_dir(state_path)
+    _assert_not_symlink(locks_dir, 'AI permission dispatch lock directory', require_dir=True)
+    state_path.mkdir(parents=True, exist_ok=True)
+    locks_dir.mkdir(mode=0o700, exist_ok=True)
+    _assert_not_symlink(locks_dir, 'AI permission dispatch lock directory', require_dir=True)
+    lock_path = locks_dir / f'{work_id}.lock'
+    _assert_not_symlink(lock_path, 'AI permission dispatch lock', require_regular=True)
+    flags = os.O_CREAT | os.O_RDWR | os.O_APPEND | _NOFOLLOW
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, getattr(errno, 'EMLINK', errno.ELOOP)):
+            raise ValueError('AI permission dispatch lock cannot be a symbolic link.') from None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('AI permission dispatch lock must be a regular file.')
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _resolve_dispatch_work_ids(
+    state,
+    *,
+    work_ids=None,
+    file_ids=None,
+    operation: str = 'external AI processing',
+) -> list[str]:
+    if not work_ids and not file_ids:
+        return []
+    targets: set[str] = set()
+    if work_ids:
+        for wid in work_ids:
+            if not _is_safe_id(wid):
+                raise ExternalAIProhibitedError(
+                    f'Cannot verify AI processing permission for {operation} with an invalid work identifier.'
+                )
+            targets.add(wid)
+    if file_ids:
+        try:
+            raw_catalog = _read_json_nofollow(Path(state) / 'catalog.json', _MISSING, label='Library catalog')
+        except (OSError, ValueError) as exc:
+            raise ExternalAIProhibitedError(
+                f'Cannot verify AI processing permission for {operation} because catalog state could not be read: {_safe_error_detail(exc)}'
+            ) from None
+        if raw_catalog is _MISSING:
+            raise ExternalAIProhibitedError(
+                f'Cannot verify AI processing permission for {operation} because catalog state is unavailable.'
+            )
+        if not isinstance(raw_catalog, dict) or not isinstance(raw_catalog.get('files'), dict):
+            raise ExternalAIProhibitedError(
+                f'Cannot verify AI processing permission for {operation} because catalog file records are unavailable.'
+            )
+        files_map = raw_catalog['files']
+        for fid in file_ids:
+            if not isinstance(fid, str) or not fid.strip():
+                raise ExternalAIProhibitedError(
+                    f'Cannot verify AI processing permission for {operation} with an invalid source file identifier.'
+                )
+            record = files_map.get(fid)
+            work_id = record.get('work_id') if isinstance(record, dict) else None
+            if not _is_safe_id(work_id):
+                raise ExternalAIProhibitedError(
+                    f'Cannot verify AI processing permission for unknown source file {fid!r}; refusing {operation}.'
+                )
+            targets.add(work_id)
+    return sorted(targets)
+
+
+@contextmanager
+def external_ai_dispatch_guard(
+    state,
+    *,
+    work_ids=None,
+    file_ids=None,
+    operation: str = 'external AI processing',
+):
+    """Hold per-work shared dispatch locks across final permission verification and provider call.
+
+    Lock hierarchy: permission-locks/<work_id>.lock (sorted order) ALWAYS before writer(state).
+    Provider dispatch holds only LOCK_SH on the targeted work(s), never writer(state), across
+    network I/O so unrelated library writes proceed unblocked while restricting permission writes
+    for these works cannot commit between the final permission check and request start.
+    """
+    target_wids = _resolve_dispatch_work_ids(state, work_ids=work_ids, file_ids=file_ids, operation=operation)
+    if not target_wids:
+        yield []
+        return
+    state_path = Path(state)
+    resolved_state = str(state_path.resolve())
+    held = _active_dispatch_held()
+    acquired: list[tuple[str, int]] = []
+    try:
+        for wid in target_wids:
+            try:
+                fd = _open_work_dispatch_lock(state_path, wid)
+            except (OSError, ValueError) as exc:
+                raise ExternalAIProhibitedError(
+                    f'Cannot coordinate AI processing permission for {operation}: {_safe_error_detail(exc)}'
+                ) from None
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH)
+            except BaseException:
+                os.close(fd)
+                raise
+            acquired.append((wid, fd))
+            key = (resolved_state, wid)
+            held[key] = held.get(key, 0) + 1
+        yield target_wids
+    finally:
+        for wid, fd in reversed(acquired):
+            key = (resolved_state, wid)
+            remaining = held.get(key, 1) - 1
+            if remaining <= 0:
+                held.pop(key, None)
+            else:
+                held[key] = remaining
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+@contextmanager
+def permission_write_guard(state, work_ids):
+    """Acquire exclusive per-work dispatch locks BEFORE writer(state) on restricting writes."""
+    target_wids = sorted({wid for wid in (work_ids or []) if _is_safe_id(wid)})
+    if not target_wids:
+        yield
+        return
+    state_path = Path(state)
+    resolved_state = str(state_path.resolve())
+    held = _active_dispatch_held()
+    acquired: list[int] = []
+    try:
+        for wid in target_wids:
+            # Avoid self-deadlock only when the exact same thread is already inside an active
+            # provider call callback (e.g. a single-threaded mock simulating an in-flight flip).
+            if held.get((resolved_state, wid), 0) > 0:
+                continue
+            fd = _open_work_dispatch_lock(state_path, wid)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except BaseException:
+                os.close(fd)
+                raise
+            acquired.append(fd)
+        yield
+    finally:
+        for fd in reversed(acquired):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -310,7 +522,7 @@ def _iter_json_dir(directory: Path, *, label: str = 'Library state directory') -
     except FileNotFoundError:
         return []
     except OSError as exc:
-        raise ValueError(f'{label} could not be inspected: {exc}') from None
+        raise ValueError(f'{label} could not be inspected: {_safe_error_detail(exc)}') from None
     if stat.S_ISLNK(st.st_mode):
         raise ValueError(f'{label} cannot be a symbolic link.')
     if not stat.S_ISDIR(st.st_mode):
@@ -325,7 +537,7 @@ def _iter_json_dir(directory: Path, *, label: str = 'Library state directory') -
     except FileNotFoundError:
         return []
     except OSError as exc:
-        raise ValueError(f'{label} could not be read: {exc}') from None
+        raise ValueError(f'{label} could not be read: {_safe_error_detail(exc)}') from None
     return [directory / name for name in names]
 
 
@@ -336,7 +548,7 @@ def _validate_stored_record(entry, *, section: str, key: str) -> dict:
         raise ValueError(f'AI processing permission store {section}[{key!r}] must be a JSON object.')
     if 'permission' not in entry:
         raise ValueError(f'AI processing permission store {section}[{key!r}] is missing a permission value.')
-    normalize_permission(entry['permission'])
+    normalized_permission = normalize_permission(entry['permission'])
     if 'origin' in entry and entry['origin'] is not None and not isinstance(entry['origin'], str):
         raise ValueError(f'AI processing permission store {section}[{key!r}] has an invalid origin.')
     if 'reason' in entry and entry['reason'] is not None and not isinstance(entry['reason'], str):
@@ -344,6 +556,8 @@ def _validate_stored_record(entry, *, section: str, key: str) -> dict:
     for ts_key in ('created_at', 'updated_at', 'confirmed_at'):
         if ts_key in entry and entry[ts_key] is not None and not isinstance(entry[ts_key], str):
             raise ValueError(f'AI processing permission store {section}[{key!r}] has an invalid {ts_key}.')
+    if 'inferred_licensed_default' in entry and type(entry['inferred_licensed_default']) is not bool:
+        raise ValueError(f'AI processing permission store {section}[{key!r}] has an invalid inferred_licensed_default.')
     if 'version' in entry:
         ver = entry['version']
         if type(ver) is not int or ver < 0:
@@ -352,7 +566,9 @@ def _validate_stored_record(entry, *, section: str, key: str) -> dict:
         covered = entry['covered_acquisition_ids']
         if not isinstance(covered, list) or any(not isinstance(item, str) or not item.strip() for item in covered):
             raise ValueError(f'AI processing permission store {section}[{key!r}] has invalid covered_acquisition_ids.')
-    return dict(entry)
+    validated = dict(entry)
+    validated['permission'] = normalized_permission
+    return validated
 
 
 def _read_store(state):
@@ -369,6 +585,15 @@ def _read_store(state):
         raise ValueError('AI processing permission store works must be a JSON object.')
     if 'acquisitions' not in raw or not isinstance(raw['acquisitions'], dict):
         raise ValueError('AI processing permission store acquisitions must be a JSON object.')
+    pending_history: list[dict] = []
+    if 'pending_history' in raw:
+        raw_pending = raw['pending_history']
+        if not isinstance(raw_pending, list):
+            raise ValueError('AI processing permission store pending_history must be a JSON array.')
+        for item in raw_pending:
+            if not isinstance(item, dict) or not isinstance(item.get('event_id'), str) or not item['event_id'].strip():
+                raise ValueError('AI processing permission store pending_history contains an invalid event.')
+            pending_history.append(copy.deepcopy(item))
     works = {
         key: _validate_stored_record(val, section='works', key=key)
         for key, val in raw['works'].items()
@@ -377,11 +602,14 @@ def _read_store(state):
         key: _validate_stored_record(val, section='acquisitions', key=key)
         for key, val in raw['acquisitions'].items()
     }
-    return {
+    result = {
         'schema_version': SCHEMA_VERSION,
         'works': works,
         'acquisitions': acquisitions,
     }
+    if pending_history:
+        result['pending_history'] = pending_history
+    return result
 
 
 def _write_store(state, store):
@@ -610,7 +838,7 @@ def _decorate(record: dict | None, *, inferred_licensed: bool = False) -> dict:
         'origin': origin,
         'origin_label': ORIGIN_LABELS[origin],
         'recorded': True,
-        'inferred_licensed_default': False,
+        'inferred_licensed_default': bool(record.get('inferred_licensed_default', False)),
         'version': raw_version,
         'confirmed_less_restrictive': bool(record.get('confirmed_less_restrictive', False)),
         'created_at': record.get('created_at'),
@@ -630,6 +858,17 @@ def _catalog_mapping(catalog: dict, key: str) -> dict:
     return mapping
 
 
+def _acquisitions_by_work(catalog: dict) -> dict[str, list[dict]]:
+    by_work: dict[str, list[dict]] = {}
+    for acq in _catalog_mapping(catalog, 'acquisitions').values():
+        if not isinstance(acq, dict):
+            continue
+        wid = acq.get('work_id')
+        if isinstance(wid, str) and wid:
+            by_work.setdefault(wid, []).append(acq)
+    return by_work
+
+
 def _catalog_acquisitions_for_work(catalog: dict, work_id: str) -> list[dict]:
     return [
         acq for acq in _catalog_mapping(catalog, 'acquisitions').values()
@@ -637,9 +876,19 @@ def _catalog_acquisitions_for_work(catalog: dict, work_id: str) -> list[dict]:
     ]
 
 
-def _work_permission_from_store(store: dict, catalog: dict, work_id: str) -> dict:
+def _work_permission_from_store(
+    store: dict,
+    catalog: dict,
+    work_id: str,
+    *,
+    acquisitions_by_work: dict[str, list[dict]] | None = None,
+) -> dict:
     explicit = store['works'].get(work_id)
-    acquisitions = _catalog_acquisitions_for_work(catalog, work_id)
+    acquisitions = (
+        acquisitions_by_work.get(work_id, [])
+        if acquisitions_by_work is not None
+        else _catalog_acquisitions_for_work(catalog, work_id)
+    )
     if isinstance(explicit, dict):
         decorated_explicit = _decorate(explicit)
         if decorated_explicit['is_local_only']:
@@ -699,20 +948,17 @@ def work_permission(lib, work_id: str, *, catalog: dict | None = None) -> dict:
     return _work_permission_from_store(store, cat, work_id)
 
 
-def acquisition_permission(
+def _acquisition_permission_from_store(
     lib,
+    store: dict,
+    cat: dict,
     acquisition_id: str | None,
     *,
     work_ids: list[str] | None = None,
-    catalog: dict | None = None,
     acquisition: dict | None = None,
+    acquisitions_by_work: dict[str, list[dict]] | None = None,
 ) -> dict:
-    """Resolve the current effective AI processing permission for an acquisition/intake."""
-    if acquisition_id is not None and acquisition_id != '':
-        _require_safe_id(acquisition_id, 'acquisition identifier')
-    cat = _catalog_for(lib, catalog)
     cat_acquisitions = _catalog_mapping(cat, 'acquisitions')
-    store = _read_store(lib.state)
     linked_works = [wid for wid in (work_ids or []) if isinstance(wid, str) and wid]
     if not linked_works and acquisition_id:
         cat_acq = cat_acquisitions.get(acquisition_id)
@@ -720,7 +966,10 @@ def acquisition_permission(
             linked_works = [cat_acq['work_id']]
     stored_acq = store['acquisitions'].get(acquisition_id) if acquisition_id else None
     if linked_works:
-        resolved = [_work_permission_from_store(store, cat, wid) for wid in linked_works]
+        resolved = [
+            _work_permission_from_store(store, cat, wid, acquisitions_by_work=acquisitions_by_work)
+            for wid in linked_works
+        ]
         restricted = next((item for item in resolved if item['is_local_only']), None)
         if restricted is not None:
             return restricted
@@ -755,6 +1004,32 @@ def acquisition_permission(
     return _decorate(None)
 
 
+def acquisition_permission(
+    lib,
+    acquisition_id: str | None,
+    *,
+    work_ids: list[str] | None = None,
+    catalog: dict | None = None,
+    acquisition: dict | None = None,
+    store: dict | None = None,
+    acquisitions_by_work: dict[str, list[dict]] | None = None,
+) -> dict:
+    """Resolve the current effective AI processing permission for an acquisition/intake."""
+    if acquisition_id is not None and acquisition_id != '':
+        _require_safe_id(acquisition_id, 'acquisition identifier')
+    cat = _catalog_for(lib, catalog)
+    perm_store = store if store is not None else _read_store(lib.state)
+    return _acquisition_permission_from_store(
+        lib,
+        perm_store,
+        cat,
+        acquisition_id,
+        work_ids=work_ids,
+        acquisition=acquisition,
+        acquisitions_by_work=acquisitions_by_work,
+    )
+
+
 def is_local_only_work(lib, work_id: str, *, catalog: dict | None = None) -> bool:
     return work_permission(lib, work_id, catalog=catalog)['is_local_only']
 
@@ -766,10 +1041,11 @@ def allows_external_ai(lib, work_id: str, *, catalog: dict | None = None) -> boo
 def local_only_work_ids(lib, *, catalog: dict | None = None) -> set[str]:
     cat = _catalog_for(lib, catalog)
     store = _read_store(lib.state)
+    by_work = _acquisitions_by_work(cat)
     return {
         work_id
         for work_id in _catalog_mapping(cat, 'works')
-        if _work_permission_from_store(store, cat, work_id)['is_local_only']
+        if _work_permission_from_store(store, cat, work_id, acquisitions_by_work=by_work)['is_local_only']
     }
 
 
@@ -797,7 +1073,7 @@ def require_external_ai_allowed(
         record = work_permission(lib, work_id, catalog=catalog)
     except (OSError, ValueError) as exc:
         raise ExternalAIProhibitedError(
-            f'Cannot verify AI processing permission for {operation}: {exc}'
+            f'Cannot verify AI processing permission for {operation}: {_safe_error_detail(exc)}'
         ) from None
     if record['is_local_only']:
         raise ExternalAIProhibitedError(
@@ -822,7 +1098,7 @@ def require_sources_external_allowed(
         raw_catalog = _read_json_nofollow(Path(state) / 'catalog.json', _MISSING, label='Library catalog')
     except (OSError, ValueError) as exc:
         raise ExternalAIProhibitedError(
-            f'Cannot verify AI processing permission for {operation} because catalog state could not be read: {exc}'
+            f'Cannot verify AI processing permission for {operation} because catalog state could not be read: {_safe_error_detail(exc)}'
         ) from None
     if raw_catalog is _MISSING:
         if file_ids:
@@ -840,7 +1116,7 @@ def require_sources_external_allowed(
         store = _read_store(state)
     except (OSError, ValueError) as exc:
         raise ExternalAIProhibitedError(
-            f'Cannot verify AI processing permission for {operation} because the permission store could not be read: {exc}'
+            f'Cannot verify AI processing permission for {operation} because the permission store could not be read: {_safe_error_detail(exc)}'
         ) from None
     targets: set[str] = set()
     if work_ids:
@@ -868,12 +1144,18 @@ def require_sources_external_allowed(
                     f'Cannot verify AI processing permission for unknown source file {fid!r}; refusing {operation}.'
                 )
             targets.add(work_id)
+    try:
+        by_work = _acquisitions_by_work(cat)
+    except (OSError, ValueError) as exc:
+        raise ExternalAIProhibitedError(
+            f'Cannot verify AI processing permission for {operation}: {_safe_error_detail(exc)}'
+        ) from None
     for wid in sorted(targets):
         try:
-            resolved = _work_permission_from_store(store, cat, wid)
+            resolved = _work_permission_from_store(store, cat, wid, acquisitions_by_work=by_work)
         except (OSError, ValueError) as exc:
             raise ExternalAIProhibitedError(
-                f'Cannot verify AI processing permission for {operation}: {exc}'
+                f'Cannot verify AI processing permission for {operation}: {_safe_error_detail(exc)}'
             ) from None
         if resolved['is_local_only']:
             raise ExternalAIProhibitedError(
@@ -901,12 +1183,11 @@ def _record_history(state, entry: dict) -> None:
     append_jsonl(history, entry)
 
 
-def permission_history(lib, target_id: str) -> list[dict]:
-    """Return durable audit history entries for a work or acquisition ID."""
-    raw = _read_text_nofollow(_history_path(lib.state), label='AI processing permission history log')
+def _read_history_events(state) -> list[dict]:
+    raw = _read_text_nofollow(_history_path(state), label='AI processing permission history log')
     if raw is _MISSING:
         return []
-    entries = []
+    events: list[dict] = []
     # Split strictly on physical newline characters so Unicode line/paragraph
     # separators (U+2028/U+2029) inside JSON strings never fracture a JSONL row.
     for raw_line in raw.split('\n'):
@@ -917,14 +1198,90 @@ def permission_history(lib, target_id: str) -> list[dict]:
             event = json.loads(line, parse_constant=_reject_json_constant)
         except (json.JSONDecodeError, ValueError):
             continue
-        if not isinstance(event, dict):
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+def _flush_pending_history(state, store: dict, *, persist_clear: bool = True) -> bool:
+    """Finalize any staged audit events into the append-only history log idempotently."""
+    pending = store.get('pending_history')
+    if not pending:
+        store.pop('pending_history', None)
+        return False
+    existing_ids = {
+        event['event_id']
+        for event in _read_history_events(state)
+        if isinstance(event.get('event_id'), str) and event['event_id']
+    }
+    for event in pending:
+        event_id = event.get('event_id')
+        if isinstance(event_id, str) and event_id in existing_ids:
             continue
-        if (
-            (isinstance(event.get('target_id'), str) and event['target_id'] == target_id)
-            or target_id in _str_list(event.get('work_ids'))
-            or target_id in _str_list(event.get('acquisition_ids'))
-        ):
+        _record_history(state, event)
+        if isinstance(event_id, str) and event_id:
+            existing_ids.add(event_id)
+    store.pop('pending_history', None)
+    if persist_clear:
+        _write_store(state, store)
+    return True
+
+
+def _commit_store_and_history(state, store: dict, history_event: dict | None = None) -> None:
+    """Atomically publish permission state with a recoverable staged audit event."""
+    if history_event is not None:
+        staged = copy.deepcopy(history_event)
+        staged.setdefault('event_id', uid('perm_evt'))
+        store.setdefault('pending_history', []).append(staged)
+    elif not store.get('pending_history'):
+        store.pop('pending_history', None)
+    _write_store(state, store)
+    if store.get('pending_history'):
+        try:
+            _flush_pending_history(state, store, persist_clear=True)
+        except OSError as exc:
+            # The permission state and its staged audit event are already durably committed
+            # together in ai-permissions.json; the next permission write will finalize the
+            # pending audit event before any subsequent mutation proceeds.
+            LOG.warning(
+                'Deferred AI permission audit log flush after atomic store commit (%s).',
+                type(exc).__name__,
+            )
+
+
+def _matches_history_target(event: dict, target_id: str) -> bool:
+    return (
+        (isinstance(event.get('target_id'), str) and event['target_id'] == target_id)
+        or target_id in _str_list(event.get('work_ids'))
+        or target_id in _str_list(event.get('acquisition_ids'))
+    )
+
+
+def permission_history(lib, target_id: str) -> list[dict]:
+    """Return durable audit history entries for a work or acquisition ID."""
+    entries: list[dict] = []
+    seen_event_ids: set[str] = set()
+    for event in _read_history_events(lib.state):
+        event_id = event.get('event_id')
+        if isinstance(event_id, str) and event_id:
+            if event_id in seen_event_ids:
+                continue
+            seen_event_ids.add(event_id)
+        if _matches_history_target(event, target_id):
             entries.append(event)
+    try:
+        store = _read_store(lib.state)
+    except (OSError, ValueError):
+        store = None
+    if isinstance(store, dict):
+        for event in store.get('pending_history') or []:
+            event_id = event.get('event_id')
+            if isinstance(event_id, str) and event_id in seen_event_ids:
+                continue
+            if isinstance(event_id, str) and event_id:
+                seen_event_ids.add(event_id)
+            if _matches_history_target(event, target_id):
+                entries.append(copy.deepcopy(event))
     return entries
 
 
@@ -948,86 +1305,367 @@ def set_work_permission(
     if type(confirm_less_restrictive) is not bool:
         raise ValueError('confirm_less_restrictive must be true or false.')
     _assert_ordinary_state(lib.state)
-    with nullcontext() if locked else writer(lib.state):
-        cat = _catalog_for(lib)
-        if work_id not in _catalog_mapping(cat, 'works'):
-            raise LookupError('Unknown book.')
-        store = _read_store(lib.state)
-        current = _work_permission_from_store(store, cat, work_id)
-        _check_expected_version(current, expected_version)
-        less_restrictive = is_less_restrictive(current['permission'], normalized_permission)
-        if less_restrictive and not confirm_less_restrictive:
-            raise PermissionConfirmationRequiredError(
-                'Changing a source from Local only to External AI allowed is less restrictive '
-                'and requires explicit confirmation after checking the source’s license or terms.'
+    if not locked and work_id not in _catalog_mapping(_catalog_for(lib), 'works'):
+        raise LookupError('Unknown book.')
+    dispatch_ctx = (
+        permission_write_guard(lib.state, [work_id])
+        if (not locked and normalized_permission == LOCAL_ONLY)
+        else nullcontext()
+    )
+    with dispatch_ctx:
+        with nullcontext() if locked else writer(lib.state):
+            cat = _catalog_for(lib)
+            if work_id not in _catalog_mapping(cat, 'works'):
+                raise LookupError('Unknown book.')
+            store = _read_store(lib.state)
+            _flush_pending_history(lib.state, store, persist_clear=True)
+            current = _work_permission_from_store(store, cat, work_id)
+            _check_expected_version(current, expected_version)
+            less_restrictive = is_less_restrictive(current['permission'], normalized_permission)
+            if less_restrictive and not confirm_less_restrictive:
+                raise PermissionConfirmationRequiredError(
+                    'Changing a source from Local only to External AI allowed is less restrictive '
+                    'and requires explicit confirmation after checking the source’s license or terms.'
+                )
+            timestamp = now()
+            existing_work = store['works'].get(work_id) or {}
+            acquisition_ids = [
+                acq['id']
+                for acq in _catalog_acquisitions_for_work(cat, work_id)
+                if isinstance(acq.get('id'), str) and acq['id']
+            ]
+            # Also sync any intake acquisition record pointing at this work.
+            for path in _iter_json_dir(Path(lib.state) / 'intakes', label='Intake directory'):
+                try:
+                    job = _read_json_nofollow(path, _MISSING, label='Intake record')
+                except (OSError, ValueError):
+                    continue
+                if isinstance(job, dict) and work_id in _str_list(job.get('work_ids')):
+                    aid = job.get('acquisition_id')
+                    if isinstance(aid, str) and aid and aid not in acquisition_ids:
+                        acquisition_ids.append(aid)
+            version_floor = max(
+                current['version'],
+                existing_work.get('version', 0),
+                *(
+                    (store['acquisitions'].get(aid) or {}).get('version', 0)
+                    for aid in acquisition_ids
+                ),
             )
-        timestamp = now()
-        next_version = current['version'] + 1
-        existing_work = store['works'].get(work_id) or {}
-        acquisition_ids = [
-            acq['id']
-            for acq in _catalog_acquisitions_for_work(cat, work_id)
-            if isinstance(acq.get('id'), str) and acq['id']
-        ]
-        # Also sync any intake acquisition record pointing at this work.
-        for path in _iter_json_dir(Path(lib.state) / 'intakes', label='Intake directory'):
-            try:
-                job = _read_json_nofollow(path, _MISSING, label='Intake record')
-            except (OSError, ValueError):
-                continue
-            if isinstance(job, dict) and work_id in _str_list(job.get('work_ids')):
-                aid = job.get('acquisition_id')
-                if isinstance(aid, str) and aid and aid not in acquisition_ids:
-                    acquisition_ids.append(aid)
-        covered_acquisitions = sorted(
-            {
-                *(existing_work.get('covered_acquisition_ids') or []),
-                *([existing_work['acquisition_id']] if isinstance(existing_work.get('acquisition_id'), str) else []),
-                *acquisition_ids,
-            }
-        )
-        record = {
-            'permission': normalized_permission,
-            'reason': normalized_reason,
-            'origin': normalized_origin,
-            'version': next_version,
-            'confirmed_less_restrictive': less_restrictive,
-            'created_at': existing_work.get('created_at') or current.get('created_at') or timestamp,
-            'updated_at': timestamp,
-            'work_id': work_id,
-            'covered_acquisition_ids': covered_acquisitions,
-            **({'confirmed_at': timestamp} if less_restrictive else {}),
-        }
-        store['works'][work_id] = copy.deepcopy(record)
-        for aid in acquisition_ids:
-            prior_acq = store['acquisitions'].get(aid) or {}
-            store['acquisitions'][aid] = {
-                **copy.deepcopy(record),
-                'acquisition_id': aid,
-                **({'source_identity': prior_acq['source_identity']} if prior_acq.get('source_identity') else {}),
-            }
-        _write_store(lib.state, store)
-        _record_history(
-            lib.state,
-            {
-                'target_scope': 'work',
-                'target_id': work_id,
-                'work_ids': [work_id],
-                'acquisition_ids': acquisition_ids,
-                'previous_permission': current['permission'],
+            next_version = version_floor + 1
+            covered_acquisitions = sorted(
+                {
+                    *(existing_work.get('covered_acquisition_ids') or []),
+                    *([existing_work['acquisition_id']] if isinstance(existing_work.get('acquisition_id'), str) else []),
+                    *acquisition_ids,
+                }
+            )
+            record = {
                 'permission': normalized_permission,
                 'reason': normalized_reason,
                 'origin': normalized_origin,
-                'confirmed_less_restrictive': less_restrictive,
                 'version': next_version,
-                'actor': actor,
-                'created_at': timestamp,
-            },
+                'confirmed_less_restrictive': less_restrictive,
+                'inferred_licensed_default': False,
+                'created_at': existing_work.get('created_at') or current.get('created_at') or timestamp,
+                'updated_at': timestamp,
+                'work_id': work_id,
+                'covered_acquisition_ids': covered_acquisitions,
+                **({'confirmed_at': timestamp} if less_restrictive else {}),
+            }
+            store['works'][work_id] = copy.deepcopy(record)
+            for aid in acquisition_ids:
+                prior_acq = store['acquisitions'].get(aid) or {}
+                store['acquisitions'][aid] = {
+                    **copy.deepcopy(record),
+                    'acquisition_id': aid,
+                    **({'source_identity': prior_acq['source_identity']} if prior_acq.get('source_identity') else {}),
+                }
+            _commit_store_and_history(
+                lib.state,
+                store,
+                {
+                    'target_scope': 'work',
+                    'target_id': work_id,
+                    'work_ids': [work_id],
+                    'acquisition_ids': acquisition_ids,
+                    'previous_permission': current['permission'],
+                    'permission': normalized_permission,
+                    'reason': normalized_reason,
+                    'origin': normalized_origin,
+                    'confirmed_less_restrictive': less_restrictive,
+                    'version': next_version,
+                    'actor': actor,
+                    'created_at': timestamp,
+                },
+            )
+            decorated = _decorate(store['works'][work_id])
+            from .intake import reconcile_intake_jobs_for_work
+            try:
+                reconcile_intake_jobs_for_work(lib, work_id, catalog=cat, locked=True)
+            except Exception as exc:
+                LOG.warning(
+                    'Linked intake reconciliation failed after committing AI permission for %s (%s).',
+                    work_id,
+                    type(exc).__name__,
+                )
+                decorated['reconciliation_warning'] = (
+                    'Linked intake jobs could not all be updated immediately; '
+                    'permission guards still enforce this saved permission.'
+                )
+            return decorated
+
+
+def _load_acquisition_for_permission(lib, acquisition_id: str, cat_acquisitions: dict, acquisition: dict | None) -> dict | None:
+    if acquisition is not None:
+        return acquisition
+    cat_acq = cat_acquisitions.get(acquisition_id)
+    acquisitions_dir = Path(lib.state) / 'acquisitions'
+    _assert_not_symlink(acquisitions_dir, 'Acquisitions directory', require_dir=True)
+    raw_acq = _read_json_nofollow(
+        acquisitions_dir / (acquisition_id + '.json'),
+        _MISSING,
+        label='Acquisition record',
+    )
+    if raw_acq is not _MISSING:
+        if not isinstance(raw_acq, dict):
+            raise ValueError('Acquisition record must be a JSON object.')
+        return raw_acq
+    return cat_acq
+
+
+def _collect_linked_works_for_acquisition(
+    acquisition_id: str,
+    cat_works: dict,
+    cat_acquisitions: dict,
+    *,
+    work_ids: list[str] | None = None,
+    acquisition: dict | None = None,
+) -> list[str]:
+    linked_works = list(dict.fromkeys(wid for wid in (work_ids or []) if isinstance(wid, str) and wid))
+    cat_acq = cat_acquisitions.get(acquisition_id)
+    if isinstance(cat_acq, dict) and isinstance(cat_acq.get('work_id'), str) and cat_acq['work_id'] and cat_acq['work_id'] not in linked_works:
+        linked_works.append(cat_acq['work_id'])
+    if isinstance(acquisition, dict):
+        for wid in _str_list(acquisition.get('existing_work_ids')):
+            if wid in cat_works and wid not in linked_works:
+                linked_works.append(wid)
+    return linked_works
+
+
+def _superseded_legacy_acquisitions(
+    lib,
+    cat: dict,
+    store: dict,
+    work_id: str,
+    acquisition_id: str,
+) -> list[str]:
+    """Return non-canonical legacy bootstrap acquisition IDs strictly superseded on the exact same files."""
+    cat_acquisitions = _catalog_mapping(cat, 'acquisitions')
+    cat_files = _catalog_mapping(cat, 'files')
+    current_acq = cat_acquisitions.get(acquisition_id)
+    if not isinstance(current_acq, dict) or current_acq.get('work_id') != work_id:
+        return []
+    acq_file_paths = {
+        rec['path']
+        for rec in cat_files.values()
+        if isinstance(rec, dict)
+        and rec.get('acquisition_id') == acquisition_id
+        and isinstance(rec.get('path'), str)
+        and rec['path']
+    }
+    if not acq_file_paths:
+        return []
+    acquisitions_dir = Path(lib.state) / 'acquisitions'
+    superseded: list[str] = []
+    for other_aid, other_acq in cat_acquisitions.items():
+        if other_aid == acquisition_id or not isinstance(other_acq, dict):
+            continue
+        if other_acq.get('work_id') != work_id:
+            continue
+        if is_licensed_library_context(other_acq):
+            continue
+        other_record = other_acq.get('record') if isinstance(other_acq.get('record'), dict) else {}
+        if other_record.get('_intake_acquisition_id'):
+            continue
+        if _is_safe_id(other_aid):
+            try:
+                os.lstat(acquisitions_dir / (other_aid + '.json'))
+                continue  # Canonical intake acquisition file exists; never treat as legacy placeholder.
+            except FileNotFoundError:
+                pass
+            except OSError:
+                continue
+        if (
+            other_acq.get('provider') != current_acq.get('provider')
+            or other_acq.get('provider_id') != current_acq.get('provider_id')
+        ):
+            continue
+        if any(isinstance(rec, dict) and rec.get('acquisition_id') == other_aid for rec in cat_files.values()):
+            continue
+        other_files = other_record.get('files') if isinstance(other_record.get('files'), list) else []
+        other_paths = {
+            item['path']
+            for item in other_files
+            if isinstance(item, dict) and isinstance(item.get('path'), str) and item['path']
+        }
+        if not other_paths or not (other_paths <= acq_file_paths):
+            continue
+        other_store = store['acquisitions'].get(other_aid)
+        if isinstance(other_store, dict) and other_store.get('permission') == LOCAL_ONLY:
+            if acquisition_id not in _str_list(other_store.get('covered_acquisition_ids')):
+                continue
+        superseded.append(other_aid)
+    return superseded
+
+
+def _set_acquisition_permission_locked(
+    lib,
+    cat: dict,
+    acquisition_id: str,
+    normalized_permission: str,
+    *,
+    normalized_reason: str,
+    normalized_origin: str,
+    confirm_less_restrictive: bool,
+    expected_version: int | None,
+    linked_works: list[str],
+    source_identity: str | None,
+    acquisition: dict | None,
+    actor: str,
+    confirmed_override: bool,
+    inferred_licensed_default: bool,
+) -> dict:
+    cat_works = _catalog_mapping(cat, 'works')
+    store = _read_store(lib.state)
+    _flush_pending_history(lib.state, store, persist_clear=True)
+    by_work = _acquisitions_by_work(cat)
+    current = _acquisition_permission_from_store(
+        lib,
+        store,
+        cat,
+        acquisition_id,
+        work_ids=linked_works,
+        acquisition=acquisition,
+        acquisitions_by_work=by_work,
+    )
+    _check_expected_version(current, expected_version)
+    less_restrictive = is_less_restrictive(current['permission'], normalized_permission) or bool(
+        confirmed_override and normalized_permission == EXTERNAL_ALLOWED
+    )
+    if less_restrictive and not confirm_less_restrictive:
+        raise PermissionConfirmationRequiredError(
+            'Changing a source from Local only to External AI allowed is less restrictive '
+            'and requires explicit confirmation after checking the source’s license or terms.'
         )
-        decorated = _decorate(store['works'][work_id])
-        from .intake import reconcile_intake_jobs_for_work
-        reconcile_intake_jobs_for_work(lib, work_id, catalog=cat, locked=True)
-        return decorated
+    timestamp = now()
+    prior_acq = store['acquisitions'].get(acquisition_id) or {}
+    version_floor = max(
+        current['version'],
+        prior_acq.get('version', 0),
+        *(
+            (store['works'].get(wid) or {}).get('version', 0)
+            for wid in linked_works
+            if wid in cat_works
+        ),
+    )
+    next_version = version_floor + 1
+    record = {
+        'permission': normalized_permission,
+        'reason': normalized_reason,
+        'origin': normalized_origin,
+        'version': next_version,
+        'confirmed_less_restrictive': less_restrictive,
+        'inferred_licensed_default': bool(inferred_licensed_default and normalized_permission == LOCAL_ONLY),
+        'created_at': prior_acq.get('created_at') or current.get('created_at') or timestamp,
+        'updated_at': timestamp,
+        'acquisition_id': acquisition_id,
+        **({'source_identity': source_identity or prior_acq.get('source_identity')}
+           if (source_identity or prior_acq.get('source_identity')) else {}),
+        **({'confirmed_at': timestamp} if less_restrictive else {}),
+    }
+    store['acquisitions'][acquisition_id] = copy.deepcopy(record)
+    synced_aids = [acquisition_id]
+    for wid in linked_works:
+        if wid in cat_works:
+            prior_work = store['works'].get(wid) or {}
+            superseded_aids = (
+                _superseded_legacy_acquisitions(lib, cat, store, wid, acquisition_id)
+                if normalized_permission == EXTERNAL_ALLOWED
+                else []
+            )
+            for legacy_aid in superseded_aids:
+                prior_legacy = store['acquisitions'].get(legacy_aid) or {}
+                store['acquisitions'][legacy_aid] = {
+                    **copy.deepcopy(record),
+                    'acquisition_id': legacy_aid,
+                    **({'source_identity': prior_legacy['source_identity']} if prior_legacy.get('source_identity') else {}),
+                }
+                if legacy_aid not in synced_aids:
+                    synced_aids.append(legacy_aid)
+            if normalized_permission == EXTERNAL_ALLOWED:
+                # Never carry forward coverage from a local_only work record or for another
+                # acquisition whose own record is still local_only.
+                prior_covered = (
+                    {
+                        *(prior_work.get('covered_acquisition_ids') or []),
+                        *([prior_work['acquisition_id']] if isinstance(prior_work.get('acquisition_id'), str) else []),
+                    }
+                    if prior_work.get('permission') == EXTERNAL_ALLOWED
+                    else set()
+                )
+                covered = sorted(
+                    {
+                        aid
+                        for aid in prior_covered
+                        if not (
+                            isinstance(store['acquisitions'].get(aid), dict)
+                            and store['acquisitions'][aid].get('permission') == LOCAL_ONLY
+                        )
+                    }
+                    | {acquisition_id, *superseded_aids}
+                )
+            else:
+                covered = [acquisition_id]
+            store['works'][wid] = {
+                **copy.deepcopy(record),
+                'work_id': wid,
+                'covered_acquisition_ids': covered,
+            }
+    _commit_store_and_history(
+        lib.state,
+        store,
+        {
+            'target_scope': 'acquisition',
+            'target_id': acquisition_id,
+            'work_ids': linked_works,
+            'acquisition_ids': synced_aids,
+            'previous_permission': current['permission'],
+            'permission': normalized_permission,
+            'reason': normalized_reason,
+            'origin': normalized_origin,
+            'confirmed_less_restrictive': less_restrictive,
+            'version': next_version,
+            'actor': actor,
+            'created_at': timestamp,
+        },
+    )
+    saved_acquisition = _decorate(store['acquisitions'][acquisition_id])
+    effective = _acquisition_permission_from_store(
+        lib,
+        store,
+        cat,
+        acquisition_id,
+        work_ids=linked_works,
+        acquisition=acquisition,
+        acquisitions_by_work=by_work,
+    )
+    if effective['permission'] != saved_acquisition['permission']:
+        effective = {
+            **effective,
+            'saved_acquisition_permission': saved_acquisition,
+        }
+    return effective
 
 
 def set_acquisition_permission(
@@ -1044,6 +1682,8 @@ def set_acquisition_permission(
     acquisition: dict | None = None,
     actor: str = 'user',
     locked: bool = False,
+    confirmed_override: bool = False,
+    inferred_licensed_default: bool = False,
 ) -> dict:
     """Durably update AI processing permission for an acquisition and any linked works."""
     _require_safe_id(acquisition_id, 'acquisition identifier')
@@ -1053,98 +1693,76 @@ def set_acquisition_permission(
     if type(confirm_less_restrictive) is not bool:
         raise ValueError('confirm_less_restrictive must be true or false.')
     _assert_ordinary_state(lib.state)
-    with nullcontext() if locked else writer(lib.state):
-        cat = _catalog_for(lib)
-        cat_works = _catalog_mapping(cat, 'works')
-        cat_acquisitions = _catalog_mapping(cat, 'acquisitions')
-        store = _read_store(lib.state)
-        linked_works = list(dict.fromkeys(wid for wid in (work_ids or []) if isinstance(wid, str) and wid))
-        cat_acq = cat_acquisitions.get(acquisition_id)
-        if isinstance(cat_acq, dict) and isinstance(cat_acq.get('work_id'), str) and cat_acq['work_id'] and cat_acq['work_id'] not in linked_works:
-            linked_works.append(cat_acq['work_id'])
-        if acquisition is None:
-            acquisitions_dir = Path(lib.state) / 'acquisitions'
-            _assert_not_symlink(acquisitions_dir, 'Acquisitions directory', require_dir=True)
-            raw_acq = _read_json_nofollow(
-                acquisitions_dir / (acquisition_id + '.json'),
-                _MISSING,
-                label='Acquisition record',
+    if locked or normalized_permission != LOCAL_ONLY:
+        with nullcontext() if locked else writer(lib.state):
+            cat = _catalog_for(lib)
+            cat_works = _catalog_mapping(cat, 'works')
+            cat_acquisitions = _catalog_mapping(cat, 'acquisitions')
+            resolved_acq = _load_acquisition_for_permission(lib, acquisition_id, cat_acquisitions, acquisition)
+            linked_works = _collect_linked_works_for_acquisition(
+                acquisition_id, cat_works, cat_acquisitions, work_ids=work_ids, acquisition=resolved_acq
             )
-            if raw_acq is not _MISSING:
-                if not isinstance(raw_acq, dict):
-                    raise ValueError('Acquisition record must be a JSON object.')
-                acquisition = raw_acq
-            else:
-                acquisition = cat_acq
-        if isinstance(acquisition, dict):
-            for wid in _str_list(acquisition.get('existing_work_ids')):
-                if wid in cat_works and wid not in linked_works:
-                    linked_works.append(wid)
-        current = acquisition_permission(
-            lib,
-            acquisition_id,
-            work_ids=linked_works,
-            catalog=cat,
-            acquisition=acquisition,
-        )
-        _check_expected_version(current, expected_version)
-        less_restrictive = is_less_restrictive(current['permission'], normalized_permission)
-        if less_restrictive and not confirm_less_restrictive:
-            raise PermissionConfirmationRequiredError(
-                'Changing a source from Local only to External AI allowed is less restrictive '
-                'and requires explicit confirmation after checking the source’s license or terms.'
+            return _set_acquisition_permission_locked(
+                lib,
+                cat,
+                acquisition_id,
+                normalized_permission,
+                normalized_reason=normalized_reason,
+                normalized_origin=normalized_origin,
+                confirm_less_restrictive=confirm_less_restrictive,
+                expected_version=expected_version,
+                linked_works=linked_works,
+                source_identity=source_identity,
+                acquisition=resolved_acq,
+                actor=actor,
+                confirmed_override=confirmed_override,
+                inferred_licensed_default=inferred_licensed_default,
             )
-        timestamp = now()
-        next_version = current['version'] + 1
-        prior_acq = store['acquisitions'].get(acquisition_id) or {}
-        record = {
-            'permission': normalized_permission,
-            'reason': normalized_reason,
-            'origin': normalized_origin,
-            'version': next_version,
-            'confirmed_less_restrictive': less_restrictive,
-            'created_at': prior_acq.get('created_at') or current.get('created_at') or timestamp,
-            'updated_at': timestamp,
-            'acquisition_id': acquisition_id,
-            **({'source_identity': source_identity or prior_acq.get('source_identity')}
-               if (source_identity or prior_acq.get('source_identity')) else {}),
-            **({'confirmed_at': timestamp} if less_restrictive else {}),
-        }
-        store['acquisitions'][acquisition_id] = copy.deepcopy(record)
-        for wid in linked_works:
-            if wid in cat_works:
-                prior_work = store['works'].get(wid) or {}
-                covered = sorted(
-                    {
-                        *(prior_work.get('covered_acquisition_ids') or []),
-                        *([prior_work['acquisition_id']] if isinstance(prior_work.get('acquisition_id'), str) else []),
-                        acquisition_id,
-                    }
+    try:
+        pre_cat = _catalog_for(lib)
+        pre_works = _catalog_mapping(pre_cat, 'works')
+        pre_acqs = _catalog_mapping(pre_cat, 'acquisitions')
+        pre_acq = _load_acquisition_for_permission(lib, acquisition_id, pre_acqs, acquisition)
+        locked_wids = sorted({
+            wid
+            for wid in _collect_linked_works_for_acquisition(
+                acquisition_id, pre_works, pre_acqs, work_ids=work_ids, acquisition=pre_acq
+            )
+            if wid in pre_works and _is_safe_id(wid)
+        })
+    except (OSError, ValueError):
+        locked_wids = sorted({wid for wid in (work_ids or []) if _is_safe_id(wid)})
+    while True:
+        with permission_write_guard(lib.state, locked_wids):
+            with writer(lib.state):
+                cat = _catalog_for(lib)
+                cat_works = _catalog_mapping(cat, 'works')
+                cat_acquisitions = _catalog_mapping(cat, 'acquisitions')
+                resolved_acq = _load_acquisition_for_permission(lib, acquisition_id, cat_acquisitions, acquisition)
+                linked_works = _collect_linked_works_for_acquisition(
+                    acquisition_id, cat_works, cat_acquisitions, work_ids=work_ids, acquisition=resolved_acq
                 )
-                store['works'][wid] = {
-                    **copy.deepcopy(record),
-                    'work_id': wid,
-                    'covered_acquisition_ids': covered,
-                }
-        _write_store(lib.state, store)
-        _record_history(
-            lib.state,
-            {
-                'target_scope': 'acquisition',
-                'target_id': acquisition_id,
-                'work_ids': linked_works,
-                'acquisition_ids': [acquisition_id],
-                'previous_permission': current['permission'],
-                'permission': normalized_permission,
-                'reason': normalized_reason,
-                'origin': normalized_origin,
-                'confirmed_less_restrictive': less_restrictive,
-                'version': next_version,
-                'actor': actor,
-                'created_at': timestamp,
-            },
-        )
-        return _decorate(store['acquisitions'][acquisition_id])
+                needed = sorted({wid for wid in linked_works if wid in cat_works and _is_safe_id(wid)})
+                missing = [wid for wid in needed if wid not in locked_wids]
+                if missing:
+                    locked_wids = sorted(set(locked_wids) | set(missing))
+                    continue
+                return _set_acquisition_permission_locked(
+                    lib,
+                    cat,
+                    acquisition_id,
+                    normalized_permission,
+                    normalized_reason=normalized_reason,
+                    normalized_origin=normalized_origin,
+                    confirm_less_restrictive=confirm_less_restrictive,
+                    expected_version=expected_version,
+                    linked_works=linked_works,
+                    source_identity=source_identity,
+                    acquisition=resolved_acq,
+                    actor=actor,
+                    confirmed_override=confirmed_override,
+                    inferred_licensed_default=inferred_licensed_default,
+                )
 
 
 def _acquisition_covered_by_work(work_perm: dict | None, acquisition_id: str) -> bool:
@@ -1181,11 +1799,12 @@ def plan_intake_initial_permission(
         wid for wid in _str_list(acquisition.get('existing_work_ids'))
         if wid in cat_works
     ]
-    current = acquisition_permission(
+    current = _acquisition_permission_from_store(
         lib,
+        store,
+        cat,
         acquisition['id'],
         work_ids=linked_works,
-        catalog=cat,
         acquisition=acquisition,
     )
     licensed_default = is_licensed_library_context(acquisition)
@@ -1216,6 +1835,7 @@ def plan_intake_initial_permission(
                     'origin': 'institutional_license',
                     'confirm_less_restrictive': False,
                     'actor': 'intake_default',
+                    'inferred_licensed_default': True,
                 },
                 'linked_works': linked_works,
             }
@@ -1252,13 +1872,30 @@ def plan_intake_initial_permission(
         if (current['is_local_only'] or (licensed_default and not explicitly_loosened_for_acq))
         else current['permission']
     )
-    if is_less_restrictive(baseline_permission, chosen_permission) and not effective_confirm:
+    overriding_baseline = is_less_restrictive(baseline_permission, chosen_permission)
+    if overriding_baseline and not effective_confirm:
         raise PermissionConfirmationRequiredError(
             'Changing a source from Local only to External AI allowed is less restrictive '
             'and requires explicit confirmation after checking the source’s license or terms.'
         )
+    acquisition_already_covered = (
+        isinstance(acq_entry, dict)
+        and acq_entry.get('permission') == chosen_permission
+        and (acq_entry.get('origin') or 'user_choice') == chosen_origin
+        and (acq_entry.get('reason') or '') == chosen_reason
+    ) or (
+        bool(linked_works)
+        and all(
+            isinstance(store['works'].get(wid), dict)
+            and _acquisition_covered_by_work(store['works'][wid], acquisition['id'])
+            for wid in linked_works
+        )
+        and not (licensed_default and chosen_permission == EXTERNAL_ALLOWED and not explicitly_loosened_for_acq)
+    )
     if (
-        current['recorded']
+        acquisition_already_covered
+        and not overriding_baseline
+        and current['recorded']
         and current['permission'] == chosen_permission
         and current['origin'] == chosen_origin
         and current['reason'] == chosen_reason
@@ -1270,7 +1907,7 @@ def plan_intake_initial_permission(
             'reason': chosen_reason,
             'origin': chosen_origin,
             'version': current['version'] + 1,
-            'confirmed_less_restrictive': is_less_restrictive(baseline_permission, chosen_permission),
+            'confirmed_less_restrictive': overriding_baseline,
         }
     )
     return {
@@ -1280,6 +1917,7 @@ def plan_intake_initial_permission(
             'reason': chosen_reason,
             'origin': chosen_origin,
             'confirm_less_restrictive': effective_confirm,
+            'confirmed_override': overriding_baseline,
             'actor': 'intake',
         },
         'linked_works': linked_works,
@@ -1298,7 +1936,7 @@ def set_intake_initial_permission(
 ) -> dict:
     """Apply explicit or safe-default AI processing permission when creating an intake."""
     _assert_ordinary_state(lib.state)
-    with nullcontext() if locked else writer(lib.state):
+    if locked:
         plan = plan_intake_initial_permission(
             lib,
             acquisition,
@@ -1317,12 +1955,62 @@ def set_intake_initial_permission(
             reason=spec['reason'],
             origin=spec['origin'],
             confirm_less_restrictive=spec['confirm_less_restrictive'],
+            confirmed_override=bool(spec.get('confirmed_override', False)),
+            inferred_licensed_default=bool(spec.get('inferred_licensed_default', False)),
             work_ids=plan['linked_works'],
             source_identity=acquisition.get('identity'),
             acquisition=acquisition,
             actor=spec['actor'],
             locked=True,
         )
+    pre_plan = plan_intake_initial_permission(
+        lib,
+        acquisition,
+        permission=permission,
+        reason=reason,
+        origin=origin,
+        confirm_less_restrictive=confirm_less_restrictive,
+    )
+    locked_wids = (
+        sorted({wid for wid in pre_plan['linked_works'] if _is_safe_id(wid)})
+        if pre_plan['write'] and pre_plan['write']['permission'] == LOCAL_ONLY
+        else []
+    )
+    while True:
+        with permission_write_guard(lib.state, locked_wids):
+            with writer(lib.state):
+                plan = plan_intake_initial_permission(
+                    lib,
+                    acquisition,
+                    permission=permission,
+                    reason=reason,
+                    origin=origin,
+                    confirm_less_restrictive=confirm_less_restrictive,
+                )
+                if plan['write'] is None:
+                    return plan['effective']
+                spec = plan['write']
+                if spec['permission'] == LOCAL_ONLY:
+                    needed = sorted({wid for wid in plan['linked_works'] if _is_safe_id(wid)})
+                    missing = [wid for wid in needed if wid not in locked_wids]
+                    if missing:
+                        locked_wids = sorted(set(locked_wids) | set(missing))
+                        continue
+                return set_acquisition_permission(
+                    lib,
+                    acquisition['id'],
+                    spec['permission'],
+                    reason=spec['reason'],
+                    origin=spec['origin'],
+                    confirm_less_restrictive=spec['confirm_less_restrictive'],
+                    confirmed_override=bool(spec.get('confirmed_override', False)),
+                    inferred_licensed_default=bool(spec.get('inferred_licensed_default', False)),
+                    work_ids=plan['linked_works'],
+                    source_identity=acquisition.get('identity'),
+                    acquisition=acquisition,
+                    actor=spec['actor'],
+                    locked=True,
+                )
 
 
 def bind_acquisition_to_work(
@@ -1337,35 +2025,85 @@ def bind_acquisition_to_work(
     if not isinstance(acquisition_id, str) or not acquisition_id or not isinstance(work_id, str) or not work_id:
         return None
     _assert_ordinary_state(lib.state)
-    with nullcontext() if locked else writer(lib.state):
-        store = _read_store(lib.state)
-        acq_perm = store['acquisitions'].get(acquisition_id)
-        work_perm = store['works'].get(work_id)
-        if isinstance(work_perm, dict):
-            covered = set(work_perm.get('covered_acquisition_ids') or [])
-            if isinstance(work_perm.get('acquisition_id'), str):
-                covered.add(work_perm['acquisition_id'])
-            # Never weaken an existing local-only work record.
-            if work_perm.get('permission') == LOCAL_ONLY:
-                return _decorate(work_perm)
-            # Never let a distinct restricted acquisition (or newer restriction) be silently dropped.
-            if isinstance(acq_perm, dict) and acq_perm.get('permission') == LOCAL_ONLY:
-                if acquisition_id not in covered or int(acq_perm.get('version', 0)) > int(work_perm.get('version', 0)):
+    dispatch_ctx = (
+        permission_write_guard(lib.state, [work_id])
+        if (not locked and _is_safe_id(work_id))
+        else nullcontext()
+    )
+    with dispatch_ctx:
+        with nullcontext() if locked else writer(lib.state):
+            store = _read_store(lib.state)
+            _flush_pending_history(lib.state, store, persist_clear=True)
+            acq_perm = store['acquisitions'].get(acquisition_id)
+            work_perm = store['works'].get(work_id)
+            if isinstance(work_perm, dict):
+                covered = set(work_perm.get('covered_acquisition_ids') or [])
+                if isinstance(work_perm.get('acquisition_id'), str):
+                    covered.add(work_perm['acquisition_id'])
+                # Never weaken an existing local-only work record.
+                if work_perm.get('permission') == LOCAL_ONLY:
+                    return _decorate(work_perm)
+                # Never let a distinct restricted acquisition (or newer restriction) be silently dropped.
+                if isinstance(acq_perm, dict) and acq_perm.get('permission') == LOCAL_ONLY:
+                    if acquisition_id not in covered or int(acq_perm.get('version', 0)) > int(work_perm.get('version', 0)):
+                        timestamp = now()
+                        next_version = max(int(work_perm.get('version', 0)), int(acq_perm.get('version', 0))) + 1
+                        restricted_record = {
+                            **copy.deepcopy(acq_perm),
+                            'work_id': work_id,
+                            'acquisition_id': acquisition_id,
+                            'version': next_version,
+                            'updated_at': timestamp,
+                            'covered_acquisition_ids': sorted(covered | {acquisition_id}),
+                        }
+                        store['works'][work_id] = copy.deepcopy(restricted_record)
+                        store['acquisitions'][acquisition_id] = copy.deepcopy(restricted_record)
+                        _commit_store_and_history(
+                            lib.state,
+                            store,
+                            {
+                                'target_scope': 'work',
+                                'target_id': work_id,
+                                'work_ids': [work_id],
+                                'acquisition_ids': [acquisition_id],
+                                'previous_permission': work_perm.get('permission', EXTERNAL_ALLOWED),
+                                'permission': LOCAL_ONLY,
+                                'reason': restricted_record.get('reason', DEFAULT_LOCAL_ONLY_REASON),
+                                'origin': restricted_record.get('origin', 'user_choice'),
+                                'confirmed_less_restrictive': False,
+                                'version': next_version,
+                                'actor': 'acquisition_bind',
+                                'created_at': timestamp,
+                            },
+                        )
+                        return _decorate(store['works'][work_id])
+                # Never let a distinct unrecorded licensed-library acquisition be silently overridden.
+                if (
+                    acq_perm is None
+                    and acquisition_record is not None
+                    and is_licensed_library_context(acquisition_record)
+                    and acquisition_id not in covered
+                ):
                     timestamp = now()
-                    next_version = max(int(work_perm.get('version', 0)), int(acq_perm.get('version', 0))) + 1
-                    restricted_record = {
-                        **copy.deepcopy(acq_perm),
+                    next_version = int(work_perm.get('version', 0)) + 1
+                    record = {
+                        'permission': LOCAL_ONLY,
+                        'reason': LICENSED_LIBRARY_DEFAULT_REASON,
+                        'origin': 'institutional_license',
+                        'version': next_version,
+                        'confirmed_less_restrictive': False,
+                        'inferred_licensed_default': True,
+                        'created_at': timestamp,
+                        'updated_at': timestamp,
                         'work_id': work_id,
                         'acquisition_id': acquisition_id,
-                        'version': next_version,
-                        'updated_at': timestamp,
                         'covered_acquisition_ids': sorted(covered | {acquisition_id}),
                     }
-                    store['works'][work_id] = copy.deepcopy(restricted_record)
-                    store['acquisitions'][acquisition_id] = copy.deepcopy(restricted_record)
-                    _write_store(lib.state, store)
-                    _record_history(
+                    store['works'][work_id] = copy.deepcopy(record)
+                    store['acquisitions'][acquisition_id] = copy.deepcopy(record)
+                    _commit_store_and_history(
                         lib.state,
+                        store,
                         {
                             'target_scope': 'work',
                             'target_id': work_id,
@@ -1373,103 +2111,62 @@ def bind_acquisition_to_work(
                             'acquisition_ids': [acquisition_id],
                             'previous_permission': work_perm.get('permission', EXTERNAL_ALLOWED),
                             'permission': LOCAL_ONLY,
-                            'reason': restricted_record.get('reason', DEFAULT_LOCAL_ONLY_REASON),
-                            'origin': restricted_record.get('origin', 'user_choice'),
+                            'reason': LICENSED_LIBRARY_DEFAULT_REASON,
+                            'origin': 'institutional_license',
                             'confirmed_less_restrictive': False,
                             'version': next_version,
-                            'actor': 'acquisition_bind',
+                            'actor': 'intake_default',
                             'created_at': timestamp,
                         },
                     )
                     return _decorate(store['works'][work_id])
-            # Never let a distinct unrecorded licensed-library acquisition be silently overridden.
-            if (
-                acq_perm is None
-                and acquisition_record is not None
-                and is_licensed_library_context(acquisition_record)
-                and acquisition_id not in covered
-            ):
+                return _decorate(work_perm)
+            if isinstance(acq_perm, dict):
+                covered = sorted(set(acq_perm.get('covered_acquisition_ids') or []) | {acquisition_id})
+                store['works'][work_id] = {
+                    **copy.deepcopy(acq_perm),
+                    'work_id': work_id,
+                    'covered_acquisition_ids': covered,
+                }
+                _commit_store_and_history(lib.state, store)
+                return _decorate(store['works'][work_id])
+            if acquisition_record is not None and is_licensed_library_context(acquisition_record):
                 timestamp = now()
-                next_version = int(work_perm.get('version', 0)) + 1
                 record = {
                     'permission': LOCAL_ONLY,
                     'reason': LICENSED_LIBRARY_DEFAULT_REASON,
                     'origin': 'institutional_license',
-                    'version': next_version,
+                    'version': 1,
                     'confirmed_less_restrictive': False,
+                    'inferred_licensed_default': True,
                     'created_at': timestamp,
                     'updated_at': timestamp,
                     'work_id': work_id,
                     'acquisition_id': acquisition_id,
-                    'covered_acquisition_ids': sorted(covered | {acquisition_id}),
+                    'covered_acquisition_ids': [acquisition_id],
                 }
                 store['works'][work_id] = copy.deepcopy(record)
                 store['acquisitions'][acquisition_id] = copy.deepcopy(record)
-                _write_store(lib.state, store)
-                _record_history(
+                _commit_store_and_history(
                     lib.state,
+                    store,
                     {
                         'target_scope': 'work',
                         'target_id': work_id,
                         'work_ids': [work_id],
                         'acquisition_ids': [acquisition_id],
-                        'previous_permission': work_perm.get('permission', EXTERNAL_ALLOWED),
+                        'previous_permission': LOCAL_ONLY,
                         'permission': LOCAL_ONLY,
                         'reason': LICENSED_LIBRARY_DEFAULT_REASON,
                         'origin': 'institutional_license',
                         'confirmed_less_restrictive': False,
-                        'version': next_version,
+                        'version': 1,
                         'actor': 'intake_default',
                         'created_at': timestamp,
                     },
                 )
                 return _decorate(store['works'][work_id])
-            return _decorate(work_perm)
-        if isinstance(acq_perm, dict):
-            covered = sorted(set(acq_perm.get('covered_acquisition_ids') or []) | {acquisition_id})
-            store['works'][work_id] = {
-                **copy.deepcopy(acq_perm),
-                'work_id': work_id,
-                'covered_acquisition_ids': covered,
-            }
-            _write_store(lib.state, store)
-            return _decorate(store['works'][work_id])
-        if acquisition_record is not None and is_licensed_library_context(acquisition_record):
-            timestamp = now()
-            record = {
-                'permission': LOCAL_ONLY,
-                'reason': LICENSED_LIBRARY_DEFAULT_REASON,
-                'origin': 'institutional_license',
-                'version': 1,
-                'confirmed_less_restrictive': False,
-                'created_at': timestamp,
-                'updated_at': timestamp,
-                'work_id': work_id,
-                'acquisition_id': acquisition_id,
-                'covered_acquisition_ids': [acquisition_id],
-            }
-            store['works'][work_id] = copy.deepcopy(record)
-            store['acquisitions'][acquisition_id] = copy.deepcopy(record)
-            _write_store(lib.state, store)
-            _record_history(
-                lib.state,
-                {
-                    'target_scope': 'work',
-                    'target_id': work_id,
-                    'work_ids': [work_id],
-                    'acquisition_ids': [acquisition_id],
-                    'previous_permission': LOCAL_ONLY,
-                    'permission': LOCAL_ONLY,
-                    'reason': LICENSED_LIBRARY_DEFAULT_REASON,
-                    'origin': 'institutional_license',
-                    'confirmed_less_restrictive': False,
-                    'version': 1,
-                    'actor': 'intake_default',
-                    'created_at': timestamp,
-                },
-            )
-            return _decorate(store['works'][work_id])
-        return None
+            return None
 
 
 def permission_summary(lib, *, catalog: dict | None = None) -> dict:
@@ -1477,11 +2174,12 @@ def permission_summary(lib, *, catalog: dict | None = None) -> dict:
     cat = _catalog_for(lib, catalog)
     store = _read_store(lib.state)
     works = _catalog_mapping(cat, 'works')
+    by_work = _acquisitions_by_work(cat)
     by_origin: dict[str, int] = {}
     local_only_ids: list[str] = []
     external_allowed_ids: list[str] = []
     for work_id in sorted(works):
-        resolved = _work_permission_from_store(store, cat, work_id)
+        resolved = _work_permission_from_store(store, cat, work_id, acquisitions_by_work=by_work)
         origin = resolved['origin']
         by_origin[origin] = by_origin.get(origin, 0) + 1
         if resolved['is_local_only']:
@@ -1500,6 +2198,7 @@ def permission_summary(lib, *, catalog: dict | None = None) -> dict:
 def list_work_permissions(lib, *, catalog: dict | None = None) -> list[dict]:
     cat = _catalog_for(lib, catalog)
     store = _read_store(lib.state)
+    by_work = _acquisitions_by_work(cat)
     items = []
     for work_id, work in sorted(
         _catalog_mapping(cat, 'works').items(),
@@ -1508,12 +2207,18 @@ def list_work_permissions(lib, *, catalog: dict | None = None) -> list[dict]:
         items.append({
             'work_id': work_id,
             'title': work.get('title', work_id) if isinstance(work, dict) else work_id,
-            **_work_permission_from_store(store, cat, work_id),
+            **_work_permission_from_store(store, cat, work_id, acquisitions_by_work=by_work),
         })
     return items
 
 
-def review_coverage_summary(lib, works: dict | None = None, *, catalog: dict | None = None) -> dict:
+def review_coverage_summary(
+    lib,
+    works: dict | None = None,
+    *,
+    catalog: dict | None = None,
+    local_only_ids: set[str] | list[str] | None = None,
+) -> dict:
     """Honest AI metadata review coverage separating local-only skips from unreviewed eligible books."""
     cat = _catalog_for(lib, catalog)
     if works is not None:
@@ -1522,7 +2227,10 @@ def review_coverage_summary(lib, works: dict | None = None, *, catalog: dict | N
         work_map = works
     else:
         work_map = _catalog_mapping(cat, 'works')
-    restricted = local_only_work_ids(lib, catalog=cat) & set(work_map)
+    if local_only_ids is None:
+        restricted = local_only_work_ids(lib, catalog=cat) & set(work_map)
+    else:
+        restricted = set(local_only_ids) & set(work_map)
     eligible = set(work_map) - restricted
 
     ai_reviewed: set[str] = set()

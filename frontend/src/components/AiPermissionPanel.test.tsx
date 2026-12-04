@@ -463,4 +463,116 @@ describe('AiPermissionPanel', () => {
     expect(screen.getByRole('alert')).toHaveTextContent(/Confirm that this source/i);
     expect(requests).toHaveLength(0);
   });
+
+  it('submits the permission version captured when the editor opened even after a concurrent prop update', async () => {
+    const user = userEvent.setup();
+    const { rerender, client, requests } = renderPanel({
+      permission: {
+        permission: 'external_allowed',
+        permission_label: 'External AI allowed',
+        is_local_only: false,
+        allows_external_ai: true,
+        origin: 'user_choice',
+        origin_label: 'User choice',
+        reason: 'Initial open state.',
+        recorded: true,
+        version: 1,
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Change AI processing permission' }));
+    await user.clear(screen.getByLabelText('Reason'));
+    await user.type(screen.getByLabelText('Reason'), 'Keep draft targeting version 1.');
+
+    // Simulate a background refetch updating the prop to version 2 while the editor stays open.
+    rerender(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/books/work_1']}>
+          <AiPermissionPanel
+            entityId="work_1"
+            actionPath="/books/work_1/ai-permission"
+            permission={{
+              permission: 'local_only',
+              permission_label: 'Local only',
+              is_local_only: true,
+              allows_external_ai: false,
+              origin: 'institutional_license',
+              origin_label: 'Institutional or library license',
+              reason: 'Concurrent restriction to version 2.',
+              recorded: true,
+              version: 2,
+            }}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await user.click(
+      screen.getByRole('checkbox', {
+        name: /I confirm this source’s license or terms allow external AI processing/i,
+      }),
+    );
+    await user.click(screen.getByRole('button', { name: 'Confirm and allow external AI' }));
+
+    await waitFor(() => expect(requests).toHaveLength(1));
+    expect(requests[0].fields.version).toBe('1');
+  });
+
+  it('announces both save notice and separate reconciliation warning when returned on 200 OK', async () => {
+    const user = userEvent.setup();
+    renderPanel(
+      {
+        permission: {
+          permission: 'external_allowed',
+          permission_label: 'External AI allowed',
+          is_local_only: false,
+          allows_external_ai: true,
+          origin: 'default',
+          origin_label: 'Library default (unrestricted source)',
+          reason: '',
+          recorded: false,
+          version: 0,
+        },
+      },
+      (fields) =>
+        Response.json({
+          page: 'book',
+          title: 'Synthetic Book',
+          nav: 'books',
+          data: {
+            work: { id: 'work_1', title: 'Synthetic Book', author: '', sections: [] },
+            section_offset: 0,
+            outline: null,
+            ai_permission: {
+              permission: fields.permission,
+              permission_label: 'Local only',
+              is_local_only: true,
+              allows_external_ai: false,
+              origin: fields.origin,
+              origin_label: 'User choice',
+              reason: fields.reason,
+              recorded: true,
+              version: 1,
+            },
+            message: '',
+            error: '',
+            permission_message: 'AI processing permission saved as Local only.',
+            permission_error: 'Linked intake jobs could not all be updated immediately.',
+            refresh_failed: false,
+          },
+        } satisfies UiPage),
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Change AI processing permission' }));
+    await user.click(screen.getByRole('radio', { name: /Local only/i }));
+    await user.type(screen.getByLabelText('Reason'), 'Restrict locally.');
+    await user.click(screen.getByRole('button', { name: 'Save AI processing permission' }));
+
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(/saved as Local only/i),
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      /Linked intake jobs could not all be updated immediately/i,
+    );
+  });
 });

@@ -191,7 +191,11 @@ def dispatch_embed_openai(fn, state, texts, *, scope='pilot', source_file_ids=No
 def embed_openai(state, texts, scope='pilot', *, source_file_ids=None, source_work_ids=None):
     from openai import OpenAI
     import tiktoken
-    from .ai_permissions import ExternalAIProhibitedError, require_sources_external_allowed
+    from .ai_permissions import (
+        ExternalAIProhibitedError,
+        external_ai_dispatch_guard,
+        require_sources_external_allowed,
+    )
 
     def check_sources():
         if (source_file_ids is not None or source_work_ids is not None) and not source_file_ids and not source_work_ids:
@@ -229,18 +233,24 @@ def embed_openai(state, texts, scope='pilot', *, source_file_ids=None, source_wo
             before_reserve=check_sources,
         )
         try:
-            check_sources()
+            with external_ai_dispatch_guard(
+                state,
+                file_ids=source_file_ids,
+                work_ids=source_work_ids,
+                operation='OpenAI semantic embedding',
+            ):
+                check_sources()
+                try:
+                    # Omitting encoding_format lets the SDK request compact base64 and
+                    # decode it to floats before our unchanged shape/row/finite checks.
+                    response = client.embeddings.create(model=OPENAI_MODEL, dimensions=OPENAI_DIMENSIONS, input=texts)
+                except Exception as exc:
+                    # Timeouts may be billable; never echo provider messages, request
+                    # bodies, URLs, headers, or credential fragments from their causes.
+                    raise RuntimeError(f'OpenAI embedding request failed ({_exception_types(exc)}); its reservation is retained. Exact search remains available.') from None
         except ExternalAIProhibitedError:
             budget.settle(reservation, 0)
             raise
-        try:
-            # Omitting encoding_format lets the SDK request compact base64 and
-            # decode it to floats before our unchanged shape/row/finite checks.
-            response = client.embeddings.create(model=OPENAI_MODEL, dimensions=OPENAI_DIMENSIONS, input=texts)
-        except Exception as exc:
-            # Timeouts may be billable; never echo provider messages, request
-            # bodies, URLs, headers, or credential fragments from their causes.
-            raise RuntimeError(f'OpenAI embedding request failed ({_exception_types(exc)}); its reservation is retained. Exact search remains available.') from None
         budget.settle(reservation, response.usage.total_tokens)
     finally:
         try:
@@ -423,6 +433,10 @@ def semantic_search(lib, query, engine, limit=60, scope='monthly'):
         if any(info.get(key) != value for key, value in config.items()):
             raise ValueError('Embedding configuration changed; rebuild the pilot before querying.')
         _check_local_limit([query], 'query')
+        from .ai_permissions import is_external_semantic_engine, local_only_work_ids
+        restricted_works = local_only_work_ids(lib) if is_external_semantic_engine(engine) else set()
+        if restricted_works and not (set(manifest.get('work_ids', [])) - restricted_works):
+            return []
         cache = folder / 'queries' / canonical_hash(config)
         path = cache / (canonical_hash({'query': query, 'kind': 'query', 'config': config}) + '.npy')
         if path.exists():
@@ -438,12 +452,14 @@ def semantic_search(lib, query, engine, limit=60, scope='monthly'):
         if folder.resolve() not in index_path.parents:
             raise ValueError('Pilot index path is outside its engine directory.')
         index = Index.restore(str(index_path), view=True)
-        matches = index.search(vector, min(max(1, int(limit)), len(windows), 200))
+        target_limit = min(max(1, int(limit)), len(windows), 200)
+        fetch_k = len(windows) if restricted_works else target_limit
+        matches = index.search(vector, fetch_k)
         seen = set()
         results = []
         for match in matches:
             w = windows[int(match.key)]
-            if w['passage_id'] in seen:
+            if w['work_id'] in restricted_works or w['passage_id'] in seen:
                 continue
             try:
                 lib.read(w['passage_id'], context=0)
@@ -451,4 +467,6 @@ def semantic_search(lib, query, engine, limit=60, scope='monthly'):
                 continue  # changed/removed passages cannot become current evidence
             seen.add(w['passage_id'])
             results.append({'passage_id': w['passage_id'], 'work_id': w['work_id'], 'distance': float(match.distance), 'window_id': w['id']})
+            if len(results) >= target_limit:
+                break
         return results

@@ -660,7 +660,11 @@ async def _make_client(key):
 
 
 async def _suggest(library, context, *, allow_external=True, should_continue=None, checkpoint=None, on_checkpoint=None):
-    from .ai_permissions import ExternalAIProhibitedError, require_external_ai_allowed
+    from .ai_permissions import (
+        ExternalAIProhibitedError,
+        external_ai_dispatch_guard,
+        require_external_ai_allowed,
+    )
     from .review_assessments import validate_assessments, local_isbns, isbn, local_edition_fallback
     target = context.get('target') if isinstance(context, dict) else None
     work_id = target.get('work_id') if isinstance(target, dict) else None
@@ -796,21 +800,36 @@ async def _suggest(library, context, *, allow_external=True, should_continue=Non
             checkpoint['in_flight'] = stage
             checkpoint['request_fingerprints'][stage] = fingerprint
             save_checkpoint()
-            remaining = None
-            def before_start():
-                nonlocal remaining
-                require_external_ai_allowed(library, work_id, operation='AI metadata review')
-                remaining = request_window()
+            dispatch_guard = external_ai_dispatch_guard(
+                library.state,
+                work_ids=[work_id],
+                operation='AI metadata review',
+            )
+            entered_guard = False
             try:
-                local_call(budget.begin_review_stage, reservation, stage, before_start=before_start)
-            except (ReviewPaused, TimeoutError, ExternalAIProhibitedError):
-                # The locked preflight ran before the ledger's start marker;
-                # this stage was never dispatched and needs no uncertain hold.
-                checkpoint['in_flight'] = None
-                checkpoint['request_fingerprints'].pop(stage, None)
-                save_checkpoint()
-                raise
-            response = _plain(await asyncio.wait_for(client.responses.create(**parameters), timeout=remaining))
+                remaining = None
+                def before_start():
+                    nonlocal remaining
+                    require_external_ai_allowed(library, work_id, operation='AI metadata review')
+                    remaining = request_window()
+                try:
+                    local_call(dispatch_guard.__enter__)
+                    entered_guard = True
+                    local_call(budget.begin_review_stage, reservation, stage, before_start=before_start)
+                except (ReviewPaused, TimeoutError, ExternalAIProhibitedError):
+                    if entered_guard:
+                        entered_guard = False
+                        dispatch_guard.__exit__(None, None, None)
+                    # The locked preflight ran before the ledger's start marker;
+                    # this stage was never dispatched and needs no uncertain hold.
+                    checkpoint['in_flight'] = None
+                    checkpoint['request_fingerprints'].pop(stage, None)
+                    save_checkpoint()
+                    raise
+                response = _plain(await asyncio.wait_for(client.responses.create(**parameters), timeout=remaining))
+            finally:
+                if entered_guard:
+                    dispatch_guard.__exit__(None, None, None)
             if response.get('model') not in (None, MODEL) and not str(response.get('model')).startswith(MODEL+'-'):
                 raise ValueError('The provider returned an unexpected model; its cost reservation is retained.')
             if response.get('service_tier') not in (None, 'default'):

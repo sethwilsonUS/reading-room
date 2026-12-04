@@ -207,7 +207,7 @@ def register_intake_routes(app, library, page, form, call, identifier):
         listing = _page([_summary(row) for row in rows], offset)
         return page(request, 'intake_list.html', title='Book intake', nav='intake', listing=listing)
 
-    async def render(request, identity, *, offset=0, changes_offset=0, work='', view='all', message='', error='', permission_message='', permission_error='', status_code=200, skipped=None):
+    async def render(request, identity, *, offset=0, changes_offset=0, work='', view='all', message='', error='', permission_message='', permission_error='', saved_permission=None, allow_stale_work=False, status_code=200, skipped=None):
         from .intake_curation import automatic_changes
         from .intake import TERMINAL
         if view not in {'all', 'attention'}:
@@ -220,11 +220,34 @@ def register_intake_routes(app, library, page, form, call, identifier):
         discrepancies = [str(item.get('reason') or item.get('message') or item.get('description') or display_value(item))
                          if isinstance(item, dict) else str(item) for item in job.get('discrepancies', [])[:20]]
         ai_permission = job.get('ai_processing_permission') or {}
+        if saved_permission is not None and isinstance(ai_permission, dict):
+            if ai_permission.get('unavailable'):
+                permission_message = (
+                    'Your AI processing permission change was saved, but the current permission state '
+                    'could not be verified on refresh. Reload before making another change.'
+                )
+            elif (
+                ai_permission.get('version') != saved_permission.get('version')
+                or ai_permission.get('permission') != saved_permission.get('permission')
+            ):
+                current_label = ai_permission.get('permission_label') or (
+                    'Local only' if ai_permission.get('is_local_only') else 'External AI allowed'
+                )
+                permission_message = (
+                    f'Your AI processing permission change was saved, but a newer edit superseded it; '
+                    f'showing the current permission ({current_label}).'
+                )
         view_state = _intake_view_state(
             job, ai_permission, work=work, view=view, offset=offset, identity=identity, terminal=TERMINAL,
         )
         if work and work not in view_state['work_ids']:
-            raise HTTPException(404, 'This book is not part of this intake.')
+            if allow_stale_work:
+                work = ''
+                view_state = _intake_view_state(
+                    job, ai_permission, work=work, view=view, offset=offset, identity=identity, terminal=TERMINAL,
+                )
+            else:
+                raise HTTPException(404, 'This book is not part of this intake.')
         targets = view_state['targets']
         counts = view_state['counts']
         target_page = view_state['target_page']
@@ -282,7 +305,18 @@ def register_intake_routes(app, library, page, form, call, identifier):
                     return 0
             view_offset = _nonneg_int(data.get('offset', request.query_params.get('offset', '0')))
             view_changes_offset = _nonneg_int(data.get('changes_offset', request.query_params.get('changes_offset', '0')))
-            view_work = str(data.get('work', request.query_params.get('work', '')) or '')
+            raw_work = str(data.get('work', request.query_params.get('work', '')) or '')
+            current_work_ids = set(
+                _intake_view_state(
+                    _summary(current),
+                    current.get('ai_processing_permission') or {},
+                    work='',
+                    view='all',
+                    offset=0,
+                    identity=intake_id,
+                )['work_ids']
+            )
+            view_work = raw_work if raw_work in current_work_ids else ''
             raw_view = str(data.get('view', request.query_params.get('view', 'all')) or 'all')
             view_mode = raw_view if raw_view in {'all', 'attention'} else 'all'
             render_kwargs = {
@@ -290,6 +324,7 @@ def register_intake_routes(app, library, page, form, call, identifier):
                 'changes_offset': view_changes_offset,
                 'work': view_work,
                 'view': view_mode,
+                'allow_stale_work': True,
             }
             try:
                 perm_version = int(data.get('version', ''))
@@ -321,13 +356,29 @@ def register_intake_routes(app, library, page, form, call, identifier):
             except ValueError as exc:
                 return await render(request, intake_id, **render_kwargs, permission_error=str(exc), status_code=400)
             updated_perm = updated_job.get('ai_processing_permission') or {}
-            msg = (
-                'AI processing permission saved as Local only. This source will not be sent to external AI providers.'
-                if updated_perm.get('is_local_only')
-                else 'AI processing permission saved as External AI allowed. No paid processing was started automatically.'
-            )
+            saved_acq_perm = updated_perm.get('saved_acquisition_permission')
+            if isinstance(saved_acq_perm, dict) and updated_perm.get('is_local_only') and not saved_acq_perm.get('is_local_only'):
+                msg = (
+                    'Saved External AI allowed for this acquisition, but the book remains Local only '
+                    'because another linked copy is still restricted. Edit the book’s AI processing '
+                    'permission to review all copies.'
+                )
+            else:
+                msg = (
+                    'AI processing permission saved as Local only. This source will not be sent to external AI providers.'
+                    if updated_perm.get('is_local_only')
+                    else 'AI processing permission saved as External AI allowed. No paid processing was started automatically.'
+                )
+            reconcile_warning = str(updated_perm.get('reconciliation_warning') or '')
             try:
-                return await render(request, intake_id, **render_kwargs, permission_message=msg)
+                return await render(
+                    request,
+                    intake_id,
+                    **render_kwargs,
+                    permission_message=msg,
+                    permission_error=reconcile_warning,
+                    saved_permission=updated_perm,
+                )
             except Exception as exc:
                 from pydantic import ValidationError
                 if isinstance(exc, ValidationError):
@@ -373,7 +424,7 @@ def register_intake_routes(app, library, page, form, call, identifier):
                     message='',
                     error='',
                     permission_message=msg + ' The page could not refresh every detail; reload before making another change.',
-                    permission_error='',
+                    permission_error=reconcile_warning,
                     refresh_failed=True,
                     skipped=[],
                     attention_url=_url(intake_id, work=fallback_work, view='attention') + '#intake-targets',

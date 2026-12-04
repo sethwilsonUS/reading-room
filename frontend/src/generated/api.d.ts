@@ -7150,7 +7150,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiError"];
+                    "application/json": components["schemas"]["BookPage"] | components["schemas"]["UiError"];
                 };
             };
             /** @description Forbidden */
@@ -10362,7 +10362,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiError"];
+                    "application/json": components["schemas"]["IntakeDetailPage"] | components["schemas"]["UiError"];
                 };
             };
             /** @description Forbidden */

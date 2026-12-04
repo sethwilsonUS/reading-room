@@ -110,6 +110,8 @@ def run(args):
                 if not args.path: raise ValueError('Provide --path for one book file or folder.')
                 if args.context and args.context.stat().st_size>1_000_000: raise ValueError('Intake context must be at most one million bytes.')
                 return lib.intake(args.path,json.loads(args.context.read_text()) if args.context else None,review_metadata=args.review_metadata,local_only=args.local_only,ai_permission=args.ai_permission,ai_permission_reason=args.ai_permission_reason,ai_permission_origin=args.ai_permission_origin,confirm_less_restrictive=args.confirm_less_restrictive)
+            if any((args.ai_permission is not None,args.ai_permission_reason is not None,args.ai_permission_origin is not None,args.confirm_less_restrictive)):
+                raise ValueError('AI permission flags apply only to `intake add`; use `library ai-permission set` to change an existing intake or book.')
             if args.action=='status': return lib.intake_status(args.intake_id)
             if not args.intake_id: raise ValueError('Provide the intake identifier from intake status.')
             if args.action=='review': return lib.review_intake(args.intake_id,expected_version=args.version)

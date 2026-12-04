@@ -930,7 +930,16 @@ def refresh_acquisition_statuses(lib, cat, *, published=None):
                 empty &= set(active['allowed_file_ids'])
     changed = False
     external_engine = is_external_semantic_engine(settings.get('engine'))
-    restricted_works = local_only_work_ids(lib, catalog=cat) if external_engine else set()
+    permission_store_unreadable = False
+    if external_engine:
+        try:
+            restricted_works = local_only_work_ids(lib, catalog=cat)
+        except (OSError, ValueError):
+            # Fail closed during local exact-sync status refresh when permission state is unreadable.
+            restricted_works = set(cat.get('works', {}))
+            permission_store_unreadable = True
+    else:
+        restricted_works = set()
     for acquisition in cat.get('acquisitions', {}).values():
         before = dict(acquisition)
         files = grouped.get(acquisition['id'], [])
@@ -948,7 +957,9 @@ def refresh_acquisition_statuses(lib, cat, *, published=None):
             acquisition['semantic_engine'] = settings.get('engine')
         if is_skipped_local_only:
             acquisition['semantic_limitations'] = [
-                'Skipped from external semantic indexing because this source is marked local-only (AI processing permission).'
+                'Skipped from external semantic indexing because the AI processing permission store could not be verified.'
+                if permission_store_unreadable
+                else 'Skipped from external semantic indexing because this source is marked local-only (AI processing permission).'
             ]
         elif ready and text_ready:
             current_files = True
@@ -1007,8 +1018,22 @@ def status(lib):
     settings = _settings(lib)
     catalog = lib._catalog()
     total_works = set(catalog.get('works', {}))
-    restricted_works = local_only_work_ids(lib, catalog=catalog)
-    restricted_files = local_only_file_ids(lib, catalog=catalog)
+    permission_store_unavailable = False
+    try:
+        restricted_works = local_only_work_ids(lib, catalog=catalog)
+    except (OSError, ValueError):
+        # Fail closed on unreadable permission state so local exact search and status remain usable.
+        restricted_works = set(total_works)
+        permission_store_unavailable = True
+    restricted_files = (
+        {
+            fid
+            for fid, rec in catalog.get('files', {}).items()
+            if isinstance(rec, dict) and isinstance(rec.get('work_id'), str) and rec['work_id'] in restricted_works
+        }
+        if restricted_works
+        else set()
+    )
     root = _root(lib)
     if not settings.get('enabled') or not settings.get('full_build_approved'):
         retained = read_json(lib.state / 'semantic.json', {'coverage_books': 0, 'engine': None})
@@ -1047,7 +1072,8 @@ def status(lib):
                 'eligible_unindexed_books': eligible_unindexed,
                 'local_only_books': len(restricted_works),
                 'local_only_skipped_books': len(skipped_works),
-                'local_only_skipped_files': skipped_files}
+                'local_only_skipped_files': skipped_files,
+                **({'permission_store_unavailable': True} if permission_store_unavailable else {})}
     engine = settings.get('engine')
     external = is_external_semantic_engine(engine)
     skipped_works = restricted_works if external else set()
@@ -1092,6 +1118,7 @@ def status(lib):
         if rec.get('available') and rec.get('state') == 'ready' and fid in skipped_file_set
     )
     result = {'state': 'pending_update' if pending else 'ready', 'engine': engine,
+              **({'permission_store_unavailable': True} if permission_store_unavailable else {}),
               'scope': active.get('scope', 'whole library') if available else 'whole library',
               'source_scope': active.get('source_scope', 'whole_library') if available else None,
               'excluded_source_files': len(excluded), 'full_build_approved': True,

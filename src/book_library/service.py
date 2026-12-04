@@ -109,7 +109,7 @@ class Library:
                     found[str(p)]={'size':st.st_size,'mtime_ns':st.st_mtime_ns}
         return found
 
-    def _bootstrap(self,cat):
+    def _bootstrap(self,cat,*,warnings=None):
         before=compact(cat)
         source=read_json(self.root/'.catalog/library.json',{})
         books=source.get('books',[]) if isinstance(source,dict) else source
@@ -195,7 +195,20 @@ class Library:
             elif acquisition['record']!=enriched:
                 acquisition.setdefault('previous_records',[]).append(acquisition['record']); acquisition['record']=enriched
             from .ai_permissions import bind_acquisition_to_work
-            bind_acquisition_to_work(self, acquisition['id'], workid, acquisition_record=acquisition, locked=True)
+            try:
+                bind_acquisition_to_work(self, acquisition['id'], workid, acquisition_record=acquisition, locked=True)
+            except (OSError, ValueError) as exc:
+                if warnings is not None:
+                    warnings.append({
+                        'kind': 'ai_permission_bind',
+                        'work_id': workid,
+                        'acquisition_id': acquisition['id'],
+                        'message': (
+                            'Could not bind durable AI processing permission for this acquisition '
+                            'because the permission store needs repair. External AI processing remains '
+                            f'blocked until repaired ({type(exc).__name__}).'
+                        ),
+                    })
             for order,metadata in enumerate(b.get('files',[])):
                 path=metadata['path']
                 file=next((f for f in cat['files'].values() if f['path']==path or path in f.get('previous_paths',[])),None) or rename_matches.get(path)
@@ -334,7 +347,8 @@ class Library:
             old_catalog_signature=catalog_signature(cat)
             old_file_fingerprints=_work_file_fingerprints(cat)
             old_work_records=copy.deepcopy(cat.get('works',{}))
-            bootstrapped=self._bootstrap(cat)
+            permission_warnings=[]
+            bootstrapped=self._bootstrap(cat,warnings=permission_warnings)
             inventory=self._inventory()  # Complete scan must succeed before missing-file tombstones.
             bypath={f['path']:f for f in cat['files'].values()}
             missing=[f for f in cat['files'].values() if f['path'] not in inventory]
@@ -402,7 +416,7 @@ class Library:
                 from .storage_maintenance import maintain_exact_generations, maintain_structure_caches
                 exact_retention=maintain_exact_generations(self)
                 retention=maintain_structure_caches(self)
-                return {'changed':False,'extracted':0,'generation':current['generation'],'seconds':round(time.perf_counter()-start,3),'errors':errors,'exact_retention':exact_retention,'structure_retention':retention}
+                return {'changed':False,'extracted':0,'generation':current['generation'],'seconds':round(time.perf_counter()-start,3),'errors':errors,'exact_retention':exact_retention,'structure_retention':retention,**({'warnings':permission_warnings} if permission_warnings else {})}
             if not checked_exact:
                 _check_exact_space(post_init=True)
             cat['updated_at']=now()
@@ -555,7 +569,7 @@ class Library:
             from .storage_maintenance import maintain_exact_generations, maintain_structure_caches
             exact_retention=maintain_exact_generations(self)
             retention=maintain_structure_caches(self)
-            return {'changed':True,'extracted':extracted,'generation':gen,'rebuilt_works':len(new_shards),'reused_works':len(reused_works),'seconds':round(time.perf_counter()-start,3),'errors':errors,'exact_retention':exact_retention,'structure_retention':retention}
+            return {'changed':True,'extracted':extracted,'generation':gen,'rebuilt_works':len(new_shards),'reused_works':len(reused_works),'seconds':round(time.perf_counter()-start,3),'errors':errors,'exact_retention':exact_retention,'structure_retention':retention,**({'warnings':permission_warnings} if permission_warnings else {})}
 
     @staticmethod
     def _section_evidence(file,block,following=''):
@@ -825,7 +839,7 @@ class Library:
         result['disk']=disk_space_report(self)
         from .ai_permissions import permission_summary, review_coverage_summary
         result['ai_permissions']=permission_summary(self,catalog=cat)
-        result['ai_review']=review_coverage_summary(self,works,catalog=cat)
+        result['ai_review']=review_coverage_summary(self,works,catalog=cat,local_only_ids=set(result['ai_permissions']['local_only_work_ids']))
         from .citation_status import metadata_coverage
         result['citations']=metadata_coverage(works,edits,local_only_work_ids=result['ai_permissions']['local_only_work_ids'])
         source_signature=catalog_signature(cat)
@@ -1203,8 +1217,11 @@ class Library:
             w['sections_total']=db.execute('SELECT count(*) FROM sections WHERE work_id=?',(id,)).fetchone()[0]
             w['next_section_offset']=section_offset+section_limit if section_offset+section_limit<w['sections_total'] else None
             w['previous_section_offset']=max(0,section_offset-section_limit) if section_offset else None
-        from .ai_permissions import work_permission
-        w['ai_processing_permission']=work_permission(self,id)
+        from .ai_permissions import unavailable_permission, work_permission
+        try:
+            w['ai_processing_permission']=work_permission(self,id)
+        except (OSError, ValueError):
+            w['ai_processing_permission']=unavailable_permission()
         return w
 
     def _filter_work(self,w,filters):
@@ -1329,7 +1346,10 @@ class Library:
                     if semcoverage.get('pending'):warnings.append('Semantic indexing has pending changes; exact search includes the current text index. Stale semantic candidates are excluded.')
                     if semcoverage.get('local_only_skipped_books',0)>0:
                         skipped=semcoverage['local_only_skipped_books']
-                        warnings.append(f"{skipped} local-only {'source is' if skipped==1 else 'sources are'} excluded from external semantic search; exact search covers {'it' if skipped==1 else 'them'} locally.")
+                        warnings.append(
+                            f"{skipped} local-only {'source is' if skipped==1 else 'sources are'} excluded from "
+                            "external semantic search; exact search covers local-only files that are present and unchanged."
+                        )
                 else:
                     from .semantic import semantic_search
                     semantic_results=semantic_search(self,query,engine,limit=60)

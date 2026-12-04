@@ -40,7 +40,7 @@ Replace `INTAKE_ID` with the actual returned identifier. Refresh explicitly for 
 | `--review-metadata` | Request automatic metadata review for this intake, even if the future-import default is off. Accepted spending limits are required. |
 | `--no-review-metadata` | Skip automatic metadata review; already-enabled semantic indexing may still run. |
 | `--local-only` | Skip both paid stages for this intake. Do not combine it with review overrides. |
-| `--ai-permission local-only` / `external-allowed` | Record a durable per-source **AI processing permission** (pair with `--ai-permission-reason` and optional `--ai-permission-origin`). |
+| `--ai-permission local-only` / `external-allowed` | Record a durable per-source **AI processing permission** (optional `--ai-permission-reason` overrides the planner's default reason; optional `--ai-permission-origin` records the origin). |
 | `--confirm-less-restrictive` | Explicitly confirm overriding a licensed-library `local-only` default or changing an existing `local-only` source to `external-allowed`. |
 
 `--local-only` is an operation choice (**local-only intake**), not a permanent prohibition on indexing that book. A later explicitly requested full-library semantic sync can include it. Another book's intake does not silently pull an earlier local-only import into paid processing: its semantic stage covers the selected book plus unchanged files already represented in the published authorized index.

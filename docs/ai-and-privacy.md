@@ -17,7 +17,7 @@ The application is a local service, not a cloud library account. Review the prov
 
 ## Per-source AI processing permission
 
-Every source carries an **AI processing permission** stored in durable private state (`local-only` or `external-allowed`) together with its recorded origin (for example, `institutional_license`, `publisher_terms`, or `user_choice`) and reason. It follows the source across index rebuilds, storage compaction, and migrations.
+Every source has an effective **AI processing permission** (`local-only` or `external-allowed`). An ordinary source without a saved choice resolves to `external-allowed` (`recorded: false`, `version: 0`), while recorded choices—together with their origin (for example, `institutional_license`, `publisher_terms`, or `user_choice`) and reason—are stored in durable private state and follow the source across index rebuilds, storage compaction, and migrations.
 
 Sources marked **Local only** are never sent to an external AI provider — neither for external semantic embeddings, AI metadata review, nor cloud read-aloud voices — regardless of library defaults or saved authorizations. Local reading, on-device read-aloud voices, exact-text search, manual editing, and citation verification remain available. Coverage reports in `library status`, `library semantic status`, and the Reading Room **Library status** and **Book intake** screens distinguish skipped local-only sources from eligible unindexed or unreviewed books.
 

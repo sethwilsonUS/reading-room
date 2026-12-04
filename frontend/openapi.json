@@ -7363,7 +7363,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/BookPage"
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiError"
+                    }
+                  ],
+                  "title": "Response 400 Ui Update Book Ai Permission Post Books Work Id Ai Permission"
                 }
               }
             },
@@ -22687,7 +22695,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/IntakeDetailPage"
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiError"
+                    }
+                  ],
+                  "title": "Response 400 Ui Intake Action Post Intake Intake Id Action"
                 }
               }
             },

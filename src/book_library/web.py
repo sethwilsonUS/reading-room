@@ -324,14 +324,33 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
 
     async def render_book(request: Request, work_id: str, *, section_offset: int = 0, outline_offset: int = 0,
                           message: str = "", error: str = "", permission_message: str = "", permission_error: str = "",
+                          saved_permission: dict | None = None,
                           status_code: int = 200) -> HTMLResponse:
         work = await call("book", _identifier(work_id), section_offset=section_offset, section_limit=100)
         if not work:
             raise HTTPException(404, "That book is not in the current library.")
+        ai_permission = work.get("ai_processing_permission")
+        if saved_permission is not None and isinstance(ai_permission, dict):
+            if ai_permission.get("unavailable"):
+                permission_message = (
+                    "Your AI processing permission change was saved, but the current permission state "
+                    "could not be verified on refresh. Reload before making another change."
+                )
+            elif (
+                ai_permission.get("version") != saved_permission.get("version")
+                or ai_permission.get("permission") != saved_permission.get("permission")
+            ):
+                current_label = ai_permission.get("permission_label") or (
+                    "Local only" if ai_permission.get("is_local_only") else "External AI allowed"
+                )
+                permission_message = (
+                    f"Your AI processing permission change was saved, but a newer edit superseded it; "
+                    f"showing the current permission ({current_label})."
+                )
         outline = await call("contents", work_id, offset=outline_offset, limit=100) if hasattr(library, "contents") else None
         return page(request, "book.html", status_code=status_code, title=work.get("title", "Book"), nav="books",
                     work=work, section_offset=section_offset, outline=outline,
-                    ai_permission=work.get("ai_processing_permission"), message=message, error=error,
+                    ai_permission=ai_permission, message=message, error=error,
                     permission_message=permission_message, permission_error=permission_error)
 
     @app.get("/books/{work_id}", response_class=HTMLResponse)
@@ -385,8 +404,17 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
             if updated["is_local_only"]
             else "AI processing permission saved as External AI allowed. No paid processing was started automatically."
         )
+        reconcile_warning = str(updated.get("reconciliation_warning") or "")
         try:
-            return await render_book(request, work_id, section_offset=section_offset, outline_offset=outline_offset, permission_message=notice)
+            return await render_book(
+                request,
+                work_id,
+                section_offset=section_offset,
+                outline_offset=outline_offset,
+                permission_message=notice,
+                permission_error=reconcile_warning,
+                saved_permission=updated,
+            )
         except Exception as exc:
             from pydantic import ValidationError
             if isinstance(exc, ValidationError):
@@ -413,7 +441,7 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
                 message="",
                 error="",
                 permission_message=notice + " The page could not refresh every detail; reload before making another change.",
-                permission_error="",
+                permission_error=reconcile_warning,
                 refresh_failed=True,
             )
 

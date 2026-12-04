@@ -87,6 +87,7 @@ export function AiPermissionPanel({
   const [origin, setOrigin] = useState<EditableOrigin>(toEditableOrigin(permission.origin));
   const [reason, setReason] = useState(currentRecorded ? currentReason : '');
   const [confirmedLessRestrictive, setConfirmedLessRestrictive] = useState(false);
+  const [draftVersion, setDraftVersion] = useState(currentVersion);
   const [busy, setBusy] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
@@ -219,6 +220,7 @@ export function AiPermissionPanel({
   const confirmHelpId = `${baseId}-confirm-help`;
 
   function openEditor() {
+    setDraftVersion(currentVersion);
     setSelectedPermission(currentPermission);
     setOrigin(toEditableOrigin(permission.origin));
     setReason(currentRecorded ? currentReason : '');
@@ -271,7 +273,7 @@ export function AiPermissionPanel({
         actionPath,
         {
           ...(extraFields ?? {}),
-          version: String(currentVersion),
+          version: String(draftVersion),
           permission: selectedPermission,
           origin,
           reason: trimmedReason,
@@ -302,7 +304,7 @@ export function AiPermissionPanel({
                   },
                   ai_permission: updatedPage.data.ai_permission,
                   permission_message: updatedPage.data.permission_message,
-                  permission_error: '',
+                  permission_error: text(updatedPage.data.permission_error),
                   refresh_failed: true,
                 },
               };
@@ -339,7 +341,7 @@ export function AiPermissionPanel({
                   can_request_review: updatedPage.data.can_request_review,
                   retry_semantic: updatedPage.data.retry_semantic,
                   permission_message: updatedPage.data.permission_message,
-                  permission_error: '',
+                  permission_error: text(updatedPage.data.permission_error),
                   refresh_failed: true,
                 },
               };
@@ -351,12 +353,16 @@ export function AiPermissionPanel({
         }
         const serverMessage =
           text(updatedPage.data.permission_message) || text(updatedPage.data.message);
+        const serverWarning = text(updatedPage.data.permission_error);
         announceStatus(
           serverMessage ||
             (selectedPermission === 'local_only'
               ? 'AI processing permission saved as Local only.'
               : 'AI processing permission saved as External AI allowed. No paid processing was started.'),
         );
+        if (serverWarning) {
+          announceError(serverWarning);
+        }
       } else {
         announceStatus('AI processing permission saved.');
       }

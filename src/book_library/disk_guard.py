@@ -1903,7 +1903,7 @@ def _estimate_artifacts_with_context(
             if projected_index_bytes == 0 and projected_snapshot_bytes == 0 and expansion_cache == 0 and pilot_import == 0:
                 semantic_peak_bytes = max(semantic_peak_bytes, EMPTY_EXACT_SCHEMA_BYTES)
     else:
-        if allowed_file_ids is not None:
+        if allowed_file_ids is not None or restricted_fids:
             target_weight = sum(ready_w[fid] for fid in target_fids if fid in ready_w)
             if current_exact_bytes > 0 and total_ready_weight > 0 and target_weight > 0:
                 exact_base = math.ceil(current_exact_bytes * (target_weight / total_ready_weight)) + incremental_exact_base

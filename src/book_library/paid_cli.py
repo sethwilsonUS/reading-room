@@ -23,7 +23,7 @@ def add_parsers(subparsers):
     ai_perm.add_argument('target_id', nargs='?', help='Book (work) ID or intake ID')
     ai_perm.add_argument('--permission', choices=['local-only', 'external-allowed', 'local_only', 'external_allowed'])
     ai_perm.add_argument('--reason', help='Reason for this AI processing permission')
-    ai_perm.add_argument('--origin', choices=['institutional_license', 'publisher_terms', 'user_choice'], default='user_choice')
+    ai_perm.add_argument('--origin', choices=['institutional_license', 'publisher_terms', 'user_choice'], default=None)
     ai_perm.add_argument('--version', type=int, help='Expected permission version for optimistic concurrency')
     ai_perm.add_argument(
         '--confirm-less-restrictive',
@@ -38,6 +38,16 @@ def run(lib, args):
     from .budget import Budget
     if args.command == 'ai-permission':
         if args.action == 'status':
+            if any((
+                args.permission is not None,
+                args.reason is not None,
+                args.origin is not None,
+                args.version is not None,
+                args.confirm_less_restrictive,
+            )):
+                raise ValueError(
+                    'Use `library ai-permission set` to change an AI processing permission; `status` is read-only.'
+                )
             if not args.target_id:
                 return {
                     'summary': ai_permissions.permission_summary(lib),
@@ -67,12 +77,13 @@ def run(lib, args):
             raise ValueError('Provide --permission local-only or --permission external-allowed.')
         if not args.reason or not args.reason.strip():
             raise ValueError('Provide --reason explaining this AI processing permission.')
+        origin = args.origin or 'user_choice'
         if args.target_id.startswith('intake_'):
             return lib.set_intake_ai_permission(
                 args.target_id,
                 args.permission,
                 reason=args.reason,
-                origin=args.origin,
+                origin=origin,
                 confirm_less_restrictive=args.confirm_less_restrictive,
                 expected_version=args.version,
             )
@@ -80,7 +91,7 @@ def run(lib, args):
             args.target_id,
             args.permission,
             reason=args.reason,
-            origin=args.origin,
+            origin=origin,
             confirm_less_restrictive=args.confirm_less_restrictive,
             expected_version=args.version,
         )

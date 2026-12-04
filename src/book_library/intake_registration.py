@@ -42,7 +42,22 @@ def _context(value):
         if files is None:
             identity = book.get('bookshare_id')
             files = [f for f in raw.get('files', []) if identity is not None and str(f.get('bookshare_id')) == str(identity)]
-        raw = {**book, 'files': files or [], 'provenance': {**raw.get('provenance', {}), **book.get('provenance', {})}}
+        outer_perm = raw.get('ai_processing_permission')
+        inner_perm = book.get('ai_processing_permission')
+        if outer_perm is not None and inner_perm is not None:
+            from .ai_permissions import parse_context_permission
+            if parse_context_permission(outer_perm) != parse_context_permission(inner_perm):
+                raise ValueError('Conflicting ai_processing_permission values in intake context wrapper and book entry.')
+        merged_provenance = {**raw.get('provenance', {}), **book.get('provenance', {})}
+        for key in ('licensed_library', 'institutional_license', 'license', 'license_type', 'source_type'):
+            if key in raw and key not in book and key not in merged_provenance:
+                merged_provenance[key] = raw[key]
+        raw = {
+            **book,
+            'files': files or [],
+            'provenance': merged_provenance,
+            **({'ai_processing_permission': outer_perm} if outer_perm is not None and inner_perm is None else {}),
+        }
     provider = raw.get('provider') or ('bookshare' if raw.get('bookshare_id') else 'local')
     if not isinstance(provider, str) or not re.fullmatch(r'[a-z][a-z0-9_-]{0,79}', provider):
         raise ValueError('Use a short provider name such as local, bookshare, or publisher.')
@@ -270,6 +285,11 @@ def resolve_intake_registration(lib, prepared):
         changed = changed or any(existing.get('provenance', {}).get(key) != value for key, value in supplied['provenance'].items())
         if changed:
             raise ValueError('These files already have intake context with different information. The existing record is preserved; use its guided review to add or correct evidence instead of silently replacing the acquisition context.')
+        if 'ai_processing_permission' in supplied and supplied['ai_processing_permission'] != existing.get('ai_processing_permission'):
+            raise ValueError(
+                'These files already have an intake record with a different AI processing permission context. '
+                'The existing acquisition record is preserved; use `library ai-permission set` or the Book/Intake view to change the source permission.'
+            )
         return existing, pending
     title = supplied['metadata'].get('title') or (catalog['works'][next(iter(work_ids))]['title'] if work_ids else path.stem if path.is_file() else path.name)
     candidates = [w['id'] for w in catalog['works'].values() if w['id'] not in work_ids and
