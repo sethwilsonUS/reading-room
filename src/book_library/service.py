@@ -292,27 +292,47 @@ class Library:
             hint=Path(path).expanduser().resolve()
             if hint!=self.root and self.root not in hint.parents: raise ValueError('sync --path must be inside the library.')
         if not self.root.is_dir(): raise ValueError('Library root does not exist: '+str(self.root))
-        from .ai_permissions import permission_write_guard
+        from contextlib import ExitStack
+        from .ai_permissions import permission_write_guard, probe_work_dispatch_lock
         from .disk_guard import check_build_space, exact_build_needed
         if exact_build_needed(self,rebuild=rebuild):
             check_build_space(self,'exact')
         lock_created=not (self.state/'writer.lock').exists()
         locked_wids: list[str]=[]
+        unlockable_wids: dict[str, Exception]={}
         while True:
-            with permission_write_guard(self.state,locked_wids):
+            attempt_lock_wids=[wid for wid in locked_wids if wid not in unlockable_wids]
+            with ExitStack() as stack:
+                try:
+                    stack.enter_context(permission_write_guard(self.state,attempt_lock_wids))
+                except (OSError,ValueError) as lock_exc:
+                    if len(attempt_lock_wids)==1:
+                        unlockable_wids[attempt_lock_wids[0]]=lock_exc
+                    else:
+                        found_any=False
+                        for wid in attempt_lock_wids:
+                            probe_err=probe_work_dispatch_lock(self.state,wid)
+                            if probe_err is not None:
+                                unlockable_wids[wid]=probe_err
+                                found_any=True
+                        if not found_any:
+                            for wid in attempt_lock_wids:
+                                unlockable_wids[wid]=lock_exc
+                    continue
                 missing_or_result=self._sync_exact_under_locks(
                     path=path,
                     rebuild=rebuild,
                     start=start,
                     lock_created=lock_created,
-                    locked_wids=locked_wids,
+                    locked_wids=attempt_lock_wids,
+                    unlockable_wids=unlockable_wids,
                 )
             if isinstance(missing_or_result,list):
                 locked_wids=sorted(set(locked_wids)|set(missing_or_result))
                 continue
             return missing_or_result
 
-    def _sync_exact_under_locks(self,*,path,rebuild,start,lock_created,locked_wids):
+    def _sync_exact_under_locks(self,*,path,rebuild,start,lock_created,locked_wids,unlockable_wids=None):
         from .disk_guard import InsufficientDiskSpace, check_build_space, exact_build_needed, reword_refusal
         with writer(self.state):
             checked_exact=False
@@ -357,21 +377,57 @@ class Library:
             pending_bindings=[]
             bootstrapped=self._bootstrap(cat,pending_bindings=pending_bindings)
             if pending_bindings:
-                from .ai_permissions import bind_acquisition_to_work, restrictive_bind_work_ids
+                from .ai_permissions import (
+                    _read_store,
+                    _work_permission_from_store,
+                    bind_acquisition_to_work,
+                    restrictive_bind_work_ids,
+                )
+                unlockable = unlockable_wids or {}
                 try:
                     need_locks=restrictive_bind_work_ids(self,pending_bindings,existing_work_ids=existing_work_ids)
                 except (OSError,ValueError):
                     need_locks=[]
-                missing=[wid for wid in need_locks if wid not in locked_wids]
+                missing=[wid for wid in need_locks if wid not in locked_wids and wid not in unlockable]
                 if missing:
                     return missing
+                need_locks_set=set(need_locks)
+                blocked_unlockable=need_locks_set & set(unlockable)
+                if blocked_unlockable:
+                    try:
+                        perm_store=_read_store(self.state)
+                    except (OSError,ValueError):
+                        perm_store=None
+                    for wid in sorted(blocked_unlockable):
+                        # Only allow local exact indexing without this work's dispatch lock
+                        # when external processing remains fail-closed blocked for the work.
+                        still_blocked=(
+                            perm_store is None
+                            or _work_permission_from_store(perm_store,cat,wid)['is_local_only']
+                        )
+                        if not still_blocked:
+                            raise unlockable[wid]
                 for bind_aid,bind_wid,bind_acq in pending_bindings:
+                    if bind_wid in blocked_unlockable:
+                        lock_err=unlockable[bind_wid]
+                        permission_warnings.append({
+                            'kind': 'ai_permission_bind',
+                            'work_id': bind_wid,
+                            'acquisition_id': bind_aid,
+                            'message': (
+                                'Could not acquire the AI permission coordination lock for this acquisition '
+                                'because permission lock state needs repair. Local exact indexing continued '
+                                f'while external AI processing remains blocked ({type(lock_err).__name__}).'
+                            ),
+                        })
+                        continue
                     try:
                         bind_acquisition_to_work(
                             self,
                             bind_aid,
                             bind_wid,
                             acquisition_record=bind_acq,
+                            catalog=cat,
                             locked=True,
                             require_write_lock=bind_wid in existing_work_ids,
                         )

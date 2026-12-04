@@ -281,6 +281,7 @@ def register_intake_routes(app, library, page, form, call, identifier):
         messages = {
             'paused': 'Intake paused. An active request may finish; saved work is kept.',
             'resumed': 'Intake resumed. Only unfinished, authorized work will continue within the shared allowance.',
+            'resume_unchanged': 'No additional work was queued to resume for this intake.',
             'semantic_retry': 'Semantic indexing queued to retry. Completed heading reviews are kept.',
             'review_requested': 'Metadata review authorized for this intake. Saved results and source scope are preserved.',
             'review_unchanged': 'No additional metadata review work needed to be queued for this intake.',
@@ -491,17 +492,21 @@ def register_intake_routes(app, library, page, form, call, identifier):
                 result = await run_in_threadpool(undo_intake, library, intake_id, event_id=event, expected_version=version)
                 notice, undone, protected = 'undone', len(result.get('undone', [])), len(result.get('skipped', []))
             else:
-                from .intake import _semantic_engine_from_config, can_retry_semantic, pause_intake, resume_intake
-                await run_in_threadpool(pause_intake if action == 'pause' else resume_intake, library, intake_id, expected_version=version)
+                from .intake import pause_intake, resume_intake
+                result = await run_in_threadpool(
+                    pause_intake if action == 'pause' else resume_intake,
+                    library,
+                    intake_id,
+                    expected_version=version,
+                )
                 if action == 'pause':
                     notice = 'paused'
+                elif result.get('version') == version:
+                    notice = 'resume_unchanged'
+                elif current.get('status') == 'complete' and result.get('stage') == 'semantic':
+                    notice = 'semantic_retry'
                 else:
-                    sem_engine = await run_in_threadpool(_semantic_engine_from_config, library.state)
-                    notice = (
-                        'semantic_retry'
-                        if can_retry_semantic(current, current.get('ai_processing_permission') or {}, sem_engine)
-                        else 'resumed'
-                    )
+                    notice = 'resumed'
             return RedirectResponse(_url(intake_id, notice=notice, undone=undone, protected=protected) + '#intake-feedback', status_code=303)
         except Exception as exc:
             from .disk_guard import InsufficientDiskSpace

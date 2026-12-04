@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import sqlite3
 import sys
 from types import SimpleNamespace
 
@@ -2221,6 +2220,19 @@ def test_store_read_canonicalizes_hyphenated_local_only_spelling(tmp_path):
     assert bound['is_local_only'] is True
 
 
+def _assert_writer_lock_free(state: Path) -> None:
+    """Verify writer.lock can be acquired non-blockingly while a restricting thread waits."""
+    import fcntl as _fcntl
+    lock_path = Path(state) / 'writer.lock'
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open('a+b') as fh:
+        _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        try:
+            pass
+        finally:
+            _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+
+
 def test_external_ai_dispatch_guard_serializes_restriction_without_holding_writer_lock(tmp_path, monkeypatch):
     import threading
     from book_library.storage import writer as state_writer
@@ -2304,6 +2316,7 @@ def test_external_ai_dispatch_guard_serializes_restriction_without_holding_write
         # Synchronize on the restriction thread actually reaching the exclusive lock attempt.
         assert restrict_attempting.wait(timeout=5.0)
         assert not writer_done.wait(timeout=0.15)
+        _assert_writer_lock_free(lib.state)
         assert lib.ai_permission(open_id)['is_local_only'] is False
     finally:
         release_embed.set()
@@ -2403,6 +2416,7 @@ def test_external_ai_dispatch_guard_serializes_restriction_without_holding_write
         t_restrict2.start()
         assert restrict_attempting.wait(timeout=5.0)
         assert not writer2_done.wait(timeout=0.15)
+        _assert_writer_lock_free(lib.state)
         assert lib.ai_permission(open_id)['is_local_only'] is False
     finally:
         release_review.set()
@@ -3418,14 +3432,26 @@ def test_history_log_mode_recovery_fsync_and_concurrent_read_order(tmp_path, mon
         fsync_calls.append('ok_file')
         return real_fsync_file(path)
 
+    def fail_fsync_dir(path):
+        fsync_calls.append('fail_dir')
+        raise OSError('synthetic dir fsync failure on recovered audit row')
+
     def track_fsync_dir(path):
         fsync_calls.append('ok_dir')
         return real_fsync_dir(path)
 
+    # Directory fsync failure after file fsync succeeds must still retain the exact pending event on disk.
     monkeypatch.setattr(ai_permissions, 'fsync_file', track_fsync_file)
+    monkeypatch.setattr(ai_permissions, 'fsync_dir', fail_fsync_dir)
+    with pytest.raises(OSError):
+        ai_permissions._flush_pending_history(lib.state, ai_permissions._read_store(lib.state), persist_clear=True)
+    still_staged_after_dir_fail = read_json(lib.state / 'ai-permissions.json')
+    assert [e.get('event_id') for e in still_staged_after_dir_fail.get('pending_history', [])] == [last_event['event_id']]
+    assert fsync_calls == ['fail_file', 'ok_file', 'fail_dir']
+
     monkeypatch.setattr(ai_permissions, 'fsync_dir', track_fsync_dir)
     assert ai_permissions._flush_pending_history(lib.state, ai_permissions._read_store(lib.state), persist_clear=True) is True
-    assert 'ok_file' in fsync_calls and 'ok_dir' in fsync_calls
+    assert fsync_calls == ['fail_file', 'ok_file', 'fail_dir', 'ok_file', 'ok_dir']
     cleared_store = read_json(lib.state / 'ai-permissions.json')
     assert 'pending_history' not in cleared_store
     # Zero duplicate lines written to the history log.
@@ -3624,6 +3650,7 @@ def test_repeat_intake_and_exact_sync_bind_respect_work_dispatch_lock(tmp_path, 
         t2.start()
         assert restrict_attempting.wait(timeout=5.0)
         assert not restrict_done.wait(timeout=0.15)
+        _assert_writer_lock_free(lib.state)
         assert lib.ai_permission(open_id)['is_local_only'] is False
     finally:
         release.set()
@@ -3692,6 +3719,7 @@ def test_repeat_intake_and_exact_sync_bind_respect_work_dispatch_lock(tmp_path, 
         t4.start()
         assert restrict_attempting.wait(timeout=5.0)
         assert not sync_done.wait(timeout=0.15)
+        _assert_writer_lock_free(lib2.state)
         assert lib2.ai_permission(open_id2)['is_local_only'] is False
     finally:
         release.set()
@@ -3843,10 +3871,12 @@ def test_distinct_acquisitions_on_same_files_get_distinct_intakes_without_cross_
     src = docx(root / 'SharedSource' / 'book.docx', [('Heading1', 'Chapter 1'), 'Shared source text.'])
     lib = Library(root)
     accept_budget(lib)
-    # Submission 1: publisher copy with provider_id='edition-1', external_allowed.
+    # Submission 1: publisher copy with provider_id='edition-1', explicitly external_allowed.
     job1 = lib.intake(
         src.parent,
         context={'provider': 'publisher', 'provider_id': 'edition-1'},
+        ai_permission='external_allowed',
+        ai_permission_reason='Explicit open publisher edition.',
         review_metadata=True,
     )
     drain_once = intake.run_next(lib)  # _index
@@ -3865,11 +3895,17 @@ def test_distinct_acquisitions_on_same_files_get_distinct_intakes_without_cross_
     assert job2['id'] != job1['id']
     assert job2['acquisition_id'] != job1['acquisition_id']
     assert job2['ai_processing_permission']['is_local_only'] is True
-    # Job 1 remains stored at its own path with its own acquisition_id.
+    # Job 1 remains stored at its own path with its own acquisition_id, and both acquisitions
+    # preserve their own saved permission records without cross-overwriting edition-1.
     reloaded1 = read_json(lib.state / 'intakes' / (job1['id'] + '.json'))
     reloaded2 = read_json(lib.state / 'intakes' / (job2['id'] + '.json'))
     assert reloaded1['acquisition_id'] == job1['acquisition_id']
     assert reloaded2['acquisition_id'] == job2['acquisition_id']
+    saved_acqs = read_json(lib.state / 'ai-permissions.json')['acquisitions']
+    assert saved_acqs[job1['acquisition_id']]['permission'] == 'external_allowed'
+    assert saved_acqs[job1['acquisition_id']]['reason'] == 'Explicit open publisher edition.'
+    assert saved_acqs[job2['acquisition_id']]['permission'] == 'local_only'
+    assert saved_acqs[job2['acquisition_id']]['reason'] == 'Separate restricted acquisition.'
 
     # Repeat submission of the SAME acquisition (edition-1) reuses job1 cleanly.
     repeat1 = lib.intake(
@@ -4003,6 +4039,7 @@ def test_disarmed_retry_pending_not_requeued_on_resume_and_set_intake_permission
         t_restrict.start()
         assert lock_attempt.wait(timeout=5.0)
         assert not done.wait(timeout=0.15)
+        _assert_writer_lock_free(lib2.state)
         assert lib2.ai_permission(open_id2)['is_local_only'] is False
     finally:
         release.set()
@@ -4015,7 +4052,7 @@ def test_disarmed_retry_pending_not_requeued_on_resume_and_set_intake_permission
     assert lib2.ai_permission(open_id2)['is_local_only'] is True
 
 
-def test_worker_advances_and_refreshes_when_permission_store_is_unreadable(tmp_path):
+def test_worker_advances_and_refreshes_when_permission_store_is_unreadable(tmp_path, monkeypatch):
     root = tmp_path / 'books'
     src = docx(root / 'UnreadableWorker' / 'book.docx', [('Heading1', 'Ch 1'), 'WORKER_ADVANCES_LOCAL_4412'])
     lib = Library(root)
@@ -4023,10 +4060,25 @@ def test_worker_advances_and_refreshes_when_permission_store_is_unreadable(tmp_p
     semantic_library.configure_engine(lib, 'openai', approval_evidence='Synthetic OpenAI approval')
     job = lib.intake(src.parent, review_metadata=False)
 
+    provider_calls: list[str] = []
+
+    def fail_embed(*_a, **_kw):
+        provider_calls.append('embed')
+        raise AssertionError('External embeddings must not be called when permission store is unreadable.')
+
+    def fail_review(*_a, **_kw):
+        provider_calls.append('review')
+        raise AssertionError('External review must not be called when permission store is unreadable.')
+
+    monkeypatch.setattr(semantic, 'api_key', lambda _state: 'synthetic-key-never-sent')
+    monkeypatch.setattr(semantic, 'embed_openai', fail_embed)
+    monkeypatch.setattr(review_ai, 'suggest', fail_review)
+
     # Corrupt ai-permissions.json before running the worker through _index -> _semantic -> complete.
     (lib.state / 'ai-permissions.json').write_text('null', encoding='utf-8')
     drain(lib)
 
+    assert provider_calls == []
     final_job = read_json(lib.state / 'intakes' / (job['id'] + '.json'))
     assert final_job['status'] == 'complete'
     assert final_job['readiness']['text'] == 'ready'
@@ -4042,6 +4094,7 @@ def test_worker_advances_and_refreshes_when_permission_store_is_unreadable(tmp_p
     assert after_refresh['refresh_pending'] is False
     assert after_refresh['readiness']['semantic'] == 'skipped_local_only'
     assert after_refresh['active_operation'] is None
+    assert provider_calls == []
 
 
 def test_review_claim_aborts_if_restricted_and_loosened_after_selection(tmp_path, monkeypatch):
@@ -4267,9 +4320,9 @@ def test_review_before_start_checks_saved_pause_under_writer_lock(tmp_path, monk
 
 
 def test_monolithic_expanded_semantic_search_preserves_distance_order(tmp_path, monkeypatch):
-    import sqlite3
     from types import SimpleNamespace
     import usearch.index as usearch_index
+    from book_library.storage import open_sqlite
 
     lib, open_id, restricted_id, _, _ = two_book_library(tmp_path)
     accept_budget(lib)
@@ -4285,7 +4338,7 @@ def test_monolithic_expanded_semantic_search_preserves_distance_order(tmp_path, 
     index_path = sem_root / 'mono.usearch'
     index_path.write_bytes(b'fake')
     windows_path = sem_root / 'mono.sqlite3'
-    with sqlite3.connect(windows_path) as conn:
+    with open_sqlite(windows_path) as conn:
         conn.execute('CREATE TABLE windows (ordinal INTEGER PRIMARY KEY, passage_id TEXT, work_id TEXT, id TEXT, char_start INTEGER, char_end INTEGER)')
         conn.execute('INSERT INTO windows VALUES (0, ?, ?, "w0", 0, 50)', ('r_p0', restricted_id))
         conn.execute('INSERT INTO windows VALUES (1, ?, ?, "w1", 0, 50)', ('r_p1', restricted_id))
@@ -4373,6 +4426,10 @@ def test_upgraded_library_with_only_provenance_institutional_license_resolves_lo
 
     # First sync after upgrade must preserve provenance and bind local_only durably.
     lib.sync(semantic=False)
+    saved_store = read_json(lib.state / 'ai-permissions.json')
+    assert saved_store['works'][work_id]['permission'] == 'local_only'
+    assert saved_store['works'][work_id]['origin'] == 'institutional_license'
+    assert saved_store['acquisitions']['acq_pre_upgrade_licensed']['permission'] == 'local_only'
     perm = lib.ai_permission(work_id)
     assert perm['is_local_only'] is True
     assert perm['origin'] == 'institutional_license'
@@ -4513,3 +4570,753 @@ def test_stage_scoped_disarm_continuation_fresh_history_dir_and_unhashable_prior
     )
     job2 = lib2.intake(open_file_path2, review_metadata=False)
     assert job2['id'].startswith('intake_')
+
+
+def test_licensed_bind_advances_work_revision_past_linked_acquisition_versions(tmp_path):
+    # Case A: explicit work record at v2 with a linked acquisition at v5; binding a new
+    # unrecorded licensed acquisition must advance the work revision to v6 so stale v5 edits fail.
+    lib, open_id, _, _, _ = two_book_library(tmp_path / 'case_a')
+    cat = lib._catalog()
+    cat.setdefault('acquisitions', {})
+    cat['acquisitions']['acq_a'] = {
+        'id': 'acq_a',
+        'work_id': open_id,
+        'provider': 'publisher',
+        'provider_id': 'a-1',
+        'record': {'title': 'Open Copy A'},
+    }
+    cat['acquisitions']['acq_b'] = {
+        'id': 'acq_b',
+        'work_id': open_id,
+        'provider': 'university_library',
+        'provider_id': 'b-1',
+        'record': {'title': 'Licensed Copy B', 'provenance': {'institutional_license': True}},
+    }
+    atomic_json(lib.state / 'catalog.json', cat)
+    atomic_json(
+        lib.state / 'ai-permissions.json',
+        {
+            'schema_version': 1,
+            'works': {
+                open_id: {
+                    'permission': 'external_allowed',
+                    'reason': 'Earlier work decision.',
+                    'origin': 'user_choice',
+                    'version': 2,
+                    'confirmed_less_restrictive': True,
+                    'covered_acquisition_ids': ['acq_a'],
+                },
+            },
+            'acquisitions': {
+                'acq_a': {
+                    'permission': 'external_allowed',
+                    'reason': 'Higher-version copy A.',
+                    'origin': 'user_choice',
+                    'version': 5,
+                    'confirmed_less_restrictive': True,
+                },
+            },
+        },
+    )
+
+    bound = ai_permissions.bind_acquisition_to_work(
+        lib,
+        'acq_b',
+        open_id,
+        acquisition_record=cat['acquisitions']['acq_b'],
+        catalog=cat,
+    )
+    assert bound is not None
+    assert bound['is_local_only'] is True
+    assert bound['version'] == 6
+    saved = read_json(lib.state / 'ai-permissions.json')
+    assert saved['works'][open_id]['version'] == 6
+    assert saved['acquisitions']['acq_b']['version'] == 6
+    assert lib.ai_permission(open_id)['version'] == 6
+    with pytest.raises(PermissionConflictError):
+        lib.set_ai_permission(
+            open_id,
+            'external_allowed',
+            reason='Stale editor at version 5.',
+            origin='user_choice',
+            confirm_less_restrictive=True,
+            expected_version=5,
+        )
+
+    # Case B: no explicit work record, linked acq_a at v3; binding unrecorded licensed acq_b writes v4.
+    lib_b, open_id_b, _, _, _ = two_book_library(tmp_path / 'case_b')
+    cat_b = lib_b._catalog()
+    cat_b.setdefault('acquisitions', {})
+    cat_b['acquisitions']['acq_a'] = {
+        'id': 'acq_a',
+        'work_id': open_id_b,
+        'provider': 'publisher',
+        'provider_id': 'a-2',
+        'record': {'title': 'Open Copy A'},
+    }
+    cat_b['acquisitions']['acq_b'] = {
+        'id': 'acq_b',
+        'work_id': open_id_b,
+        'provider': 'university_library',
+        'provider_id': 'b-2',
+        'record': {'title': 'Licensed Copy B', 'provenance': {'institutional_license': True}},
+    }
+    atomic_json(lib_b.state / 'catalog.json', cat_b)
+    atomic_json(
+        lib_b.state / 'ai-permissions.json',
+        {
+            'schema_version': 1,
+            'works': {},
+            'acquisitions': {
+                'acq_a': {
+                    'permission': 'external_allowed',
+                    'reason': 'Open copy A.',
+                    'origin': 'user_choice',
+                    'version': 3,
+                    'confirmed_less_restrictive': True,
+                },
+            },
+        },
+    )
+    bound_b = ai_permissions.bind_acquisition_to_work(
+        lib_b,
+        'acq_b',
+        open_id_b,
+        acquisition_record=cat_b['acquisitions']['acq_b'],
+        catalog=cat_b,
+    )
+    assert bound_b is not None and bound_b['version'] == 4
+    assert read_json(lib_b.state / 'ai-permissions.json')['works'][open_id_b]['version'] == 4
+    with pytest.raises(PermissionConflictError):
+        lib_b.set_ai_permission(
+            open_id_b,
+            'external_allowed',
+            reason='Stale editor at version 3.',
+            origin='user_choice',
+            confirm_less_restrictive=True,
+            expected_version=3,
+        )
+
+    # Case C: no explicit work record, linked acq_a at v5 (external_allowed), stored acq_b at v5 (local_only);
+    # binding acq_b advances work revision past v5 so a pre-bind v5 editor conflicts.
+    lib_c, open_id_c, _, _, _ = two_book_library(tmp_path / 'case_c')
+    cat_c = lib_c._catalog()
+    cat_c.setdefault('acquisitions', {})
+    cat_c['acquisitions']['acq_a'] = {
+        'id': 'acq_a',
+        'work_id': open_id_c,
+        'provider': 'publisher',
+        'provider_id': 'a-3',
+        'record': {'title': 'Open Copy A'},
+    }
+    cat_c['acquisitions']['acq_b'] = {
+        'id': 'acq_b',
+        'work_id': open_id_c,
+        'provider': 'publisher',
+        'provider_id': 'b-3',
+        'record': {'title': 'Restricted Copy B'},
+    }
+    atomic_json(lib_c.state / 'catalog.json', cat_c)
+    atomic_json(
+        lib_c.state / 'ai-permissions.json',
+        {
+            'schema_version': 1,
+            'works': {},
+            'acquisitions': {
+                'acq_a': {
+                    'permission': 'external_allowed',
+                    'reason': 'Open copy A.',
+                    'origin': 'user_choice',
+                    'version': 5,
+                    'confirmed_less_restrictive': True,
+                },
+                'acq_b': {
+                    'permission': 'local_only',
+                    'reason': 'Restricted copy B.',
+                    'origin': 'user_choice',
+                    'version': 5,
+                    'confirmed_less_restrictive': False,
+                },
+            },
+        },
+    )
+    bound_c = ai_permissions.bind_acquisition_to_work(lib_c, 'acq_b', open_id_c, catalog=cat_c)
+    assert bound_c is not None and bound_c['is_local_only'] is True and bound_c['version'] == 6
+    with pytest.raises(PermissionConflictError):
+        lib_c.set_ai_permission(
+            open_id_c,
+            'external_allowed',
+            reason='Stale editor at version 5.',
+            origin='user_choice',
+            confirm_less_restrictive=True,
+            expected_version=5,
+        )
+
+
+def test_uncovered_licensed_acquisition_blocks_external_ai_when_sibling_copy_is_external_allowed(tmp_path):
+    lib, open_id, _, _, _ = two_book_library(tmp_path)
+    cat = lib._catalog()
+    cat['acquisitions'] = {
+        'acq_open': {
+            'id': 'acq_open',
+            'work_id': open_id,
+            'provider': 'publisher',
+            'provider_id': 'open-copy',
+            'record': {'title': 'Open Copy'},
+        },
+        'acq_licensed_unrecorded': {
+            'id': 'acq_licensed_unrecorded',
+            'work_id': open_id,
+            'provider': 'local',
+            'provider_id': 'licensed-copy',
+            'record': {'title': 'Licensed Copy', 'provenance': {'institutional_license': True}},
+        },
+    }
+    atomic_json(lib.state / 'catalog.json', cat)
+    # No explicit store['works'][open_id]; only acq_open has a saved external_allowed record.
+    atomic_json(
+        lib.state / 'ai-permissions.json',
+        {
+            'schema_version': 1,
+            'works': {},
+            'acquisitions': {
+                'acq_open': {
+                    'permission': 'external_allowed',
+                    'reason': 'Saved open copy.',
+                    'origin': 'user_choice',
+                    'version': 1,
+                    'confirmed_less_restrictive': True,
+                },
+            },
+        },
+    )
+
+    perm = lib.ai_permission(open_id)
+    assert perm['is_local_only'] is True
+    assert perm['origin'] == 'institutional_license'
+    with pytest.raises(ExternalAIProhibitedError):
+        ai_permissions.require_external_ai_allowed(lib, open_id, operation='semantic indexing')
+    with pytest.raises(ExternalAIProhibitedError):
+        ai_permissions.require_sources_external_allowed(
+            lib.state,
+            work_ids=[open_id],
+            operation='embeddings',
+        )
+
+    # When the sibling copy is unrestricted, the saved external_allowed allowance is preserved.
+    cat['acquisitions']['acq_licensed_unrecorded']['record'] = {'title': 'Unrestricted Copy'}
+    atomic_json(lib.state / 'catalog.json', cat)
+    allowed_perm = lib.ai_permission(open_id)
+    assert allowed_perm['allows_external_ai'] is True
+    ai_permissions.require_external_ai_allowed(lib, open_id, operation='semantic indexing')
+
+
+def test_pre_index_intake_permission_matches_work_revision_and_skips_corrupt_prior_missing_id(tmp_path):
+    lib, open_id, _, _, _ = two_book_library(tmp_path / 'pre_index_rev')
+    open_file_path = Path(next(rec['path'] for rec in lib._catalog()['files'].values() if rec['work_id'] == open_id))
+
+    # Queue intake BEFORE indexing so job['work_ids'] == [] while acquisition has existing_work_ids=[open_id].
+    job = lib.intake(open_file_path, review_metadata=False)
+    assert job['work_ids'] == []
+    acq_rec = read_json(lib.state / 'acquisitions' / (job['acquisition_id'] + '.json'))
+    assert open_id in acq_rec['existing_work_ids']
+
+    # Restrict the indexed work to local_only (version 1) while intake is still pre-index.
+    lib.set_ai_permission(open_id, 'local_only', reason='Restricted before intake indexed.', origin='institutional_license')
+
+    status = lib.intake_status(job['id'])
+    assert status['ai_processing_permission']['is_local_only'] is True
+    assert status['ai_processing_permission']['version'] == 1
+    assert status['readiness']['metadata_review'] == 'skipped_local_only'
+
+    # Stale expected_version=0 is rejected; the displayed version=1 succeeds cleanly.
+    with pytest.raises(PermissionConflictError):
+        lib.set_intake_ai_permission(
+            job['id'],
+            'external_allowed',
+            reason='Stale form.',
+            origin='user_choice',
+            confirm_less_restrictive=True,
+            expected_version=0,
+        )
+    updated = lib.set_intake_ai_permission(
+        job['id'],
+        'external_allowed',
+        reason='Verified current revision.',
+        origin='user_choice',
+        confirm_less_restrictive=True,
+        expected_version=1,
+    )
+    assert updated['ai_processing_permission']['allows_external_ai'] is True
+    assert updated['ai_processing_permission']['version'] == 2
+
+    # Corrupt acquisition JSON missing 'id' matching existing_work_ids + provider must be skipped
+    # without KeyError, and a valid sibling record must still be reused cleanly.
+    lib2, open_id2, _, _, _ = two_book_library(tmp_path / 'corrupt_missing_id')
+    open_file_path2 = Path(next(rec['path'] for rec in lib2._catalog()['files'].values() if rec['work_id'] == open_id2))
+    (lib2.state / 'acquisitions').mkdir(parents=True, exist_ok=True)
+    atomic_json(
+        lib2.state / 'acquisitions' / 'acq_missing_id.json',
+        {
+            'provider': 'local',
+            'provider_id': None,
+            'existing_work_ids': [open_id2],
+        },
+    )
+    first_job = lib2.intake(open_file_path2, review_metadata=False)
+    assert first_job['acquisition_id'].startswith('acquisition_')
+
+    # Repeating intake with the corrupt missing-id file still present reuses the single valid acquisition.
+    repeat_job = lib2.intake(open_file_path2, review_metadata=False)
+    assert repeat_job['acquisition_id'] == first_job['acquisition_id']
+    assert repeat_job['id'] == first_job['id']
+
+
+def test_resume_route_reports_actual_outcome_and_local_resume_works_with_unreadable_store(tmp_path, monkeypatch):
+    # Part A: Resume POST on a completed local-only intake when semantic engine switches from local to openai
+    # must report resume_unchanged rather than resumed or semantic_retry.
+    root = tmp_path / 'resume_notice'
+    src = docx(root / 'LocalBook' / 'book.docx', [('Heading1', 'Chapter 1'), 'LOCAL_RESUME_NOTICE_7721'])
+    lib = Library(root)
+    accept_budget(lib)
+    semantic_library.configure_engine(lib, 'local', approval_evidence='Synthetic local engine')
+    job = lib.intake(
+        src.parent,
+        ai_permission='local_only',
+        ai_permission_reason='Local-only source.',
+        review_metadata=False,
+    )
+    assert intake.run_next(lib) is True  # _index
+
+    # Place the intake in complete status with pending semantic readiness (eligible for local semantic retry).
+    job_path = lib.state / 'intakes' / (job['id'] + '.json')
+    stored = read_json(job_path)
+    stored.update(status='complete', stage='complete', active_operation=None)
+    stored['readiness']['semantic'] = 'pending'
+    atomic_json(job_path, stored)
+
+    app = create_app(lib, enable_intake_worker=False)
+    with TestClient(app, base_url=ORIGIN) as client:
+        csrf = client.get('/api/ui/bootstrap').json()['csrf']
+
+        # Case 1: Local engine active -> genuine semantic retry queues semantic stage with notice=semantic_retry.
+        v_before = read_json(job_path)['version']
+        resp_retry = client.post(
+            f"/intake/{job['id']}/resume",
+            data={'version': str(v_before), 'csrf': csrf},
+            headers={'Origin': ORIGIN},
+            follow_redirects=False,
+        )
+        assert resp_retry.status_code == 303
+        assert 'notice=semantic_retry' in resp_retry.headers['location']
+        assert read_json(job_path)['stage'] == 'semantic'
+
+        # Reset back to complete + pending semantic, then switch engine to openai BEFORE posting Resume.
+        stored2 = read_json(job_path)
+        stored2.update(status='complete', stage='complete', active_operation=None)
+        stored2['readiness']['semantic'] = 'pending'
+        atomic_json(job_path, stored2)
+        semantic_library.configure_engine(lib, 'openai', approval_evidence='Switched to external engine')
+
+        v_before2 = read_json(job_path)['version']
+        resp_unchanged = client.post(
+            f"/intake/{job['id']}/resume",
+            data={'version': str(v_before2), 'csrf': csrf},
+            headers={'Origin': ORIGIN},
+            follow_redirects=False,
+        )
+        assert resp_unchanged.status_code == 303
+        loc = resp_unchanged.headers['location']
+        assert 'notice=resume_unchanged' in loc
+        assert 'notice=resumed' not in loc
+        assert 'notice=semantic_retry' not in loc
+        assert read_json(job_path)['status'] == 'complete'
+        page = client.get('/api/ui' + loc.split('#', 1)[0]).json()
+        assert 'No additional work was queued to resume' in page['data']['message']
+
+    # Part B: Paused intake at registered stage can still resume and complete local exact indexing
+    # when ai-permissions.json is unreadable, with zero external provider calls.
+    root2 = tmp_path / 'unreadable_resume'
+    src2 = docx(root2 / 'UnreadableResume' / 'book.docx', [('Heading1', 'Chapter 1'), 'UNREADABLE_RESUME_CANARY_9914'])
+    lib2 = Library(root2)
+    accept_budget(lib2)
+    semantic_library.configure_engine(lib2, 'openai', approval_evidence='Synthetic OpenAI approval')
+    job2 = lib2.intake(src2.parent, review_metadata=False)
+    lib2.pause_intake(job2['id'])
+
+    provider_calls: list[str] = []
+    monkeypatch.setattr(semantic, 'api_key', lambda _state: 'synthetic-key-never-sent')
+    monkeypatch.setattr(semantic, 'embed_openai', lambda *_a, **_kw: provider_calls.append('embed') or pytest.fail('Must not call embed_openai'))
+    monkeypatch.setattr(review_ai, 'suggest', lambda *_a, **_kw: provider_calls.append('review') or pytest.fail('Must not call review_ai.suggest'))
+
+    (lib2.state / 'ai-permissions.json').write_text('null', encoding='utf-8')
+    resumed = lib2.resume_intake(job2['id'])
+    assert resumed['status'] == 'queued'
+    assert resumed['ai_processing_permission']['unavailable'] is True
+    drain(lib2)
+
+    assert provider_calls == []
+    final2 = read_json(lib2.state / 'intakes' / (job2['id'] + '.json'))
+    assert final2['status'] == 'complete'
+    assert final2['readiness']['text'] == 'ready'
+    assert final2['readiness']['semantic'] == 'skipped_local_only'
+    assert lib2.search('UNREADABLE_RESUME_CANARY_9914', engine='exact')['direct']
+
+
+def test_local_semantic_build_ignores_unrelated_paid_blocker_and_monolithic_search_stops_early(tmp_path, monkeypatch):
+    # Part A: Local semantic indexing continues even while another intake is paused as a paid review blocker.
+    root = tmp_path / 'local_sem_blocker'
+    src_a = docx(root / 'BookA' / 'a.docx', [('Heading1', 'Chapter 1'), 'Blocker book prose.'])
+    src_b = docx(root / 'BookB' / 'b.docx', [('Heading1', 'Chapter 1'), 'Local semantic book prose.'])
+    lib = Library(root)
+    accept_budget(lib)
+    semantic_library.configure_engine(lib, 'local', approval_evidence='Synthetic local semantic')
+
+    job_a = lib.intake(src_a.parent, review_metadata=True)
+    assert intake.run_next(lib) is True  # _index A
+    job_a_path = lib.state / 'intakes' / (job_a['id'] + '.json')
+    stored_a = read_json(job_a_path)
+    stored_a.update(status='paused', stage='reviewing', reason_code='budget', reason='Monthly limit reached.')
+    stored_a['readiness']['semantic'] = 'ready'
+    stored_a['readiness']['metadata_review'] = 'pending'
+    atomic_json(job_a_path, stored_a)
+
+    job_b = lib.intake(src_b.parent, review_metadata=False)
+    assert intake.run_next(lib) is True  # _index B
+    assert intake._may_continue(lib, job_b['id'], external_provider=False, stage='semantic') is True
+    assert intake._may_continue(lib, job_b['id'], external_provider=True, stage='semantic') is False
+
+    observed_continue: list[bool] = []
+
+    def fake_build_index(lib_arg, *, should_continue=None, **_kwargs):
+        assert should_continue is not None
+        observed_continue.append(should_continue())
+        return {'generation': 'gen_local_test', 'windows': 1}
+
+    monkeypatch.setattr(semantic_library, 'build_index', fake_build_index)
+    assert intake.run_next(lib) is True  # _semantic B must NOT be blocked by A's paid pause
+    assert observed_continue == [True]
+    after_b = read_json(lib.state / 'intakes' / (job_b['id'] + '.json'))
+    assert after_b['readiness']['semantic'] == 'ready'
+    assert after_b['status'] != 'paused'
+
+    # Part B: Monolithic search with info['work_ids'] excluding all restricted works stops early at limit
+    # without scanning extra candidates or expanding candidate_k.
+    import usearch.index as usearch_index
+
+    lib2, open_id, restricted_id, _, _ = two_book_library(tmp_path / 'mono_early_stop')
+    accept_budget(lib2)
+    semantic_library.configure_engine(lib2, 'openai', approval_evidence='Synthetic OpenAI approval')
+    assert lib2.ai_permission(restricted_id)['is_local_only'] is True
+
+    sem_root = semantic_library._root(lib2)
+    sem_root.mkdir(parents=True, exist_ok=True)
+    (sem_root / 'mono_open.usearch').write_bytes(b'fake')
+    windows_path = sem_root / 'mono_open.sqlite3'
+    with open_sqlite(windows_path) as conn:
+        conn.execute('CREATE TABLE windows (ordinal INTEGER PRIMARY KEY, passage_id TEXT, work_id TEXT, id TEXT, char_start INTEGER, char_end INTEGER)')
+        for i in range(6):
+            conn.execute('INSERT INTO windows VALUES (?, ?, ?, ?, 0, 50)', (i, f'open_p{i}', open_id, f'w{i}'))
+        conn.commit()
+
+    read_calls: list[str] = []
+    monkeypatch.setattr(lib2, 'read', lambda pid, **_kw: read_calls.append(pid) or {'passage_id': pid})
+    info = {
+        'generation': 'gen_mono_open',
+        'engine': 'openai',
+        'config': {'engine': 'openai', 'model': semantic.OPENAI_MODEL, 'dimensions': semantic.OPENAI_DIMENSIONS},
+        'windows': 6,
+        'work_ids': [open_id],
+        'index_file': 'mono_open.usearch',
+        'windows_file': 'mono_open.sqlite3',
+        'scope': 'whole library',
+    }
+    monkeypatch.setattr(semantic_library, '_current', lambda _lib: info)
+    monkeypatch.setattr(semantic_library, '_query_vector', lambda *_a, **_kw: [0.1] * semantic.OPENAI_DIMENSIONS)
+
+    search_calls: list[tuple[int, bool]] = []
+
+    class RecordingIndex:
+        ndim = semantic.OPENAI_DIMENSIONS
+
+        def __len__(self):
+            return 6
+
+        def search(self, _vec, k, exact=False):
+            search_calls.append((k, exact))
+            return [SimpleNamespace(key=i, distance=0.1 * (i + 1)) for i in range(6)]
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(usearch_index.Index, 'restore', staticmethod(lambda *_a, **_kw: RecordingIndex()))
+    hits = semantic_library._search(lib2, 'synthetic query', limit=2)
+    assert [h['passage_id'] for h in hits] == ['open_p0', 'open_p1']
+    assert len(search_calls) == 1
+    assert read_calls == ['open_p0', 'open_p1']
+
+
+def test_disarmed_continuation_replays_once_and_recovered_budget_failure_preserves_retry_pending(tmp_path, monkeypatch):
+    import copy
+    import hashlib
+
+    # Part A: Disarmed queued continuation with cached local checkpoint replays once, applies saved
+    # local suggestions, moves target to non-runnable not_requested without looping or calling provider,
+    # and can be requeued by explicit Request Review.
+    root = tmp_path / 'disarmed_replay'
+    src = docx(
+        root / 'DisarmedReplay' / 'book.docx',
+        [('Heading1', 'Publication'), 'Published by Synthetic Press. ISBN 978-0-12-345678-9.', ('Heading1', 'Ch 1'), 'Substantive chapter prose.'],
+    )
+    lib = Library(root)
+    accept_budget(lib)
+    job = lib.intake(src.parent, review_metadata=True)
+    assert intake.run_next(lib) is True  # _index
+    assert intake.run_next(lib) is True  # _semantic (disabled)
+
+    job_path = lib.state / 'intakes' / (job['id'] + '.json')
+    stored = read_json(job_path)
+    work_id = stored['work_ids'][0]
+    ctx = lib.review_context(work_id)
+    local_req, _ = review_ai._local_request(ctx)
+    local_fp = hashlib.sha256(json.dumps(local_req, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+    pub_ev = next(e for e in ctx['evidence'] if 'Synthetic Press' in e.get('text', ''))
+    cached_local_response = {
+        'model': review_ai.MODEL,
+        'service_tier': 'default',
+        'status': 'completed',
+        'output': [{
+            'type': 'message',
+            'content': [{
+                'type': 'output_text',
+                'text': json.dumps({
+                    'suggestions': [{
+                        'field': 'bibliography.publisher',
+                        'value_json': json.dumps('Synthetic Press'),
+                        'confidence': 'high',
+                        'rationale': 'Publication page names Synthetic Press as publisher.',
+                        'scope_supported': True,
+                        'evidence': [{'source_id': pub_ev['id'], 'quote': 'Published by Synthetic Press.'}],
+                    }],
+                    'assessments': [],
+                    'unresolved': [{'field': 'bibliography.year', 'reason': 'Needs external verification.'}],
+                }),
+            }],
+        }],
+    }
+    checkpoint = {
+        'version': 1,
+        'revision': ctx['revision'],
+        'allow_external': True,
+        'model': review_ai.MODEL,
+        'prompt_version': review_ai.PROMPT_VERSION,
+        'responses': {'local': cached_local_response},
+        'request_fingerprints': {'local': local_fp},
+        'elapsed_seconds': 0,
+        'in_flight': None,
+        'reservations': [],
+    }
+    work_target = next(t for t in stored['targets'] if t['scope'] == 'work')
+    for t in stored['targets']:
+        if t['id'] != work_target['id']:
+            t['status'] = 'not_requested'
+    work_target.update(
+        status='generated',
+        continuation_pending=True,
+        attempts=1,
+        attempt_id='intake_attempt_disarm_cp',
+        generation_id='intake_attempt_disarm_cp',
+        revision=ctx['revision'],
+        coverage={'complete': True},
+    )
+    paused_result = {
+        'status': 'partial',
+        'failure_reason': 'paused',
+        'suggestions': [],
+        'unresolved': [],
+        'assessments': [],
+        'model': review_ai.MODEL,
+    }
+    result_path = intake._result_path(lib, stored, work_target)
+    work_target['result_file'] = str(result_path.relative_to(lib.state))
+    atomic_json(result_path, paused_result)
+    atomic_json(intake._checkpoint_path(lib, stored, work_target), copy.deepcopy(checkpoint))
+    atomic_json(job_path, stored)
+
+    # Restrict then loosen with confirmation -> disarms review while keeping the cached continuation.
+    lib.set_ai_permission(work_id, 'local_only', reason='Temporarily local.', origin='user_choice')
+    lib.set_ai_permission(
+        work_id,
+        'external_allowed',
+        reason='Verified terms.',
+        origin='user_choice',
+        confirm_less_restrictive=True,
+    )
+    disarmed = read_json(job_path)
+    assert disarmed.get('review_disarmed_by_permission_change') is True
+    assert next(t for t in disarmed['targets'] if t['id'] == work_target['id'])['status'] == 'generated'
+
+    async def forbid_client(_key):
+        pytest.fail('Must not open provider client when replaying disarmed checkpoint')
+
+    monkeypatch.setattr(review_ai, '_make_client', forbid_client)
+    monkeypatch.setattr(review_ai, 'api_key', lambda _state: pytest.fail('Must not read API key during disarmed replay'))
+
+    # Drain must replay cached local response once, apply saved suggestions, settle cleanly without looping.
+    drain(lib, limit=10)
+    assert intake.run_next(lib) is False
+
+    settled = read_json(job_path)
+    settled_target = next(t for t in settled['targets'] if t['id'] == work_target['id'])
+    assert settled['status'] == 'complete'
+    assert settled_target['status'] == 'not_requested'
+    assert settled_target['continuation_pending'] is False
+    draft = read_json(lib.state / 'reviews' / (work_id + '.json'), {})
+    assert any(s.get('field') == 'bibliography.publisher' and s.get('value') == 'Synthetic Press' for s in draft.get('suggestions', []))
+    assert any(u.get('field') == 'bibliography.year' for u in draft.get('unresolved', []))
+
+    # Explicit Request Review requeues the unfinished target cleanly.
+    reauthorized = lib.review_intake(job['id'])
+    assert next(t for t in reauthorized['targets'] if t['id'] == work_target['id'])['status'] == 'queued'
+
+    # Part B: Recovering a saved generated result with failure_reason='budget' after source becomes
+    # local_only preserves retry_pending and budget reason_code without blocking other external intakes.
+    root2 = tmp_path / 'recover_budget'
+    src_budget = docx(root2 / 'BudgetBook' / 'book.docx', [('Heading1', 'Ch 1'), 'Budget recovery text.'])
+    src_other = docx(root2 / 'OtherBook' / 'book.docx', [('Heading1', 'Ch 1'), 'Other open book text.'])
+    lib2 = Library(root2)
+    accept_budget(lib2)
+    job_budget = lib2.intake(src_budget.parent, review_metadata=True)
+    assert intake.run_next(lib2) is True  # _index
+    assert intake.run_next(lib2) is True  # _semantic (disabled)
+
+    jb_path = lib2.state / 'intakes' / (job_budget['id'] + '.json')
+    jb = read_json(jb_path)
+    wid_b = jb['work_ids'][0]
+    ctx_b = lib2.review_context(wid_b)
+    wt_b = next(t for t in jb['targets'] if t['scope'] == 'work')
+    wt_b.update(
+        status='generated',
+        continuation_pending=False,
+        attempts=1,
+        attempt_id='intake_attempt_budget_saved',
+        generation_id='intake_attempt_budget_saved',
+        revision=ctx_b['revision'],
+        coverage={'complete': True},
+    )
+    saved_budget_result = {
+        'status': 'partial',
+        'failure_reason': 'budget',
+        'suggestions': [],
+        'unresolved': [{'field': 'bibliography.publisher', 'reason': 'Stopped at spending limit.'}],
+        'assessments': [],
+        'model': review_ai.MODEL,
+    }
+    res_b_path = intake._result_path(lib2, jb, wt_b)
+    wt_b['result_file'] = str(res_b_path.relative_to(lib2.state))
+    review_jobs.begin_generation(lib2, wid_b, ctx_b['revision'], 'intake_attempt_budget_saved')
+    atomic_json(res_b_path, saved_budget_result)
+    atomic_json(jb_path, jb)
+
+    # Mark source local_only BEFORE recovering the saved budget failure.
+    lib2.set_ai_permission(wid_b, 'local_only', reason='Restricted before recovery.', origin='institutional_license')
+    assert intake.run_next(lib2) is True  # recovers saved generated result
+
+    recovered = read_json(jb_path)
+    rec_target = next(t for t in recovered['targets'] if t['id'] == wt_b['id'])
+    assert rec_target['status'] == 'retry_pending'
+    assert recovered['status'] == 'paused'
+    assert recovered['reason_code'] == 'budget'
+
+    # Local-only paused budget job must NOT block another external intake.
+    job_other = lib2.intake(src_other.parent, review_metadata=True)
+    assert 'paid_blocked_by' not in lib2.intake_status(job_other['id'])
+
+    # After restoring permission with confirmation, explicit Request Review requeues retry_pending.
+    lib2.set_ai_permission(
+        wid_b,
+        'external_allowed',
+        reason='Permission restored.',
+        origin='user_choice',
+        confirm_less_restrictive=True,
+    )
+    rearmed = lib2.review_intake(job_budget['id'])
+    assert next(t for t in rearmed['targets'] if t['id'] == wt_b['id'])['status'] == 'queued'
+
+
+def test_exact_sync_continues_with_repair_warning_when_permission_lock_unusable(tmp_path, monkeypatch):
+    lib, open_id, _, _, _ = two_book_library(tmp_path / 'lock_unusable')
+    open_file_path = Path(next(rec['path'] for rec in lib._catalog()['files'].values() if rec['work_id'] == open_id))
+    assert lib.ai_permission(open_id)['allows_external_ai'] is True
+
+    # Seed a newly discovered licensed acquisition for the existing open work.
+    (lib.state / 'acquisitions').mkdir(parents=True, exist_ok=True)
+    atomic_json(
+        lib.state / 'acquisitions' / 'acq_lock_fail_licensed.json',
+        {
+            'schema_version': 1,
+            'id': 'acq_lock_fail_licensed',
+            'folder': str(open_file_path.parent),
+            'provider': 'university_library',
+            'provider_id': 'lock-fail-1',
+            'source_label': 'University Library e-resource',
+            'metadata': {'title': 'Open Public Domain Volume'},
+            'files': [{'path': str(open_file_path), 'sequence': 0}],
+            'provenance': {'institutional_license': True},
+            'inspection_evidence': [],
+            'discrepancies': [],
+        },
+    )
+
+    # Make the permission lock directory unusable (ordinary file instead of directory).
+    lock_dir = lib.state / 'permission-locks'
+    if lock_dir.is_dir():
+        for child in lock_dir.iterdir():
+            child.unlink()
+        lock_dir.rmdir()
+    lock_dir.write_text('not-a-directory', encoding='utf-8')
+
+    # Exact sync must succeed, emit an ai_permission_bind repair warning, preserve exact search,
+    # and keep external AI processing fail-closed blocked for the work.
+    result = lib.sync(semantic=False)
+    warnings = result.get('warnings', [])
+    assert any(w.get('kind') == 'ai_permission_bind' and w.get('work_id') == open_id for w in warnings)
+    assert lib.search('OPEN_PUBLIC_CANARY_1001', engine='exact')['direct']
+    assert lib.ai_permission(open_id)['is_local_only'] is True
+    with pytest.raises(ExternalAIProhibitedError):
+        ai_permissions.require_external_ai_allowed(lib, open_id, operation='semantic indexing')
+    with pytest.raises(ExternalAIProhibitedError):
+        with ai_permissions.external_ai_dispatch_guard(lib.state, work_ids=[open_id], operation='semantic indexing'):
+            pass
+
+    # Safety check: if a lock failure occurs for a work that would NOT remain local_only,
+    # exact sync must re-raise rather than silently bypassing the lock.
+    lib2, open_id2, _, _, _ = two_book_library(tmp_path / 'lock_unsafe_rerun')
+    open_file_path2 = Path(next(rec['path'] for rec in lib2._catalog()['files'].values() if rec['work_id'] == open_id2))
+    (lib2.state / 'acquisitions').mkdir(parents=True, exist_ok=True)
+    atomic_json(
+        lib2.state / 'acquisitions' / 'acq_unrestricted_new.json',
+        {
+            'schema_version': 1,
+            'id': 'acq_unrestricted_new',
+            'folder': str(open_file_path2.parent),
+            'provider': 'publisher',
+            'provider_id': 'unrestricted-1',
+            'source_label': 'Publisher',
+            'metadata': {'title': 'Open Public Domain Volume'},
+            'files': [{'path': str(open_file_path2), 'sequence': 0}],
+            'provenance': {},
+            'inspection_evidence': [],
+            'discrepancies': [],
+        },
+    )
+    monkeypatch.setattr(ai_permissions, 'restrictive_bind_work_ids', lambda *_a, **_kw: [open_id2])
+    lock_dir2 = lib2.state / 'permission-locks'
+    if lock_dir2.is_dir():
+        for child in lock_dir2.iterdir():
+            child.unlink()
+        lock_dir2.rmdir()
+    lock_dir2.write_text('not-a-directory', encoding='utf-8')
+    with pytest.raises((OSError, ValueError)):
+        lib2.sync(semantic=False)

@@ -32,6 +32,7 @@ from .ai_permissions import (
     parse_context_permission,
     permission_write_guard,
     plan_intake_initial_permission,
+    probe_work_dispatch_lock,
     required_write_lock_work_ids_for_acquisition,
     restrictive_bind_work_ids,
     set_acquisition_permission,
@@ -115,7 +116,7 @@ def _checkpoint_has_reusable_responses(checkpoint) -> bool:
     if not isinstance(checkpoint, dict) or checkpoint.get('in_flight'):
         return False
     responses = checkpoint.get('responses')
-    return isinstance(responses, dict) and bool(responses)
+    return isinstance(responses, dict) and responses.get('local') is not None
 
 
 def can_retry_semantic(job, ai_permission, semantic_engine) -> bool:
@@ -382,7 +383,7 @@ def _reconcile_job_permission(job, is_local_only, semantic_engine):
 
 def reconcile_intake_jobs_for_work(lib, work_id, *, catalog=None, locked=False, exclude_intake_id=None):
     """Reconcile linked intake jobs when a work's AI permission changes via Book page, intake, or CLI."""
-    from .ai_permissions import _MISSING, _iter_json_dir, _read_json_nofollow
+    from .ai_permissions import _MISSING, _assert_not_symlink, _iter_json_dir, _read_json_nofollow
     with contextlib.nullcontext() if locked else writer(lib.state):
         cat = catalog if catalog is not None else lib._catalog()
         cat_acquisitions = cat.get('acquisitions') if isinstance(cat, dict) else {}
@@ -409,7 +410,24 @@ def reconcile_intake_jobs_for_work(lib, work_id, *, catalog=None, locked=False, 
                 isinstance(wid, str) and wid == work_id for wid in job_work_ids
             )
             in_acqs = isinstance(job_acq_id, str) and job_acq_id in acq_ids
-            if not in_works and not in_acqs:
+            in_existing_acq_works = False
+            if not in_works and not in_acqs and isinstance(job_acq_id, str) and _is_safe_id(job_acq_id):
+                try:
+                    acquisitions_dir = Path(lib.state) / 'acquisitions'
+                    _assert_not_symlink(acquisitions_dir, 'Acquisitions directory', require_dir=True)
+                    raw_acq = _read_json_nofollow(
+                        acquisitions_dir / (job_acq_id + '.json'),
+                        _MISSING,
+                        label='Acquisition record',
+                    )
+                except (OSError, ValueError):
+                    raw_acq = _MISSING
+                if isinstance(raw_acq, dict):
+                    raw_existing = raw_acq.get('existing_work_ids')
+                    in_existing_acq_works = isinstance(raw_existing, list) and any(
+                        isinstance(wid, str) and wid == work_id for wid in raw_existing
+                    )
+            if not in_works and not in_acqs and not in_existing_acq_works:
                 continue
             effective = _job_permission(lib, job, catalog=cat)
             if _reconcile_job_permission(job, effective['is_local_only'], semantic_engine):
@@ -619,10 +637,7 @@ def pause_intake(lib, intake_id, expected_version=None):
         if job['status'] != 'complete':
             _pause(job, 'user', 'Paused at your request. Any request already in progress may finish; no next paid request will start.')
             _save(lib, job)
-        try:
-            perm = _job_permission(lib, job)
-        except (OSError, ValueError):
-            perm = unavailable_permission()
+        perm = _safe_job_permission(lib, job)
     return _summary(job, detail=True, permission=perm)
 
 
@@ -634,7 +649,7 @@ def resume_intake(lib, intake_id, expected_version=None):
             raise ValueError('Unselected book files appeared beside this intake. Move them out of this book’s folder or submit a new intake with an explicit complete selection before resuming.')
         if job.get('active_operation') and _worker_busy(lib):
             raise ValueError('The current intake request is still finishing. Resume after it completes.')
-        perm = _job_permission(lib, job)
+        perm = _safe_job_permission(lib, job)
         sem_cfg = _semantic_config(lib.state)
         semantic_engine = sem_cfg.get('engine') if isinstance(sem_cfg.get('engine'), str) else None
         sources_current = _sources_current(job, lib)
@@ -908,7 +923,7 @@ def _persist_checkpoint(lib, intake_id, target_id, value):
         atomic_json(_checkpoint_path(lib, job, target), value)
 
 
-def _targets(lib, job, *, locked_work_ids=None):
+def _targets(lib, job, *, locked_work_ids=None, unlockable_wids=None):
     catalog = lib._catalog()
     requested = {source['path'] for source in job['files']}
     files = [file for file in catalog['files'].values() if file['path'] in requested]
@@ -940,18 +955,31 @@ def _targets(lib, job, *, locked_work_ids=None):
     cat_acqs = catalog.get('acquisitions') if isinstance(catalog, dict) else {}
     acq_id = job.get('acquisition_id')
     acq_record = cat_acqs.get(acq_id) if isinstance(cat_acqs, dict) and isinstance(acq_id, str) else None
+    unlockable = unlockable_wids or {}
+    need_locks_set: set[str] = set()
     if locked_work_ids is not None:
         bindings = [(acq_id, work_id, acq_record) for work_id in work_ids]
         try:
             need_locks = restrictive_bind_work_ids(lib, bindings)
         except (OSError, ValueError):
             need_locks = []
-        missing = [wid for wid in need_locks if wid not in locked_work_ids]
+        need_locks_set = set(need_locks)
+        missing = [wid for wid in need_locks if wid not in locked_work_ids and wid not in unlockable]
         if missing:
             return missing
+        for wid in sorted(need_locks_set & set(unlockable)):
+            if not _safe_work_local_only(lib, wid):
+                raise unlockable[wid]
     for work_id in work_ids:
+        if work_id in need_locks_set and work_id in unlockable:
+            LOG.warning(
+                'Could not acquire AI permission coordination lock during intake indexing for %s (%s); external AI remains blocked.',
+                work_id,
+                type(unlockable[work_id]).__name__,
+            )
+            continue
         try:
-            bind_acquisition_to_work(lib, acq_id, work_id, acquisition_record=acq_record, locked=True)
+            bind_acquisition_to_work(lib, acq_id, work_id, acquisition_record=acq_record, catalog=catalog, locked=True)
         except (OSError, ValueError) as exc:
             LOG.warning(
                 'Could not bind AI processing permission during intake indexing for %s (%s).',
@@ -1103,11 +1131,29 @@ def _index(lib, intake_id):
         lib.sync(job['path'], semantic=False)
         failure_stage = 'review_targets'
         locked_wids: list[str] = []
+        unlockable_wids: dict[str, Exception] = {}
         while True:
-            with permission_write_guard(lib.state, locked_wids):
+            attempt_lock_wids = [wid for wid in locked_wids if wid not in unlockable_wids]
+            with contextlib.ExitStack() as stack:
+                try:
+                    stack.enter_context(permission_write_guard(lib.state, attempt_lock_wids))
+                except (OSError, ValueError) as lock_exc:
+                    if len(attempt_lock_wids) == 1:
+                        unlockable_wids[attempt_lock_wids[0]] = lock_exc
+                    else:
+                        found_any = False
+                        for wid in attempt_lock_wids:
+                            probe_err = probe_work_dispatch_lock(lib.state, wid)
+                            if probe_err is not None:
+                                unlockable_wids[wid] = probe_err
+                                found_any = True
+                        if not found_any:
+                            for wid in attempt_lock_wids:
+                                unlockable_wids[wid] = lock_exc
+                    continue
                 with writer(lib.state):
                     job = _load(lib, intake_id)
-                    missing_locks = _targets(lib, job, locked_work_ids=locked_wids)
+                    missing_locks = _targets(lib, job, locked_work_ids=attempt_lock_wids, unlockable_wids=unlockable_wids)
                     if missing_locks:
                         locked_wids = sorted(set(locked_wids) | set(missing_locks))
                         continue
@@ -1283,7 +1329,7 @@ def _may_continue(lib, intake_id, *, external_provider=True, stage='review'):
                 return False
             if stage == 'review' and job.get('review_disarmed_by_permission_change'):
                 return False
-        if _paid_blocker([read_json(path, {}) for path in (lib.state / 'intakes').glob('*.json')], lib):
+        if external_provider and _paid_blocker([read_json(path, {}) for path in (lib.state / 'intakes').glob('*.json')], lib):
             return False
         if not scope_current(lib, job):
             _pause(job, 'scope_changed', 'Unselected files appeared beside this book. No further paid request will start until its scope is resolved.')
@@ -1423,6 +1469,10 @@ def _review(lib, intake_id, target_id):
             if target.get('status') not in ('queued', 'generated'):
                 return
             if review_disarmed and not reusable_checkpoint:
+                target.update(status='not_requested', continuation_pending=False)
+                target.pop('reason', None)
+                job['active_operation'] = None
+                _save(lib, job)
                 return
             if rechecked_local_only and not reusable_checkpoint:
                 return
@@ -1479,15 +1529,26 @@ def _review(lib, intake_id, target_id):
         with writer(lib.state):
             job = _load(lib, intake_id)
             target = _target(job, target_id)
+            disarmed_stop = (
+                result.get('failure_reason') == 'paused'
+                and bool(
+                    job.get('review_disarmed_by_permission_change')
+                    or job.get('readiness', {}).get('metadata_review') == 'not_requested'
+                )
+            )
             # The deterministic attempt filename also recovers a crash between
             # these writes, before the compact queue record says generated.
             atomic_json(_result_path(lib, job, target), result)
-            target.update(status='generated', result_file=str(_result_path(lib, job, target).relative_to(lib.state)),
-                          continuation_pending=result.get('failure_reason') == 'paused')
+            target.update(
+                status='generated',
+                result_file=str(_result_path(lib, job, target).relative_to(lib.state)),
+                continuation_pending=(result.get('failure_reason') == 'paused' and not disarmed_stop),
+            )
             job['active_operation'] = None
             _save(lib, job)
         finish_generation(lib, target_id, generation_id, status=result.get('status', 'complete'))
     else:
+        disarmed_stop = False
         # Recover a crash after the result's atomic write but before closing its
         # provider journal. Closing it never releases an uncertain reservation.
         finish_generation(lib, target_id, target.get('generation_id', target['attempt_id']), status=result.get('status', 'complete'))
@@ -1498,11 +1559,16 @@ def _review(lib, intake_id, target_id):
         if job['status'] == 'paused' and job.get('reason_code') == 'user':
             return
         if result.get('failure_reason') == 'paused':
-            if job['status'] != 'paused':
-                job.update(status='queued', reason_code='continuation',
-                           reason='Saved review stages are queued to continue when paid work is available.')
-                _save(lib, job)
-            return
+            disarmed_stop = disarmed_stop or bool(
+                job.get('review_disarmed_by_permission_change')
+                or job.get('readiness', {}).get('metadata_review') == 'not_requested'
+            )
+            if not disarmed_stop:
+                if job['status'] != 'paused':
+                    job.update(status='queued', reason_code='continuation',
+                               reason='Saved review stages are queued to continue when paid work is available.')
+                    _save(lib, job)
+                return
     revision = target['revision']
     try:
         lib.store_review_suggestions(target_id, result, revision=revision)
@@ -1517,12 +1583,13 @@ def _review(lib, intake_id, target_id):
         _finish_target(lib, intake_id, target_id, status='stale', reason='The information changed before automatic saving. Suggestions remain available for review.')
         return
     failure = result.get('failure_reason')
-    local_only_stopped = failure == 'local_only' or (
-        source_local_only
-        and failure not in ('uncertain', 'source_changed')
+    local_only_stopped = failure == 'local_only'
+    disarmed_stopped = bool(disarmed_stop)
+    failed_request = (
+        not local_only_stopped
+        and not disarmed_stopped
         and (result.get('status') in ('partial', 'unavailable', 'failed') or bool(failure))
     )
-    failed_request = (not local_only_stopped) and (result.get('status') in ('partial', 'unavailable', 'failed') or bool(failure))
     if receipt.get('needs_review') or result.get('unresolved'):
         outcome = 'needs_evidence'
     elif not target.get('coverage', {}).get('complete'):
@@ -1534,11 +1601,14 @@ def _review(lib, intake_id, target_id):
         job = _load(lib, intake_id)
         target = _target(job, target_id)
         target.update(
-            status='retry_pending' if failed_request else outcome,
+            status='retry_pending' if failed_request else 'not_requested' if disarmed_stopped else outcome,
+            continuation_pending=False,
             application=compact_receipt,
             reason=(
                 'Partial results were preserved. Resume explicitly to try the unfinished review again.'
                 if failed_request
+                else 'Saved review stages were applied; remaining external review stages were not started because review was disarmed after a permission change. Request review explicitly to continue.'
+                if disarmed_stopped
                 else 'Remaining external review stages were skipped because this source is now local-only; saved local-stage results were preserved.'
                 if local_only_stopped
                 else ''
@@ -1612,6 +1682,7 @@ def run_next(lib):
                 configured = _semantic_config(lib.state)
                 if (
                     blocker
+                    and is_external_semantic_engine(configured.get('engine'))
                     and _semantic_authorized(job)
                     and not job.get('semantic_disarmed_by_permission_change')
                     and job.get('readiness', {}).get('semantic') != 'not_requested'

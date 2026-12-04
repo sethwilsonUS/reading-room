@@ -459,6 +459,18 @@ def _assert_write_locks_held(state, work_ids) -> None:
         )
 
 
+def probe_work_dispatch_lock(state, work_id: str) -> Exception | None:
+    """Return None if work_id's dispatch lock can be opened, else the OSError/ValueError."""
+    if not _is_safe_id(work_id):
+        return ValueError('Invalid work identifier for AI permission dispatch lock.')
+    try:
+        fd = _open_work_dispatch_lock(Path(state), work_id)
+    except (OSError, ValueError) as exc:
+        return exc
+    os.close(fd)
+    return None
+
+
 @contextmanager
 def permission_write_guard(state, work_ids):
     """Acquire exclusive per-work dispatch locks BEFORE writer(state) on restricting writes."""
@@ -968,29 +980,40 @@ def _work_permission_from_store(
         decorated_explicit = _decorate(explicit)
         if decorated_explicit['is_local_only']:
             return {**decorated_explicit, 'version': max(decorated_explicit['version'], work_rev)}
-        # Never let an uncovered restricted/licensed acquisition be silently weakened by an earlier work record.
+        # Never let an uncovered restricted/licensed acquisition (or newer restriction) be silently weakened.
         for acq in acquisitions:
             aid = acq.get('id')
-            if not isinstance(aid, str) or not aid or _acquisition_covered_by_work(explicit, aid):
-                continue
-            stored_acq = store['acquisitions'].get(aid)
-            if isinstance(stored_acq, dict) and normalize_permission(stored_acq['permission']) == LOCAL_ONLY:
-                return {**_decorate(stored_acq), 'version': work_rev}
-            if stored_acq is None and is_licensed_library_context(acq):
+            if isinstance(aid, str) and aid:
+                stored_acq = store['acquisitions'].get(aid)
+                covered = _acquisition_covered_by_work(explicit, aid)
+                if (
+                    isinstance(stored_acq, dict)
+                    and normalize_permission(stored_acq['permission']) == LOCAL_ONLY
+                    and (not covered or int(stored_acq.get('version', 0)) > int(explicit.get('version', 0)))
+                ):
+                    return {**_decorate(stored_acq), 'version': work_rev}
+                if not covered and stored_acq is None and is_licensed_library_context(acq):
+                    return {**_decorate(None, inferred_licensed=True), 'version': work_rev}
+            elif is_licensed_library_context(acq):
                 return {**_decorate(None, inferred_licensed=True), 'version': work_rev}
         return {**decorated_explicit, 'version': max(decorated_explicit['version'], work_rev)}
     stored_acquisitions = []
+    has_unrecorded_licensed = False
     for acq in acquisitions:
         aid = acq.get('id')
-        if not isinstance(aid, str) or not aid:
-            continue
-        stored_acq = store['acquisitions'].get(aid)
+        stored_acq = store['acquisitions'].get(aid) if isinstance(aid, str) and aid else None
         if isinstance(stored_acq, dict):
             stored_acquisitions.append(stored_acq)
+        elif is_licensed_library_context(acq):
+            has_unrecorded_licensed = True
     if stored_acquisitions:
         restricted = next((item for item in stored_acquisitions if item.get('permission') == LOCAL_ONLY), None)
-        return {**_decorate(restricted or stored_acquisitions[0]), 'version': work_rev}
-    if any(is_licensed_library_context(acq) for acq in acquisitions):
+        if restricted is not None:
+            return {**_decorate(restricted), 'version': work_rev}
+        if has_unrecorded_licensed:
+            return {**_decorate(None, inferred_licensed=True), 'version': work_rev}
+        return {**_decorate(stored_acquisitions[0]), 'version': work_rev}
+    if has_unrecorded_licensed:
         return {**_decorate(None, inferred_licensed=True), 'version': work_rev}
     work = _catalog_mapping(catalog, 'works').get(work_id)
     if isinstance(work, dict) and is_licensed_library_context(work):
@@ -1033,12 +1056,24 @@ def _acquisition_permission_from_store(
     acquisition: dict | None = None,
     acquisitions_by_work: dict[str, list[dict]] | None = None,
 ) -> dict:
+    cat_works = _catalog_mapping(cat, 'works')
     cat_acquisitions = _catalog_mapping(cat, 'acquisitions')
-    linked_works = [wid for wid in (work_ids or []) if isinstance(wid, str) and wid]
-    if not linked_works and acquisition_id:
-        cat_acq = cat_acquisitions.get(acquisition_id)
-        if isinstance(cat_acq, dict) and isinstance(cat_acq.get('work_id'), str) and cat_acq['work_id']:
-            linked_works = [cat_acq['work_id']]
+    acq_record = (
+        _load_acquisition_for_permission(lib, acquisition_id, cat_acquisitions, acquisition)
+        if (acquisition_id and _is_safe_id(acquisition_id))
+        else (acquisition if acquisition is not None else (cat_acquisitions.get(acquisition_id) if acquisition_id else None))
+    )
+    linked_works = (
+        _collect_linked_works_for_acquisition(
+            acquisition_id,
+            cat_works,
+            cat_acquisitions,
+            work_ids=work_ids,
+            acquisition=acq_record,
+        )
+        if acquisition_id
+        else [wid for wid in (work_ids or []) if isinstance(wid, str) and wid]
+    )
     stored_acq = store['acquisitions'].get(acquisition_id) if acquisition_id else None
     rev_candidates = [0]
     if isinstance(stored_acq, dict):
@@ -1064,21 +1099,6 @@ def _acquisition_permission_from_store(
             return {**recorded, 'version': effective_rev}
     if isinstance(stored_acq, dict):
         return {**_decorate(stored_acq), 'version': max(rev_candidates)}
-    acq_record = acquisition
-    if acq_record is None and acquisition_id:
-        acquisitions_dir = Path(lib.state) / 'acquisitions'
-        _assert_not_symlink(acquisitions_dir, 'Acquisitions directory', require_dir=True)
-        raw_acq = _read_json_nofollow(
-            acquisitions_dir / (acquisition_id + '.json'),
-            _MISSING,
-            label='Acquisition record',
-        )
-        if raw_acq is not _MISSING:
-            if not isinstance(raw_acq, dict):
-                raise ValueError('Acquisition record must be a JSON object.')
-            acq_record = raw_acq
-    if acq_record is None and acquisition_id:
-        acq_record = cat_acquisitions.get(acquisition_id)
     if is_licensed_library_context(acq_record):
         return {**_decorate(None, inferred_licensed=True), 'version': max(rev_candidates)}
     return {**_decorate(None), 'version': max(rev_candidates)}
@@ -2223,6 +2243,7 @@ def bind_acquisition_to_work(
     work_id: str,
     *,
     acquisition_record: dict | None = None,
+    catalog: dict | None = None,
     locked: bool = False,
     require_write_lock: bool = True,
 ) -> dict | None:
@@ -2248,18 +2269,31 @@ def bind_acquisition_to_work(
             _flush_pending_history(lib.state, store, persist_clear=True)
             acq_perm = store['acquisitions'].get(acquisition_id)
             work_perm = store['works'].get(work_id)
+            try:
+                cat = _catalog_for(lib, catalog)
+                cat_acqs = _catalog_acquisitions_for_work(cat, work_id)
+            except (OSError, ValueError):
+                cat_acqs = []
+            work_rev = _work_revision(store, work_id, cat_acqs)
+            if isinstance(acq_perm, dict):
+                work_rev = max(work_rev, int(acq_perm.get('version', 0)))
+            if isinstance(work_perm, dict):
+                for covered_aid in _str_list(work_perm.get('covered_acquisition_ids')):
+                    cov_rec = store['acquisitions'].get(covered_aid)
+                    if isinstance(cov_rec, dict):
+                        work_rev = max(work_rev, int(cov_rec.get('version', 0)))
             if isinstance(work_perm, dict):
                 covered = set(work_perm.get('covered_acquisition_ids') or [])
                 if isinstance(work_perm.get('acquisition_id'), str):
                     covered.add(work_perm['acquisition_id'])
                 # Never weaken an existing local-only work record.
                 if work_perm.get('permission') == LOCAL_ONLY:
-                    return _decorate(work_perm)
+                    return {**_decorate(work_perm), 'version': max(int(work_perm.get('version', 0)), work_rev)}
                 # Never let a distinct restricted acquisition (or newer restriction) be silently dropped.
                 if isinstance(acq_perm, dict) and acq_perm.get('permission') == LOCAL_ONLY:
                     if acquisition_id not in covered or int(acq_perm.get('version', 0)) > int(work_perm.get('version', 0)):
                         timestamp = now()
-                        next_version = max(int(work_perm.get('version', 0)), int(acq_perm.get('version', 0))) + 1
+                        next_version = max(work_rev, int(work_perm.get('version', 0)), int(acq_perm.get('version', 0))) + 1
                         restricted_record = {
                             **copy.deepcopy(acq_perm),
                             'work_id': work_id,
@@ -2297,7 +2331,7 @@ def bind_acquisition_to_work(
                     and acquisition_id not in covered
                 ):
                     timestamp = now()
-                    next_version = int(work_perm.get('version', 0)) + 1
+                    next_version = max(work_rev, int(work_perm.get('version', 0))) + 1
                     record = {
                         'permission': LOCAL_ONLY,
                         'reason': LICENSED_LIBRARY_DEFAULT_REASON,
@@ -2332,23 +2366,40 @@ def bind_acquisition_to_work(
                         },
                     )
                     return _decorate(store['works'][work_id])
-                return _decorate(work_perm)
+                return {**_decorate(work_perm), 'version': max(int(work_perm.get('version', 0)), work_rev)}
             if isinstance(acq_perm, dict):
                 covered = sorted(set(acq_perm.get('covered_acquisition_ids') or []) | {acquisition_id})
+                acq_version = int(acq_perm.get('version', 1))
+                other_rev = max(
+                    [0] + [
+                        int(store['acquisitions'][a['id']].get('version', 0))
+                        for a in cat_acqs
+                        if isinstance(a.get('id'), str)
+                        and a['id'] != acquisition_id
+                        and isinstance(store['acquisitions'].get(a['id']), dict)
+                    ]
+                )
+                bound_version = (
+                    work_rev + 1
+                    if acq_perm.get('permission') == LOCAL_ONLY and other_rev >= acq_version
+                    else max(acq_version, work_rev)
+                )
                 store['works'][work_id] = {
                     **copy.deepcopy(acq_perm),
                     'work_id': work_id,
+                    'version': bound_version,
                     'covered_acquisition_ids': covered,
                 }
                 _commit_store_and_history(lib.state, store)
                 return _decorate(store['works'][work_id])
             if acquisition_record is not None and is_licensed_library_context(acquisition_record):
                 timestamp = now()
+                next_version = work_rev + 1
                 record = {
                     'permission': LOCAL_ONLY,
                     'reason': LICENSED_LIBRARY_DEFAULT_REASON,
                     'origin': 'institutional_license',
-                    'version': 1,
+                    'version': next_version,
                     'confirmed_less_restrictive': False,
                     'inferred_licensed_default': True,
                     'created_at': timestamp,
@@ -2372,7 +2423,7 @@ def bind_acquisition_to_work(
                         'reason': LICENSED_LIBRARY_DEFAULT_REASON,
                         'origin': 'institutional_license',
                         'confirmed_less_restrictive': False,
-                        'version': 1,
+                        'version': next_version,
                         'actor': 'intake_default',
                         'created_at': timestamp,
                     },

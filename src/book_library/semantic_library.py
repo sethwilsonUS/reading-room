@@ -3302,8 +3302,14 @@ def _search(lib, query, *, limit=60):
             limit,
             restricted_works=restricted_works,
         )
-    if restricted_works and isinstance(info.get('work_ids'), list) and not (set(info['work_ids']) - restricted_works):
-        return []
+    raw_indexed_works = info.get('work_ids')
+    if isinstance(raw_indexed_works, list):
+        indexed_work_ids = {wid for wid in raw_indexed_works if isinstance(wid, str)}
+        if restricted_works and not (indexed_work_ids - restricted_works):
+            return []
+        indexed_restricted_works = restricted_works & indexed_work_ids
+    else:
+        indexed_restricted_works = restricted_works
 
     index_path = _safe_path(root, info.get('index_file'))
     windows_path = _safe_path(root, info.get('windows_file'))
@@ -3346,9 +3352,9 @@ def _search(lib, query, *, limit=60):
                         'char_start': row[3], 'char_end': row[4],
                         'distance': distance, 'scope': info.get('scope', 'whole library'),
                     }
-                    if not restricted_works and len(best_by_passage) >= limit:
+                    if not indexed_restricted_works and len(best_by_passage) >= limit:
                         break
-                if len(best_by_passage) >= limit or not restricted_works:
+                if len(best_by_passage) >= limit or not indexed_restricted_works:
                     break
                 if candidate_k >= total_windows:
                     if exact_fallback:

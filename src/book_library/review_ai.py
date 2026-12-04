@@ -676,7 +676,7 @@ async def _suggest(library, context, *, allow_external=True, should_continue=Non
         isinstance(checkpoint, dict)
         and not checkpoint.get('in_flight')
         and isinstance(checkpoint.get('responses'), dict)
-        and bool(checkpoint.get('responses'))
+        and checkpoint['responses'].get('local') is not None
     )
     if not has_reusable_checkpoint:
         require_external_ai_allowed(library, work_id, operation='AI metadata review')

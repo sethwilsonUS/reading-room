@@ -275,16 +275,21 @@ def resolve_intake_registration(lib, prepared):
     folder = catalog['works'][next(iter(work_ids))]['folder'] if work_ids else str(path.parent if path.is_file() else path)
     identity = stable('source', folder, *[f['sha256'] for f in files])
     if not context:
+        from .ai_permissions import _is_safe_id
         prior_acquisitions = []
         for prior_path in sorted((lib.state / 'acquisitions').glob('*.json')):
-            prior = read_json(prior_path, {})
-            if not isinstance(prior, dict):
+            try:
+                prior = read_json(prior_path, {})
+            except (OSError, ValueError):
+                continue
+            if not isinstance(prior, dict) or not _is_safe_id(prior.get('id')):
                 continue
             if prior.get('identity') == identity:
                 return prior, pending
             prior_acquisitions.append(prior)
         if work_ids:
             sorted_work_ids = sorted(work_ids)
+            cat_acqs = catalog.get('acquisitions') if isinstance(catalog.get('acquisitions'), dict) else {}
             work_matches = [
                 prior for prior in prior_acquisitions
                 if prior.get('provider') == supplied['provider']
@@ -293,9 +298,8 @@ def resolve_intake_registration(lib, prepared):
                     prior.get('existing_work_ids') == sorted_work_ids
                     or (
                         len(work_ids) == 1
-                        and isinstance(prior.get('id'), str)
-                        and isinstance(catalog['acquisitions'].get(prior['id']), dict)
-                        and catalog['acquisitions'][prior['id']].get('work_id') in work_ids
+                        and isinstance(cat_acqs.get(prior['id']), dict)
+                        and cat_acqs[prior['id']].get('work_id') in work_ids
                     )
                 )
             ]
