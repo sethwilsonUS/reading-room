@@ -2216,28 +2216,38 @@ def _cleanup_uncommitted_build(root: Path, generation: str | None, created_shard
     """Clean up only uncommitted artifacts from this failed/interrupted build."""
     if generation is not None:
         folder = root / 'generations' / generation
-        if folder.exists() and _plain(folder, directory=True):
-            for child in list(folder.iterdir()):
-                if _plain(child):
+        removed_folder = False
+        try:
+            if folder.exists() and _plain(folder, directory=True):
+                try:
+                    children = list(folder.iterdir())
+                except OSError:
+                    children = None
+                if children is not None:
+                    for child in children:
+                        if _plain(child):
+                            try:
+                                child.unlink(missing_ok=True)
+                            except OSError:
+                                pass
                     try:
-                        child.unlink(missing_ok=True)
+                        folder.rmdir()
                     except OSError:
                         pass
-            try:
-                folder.rmdir()
-            except OSError:
-                pass
-        if not folder.exists() and not folder.is_symlink():
+            removed_folder = not folder.exists() and not folder.is_symlink()
+        except OSError:
+            removed_folder = False
+        if removed_folder:
             gen_dir = root / 'generations'
             synced = True
-            if gen_dir.exists() or gen_dir.is_symlink():
-                if not _plain(gen_dir, directory=True):
-                    synced = False
-                else:
-                    try:
-                        _fsync_dir(gen_dir)
-                    except OSError:
+            try:
+                if gen_dir.exists() or gen_dir.is_symlink():
+                    if not _plain(gen_dir, directory=True):
                         synced = False
+                    else:
+                        _fsync_dir(gen_dir)
+            except OSError:
+                synced = False
             if synced:
                 try:
                     finish_operation(root, 'generation', generation)
@@ -2247,26 +2257,26 @@ def _cleanup_uncommitted_build(root: Path, generation: str | None, created_shard
     for shard_id in created_shards:
         removed_all = True
         for path in _shard_files(root, shard_id):
-            if path.exists() and _plain(path):
-                try:
+            try:
+                if path.exists() and _plain(path):
                     path.unlink(missing_ok=True)
-                except OSError:
+                elif path.exists() or path.is_symlink():
                     removed_all = False
-            elif path.exists() or path.is_symlink():
+            except OSError:
                 removed_all = False
         if removed_all:
             cleaned_shards.append(shard_id)
     if cleaned_shards:
         shards_dir = root / 'shards'
         synced = True
-        if shards_dir.exists() or shards_dir.is_symlink():
-            if not _plain(shards_dir, directory=True):
-                synced = False
-            else:
-                try:
-                    _fsync_dir(shards_dir)
-                except OSError:
+        try:
+            if shards_dir.exists() or shards_dir.is_symlink():
+                if not _plain(shards_dir, directory=True):
                     synced = False
+                else:
+                    _fsync_dir(shards_dir)
+        except OSError:
+            synced = False
         if synced:
             for shard_id in cleaned_shards:
                 try:
@@ -2357,7 +2367,6 @@ def _build_semantic_shard(
         )
         db.commit()
         db.execute('PRAGMA optimize')
-        db.execute('VACUUM')
     finally:
         db.close()
     os.replace(pending_db, final_db)
@@ -2381,8 +2390,8 @@ def _build_semantic_shard(
         'index_mtime_ns': idx_st.st_mtime_ns,
         'windows_mtime_ns': win_st.st_mtime_ns,
     }
-    # Peak transient overhead above final shard bytes occurs during SQLite VACUUM (~1x db size).
-    return entry, win_st.st_size
+    # Fresh write-once shard maps omit VACUUM; transient overhead is bounded by SQLite's rollback journal (<= db size + 4 KiB header).
+    return entry, win_st.st_size + 4096
 
 
 def build_index(lib, *, progress=None, force=False, batch_size=None, should_continue=None, budget_scope=None, allowed_file_ids=None, source_bindings=None):
@@ -2565,6 +2574,10 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                     )
                     phase2_cat = lib._catalog()
                     for plan in rebuilt_plans:
+                        if (lib._active() or {}).get('generation') != snapshot['exact_generation']:
+                            raise ValueError(
+                                'The exact index changed during semantic processing. Cached vectors are safe; resume to publish a current index.'
+                            )
                         eligible_passages = _load_verified_rebuilt_work_passages(
                             lib,
                             snapshot,
@@ -2648,6 +2661,10 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                         shared_bytes += _existing_shard_bytes(root, entry)
                         reused_windows += int(entry['windows'])
                     else:
+                        if (lib._active() or {}).get('generation') != snapshot['exact_generation']:
+                            raise ValueError(
+                                'The exact index changed during semantic processing. Cached vectors are safe; resume to publish a current index.'
+                            )
                         eligible_passages = _load_verified_rebuilt_work_passages(
                             lib,
                             snapshot,

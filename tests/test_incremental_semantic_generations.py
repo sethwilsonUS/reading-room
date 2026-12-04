@@ -2543,20 +2543,21 @@ def test_sharded_planning_and_estimate_stream_without_retaining_window_text(tmp_
 
     # 3. Build generation 1, reusing one pinned exact reader per pass across rebuilt works, then add a 3rd book:
     # estimate_index skips unchanged shards from segmentation.
-    loaded_sources: list[int | None] = []
+    loaded_sources: list[object] = []
     real_verified_load = sem._load_verified_rebuilt_work_passages
 
     def spy_verified_load(l_arg, snap, plan, conf, allowed, *, source=None, cat=None):
-        loaded_sources.append(None if source is None else id(source))
+        loaded_sources.append(source)
         return real_verified_load(l_arg, snap, plan, conf, allowed, source=source, cat=cat)
 
     with monkeypatch.context() as patch:
         patch.setattr(sem, '_load_verified_rebuilt_work_passages', spy_verified_load)
         gen1 = sem.build_index(lib)
     assert len(loaded_sources) == 4  # 2 rebuilt works x 2 build passes
-    assert all(sid is not None for sid in loaded_sources)
-    assert loaded_sources[0] == loaded_sources[1]  # Phase 2 shares one pinned exact reader
-    assert loaded_sources[2] == loaded_sources[3]  # Phase 3 shares one pinned exact reader
+    assert all(src is not None for src in loaded_sources)
+    assert loaded_sources[0] is loaded_sources[1]  # Phase 2 shares one pinned exact reader
+    assert loaded_sources[2] is loaded_sources[3]  # Phase 3 shares one pinned exact reader
+    assert loaded_sources[0] is not loaded_sources[2]  # Distinct readers closed between passes
     assert gen1['windows'] == 4
     assert len(calls) == 1
     assert len(calls[0]['texts']) == 3  # deduplicated cross-work!
@@ -2735,3 +2736,112 @@ def test_build_index_cleans_up_uncommitted_artifacts_and_propagates_error_when_p
         assert (sem_root / entry['index_file']).is_file()
         assert (sem_root / entry['windows_file']).is_file()
     assert sem.search(lib, 'coastal fog', limit=2)
+
+
+def test_cleanup_uncommitted_build_preserves_error_and_cleans_shards_when_gen_dir_iterdir_fails(
+    tmp_path, monkeypatch
+):
+    import errno
+
+    books = tmp_path / 'books'
+    alpha_doc = docx(
+        books / 'Alpha' / 'Alpha.docx',
+        [('Heading1', 'One'), 'Alpha chalk cliffs erode slowly along northern tidal flats.'],
+    )
+    beta_doc = docx(
+        books / 'Beta' / 'Beta.docx',
+        [('Heading1', 'Two'), 'Beta basalt columns rise cleanly beside cold harbor inlets.'],
+    )
+    lib = seed(books, [{'title': 'Alpha Book', 'paths': [alpha_doc]}, {'title': 'Beta Book', 'paths': [beta_doc]}])
+    _enable_openai(lib)
+    _install_fake_openai(monkeypatch, lib.state)
+
+    sem_root = sem._root(lib)
+    gen_root = sem_root / 'generations'
+    real_build_shard = sem._build_semantic_shard
+    real_iterdir = Path.iterdir
+    built_shards: list[str] = []
+    iterdir_fault_injected = [False]
+
+    def fail_second_shard(root, shard_id, plan, windows, cache, config):
+        if len(built_shards) == 1:
+            raise RuntimeError('synthetic second shard failure')
+        built_shards.append(shard_id)
+        return real_build_shard(root, shard_id, plan, windows, cache, config)
+
+    def fail_gen_folder_iterdir(self):
+        if self.parent == gen_root and self.name.startswith('sem_'):
+            iterdir_fault_injected[0] = True
+            raise OSError(errno.EACCES, 'synthetic generation folder iterdir failure')
+        return real_iterdir(self)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sem, '_build_semantic_shard', fail_second_shard)
+        patch.setattr(Path, 'iterdir', fail_gen_folder_iterdir)
+        with pytest.raises(RuntimeError, match='synthetic second shard failure'):
+            sem.build_index(lib)
+
+    assert len(built_shards) == 1
+    assert iterdir_fault_injected[0] is True
+    assert not (sem_root / 'current.json').exists()
+    # Unlisted generation directory and its journal MUST stay intact for later repair/cleanup.
+    remaining_gen_dirs = list(gen_root.glob('sem_*'))
+    assert len(remaining_gen_dirs) == 1
+    gen_id = remaining_gen_dirs[0].name
+    assert (sem_root / 'operations' / f'generation-{gen_id}.json').is_file()
+    # Independently tracked 1st shard and its journal MUST still have been cleaned up.
+    assert not list((sem_root / 'shards').glob(f'{built_shards[0]}*'))
+    assert not (sem_root / 'operations' / f'shard-{built_shards[0]}.json').exists()
+    # Pending progress still ran after cleanup rather than being skipped.
+    progress = json.loads((sem_root / 'progress.json').read_text())
+    assert progress['state'] == 'pending'
+    assert 'synthetic second shard failure' in progress['error']
+
+
+def test_build_index_stops_before_next_rebuilt_shard_when_exact_generation_changes(
+    tmp_path, monkeypatch
+):
+    books = tmp_path / 'books'
+    alpha_doc = docx(
+        books / 'Alpha' / 'Alpha.docx',
+        [('Heading1', 'One'), 'Alpha timber joinery uses mortise pegs across seasoned oak beams.'],
+    )
+    beta_doc = docx(
+        books / 'Beta' / 'Beta.docx',
+        [('Heading1', 'Two'), 'Beta stone arches distribute vault thrusts down broad piers.'],
+    )
+    lib = seed(books, [{'title': 'Alpha Book', 'paths': [alpha_doc]}, {'title': 'Beta Book', 'paths': [beta_doc]}])
+    _enable_openai(lib)
+    _install_fake_openai(monkeypatch, lib.state)
+
+    sem_root = sem._root(lib)
+    real_build_shard = sem._build_semantic_shard
+    shards_started: list[str] = []
+    exact_changed = [False]
+
+    def build_and_advance_exact(root, shard_id, plan, windows, cache, config):
+        shards_started.append(shard_id)
+        result = real_build_shard(root, shard_id, plan, windows, cache, config)
+        if not exact_changed[0]:
+            _add_catalog_book(
+                books,
+                'Gamma Addendum',
+                'Gamma',
+                [('Heading1', 'Three'), 'Gamma copper roofing sheets oxidize to pale green patina.'],
+            )
+            lib.sync(semantic=False)
+            exact_changed[0] = True
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sem, '_build_semantic_shard', build_and_advance_exact)
+        with pytest.raises(ValueError, match='exact index changed during semantic processing'):
+            sem.build_index(lib)
+
+    assert exact_changed[0] is True
+    # Phase 3 MUST stop before starting the 2nd rebuilt shard once the active exact generation changed.
+    assert len(shards_started) == 1
+    assert not (sem_root / 'current.json').exists()
+    assert not list((sem_root / 'generations').glob('sem_*'))
+    assert not list((sem_root / 'shards').glob(f'{shards_started[0]}*'))
+    assert not list((sem_root / 'operations').glob('*.json'))
