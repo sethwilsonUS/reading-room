@@ -3303,8 +3303,12 @@ def _search(lib, query, *, limit=60):
             restricted_works=restricted_works,
         )
     raw_indexed_works = info.get('work_ids')
-    if isinstance(raw_indexed_works, list):
-        indexed_work_ids = {wid for wid in raw_indexed_works if isinstance(wid, str)}
+    if (
+        isinstance(raw_indexed_works, list)
+        and bool(raw_indexed_works)
+        and all(isinstance(wid, str) and wid for wid in raw_indexed_works)
+    ):
+        indexed_work_ids = set(raw_indexed_works)
         if restricted_works and not (indexed_work_ids - restricted_works):
             return []
         indexed_restricted_works = restricted_works & indexed_work_ids

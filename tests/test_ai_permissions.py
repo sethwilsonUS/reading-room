@@ -5320,3 +5320,149 @@ def test_exact_sync_continues_with_repair_warning_when_permission_lock_unusable(
     lock_dir2.write_text('not-a-directory', encoding='utf-8')
     with pytest.raises((OSError, ValueError)):
         lib2.sync(semantic=False)
+
+
+def test_pre_index_licensed_or_newer_local_acquisition_and_malformed_monolithic_work_ids(tmp_path, monkeypatch):
+    # 1. Pre-index unrecorded licensed acquisition linked via existing_work_ids to an explicit
+    # external_allowed work must fail closed as local_only and require confirmation to loosen.
+    lib, open_id, _, _, _ = two_book_library(tmp_path / 'pre_index_licensed')
+    lib.set_ai_permission(
+        open_id,
+        'external_allowed',
+        reason='Explicitly allowed work.',
+        origin='user_choice',
+        confirm_less_restrictive=True,
+    )
+    (lib.state / 'acquisitions').mkdir(parents=True, exist_ok=True)
+    atomic_json(
+        lib.state / 'acquisitions' / 'acq_preindex_licensed.json',
+        {
+            'schema_version': 1,
+            'id': 'acq_preindex_licensed',
+            'provider': 'university_library',
+            'provider_id': 'preindex-lic-1',
+            'existing_work_ids': [open_id],
+            'provenance': {'institutional_license': True},
+        },
+    )
+    lic_perm = ai_permissions.acquisition_permission(lib, 'acq_preindex_licensed')
+    assert lic_perm['is_local_only'] is True
+    assert lic_perm['origin'] == 'institutional_license'
+    with pytest.raises(PermissionConfirmationRequiredError):
+        ai_permissions.set_acquisition_permission(
+            lib,
+            'acq_preindex_licensed',
+            'external_allowed',
+            reason='Attempting to loosen without confirmation.',
+            origin='user_choice',
+            confirm_less_restrictive=False,
+        )
+
+    # 2. Pre-index acquisition whose stored local_only version exceeds the covering work record's
+    # external_allowed version must remain local_only and require confirmation to loosen.
+    atomic_json(
+        lib.state / 'acquisitions' / 'acq_newer_local.json',
+        {
+            'schema_version': 1,
+            'id': 'acq_newer_local',
+            'provider': 'publisher',
+            'provider_id': 'newer-local-1',
+            'existing_work_ids': [open_id],
+            'provenance': {},
+        },
+    )
+    atomic_json(
+        lib.state / 'ai-permissions.json',
+        {
+            'schema_version': 1,
+            'works': {
+                open_id: {
+                    'permission': 'external_allowed',
+                    'reason': 'Older work allow.',
+                    'origin': 'user_choice',
+                    'version': 2,
+                    'confirmed_less_restrictive': True,
+                    'covered_acquisition_ids': ['acq_newer_local'],
+                },
+            },
+            'acquisitions': {
+                'acq_newer_local': {
+                    'permission': 'local_only',
+                    'reason': 'Newer restriction on copy.',
+                    'origin': 'institutional_license',
+                    'version': 5,
+                    'confirmed_less_restrictive': False,
+                },
+            },
+        },
+    )
+    newer_perm = ai_permissions.acquisition_permission(lib, 'acq_newer_local')
+    assert newer_perm['is_local_only'] is True
+    assert newer_perm['version'] == 5
+    with pytest.raises(PermissionConfirmationRequiredError):
+        ai_permissions.set_acquisition_permission(
+            lib,
+            'acq_newer_local',
+            'external_allowed',
+            reason='Attempting to loosen newer local_only without confirmation.',
+            origin='user_choice',
+            confirm_less_restrictive=False,
+        )
+
+    # 3. Monolithic search treats empty or malformed info['work_ids'] conservatively:
+    # (a) empty work_ids with windows > 0 does not short-circuit and drop open hits;
+    # (b) malformed work_ids containing None keeps expanded distance-sorted search so the nearer hit wins.
+    import usearch.index as usearch_index
+
+    lib2, open_id2, restricted_id2, _, _ = two_book_library(tmp_path / 'mono_malformed_wids')
+    accept_budget(lib2)
+    semantic_library.configure_engine(lib2, 'openai', approval_evidence='Synthetic OpenAI approval')
+    assert lib2.ai_permission(restricted_id2)['is_local_only'] is True
+
+    sem_root = semantic_library._root(lib2)
+    sem_root.mkdir(parents=True, exist_ok=True)
+    (sem_root / 'mono_bad.usearch').write_bytes(b'fake')
+    windows_path = sem_root / 'mono_bad.sqlite3'
+    with open_sqlite(windows_path) as conn:
+        conn.execute('CREATE TABLE windows (ordinal INTEGER PRIMARY KEY, passage_id TEXT, work_id TEXT, id TEXT, char_start INTEGER, char_end INTEGER)')
+        conn.execute('INSERT INTO windows VALUES (0, ?, ?, "w0", 0, 50)', ('r_p0', restricted_id2))
+        conn.execute('INSERT INTO windows VALUES (1, ?, ?, "w1", 0, 50)', ('open_far', open_id2))
+        conn.execute('INSERT INTO windows VALUES (2, ?, ?, "w2", 0, 50)', ('open_near', open_id2))
+        conn.commit()
+
+    monkeypatch.setattr(lib2, 'read', lambda pid, **_kw: {'passage_id': pid})
+    monkeypatch.setattr(semantic_library, '_query_vector', lambda *_a, **_kw: [0.1] * semantic.OPENAI_DIMENSIONS)
+
+    class ConservativeIndex:
+        ndim = semantic.OPENAI_DIMENSIONS
+
+        def __len__(self):
+            return 3
+
+        def search(self, _vec, k, exact=False):
+            return [
+                SimpleNamespace(key=0, distance=0.05),
+                SimpleNamespace(key=1, distance=0.50),
+                SimpleNamespace(key=2, distance=0.10),
+            ]
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(usearch_index.Index, 'restore', staticmethod(lambda *_a, **_kw: ConservativeIndex()))
+
+    for bad_work_ids in ([], [open_id2, None], [open_id2, '']):
+        info = {
+            'generation': 'gen_mono_bad',
+            'engine': 'openai',
+            'config': {'engine': 'openai', 'model': semantic.OPENAI_MODEL, 'dimensions': semantic.OPENAI_DIMENSIONS},
+            'windows': 3,
+            'work_ids': bad_work_ids,
+            'index_file': 'mono_bad.usearch',
+            'windows_file': 'mono_bad.sqlite3',
+            'scope': 'whole library',
+        }
+        monkeypatch.setattr(semantic_library, '_current', lambda _lib, _info=info: _info)
+        hits = semantic_library._search(lib2, 'synthetic query', limit=1)
+        assert [h['passage_id'] for h in hits] == ['open_near']
+        assert hits[0]['distance'] == pytest.approx(0.10)

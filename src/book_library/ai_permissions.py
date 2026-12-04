@@ -1091,9 +1091,19 @@ def _acquisition_permission_from_store(
         if (
             isinstance(stored_acq, dict)
             and normalize_permission(stored_acq['permission']) == LOCAL_ONLY
-            and not all(_acquisition_covered_by_work(store['works'].get(wid), acquisition_id) for wid in linked_works)
+            and any(
+                not _acquisition_covered_by_work(store['works'].get(wid), acquisition_id)
+                or int(stored_acq.get('version', 0)) > int((store['works'].get(wid) or {}).get('version', 0))
+                for wid in linked_works
+            )
         ):
             return {**_decorate(stored_acq), 'version': effective_rev}
+        if (
+            stored_acq is None
+            and is_licensed_library_context(acq_record)
+            and not all(_acquisition_covered_by_work(store['works'].get(wid), acquisition_id) for wid in linked_works)
+        ):
+            return {**_decorate(None, inferred_licensed=True), 'version': effective_rev}
         recorded = next((item for item in resolved if item['recorded']), None)
         if recorded is not None:
             return {**recorded, 'version': effective_rev}
