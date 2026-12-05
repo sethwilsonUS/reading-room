@@ -38,6 +38,7 @@ from .ai_policy import (
     _safe_os_error,
     assert_ordinary_path,
     default_restrictions,
+    open_strict_lines,
     read_agent_policy_settings,
     read_strict_json_object,
     read_strict_text,
@@ -378,26 +379,25 @@ def _lookup_selection_record(
     *,
     selections_by_id: dict[str, dict[str, Any]] | _LazySelectionCache | None = None,
 ) -> dict[str, Any] | None:
-    """Resolve a saved selection record from ``selections.jsonl`` using strict physical-line parsing."""
+    """Resolve a saved selection record from ``selections.jsonl`` streaming physical lines until matched."""
     if selections_by_id is not None:
         return selections_by_id.get(selection_id)
     selections_path = lib.state / 'selections.jsonl'
-    raw = read_strict_text(selections_path, 'Saved selections log')
-    if raw is None:
-        return None
-    for raw_line in raw.split('\n'):
-        line = raw_line[:-1] if raw_line.endswith('\r') else raw_line
-        if not line.strip():
-            continue
-        try:
-            item = json.loads(line, parse_constant=reject_json_constant)
-            validate_json_depth(item, 'Saved selections log')
-        except (ValueError, RecursionError):
-            raise PolicyStateError('Saved selections log contains invalid JSON.') from None
-        if not isinstance(item, dict):
-            raise PolicyStateError('Saved selections log contains a non-object entry.')
-        if item.get('id') == selection_id:
-            return item
+    with open_strict_lines(selections_path, 'Saved selections log') as lines:
+        if lines is None:
+            return None
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line, parse_constant=reject_json_constant)
+                validate_json_depth(item, 'Saved selections log')
+            except (ValueError, RecursionError):
+                raise PolicyStateError('Saved selections log contains invalid JSON.') from None
+            if not isinstance(item, dict):
+                raise PolicyStateError('Saved selections log contains a non-object entry.')
+            if item.get('id') == selection_id:
+                return item
     return None
 
 
@@ -1409,6 +1409,12 @@ class AgentCheckpoint:
             'Bible translation requires verification; the biblical text is not a commentary contributor’s work.',
             'Passage contributor requires verification; the recorded credit is unknown, provisional, or disputed.',
             'Section contributor requires verification; the recorded credit is unknown, provisional, or disputed.',
+            'Section contributor requires verification; the named people edit the volume.',
+            'Repeated section has ambiguous identity; editorial corrections do not automatically transfer to changed source versions.',
+            'Extraction has warnings; inspect source context.',
+            'Text type is provisional or disputed; inspect the source before relying on it.',
+            'A described portion still has unresolved text type or attribution; consult its source notes.',
+            'This passage contains separately credited portions. Use its component citations for the portion quoted.',
             'The selected text crosses distinct citation scopes. Use the component citations; no single author or locator has been inferred for the combined text.',
             'This selected component still has unresolved source type or contributor credit.',
             'The reading unit’s complete boundaries require review; its source text remains available.',
@@ -1462,7 +1468,10 @@ class AgentCheckpoint:
             return set(), False
 
         if self._segment_notes_by_passage is None or self._segment_notes_cache_key != cache_key:
-            raw = read_strict_text(curation_path, 'Curation log')
+            try:
+                raw = read_strict_text(curation_path, 'Curation log')
+            except (OSError, ValueError, PolicyConfigurationError):
+                return set(), False
             if raw is None:
                 return set(), False
             events: list[dict[str, Any]] = []
@@ -1558,6 +1567,70 @@ class AgentCheckpoint:
     def _block_span_union_size(a: tuple[int, int], b: tuple[int, int]) -> int:
         overlap = max(0, min(a[1], b[1]) - max(a[0], b[0]))
         return (a[1] - a[0]) + (b[1] - b[0]) - overlap
+
+    @classmethod
+    def _worst_block_span_union(
+        cls,
+        event_spans: list[tuple[int, int]],
+        wr_spans: list[tuple[int, int]],
+        limit: int,
+    ) -> int | None:
+        """Compute worst-case pairwise union size over sorted spans, returning ``None`` on early exit > ``limit``."""
+        if not event_spans or not wr_spans:
+            return 0
+        wr_by_lo = sorted(wr_spans, key=lambda s: (s[0], s[1]))
+        wr_by_hi = sorted(wr_spans, key=lambda s: (s[1], s[0]))
+        wr_los = [s[0] for s in wr_by_lo]
+        wr_his = [s[1] for s in wr_by_hi]
+
+        prefix_max_by_hi: list[int] = []
+        running = 0
+        for lo, hi in wr_by_hi:
+            span_len = hi - lo
+            if span_len > running:
+                running = span_len
+            prefix_max_by_hi.append(running)
+
+        suffix_max_by_lo: list[int] = [0] * len(wr_by_lo)
+        running = 0
+        for idx in range(len(wr_by_lo) - 1, -1, -1):
+            lo, hi = wr_by_lo[idx]
+            span_len = hi - lo
+            if span_len > running:
+                running = span_len
+            suffix_max_by_lo[idx] = running
+
+        best = 0
+        for a in event_spans:
+            alo, ahi = a
+            a_len = ahi - alo
+            if a_len > limit:
+                return None
+            left_idx = bisect.bisect_right(wr_his, alo) - 1
+            if left_idx >= 0:
+                cand = a_len + prefix_max_by_hi[left_idx]
+                if cand > limit:
+                    return None
+                if cand > best:
+                    best = cand
+            right_idx = bisect.bisect_left(wr_los, ahi)
+            if right_idx < len(wr_by_lo):
+                cand = a_len + suffix_max_by_lo[right_idx]
+                if cand > limit:
+                    return None
+                if cand > best:
+                    best = cand
+            ov_start = bisect.bisect_left(wr_los, max(0, alo - limit + 1))
+            ov_end = right_idx
+            for b in wr_by_lo[ov_start:ov_end]:
+                if b[1] <= alo:
+                    continue
+                cand = cls._block_span_union_size(a, b)
+                if cand > limit:
+                    return None
+                if cand > best:
+                    best = cand
+        return best
 
     def _verify_non_selection_quotation_blocks(
         self,
@@ -1992,6 +2065,17 @@ class AgentCheckpoint:
         result['max_excerpt_blocks'] = source_policy.max_excerpt_blocks
         return result
 
+    @staticmethod
+    def _checkpoint_cite_warnings(bound_reason: str | None) -> frozenset[str]:
+        if not bound_reason:
+            return frozenset()
+        return frozenset(
+            {
+                f'Segment citation excerpt text was omitted on this bounded source: {bound_reason}',
+                f'Citation quotation/excerpt text was bounded: {bound_reason}',
+            }
+        )
+
     @classmethod
     def _is_segment_note_warning(
         cls,
@@ -1999,8 +2083,11 @@ class AgentCheckpoint:
         seg_notes: set[str],
         *,
         provenance_verified: bool = True,
+        ignored_warnings: frozenset[str] | set[str] | None = None,
     ) -> bool:
         if not isinstance(warning, str) or not warning:
+            return False
+        if ignored_warnings and warning in ignored_warnings:
             return False
         if seg_notes:
             if warning in seg_notes:
@@ -2020,6 +2107,7 @@ class AgentCheckpoint:
         *,
         segment_notes: set[str] | None = None,
         provenance_verified: bool = True,
+        ignored_warnings: frozenset[str] | set[str] | None = None,
     ) -> int:
         total = 0
         for field in ('quotation', 'excerpt', 'segment_notes'):
@@ -2049,6 +2137,7 @@ class AgentCheckpoint:
                         w,
                         segment_notes or set(),
                         provenance_verified=provenance_verified,
+                        ignored_warnings=ignored_warnings,
                     ):
                         total += len(w)
         return total
@@ -2060,6 +2149,7 @@ class AgentCheckpoint:
         *,
         segment_notes: set[str] | None = None,
         provenance_verified: bool = True,
+        ignored_warnings: frozenset[str] | set[str] | None = None,
     ) -> int:
         if not isinstance(payload, dict):
             return 0
@@ -2067,6 +2157,7 @@ class AgentCheckpoint:
             payload,
             segment_notes=segment_notes,
             provenance_verified=provenance_verified,
+            ignored_warnings=ignored_warnings,
         )
         components = payload.get('component_citations')
         if isinstance(components, list):
@@ -2076,6 +2167,7 @@ class AgentCheckpoint:
                         comp,
                         segment_notes=segment_notes,
                         provenance_verified=provenance_verified,
+                        ignored_warnings=ignored_warnings,
                     )
         return total
 
@@ -2976,6 +3068,7 @@ class AgentCheckpoint:
                                 hit['citation'],
                                 segment_notes=seg_notes,
                                 provenance_verified=seg_ok,
+                                ignored_warnings=self._checkpoint_cite_warnings(decision.bound_reason),
                             )
                             if cite_chars > 0:
                                 work_used_chars[work_id] = work_used_chars.get(work_id, 0) + cite_chars
@@ -3220,12 +3313,14 @@ class AgentCheckpoint:
                             wr_details['quotation'] = ''
                         else:
                             if event_spans:
-                                worst_union = max(
-                                    self._block_span_union_size(a, b) for a in event_spans for b in wr_spans
+                                worst_union = self._worst_block_span_union(
+                                    event_spans,
+                                    wr_spans,
+                                    blocks_remaining,
                                 )
                             else:
                                 worst_union = max(hi - lo for lo, hi in wr_spans)
-                            if worst_union > blocks_remaining:
+                            if worst_union is None or worst_union > blocks_remaining:
                                 wr_details['quotation'] = ''
                             else:
                                 charged_blocks = max(charged_blocks, worst_union)

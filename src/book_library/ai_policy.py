@@ -9,6 +9,8 @@ Domain semantics (see GLOSSARY.md):
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
+import contextlib
 import copy
 import errno
 import json
@@ -230,6 +232,57 @@ def read_strict_text(path: Path, label: str, *, max_bytes: int | None = None) ->
         raise PolicyConfigurationError(f'{label} could not be read: {_safe_os_error(exc)}') from None
     finally:
         os.close(fd)
+
+
+@contextlib.contextmanager
+def open_strict_lines(path: Path, label: str) -> Iterator[Iterator[str] | None]:
+    """Stream physical UTF-8 lines from an ordinary file without following symlinks or blocking on FIFOs.
+
+    Yields ``None`` ONLY when ``path`` does not exist; otherwise yields a line iterator that
+    decodes each physical ``b'\\n'``-delimited line strictly as UTF-8 on demand and closes
+    deterministically on early exit.
+    """
+    assert_ordinary_path(path, label, expect_dir=False)
+    flags = os.O_RDONLY | _NOFOLLOW | _NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        yield None
+        return
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, getattr(errno, 'EMLINK', -1)}:
+            raise PolicyConfigurationError(f'{label} must be an ordinary file, not a symlink.') from None
+        if exc.errno == errno.ENXIO:
+            raise PolicyConfigurationError(f'{label} must be an ordinary file.') from None
+        raise PolicyConfigurationError(f'{label} could not be read: {_safe_os_error(exc)}') from None
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            raise PolicyConfigurationError(f'{label} must be an ordinary file.')
+    except PolicyConfigurationError:
+        raise
+    except OSError as exc:
+        os.close(fd)
+        raise PolicyConfigurationError(f'{label} could not be read: {_safe_os_error(exc)}') from None
+
+    def _iter_lines(fh) -> Iterator[str]:
+        try:
+            for raw_line in fh:
+                if raw_line.endswith(b'\n'):
+                    raw_line = raw_line[:-1]
+                if raw_line.endswith(b'\r'):
+                    raw_line = raw_line[:-1]
+                try:
+                    yield raw_line.decode('utf-8')
+                except UnicodeDecodeError:
+                    raise PolicyConfigurationError(f'{label} must be valid UTF-8.') from None
+        except OSError as exc:
+            raise PolicyConfigurationError(f'{label} could not be read: {_safe_os_error(exc)}') from None
+
+    with os.fdopen(fd, 'rb') as fh:
+        yield _iter_lines(fh)
 
 
 def read_strict_json_object(path: Path, label: str) -> dict[str, Any] | None:

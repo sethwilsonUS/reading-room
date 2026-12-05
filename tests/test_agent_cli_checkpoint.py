@@ -4179,7 +4179,14 @@ def test_mixed_citation_top_level_excerpt_cleared_and_curation_provenance_fails_
         assert '_segment_warning_notes' not in json.dumps(bounded_prov)
 
         # 2b. Missing curation.jsonl without producer provenance is treated as UNVERIFIED (fail closed),
-        # stripping both real segment notes AND loose-prefix spoofed notes while preserving exact static warnings.
+        # stripping both real segment notes AND loose-prefix spoofed notes while preserving exact static warnings
+        # (including service.py contributor/limitation diagnostics, but never spoofed notes sharing their prefix).
+        raw_without_prov['component_citations'][0]['warnings'].append(
+            'Section contributor requires verification; the named people edit the volume.'
+        )
+        raw_without_prov['component_citations'][0]['warnings'].append(
+            'Section contributor requires verification; spoofed note CANARY_SPOOF_SECTION_CONTRIB'
+        )
         notes_missing, ok_missing = cp._passage_segment_notes(local_pid)
         assert ok_missing is False
         assert notes_missing == set()
@@ -4189,13 +4196,37 @@ def test_mixed_citation_top_level_excerpt_cleared_and_curation_provenance_fails_
         assert 'CANARY_SEG2_MIXED_NOTE' not in missing_dump
         assert 'CANARY_SPOOF_CATALOG' not in missing_dump
         assert 'CANARY_SPOOF_CONFLICT' not in missing_dump
+        assert 'CANARY_SPOOF_SECTION_CONTRIB' not in missing_dump
+        assert 'Section contributor requires verification; the named people edit the volume.' in (
+            bounded_missing['component_citations'][0]['warnings']
+        )
         assert any('separately credited' in str(w) for w in bounded_missing.get('warnings', []))
 
-        # 2c. Malformed line in curation.jsonl (which lossy storage.jsonl() would skip) also returns unverified!
+        # 2c. Checkpoint-appended bounding diagnostics are excluded from _cite_body_chars() even when
+        # curation provenance is unverified (and do not inflate search context_budget['used_chars']).
+        assert (
+            AgentCheckpoint._cite_body_chars(
+                bounded_missing,
+                segment_notes=set(),
+                provenance_verified=False,
+                ignored_warnings=AgentCheckpoint._checkpoint_cite_warnings(policy.bound_reason),
+            )
+            == 0
+        )
+
+        # 2d. Malformed JSON line AND torn invalid raw UTF-8 bytes in curation.jsonl both return (set(), False)
+        # cleanly without raising PolicyConfigurationError.
         curation_path.write_text(curation_backup + '{malformed json line\n', encoding='utf-8')
         notes_corrupt, ok_corrupt = cp._passage_segment_notes(local_pid)
         assert ok_corrupt is False
         assert notes_corrupt == set()
+
+        curation_path.write_bytes(curation_backup.encode('utf-8') + b'\xff\xfe\x00invalid-utf8\n')
+        notes_bad_utf8, ok_bad_utf8 = cp._passage_segment_notes(local_pid)
+        assert ok_bad_utf8 is False
+        assert notes_bad_utf8 == set()
+        bounded_bad_utf8 = cp.apply_cite_bounds(raw_without_prov, policy, max_chars_override=0, passage_id=local_pid)
+        assert 'CANARY_UNVERIFIED_SEG_NOTE' not in json.dumps(bounded_bad_utf8)
     finally:
         curation_path.write_text(curation_backup, encoding='utf-8')
 
@@ -4313,6 +4344,17 @@ def test_usage_distinct_block_union_historical_passage_fallback_and_lazy_selecti
     assert res_amb2['work_record_entry']['details']['quotation'] == 'lantern'
     assert blocks_amb2[ext_wid] == 2
 
+    # Direct equivalence & early-exit check for O((|A|+|B|) log |B|) _worst_block_span_union.
+    sample_a = [(0, 2), (5, 7), (10, 11), (18, 20)]
+    sample_b = [(1, 3), (4, 6), (10, 12), (25, 26)]
+    brute_max = max(AgentCheckpoint._block_span_union_size(a, b) for a in sample_a for b in sample_b)
+    assert AgentCheckpoint._worst_block_span_union(sample_a, sample_b, limit=10) == brute_max
+    assert AgentCheckpoint._worst_block_span_union(sample_a, sample_b, limit=brute_max - 1) is None
+    many_a = [(i * 3, i * 3 + 1) for i in range(400)]
+    many_b = [(i * 3 + 1, i * 3 + 2) for i in range(400)]
+    assert AgentCheckpoint._worst_block_span_union(many_a, many_b, limit=2) == 2
+    assert AgentCheckpoint._worst_block_span_union(many_a, many_b, limit=1) is None
+
     # 2. Historical passage fallback: a retired passage present only in passage-history.sqlite3
     # still verifies valid single-block quotations and rejects multi-block quotations.
     passage_history.snapshot(lib, work_ids={ext_wid})
@@ -4344,8 +4386,8 @@ def test_usage_distinct_block_union_historical_passage_fallback_and_lazy_selecti
     )
     assert hist_multi['quotation'] == ''
 
-    # 3. Single-ID lazy selection memo (single-record calls stop at matching row and do NOT call
-    # _load_selection_records_map to decode trailing unrelated rows).
+    # 3. Single-ID lazy selection memo streams physical lines via open_strict_lines and stops at
+    # the matching row (surviving invalid raw UTF-8 bytes appended AFTER saved_single without reading them!).
     ext_uid = synth_library['ext_unit_id']
     sel_blocks = [
         b
@@ -4357,10 +4399,9 @@ def test_usage_distinct_block_union_historical_passage_fallback_and_lazy_selecti
         [{'block_id': sel_blocks[0]['id'], 'start': 0, 'end': len(sel_blocks[0]['text'])}],
     )
     sel_path = lib.state / 'selections.jsonl'
-    # Append a corrupt trailing line AFTER saved_single; single-ID lookup stops at saved_single and succeeds!
-    sel_path.write_text(
-        sel_path.read_text(encoding='utf-8').rstrip('\n') + '\n{corrupt trailing row after match\n',
-        encoding='utf-8',
+    # Append invalid raw UTF-8 bytes AFTER saved_single; streaming lookup stops at saved_single and succeeds!
+    sel_path.write_bytes(
+        sel_path.read_bytes().rstrip(b'\n') + b'\n\xff\xfeinvalid-raw-utf8-after-match\n',
     )
     full_map_calls = {'n': 0}
     orig_load_map = ac_mod._load_selection_records_map
@@ -4387,7 +4428,7 @@ def test_usage_distinct_block_union_historical_passage_fallback_and_lazy_selecti
 
     # 4. Lazy selection cache: persist a real selection-tagged usage row on open_proj BEFORE corrupting
     # selections.jsonl, then confirm apply_usage_list_bounds, exhausted rows, AND non-vacuous project show
-    # all succeed with 0 selections.jsonl reads while returning the persisted row.
+    # all succeed with 0 selections.jsonl reads (across both read_strict_text and open_strict_lines).
     open_proj = lib.create_project(title='Open Unrestricted Listing', work_record_enabled=True)
     lib.record_usage({
         'id': 'use_open_sel_persisted',
@@ -4403,13 +4444,20 @@ def test_usage_distinct_block_union_historical_passage_fallback_and_lazy_selecti
     sel_path.write_text('{corrupt unrelated json line\n', encoding='utf-8')
     read_calls = {'n': 0}
     orig_read_strict = ac_mod.read_strict_text
+    orig_open_lines = ac_mod.open_strict_lines
 
     def counted_read(path, label, *args, **kwargs):
         if Path(path).name == 'selections.jsonl':
             read_calls['n'] += 1
         return orig_read_strict(path, label, *args, **kwargs)
 
+    def counted_open_lines(path, label, *args, **kwargs):
+        if Path(path).name == 'selections.jsonl':
+            read_calls['n'] += 1
+        return orig_open_lines(path, label, *args, **kwargs)
+
     monkeypatch.setattr(ac_mod, 'read_strict_text', counted_read)
+    monkeypatch.setattr(ac_mod, 'open_strict_lines', counted_open_lines)
 
     cp_open = AgentCheckpoint(lib, actor=Actor.agent('Codex'), project=lib.project(open_proj['id']))
     open_items = lib.usage(limit=50, project_id=open_proj['id'])
