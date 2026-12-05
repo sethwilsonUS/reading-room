@@ -98,15 +98,16 @@ local agent host:
    author-attestation, and paid-authorization commands fail closed with
    `code: "policy_refused"` (`rule: "author_only_governance"`):
    `agent policy configure`, all `course`/`series`/`project` mutations
-   (`create`, `rename`, `update`, `archive`, `unarchive`, `reading-*`,
-   `override-add`, `override-revoke`), `work-record` mutations and export
-   (`enable`, `disable`, `default`, `mark-read`, `verify-quotation`,
-   `add-manual`, `add-entry`, `import-conversation`, `link-conversation`,
-   `unlink-conversation`, `export`), `ai-permission set`, `budget configure`,
-   `semantic enable|disable`, `review enable|disable`, `intake` mutations
-   (`add`, `review`, `pause`, `resume`, `undo`), `sync` without `--exact`,
-   `focus set`, `taxonomy set`, `usage import`, `annotate` unless
-   `--origin codex --status provisional`, and `correction`
+   (`create`, `rename`, `update` including `--retain-until`/`--clear-retain-until`,
+   `archive`, `unarchive`, `reading-*`, `override-add`, `override-revoke`),
+   `work-record` mutations and export (`enable`, `disable`, `default`,
+   `mark-read`, `verify-quotation`, `add-manual`, `add-entry`,
+   `import-conversation`, `link-conversation`, `unlink-conversation`,
+   `redact`, `unredact`, `delete`, `export`), `ai-permission set`,
+   `budget configure`, `semantic enable|disable`, `review enable|disable`,
+   `intake` mutations (`add`, `review`, `pause`, `resume`, `undo`),
+   `sync` without `--exact`, `focus set`, `taxonomy set`, `usage import`,
+   `annotate` unless `--origin codex --status provisional`, and `correction`
    `unset|decide|recommendation|apply|discard|rebase` (or `--verified yes` /
    editing an already author-verified draft change). Only the author runs those
    directly without `--agent-name` or `LIBRARY_AGENT_NAME` set.

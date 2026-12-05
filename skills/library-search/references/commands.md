@@ -373,7 +373,7 @@ library project rename PROJECT_ID --title 'Final Ethics Essay' --json
 library project archive PROJECT_ID --json
 ```
 
-All `course`, `series`, and `project` mutations (`create`, `rename`, `update`, `archive`, `unarchive`, `reading-*`, `override-add`, and `override-revoke`) are author-only and fail closed with `code: "policy_refused"` when `LIBRARY_AGENT_NAME` is set. `course list|show`, `series list|show`, `project list|show`, and `project ai-policy` remain readable in agent mode (`project show` bounds embedded usage and work-record excerpts).
+All `course`, `series`, and `project` mutations (`create`, `rename`, `update` including `--retain-until`/`--clear-retain-until`, `archive`, `unarchive`, `reading-*`, `override-add`, and `override-revoke`) are author-only and fail closed with `code: "policy_refused"` when `LIBRARY_AGENT_NAME` is set. `course list|show`, `series list|show`, `project list|show`, and `project ai-policy` remain readable in agent mode (`project show` bounds embedded usage and work-record excerpts).
 
 ## Project work records
 
