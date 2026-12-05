@@ -17,7 +17,7 @@ import shutil
 import stat
 import sys
 import tempfile
-from typing import Any, Callable, Iterator, Literal, Sequence, TypeVar
+from typing import Any, Callable, Iterator, Literal, NoReturn, Sequence, TypeVar
 
 from .chain import (
     build_entry,
@@ -2873,6 +2873,97 @@ class WorkRecordStore:
 
         return entries_written
 
+    def _raise_recovery_partial_error(
+        self,
+        *,
+        exc: OSError,
+        action_label: Literal['link', 'unlink'],
+        conversation_id: str,
+        failed_rid: str,
+        failed_dir: Path,
+        had_pending: bool,
+        all_target_ids: Sequence[str],
+        record_dirs: dict[str, Path],
+        already_complete_ids: Sequence[str],
+        already_status: Literal['already_linked', 'already_unlinked'],
+        outstanding_ids: Sequence[str],
+        recovered_rids: Sequence[str],
+        remaining_ids: Sequence[str],
+        actor: Actor,
+        note: str = '',
+        reason: str = '',
+    ) -> NoReturn:
+        """Surface target statuses and a runnable resume hint when pending recovery fails on disk."""
+        detail = exc.strerror if exc.strerror else str(exc)
+        try:
+            pending_still_exists = _lstat_optional(failed_dir / PENDING_FILENAME) is not None
+            head_exists = _lstat_optional(failed_dir / HEAD_FILENAME) is not None
+        except OSError:
+            pending_still_exists = True
+            head_exists = False
+        if had_pending and not pending_still_exists and head_exists:
+            failed_status = 'committed_durability_uncertain'
+            failed_clause = (
+                f'pending recovery on {failed_rid!r} updated head and removed pending, '
+                f'but final directory sync failed ({detail})'
+            )
+        elif had_pending and not pending_still_exists:
+            failed_status = 'pending_cleanup_uncertain'
+            failed_clause = (
+                f'pending recovery on {failed_rid!r} removed pending, '
+                f'but final directory sync failed ({detail})'
+            )
+        else:
+            failed_status = 'failed_pending_recovery'
+            failed_clause = f'pending recovery failed on {failed_rid!r} ({detail})'
+
+        recovered_set = set(recovered_rids)
+        recovered_outstanding = [r for r in outstanding_ids if r in recovered_set]
+        clean_unstarted_rids = [r for r in outstanding_ids if r not in recovered_set]
+        remaining_pending_rids: list[str] = []
+        for rem_rid in remaining_ids:
+            try:
+                has_rem_pending = _lstat_optional(record_dirs[rem_rid] / PENDING_FILENAME) is not None
+            except OSError:
+                has_rem_pending = True
+            if has_rem_pending:
+                remaining_pending_rids.append(rem_rid)
+            else:
+                clean_unstarted_rids.append(rem_rid)
+
+        target_statuses: dict[str, str] = {
+            **{r: already_status for r in already_complete_ids},
+            **{r: 'recovered' for r in recovered_outstanding},
+            **{r: 'unstarted' for r in clean_unstarted_rids},
+            **{r: 'pending_recovery' for r in remaining_pending_rids},
+            failed_rid: failed_status,
+        }
+        parts = [f'Partial multi-record conversation {action_label} ({conversation_id}):']
+        if already_complete_ids:
+            parts.append(f'already complete {list(already_complete_ids)};')
+        if recovered_outstanding:
+            parts.append(f'recovered prior pending state on {recovered_outstanding};')
+        parts.append(f'{failed_clause};')
+        if clean_unstarted_rids:
+            parts.append(f'unstarted targets {clean_unstarted_rids} were not modified;')
+        if remaining_pending_rids:
+            parts.append(f'remaining targets {remaining_pending_rids} still have pending recovery;')
+        parts.append(
+            f'refresh target state after recovery or retry with resume=True '
+            f'({_resume_cli_hint(action_label, conversation_id, all_target_ids, note=note, reason=reason, actor=actor, cli_root=self.cli_root)}).'
+        )
+        raise PartialWorkRecordOperationError(
+            ' '.join(parts),
+            action=action_label,
+            conversation_id=conversation_id,
+            committed_record_ids=[],
+            failed_record_id=failed_rid,
+            unstarted_record_ids=clean_unstarted_rids,
+            uncertain_record_ids=remaining_pending_rids,
+            failed_status=failed_status,
+            target_statuses=target_statuses,
+        ) from exc
+
     def link_conversation(
         self,
         conversation_id: str,
@@ -2928,8 +3019,34 @@ class WorkRecordStore:
             parsed_by_id: dict[str, list[WorkRecordEntry]] = {}
             already_linked_ids: list[str] = []
             outstanding_ids: list[str] = []
-            for rid in target_ids:
-                verification, parsed = self._recover_pending_unlocked(rid, record_dirs[rid])
+            recovered_rids: list[str] = []
+            for idx, rid in enumerate(target_ids):
+                had_pending = False
+                try:
+                    had_pending = _lstat_optional(record_dirs[rid] / PENDING_FILENAME) is not None
+                    verification, parsed = self._recover_pending_unlocked(rid, record_dirs[rid])
+                except OSError as exc:
+                    if had_pending or recovered_rids:
+                        self._raise_recovery_partial_error(
+                            exc=exc,
+                            action_label='link',
+                            conversation_id=cleaned_cid,
+                            failed_rid=rid,
+                            failed_dir=record_dirs[rid],
+                            had_pending=had_pending,
+                            all_target_ids=target_ids,
+                            record_dirs=record_dirs,
+                            already_complete_ids=already_linked_ids,
+                            already_status='already_linked',
+                            outstanding_ids=outstanding_ids,
+                            recovered_rids=recovered_rids,
+                            remaining_ids=target_ids[idx + 1 :],
+                            actor=resolved_actor,
+                            note=cleaned_note,
+                        )
+                    raise
+                if had_pending:
+                    recovered_rids.append(rid)
                 links = derive_conversation_links(parsed)
                 if cleaned_cid in links['linked_ids']:
                     if not resume:
@@ -3057,8 +3174,34 @@ class WorkRecordStore:
             conv = self.get_conversation(cleaned_cid)
             verifications: dict[str, VerificationResult] = {}
             parsed_by_id: dict[str, list[WorkRecordEntry]] = {}
-            for rid in lock_candidates:
-                verification, parsed = self._recover_pending_unlocked(rid, record_dirs[rid])
+            recovered_rids: list[str] = []
+            for idx, rid in enumerate(lock_candidates):
+                had_pending = False
+                try:
+                    had_pending = _lstat_optional(record_dirs[rid] / PENDING_FILENAME) is not None
+                    verification, parsed = self._recover_pending_unlocked(rid, record_dirs[rid])
+                except OSError as exc:
+                    if had_pending or recovered_rids:
+                        self._raise_recovery_partial_error(
+                            exc=exc,
+                            action_label='unlink',
+                            conversation_id=cleaned_cid,
+                            failed_rid=rid,
+                            failed_dir=record_dirs[rid],
+                            had_pending=had_pending,
+                            all_target_ids=target_ids,
+                            record_dirs=record_dirs,
+                            already_complete_ids=already_unlinked_ids,
+                            already_status='already_unlinked',
+                            outstanding_ids=outstanding_ids,
+                            recovered_rids=recovered_rids,
+                            remaining_ids=lock_candidates[idx + 1 :],
+                            actor=resolved_actor,
+                            reason=cleaned_reason,
+                        )
+                    raise
+                if had_pending:
+                    recovered_rids.append(rid)
                 links = derive_conversation_links(parsed)
                 if cleaned_cid not in links['linked_ids']:
                     if not resume:

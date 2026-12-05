@@ -6391,3 +6391,354 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     assert unlinked_midflight is True
     assert {row['conversation_id'] for row in listed_obs['linked_conversations']} == {obs_c1, obs_c2}
     assert listed_obs['available_conversations'] == []
+
+
+def test_conversation_recovery_errors_surface_partial_statuses_resume_hints_and_web_500(
+    tmp_path, monkeypatch
+):
+    """Verify link/unlink recovery failures wrap into PartialWorkRecordOperationError with statuses, resume hints, and web 500 guidance."""
+    import errno
+    from book_library.work_record import PartialWorkRecordOperationError, WorkRecordIntegrityError
+    from book_library.work_record import store as store_mod
+    from book_library.work_records import import_work_record_conversation, work_record_store
+
+    real_atomic_write = store_mod._atomic_write_json
+    real_fsync_dir = store_mod._fsync_dir
+
+    ag_src = _synthetic_antigravity_transcript(tmp_path / 'recovery_partial_ag.jsonl')
+    store = WorkRecordStore(tmp_path / 'rec-store' / '.library' / 'work-records', cli_root=tmp_path / 'rec-store')
+    cid = store.import_conversation(ag_src, fmt='antigravity', title='Recovery Partial Chat')['conversation']['conversation_id']
+
+    def _stage_interrupted_append(target_store: WorkRecordStore, rid: str, summary: str) -> None:
+        """Create a real interrupted pending.json with entry in entries.jsonl and stale/absent head.json."""
+        rec_dir = target_store.base_dir / rid
+
+        def fail_head_write(path: Path, payload, **kwargs):
+            if path == rec_dir / store_mod.HEAD_FILENAME:
+                raise OSError(errno.EIO, 'Simulated crash before head write')
+            return real_atomic_write(path, payload, **kwargs)
+
+        monkeypatch.setattr(store_mod, '_atomic_write_json', fail_head_write)
+        try:
+            with pytest.raises(OSError, match='Simulated crash before head write'):
+                target_store.append(rid, actor=Actor.user(), entry_type='author_note', summary=summary)
+        finally:
+            monkeypatch.setattr(store_mod, '_atomic_write_json', real_atomic_write)
+        assert (rec_dir / PENDING_FILENAME).exists()
+
+    def _stage_interrupted_conv_op(
+        target_store: WorkRecordStore,
+        action: str,
+        conv_id: str,
+        rids: list[str],
+        fail_rid: str,
+    ) -> None:
+        """Leave a real interrupted link/unlink pending.json (log written, head stale) on ``fail_rid``."""
+        fail_dir = target_store.base_dir / fail_rid
+
+        def fail_head_write(path: Path, payload, **kwargs):
+            if path == fail_dir / store_mod.HEAD_FILENAME:
+                raise OSError(errno.EIO, f'Simulated head crash on {fail_rid}')
+            return real_atomic_write(path, payload, **kwargs)
+
+        monkeypatch.setattr(store_mod, '_atomic_write_json', fail_head_write)
+        try:
+            with pytest.raises(PartialWorkRecordOperationError):
+                if action == 'link':
+                    target_store.link_conversation(conv_id, rids)
+                else:
+                    target_store.unlink_conversation(conv_id, rids)
+        finally:
+            monkeypatch.setattr(store_mod, '_atomic_write_json', real_atomic_write)
+        assert (fail_dir / PENDING_FILENAME).exists()
+
+    # 1. Single-target link_conversation: _recover_pending_unlocked updates head.json and removes pending.json,
+    #    then fails final _fsync_dir -> PartialWorkRecordOperationError with committed_durability_uncertain,
+    #    redacted strerror (no path leak), and runnable --resume CLI hint preserving --note.
+    _stage_interrupted_append(store, 'proj_single_link', 'Pending note before link.')
+    single_link_dir = store.base_dir / 'proj_single_link'
+    single_link_fired = False
+
+    def fail_single_link_recovery_sync(path: Path):
+        nonlocal single_link_fired
+        if (
+            path == single_link_dir
+            and not single_link_fired
+            and (single_link_dir / store_mod.HEAD_FILENAME).exists()
+            and not (single_link_dir / PENDING_FILENAME).exists()
+        ):
+            single_link_fired = True
+            raise OSError(errno.EIO, 'Simulated recovery dir sync failure', '/private/leaked/single_link')
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(store_mod, '_fsync_dir', fail_single_link_recovery_sync)
+    try:
+        with pytest.raises(PartialWorkRecordOperationError) as sl_exc:
+            store.link_conversation(cid, ['proj_single_link'], note='Single link note')
+    finally:
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+    assert single_link_fired is True
+    assert isinstance(sl_exc.value.__cause__, OSError)
+    assert sl_exc.value.action == 'link'
+    assert sl_exc.value.conversation_id == cid
+    assert sl_exc.value.failed_record_id == 'proj_single_link'
+    assert sl_exc.value.failed_status == 'committed_durability_uncertain'
+    assert sl_exc.value.target_statuses == {'proj_single_link': 'committed_durability_uncertain'}
+    assert '/private/leaked/single_link' not in str(sl_exc.value)
+    assert 'Simulated recovery dir sync failure' in str(sl_exc.value)
+    assert f"work-record link-conversation --conversation {cid} --project proj_single_link --note='Single link note' --resume" in str(sl_exc.value)
+    # Pre-unlink recovery failure reports failed_pending_recovery cleanly too.
+    _stage_interrupted_append(store, 'proj_single_pre', 'Pending note pre-unlink.')
+    single_pre_dir = store.base_dir / 'proj_single_pre'
+    monkeypatch.setattr(
+        store_mod,
+        '_atomic_write_json',
+        lambda path, payload, **kw: (_ for _ in ()).throw(OSError(errno.EIO, 'Simulated recovery head EIO'))
+        if path == single_pre_dir / store_mod.HEAD_FILENAME
+        else real_atomic_write(path, payload, **kw),
+    )
+    try:
+        with pytest.raises(PartialWorkRecordOperationError) as sp_exc:
+            store.link_conversation(cid, ['proj_single_pre'], note='Pre unlink note')
+    finally:
+        monkeypatch.setattr(store_mod, '_atomic_write_json', real_atomic_write)
+    assert sp_exc.value.failed_status == 'failed_pending_recovery'
+    assert sp_exc.value.target_statuses == {'proj_single_pre': 'failed_pending_recovery'}
+    assert (single_pre_dir / PENDING_FILENAME).exists()
+
+    # 2. Multi-target link_conversation(resume=True): proj_ml_a recovers cleanly (already_linked),
+    #    proj_ml_b writes head + removes pending then fails final dir sync (committed_durability_uncertain),
+    #    proj_ml_c is unstarted -> preserves all target statuses & retries cleanly with zero duplicates.
+    _stage_interrupted_conv_op(store, 'link', cid, ['proj_ml_a'], 'proj_ml_a')
+    _stage_interrupted_conv_op(store, 'link', cid, ['proj_ml_b'], 'proj_ml_b')
+    ml_b_dir = store.base_dir / 'proj_ml_b'
+    ml_b_fired = False
+
+    def fail_ml_b_recovery_sync(path: Path):
+        nonlocal ml_b_fired
+        if (
+            path == ml_b_dir
+            and not ml_b_fired
+            and (ml_b_dir / store_mod.HEAD_FILENAME).exists()
+            and not (ml_b_dir / PENDING_FILENAME).exists()
+        ):
+            ml_b_fired = True
+            raise OSError(errno.EIO, 'Simulated multi link B recovery sync failure')
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(store_mod, '_fsync_dir', fail_ml_b_recovery_sync)
+    try:
+        with pytest.raises(PartialWorkRecordOperationError) as ml_exc:
+            store.link_conversation(
+                cid,
+                ['proj_ml_a', 'proj_ml_b', 'proj_ml_c'],
+                note='Multi recovery note',
+                resume=True,
+            )
+    finally:
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+    assert ml_b_fired is True
+    assert ml_exc.value.action == 'link'
+    assert ml_exc.value.committed_record_ids == []
+    assert ml_exc.value.failed_record_id == 'proj_ml_b'
+    assert ml_exc.value.failed_status == 'committed_durability_uncertain'
+    assert ml_exc.value.unstarted_record_ids == ['proj_ml_c']
+    assert ml_exc.value.target_statuses == {
+        'proj_ml_a': 'already_linked',
+        'proj_ml_b': 'committed_durability_uncertain',
+        'proj_ml_c': 'unstarted',
+    }
+    assert "already complete ['proj_ml_a']" in str(ml_exc.value)
+    assert "--note='Multi recovery note'" in str(ml_exc.value)
+    assert '--resume' in str(ml_exc.value)
+    resumed_ml = store.link_conversation(
+        cid,
+        ['proj_ml_a', 'proj_ml_b', 'proj_ml_c'],
+        note='Multi recovery note',
+        resume=True,
+    )
+    assert resumed_ml['target_statuses'] == {
+        'proj_ml_a': 'already_linked',
+        'proj_ml_b': 'already_linked',
+        'proj_ml_c': 'linked',
+    }
+    for rid in ('proj_ml_a', 'proj_ml_b', 'proj_ml_c'):
+        linked_entries = [e for e in store.entries(rid) if e.entry_type == 'conversation_linked']
+        assert len(linked_entries) == 1
+
+    # Also verify earlier unrelated pending recovery ('recovered') + remaining target still holding pending ('pending_recovery').
+    _stage_interrupted_append(store, 'proj_mix_a', 'Unrelated pending note A.')
+    _stage_interrupted_append(store, 'proj_mix_b', 'Unrelated pending note B.')
+    _stage_interrupted_append(store, 'proj_mix_c', 'Unrelated pending note C.')
+    mix_b_dir = store.base_dir / 'proj_mix_b'
+    monkeypatch.setattr(
+        store_mod,
+        '_atomic_write_json',
+        lambda path, payload, **kw: (_ for _ in ()).throw(OSError(errno.EIO, 'Simulated mix B head EIO'))
+        if path == mix_b_dir / store_mod.HEAD_FILENAME
+        else real_atomic_write(path, payload, **kw),
+    )
+    try:
+        with pytest.raises(PartialWorkRecordOperationError) as mix_exc:
+            store.link_conversation(cid, ['proj_mix_a', 'proj_mix_b', 'proj_mix_c'])
+    finally:
+        monkeypatch.setattr(store_mod, '_atomic_write_json', real_atomic_write)
+    assert mix_exc.value.target_statuses == {
+        'proj_mix_a': 'recovered',
+        'proj_mix_b': 'failed_pending_recovery',
+        'proj_mix_c': 'pending_recovery',
+    }
+    assert mix_exc.value.unstarted_record_ids == []
+    assert mix_exc.value.uncertain_record_ids == ['proj_mix_c']
+
+    # 3. Multi-target unlink_conversation(resume=True): proj_ml_a recovers cleanly (already_unlinked),
+    #    proj_ml_b updates head + removes pending then fails final dir sync (committed_durability_uncertain),
+    #    proj_ml_c is unstarted -> preserves statuses, --reason, and retries cleanly with zero duplicates.
+    _stage_interrupted_conv_op(store, 'unlink', cid, ['proj_ml_a'], 'proj_ml_a')
+    _stage_interrupted_conv_op(store, 'unlink', cid, ['proj_ml_b'], 'proj_ml_b')
+    ml_ub_fired = False
+
+    def fail_ml_b_unlink_recovery_sync(path: Path):
+        nonlocal ml_ub_fired
+        if (
+            path == ml_b_dir
+            and not ml_ub_fired
+            and (ml_b_dir / store_mod.HEAD_FILENAME).exists()
+            and not (ml_b_dir / PENDING_FILENAME).exists()
+        ):
+            ml_ub_fired = True
+            raise OSError(errno.EIO, 'Simulated multi unlink B recovery sync failure')
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(store_mod, '_fsync_dir', fail_ml_b_unlink_recovery_sync)
+    try:
+        with pytest.raises(PartialWorkRecordOperationError) as mu_exc:
+            store.unlink_conversation(
+                cid,
+                ['proj_ml_a', 'proj_ml_b', 'proj_ml_c'],
+                reason='Multi unlink reason',
+                resume=True,
+            )
+    finally:
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+    assert ml_ub_fired is True
+    assert mu_exc.value.action == 'unlink'
+    assert mu_exc.value.failed_record_id == 'proj_ml_b'
+    assert mu_exc.value.failed_status == 'committed_durability_uncertain'
+    assert mu_exc.value.unstarted_record_ids == ['proj_ml_c']
+    assert mu_exc.value.target_statuses == {
+        'proj_ml_a': 'already_unlinked',
+        'proj_ml_b': 'committed_durability_uncertain',
+        'proj_ml_c': 'unstarted',
+    }
+    assert "already complete ['proj_ml_a']" in str(mu_exc.value)
+    assert "--reason='Multi unlink reason'" in str(mu_exc.value)
+    assert '--resume' in str(mu_exc.value)
+    resumed_mu = store.unlink_conversation(
+        cid,
+        ['proj_ml_a', 'proj_ml_b', 'proj_ml_c'],
+        reason='Multi unlink reason',
+        resume=True,
+    )
+    assert resumed_mu['target_statuses'] == {
+        'proj_ml_a': 'already_unlinked',
+        'proj_ml_b': 'already_unlinked',
+        'proj_ml_c': 'unlinked',
+    }
+    for rid in ('proj_ml_a', 'proj_ml_b', 'proj_ml_c'):
+        unlinked_entries = [e for e in store.entries(rid) if e.entry_type == 'conversation_unlinked']
+        assert len(unlinked_entries) == 1
+
+    # 4. Integrity & validation errors (WorkRecordIntegrityError and ValueError) still propagate unchanged.
+    store.link_conversation(cid, ['proj_val_check'])
+    with pytest.raises(ValueError, match='already linked'):
+        store.link_conversation(cid, ['proj_val_check'])
+    tampered_log = store.base_dir / 'proj_val_check' / store_mod.LOG_FILENAME
+    tampered_log.write_text(tampered_log.read_text(encoding='utf-8') + '{"corrupt": true}\n', encoding='utf-8')
+    with pytest.raises(WorkRecordIntegrityError):
+        store.unlink_conversation(cid, ['proj_val_check'])
+
+    # 5. Web HTTP 500 handler surfaces committed_durability_uncertain reload guidance (not generic retry)
+    #    for BOTH JSON /api/ui/.../link AND HTML /projects/.../unlink when pending recovery fails final dir sync.
+    web_root = tmp_path / 'web-recovery-books'
+    web_lib = Library(web_root)
+    web_course = _run_cli(web_root, 'course', 'create', '--term', 'Spring 2027', '--title', 'Recovery Web Seminar')
+    web_proj = _run_cli(web_root, 'project', 'create', '--title', 'Recovery Web Proj', '--course', web_course['id'])
+    web_store = work_record_store(web_lib)
+    web_cid = import_work_record_conversation(web_lib, ag_src, title='Web Recovery Chat')['conversation']['conversation_id']
+    web_rec_dir = web_store.base_dir / web_proj['id']
+
+    with TestClient(create_app(web_lib), base_url='http://localhost') as client:
+        tok = client.get('/api/ui/bootstrap').json()['csrf']
+
+        # 5a. Link route (/api/ui JSON) hitting recovery final-sync failure -> HTTP 500 with reload guidance.
+        _stage_interrupted_append(web_store, web_proj['id'], 'Pending note before web link.')
+        web_link_rec_fired = False
+
+        def fail_web_link_recovery_sync(path: Path):
+            nonlocal web_link_rec_fired
+            if (
+                path == web_rec_dir
+                and not web_link_rec_fired
+                and (web_rec_dir / store_mod.HEAD_FILENAME).exists()
+                and not (web_rec_dir / PENDING_FILENAME).exists()
+            ):
+                web_link_rec_fired = True
+                raise OSError(errno.EIO, 'Simulated web link recovery sync EIO')
+            return real_fsync_dir(path)
+
+        monkeypatch.setattr(store_mod, '_fsync_dir', fail_web_link_recovery_sync)
+        try:
+            r_web_link = client.post(
+                f'/api/ui/projects/{web_proj["id"]}/work-record/conversations/link',
+                headers={'Origin': 'http://localhost', 'X-CSRF-Token': tok},
+                json={'fields': {'conversation_id': web_cid, 'note': 'Web link note'}},
+            )
+        finally:
+            monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert web_link_rec_fired is True
+        assert r_web_link.status_code == 500
+        link_err = r_web_link.json()['error']
+        assert 'may already be visible' in link_err
+        assert 'final disk durability could not be confirmed' in link_err
+        assert 'Reload the page' in link_err
+        assert str(web_root) not in link_err
+        # Recovery updated head and removed pending before link Phase 2 even started!
+        assert not (web_rec_dir / PENDING_FILENAME).exists()
+        assert web_store.entries(web_proj['id'])[-1].summary == 'Pending note before web link.'
+
+        # Complete the link cleanly, then stage an interrupted note and hit recovery final-sync failure on HTML unlink.
+        web_store.link_conversation(web_cid, [web_proj['id']])
+        _stage_interrupted_append(web_store, web_proj['id'], 'Pending note before web unlink.')
+        web_unlink_rec_fired = False
+
+        def fail_web_unlink_recovery_sync(path: Path):
+            nonlocal web_unlink_rec_fired
+            if (
+                path == web_rec_dir
+                and not web_unlink_rec_fired
+                and (web_rec_dir / store_mod.HEAD_FILENAME).exists()
+                and not (web_rec_dir / PENDING_FILENAME).exists()
+            ):
+                web_unlink_rec_fired = True
+                raise OSError(errno.EIO, 'Simulated web unlink recovery sync EIO')
+            return real_fsync_dir(path)
+
+        monkeypatch.setattr(store_mod, '_fsync_dir', fail_web_unlink_recovery_sync)
+        try:
+            r_web_unlink = client.post(
+                f'/projects/{web_proj["id"]}/work-record/conversations/unlink',
+                headers={'Origin': 'http://localhost'},
+                data={'csrf': tok, 'conversation_id': web_cid, 'reason': 'Web unlink reason'},
+            )
+        finally:
+            monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert web_unlink_rec_fired is True
+        assert r_web_unlink.status_code == 500
+        assert 'text/html' in r_web_unlink.headers['content-type']
+        assert 'may already be visible' in r_web_unlink.text
+        assert 'final disk durability could not be confirmed' in r_web_unlink.text
+        assert 'Reload the page' in r_web_unlink.text
+        assert str(web_root) not in r_web_unlink.text
+        assert not (web_rec_dir / PENDING_FILENAME).exists()
+        assert web_store.entries(web_proj['id'])[-1].summary == 'Pending note before web unlink.'
