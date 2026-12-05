@@ -4240,6 +4240,206 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         for block, (rec_type, body) in zip(blocks, expected_cm, strict=True):
             assert rec_type in block and body in block
 
+    # Explicit 4-case completion mirror contract for BOTH UserMessage and AgentMessage:
+    # (a) Cross-kind ID collisions (function_call / opposite role) never suppress or consume
+    #     unrelated text mirrors; (b) unmatched item_id never steals an ID-ful canonical message,
+    #     while still deduplicating against an ID-less canonical message; (c) ID-less completion
+    #     ordering never double-matches a canonical message that already has its own ID completion.
+    codex_mirror_contract_src = _write_jsonl(
+        tmp_path / 'codex_mirror_contract.jsonl',
+        [
+            {'timestamp': '2026-12-01T16:47:00Z', 'type': 'session_meta', 'payload': {'id': 'syn_contract_01'}},
+            # Cross-kind canonical items (including call_id-only function_call and web_search_call)
+            # + ID-less canonical messages with matching text
+            {
+                'timestamp': '2026-12-01T16:47:01Z',
+                'type': 'response_item',
+                'payload': {'id': 'fc_coll', 'type': 'function_call', 'call_id': 'call_fc_coll', 'name': 'ls', 'arguments': '{}'},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:01Z',
+                'type': 'response_item',
+                'payload': {'type': 'function_call', 'call_id': 'call_only_42', 'name': 'pytest', 'arguments': '{}'},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:01Z',
+                'type': 'response_item',
+                'payload': {'type': 'web_search_call', 'query': 'tide chart'},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:02Z',
+                'type': 'response_item',
+                'payload': {'id': 'opp_asst_id', 'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Shared Assistant Text'}]},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:03Z',
+                'type': 'response_item',
+                'payload': {'id': 'opp_user_id', 'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Shared User Text'}]},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:04Z',
+                'type': 'response_item',
+                'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Shared User Text'}]},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:05Z',
+                'type': 'response_item',
+                'payload': {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Shared Assistant Text'}]},
+            },
+            # Completions sharing IDs with different canonical kinds (including call_id-only function_call)
+            # MUST be retained (never consume text/query mirrors!)
+            {
+                'timestamp': '2026-12-01T16:47:06Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'fc_coll', 'type': 'UserMessage', 'content': [{'type': 'input_text', 'text': 'Shared User Text'}]}},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:06Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'call_only_42', 'type': 'UserMessage', 'content': [{'type': 'input_text', 'text': 'Shared User Text'}]}},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:07Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'opp_asst_id', 'type': 'UserMessage', 'content': [{'type': 'input_text', 'text': 'Shared User Text'}]}},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:08Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'fc_coll', 'type': 'AgentMessage', 'content': [{'type': 'output_text', 'text': 'Shared Assistant Text'}]}},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:08Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'call_only_42', 'type': 'AgentMessage', 'content': [{'type': 'output_text', 'text': 'Shared Assistant Text'}]}},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:09Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'opp_user_id', 'type': 'AgentMessage', 'content': [{'type': 'output_text', 'text': 'Shared Assistant Text'}]}},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:09Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'opp_user_id', 'type': 'WebSearch', 'query': 'tide chart'}},
+            },
+            # Unmatched IDs mirroring the ID-less canonical messages & web search STILL deduplicate cleanly!
+            {
+                'timestamp': '2026-12-01T16:47:10Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'codex_turn_u1', 'type': 'UserMessage', 'content': [{'type': 'input_text', 'text': 'Shared User Text'}]}},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:11Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'codex_turn_a1', 'type': 'AgentMessage', 'content': [{'type': 'output_text', 'text': 'Shared Assistant Text'}]}},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:11Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'ws_mirror_1', 'type': 'WebSearch', 'query': 'tide chart'}},
+            },
+            # Unmatched item_id alongside ID-ful canonical message MUST be retained (never steal canon_id!)
+            {
+                'timestamp': '2026-12-01T16:47:12Z',
+                'type': 'response_item',
+                'payload': {'id': 'canon_u_only', 'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Distinct ID User'}]},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:13Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'orphan_u_id', 'type': 'UserMessage', 'content': [{'type': 'input_text', 'text': 'Distinct ID User'}]}},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:14Z',
+                'type': 'response_item',
+                'payload': {'id': 'canon_a_only', 'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Distinct ID Agent'}]},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:15Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'orphan_a_id', 'type': 'AgentMessage', 'content': [{'type': 'output_text', 'text': 'Distinct ID Agent'}]}},
+            },
+            # Order-independence: ID-less completion BEFORE same-kind ID completion cannot steal paired_u/paired_a
+            {
+                'timestamp': '2026-12-01T16:47:16Z',
+                'type': 'response_item',
+                'payload': {'id': 'paired_u', 'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Order Safe User'}]},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:17Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'type': 'UserMessage', 'content': [{'type': 'input_text', 'text': 'Order Safe User'}]}},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:18Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'paired_u', 'type': 'UserMessage', 'content': [{'type': 'input_text', 'text': 'Order Safe User'}]}},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:19Z',
+                'type': 'response_item',
+                'payload': {'id': 'paired_a', 'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Order Safe Agent'}]},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:20Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'type': 'AgentMessage', 'content': [{'type': 'output_text', 'text': 'Order Safe Agent'}]}},
+            },
+            {
+                'timestamp': '2026-12-01T16:47:21Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'paired_a', 'type': 'AgentMessage', 'content': [{'type': 'output_text', 'text': 'Order Safe Agent'}]}},
+            },
+        ],
+    )
+    parsed_mc = detect_and_parse_transcript(codex_mirror_contract_src.read_bytes(), fmt='codex')
+    expected_mc = [
+        ('response_item.function_call', ''),
+        ('response_item.function_call', ''),
+        ('response_item.web_search_call', 'tide chart'),
+        ('response_item.message', 'Shared Assistant Text'),
+        ('response_item.message', 'Shared User Text'),
+        ('response_item.message', 'Shared User Text'),
+        ('response_item.message', 'Shared Assistant Text'),
+        ('event_msg.item_completed.UserMessage', 'Shared User Text'),
+        ('event_msg.item_completed.UserMessage', 'Shared User Text'),
+        ('event_msg.item_completed.UserMessage', 'Shared User Text'),
+        ('event_msg.item_completed.AgentMessage', 'Shared Assistant Text'),
+        ('event_msg.item_completed.AgentMessage', 'Shared Assistant Text'),
+        ('event_msg.item_completed.AgentMessage', 'Shared Assistant Text'),
+        ('event_msg.item_completed.WebSearch', 'tide chart'),
+        ('response_item.message', 'Distinct ID User'),
+        ('event_msg.item_completed.UserMessage', 'Distinct ID User'),
+        ('response_item.message', 'Distinct ID Agent'),
+        ('event_msg.item_completed.AgentMessage', 'Distinct ID Agent'),
+        ('response_item.message', 'Order Safe User'),
+        ('event_msg.item_completed.UserMessage', 'Order Safe User'),
+        ('response_item.message', 'Order Safe Agent'),
+        ('event_msg.item_completed.AgentMessage', 'Order Safe Agent'),
+    ]
+    assert [(t.record_type, t.text) for t in parsed_mc.turns] == [
+        (rt, body if rt not in ('response_item.web_search_call', 'event_msg.item_completed.WebSearch') else t.text)
+        for t, (rt, body) in zip(parsed_mc.turns, expected_mc, strict=True)
+    ]
+    assert parsed_mc.user_prompt_count == 9
+    assert parsed_mc.assistant_response_count == 9
+    assert parsed_mc.tool_event_count == 4
+    assert parsed_mc.telemetry_record_count == 6  # session_meta + codex_turn_u1/a1 + ws_mirror_1 + paired_u/a
+    mc_cid = surr_store.import_conversation(
+        codex_mirror_contract_src, fmt='codex', title='Explicit Mirror Contract'
+    )['conversation']['conversation_id']
+    surr_store.link_conversation(mc_cid, ['proj_mirror_contract'])
+    for blocks in (
+        _md_turn_blocks(surr_store.export_markdown('proj_mirror_contract')),
+        _html_turn_blocks(surr_store.export_html('proj_mirror_contract')),
+    ):
+        assert len(blocks) == len(expected_mc)
+        for block, (rec_type, body) in zip(blocks, expected_mc, strict=True):
+            assert rec_type in block
+            if body:
+                assert body in block
+
     codex_unrenderable_deep_src = _write_jsonl(
         tmp_path / 'codex_unrenderable_deep_json.jsonl',
         [
@@ -4304,7 +4504,7 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
                 'type': 'event_msg',
                 'payload': {
                     'type': 'item_completed',
-                    'item': {'id': 'mirror_msg', 'type': 'AgentMessage', 'content': [{'type': 'output_text', 'text': shared_plan_text}]},
+                    'item': {'type': 'AgentMessage', 'content': [{'type': 'output_text', 'text': shared_plan_text}]},
                 },
             },
             {
@@ -5195,6 +5395,227 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         assert not c1_exc
         assert len(conc_store.entries('proj_conc')) == 2
 
+        # 10. Replaced first_existing (A1 -> A2) between Caller 2's pre-sync of root and creating B:
+        #     (a) if re-syncing root for A2 raises EIO, setup MUST fail closed without creating B or .dir-ready;
+        #     (b) when re-sync succeeds, Caller 2 MUST re-sync root covering A2's inode BEFORE writing .dir-ready
+        #         and acknowledging append(), without touching unrelated 0111 no_read_root.
+        repl_root_eio = no_read_ws / 'replace-root-eio'
+        repl_root_eio.mkdir()
+        repl_a_eio = repl_root_eio / 'A'
+        repl_a_eio.mkdir()
+        a1_eio_ino = os.lstat(repl_a_eio).st_ino
+        repl_store_eio = WorkRecordStore(repl_a_eio / 'B' / 'work-records')
+        eio_root_syncs: list[int] = []
+
+        def replace_then_fail_resync(p: Path):
+            if p == repl_root_eio:
+                cur_ino = os.lstat(repl_a_eio).st_ino
+                eio_root_syncs.append(cur_ino)
+                if len(eio_root_syncs) == 1:
+                    real_fsync_dir(p)
+                    # Caller 1 rolls back A1, Caller 3 creates a distinct-inode unsynced A2 before B is created.
+                    os.rmdir(repl_a_eio)
+                    (repl_root_eio / 'inode-spacer').mkdir()
+                    os.mkdir(repl_a_eio)
+                    assert os.lstat(repl_a_eio).st_ino != a1_eio_ino
+                    return
+                raise OSError(errno.EIO, 'Simulated A2 re-sync EIO')
+            return real_fsync_dir(p)
+
+        monkeypatch.setattr(store_mod, '_fsync_dir', replace_then_fail_resync)
+        with pytest.raises(OSError, match='Simulated A2 re-sync EIO'):
+            repl_store_eio.append('proj_repl', actor=Actor.user(), entry_type='author_note', summary='Blocked A2.')
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert len(eio_root_syncs) == 2
+        assert eio_root_syncs[0] == a1_eio_ino and eio_root_syncs[1] != a1_eio_ino
+        assert not (repl_a_eio / 'B').exists()
+        assert not (repl_store_eio.base_dir / store_mod.DIR_READY_FILENAME).exists()
+
+        repl_root_ok = no_read_ws / 'replace-root-ok'
+        repl_root_ok.mkdir()
+        repl_a_ok = repl_root_ok / 'A'
+        repl_a_ok.mkdir()
+        a1_ok_ino = os.lstat(repl_a_ok).st_ino
+        repl_store_ok = WorkRecordStore(repl_a_ok / 'B' / 'work-records')
+        ok_root_sync_inodes: list[int] = []
+        ok_synced_paths: list[Path] = []
+        a2_ok_ino: int | None = None
+
+        def replace_once_and_track(p: Path):
+            nonlocal a2_ok_ino
+            if p == repl_root_ok:
+                cur_ino = os.lstat(repl_a_ok).st_ino
+                real_fsync_dir(p)
+                if not (repl_store_ok.base_dir / store_mod.DIR_READY_FILENAME).exists():
+                    ok_root_sync_inodes.append(cur_ino)
+                ok_synced_paths.append(p)
+                if len(ok_root_sync_inodes) == 1:
+                    os.rmdir(repl_a_ok)
+                    (repl_root_ok / 'inode-spacer').mkdir()
+                    os.mkdir(repl_a_ok)
+                    a2_ok_ino = os.lstat(repl_a_ok).st_ino
+                    assert a2_ok_ino != a1_ok_ino
+                return
+            real_fsync_dir(p)
+            ok_synced_paths.append(p)
+
+        monkeypatch.setattr(store_mod, '_fsync_dir', replace_once_and_track)
+        assert repl_store_ok.append('proj_repl_ok', actor=Actor.user(), entry_type='author_note', summary='A2 ok.').seq == 1
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert a2_ok_ino is not None
+        assert a1_ok_ino in ok_root_sync_inodes
+        assert a2_ok_ino in ok_root_sync_inodes
+        assert ok_root_sync_inodes.index(a2_ok_ino) > ok_root_sync_inodes.index(a1_ok_ino)
+        assert no_read_root not in ok_synced_paths
+        assert (repl_store_ok.base_dir / store_mod.DIR_READY_FILENAME).exists()
+        assert not (repl_store_ok.base_dir / store_mod.DIR_SETUP_PENDING_FILENAME).exists()
+
+        # 10c. Exact Step 2 -> Step 3 window: Step 2 pre-sync completes cleanly on A1, THEN A1 is
+        #      rolled back and replaced by unsynced A2 right before Step 3 opens A to create B.
+        #      Verify _open_verified_parent_fd catches the inode swap BEFORE os.mkdir('B'), fails
+        #      closed on re-sync EIO, and on success re-syncs root for A2 BEFORE creating B.
+        s3_root = no_read_ws / 'replace-step2-to-step3-root'
+        s3_root.mkdir()
+        s3_a = s3_root / 'A'
+        s3_a.mkdir()
+        s3_a1_ino = os.lstat(s3_a).st_ino
+        s3_a2_ino: int | None = None
+        s3_store = WorkRecordStore(s3_a / 'B' / 'work-records')
+        real_open_verified = store_mod._open_verified_parent_fd
+        s3_swapped = False
+        s3_eio_fired = False
+        s3_root_sync_inodes: list[int] = []
+        s3_syncs_at_b_mkdir: list[int] | None = None
+
+        def swap_right_before_step3(parent_dir: Path, expected_parent_entries):
+            nonlocal s3_swapped, s3_a2_ino
+            if parent_dir == s3_a and not s3_swapped:
+                s3_swapped = True
+                os.rmdir(s3_a)
+                (s3_root / 'step3-spacer').mkdir()
+                os.mkdir(s3_a)
+                s3_a2_ino = os.lstat(s3_a).st_ino
+                assert s3_a2_ino != s3_a1_ino
+            return real_open_verified(parent_dir, expected_parent_entries)
+
+        def fail_s3_resync_once(p: Path):
+            nonlocal s3_eio_fired
+            if p == s3_root and s3_swapped and not s3_eio_fired:
+                s3_eio_fired = True
+                raise OSError(errno.EIO, 'Simulated step3 A2 re-sync EIO')
+            if p == s3_root:
+                cur_ino = os.lstat(s3_a).st_ino
+                real_fsync_dir(p)
+                s3_root_sync_inodes.append(cur_ino)
+                return
+            real_fsync_dir(p)
+
+        def spy_s3_b_mkdir(path, *args, **kwargs):
+            nonlocal s3_syncs_at_b_mkdir
+            if os.fsdecode(path) == 'B' or os.fsdecode(path) == str(s3_a / 'B'):
+                s3_syncs_at_b_mkdir = list(s3_root_sync_inodes)
+            return real_os_mkdir(path, *args, **kwargs)
+
+        monkeypatch.setattr(store_mod, '_open_verified_parent_fd', swap_right_before_step3)
+        monkeypatch.setattr(store_mod, '_fsync_dir', fail_s3_resync_once)
+        monkeypatch.setattr(os, 'mkdir', spy_s3_b_mkdir)
+        try:
+            with pytest.raises(OSError, match='Simulated step3 A2 re-sync EIO'):
+                s3_store.append('proj_s3', actor=Actor.user(), entry_type='author_note', summary='Step3 EIO.')
+            assert s3_swapped is True and s3_eio_fired is True and s3_a2_ino is not None
+            assert s3_syncs_at_b_mkdir is None
+            assert not (s3_a / 'B').exists()
+            assert not (s3_store.base_dir / store_mod.DIR_READY_FILENAME).exists()
+            # Reset for a clean recovery swap so A1 -> A2 succeeds and re-syncs s3_root BEFORE mkdir('B').
+            s3_swapped = False
+            s3_root_sync_inodes.clear()
+            s3_a1_ino = os.lstat(s3_a).st_ino
+            (s3_root / 'step3-spacer').rmdir()
+            assert s3_store.append('proj_s3', actor=Actor.user(), entry_type='author_note', summary='Step3 swap ok.').seq == 1
+        finally:
+            monkeypatch.setattr(os, 'mkdir', real_os_mkdir)
+            monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+            monkeypatch.setattr(store_mod, '_open_verified_parent_fd', real_open_verified)
+        assert s3_swapped is True and s3_a2_ino is not None
+        assert s3_syncs_at_b_mkdir is not None
+        assert s3_a1_ino in s3_syncs_at_b_mkdir
+        assert s3_a2_ino in s3_syncs_at_b_mkdir
+        assert s3_syncs_at_b_mkdir.index(s3_a2_ino) > s3_syncs_at_b_mkdir.index(s3_a1_ino)
+        assert (s3_store.base_dir / store_mod.DIR_READY_FILENAME).exists()
+
+        # 11. Continuous replacement past the retry ceiling fails closed with EAGAIN and never writes .dir-ready.
+        storm_root = no_read_ws / 'replace-storm-root'
+        storm_root.mkdir()
+        storm_a = storm_root / 'A'
+        storm_a.mkdir()
+        storm_store = WorkRecordStore(storm_a / 'B' / 'work-records')
+        storm_swaps = 0
+
+        def swap_every_sync(p: Path):
+            nonlocal storm_swaps
+            real_fsync_dir(p)
+            if p == storm_root:
+                storm_swaps += 1
+                os.rename(storm_a, storm_root / f'A-replaced-{storm_swaps}')
+                os.mkdir(storm_a)
+
+        monkeypatch.setattr(store_mod, '_fsync_dir', swap_every_sync)
+        with pytest.raises(OSError) as storm_exc:
+            storm_store.append('proj_storm', actor=Actor.user(), entry_type='author_note', summary='Storm blocked.')
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert storm_exc.value.errno == errno.EAGAIN
+        assert storm_swaps >= store_mod._DIR_STABILITY_RETRIES
+        assert not (storm_a / 'B').exists()
+        assert not (storm_store.base_dir / store_mod.DIR_READY_FILENAME).exists()
+
+        # 12. Late replacement right before .dir-ready publication (after work-records exists) is also
+        #     caught by the stability loop, re-syncs late_root for the new inode, and publishes a valid marker.
+        late_root = no_read_ws / 'late-replace-root'
+        late_root.mkdir()
+        late_a = late_root / 'A'
+        late_a.mkdir()
+        late_store = WorkRecordStore(late_a / 'B' / 'work-records')
+        late_swapped = False
+        late_a2_ino: int | None = None
+        late_root_sync_inodes: list[int] = []
+        real_write_ready_marker = store_mod._write_ready_marker
+
+        def track_late_sync(p: Path):
+            if p == late_root:
+                cur_ino = os.lstat(late_a).st_ino
+                real_fsync_dir(p)
+                late_root_sync_inodes.append(cur_ino)
+                return
+            real_fsync_dir(p)
+
+        def swap_before_first_ready_marker(directory: Path, fingerprint: str, **kwargs):
+            nonlocal late_swapped, late_a2_ino
+            if directory == late_store.base_dir and not late_swapped:
+                late_swapped = True
+                old_ino = os.lstat(late_a).st_ino
+                os.rename(late_a, late_root / 'A-late-old')
+                (late_a / 'B' / 'work-records').mkdir(parents=True)
+                late_a2_ino = os.lstat(late_a).st_ino
+                assert late_a2_ino != old_ino
+            return real_write_ready_marker(directory, fingerprint, **kwargs)
+
+        monkeypatch.setattr(store_mod, '_fsync_dir', track_late_sync)
+        monkeypatch.setattr(store_mod, '_write_ready_marker', swap_before_first_ready_marker)
+        try:
+            assert late_store.append('proj_late', actor=Actor.user(), entry_type='author_note', summary='Late ok.').seq == 1
+        finally:
+            monkeypatch.setattr(store_mod, '_write_ready_marker', real_write_ready_marker)
+            monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert late_swapped is True and late_a2_ino is not None
+        assert late_a2_ino in late_root_sync_inodes
+        late_entries = store_mod._dir_entries(store_mod._same_mount_ancestors(late_store.base_dir))
+        assert late_entries is not None
+        assert store_mod._ready_marker_state(
+            late_store.base_dir,
+            store_mod._fingerprint_entries(late_entries),
+            'Work-record store directory',
+        ) == 'valid'
+
         # Verify the 0111 mock genuinely intercepted non-search opens and exercised the full search mask.
         assert len(denied_non_search_opens) > 0
         assert len(allowed_search_opens) > 0
@@ -5206,6 +5627,46 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         monkeypatch.setattr(os, 'open', real_os_open)
         if applied_real_0111:
             os.chmod(no_read_root, 0o755)
+
+    # Cross-mount & Darwin root-alias parent-entry expectations:
+    # - Cross-mount child under a mountpoint truncates parent entries to [mountpoint].
+    # - Same-mount child retains full parent entries.
+    # - On macOS, direct /tmp/<unique> and nested /tmp/<unique>/work-records succeed cleanly without
+    #   spurious EAGAIN or extra /tmp re-syncs despite /tmp -> private/tmp symlink vs data-volume st_dev.
+    assert store_mod._child_expected_parent_entries(
+        Path('/mnt/ext'), [[20, 100, '657874'], [10, 1, '6d6e74']], 20
+    ) == [[20, 100, '657874']]
+    assert store_mod._child_expected_parent_entries(
+        Path('/mnt/ext/sub'), [[20, 200, '737562'], [20, 100, '657874']], 20
+    ) == [[20, 200, '737562'], [20, 100, '657874']]
+    if sys.platform == 'darwin':
+        import uuid
+
+        darwin_direct = Path('/tmp') / f'rr-wr-direct-{uuid.uuid4().hex}'
+        darwin_nested_root = Path('/tmp') / f'rr-wr-nested-{uuid.uuid4().hex}'
+        darwin_nested = darwin_nested_root / 'work-records'
+        try:
+            direct_tmp_syncs: list[Path] = []
+            monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (direct_tmp_syncs.append(p), real_fsync_dir(p))[1])
+            direct_store = WorkRecordStore(darwin_direct)
+            assert direct_store.append('proj_tmp_d', actor=Actor.user(), entry_type='author_note', summary='Direct /tmp ok.').seq == 1
+            monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+            assert (darwin_direct / store_mod.DIR_READY_FILENAME).exists()
+            assert not (darwin_direct / store_mod.DIR_SETUP_PENDING_FILENAME).exists()
+            assert direct_tmp_syncs.count(Path('/tmp')) == 1
+
+            nested_tmp_syncs: list[Path] = []
+            monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (nested_tmp_syncs.append(p), real_fsync_dir(p))[1])
+            nested_store = WorkRecordStore(darwin_nested)
+            assert nested_store.append('proj_tmp_n', actor=Actor.user(), entry_type='author_note', summary='Nested /tmp ok.').seq == 1
+            monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+            assert (darwin_nested / store_mod.DIR_READY_FILENAME).exists()
+            assert not (darwin_nested / store_mod.DIR_SETUP_PENDING_FILENAME).exists()
+            assert nested_tmp_syncs.count(Path('/tmp')) == 1
+        finally:
+            monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+            shutil.rmtree(darwin_direct, ignore_errors=True)
+            shutil.rmtree(darwin_nested_root, ignore_errors=True)
 
     # A 0311 (write+search, no read) creation parent fails closed BEFORE creating any subdirectory
     # (never even invoking os.mkdir for blocked-lib), and retries never acknowledge writes.

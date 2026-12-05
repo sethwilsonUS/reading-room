@@ -1151,10 +1151,16 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
     provider_fallback_surr = False
     first_turn_model = ''
     first_turn_model_surr = False
+    all_canonical_ids: set[str] = set()
     canonical_item_ids: set[tuple[str, str]] = set()
     canonical_unkeyable_message_ids: set[tuple[str, str]] = set()
     canonical_call_ids: set[str] = set()
     canonical_messages: Counter[tuple[str, tuple[tuple[str, str], ...]]] = Counter()
+    canonical_unidentified_messages: Counter[tuple[str, tuple[tuple[str, str], ...]]] = Counter()
+    canonical_identified_messages: Counter[tuple[str, tuple[tuple[str, str], ...]]] = Counter()
+    canonical_message_keys_by_id: dict[tuple[str, str], list[tuple[str, tuple[tuple[str, str], ...]]]] = {}
+    completed_mirror_keys_by_line: dict[int, tuple[tuple[str, str], ...] | None] = {}
+    keyable_completed_by_id: dict[tuple[str, str], list[tuple[str, tuple[tuple[str, str], ...]]]] = {}
     canonical_web_search_queries: Counter[str] = Counter()
 
     # Pre-scan metadata and per-item canonical response_item counterparts so only matching mirrors are suppressed.
@@ -1213,12 +1219,13 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                 is_canonical_message = ptype in ('message', 'agent_message')
                 if is_canonical_message:
                     canonical_msg_mirror_key = _codex_message_mirror_key(payload.get('content'))
-                if canonical_kind is not None:
-                    item_id = _opt_clean_str(payload, 'id', sanitize=False)
-                    if item_id:
-                        canonical_item_ids.add((canonical_kind, item_id))
-                        if is_canonical_message and canonical_msg_mirror_key is None:
-                            canonical_unkeyable_message_ids.add((canonical_kind, item_id))
+                item_id = _opt_clean_str(payload, 'id', sanitize=False)
+                if item_id:
+                    all_canonical_ids.add(item_id)
+                if canonical_kind is not None and item_id:
+                    canonical_item_ids.add((canonical_kind, item_id))
+                    if is_canonical_message and canonical_msg_mirror_key is None:
+                        canonical_unkeyable_message_ids.add((canonical_kind, item_id))
                 if ptype in (
                     'function_call',
                     'function_call_output',
@@ -1229,12 +1236,22 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                     call_id = _opt_clean_str(payload, 'call_id', sanitize=False)
                     if call_id:
                         canonical_call_ids.add(call_id)
-                if ptype == 'message':
-                    if msg_role in ('user', 'assistant') and canonical_msg_mirror_key is not None:
-                        canonical_messages[(msg_role, canonical_msg_mirror_key)] += 1
+                        all_canonical_ids.add(call_id)
+                canonical_msg_role: str | None = None
+                if ptype == 'message' and msg_role in ('user', 'assistant'):
+                    canonical_msg_role = msg_role
                 elif ptype == 'agent_message':
-                    if canonical_msg_mirror_key is not None:
-                        canonical_messages[('assistant', canonical_msg_mirror_key)] += 1
+                    canonical_msg_role = 'assistant'
+                if canonical_msg_role is not None and canonical_msg_mirror_key is not None:
+                    msg_mirror_entry = (canonical_msg_role, canonical_msg_mirror_key)
+                    canonical_messages[msg_mirror_entry] += 1
+                    if item_id and canonical_kind is not None:
+                        canonical_identified_messages[msg_mirror_entry] += 1
+                        canonical_message_keys_by_id.setdefault((canonical_kind, item_id), []).append(
+                            msg_mirror_entry
+                        )
+                    else:
+                        canonical_unidentified_messages[msg_mirror_entry] += 1
                 elif ptype == 'web_search_call':
                     raw_action = payload.get('action')
                     ws_query = _opt_clean_str(payload, 'query', sanitize=False) or (
@@ -1242,6 +1259,22 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                     )
                     if ws_query:
                         canonical_web_search_queries[ws_query] += 1
+            elif rec_type == 'event_msg':
+                if (
+                    _sanitize_utf8_text(str(payload.get('type') or '')) == 'item_completed'
+                    and isinstance(payload.get('item'), dict)
+                ):
+                    comp_item = payload['item']
+                    comp_itype = _sanitize_utf8_text(str(comp_item.get('type') or ''))
+                    if comp_itype in ('UserMessage', 'AgentMessage'):
+                        comp_mirror_key = _codex_message_mirror_key(comp_item.get('content'))
+                        completed_mirror_keys_by_line[line_no] = comp_mirror_key
+                        comp_item_id = _opt_clean_str(comp_item, 'id', sanitize=False)
+                        if comp_item_id and comp_mirror_key is not None:
+                            comp_role = 'user' if comp_itype == 'UserMessage' else 'assistant'
+                            keyable_completed_by_id.setdefault((comp_itype, comp_item_id), []).append(
+                                (comp_role, comp_mirror_key)
+                            )
         except RecursionError:
             raise ValueError(
                 f'Transcript line {line_no} exceeds maximum supported JSON nesting depth.'
@@ -1249,7 +1282,28 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
 
     turns: list[ConversationTurn] = []
     event_msg_mirrors: Counter[tuple[str, tuple[tuple[str, str], ...]]] = Counter(canonical_messages)
-    item_completed_msg_mirrors: Counter[tuple[str, tuple[tuple[str, str], ...]]] = Counter(canonical_messages)
+    item_completed_unidentified_msg_mirrors: Counter[tuple[str, tuple[tuple[str, str], ...]]] = Counter(
+        canonical_unidentified_messages
+    )
+    item_completed_identified_msg_mirrors: Counter[tuple[str, tuple[tuple[str, str], ...]]] = Counter(
+        canonical_identified_messages
+    )
+    for id_key, comp_entries in keyable_completed_by_id.items():
+        if id_key not in canonical_item_ids or id_key in canonical_unkeyable_message_ids:
+            continue
+        tracked_keys = canonical_message_keys_by_id.get(id_key)
+        if not tracked_keys:
+            continue
+        for comp_entry in comp_entries:
+            if not tracked_keys:
+                break
+            if comp_entry in tracked_keys:
+                tracked_keys.remove(comp_entry)
+                consumed_entry = comp_entry
+            else:
+                consumed_entry = tracked_keys.pop(0)
+            if item_completed_identified_msg_mirrors[consumed_entry] > 0:
+                item_completed_identified_msg_mirrors[consumed_entry] -= 1
     item_completed_web_search_mirrors: Counter[str] = Counter(canonical_web_search_queries)
     first_model = first_turn_model or provider_fallback
     current_model = first_model
@@ -1609,21 +1663,44 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                     is_unkeyable_shared_id = bool(
                         item_id and (completed_kind, item_id) in canonical_unkeyable_message_ids
                     )
+                    has_other_kind_canonical_id = bool(
+                        item_id and not has_canonical_id and item_id in all_canonical_ids
+                    )
                     if itype in ('UserMessage', 'AgentMessage'):
-                        completed_msg_mirror_key = _codex_message_mirror_key(item.get('content'))
-                        if completed_msg_mirror_key is not None and has_canonical_id and not is_unkeyable_shared_id:
-                            telemetry_count += 1
-                            continue
+                        # Explicit 4-case completion mirror contract:
+                        # 1. Same-kind canonical ID exists -> suppress iff both sides are keyable
+                        #    (already reserved from identified mirrors in pass 1); never fall back to text.
+                        # 2. item_id belongs to a different canonical kind -> never suppress by ID and
+                        #    never consult text mirror counters; retain the completion.
+                        # 3. item_id is present with no canonical match -> consult ONLY canonical
+                        #    messages lacking an id (never steal a canonical message with its own id).
+                        # 4. item_id is absent -> consult unidentified mirrors first, then identified.
+                        completed_msg_mirror_key = completed_mirror_keys_by_line.get(line_no)
+                        if has_canonical_id:
+                            if completed_msg_mirror_key is not None and not is_unkeyable_shared_id:
+                                telemetry_count += 1
+                                continue
+                        elif not has_other_kind_canonical_id and completed_msg_mirror_key is not None:
+                            msg_role_key = 'user' if itype == 'UserMessage' else 'assistant'
+                            msg_key = (msg_role_key, completed_msg_mirror_key)
+                            if item_id:
+                                if item_completed_unidentified_msg_mirrors[msg_key] > 0:
+                                    item_completed_unidentified_msg_mirrors[msg_key] -= 1
+                                    telemetry_count += 1
+                                    continue
+                            else:
+                                if item_completed_unidentified_msg_mirrors[msg_key] > 0:
+                                    item_completed_unidentified_msg_mirrors[msg_key] -= 1
+                                    telemetry_count += 1
+                                    continue
+                                if item_completed_identified_msg_mirrors[msg_key] > 0:
+                                    item_completed_identified_msg_mirrors[msg_key] -= 1
+                                    telemetry_count += 1
+                                    continue
                     elif has_canonical_id:
                         telemetry_count += 1
                         continue
                     if itype == 'UserMessage':
-                        if completed_msg_mirror_key is not None and not is_unkeyable_shared_id:
-                            msg_key = ('user', completed_msg_mirror_key)
-                            if item_completed_msg_mirrors[msg_key] > 0:
-                                item_completed_msg_mirrors[msg_key] -= 1
-                                telemetry_count += 1
-                                continue
                         try:
                             raw_text = _stringify_content(item.get('content'), sanitize=False)
                             text = _stringify_content(item.get('content'))
@@ -1671,12 +1748,6 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                             user_count += 1
                         continue
                     if itype == 'AgentMessage':
-                        if completed_msg_mirror_key is not None and not is_unkeyable_shared_id:
-                            msg_key = ('assistant', completed_msg_mirror_key)
-                            if item_completed_msg_mirrors[msg_key] > 0:
-                                item_completed_msg_mirrors[msg_key] -= 1
-                                telemetry_count += 1
-                                continue
                         try:
                             raw_text = _stringify_content(item.get('content'), sanitize=False)
                             text = _stringify_content(item.get('content'))
@@ -1750,7 +1821,7 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                         ):
                             telemetry_count += 1
                             continue
-                        if itype == 'WebSearch':
+                        if itype == 'WebSearch' and not has_other_kind_canonical_id:
                             ws_query = _opt_clean_str(item, 'query', sanitize=False)
                             if ws_query and item_completed_web_search_mirrors[ws_query] > 0:
                                 item_completed_web_search_mirrors[ws_query] -= 1

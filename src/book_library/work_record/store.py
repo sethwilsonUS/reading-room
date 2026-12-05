@@ -80,6 +80,7 @@ DIR_READY_FILENAME = '.dir-ready'
 DIR_SETUP_PENDING_FILENAME = '.dir-setup-pending'
 _COMMIT_EVIDENCE_FILENAMES = (HEAD_FILENAME, LOG_FILENAME, PENDING_FILENAME)
 _MAX_READY_MARKER_BYTES = 64 * 1024
+_DIR_STABILITY_RETRIES = 4
 _STAGING_PREFIX = '.importing-'
 MAX_CONVERSATION_META_BYTES = 1 * 1024 * 1024  # 1 MiB ceiling for immutable meta.json
 _T = TypeVar('_T')
@@ -345,6 +346,16 @@ def _fsync_ordinary_file(path: Path, label: str) -> None:
         os.close(fd)
 
 
+def _is_darwin_root_alias(path: Path) -> bool:
+    """Return True for sanctioned macOS root firmlink/symlink aliases (``/var``, ``/tmp``, ``/etc``)."""
+    return (
+        sys.platform == 'darwin'
+        and len(path.parts) == 2
+        and path.parts[0] == '/'
+        and path.parts[1] in _DARWIN_ROOT_SYMLINKS
+    )
+
+
 def _same_mount_ancestors(base_dir: Path) -> list[Path]:
     """Return ``base_dir`` followed by every same-mount ancestor directory up to mount/root boundary."""
     base_dir = base_dir.absolute()
@@ -357,15 +368,9 @@ def _same_mount_ancestors(base_dir: Path) -> list[Path]:
     while cursor not in seen:
         seen.add(cursor)
         cur_st = _lstat_optional(cursor)
-        is_darwin_root_alias = (
-            sys.platform == 'darwin'
-            and len(cursor.parts) == 2
-            and cursor.parts[0] == '/'
-            and cursor.parts[1] in _DARWIN_ROOT_SYMLINKS
-        )
         if (
             depth > 0
-            and not is_darwin_root_alias
+            and not _is_darwin_root_alias(cursor)
             and base_dev is not None
             and cur_st is not None
             and cur_st.st_dev != base_dev
@@ -589,6 +594,116 @@ def _relocation_lca_index(
     if 0 < common_tail < len(current_entries):
         return len(current_entries) - common_tail
     return None
+
+
+def _sync_readable_ancestors(ancestors: Sequence[Path]) -> None:
+    """Sync same-mount ancestors upward, stopping cleanly only on unrelated search-only EACCES."""
+    for directory in ancestors:
+        try:
+            _fsync_dir(directory)
+        except OSError as exc:
+            if exc.errno == errno.EACCES:
+                break
+            raise
+
+
+def _child_expected_parent_entries(
+    parent_dir: Path,
+    parent_entries: list[list[int | str]],
+    child_dev: int,
+) -> list[list[int | str]]:
+    """Return the ancestor entries expected for ``_same_mount_ancestors(child)[1:]``."""
+    if (
+        len(parent_entries) >= 2
+        and not _is_darwin_root_alias(parent_dir.absolute().parent)
+        and parent_entries[1][0] != child_dev
+    ):
+        return parent_entries[:1]
+    return parent_entries
+
+
+def _sync_replaced_parent_ancestors(
+    live_ancestors: Sequence[Path],
+    expected_entries: Sequence[list[int | str]] | None,
+    live_entries: Sequence[list[int | str]],
+) -> None:
+    """Sync parent entries covering a replaced directory up through its LCA (or fallback chain)."""
+    lca_idx = _relocation_lca_index(expected_entries, live_entries) if expected_entries is not None else None
+    if lca_idx is not None:
+        for ancestor in live_ancestors[1 : lca_idx + 1]:
+            _fsync_dir(ancestor)
+        return
+    if len(live_ancestors) > 1:
+        _fsync_dir(live_ancestors[1])
+    _sync_readable_ancestors(live_ancestors[2:])
+
+
+def _open_verified_parent_fd(
+    parent_dir: Path,
+    expected_parent_entries: list[list[int | str]] | None,
+) -> tuple[int, list[list[int | str]]]:
+    """Open ``parent_dir`` O_RDONLY and confirm its durable ancestry; re-sync if replaced."""
+    expected = expected_parent_entries
+    abs_parent = parent_dir.absolute()
+    for attempt in range(_DIR_STABILITY_RETRIES):
+        parent_fd = _open_ordinary_dir_fd(
+            parent_dir,
+            'Work-record parent directory',
+            allow_missing_tail=False,
+        )
+        assert parent_fd is not None
+        try:
+            parent_st = os.fstat(parent_fd)
+            live_ancestors = _same_mount_ancestors(parent_dir)
+            live_entries = _dir_entries(live_ancestors)
+            if live_entries is None:
+                fd_matches_live = False
+            elif _is_darwin_root_alias(abs_parent):
+                abs_parent_st = _lstat_optional(abs_parent)
+                if abs_parent_st is not None and stat.S_ISLNK(abs_parent_st.st_mode):
+                    expected_target = f'private/{abs_parent.parts[1]}'
+                    try:
+                        link_target = os.readlink(abs_parent)
+                    except OSError:
+                        link_target = ''
+                    if link_target != expected_target:
+                        raise ValueError('Work-record parent directory must not be a symlink.')
+                    alias_target_st = _lstat_optional(Path('/private') / abs_parent.parts[1])
+                    fd_matches_live = alias_target_st is not None and (
+                        parent_st.st_dev,
+                        parent_st.st_ino,
+                    ) == (alias_target_st.st_dev, alias_target_st.st_ino)
+                else:
+                    fd_matches_live = (parent_st.st_dev, parent_st.st_ino) == (
+                        live_entries[0][0],
+                        live_entries[0][1],
+                    )
+            else:
+                fd_matches_live = (parent_st.st_dev, parent_st.st_ino) == (
+                    live_entries[0][0],
+                    live_entries[0][1],
+                )
+        except BaseException:
+            os.close(parent_fd)
+            raise
+        if live_entries is None:
+            os.close(parent_fd)
+            raise FileNotFoundError(
+                errno.ENOENT,
+                'Work-record parent directory disappeared during setup.',
+                str(parent_dir),
+            )
+        if expected is not None and fd_matches_live and live_entries == expected:
+            return parent_fd, live_entries
+        os.close(parent_fd)
+        if attempt + 1 == _DIR_STABILITY_RETRIES:
+            break
+        _sync_replaced_parent_ancestors(live_ancestors, expected, live_entries)
+        expected = live_entries
+    raise OSError(
+        errno.EAGAIN,
+        'Work-record parent directory changed repeatedly during durable setup.',
+    )
 
 
 def _read_setup_pending(directory: Path) -> tuple[tuple[int, int], list[list[int | str]]] | None:
@@ -950,13 +1065,18 @@ class WorkRecordStore:
                     break
                 raise
 
-    def _create_store_dirs_durably(self, missing_dirs: Sequence[Path], first_existing: Path | None) -> None:
-        """Create missing store directories top-down, ensuring reachable parents are durable first."""
+    def _create_store_dirs_durably(
+        self,
+        missing_dirs: Sequence[Path],
+        first_existing: Path | None,
+    ) -> list[list[int | str]] | None:
+        """Create missing store directories top-down, verifying parent durability and stability."""
         # 1. Fail closed BEFORE creating any directory if first_existing cannot be opened O_RDONLY
         #    (e.g. a 0311 write+search-only or symlinked creation parent).
         # 2. Sync readable same-mount ancestors strictly above first_existing (breaking cleanly only on
-        #    unrelated 0111 EACCES while propagating EIO/EROFS/EPERM) so both crash-before-parent-sync
-        #    retries and concurrent setup callers make first_existing itself durable before descending.
+        #    unrelated 0111 EACCES while propagating EIO/EROFS/EPERM) and verify first_existing and its
+        #    ancestry remained unchanged across the sync before descending.
+        expected_parent_entries: list[list[int | str]] | None = None
         if first_existing is not None:
             check_fd = _open_ordinary_dir_fd(
                 first_existing,
@@ -965,23 +1085,34 @@ class WorkRecordStore:
             )
             assert check_fd is not None
             os.close(check_fd)
-            for ancestor in _same_mount_ancestors(first_existing)[1:]:
-                try:
-                    _fsync_dir(ancestor)
-                except OSError as exc:
-                    if exc.errno == errno.EACCES:
-                        break
-                    raise
+            for attempt in range(_DIR_STABILITY_RETRIES):
+                fe_ancestors = _same_mount_ancestors(first_existing)
+                fe_before = _dir_entries(fe_ancestors)
+                if fe_before is None:
+                    raise FileNotFoundError(
+                        errno.ENOENT,
+                        'Work-record parent directory disappeared during setup.',
+                        str(first_existing),
+                    )
+                _sync_readable_ancestors(fe_ancestors[1:])
+                fe_after = _dir_entries(_same_mount_ancestors(first_existing))
+                if fe_after == fe_before:
+                    expected_parent_entries = fe_after
+                    break
+                if attempt + 1 == _DIR_STABILITY_RETRIES:
+                    raise OSError(
+                        errno.EAGAIN,
+                        'Work-record parent directory changed repeatedly during durable setup.',
+                    )
 
         # 3. Create every intermediate directory strictly above self.base_dir top-down using a verified
-        #    O_RDONLY parent dir_fd, then immediately fsync that parent before descending.
+        #    O_RDONLY parent dir_fd matching the durable ancestry (re-syncing if a parent was replaced),
+        #    immediately fsync that parent, and confirm the live step ancestry before descending.
         for step_dir in reversed(missing_dirs[1:]):
-            parent_fd = _open_ordinary_dir_fd(
+            parent_fd, expected_parent_entries = _open_verified_parent_fd(
                 step_dir.parent,
-                'Work-record parent directory',
-                allow_missing_tail=False,
+                expected_parent_entries,
             )
-            assert parent_fd is not None
             created_by_us = False
             try:
                 try:
@@ -989,48 +1120,98 @@ class WorkRecordStore:
                     created_by_us = True
                 except FileExistsError:
                     pass
+                if not created_by_us:
+                    _assert_ordinary_dir(step_dir, 'Work-record parent directory')
+                step_st = os.lstat(step_dir.name, dir_fd=parent_fd)
+                if stat.S_ISLNK(step_st.st_mode) or not stat.S_ISDIR(step_st.st_mode):
+                    raise ValueError('Work-record parent directory must be an ordinary directory.')
+                try:
+                    _fsync_dir(step_dir.parent)
+                except BaseException:
+                    if created_by_us:
+                        try:
+                            os.rmdir(step_dir.name, dir_fd=parent_fd)
+                        except OSError:
+                            pass
+                    raise
             finally:
                 os.close(parent_fd)
-            if not created_by_us:
-                _assert_ordinary_dir(step_dir, 'Work-record parent directory')
-            try:
-                _fsync_dir(step_dir.parent)
-            except BaseException:
-                if created_by_us:
-                    try:
-                        rb_fd = _open_ordinary_dir_fd(
-                            step_dir.parent,
-                            'Work-record parent directory',
-                            allow_missing_tail=True,
-                        )
-                        if rb_fd is not None:
-                            try:
-                                os.rmdir(step_dir.name, dir_fd=rb_fd)
-                            finally:
-                                os.close(rb_fd)
-                    except (OSError, ValueError):
-                        pass
-                raise
+
+            expected_step_entries: list[list[int | str]] = [
+                [step_st.st_dev, step_st.st_ino, os.fsencode(step_dir.name).hex()],
+                *_child_expected_parent_entries(step_dir.parent, expected_parent_entries, step_st.st_dev),
+            ]
+            verified_step_entries: list[list[int | str]] | None = None
+            for attempt in range(_DIR_STABILITY_RETRIES):
+                step_ancestors = _same_mount_ancestors(step_dir)
+                step_entries = _dir_entries(step_ancestors)
+                if step_entries is None:
+                    raise FileNotFoundError(
+                        errno.ENOENT,
+                        'Work-record parent directory disappeared during setup.',
+                        str(step_dir),
+                    )
+                if step_entries == expected_step_entries:
+                    verified_step_entries = step_entries
+                    break
+                if attempt + 1 == _DIR_STABILITY_RETRIES:
+                    break
+                _sync_replaced_parent_ancestors(
+                    step_ancestors,
+                    expected_step_entries,
+                    step_entries,
+                )
+                expected_step_entries = step_entries
+            if verified_step_entries is None:
+                raise OSError(
+                    errno.EAGAIN,
+                    'Work-record parent directory changed repeatedly during durable setup.',
+                )
+            expected_parent_entries = verified_step_entries
 
         # 4. Finally create self.base_dir itself under a verified O_RDONLY parent dir_fd (again failing
-        #    closed before mkdir on a 0311 or symlinked direct parent). Its direct parent (ancestors[1])
-        #    is synced immediately via .dir-setup-pending + Branch #1 (and strictly by Branch #3 even if
-        #    interrupted before .dir-setup-pending lands).
+        #    closed before mkdir on a 0311 or symlinked direct parent, and re-syncing if replaced).
         base_abs = missing_dirs[0]
-        base_parent_fd = _open_ordinary_dir_fd(
+        base_parent_fd, synced_parent_entries = _open_verified_parent_fd(
             base_abs.parent,
-            'Work-record parent directory',
-            allow_missing_tail=False,
+            expected_parent_entries,
         )
-        assert base_parent_fd is not None
         try:
             try:
                 os.mkdir(base_abs.name, dir_fd=base_parent_fd)
             except FileExistsError:
                 pass
+            base_st = os.lstat(base_abs.name, dir_fd=base_parent_fd)
+            if stat.S_ISLNK(base_st.st_mode) or not stat.S_ISDIR(base_st.st_mode):
+                raise ValueError('Work-record store directory must be an ordinary directory.')
         finally:
             os.close(base_parent_fd)
         _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
+        return _child_expected_parent_entries(base_abs.parent, synced_parent_entries, base_st.st_dev)
+
+    def _sync_child_dir_ready(self, directory: Path, label: str) -> None:
+        """Sync ``directory.parent`` for ``directory`` and publish ``.dir-ready`` only if stable."""
+        for _ in range(_DIR_STABILITY_RETRIES):
+            _assert_ordinary_dir(directory, label)
+            before_fp = _dir_fingerprint((directory, directory.parent))
+            if before_fp is None:
+                raise FileNotFoundError(
+                    errno.ENOENT,
+                    f'{label} disappeared during setup.',
+                    str(directory),
+                )
+            _fsync_dir(directory.parent)
+            after_sync_fp = _dir_fingerprint((directory, directory.parent))
+            if after_sync_fp != before_fp:
+                continue
+            _write_ready_marker(directory, before_fp)
+            after_marker_fp = _dir_fingerprint((directory, directory.parent))
+            if after_marker_fp == before_fp:
+                return
+        raise OSError(
+            errno.EAGAIN,
+            f'{label} changed repeatedly during durable setup.',
+        )
 
     def _ensure_store_ready(self, *, allow_pre_upgrade: bool = True) -> None:
         """Ensure ``self.base_dir`` and any created or relocated ancestors are durably synced."""
@@ -1046,25 +1227,90 @@ class WorkRecordStore:
 
         missing_dirs, first_existing = _pending_setup_boundary(self.base_dir)
         existing_pending: tuple[tuple[int, int], list[list[int | str]]] | None = None
+        synced_parent_entries: list[list[int | str]] | None = None
         if missing_dirs:
-            self._create_store_dirs_durably(missing_dirs, first_existing)
-            existing_pending = _write_setup_pending(self.base_dir, self.base_dir.absolute().parent)
+            synced_parent_entries = self._create_store_dirs_durably(missing_dirs, first_existing)
+            post_mkdir_ancestors = _same_mount_ancestors(self.base_dir)
+            post_mkdir_entries = _dir_entries(post_mkdir_ancestors)
+            if post_mkdir_entries is None:
+                raise FileNotFoundError(
+                    errno.ENOENT,
+                    'Work-record store directory disappeared during setup.',
+                    str(self.base_dir),
+                )
+            if synced_parent_entries is not None and post_mkdir_entries[1:] == synced_parent_entries:
+                existing_pending = _write_setup_pending(self.base_dir, self.base_dir.absolute().parent)
+            elif synced_parent_entries is not None:
+                parent_lca = _relocation_lca_index(synced_parent_entries, post_mkdir_entries[1:])
+                if parent_lca is not None:
+                    existing_pending = _write_setup_pending(
+                        self.base_dir,
+                        post_mkdir_ancestors[parent_lca + 1],
+                    )
+            if existing_pending is not None and existing_pending[1] != post_mkdir_entries:
+                _clear_setup_pending(self.base_dir)
+                existing_pending = None
         else:
             existing_pending = _read_setup_pending(self.base_dir)
             _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
 
-        ancestors = _same_mount_ancestors(self.base_dir)
-        entries = _dir_entries(ancestors)
-        assert entries is not None
-        fingerprint = _fingerprint_entries(entries)
+        prior_synced_entries: list[list[int | str]] | None = None
+        published_entries: list[list[int | str]] | None = None
+        for _ in range(_DIR_STABILITY_RETRIES):
+            _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
+            ancestors = _same_mount_ancestors(self.base_dir)
+            entries = _dir_entries(ancestors)
+            if entries is None:
+                raise FileNotFoundError(
+                    errno.ENOENT,
+                    'Work-record store directory disappeared during setup.',
+                    str(self.base_dir),
+                )
+            if prior_synced_entries is not None:
+                self._sync_store_boundary(
+                    ancestors,
+                    entries,
+                    pending_setup=None,
+                    prior_ancestors=prior_synced_entries,
+                )
+            elif synced_parent_entries is not None and entries[1:] != synced_parent_entries:
+                parent_lca = _relocation_lca_index(synced_parent_entries, entries[1:])
+                if parent_lca is not None:
+                    for directory in ancestors[: parent_lca + 2]:
+                        _fsync_dir(directory)
+                else:
+                    self._sync_store_boundary(
+                        ancestors,
+                        entries,
+                        pending_setup=None,
+                        prior_ancestors=None,
+                    )
+            else:
+                self._sync_store_boundary(
+                    ancestors,
+                    entries,
+                    pending_setup=existing_pending if state == 'missing' else None,
+                    prior_ancestors=prior_ancestors if state == 'stale' else None,
+                )
 
-        self._sync_store_boundary(
-            ancestors,
-            entries,
-            pending_setup=existing_pending if state == 'missing' else None,
-            prior_ancestors=prior_ancestors if state == 'stale' else None,
-        )
-        _write_ready_marker(self.base_dir, fingerprint, ancestors=entries)
+            post_entries = _dir_entries(_same_mount_ancestors(self.base_dir))
+            if post_entries != entries:
+                prior_synced_entries = entries
+                continue
+
+            fingerprint = _fingerprint_entries(entries)
+            _write_ready_marker(self.base_dir, fingerprint, ancestors=entries)
+            after_marker_entries = _dir_entries(_same_mount_ancestors(self.base_dir))
+            if after_marker_entries != entries:
+                prior_synced_entries = entries
+                continue
+            published_entries = entries
+            break
+        if published_entries is None:
+            raise OSError(
+                errno.EAGAIN,
+                'Work-record directory tree changed repeatedly during durable setup.',
+            )
         _clear_setup_pending(self.base_dir)
 
     def _fsync_archive_dirs(self, conv_root: Path) -> None:
@@ -1072,10 +1318,7 @@ class WorkRecordStore:
         self._ensure_store_ready(allow_pre_upgrade=False)
         conv_fp = _dir_fingerprint((conv_root, conv_root.parent))
         if _ready_marker_state(conv_root, conv_fp, 'Conversation archive directory') != 'valid':
-            _fsync_dir(conv_root.parent)
-            fresh_fp = _dir_fingerprint((conv_root, conv_root.parent))
-            assert fresh_fp is not None
-            _write_ready_marker(conv_root, fresh_fp)
+            self._sync_child_dir_ready(conv_root, 'Conversation archive directory')
         _fsync_dir(conv_root)
 
     def _conversations_root(self) -> Path:
@@ -1152,10 +1395,7 @@ class WorkRecordStore:
         if target_state != 'valid' and not is_legacy_record:
             target_dir.mkdir(parents=True, exist_ok=True)
             _assert_ordinary_dir(target_dir, label)
-            _fsync_dir(target_dir.parent)
-            fresh_fp = _dir_fingerprint((target_dir, target_dir.parent))
-            assert fresh_fp is not None
-            _write_ready_marker(target_dir, fresh_fp)
+            self._sync_child_dir_ready(target_dir, label)
         lock_path = target_dir / LOCK_FILENAME
         lock_fd = _open_ordinary_file(
             lock_path,
