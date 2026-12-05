@@ -17,6 +17,7 @@ nothing and create no files on disk.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import contextlib
 import copy
 import datetime as dt
 import errno
@@ -96,6 +97,14 @@ def _has_project_id(project_id: Any) -> bool:
 def work_record_store(lib) -> WorkRecordStore:
     """Return the standalone WorkRecordStore rooted in private ``.library`` state."""
     return WorkRecordStore(lib.state / WORK_RECORDS_DIRNAME, cli_root=getattr(lib, 'root', None))
+
+
+@contextlib.contextmanager
+def _work_records_writer(lib):
+    with writer(lib.state):
+        from .usage_migration import recover_pending_migrations_if_needed_locked
+        recover_pending_migrations_if_needed_locked(lib)
+        yield
 
 
 def _parent_label(project: dict[str, Any]) -> str:
@@ -253,6 +262,8 @@ def _flush_pending_delete_locked(
     project['work_record_generation'] = next_gen
     project['work_record_pending_delete'] = None
     _save_store(lib, projects_store)
+    from .usage_migration import record_work_record_generation_floors_locked
+    record_work_record_generation_floors_locked(lib, {project_id: next_gen}, create_dir=False)
     return deleted
 
 
@@ -1275,7 +1286,7 @@ def recover_project_work_record(lib, project_id: str) -> dict[str, Any]:
     """Recover interrupted governance events, dual-log activities, and pending appends for a project."""
     cleaned_id = _clean_id(project_id, 'project')
     wr_store = work_record_store(lib)
-    with writer(lib.state):
+    with _work_records_writer(lib):
         store = load_store(lib)
         project = _require_project(store, cleaned_id)
         if project.get('work_record_pending_delete') or project.get('work_record_pending_event'):
@@ -1334,7 +1345,7 @@ def create_project_with_work_record(
     """Atomically create a Project and initialize its work record before committing projects.json."""
     cleaned_producer = validate_producer(producer)
     wr_store = work_record_store(lib)
-    with writer(lib.state):
+    with _work_records_writer(lib):
         store = load_store(lib)
         record, decorated = _build_project_record_locked(
             store,
@@ -1387,7 +1398,7 @@ def _toggle_and_update_project_locked(
     cleaned_id = _clean_id(project_id, 'project')
     wr_store = work_record_store(lib)
 
-    with writer(lib.state):
+    with _work_records_writer(lib):
         store = load_store(lib)
         project = _require_project(store, cleaned_id)
 
@@ -1651,6 +1662,8 @@ def _prepare_writable_work_record_locked(
     wr_store: WorkRecordStore,
 ) -> dict[str, Any]:
     """Verify project is active & enabled, flushing pending governance/activities first (caller holds writer)."""
+    from .usage_migration import recover_pending_migrations_if_needed_locked
+    recover_pending_migrations_if_needed_locked(lib)
     cleaned_id = _clean_id(project_id, 'project')
     store = load_store(lib)
     project = _require_project(store, cleaned_id)
@@ -1675,6 +1688,8 @@ def _preflight_project_activity_locked(
     return_disabled: bool = False,
 ) -> dict[str, Any] | None:
     """Validate project state, flush pending governance/activities, and verify chain integrity (caller holds writer)."""
+    from .usage_migration import recover_pending_migrations_if_needed_locked
+    recover_pending_migrations_if_needed_locked(lib)
     cleaned_id = _clean_id(project_id, 'project')
     store = load_store(lib)
     project = _require_project(store, cleaned_id)
@@ -1739,7 +1754,7 @@ def preflight_project_activity(
             require_enabled=require_enabled,
             return_disabled=return_disabled,
         )
-    with writer(lib.state):
+    with _work_records_writer(lib):
         return _preflight_project_activity_locked(
             lib,
             project_id,
@@ -1905,6 +1920,8 @@ def record_project_activity(
     wr_store = work_record_store(lib)
 
     def _execute_locked() -> dict[str, Any] | None:
+        from .usage_migration import recover_pending_migrations_if_needed_locked
+        recover_pending_migrations_if_needed_locked(lib)
         if _idempotent and cleaned_entry_id is not None:
             cleaned_pid = _clean_id(project_id, 'project')
             store = load_store(lib)
@@ -1945,7 +1962,7 @@ def record_project_activity(
 
     if _writer_held:
         return _execute_locked()
-    with writer(lib.state):
+    with _work_records_writer(lib):
         return _execute_locked()
 
 
@@ -2288,7 +2305,7 @@ def record_quotation_verification(
 
     if entry_id is not None:
         wr_store = work_record_store(lib)
-        with writer(lib.state):
+        with _work_records_writer(lib):
             store = load_store(lib)
             raw_project = _require_project(store, cleaned_project_id)
             if raw_project.get('work_record_pending_delete'):
@@ -3669,7 +3686,7 @@ def add_manual_ai_entry(
 ) -> dict[str, Any]:
     """Append an author-attested Manual AI entry to an enabled project work record."""
     wr_store = work_record_store(lib)
-    with writer(lib.state):
+    with _work_records_writer(lib):
         project = _prepare_writable_work_record_locked(lib, project_id, wr_store)
         entry = wr_store.add_manual_ai_entry(
             project['id'],
@@ -3794,7 +3811,7 @@ def import_work_record_conversation(
             'entries': [],
         }
 
-    with writer(lib.state):
+    with _work_records_writer(lib):
         prepared = _prepare_writable_work_records_locked(lib, requested_ids, wr_store)
         resolved_ids: list[str] = []
         for project in prepared:
@@ -3851,7 +3868,7 @@ def link_work_record_conversation(
         validate_timestamp(timestamp, 'Entry timestamp')
     requested_ids = _normalize_project_ids(project_ids, required=True)
     wr_store = work_record_store(lib)
-    with writer(lib.state):
+    with _work_records_writer(lib):
         prepared = _prepare_writable_work_records_locked(lib, requested_ids, wr_store)
         resolved_ids = [project['id'] for project in prepared]
         linked = wr_store.link_conversation(
@@ -3892,7 +3909,7 @@ def unlink_work_record_conversation(
         validate_timestamp(timestamp, 'Entry timestamp')
     requested_ids = _normalize_project_ids(project_ids, required=True)
     wr_store = work_record_store(lib)
-    with writer(lib.state):
+    with _work_records_writer(lib):
         prepared = _prepare_writable_work_records_locked(lib, requested_ids, wr_store)
         resolved_ids = [project['id'] for project in prepared]
         unlinked = wr_store.unlink_conversation(
@@ -4081,7 +4098,7 @@ def redact_project_entry(
 ) -> dict[str, Any]:
     """Append a hash-chained visible redaction targeting an exact span on an existing entry."""
     wr_store = work_record_store(lib)
-    with writer(lib.state):
+    with _work_records_writer(lib):
         project = _prepare_writable_work_record_locked(lib, project_id, wr_store)
         entry = wr_store.redact_entry(
             project['id'],
@@ -4115,7 +4132,7 @@ def redact_project_conversation_turn(
 ) -> dict[str, Any]:
     """Append a hash-chained visible redaction targeting an exact span on a linked conversation turn."""
     wr_store = work_record_store(lib)
-    with writer(lib.state):
+    with _work_records_writer(lib):
         project = _prepare_writable_work_record_locked(lib, project_id, wr_store)
         entry = wr_store.redact_conversation_turn(
             project['id'],
@@ -4145,7 +4162,7 @@ def remove_project_redaction(
 ) -> dict[str, Any]:
     """Append a hash-chained redaction-removal entry without altering the original redaction entry."""
     wr_store = work_record_store(lib)
-    with writer(lib.state):
+    with _work_records_writer(lib):
         project = _prepare_writable_work_record_locked(lib, project_id, wr_store)
         entry = wr_store.remove_redaction(
             project['id'],
@@ -4186,7 +4203,7 @@ def delete_project_work_record(
     """
     cleaned_id = _clean_id(project_id, 'project')
     wr_store = work_record_store(lib)
-    with writer(lib.state):
+    with _work_records_writer(lib):
         store = load_store(lib)
         raw_project = _require_project(store, cleaned_id)
         has_pending_delete = isinstance(raw_project.get('work_record_pending_delete'), dict)
@@ -4214,6 +4231,12 @@ def delete_project_work_record(
                 pending_delete_payload['expected_chain'] = chain_identity
             raw_project['work_record_pending_delete'] = pending_delete_payload
             _save_store(lib, store)
+            from .usage_migration import record_work_record_generation_floors_locked
+            record_work_record_generation_floors_locked(
+                lib,
+                {project['id']: pending_delete_payload['target_generation']},
+                create_dir=False,
+            )
         deleted = _flush_pending_delete_locked(lib, store, raw_project, wr_store)
         assert deleted is not None
     return {

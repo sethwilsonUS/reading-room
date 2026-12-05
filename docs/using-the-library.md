@@ -176,7 +176,7 @@ Local agents—including **Antigravity (Gemini)**, **Codex**, and **Claude Code*
 2. Keep `LIBRARY_PROJECT` and `LIBRARY_AGENT_NAME` exported—or pass `--project` and `--agent-name`—on `search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`, `cite-selection`, `create-selection`, `selection`, `annotate` (`--origin codex --status provisional`), `usage record`, and `usage list`. Of those, `search`, `read`, `contents`, `read-unit`, `cite*`, `create-selection`, `selection`, `annotate`, and `usage record` automatically log attributed `ai_assistance` entries (plus checkpoint `agent_policy_refusal` entries) when the project's work record is enabled; exporting both variables also binds `status`, `books`, `browse`, `book`, `project show`, `work-record show`, `work-record list-conversations`, `usage list`, read-only aggregate `eval status|baseline|report`, `correction show|preview|set|evidence`, and author-only governance guards (policy-checked and excerpt-bounded without appending allowed timeline entries).
 3. Agent-mode search defaults to wholly local exact-text retrieval (`--exact`) with zero paid requests unless `--semantic` or `--engine openai` is explicitly requested, authorized, and permitted by Project AI policy.
 4. Sources marked **Local only** (and projects with narrowing `--ai-restrictions` caps) are capped to `max_excerpt_chars` / `max_excerpt_blocks` (default 600 characters / 3 blocks, configurable by the author via `./bin/library agent policy configure`) and refuse continuation offsets/cursors or oversized selections with exit code `1` and `code: "policy_refused"`. Top-level `bounded: true` / `bound_reason` markers appear on `search`, `read`, `read-unit`, `contents`, `cite*`, `create-selection`, `selection`, `usage record`, `work-record show`, `correction show`, and `correction preview` (and on the refreshed `review` returned by `correction set|evidence`); `status`, `books`/`browse`/`book`, `usage list` (per-item), and `project show` (nested `usage_entries`/`work_record`) scrub or bound nested fields without adding a top-level `bounded` key.
-5. Governance, author-attestation, and paid-authorization commands (`agent policy configure`, all `course`/`series`/`project` mutations including `--retain-until`/`--clear-retain-until`, `work-record` mutations and `export` including `redact`, `unredact`, and `delete`, `ai-permission set`, `budget configure`, `semantic|review enable|disable`, `intake` mutations, `sync` without `--exact`, `focus set`, `taxonomy set`, `usage import`, `eval extract|list|show|add|judge|review|run`, `eval baseline --import|--from-file`, non-provisional `annotate`, and `correction unset|decide|recommendation|apply|discard|rebase` or `--verified yes`) are author-only and fail closed when `LIBRARY_AGENT_NAME` (or `--agent-name`) is set. Inspect effective project rules with `./bin/library project ai-policy PROJECT_ID --json`, and verify multi-host attribution with `./bin/library work-record verify PROJECT_ID --json`.
+5. Governance, author-attestation, and paid-authorization commands (`agent policy configure`, all `course`/`series`/`project` mutations including `--retain-until`/`--clear-retain-until`, `work-record` mutations and `export` including `redact`, `unredact`, and `delete`, `ai-permission set`, `budget configure`, `semantic|review enable|disable`, `intake` mutations, `sync` without `--exact`, `focus set`, `taxonomy set`, `usage import`, `usage migrate-*`, `eval extract|list|show|add|judge|review|run`, `eval baseline --import|--from-file`, non-provisional `annotate`, and `correction unset|decide|recommendation|apply|discard|rebase` or `--verified yes`) are author-only and fail closed when `LIBRARY_AGENT_NAME` (or `--agent-name`) is set. Inspect effective project rules with `./bin/library project ai-policy PROJECT_ID --json`, and verify multi-host attribution with `./bin/library work-record verify PROJECT_ID --json`.
 
 See [Agent CLI and skills](codex.md) for host-specific skill setup and rules.
 
@@ -192,6 +192,18 @@ A CLI example for an inspected work linked to a Project:
 ./bin/library usage record --project PROJECT_ID --event '{"kind":"inspected","work_id":"WORK_ID","evidence":"Checked chapter 2 for the workshop"}' --json
 ./bin/library usage list --project PROJECT_ID --json
 ```
+
+To map existing free-text project labels into **Series** and **Projects** (or mark them explicitly unassigned) without losing original labels, use the reviewable migration workflow:
+
+```sh
+./bin/library usage migrate-status --json
+./bin/library usage migrate-propose --json
+./bin/library usage migrate-validate --plan PLAN_PATH --json
+./bin/library usage migrate-apply --plan PLAN_PATH --confirm --json
+./bin/library usage migrate-rollback --json
+```
+
+`migrate-propose` is a dry run: it writes a private JSON plan and Markdown review summary inside `.library/usage-migrations/` without changing `usage.jsonl` or `projects.json`. Edit the plan as needed, validate it, and pass `--confirm` to `migrate-apply` only when you are ready. Applying automatically saves a verified pre-migration backup snapshot, preserves original legacy labels alongside the new `project_id` or explicit `unassigned` status, records the confirmation receipt in private state, and is idempotent if repeated with the same confirmed plan. Migration commands are author-only and are refused in Agent CLI sessions.
 
 Keep this history separate from book content and metadata. It is private research information, included in your library backup and excluded from public bug reports.
 
