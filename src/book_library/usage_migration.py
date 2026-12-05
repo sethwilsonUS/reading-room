@@ -1013,14 +1013,13 @@ def _sanitize_for_title(value: str) -> tuple[str, bool]:
     return collapsed, had_issue
 
 
-def _humanize_title_checked(raw: str) -> tuple[str, bool]:
-    """Humanize a raw label segment and report whether clamping to MAX_TITLE truncated it."""
+def _humanize_title_full(raw: str) -> tuple[str, str, bool]:
+    """Humanize a raw label segment, returning ``(clamped_title, full_untruncated_title, was_truncated)``."""
     collapsed = _collapse_title_chars(raw)
-    truncated = len(collapsed) > MAX_TITLE
     spaced = re.sub(r'[-_]+', ' ', collapsed)
     words = [w for w in spaced.split() if w]
     if not words:
-        return '', False
+        return '', '', False
     out: list[str] = []
     last = len(words) - 1
     for i, word in enumerate(words):
@@ -1030,11 +1029,16 @@ def _humanize_title_checked(raw: str) -> tuple[str, bool]:
             out.append(word.lower())
         else:
             out.append(word[:1].upper() + word[1:])
-    joined = ' '.join(out)
-    if len(joined) > MAX_TITLE:
-        truncated = True
-        joined = joined[:MAX_TITLE].rstrip()
-    return joined, truncated
+    full_joined = ' '.join(out)
+    truncated = len(collapsed) > MAX_TITLE or len(full_joined) > MAX_TITLE
+    clamped = full_joined[:MAX_TITLE].rstrip() if len(full_joined) > MAX_TITLE else full_joined
+    return clamped, full_joined, truncated
+
+
+def _humanize_title_checked(raw: str) -> tuple[str, bool]:
+    """Humanize a raw label segment and report whether clamping to MAX_TITLE truncated it."""
+    clamped, _full, truncated = _humanize_title_full(raw)
+    return clamped, truncated
 
 
 def _humanize_title(raw: str) -> str:
@@ -1623,6 +1627,7 @@ def _build_proposed_mappings(
     truncated_project_labels: set[str] = set()
     truncated_series_stems: set[str] = set()
     series_stem_by_label: dict[str, str] = {}
+    full_project_identity_by_label: dict[str, tuple[str, str | None]] = {}
     for label in sorted(label_buckets, key=lambda s: (s == '', s.casefold(), s)):
         bucket = label_buckets[label]
         info = parsed_by_label[label]
@@ -1640,6 +1645,7 @@ def _build_proposed_mappings(
         confidence = 'proposed'
         match_rule = info['shape']
         entry_truncated = False
+        full_project_id: tuple[str, str | None] | None = None
 
         if info['shape'] == 'unlabeled':
             action = 'unassigned'
@@ -1655,8 +1661,9 @@ def _build_proposed_mappings(
             reason = info.get('review_note') or 'Ambiguous label requires manual assignment.'
             confidence = 'needs_review'
         elif low_label in rules['standalone_labels']:
-            title, title_trunc = _humanize_title_checked(label)
+            title, full_title, title_trunc = _humanize_title_full(label)
             if title:
+                full_project_id = (full_title.casefold(), None)
                 target, p_ambig, entry_truncated = _project_target(
                     parent_type='standalone',
                     series_id=None,
@@ -1676,6 +1683,7 @@ def _build_proposed_mappings(
         elif info['shape'] in ('colon_date', 'path_date'):
             stem = _canon_stem(info.get('series_stem'))
             date_iso = info['date']
+            full_project_id = (date_iso, date_iso)
             if stem:
                 series_id, series_title, s_ambig, s_trunc = _series_target(
                     stem,
@@ -1710,7 +1718,7 @@ def _build_proposed_mappings(
                 confidence = 'needs_review'
         elif info['shape'] in ('colon_sub', 'path_sub'):
             stem = _canon_stem(info.get('series_stem'))
-            sub_title, sub_trunc = _humanize_title_checked(info['sub_raw'])
+            sub_title, full_sub, sub_trunc = _humanize_title_full(info['sub_raw'])
             if stem and sub_title:
                 series_id, series_title, s_ambig, s_trunc = _series_target(
                     stem,
@@ -1719,6 +1727,7 @@ def _build_proposed_mappings(
                 series_stem_by_label[label] = stem
                 if s_trunc:
                     truncated_series_stems.add(stem)
+                full_project_id = (full_sub.casefold(), None)
                 project_title, _prefix_trunc, suffix_trunc = _compose_titled_pair(series_title, sub_title)
                 raw_sub_title = f"{series_title} — {info['sub_raw']}" if info.get('sub_raw') else project_title
                 target, p_ambig, entry_truncated = _project_target(
@@ -1758,6 +1767,7 @@ def _build_proposed_mappings(
                 series_stem_by_label[label] = matched_stem
                 if s_trunc:
                     truncated_series_stems.add(matched_stem)
+                full_project_id = (date_iso, date_iso)
                 project_title, _prefix_trunc, suffix_trunc = _compose_titled_pair(series_title, date_iso)
                 target, p_ambig, entry_truncated = _project_target(
                     parent_type='series',
@@ -1772,11 +1782,13 @@ def _build_proposed_mappings(
                         notes.append(ambig)
                 confidence = 'needs_review' if (info.get('needs_review') or s_ambig or p_ambig) else 'high'
             else:
-                base_title, base_trunc = _humanize_title_checked(info.get('series_raw') or label)
+                base_title, full_base, base_trunc = _humanize_title_full(info.get('series_raw') or label)
                 if base_title:
+                    full_project_id = (full_base.casefold(), date_iso)
                     project_title, prefix_trunc, suffix_trunc = _compose_titled_pair(base_title, date_iso)
                     pair_trunc = prefix_trunc or suffix_trunc
                 else:
+                    full_project_id = (date_iso, date_iso)
                     project_title, pair_trunc = date_iso, False
                 target, p_ambig, entry_truncated = _project_target(
                     parent_type='standalone',
@@ -1811,6 +1823,7 @@ def _build_proposed_mappings(
                 series_stem_by_label[label] = matched_stem
                 if s_trunc:
                     truncated_series_stems.add(matched_stem)
+                full_project_id = (date_iso, date_iso)
                 project_title, _prefix_trunc, suffix_trunc = _compose_titled_pair(series_title, date_iso)
                 target, p_ambig, entry_truncated = _project_target(
                     parent_type='series',
@@ -1825,12 +1838,14 @@ def _build_proposed_mappings(
                         notes.append(ambig)
                 confidence = 'needs_review' if (info.get('needs_review') or s_ambig or p_ambig) else 'high'
             else:
-                suffix_title, suf_trunc = _humanize_title_checked(info['candidate_raw'])
+                suffix_title, full_suffix, suf_trunc = _humanize_title_full(info['candidate_raw'])
                 if suffix_title:
+                    full_project_id = (full_suffix.casefold(), date_iso)
                     combined = f'{date_iso} — {suffix_title}'
                     pair_trunc = len(combined) > MAX_TITLE
                     project_title = combined[:MAX_TITLE].rstrip() if pair_trunc else combined
                 else:
+                    full_project_id = (date_iso, date_iso)
                     project_title, pair_trunc = date_iso, False
                 target, p_ambig, entry_truncated = _project_target(
                     parent_type='standalone',
@@ -1846,6 +1861,7 @@ def _build_proposed_mappings(
                 confidence = 'needs_review' if (info.get('needs_review') or p_ambig) else 'proposed'
         elif info['shape'] == 'date_only':
             date_iso = info['date']
+            full_project_id = (date_iso, date_iso)
             target, p_ambig, entry_truncated = _project_target(
                 parent_type='standalone',
                 series_id=None,
@@ -1857,8 +1873,9 @@ def _build_proposed_mappings(
                 notes.append(p_ambig)
             confidence = 'needs_review'
         elif info['shape'] == 'path_leaf':
-            leaf_title, leaf_trunc = _humanize_title_checked(info['sub_raw'])
+            leaf_title, full_leaf, leaf_trunc = _humanize_title_full(info['sub_raw'])
             if leaf_title:
+                full_project_id = (full_leaf.casefold(), None)
                 target, p_ambig, entry_truncated = _project_target(
                     parent_type='standalone',
                     series_id=None,
@@ -1887,8 +1904,9 @@ def _build_proposed_mappings(
                 series_stem_by_label[label] = stem
                 if s_trunc:
                     truncated_series_stems.add(stem)
-                sub_title, sub_trunc = _humanize_title_checked(remainder) if remainder else ('', False)
+                sub_title, full_sub, sub_trunc = _humanize_title_full(remainder) if remainder else ('', '', False)
                 if not sub_title:
+                    full_project_id = ('(general)', None)
                     project_title, _prefix_trunc, suffix_trunc = _compose_titled_pair(
                         series_title,
                         '(general)',
@@ -1901,6 +1919,7 @@ def _build_proposed_mappings(
                         'as a general project in this series, merge into a dated project, or leave unassigned.'
                     )
                 else:
+                    full_project_id = (full_sub.casefold(), None)
                     project_title, _prefix_trunc, suffix_trunc = _compose_titled_pair(series_title, sub_title)
                     confidence = 'needs_review' if info.get('needs_review') else 'proposed'
                     match_rule = 'prefixed_series_variant'
@@ -1916,8 +1935,9 @@ def _build_proposed_mappings(
                         notes.append(ambig)
                         confidence = 'needs_review'
             else:
-                standalone_title, standalone_trunc = _humanize_title_checked(info['raw_text'])
+                standalone_title, full_standalone, standalone_trunc = _humanize_title_full(info['raw_text'])
                 if standalone_title:
+                    full_project_id = (full_standalone.casefold(), None)
                     target, p_ambig, entry_truncated = _project_target(
                         parent_type='standalone',
                         series_id=None,
@@ -1937,6 +1957,8 @@ def _build_proposed_mappings(
 
         if entry_truncated:
             truncated_project_labels.add(label)
+        if full_project_id is not None:
+            full_project_identity_by_label[label] = full_project_id
 
         # Note if a proposed new entity collides with an archived entity in projects.json.
         if target is not None:
@@ -1979,6 +2001,7 @@ def _build_proposed_mappings(
         truncated_project_labels=truncated_project_labels,
         truncated_series_stems=truncated_series_stems,
         series_stem_by_label=series_stem_by_label,
+        full_project_identity_by_label=full_project_identity_by_label,
     )
     return mappings
 
@@ -2009,6 +2032,7 @@ def _resolve_truncation_collisions(
     truncated_project_labels: set[str],
     truncated_series_stems: set[str],
     series_stem_by_label: dict[str, str],
+    full_project_identity_by_label: dict[str, tuple[str, str | None]],
 ) -> None:
     """Prevent truncated long titles from silently merging distinct Series or Project groups."""
     def _append_note(entry: dict[str, Any], text: str) -> None:
@@ -2037,7 +2061,7 @@ def _resolve_truncation_collisions(
         stems = {series_stem_by_label.get(e['legacy_label'], '') for e in group} - {''}
         truncated_in_group = {s for s in stems if s in truncated_series_stems}
         collides_existing = bool(truncated_in_group) and s_cf in existing_series_keys
-        if not collides_existing and len(stems) <= 1:
+        if not collides_existing and (len(stems) <= 1 or not truncated_in_group):
             continue
         stems_to_rename = (
             truncated_in_group
@@ -2060,7 +2084,7 @@ def _resolve_truncation_collisions(
                     'proposed Series; assigned a distinct placeholder title for review before applying.',
                 )
 
-    # 2. Detect truncated Project titles colliding with an existing active Project or another legacy label.
+    # 2. Detect truncated Project titles colliding with an existing active Project or another distinct Project.
     active_series_id_by_title = _unique_active_series_by_title(store)
     proj_groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
     existing_proj_by_parent: dict[tuple[str, str], set[str]] = defaultdict(set)
@@ -2098,8 +2122,22 @@ def _resolve_truncation_collisions(
         used_proj_by_parent.setdefault((parent_type, parent_identity), set()).add(proj_cf)
 
     for (parent_type, parent_identity, proj_cf), group in proj_groups.items():
-        truncated_entries = [e for e in group if e['legacy_label'] in truncated_project_labels]
-        has_truncated = bool(truncated_entries)
+        # Group by full untruncated canonical identity so equivalent long labels (e.g. colon vs path
+        # spellings of the same Series + subtitle) stay unified as one Project instead of self-colliding.
+        entries_by_full_id: dict[tuple[str, str | None], list[dict[str, Any]]] = defaultdict(list)
+        for entry in group:
+            full_id = full_project_identity_by_label.get(
+                entry['legacy_label'],
+                (entry['target']['project_title'].casefold(), entry['target'].get('project_date')),
+            )
+            entries_by_full_id[full_id].append(entry)
+
+        truncated_full_ids = {
+            fid
+            for fid, fid_entries in entries_by_full_id.items()
+            if any(e['legacy_label'] in truncated_project_labels for e in fid_entries)
+        }
+        has_truncated = bool(truncated_full_ids)
         collides_existing = (
             has_truncated
             and proj_cf in existing_proj_by_parent.get((parent_type, parent_identity), set())
@@ -2109,32 +2147,46 @@ def _resolve_truncation_collisions(
             for e in group
             if e['target'].get('project_date')
         }
-        if not collides_existing and (len(group) <= 1 or (not has_truncated and len(distinct_dates) <= 1)):
+        if not collides_existing and (
+            len(entries_by_full_id) <= 1 or (not has_truncated and len(distinct_dates) <= 1)
+        ):
             continue
+
         used_titles = used_proj_by_parent.setdefault((parent_type, parent_identity), set())
-        entries_to_rename = (
-            truncated_entries
-            if len(distinct_dates) <= 1
-            and any(
-                e['legacy_label'] not in truncated_project_labels and e['target'].get('project_id') is not None
-                for e in group
-            )
-            else group
+        non_trunc_full_ids = set(entries_by_full_id) - truncated_full_ids
+        has_exact_existing = any(
+            e['legacy_label'] not in truncated_project_labels and e['target'].get('project_id') is not None
+            for e in group
         )
-        for entry in entries_to_rename:
-            target = entry['target']
-            target['project_id'] = None
-            target['project_title'] = _disambiguate_truncated_title(
-                target['project_title'],
-                f"project:{entry['legacy_label']}",
-                used_titles,
-            )
-            entry['confidence'] = 'needs_review'
-            _append_note(
-                entry,
-                f'Long Project title was truncated to fit the {MAX_TITLE}-character limit and collided with '
-                'an existing Project or another legacy label; assigned a distinct placeholder title for review before applying.',
-            )
+        if len(distinct_dates) <= 1 and (
+            (len(entries_by_full_id) == 1 and collides_existing)
+            or (has_exact_existing and truncated_full_ids)
+            or (len(non_trunc_full_ids) == 1 and truncated_full_ids and not collides_existing)
+        ):
+            full_ids_to_rename = truncated_full_ids
+        else:
+            full_ids_to_rename = set(entries_by_full_id)
+
+        title_by_full_id: dict[tuple[str, str | None], str] = {}
+        for fid in sorted(full_ids_to_rename, key=lambda item: (item[0], item[1] or '')):
+            base = entries_by_full_id[fid][0]['target']['project_title']
+            key_material = f"project:{parent_type}:{parent_identity}:{fid[0]}:{fid[1] or ''}"
+            title_by_full_id[fid] = _disambiguate_truncated_title(base, key_material, used_titles)
+
+        for fid, fid_entries in entries_by_full_id.items():
+            if fid not in title_by_full_id:
+                continue
+            new_title = title_by_full_id[fid]
+            for entry in fid_entries:
+                target = entry['target']
+                target['project_id'] = None
+                target['project_title'] = new_title
+                entry['confidence'] = 'needs_review'
+                _append_note(
+                    entry,
+                    f'Long Project title was truncated to fit the {MAX_TITLE}-character limit and collided with '
+                    'an existing Project or another legacy label; assigned a distinct placeholder title for review before applying.',
+                )
 
 
 def _pick_canonical_title(counts: Counter[str]) -> str:

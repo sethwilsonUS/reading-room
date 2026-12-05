@@ -4089,6 +4089,88 @@ def test_long_titles_preserve_distinguishing_suffixes_and_never_merge_distinct_p
     assert store_es['projects'][es_pids['es1']]['series_id'] == new_sid
     assert store_es['projects'][es_pids['es2']]['series_id'] == ex_series['id']
 
+    # 6. Equivalent long labels resolving to the same full untruncated Project or Series identity
+    #    stay unified as ONE entity rather than splitting by raw label string.
+    lib_equiv = Library(tmp_path / 'equivalent_long_labels')
+    long_sub = 'x' * 235
+    eq_colon = f'Study:{long_sub}'
+    eq_path = f'/tmp/Study/{long_sub}'
+    _seed_events(lib_equiv, [
+        {'id': 'eq1', 'kind': 'used', 'project': eq_colon, 'evidence': 'E1'},
+        {'id': 'eq2', 'kind': 'used', 'project': eq_path, 'evidence': 'E2'},
+    ])
+    prop_eq = lib_equiv.propose_usage_migration()
+    plan_eq = json.loads(Path(prop_eq['plan_path']).read_text(encoding='utf-8'))
+    eq_by_lbl = {m['legacy_label']: m for m in plan_eq['mappings']}
+    assert eq_by_lbl[eq_colon]['target']['project_title'] == eq_by_lbl[eq_path]['target']['project_title']
+    assert len(eq_by_lbl[eq_colon]['target']['project_title']) <= MAX_TITLE
+    applied_eq = lib_equiv.apply_usage_migration(prop_eq['plan_relative_path'], confirm=True)
+    assert len(applied_eq['receipt']['created_series_ids']) == 1
+    assert len(applied_eq['receipt']['created_project_ids']) == 1
+    eq_pids = {e['id']: e['project_id'] for e in jsonl(lib_equiv.state / USAGE_FILENAME)}
+    assert eq_pids['eq1'] == eq_pids['eq2']
+
+    # 7. Equivalent long labels unify under ONE shared disambiguated title when colliding with a
+    #    distinct long subtitle OR an existing 240-char Project, while distinct suffixes stay separate.
+    lib_mix = Library(tmp_path / 'equivalent_long_with_collision')
+    mix_series = lib_mix.create_series(title='Study')
+    existing_240_sub = lib_mix.create_project(
+        title='Study — ' + ('X' + 'x' * 231),
+        series_id=mix_series['id'],
+    )
+    mix_a_colon = f'Study:{long_sub}A'
+    mix_a_path = f'/tmp/Study/{long_sub}A'
+    mix_b_colon = f'Study:{long_sub}B'
+    _seed_events(lib_mix, [
+        {'id': 'ma1', 'kind': 'used', 'project': mix_a_colon, 'evidence': 'E1'},
+        {'id': 'ma2', 'kind': 'used', 'project': mix_a_path, 'evidence': 'E2'},
+        {'id': 'mb1', 'kind': 'used', 'project': mix_b_colon, 'evidence': 'E3'},
+    ])
+    prop_mix = lib_mix.propose_usage_migration()
+    plan_mix = json.loads(Path(prop_mix['plan_path']).read_text(encoding='utf-8'))
+    mix_by_lbl = {m['legacy_label']: m for m in plan_mix['mappings']}
+    assert mix_by_lbl[mix_a_colon]['target']['project_title'] == mix_by_lbl[mix_a_path]['target']['project_title']
+    assert mix_by_lbl[mix_a_colon]['target']['project_title'] != mix_by_lbl[mix_b_colon]['target']['project_title']
+    for lbl in (mix_a_colon, mix_a_path, mix_b_colon):
+        assert mix_by_lbl[lbl]['confidence'] == 'needs_review'
+        assert mix_by_lbl[lbl]['target']['project_id'] is None
+        assert len(mix_by_lbl[lbl]['target']['project_title']) <= MAX_TITLE
+    applied_mix = lib_mix.apply_usage_migration(prop_mix['plan_relative_path'], confirm=True)
+    assert applied_mix['receipt']['reused_project_ids'] == []
+    assert len(applied_mix['receipt']['created_project_ids']) == 2
+    mix_pids = {e['id']: e['project_id'] for e in jsonl(lib_mix.state / USAGE_FILENAME)}
+    assert mix_pids['ma1'] == mix_pids['ma2']
+    assert mix_pids['ma1'] != mix_pids['mb1']
+    assert existing_240_sub['id'] not in mix_pids.values()
+
+    # 8. Equivalent long Series prefixes (colon vs path) stay unified as ONE Series, including when
+    #    colliding with an existing 240-char Series.
+    lib_eq_ser = Library(tmp_path / 'equivalent_long_series')
+    existing_gamma = 'Gamma ' + ('g' * 234)
+    assert len(existing_gamma) == MAX_TITLE
+    ex_gamma_ser = lib_eq_ser.create_series(title=existing_gamma)
+    long_gamma = existing_gamma + ' Extended Series'
+    ser_eq_1 = f'{long_gamma}:2026-04-01'
+    ser_eq_2 = f'/tmp/{long_gamma}/2026-04-02'
+    _seed_events(lib_eq_ser, [
+        {'id': 'gs1', 'kind': 'used', 'project': ser_eq_1, 'evidence': 'E1'},
+        {'id': 'gs2', 'kind': 'used', 'project': ser_eq_2, 'evidence': 'E2'},
+    ])
+    prop_gs = lib_eq_ser.propose_usage_migration()
+    plan_gs = json.loads(Path(prop_gs['plan_path']).read_text(encoding='utf-8'))
+    gs_by_lbl = {m['legacy_label']: m for m in plan_gs['mappings']}
+    assert gs_by_lbl[ser_eq_1]['target']['series_id'] is None
+    assert gs_by_lbl[ser_eq_2]['target']['series_id'] is None
+    assert gs_by_lbl[ser_eq_1]['target']['series_title'] == gs_by_lbl[ser_eq_2]['target']['series_title']
+    assert gs_by_lbl[ser_eq_1]['target']['series_title'].casefold() != existing_gamma.casefold()
+    assert gs_by_lbl[ser_eq_1]['confidence'] == 'needs_review'
+    assert gs_by_lbl[ser_eq_2]['confidence'] == 'needs_review'
+    applied_gs = lib_eq_ser.apply_usage_migration(prop_gs['plan_relative_path'], confirm=True)
+    assert applied_gs['receipt']['reused_series_ids'] == []
+    assert len(applied_gs['receipt']['created_series_ids']) == 1
+    assert applied_gs['receipt']['created_series_ids'][0] != ex_gamma_ser['id']
+    assert len(applied_gs['receipt']['created_project_ids']) == 2
+
 
 def test_durable_generation_floor_prevents_resurrection_after_project_removal_and_restore(tmp_path):
     """Deleting a work record persists a monotonic generation floor so forced rollback removing the Project and later forced restore cannot resurrect deleted entries."""
