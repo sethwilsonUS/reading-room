@@ -25,12 +25,15 @@ import datetime as dt
 import errno
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import tempfile
 from typing import Any
+import unicodedata
 
 from .ai_policy import MAX_JSON_DEPTH, PolicyConfigurationError
 from .projects import (
@@ -52,6 +55,7 @@ BACKUP_SCHEMA_VERSION = 1
 MIGRATIONS_DIRNAME = 'usage-migrations'
 BACKUPS_DIRNAME = 'backups'
 HISTORY_FILENAME = 'history.jsonl'
+PENDING_APPLY_FILENAME = '.pending-apply.json'
 PENDING_ROLLBACK_FILENAME = '.pending-rollback.json'
 USAGE_FILENAME = 'usage.jsonl'
 
@@ -69,6 +73,7 @@ MAX_REASON_CHARS = 1_000
 MAX_NOTE_CHARS = 2_000
 MAX_CONFIRMED_BY_CHARS = 240
 MAX_SAMPLE_IDS = 5
+MAX_ALTERNATE_LABELS = 10
 
 VALID_PLAN_STATUSES = frozenset({'proposed', 'confirmed'})
 VALID_MAPPING_ACTIONS = frozenset({'map', 'unassigned'})
@@ -150,7 +155,6 @@ _WINDOWS_DRIVE_RE = re.compile(r'^[A-Za-z]:[\\/]')
 _URL_RE = re.compile(r'^[A-Za-z][A-Za-z0-9+.-]*://')
 _DATE_CANDIDATE_RE = re.compile(r'(?<!\d)((?:19|20)\d{2})([-_./])(\d{1,2})\2(\d{1,2})(?!\d)')
 _COMPACT_DATE_RE = re.compile(r'(?<!\d)((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)')
-_SLUG_SEP_RE = re.compile(r'[^a-z0-9]+')
 _FILE_EXT_RE = re.compile(r'\.(?:json|jsonl|md|txt|docx|epub|pdf|html|htm|csv|yaml|yml)$', re.IGNORECASE)
 
 
@@ -408,6 +412,8 @@ def _check_no_surrogates_recursive(obj: Any, label: str, *, max_depth: int = MAX
             raise PolicyConfigurationError(f'{label} exceeds maximum JSON nesting depth ({max_depth}).')
         if isinstance(current, str):
             _check_utf8_text(current, label)
+        elif isinstance(current, float) and not math.isfinite(current):
+            raise ValueError(f'{label} cannot contain non-finite floating-point numbers.')
         elif isinstance(current, dict):
             next_depth = depth + 1
             for k, v in current.items():
@@ -494,6 +500,10 @@ def _check_state_dir(lib) -> None:
     hist_st = _lstat_optional(history_path, label='Migration history log')
     if hist_st is not None and (stat.S_ISLNK(hist_st.st_mode) or not stat.S_ISREG(hist_st.st_mode)):
         raise ValueError('Migration history log must be an ordinary regular file.')
+    pending_apply_path = mig_dir / PENDING_APPLY_FILENAME
+    apply_st = _lstat_optional(pending_apply_path, label='Pending migration apply state')
+    if apply_st is not None and (stat.S_ISLNK(apply_st.st_mode) or not stat.S_ISREG(apply_st.st_mode)):
+        raise ValueError('Pending migration apply state must be an ordinary regular file.')
     pending_rb_path = mig_dir / PENDING_ROLLBACK_FILENAME
     rb_st = _lstat_optional(pending_rb_path, label='Pending migration rollback state')
     if rb_st is not None and (stat.S_ISLNK(rb_st.st_mode) or not stat.S_ISREG(rb_st.st_mode)):
@@ -694,7 +704,11 @@ def _resolve_plan_path(lib, raw_plan: str | Path, *, for_write: bool = False, la
         if rel.parts[0] != MIGRATIONS_DIRNAME:
             raise ValueError(f'{label} must write inside .library/{MIGRATIONS_DIRNAME}.')
         if (
-            rel.name.casefold() in {HISTORY_FILENAME.casefold(), PENDING_ROLLBACK_FILENAME.casefold()}
+            rel.name.casefold() in {
+                HISTORY_FILENAME.casefold(),
+                PENDING_APPLY_FILENAME.casefold(),
+                PENDING_ROLLBACK_FILENAME.casefold(),
+            }
             or rel.name.startswith('.')
             or (len(rel.parts) >= 2 and rel.parts[1].casefold() == BACKUPS_DIRNAME.casefold())
         ):
@@ -925,13 +939,52 @@ def _target_events_fingerprint(events: list[dict[str, Any]], *, include_unassign
     return _sha256_bytes(payload)
 
 
+def _applied_events_fingerprint(events: list[dict[str, Any]], plan_sha256: str) -> tuple[int, int, str]:
+    """Return `(assigned_count, unassigned_count, sha256)` over events stamped with `plan_sha256`."""
+    rows: list[list[Any]] = []
+    assigned = 0
+    unassigned = 0
+    for event in events:
+        mig = event.get('project_migration')
+        if not isinstance(mig, dict) or mig.get('plan_sha256') != plan_sha256:
+            continue
+        status = mig.get('status')
+        pid = event.get('project_id') if isinstance(event.get('project_id'), str) else ''
+        if status == 'assigned' and pid:
+            assigned += 1
+        elif status == 'unassigned' and not pid:
+            unassigned += 1
+        rows.append([
+            event.get('id') if isinstance(event.get('id'), str) else '',
+            status if isinstance(status, str) else '',
+            pid,
+            event.get('legacy_project_label') if isinstance(event.get('legacy_project_label'), str) else '',
+            mig.get('reason') if isinstance(mig.get('reason'), str) else '',
+            event.get('evidence') if isinstance(event.get('evidence'), str) else '',
+        ])
+    rows.sort()
+    payload = json.dumps(rows, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
+    return assigned, unassigned, _sha256_bytes(payload)
+
+
 # ---------------------------------------------------------------------------
 # Generic label parsing and two-pass clustering
 # ---------------------------------------------------------------------------
 
 def _slugify(value: str) -> str:
-    cleaned = _SLUG_SEP_RE.sub('-', value.casefold()).strip('-')
-    return cleaned
+    """Normalize text with Unicode NFKC + casefold and join alphanumeric tokens with hyphens."""
+    normalized = unicodedata.normalize('NFKC', value).casefold()
+    tokens: list[str] = []
+    current: list[str] = []
+    for ch in normalized:
+        if ch.isalnum():
+            current.append(ch)
+        elif current:
+            tokens.append(''.join(current))
+            current = []
+    if current:
+        tokens.append(''.join(current))
+    return '-'.join(tokens)
 
 
 def _sanitize_for_title(value: str) -> tuple[str, bool]:
@@ -1239,9 +1292,59 @@ def _parse_single_label(label: str, *, rules: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _choose_series_title(stem: str, surface_forms: list[str], *, rules: dict[str, Any], existing_series_by_slug: dict[str, dict[str, Any]]) -> str:
-    if stem in existing_series_by_slug:
-        return existing_series_by_slug[stem]['title']
+def _resolve_existing_candidate(
+    candidates: list[dict[str, Any]],
+    raw_titles: list[str],
+    *,
+    entity_label: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Select an unambiguous existing active entity or report candidate IDs when colliding titles match."""
+    if not candidates:
+        return None, None
+    ordered = sorted(candidates, key=lambda item: (str(item.get('id', '')), str(item.get('title', ''))))
+    if len(ordered) == 1:
+        return ordered[0], None
+    cleaned_raw = [
+        unicodedata.normalize('NFKC', _sanitize_for_title(t)[0])
+        for t in raw_titles
+        if isinstance(t, str) and t.strip()
+    ]
+    exact_set = set(cleaned_raw)
+    if exact_set:
+        exact_matches = [
+            c for c in ordered
+            if unicodedata.normalize('NFKC', str(c.get('title', ''))) in exact_set
+        ]
+        if len(exact_matches) == 1:
+            return exact_matches[0], None
+        ci_set = {t.casefold() for t in exact_set}
+        ci_matches = [
+            c for c in ordered
+            if unicodedata.normalize('NFKC', str(c.get('title', ''))).casefold() in ci_set
+        ]
+        if len(ci_matches) == 1:
+            return ci_matches[0], None
+    cand_ids = ', '.join(str(c['id']) for c in ordered)
+    return None, (
+        f'Multiple existing active {entity_label} records share this normalized title ({cand_ids}); '
+        'specify the intended target ID explicitly or keep as a new entry.'
+    )
+
+
+def _choose_series_title(
+    stem: str,
+    surface_forms: list[str],
+    *,
+    rules: dict[str, Any],
+    existing_series_by_slug: dict[str, list[dict[str, Any]]],
+) -> str:
+    existing_candidates = existing_series_by_slug.get(stem, [])
+    if len(existing_candidates) == 1:
+        return existing_candidates[0]['title']
+    if len(existing_candidates) > 1:
+        resolved, _ = _resolve_existing_candidate(existing_candidates, surface_forms, entity_label='Series')
+        if resolved is not None:
+            return resolved['title']
     canonical_aliases = rules.get('canonical_alias_titles', {})
     if stem in canonical_aliases:
         return canonical_aliases[stem]
@@ -1262,10 +1365,10 @@ def _choose_series_title(stem: str, surface_forms: list[str], *, rules: dict[str
 def _match_prefix_stem(raw_slug: str, established_stems: list[str]) -> tuple[str, str] | None:
     """Match the longest established series stem on a hyphen boundary (`stem-rest`)."""
     for stem in established_stems:
-        if len(stem) < 2:
-            continue
         if raw_slug == stem:
             return stem, ''
+        if len(stem) < 2:
+            continue
         prefix = stem + '-'
         if raw_slug.startswith(prefix) and len(raw_slug) > len(prefix):
             return stem, raw_slug[len(prefix):]
@@ -1278,21 +1381,21 @@ def _build_proposed_mappings(
     rules: dict[str, Any],
 ) -> list[dict[str, Any]]:
     # Lookup tables for existing active (and archived for notes) entities in projects.json.
-    active_series_by_slug: dict[str, dict[str, Any]] = {}
+    active_series_by_slug: dict[str, list[dict[str, Any]]] = defaultdict(list)
     archived_series_by_slug: dict[str, dict[str, Any]] = {}
-    for item in store['series'].values():
+    for item in sorted(store['series'].values(), key=lambda rec: str(rec.get('id', ''))):
         slug = _slugify(item.get('title', ''))
         if not slug:
             continue
         if item.get('archived'):
             archived_series_by_slug.setdefault(slug, item)
         else:
-            active_series_by_slug.setdefault(slug, item)
+            active_series_by_slug[slug].append(item)
 
-    active_projects_by_key: dict[tuple[str, str | None, str], dict[str, Any]] = {}
-    active_standalone_by_slug: dict[str, dict[str, Any]] = {}
+    active_projects_by_key: dict[tuple[str, str | None, str], list[dict[str, Any]]] = defaultdict(list)
+    active_standalone_by_slug: dict[str, list[dict[str, Any]]] = defaultdict(list)
     archived_projects_by_slug: dict[str, dict[str, Any]] = {}
-    for item in store['projects'].values():
+    for item in sorted(store['projects'].values(), key=lambda rec: str(rec.get('id', ''))):
         slug = _slugify(item.get('title', ''))
         if not slug:
             continue
@@ -1300,12 +1403,12 @@ def _build_proposed_mappings(
             archived_projects_by_slug.setdefault(slug, item)
             continue
         if item.get('course_id'):
-            active_projects_by_key.setdefault(('course', item['course_id'], slug), item)
+            active_projects_by_key[('course', item['course_id'], slug)].append(item)
         elif item.get('series_id'):
-            active_projects_by_key.setdefault(('series', item['series_id'], slug), item)
+            active_projects_by_key[('series', item['series_id'], slug)].append(item)
         else:
-            active_projects_by_key.setdefault(('standalone', None, slug), item)
-            active_standalone_by_slug.setdefault(slug, item)
+            active_projects_by_key[('standalone', None, slug)].append(item)
+            active_standalone_by_slug[slug].append(item)
 
     # Pass 1: parse each distinct label independently.
     parsed_by_label: dict[str, dict[str, Any]] = {}
@@ -1398,17 +1501,20 @@ def _build_proposed_mappings(
 
     matchable_stems = sorted(established | set(rules['series_aliases'].keys()), key=lambda s: (-len(s), s))
 
-    def _series_target(stem: str) -> tuple[str | None, str]:
+    def _series_target(stem: str, raw_candidates: list[str] | None = None) -> tuple[str | None, str, str | None]:
+        surface = list(raw_candidates or []) + list(stem_surface_forms.get(stem, []))
         title = _choose_series_title(
             stem,
-            stem_surface_forms.get(stem, []),
+            surface,
             rules=rules,
             existing_series_by_slug=active_series_by_slug,
         )
-        existing = active_series_by_slug.get(stem) or active_series_by_slug.get(_slugify(title))
+        candidates = active_series_by_slug.get(stem) or active_series_by_slug.get(_slugify(title)) or []
+        match_titles = list(raw_candidates) if raw_candidates else [title]
+        existing, ambig_note = _resolve_existing_candidate(candidates, match_titles, entity_label='Series')
         if existing is not None:
-            return existing['id'], existing['title']
-        return None, title
+            return existing['id'], existing['title'], None
+        return None, title, ambig_note
 
     def _project_target(
         *,
@@ -1417,17 +1523,22 @@ def _build_proposed_mappings(
         series_title: str | None,
         project_title: str,
         project_date: str | None = None,
-    ) -> dict[str, Any]:
+        raw_project_titles: list[str] | None = None,
+    ) -> tuple[dict[str, Any], str | None]:
         clean_title, _ = _sanitize_for_title(project_title)
         proj_slug = _slugify(clean_title)
         project_id: str | None = None
+        ambig_note: str | None = None
+        match_titles = list(raw_project_titles) if raw_project_titles else [clean_title]
         if parent_type == 'series' and series_id:
-            existing = active_projects_by_key.get(('series', series_id, proj_slug))
+            candidates = active_projects_by_key.get(('series', series_id, proj_slug), [])
+            existing, ambig_note = _resolve_existing_candidate(candidates, match_titles, entity_label='Project')
             if existing is not None:
                 project_id = existing['id']
                 clean_title = existing['title']
         elif parent_type == 'standalone':
-            existing = active_standalone_by_slug.get(proj_slug)
+            candidates = active_standalone_by_slug.get(proj_slug, [])
+            existing, ambig_note = _resolve_existing_candidate(candidates, match_titles, entity_label='Project')
             if existing is not None:
                 project_id = existing['id']
                 clean_title = existing['title']
@@ -1439,7 +1550,7 @@ def _build_proposed_mappings(
             'project_id': project_id,
             'project_title': clean_title,
             'project_date': project_date,
-        }
+        }, ambig_note
 
     # Build final mapping entries.
     mappings: list[dict[str, Any]] = []
@@ -1476,8 +1587,16 @@ def _build_proposed_mappings(
         elif low_label in rules['standalone_labels']:
             title = _humanize_title(label)
             if title:
-                target = _project_target(parent_type='standalone', series_id=None, series_title=None, project_title=title)
-                confidence = 'high'
+                target, p_ambig = _project_target(
+                    parent_type='standalone',
+                    series_id=None,
+                    series_title=None,
+                    project_title=title,
+                    raw_project_titles=[label],
+                )
+                confidence = 'needs_review' if p_ambig else 'high'
+                if p_ambig:
+                    notes.append(p_ambig)
                 match_rule = 'rule_standalone'
             else:
                 action = 'unassigned'
@@ -1487,38 +1606,54 @@ def _build_proposed_mappings(
             stem = _canon_stem(info.get('series_stem'))
             date_iso = info['date']
             if stem:
-                series_id, series_title = _series_target(stem)
+                series_id, series_title, s_ambig = _series_target(
+                    stem,
+                    [info['series_raw']] if info.get('series_raw') else None,
+                )
                 project_title = f'{series_title} — {date_iso}'
-                target = _project_target(
+                target, p_ambig = _project_target(
                     parent_type='series',
                     series_id=series_id,
                     series_title=series_title,
                     project_title=project_title,
                     project_date=date_iso,
                 )
-                confidence = 'needs_review' if info.get('needs_review') else 'high'
+                for ambig in (s_ambig, p_ambig):
+                    if ambig:
+                        notes.append(ambig)
+                confidence = 'needs_review' if (info.get('needs_review') or s_ambig or p_ambig) else 'high'
             else:
-                target = _project_target(
+                target, p_ambig = _project_target(
                     parent_type='standalone',
                     series_id=None,
                     series_title=None,
                     project_title=date_iso,
                     project_date=date_iso,
                 )
+                if p_ambig:
+                    notes.append(p_ambig)
                 confidence = 'needs_review'
         elif info['shape'] in ('colon_sub', 'path_sub'):
             stem = _canon_stem(info.get('series_stem'))
             sub_title = _humanize_title(info['sub_raw'])
             if stem and sub_title:
-                series_id, series_title = _series_target(stem)
+                series_id, series_title, s_ambig = _series_target(
+                    stem,
+                    [info['series_raw']] if info.get('series_raw') else None,
+                )
                 project_title = f'{series_title} — {sub_title}'
-                target = _project_target(
+                raw_sub_title = f"{series_title} — {info['sub_raw']}" if info.get('sub_raw') else project_title
+                target, p_ambig = _project_target(
                     parent_type='series',
                     series_id=series_id,
                     series_title=series_title,
                     project_title=project_title,
+                    raw_project_titles=[raw_sub_title],
                 )
-                confidence = 'needs_review' if info.get('needs_review') else 'high'
+                for ambig in (s_ambig, p_ambig):
+                    if ambig:
+                        notes.append(ambig)
+                confidence = 'needs_review' if (info.get('needs_review') or s_ambig or p_ambig) else 'high'
             else:
                 action = 'unassigned'
                 reason = 'Could not derive a clean sub-project title; assign manually or leave unassigned.'
@@ -1537,27 +1672,36 @@ def _build_proposed_mappings(
                 if prefix_hit is not None:
                     matched_stem = _canon_stem(prefix_hit[0])
             if matched_stem is not None:
-                series_id, series_title = _series_target(matched_stem)
+                series_id, series_title, s_ambig = _series_target(
+                    matched_stem,
+                    [info['series_raw']] if info.get('series_raw') else None,
+                )
                 project_title = f'{series_title} — {date_iso}'
-                target = _project_target(
+                target, p_ambig = _project_target(
                     parent_type='series',
                     series_id=series_id,
                     series_title=series_title,
                     project_title=project_title,
                     project_date=date_iso,
                 )
-                confidence = 'needs_review' if info.get('needs_review') else 'high'
+                for ambig in (s_ambig, p_ambig):
+                    if ambig:
+                        notes.append(ambig)
+                confidence = 'needs_review' if (info.get('needs_review') or s_ambig or p_ambig) else 'high'
             else:
                 base_title = _humanize_title(info.get('series_raw') or label)
                 project_title = f'{base_title} — {date_iso}' if base_title else date_iso
-                target = _project_target(
+                target, p_ambig = _project_target(
                     parent_type='standalone',
                     series_id=None,
                     series_title=None,
                     project_title=project_title,
                     project_date=date_iso,
+                    raw_project_titles=[label],
                 )
-                confidence = 'needs_review' if info.get('needs_review') else 'proposed'
+                if p_ambig:
+                    notes.append(p_ambig)
+                confidence = 'needs_review' if (info.get('needs_review') or p_ambig) else 'proposed'
         elif info['shape'] == 'dated_prefix':
             raw_stem = info.get('candidate_stem')
             stem = _canon_stem(raw_stem)
@@ -1572,46 +1716,60 @@ def _build_proposed_mappings(
                 if prefix_hit is not None:
                     matched_stem = _canon_stem(prefix_hit[0])
             if matched_stem is not None:
-                series_id, series_title = _series_target(matched_stem)
+                series_id, series_title, s_ambig = _series_target(
+                    matched_stem,
+                    [info['candidate_raw']] if info.get('candidate_raw') else None,
+                )
                 project_title = f'{series_title} — {date_iso}'
-                target = _project_target(
+                target, p_ambig = _project_target(
                     parent_type='series',
                     series_id=series_id,
                     series_title=series_title,
                     project_title=project_title,
                     project_date=date_iso,
                 )
-                confidence = 'needs_review' if info.get('needs_review') else 'high'
+                for ambig in (s_ambig, p_ambig):
+                    if ambig:
+                        notes.append(ambig)
+                confidence = 'needs_review' if (info.get('needs_review') or s_ambig or p_ambig) else 'high'
             else:
                 suffix_title = _humanize_title(info['candidate_raw'])
                 project_title = f'{date_iso} — {suffix_title}' if suffix_title else date_iso
-                target = _project_target(
+                target, p_ambig = _project_target(
                     parent_type='standalone',
                     series_id=None,
                     series_title=None,
                     project_title=project_title,
                     project_date=date_iso,
+                    raw_project_titles=[label],
                 )
-                confidence = 'needs_review' if info.get('needs_review') else 'proposed'
+                if p_ambig:
+                    notes.append(p_ambig)
+                confidence = 'needs_review' if (info.get('needs_review') or p_ambig) else 'proposed'
         elif info['shape'] == 'date_only':
             date_iso = info['date']
-            target = _project_target(
+            target, p_ambig = _project_target(
                 parent_type='standalone',
                 series_id=None,
                 series_title=None,
                 project_title=date_iso,
                 project_date=date_iso,
             )
+            if p_ambig:
+                notes.append(p_ambig)
             confidence = 'needs_review'
         elif info['shape'] == 'path_leaf':
             leaf_title = _humanize_title(info['sub_raw'])
             if leaf_title:
-                target = _project_target(
+                target, p_ambig = _project_target(
                     parent_type='standalone',
                     series_id=None,
                     series_title=None,
                     project_title=leaf_title,
+                    raw_project_titles=[info['sub_raw']],
                 )
+                if p_ambig:
+                    notes.append(p_ambig)
                 confidence = 'needs_review'
             else:
                 action = 'unassigned'
@@ -1626,7 +1784,7 @@ def _build_proposed_mappings(
             if matched is not None:
                 hit_stem, remainder = matched
                 stem = _canon_stem(hit_stem) or hit_stem
-                series_id, series_title = _series_target(stem)
+                series_id, series_title, s_ambig = _series_target(stem, [info['raw_text']])
                 sub_title = _humanize_title(remainder) if remainder else ''
                 if not sub_title:
                     project_title = f'{series_title} (general)'
@@ -1640,22 +1798,29 @@ def _build_proposed_mappings(
                     project_title = f'{series_title} — {sub_title}'
                     confidence = 'needs_review' if info.get('needs_review') else 'proposed'
                     match_rule = 'prefixed_series_variant'
-                target = _project_target(
+                target, p_ambig = _project_target(
                     parent_type='series',
                     series_id=series_id,
                     series_title=series_title,
                     project_title=project_title,
                 )
+                for ambig in (s_ambig, p_ambig):
+                    if ambig:
+                        notes.append(ambig)
+                        confidence = 'needs_review'
             else:
                 standalone_title = _humanize_title(info['raw_text'])
                 if standalone_title:
-                    target = _project_target(
+                    target, p_ambig = _project_target(
                         parent_type='standalone',
                         series_id=None,
                         series_title=None,
                         project_title=standalone_title,
+                        raw_project_titles=[info['raw_text'], label],
                     )
-                    confidence = 'needs_review' if info.get('needs_review') else 'proposed'
+                    if p_ambig:
+                        notes.append(p_ambig)
+                    confidence = 'needs_review' if (info.get('needs_review') or p_ambig) else 'proposed'
                     match_rule = 'standalone'
                 else:
                     action = 'unassigned'
@@ -1936,12 +2101,15 @@ def _render_review_markdown(plan: dict[str, Any], plan_rel_path: str) -> str:
             lines.append(f"- {label_display} ({entry['event_count']} events): {reason}")
         lines.append('')
 
+    quoted_rel_plan = shlex.quote(plan_rel_path)
+    validate_cmd = _md_inline_code(f'library usage migrate-validate --plan {quoted_rel_plan} --json')
+    apply_cmd = _md_inline_code(f'library usage migrate-apply --plan {quoted_rel_plan} --confirm --json')
     lines.extend([
         '## Next steps',
         '',
         '1. Review and optionally edit the JSON plan file.',
-        f'2. Validate your edits without mutating the library: `library usage migrate-validate --plan {plan_rel_path} --json`',
-        f'3. Apply after explicit confirmation: `library usage migrate-apply --plan {plan_rel_path} --confirm --json`',
+        f'2. Validate your edits without mutating the library: {validate_cmd}',
+        f'3. Apply after explicit confirmation: {apply_cmd}',
         '4. To restore pre-migration state at any time: `library usage migrate-rollback --json`',
         '',
     ])
@@ -2065,6 +2233,10 @@ def _validate_history_entry(item: Any, *, label: str) -> dict[str, Any]:
             values = item.get(field)
             if not isinstance(values, list) or not all(isinstance(elem, str) and bool(elem) for elem in values):
                 raise ValueError(f'{label} field {field!r} must be a list of non-empty strings.')
+        if 'applied_events_sha256' in item and item['applied_events_sha256'] is not None:
+            applied_sha = item['applied_events_sha256']
+            if not isinstance(applied_sha, str) or not _SHA256_RE.fullmatch(applied_sha):
+                raise ValueError(f'{label} applied_events_sha256 is invalid.')
     return item
 
 
@@ -2117,11 +2289,15 @@ def _append_history_atomic(lib, record: dict[str, Any], *, dedup: bool = False) 
 
 
 def _active_apply_stack(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Return currently active apply receipts in chronological order, pruning applies undone by rollbacks."""
+    """Return currently active apply receipts in chronological order, reconstructing ancestry across rollbacks."""
+    apply_by_backup: dict[str, dict[str, Any]] = {}
     active_applies: list[dict[str, Any]] = []
     for entry in history:
         action = entry.get('action')
         if action == 'apply':
+            bid = entry.get('backup_id')
+            if isinstance(bid, str):
+                apply_by_backup[bid] = entry
             active_applies.append(entry)
         elif action == 'rollback':
             target_backup = entry.get('backup_id')
@@ -2138,19 +2314,20 @@ def _active_apply_stack(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 # invalidating that apply and every later apply recorded prior to the rollback.
                 del active_applies[idx:]
             else:
-                prior_backup = entry.get('prior_active_backup_id')
-                p_idx = next(
-                    (
-                        i
-                        for i in range(len(active_applies) - 1, -1, -1)
-                        if isinstance(prior_backup, str) and active_applies[i].get('backup_id') == prior_backup
-                    ),
-                    None,
-                )
-                if p_idx is not None:
-                    del active_applies[p_idx + 1:]
-                else:
-                    active_applies.clear()
+                # Restoring an inactive/previously rolled-back backup reconstructs the restored
+                # snapshot's active ancestry by walking `prior_active_backup_id` across all apply receipts.
+                rebuilt: list[dict[str, Any]] = []
+                seen: set[str] = set()
+                cur = entry.get('prior_active_backup_id')
+                if cur is None and isinstance(target_backup, str) and target_backup in apply_by_backup:
+                    cur = apply_by_backup[target_backup].get('prior_active_backup_id')
+                while isinstance(cur, str) and cur in apply_by_backup and cur not in seen:
+                    seen.add(cur)
+                    ancestor = apply_by_backup[cur]
+                    rebuilt.append(ancestor)
+                    cur = ancestor.get('prior_active_backup_id')
+                rebuilt.reverse()
+                active_applies = rebuilt
     return active_applies
 
 
@@ -2169,7 +2346,7 @@ def _active_already_applied_receipt(
     store: dict[str, Any],
     events: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """Return the active apply receipt only when its projects remain intact and live events are not unmigrated."""
+    """Return the active apply receipt only when its projects and original event decisions remain applied."""
     active_receipt = _latest_active_apply_for_plan(history, plan_sha256)
     if active_receipt is None:
         return None
@@ -2185,6 +2362,18 @@ def _active_already_applied_receipt(
     )
     if any(sid not in store['series'] for sid in receipt_series):
         return None
+    live_assigned, live_unassigned, live_applied_fp = _applied_events_fingerprint(events, plan_sha256)
+    counts = active_receipt.get('counts')
+    if isinstance(counts, dict):
+        expected_assigned = counts.get('migrated_to_project')
+        expected_unassigned = counts.get('marked_unassigned')
+        if _is_non_bool_int(expected_assigned) and live_assigned != expected_assigned:
+            return None
+        if _is_non_bool_int(expected_unassigned) and live_unassigned != expected_unassigned:
+            return None
+    expected_applied_fp = active_receipt.get('applied_events_sha256')
+    if isinstance(expected_applied_fp, str) and live_applied_fp != expected_applied_fp:
+        return None
     if isinstance(parsed, dict) and isinstance(parsed.get('source_snapshot'), dict):
         snap = parsed['source_snapshot']
         include_unassigned = snap.get('include_unassigned')
@@ -2197,6 +2386,114 @@ def _active_already_applied_receipt(
         ):
             return None
     return active_receipt
+
+
+def _extract_project_work_record_generations(store: dict[str, Any] | None) -> dict[str, int]:
+    """Return monotonic work-record deletion generations (> 0) for projects in `store`."""
+    if not isinstance(store, dict):
+        return {}
+    projects = store.get('projects')
+    if not isinstance(projects, dict):
+        return {}
+    generations: dict[str, int] = {}
+    for pid, proj in projects.items():
+        if not isinstance(pid, str) or not isinstance(proj, dict):
+            continue
+        raw_gen = proj.get('work_record_generation', 0)
+        gen = raw_gen if _is_non_bool_int(raw_gen) and raw_gen > 0 else 0
+        pending_del = proj.get('work_record_pending_delete')
+        if isinstance(pending_del, dict):
+            raw_target = pending_del.get('target_generation')
+            if _is_non_bool_int(raw_target) and raw_target > gen:
+                gen = raw_target
+        if gen > 0:
+            generations[pid] = gen
+    return generations
+
+
+def _apply_preserved_generations_to_projects_bytes(
+    backup_projects_bytes: bytes | None,
+    min_generations: dict[str, int],
+) -> tuple[bytes | None, dict[str, int]]:
+    """Preserve monotonic `work_record_generation` on surviving projects when restoring `projects.json`."""
+    if backup_projects_bytes is None or not min_generations:
+        return backup_projects_bytes, {}
+    try:
+        parsed = json.loads(backup_projects_bytes.decode('utf-8'), parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return backup_projects_bytes, {}
+    if not isinstance(parsed, dict) or not isinstance(parsed.get('projects'), dict):
+        return backup_projects_bytes, {}
+    applied: dict[str, int] = {}
+    for pid, live_gen in sorted(min_generations.items()):
+        proj = parsed['projects'].get(pid)
+        if not isinstance(proj, dict):
+            continue
+        raw_gen = proj.get('work_record_generation', 0)
+        backup_gen = raw_gen if _is_non_bool_int(raw_gen) and raw_gen > 0 else 0
+        if live_gen > backup_gen:
+            proj['work_record_generation'] = live_gen
+            applied[pid] = live_gen
+    if not applied:
+        return backup_projects_bytes, {}
+    adjusted = (json.dumps(parsed, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8')
+    return adjusted, applied
+
+
+def _project_has_subsequent_work_record_locked(lib, project_id: str, wr_store) -> bool:
+    """Return True if `project_id` has work-record activity beyond a single opening `work_record_enabled` event."""
+    from .work_record.models import WorkRecordIntegrityError
+    from .work_records import WORK_RECORDS_DIRNAME, pending_activities_path
+
+    if _lstat_optional(pending_activities_path(lib, project_id), label='Pending work-record activity file') is not None:
+        return True
+    record_dir = lib.state / WORK_RECORDS_DIRNAME / project_id
+    rec_st = _lstat_optional(record_dir, label=f'Work-record directory {project_id}')
+    if rec_st is None:
+        return False
+    if stat.S_ISLNK(rec_st.st_mode) or not stat.S_ISDIR(rec_st.st_mode):
+        return True
+    try:
+        vr = wr_store.verify(project_id)
+        if not vr.valid:
+            return True
+        entries = wr_store.entries(project_id)
+    except (ValueError, OSError, WorkRecordIntegrityError):
+        return True
+    if not entries:
+        return False
+    if (
+        len(entries) == 1
+        and entries[0].entry_type == 'work_record_enabled'
+        and entries[0].category == 'record_event'
+    ):
+        return False
+    return True
+
+
+def _list_plan_files_under(mig_dir: Path) -> list[str]:
+    """Recursively list non-hidden `.json` plan files under `mig_dir`, skipping `backups/` and symlinks."""
+    plans: list[str] = []
+    stack: list[tuple[Path, str]] = [(mig_dir, MIGRATIONS_DIRNAME)]
+    while stack:
+        current_dir, rel_prefix = stack.pop()
+        for entry in _scandir_sorted(current_dir, label=f'Private directory {rel_prefix!r}'):
+            name = entry.name
+            if name.startswith('.'):
+                continue
+            if current_dir == mig_dir and name.casefold() == BACKUPS_DIRNAME.casefold():
+                continue
+            entry_path = Path(entry.path)
+            entry_rel = f'{rel_prefix}/{name}'
+            entry_st = _lstat_optional(entry_path, label=f'Migration path {entry_rel}')
+            if entry_st is None or stat.S_ISLNK(entry_st.st_mode):
+                continue
+            if stat.S_ISDIR(entry_st.st_mode):
+                stack.append((entry_path, entry_rel))
+            elif stat.S_ISREG(entry_st.st_mode) and name.lower().endswith('.json'):
+                plans.append(entry_rel)
+    plans.sort()
+    return plans
 
 
 def _restore_file(target: Path, payload: bytes | None) -> None:
@@ -2335,9 +2632,22 @@ def _recover_pending_migrations_locked(lib, *, allow_diverged_backup_id: str | N
                 _unlink_if_exists_durable(pending_rb_path)
             elif _digest_matches(live_usage, exp_usage) and _digest_matches(live_projects, pre_projects):
                 _, manifest, backup_payloads = _load_and_verify_backup(lib, pending_backup_id)
-                if not _digest_matches(manifest['files'][PROJECTS_STORE_FILENAME], exp_projects):
+                raw_preserved = pending_rb.get('preserved_work_record_generations')
+                preserved_gens: dict[str, int] = {}
+                if raw_preserved is not None:
+                    if not isinstance(raw_preserved, dict) or not all(
+                        isinstance(k, str) and _is_non_bool_int(v) and v > 0
+                        for k, v in raw_preserved.items()
+                    ):
+                        raise ValueError('Pending rollback preserved_work_record_generations is invalid.')
+                    preserved_gens = dict(raw_preserved)
+                restored_projects_bytes, _ = _apply_preserved_generations_to_projects_bytes(
+                    backup_payloads[PROJECTS_STORE_FILENAME],
+                    preserved_gens,
+                )
+                if not _digest_matches(_bytes_digest_info(restored_projects_bytes), exp_projects):
                     raise ValueError('Pending rollback backup projects digest does not match expected state.')
-                _restore_file(projects_path, backup_payloads[PROJECTS_STORE_FILENAME])
+                _restore_file(projects_path, restored_projects_bytes)
                 _append_history_atomic(lib, pending_receipt, dedup=True)
                 committed_receipt_ids.add(pending_rb_receipt_id)
                 actions_by_backup[pending_backup_id].append('rollback')
@@ -2351,15 +2661,22 @@ def _recover_pending_migrations_locked(lib, *, allow_diverged_backup_id: str | N
                 )
 
     # 2. Recover any interrupted apply backups (manifest status in {'applying', 'failed_revert_error'}).
+    pending_apply_path = mig_dir / PENDING_APPLY_FILENAME
+    pending_apply_st = _lstat_optional(pending_apply_path, label='Pending migration apply state')
+    if pending_apply_st is not None and (stat.S_ISLNK(pending_apply_st.st_mode) or not stat.S_ISREG(pending_apply_st.st_mode)):
+        raise ValueError('Pending migration apply state must be an ordinary regular file.')
     backups_dir = mig_dir / BACKUPS_DIRNAME
     backups_st = _lstat_optional(backups_dir, label='Migration backups directory')
     if backups_st is None:
+        if pending_apply_st is not None:
+            _unlink_if_exists_durable(pending_apply_path)
         return
     if stat.S_ISLNK(backups_st.st_mode):
         raise ValueError('Migration backups directory cannot be a symbolic link.')
     if not stat.S_ISDIR(backups_st.st_mode):
         raise ValueError('Migration backups directory must be a directory, not a file.')
     backup_entries = _scandir_sorted(backups_dir, label='Migration backups directory')
+    any_unresolved_apply = False
     for child in backup_entries:
         child_path = Path(child.path)
         child_st = _lstat_optional(child_path, label=f'Migration backup {child.name}')
@@ -2447,6 +2764,29 @@ def _recover_pending_migrations_locked(lib, *, allow_diverged_backup_id: str | N
                 f"Found an incomplete migration backup {child.name!r} (status={manifest['status']!r}) whose live files diverged; "
                 f'inspect .library/{MIGRATIONS_DIRNAME} or pass --backup {child.name} --force to restore it.'
             )
+        else:
+            any_unresolved_apply = True
+    if not any_unresolved_apply and _lstat_optional(pending_apply_path, label='Pending migration apply state') is not None:
+        _unlink_if_exists_durable(pending_apply_path)
+
+
+def recover_pending_migrations_if_needed_locked(lib) -> None:
+    """O(1) lstat check for pending migration markers; run recovery if present (caller holds writer(lib.state))."""
+    mig_dir = lib.state / MIGRATIONS_DIRNAME
+    needs_recovery = False
+    for name in (PENDING_APPLY_FILENAME, PENDING_ROLLBACK_FILENAME):
+        try:
+            os.lstat(mig_dir / name)
+            needs_recovery = True
+            break
+        except FileNotFoundError:
+            continue
+        except OSError:
+            needs_recovery = True
+            break
+    if needs_recovery:
+        _check_state_dir(lib)
+        _recover_pending_migrations_locked(lib)
 
 
 # ---------------------------------------------------------------------------
@@ -2920,13 +3260,7 @@ def usage_migration_status(lib) -> dict[str, Any]:
             raise ValueError(f'Private directory {MIGRATIONS_DIRNAME!r} cannot be a symbolic link.')
         if not stat.S_ISDIR(mig_st.st_mode):
             raise ValueError(f'Private directory {MIGRATIONS_DIRNAME!r} must be a directory, not a file.')
-        mig_entries = _scandir_sorted(mig_dir, label=f'Private directory {MIGRATIONS_DIRNAME!r}')
-        for entry in mig_entries:
-            if entry.name.startswith('.') or not entry.name.lower().endswith('.json'):
-                continue
-            entry_st = _lstat_optional(Path(entry.path), label=f'Migration plan {entry.name}')
-            if entry_st is not None and not stat.S_ISLNK(entry_st.st_mode) and stat.S_ISREG(entry_st.st_mode):
-                plans.append(f'{MIGRATIONS_DIRNAME}/{entry.name}')
+        plans = _list_plan_files_under(mig_dir)
         history = _read_history_strict(lib)
         backups_dir = mig_dir / BACKUPS_DIRNAME
         backups_st = _lstat_optional(backups_dir, label='Migration backups directory')
@@ -2945,18 +3279,8 @@ def usage_migration_status(lib) -> dict[str, Any]:
                     continue
                 if child_st is None or stat.S_ISLNK(child_st.st_mode) or not stat.S_ISDIR(child_st.st_mode):
                     continue
-                manifest_path = child_path / 'manifest.json'
                 try:
-                    manifest_st = _lstat_optional(manifest_path, label=f'Backup manifest {child.name}')
-                    if manifest_st is None or stat.S_ISLNK(manifest_st.st_mode) or not stat.S_ISREG(manifest_st.st_mode):
-                        backups.append({'backup_id': child.name, 'valid': False})
-                        continue
-                    _, raw_manifest = _read_bounded_json_file(
-                        manifest_path,
-                        max_bytes=MAX_PLAN_BYTES,
-                        label=f'Backup manifest {child.name}',
-                    )
-                    manifest = _validate_backup_manifest(raw_manifest, expected_backup_id=child.name)
+                    _, manifest, _ = _load_and_verify_backup(lib, child.name)
                 except (ValueError, OSError):
                     backups.append({'backup_id': child.name, 'valid': False})
                     continue
@@ -3030,7 +3354,7 @@ def propose_usage_migration(
             bucket['sample_ids'].append(ev_id)
         if field:
             bucket['fields'].add(field)
-        if alt:
+        if alt and len(bucket['alternate_labels']) < MAX_ALTERNATE_LABELS:
             bucket['alternate_labels'].add(alt)
 
     migration_id = uid('mig')
@@ -3061,6 +3385,7 @@ def propose_usage_migration(
     if md_st is not None:
         raise ValueError(f'Review Markdown destination already exists ({rel_md}). Choose a new filename.')
 
+    quoted_rel_plan = shlex.quote(rel_plan)
     plan: dict[str, Any] = {
         'schema_version': PLAN_SCHEMA_VERSION,
         'migration_id': migration_id,
@@ -3079,8 +3404,8 @@ def propose_usage_migration(
         'review_instructions': (
             'Review and optionally edit mappings below. Each mapping must set action to "map" '
             '(with a valid target) or "unassigned" (with target set to null). Validate with '
-            f'`library usage migrate-validate --plan {rel_plan} --json`, then apply explicitly with '
-            f'`library usage migrate-apply --plan {rel_plan} --confirm --json`.'
+            f'`library usage migrate-validate --plan {quoted_rel_plan} --json`, then apply explicitly with '
+            f'`library usage migrate-apply --plan {quoted_rel_plan} --confirm --json`.'
         ),
         'review_markdown_path': rel_md,
         'summary': summary,
@@ -3091,6 +3416,11 @@ def propose_usage_migration(
     _validate_plan_document(plan, store=store, events=events)
 
     plan_bytes = (json.dumps(plan, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8')
+    if len(plan_bytes) > MAX_PLAN_BYTES:
+        raise ValueError(
+            f'Generated migration plan ({len(plan_bytes):,} bytes) exceeds the maximum allowed size '
+            f'({MAX_PLAN_BYTES:,} bytes). Reduce distinct legacy labels or split the migration before proposing.'
+        )
     md_bytes = _render_review_markdown(plan, rel_plan).encode('utf-8')
 
     _atomic_bytes_no_clobber(plan_path, plan_bytes, label='Migration plan destination')
@@ -3449,6 +3779,9 @@ def apply_usage_migration(
             USAGE_FILENAME: _bytes_digest_info(usage_payload),
             PROJECTS_STORE_FILENAME: projects_after_info,
         }
+        active_stack = _active_apply_stack(history)
+        prior_active_backup_id = active_stack[-1]['backup_id'] if active_stack else None
+        _, _, applied_events_sha256 = _applied_events_fingerprint(new_events, plan_sha256)
         receipt = {
             'receipt_id': uid('receipt'),
             'action': 'apply',
@@ -3456,6 +3789,8 @@ def apply_usage_migration(
             'plan_relative_path': rel_plan,
             'plan_sha256': plan_sha256,
             'backup_id': backup_id,
+            'prior_active_backup_id': prior_active_backup_id,
+            'applied_events_sha256': applied_events_sha256,
             'confirmed': True,
             'confirmed_at': stamp,
             'confirmed_by': cleaned_by,
@@ -3476,8 +3811,6 @@ def apply_usage_migration(
             'files_before': files_before,
             'files_after': files_after,
         }
-        active_stack = _active_apply_stack(history)
-        prior_active_backup_id = active_stack[-1]['backup_id'] if active_stack else None
         manifest = {
             'schema_version': BACKUP_SCHEMA_VERSION,
             'backup_id': backup_id,
@@ -3492,6 +3825,15 @@ def apply_usage_migration(
             'pending_receipt': receipt,
         }
         _atomic_json_fsync(backup_dir / 'manifest.json', manifest)
+        pending_apply_path = lib.state / MIGRATIONS_DIRNAME / PENDING_APPLY_FILENAME
+        _atomic_json_fsync(
+            pending_apply_path,
+            {
+                'schema_version': BACKUP_SCHEMA_VERSION,
+                'backup_id': backup_id,
+                'created_at': stamp,
+            },
+        )
 
         # Initialize opening work-record governance entries for newly created projects that inherit
         # work_record_enabled=True (Course projects or enabled Series) BEFORE publishing projects.json,
@@ -3546,16 +3888,19 @@ def apply_usage_migration(
                 else:
                     manifest['status'] = 'failed_revert_error'
                 _atomic_json_fsync(backup_dir / 'manifest.json', manifest)
+                if revert_ok:
+                    _unlink_if_exists_durable(pending_apply_path)
             except Exception:
                 pass
             raise
 
         # Both live files are now durably committed at `files_after`; finalize history & manifest.
-        # Any crash here is finalized cleanly on the next apply or rollback via `_recover_pending_migrations_locked`.
+        # Any crash here is finalized cleanly on the next write/apply/rollback via `_recover_pending_migrations_locked`.
         _append_history_atomic(lib, receipt, dedup=True)
         manifest['status'] = 'applied'
         manifest.pop('pending_receipt', None)
         _atomic_json_fsync(backup_dir / 'manifest.json', manifest)
+        _unlink_if_exists_durable(pending_apply_path)
 
         return {
             'applied': True,
@@ -3605,6 +3950,9 @@ def rollback_usage_migration(
         history_st = _lstat_optional(mig_dir / HISTORY_FILENAME, label='Migration history')
         if history_st is not None and stat.S_ISLNK(history_st.st_mode):
             raise ValueError('Migration history cannot be a symbolic link.')
+        pending_apply_st = _lstat_optional(mig_dir / PENDING_APPLY_FILENAME, label='Pending migration apply state')
+        if pending_apply_st is not None and stat.S_ISLNK(pending_apply_st.st_mode):
+            raise ValueError('Pending migration apply state cannot be a symbolic link.')
         pending_rb_st = _lstat_optional(mig_dir / PENDING_ROLLBACK_FILENAME, label='Pending migration rollback state')
         if pending_rb_st is not None and stat.S_ISLNK(pending_rb_st.st_mode):
             raise ValueError('Pending migration rollback state cannot be a symbolic link.')
@@ -3612,9 +3960,10 @@ def rollback_usage_migration(
         if backups_st is not None and stat.S_ISLNK(backups_st.st_mode):
             raise ValueError('Migration backups directory cannot be a symbolic link.')
         has_history = history_st is not None
+        has_pending_apply = pending_apply_st is not None
         has_pending_rb = pending_rb_st is not None
         has_backups_dir = backups_st is not None and stat.S_ISDIR(backups_st.st_mode)
-        if not has_history and not has_pending_rb and not has_backups_dir:
+        if not has_history and not has_pending_apply and not has_pending_rb and not has_backups_dir:
             raise ValueError('No active applied migration backup is available to roll back.')
 
     with writer(lib.state):
@@ -3639,9 +3988,9 @@ def rollback_usage_migration(
                         USAGE_FILENAME: _file_digest_info(usage_path),
                         PROJECTS_STORE_FILENAME: _file_digest_info(projects_path),
                     }
-                    last_files = last_manifest['files']
+                    last_files = last_rb.get('restored_files') if isinstance(last_rb.get('restored_files'), dict) else last_manifest['files']
                     if all(
-                        _digest_matches(current_state[name], last_files[name])
+                        name in last_files and _digest_matches(current_state[name], last_files[name])
                         for name in (USAGE_FILENAME, PROJECTS_STORE_FILENAME)
                     ):
                         return {
@@ -3664,15 +4013,30 @@ def rollback_usage_migration(
         }
 
         # Read-only idempotent rollback check BEFORE flushing or mutating anything:
-        # for an explicit backup_id, require live files to match the backup AND the latest
-        # action for `chosen_id` to be a rollback with NO newer 'apply' after it in history.
-        already_matches_backup = all(
-            _digest_matches(current_state[name], files_spec[name])
-            for name in (USAGE_FILENAME, PROJECTS_STORE_FILENAME)
-        )
+        # for an explicit backup_id, require live files to match the backup (or prior restored_files)
+        # AND the latest action for `chosen_id` to be a rollback with NO newer 'apply' after it in history.
         latest_idx_for_backup = next(
             (i for i in range(len(history) - 1, -1, -1) if history[i].get('backup_id') == chosen_id),
             None,
+        )
+        latest_rb_files = (
+            history[latest_idx_for_backup].get('restored_files')
+            if (
+                latest_idx_for_backup is not None
+                and history[latest_idx_for_backup].get('action') == 'rollback'
+                and isinstance(history[latest_idx_for_backup].get('restored_files'), dict)
+            )
+            else None
+        )
+        already_matches_backup = all(
+            _digest_matches(current_state[name], files_spec[name])
+            for name in (USAGE_FILENAME, PROJECTS_STORE_FILENAME)
+        ) or (
+            latest_rb_files is not None
+            and all(
+                name in latest_rb_files and _digest_matches(current_state[name], latest_rb_files[name])
+                for name in (USAGE_FILENAME, PROJECTS_STORE_FILENAME)
+            )
         )
         if (
             already_matches_backup
@@ -3716,8 +4080,15 @@ def rollback_usage_migration(
                 USAGE_FILENAME: _file_digest_info(usage_path),
                 PROJECTS_STORE_FILENAME: _file_digest_info(projects_path),
             }
+            try:
+                live_store = _load_projects_store_strict(lib)
+            except (ValueError, OSError):
+                if not force:
+                    raise
+                live_store = None
 
-        # Guard against silently discarding post-migration edits unless --force was requested.
+        # Guard against silently discarding post-migration edits or orphaning subsequent work-record
+        # entries on migration-created projects unless --force was requested.
         if not force:
             assert post_apply is not None
             diverged = [
@@ -3730,6 +4101,38 @@ def rollback_usage_migration(
                     f"Library file(s) changed after migration ({', '.join(diverged)}). "
                     'Pass --force to restore the backup snapshot anyway (post-migration edits would be reverted).'
                 )
+            if live_store is not None:
+                backup_project_ids: set[str] = set()
+                if backup_payloads[PROJECTS_STORE_FILENAME] is not None:
+                    backup_store_raw = json.loads(
+                        backup_payloads[PROJECTS_STORE_FILENAME].decode('utf-8'),
+                        parse_constant=_reject_json_constant,
+                    )
+                    if isinstance(backup_store_raw, dict) and isinstance(backup_store_raw.get('projects'), dict):
+                        backup_project_ids = set(backup_store_raw['projects'].keys())
+                removed_project_ids = sorted(set(live_store['projects'].keys()) - backup_project_ids)
+                if removed_project_ids:
+                    from .work_records import work_record_store
+                    wr_store = work_record_store(lib)
+                    orphaned = [
+                        pid
+                        for pid in removed_project_ids
+                        if _project_has_subsequent_work_record_locked(lib, pid, wr_store)
+                    ]
+                    if orphaned:
+                        raise ValueError(
+                            f"Project(s) created by migration ({', '.join(orphaned)}) have subsequent "
+                            'work-record activity that would be orphaned by rollback. '
+                            'Pass --force to restore the backup snapshot anyway.'
+                        )
+
+        # Preserve monotonic work_record_generation on any surviving project so a confirmed deletion
+        # can never be undone or resurrected on retry after rollback.
+        live_generations = _extract_project_work_record_generations(live_store)
+        restored_projects_bytes, preserved_generations = _apply_preserved_generations_to_projects_bytes(
+            backup_payloads[PROJECTS_STORE_FILENAME],
+            live_generations,
+        )
 
         # Save live bytes in memory via O_NOFOLLOW and stage crash-recovery marker before mutating live files.
         live_before = {
@@ -3746,7 +4149,7 @@ def rollback_usage_migration(
         }
         expected_restored_files = {
             USAGE_FILENAME: _bytes_digest_info(backup_payloads[USAGE_FILENAME]),
-            PROJECTS_STORE_FILENAME: _bytes_digest_info(backup_payloads[PROJECTS_STORE_FILENAME]),
+            PROJECTS_STORE_FILENAME: _bytes_digest_info(restored_projects_bytes),
         }
 
         stamp = now()
@@ -3762,21 +4165,21 @@ def rollback_usage_migration(
             'restored_files': expected_restored_files,
         }
         pending_rb_path = lib.state / MIGRATIONS_DIRNAME / PENDING_ROLLBACK_FILENAME
-        _atomic_json_fsync(
-            pending_rb_path,
-            {
-                'schema_version': BACKUP_SCHEMA_VERSION,
-                'backup_id': chosen_id,
-                'created_at': stamp,
-                'expected_restored_files': expected_restored_files,
-                'live_before_files': live_before_files,
-                'pending_receipt': receipt,
-            },
-        )
+        pending_rb_doc: dict[str, Any] = {
+            'schema_version': BACKUP_SCHEMA_VERSION,
+            'backup_id': chosen_id,
+            'created_at': stamp,
+            'expected_restored_files': expected_restored_files,
+            'live_before_files': live_before_files,
+            'pending_receipt': receipt,
+        }
+        if preserved_generations:
+            pending_rb_doc['preserved_work_record_generations'] = preserved_generations
+        _atomic_json_fsync(pending_rb_path, pending_rb_doc)
 
         projects_restored = False
         try:
-            _restore_file(projects_path, backup_payloads[PROJECTS_STORE_FILENAME])
+            _restore_file(projects_path, restored_projects_bytes)
             projects_restored = True
             _restore_file(usage_path, backup_payloads[USAGE_FILENAME])
         except Exception:
@@ -3815,6 +4218,7 @@ def rollback_usage_migration(
             manifest['post_apply_files'] = None
             manifest.pop('pending_receipt', None)
             _atomic_json_fsync(backup_dir / 'manifest.json', manifest)
+            _unlink_if_exists_durable(lib.state / MIGRATIONS_DIRNAME / PENDING_APPLY_FILENAME)
 
         return {
             'rolled_back': True,

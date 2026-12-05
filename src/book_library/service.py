@@ -2417,6 +2417,8 @@ class Library:
         rec_id = payload.get('id') or (stable('use', cleaned_request_id) if cleaned_request_id else uid('use'))
         rec = {**payload, 'id': rec_id, 'created_at': payload.get('created_at') or now()}
         with writer(self.state):
+            from .usage_migration import recover_pending_migrations_if_needed_locked
+            recover_pending_migrations_if_needed_locked(self)
             existing = next(
                 (
                     e
@@ -2539,6 +2541,8 @@ class Library:
             raise ValueError('Usage event request_id must be a valid identifier.')
         rec_id = stable('use', raw_request_id)
         with writer(self.state):
+            from .usage_migration import recover_pending_migrations_if_needed_locked
+            recover_pending_migrations_if_needed_locked(self)
             existing = next(
                 (
                     e

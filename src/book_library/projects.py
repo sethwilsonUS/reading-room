@@ -13,6 +13,7 @@ Glossary alignment:
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import datetime as dt
 import re
@@ -413,6 +414,14 @@ def _save_store(lib, store: dict[str, Any]) -> None:
     atomic_json(_store_path(lib), store)
 
 
+@contextlib.contextmanager
+def _projects_writer(lib):
+    with writer(lib.state):
+        from .usage_migration import recover_pending_migrations_if_needed_locked
+        recover_pending_migrations_if_needed_locked(lib)
+        yield
+
+
 def _project_counts(store: dict[str, Any], field: str, parent_id: str) -> tuple[int, int]:
     active = 0
     archived = 0
@@ -635,7 +644,7 @@ def create_course(
         'created_at': stamp,
         'updated_at': stamp,
     }
-    with writer(lib.state):
+    with _projects_writer(lib):
         store = load_store(lib)
         store['courses'][course_id] = record
         _save_store(lib, store)
@@ -662,7 +671,7 @@ def update_course(
         else _UNSET
     )
     cleaned_retain = _clean_optional_date(retain_until, 'Course retention date') if retain_until is not _UNSET else _UNSET
-    with writer(lib.state):
+    with _projects_writer(lib):
         store = load_store(lib)
         course = _require_course(store, cleaned_id)
         if cleaned_title is not _UNSET:
@@ -686,7 +695,7 @@ def rename_course(lib, course_id: str, title: str) -> dict[str, Any]:
 
 def archive_course(lib, course_id: str) -> dict[str, Any]:
     cleaned_id = _clean_id(course_id, 'course')
-    with writer(lib.state):
+    with _projects_writer(lib):
         store = load_store(lib)
         course = _require_course(store, cleaned_id)
         if not course.get('archived'):
@@ -700,7 +709,7 @@ def archive_course(lib, course_id: str) -> dict[str, Any]:
 
 def unarchive_course(lib, course_id: str) -> dict[str, Any]:
     cleaned_id = _clean_id(course_id, 'course')
-    with writer(lib.state):
+    with _projects_writer(lib):
         store = load_store(lib)
         course = _require_course(store, cleaned_id)
         if course.get('archived'):
@@ -729,7 +738,7 @@ def add_course_reading(
         'isbn': isbn,
         'requirement': requirement,
     })
-    with writer(lib.state):
+    with _projects_writer(lib):
         store = load_store(lib)
         course = _require_course(store, cleaned_id)
         readings = course.setdefault('reading_list', [])
@@ -754,7 +763,7 @@ def update_course_reading(
 ) -> dict[str, Any]:
     cleaned_course_id = _clean_id(course_id, 'course')
     cleaned_reading_id = _clean_id(reading_id, 'reading list entry')
-    with writer(lib.state):
+    with _projects_writer(lib):
         store = load_store(lib)
         course = _require_course(store, cleaned_course_id)
         readings = course.setdefault('reading_list', [])
@@ -783,7 +792,7 @@ def update_course_reading(
 def remove_course_reading(lib, course_id: str, reading_id: str) -> dict[str, Any]:
     cleaned_course_id = _clean_id(course_id, 'course')
     cleaned_reading_id = _clean_id(reading_id, 'reading list entry')
-    with writer(lib.state):
+    with _projects_writer(lib):
         store = load_store(lib)
         course = _require_course(store, cleaned_course_id)
         readings = course.setdefault('reading_list', [])
@@ -839,7 +848,7 @@ def create_series(
         'created_at': stamp,
         'updated_at': stamp,
     }
-    with writer(lib.state):
+    with _projects_writer(lib):
         store = load_store(lib)
         store['series'][series_id] = record
         _save_store(lib, store)
@@ -859,7 +868,7 @@ def update_series(
     cleaned_description = _clean_multiline(description, 'Series description', maximum=MAX_DESCRIPTION) if description is not _UNSET else _UNSET
     if work_record_enabled is not _UNSET and not isinstance(work_record_enabled, bool):
         raise ValueError('Series work_record_enabled must be a boolean.')
-    with writer(lib.state):
+    with _projects_writer(lib):
         store = load_store(lib)
         series = _require_series(store, cleaned_id)
         previous_enabled = bool(series.get('work_record_enabled', False))
@@ -898,7 +907,7 @@ def rename_series(lib, series_id: str, title: str) -> dict[str, Any]:
 
 def archive_series(lib, series_id: str) -> dict[str, Any]:
     cleaned_id = _clean_id(series_id, 'series')
-    with writer(lib.state):
+    with _projects_writer(lib):
         store = load_store(lib)
         series = _require_series(store, cleaned_id)
         if not series.get('archived'):
@@ -912,7 +921,7 @@ def archive_series(lib, series_id: str) -> dict[str, Any]:
 
 def unarchive_series(lib, series_id: str) -> dict[str, Any]:
     cleaned_id = _clean_id(series_id, 'series')
-    with writer(lib.state):
+    with _projects_writer(lib):
         store = load_store(lib)
         series = _require_series(store, cleaned_id)
         if series.get('archived'):
@@ -1099,7 +1108,7 @@ def create_project(
     work_record_enabled: bool | None = None,
     retain_until: str | None = None,
 ) -> dict[str, Any]:
-    with writer(lib.state):
+    with _projects_writer(lib):
         store = load_store(lib)
         record, decorated = _build_project_record_locked(
             store,
@@ -1147,7 +1156,7 @@ def update_project(
             producer=producer,
         )
     cleaned_id = _clean_id(project_id, 'project')
-    with writer(lib.state):
+    with _projects_writer(lib):
         store = load_store(lib)
         project = _require_project(store, cleaned_id)
         from .work_records import (
@@ -1209,7 +1218,7 @@ def record_project_ai_override(
     assert_ordinary_path(lib.state, 'Library state directory', expect_dir=True)
     assert_ordinary_path(lib.state / 'writer.lock', 'Library writer lock', expect_dir=False)
     wr_store = work_record_store(lib)
-    with writer(lib.state):
+    with _projects_writer(lib):
         store = load_store(lib)
         project = _require_project(store, cleaned_id)
         if project.get('archived'):
@@ -1303,7 +1312,7 @@ def revoke_project_ai_override(
     assert_ordinary_path(lib.state, 'Library state directory', expect_dir=True)
     assert_ordinary_path(lib.state / 'writer.lock', 'Library writer lock', expect_dir=False)
     wr_store = work_record_store(lib)
-    with writer(lib.state):
+    with _projects_writer(lib):
         store = load_store(lib)
         project = _require_project(store, cleaned_project_id)
         if project.get('archived'):
@@ -1380,7 +1389,7 @@ def rename_project(lib, project_id: str, title: str) -> dict[str, Any]:
 
 def archive_project(lib, project_id: str) -> dict[str, Any]:
     cleaned_id = _clean_id(project_id, 'project')
-    with writer(lib.state):
+    with _projects_writer(lib):
         store = load_store(lib)
         project = _require_project(store, cleaned_id)
         from .work_records import (
@@ -1403,7 +1412,7 @@ def archive_project(lib, project_id: str) -> dict[str, Any]:
 
 def unarchive_project(lib, project_id: str) -> dict[str, Any]:
     cleaned_id = _clean_id(project_id, 'project')
-    with writer(lib.state):
+    with _projects_writer(lib):
         store = load_store(lib)
         project = _require_project(store, cleaned_id)
         from .work_records import (
