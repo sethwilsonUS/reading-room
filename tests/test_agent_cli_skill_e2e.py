@@ -563,7 +563,48 @@ def test_skill_launcher_uses_worktree_source_and_handles_multi_host_agent_cli_wo
     assert ag_ctx['work_record']['enabled'] is True
     assert ag_ctx['work_record']['entry_count'] == 1  # opening governance entry only
 
-    # Agent-mode `status` succeeds and scrubs bounded structure diagnostics.
+    # Non-vacuous `status` redaction check: seed structure diagnostics on both works, verify author
+    # mode exposes both canaries in reports & review_books, then prove agent `status` scrubs the
+    # local_only canary while preserving the external_allowed canary.
+    from book_library import exact_index
+    from book_library.storage import open_sqlite
+
+    local_status_canary = 'STATUS_LOCAL_STRUCTURE_CANARY_E2E_701'
+    ext_status_canary = 'STATUS_EXTERNAL_STRUCTURE_CANARY_E2E_702'
+    with lib._db() as db:
+        if getattr(db, 'is_sharded', False):
+            status_targets = [
+                (db.shard_path(e2e_env['local_work_id']), e2e_env['local_work_id'], local_status_canary),
+                (db.shard_path(e2e_env['ext_work_id']), e2e_env['ext_work_id'], ext_status_canary),
+            ]
+        else:
+            mono_path = exact_index.generations_root(lib) / lib._active()['database']
+            status_targets = [
+                (mono_path, e2e_env['local_work_id'], local_status_canary),
+                (mono_path, e2e_env['ext_work_id'], ext_status_canary),
+            ]
+    for db_path, wid, canary in status_targets:
+        with open_sqlite(db_path) as db:
+            row = db.execute('SELECT data FROM works WHERE id=?', (wid,)).fetchone()
+            assert row is not None
+            data = json.loads(row[0])
+            data['structure'] = {
+                'state': 'needs_review',
+                'boundary_samples': [{'heading': 'Chapter 1', 'excerpt': canary, 'text': canary}],
+                'contents_evidence': [{'label': 'TOC', 'excerpt': canary}],
+            }
+            db.execute('UPDATE works SET data=? WHERE id=?', (json.dumps(data, ensure_ascii=False), wid))
+
+    _, author_status, _, _ = _run_launcher(
+        e2e_env['checkout_launcher'],
+        ['status', '--json'],
+        env=author_env,
+        cwd=workdir,
+    )
+    assert local_status_canary in json.dumps(author_status['structure']['reports'])
+    assert local_status_canary in json.dumps(author_status['structure']['review_books'])
+    assert ext_status_canary in json.dumps(author_status['structure']['reports'])
+
     _, ag_status, _, _ = _run_launcher(
         e2e_env['antigravity_launcher'],
         ['status', '--json'],
@@ -571,7 +612,11 @@ def test_skill_launcher_uses_worktree_source_and_handles_multi_host_agent_cli_wo
         cwd=workdir,
     )
     assert isinstance(ag_status, dict)
-    assert e2e_env['local_tail'] not in json.dumps(ag_status)
+    assert 'bounded' not in ag_status
+    assert local_status_canary not in json.dumps(ag_status['structure']['reports'])
+    assert local_status_canary not in json.dumps(ag_status['structure']['review_books'])
+    assert ext_status_canary in json.dumps(ag_status['structure']['reports'])
+    assert ext_status_canary in json.dumps(ag_status['structure']['review_books'])
 
     # Exact-by-default search (NO --exact flag) on a semantic-enabled library makes ZERO paid calls.
     _, ag_search, _, _ = _run_launcher(
@@ -852,6 +897,84 @@ def test_skill_launcher_uses_worktree_source_and_handles_multi_host_agent_cli_wo
     assert claude_oversized_refusal['code'] == 'policy_refused'
     assert claude_oversized_refusal['policy_refusal']['override_allowed'] is False
 
+    # Non-vacuous `correction show` and `work-record show` redaction checks:
+    # Seed (a) a long author-confirmed note on the local_only passage ending with `local_tail`
+    # and (b) a long author-created multi-block selection on the local_only work logged into `pid`
+    # whose saved quotation includes `local_tail`. Assert author mode exposes `local_tail` FIRST,
+    # then prove agent mode bounds both responses with `bounded: true` and omits `local_tail`.
+    long_local_note = ('Archival harbor note padding for bounded review inspection. ' * 15) + e2e_env['local_tail']
+    _run_launcher(
+        e2e_env['checkout_launcher'],
+        [
+            'annotate',
+            e2e_env['local_passage_id'],
+            '--field',
+            'notes',
+            '--value',
+            json.dumps(long_local_note),
+            '--evidence',
+            'Author archival verification.',
+            '--origin',
+            'user',
+            '--status',
+            'confirmed',
+            '--json',
+        ],
+        env=author_env,
+        cwd=workdir,
+    )
+    full_local_sel_ranges = json.dumps([
+        {'block_id': blk['id'], 'start': 0, 'end': len(blk['text'])}
+        for blk in e2e_env['local_body_blocks']
+    ])
+    _, author_local_sel, _, _ = _run_launcher(
+        e2e_env['checkout_launcher'],
+        [
+            'create-selection',
+            e2e_env['local_unit_id'],
+            '--ranges',
+            full_local_sel_ranges,
+            '--project',
+            pid,
+            '--json',
+        ],
+        env=author_env,
+        cwd=workdir,
+    )
+    assert e2e_env['local_tail'] in author_local_sel['quotation']
+    _run_launcher(
+        e2e_env['checkout_launcher'],
+        [
+            'work-record',
+            'verify-quotation',
+            pid,
+            '--selection',
+            author_local_sel['id'],
+            '--evidence',
+            ('Author verified printed edition text: ' + ('harbor gearbox check ' * 35) + e2e_env['local_tail']),
+            '--json',
+        ],
+        env=author_env,
+        cwd=workdir,
+    )
+
+    _, author_corr_show, _, _ = _run_launcher(
+        e2e_env['checkout_launcher'],
+        ['correction', 'show', e2e_env['local_passage_id'], '--json'],
+        env=author_env,
+        cwd=workdir,
+    )
+    assert e2e_env['local_tail'] in json.dumps(author_corr_show)
+
+    _, author_wr_before_agent, _, _ = _run_launcher(
+        e2e_env['checkout_launcher'],
+        ['work-record', 'show', pid, '--json'],
+        env=author_env,
+        cwd=workdir,
+    )
+    assert 'bounded' not in author_wr_before_agent
+    assert e2e_env['local_tail'] in json.dumps(author_wr_before_agent)
+
     # Agent-mode `correction show`, `work-record show`, and `work-record list-conversations`
     # remain readable while bounding restricted local_only source prose.
     _, claude_corr_show, _, _ = _run_launcher(
@@ -861,6 +984,8 @@ def test_skill_launcher_uses_worktree_source_and_handles_multi_host_agent_cli_wo
         cwd=workdir,
     )
     assert isinstance(claude_corr_show, dict)
+    assert claude_corr_show['bounded'] is True
+    assert claude_corr_show['bound_reason']
     assert e2e_env['local_tail'] not in json.dumps(claude_corr_show)
 
     _, claude_wr_show, _, _ = _run_launcher(
@@ -870,6 +995,8 @@ def test_skill_launcher_uses_worktree_source_and_handles_multi_host_agent_cli_wo
         cwd=workdir,
     )
     assert isinstance(claude_wr_show, dict)
+    assert claude_wr_show['bounded'] is True
+    assert claude_wr_show['bound_reason']
     assert e2e_env['local_tail'] not in json.dumps(claude_wr_show)
 
     _, claude_convs, _, _ = _run_launcher(

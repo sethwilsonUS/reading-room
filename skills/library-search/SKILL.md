@@ -35,25 +35,36 @@ invocation nor an available key authorizes AI setup.
 Follow this workflow in Antigravity (Gemini), Codex, Claude Code, and any other
 local agent host:
 
-1. **Start every project-backed session read-only:** run
-   `library agent context --project PROJECT_ID --agent-name HOST_NAME --json`
-   (using a clear host identity such as `antigravity`, `codex`, or `claude-code`).
-   `agent context` creates no work-record directories or entries and returns active
-   project metadata, inherited and effective Course/Project AI policy restrictions,
-   active author overrides, `local_only_excerpt_bounds`, work-record status and
-   verification state, and `agent_defaults`.
+1. **Start every project-backed session read-only:** export `LIBRARY_PROJECT`
+   and `LIBRARY_AGENT_NAME` (using a clear host identity such as `antigravity`,
+   `codex`, or `claude-code`), then run
+   `library agent context --project PROJECT_ID --agent-name HOST_NAME --json`.
+   `agent context` is a stateless, strictly read-only snapshot (it does **not**
+   persist session identity across separate commands and creates no work-record
+   directories or entries) returning active project metadata, inherited and
+   effective Course/Project AI policy restrictions, active author overrides,
+   `local_only_excerpt_bounds`, work-record status and verification state, and
+   `agent_defaults`.
 2. **Keep `--project` / `LIBRARY_PROJECT` and `--agent-name` / `LIBRARY_AGENT_NAME`
    active on every library command:** export `LIBRARY_PROJECT` and
    `LIBRARY_AGENT_NAME` in the session environment or pass `--project PROJECT_ID`
    and `--agent-name HOST_NAME` on `search`, `read`, `contents`, `read-unit`,
    `cite`, `cite-unit`, `cite-selection`, `create-selection`, `selection`,
-   `annotate`, `usage record`, and `usage list`. Exporting `LIBRARY_PROJECT` and
-   `LIBRARY_AGENT_NAME` also binds `status`, `books`, `browse`, `book`,
-   `project show`, `work-record show`, `work-record list-conversations`,
-   `correction show|preview|set|evidence`, and author-only governance guards to
-   the active session. Explicit flags override environment variables when both
-   are supplied, except that an active `LIBRARY_PROJECT` enforcing
-   `forbid_all_ai` cannot be bypassed by passing a different `--project`.
+   `annotate`, `usage record`, and `usage list`. Explicit flags override
+   environment variables when both are supplied, except that an active
+   `LIBRARY_PROJECT` enforcing `forbid_all_ai` cannot be bypassed by passing a
+   different `--project`.
+   - `search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`,
+     `cite-selection`, `create-selection`, `selection`, `annotate`
+     (`--origin codex --status provisional`), and `usage record` automatically
+     append attributed `ai_assistance` entries (and checkpoint
+     `agent_policy_refusal` entries) when the project's work record is enabled.
+   - Exporting `LIBRARY_PROJECT` and `LIBRARY_AGENT_NAME` also binds `status`,
+     `books`, `browse`, `book`, `project show`, `work-record show`,
+     `work-record list-conversations`, `usage list`,
+     `correction show|preview|set|evidence`, and author-only governance guards;
+     those inspection/draft commands enforce Project AI policy and bound
+     restricted excerpts without appending allowed timeline entries.
 3. **Exact-by-default agent search:** when `--agent-name` or `LIBRARY_AGENT_NAME`
    is set, `library search` defaults to wholly local exact-text search (`--exact`)
    with zero paid API calls, even when semantic search is enabled for the library.
@@ -62,22 +73,24 @@ local agent host:
 4. **Honor `local_only` bounded excerpts and `policy_refused` errors — never
    bypass:**
    - Sources with `local_only` AI processing permission (and projects with
-     narrowing Project AI policy caps) return bounded payloads (`bounded: true`
-     with `bound_reason`, `bound_scope`, and `source_permission` on retrieval,
-     citation, selection, and usage calls), capped to `max_excerpt_chars` and
+     narrowing Project AI policy caps) are capped to `max_excerpt_chars` and
      `max_excerpt_blocks` (default 600 characters / 3 blocks), with continuation
-     (`--offset`, `--cursor`, `--anchor`) disabled and shared excerpt/metadata
-     bounding applied across `search`, `read`, `read-unit`, `contents`, `cite*`,
-     `selection`, `create-selection`, `status`, `books`/`browse`/`book`,
-     `usage record|list`, `project show`, `work-record show`, and
-     `correction show|preview` (plus refreshed reviews from `correction set|evidence`).
+     (`--offset`, `--cursor`, `--anchor`) and oversized `create-selection` calls
+     refused. Top-level `bounded: true` / `bound_reason` markers appear on
+     `search`, `read`, `read-unit`, `contents`, `cite*`, `create-selection`,
+     `selection`, `usage record`, `work-record show`, `correction show`, and
+     `correction preview` (and on the refreshed `review` object from
+     `correction set|evidence`); `status`, `books`/`browse`/`book`, `usage list`
+     (per-item), and `project show` (nested `usage_entries`/`work_record`)
+     scrub or bound nested fields without adding a top-level `bounded` key.
    - When any command exits with status `1` and `code: "policy_refused"` (printed
      as JSON on stderr with `--json`), report the `policy_refusal` details
      (`rule`, `policy_source`, `explanation`, and `override_instructions`) to the
      user and stop that action. Active Project work records automatically log
      checkpoint refusals as `agent_policy_refusal` entries.
    - **Never bypass** bounded excerpts or `policy_refused` errors by reading raw
-     `.epub`, `.docx`, `.library`, or index files directly from disk, stepping
+     `.epub`, `.docx`, `.library`, or index files directly from disk, fetching
+     localhost `read_url` / web reader endpoints directly as an agent, stepping
      around caps, or unsetting/clearing `LIBRARY_AGENT_NAME` or omitting
      `--agent-name`.
 5. **Respect author-only governance commands:** when `LIBRARY_AGENT_NAME` (or
@@ -126,13 +139,17 @@ local agent host:
 3. Prefer `search ... --with-context --json` to get each hit's surrounding
    source text and citation draft in one call (see
    [commands](references/commands.md#search-with-context-in-one-call)).
-   Follow a search result’s `read_url` or use `library read-unit UNIT_ID --json`
-   for its complete containing unit. Use `library contents WORK_ID --json`
+   Share a search result’s `read_url` as a local browser link for the
+   author/user—never fetch or open `read_url` directly as an agent to bypass
+   CLI bounds. In agent sessions, always read through the policy-checked CLI
+   using `library read-unit UNIT_ID --project PROJECT_ID --agent-name HOST_NAME --json`
+   for a unit and `library contents WORK_ID --project PROJECT_ID --agent-name HOST_NAME --json`
    for the hierarchy. Follow explicit continuation cursors on unbounded
    (`external_allowed`) sources; one returned page may not contain the whole unit.
    On bounded (`bounded: true`) sources, continuation cursors and offsets are
    intentionally disabled and must be honored without bypassing. For unresolved
-   boundaries, use the labeled excerpt through `library read ID --context 3 --json`.
+   boundaries, use the labeled excerpt through
+   `library read ID --context 3 --project PROJECT_ID --agent-name HOST_NAME --json`.
    Inspect the original only for permitted (`external_allowed`) sources when
    extraction, attribution, pagination, notes, or images remain uncertain and no
    Project AI policy forbids it. A snippet, generated profile, or similarity score

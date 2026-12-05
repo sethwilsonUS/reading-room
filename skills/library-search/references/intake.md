@@ -87,7 +87,7 @@ library intake --path /absolute/book/folder --no-review-metadata --json
 library intake review INTAKE_ID --json
 ```
 
-`intake status` works in agent sessions, while `intake` mutations (`add`, `review`, `pause`, `resume`, `undo`) are author-only when `LIBRARY_AGENT_NAME` is set and fail closed with `code: "policy_refused"` so an agent session cannot alter intake authorizations or source AI processing permissions directly. `--context` is optional for an existing local book. The path must select one
+`intake status` works in agent sessions, while `intake` mutations (`add`, `review`, `pause`, `resume`, `undo`) are author-only when `LIBRARY_AGENT_NAME` is set and fail closed with `code: "policy_refused"` so an agent session cannot alter intake authorizations or source AI processing permissions directly. In an agent session, prepare the verified book folder and `/absolute/context.json`, present the exact `library intake --path ... --context ... --json` command for the author to run directly without `LIBRARY_AGENT_NAME` (or submit in the Reading Room UI), and then track progress with `library intake status INTAKE_ID --json`. `--context` is optional for an existing local book. The path must select one
 book file or folder inside the library, not the entire library root. Repeating
 the request reuses its stable intake. JSON includes work identities as they
 become available, independent readiness, counts, and progress/review URLs.

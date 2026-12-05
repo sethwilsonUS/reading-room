@@ -10,15 +10,17 @@ Agent CLI is the supported host-agnostic interface across Antigravity (Gemini),
 Codex, and Claude Code.
 
 ```sh
-library agent context --project PROJECT_ID --agent-name HOST_NAME --json
+export LIBRARY_PROJECT=PROJECT_ID
+export LIBRARY_AGENT_NAME=antigravity   # or codex, or claude-code
+library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_NAME" --json
 library agent policy status --json
 library status --json
 library sync --exact --json
-library search 'water and belonging' --project PROJECT_ID --agent-name HOST_NAME --mode balanced --json
+library search 'water and belonging' --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_NAME" --mode balanced --json
 library search 'group dynamics' --mode exploratory --json
 library search 'exact words from a passage' --filter form=poem --json
-library read PASSAGE_ID --project PROJECT_ID --agent-name HOST_NAME --context 3 --json
-library cite PASSAGE_ID --project PROJECT_ID --agent-name HOST_NAME --json
+library read PASSAGE_ID --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_NAME" --context 3 --json
+library cite PASSAGE_ID --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_NAME" --json
 library cite PASSAGE_ID --segment BLOCK_ID --json
 library search 'beatitudes' --filter text_type=commentary --json
 library search 'water and belonging' --exact --json
@@ -36,13 +38,15 @@ library project list --json
 library project ai-policy PROJECT_ID --json
 library work-record show PROJECT_ID --json
 library work-record verify PROJECT_ID --json
-library usage list --project PROJECT_ID --agent-name HOST_NAME --json
+library usage list --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_NAME" --json
 library serve
 ```
 
 ## Agent CLI session and policy enforcement
 
-Start every project-backed agent session with a read-only context snapshot:
+Start every project-backed agent session by exporting `LIBRARY_PROJECT` and
+`LIBRARY_AGENT_NAME` (or passing `--project` and `--agent-name` on every call),
+then run a read-only context snapshot:
 
 ```sh
 export LIBRARY_PROJECT=PROJECT_ID
@@ -50,23 +54,34 @@ export LIBRARY_AGENT_NAME=antigravity   # or codex, or claude-code
 library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_NAME" --json
 ```
 
-- `agent context` is strictly read-only: it creates no work-record directories
-  or entries and returns `project`, `actor`, `ai_policy` (inherited and effective
-  restrictions, restriction sources, active author overrides,
-  `local_only_excerpt_bounds`, and `source_permission_precedence`), `work_record`
-  (enabled state, verification status, counts, and summary), and `agent_defaults`.
-  It fails if the target Project is archived.
-- **Session tracking flags and environment variables:** pass `--project` /
-  `LIBRARY_PROJECT` and `--agent-name` / `LIBRARY_AGENT_NAME` on `search`,
-  `read`, `contents`, `read-unit`, `cite`, `cite-unit`, `cite-selection`,
-  `create-selection`, `selection`, `annotate`, `usage record`, and `usage list`
+- `agent context` is a stateless, strictly read-only snapshot: it does **not**
+  persist session identity across separate commands, creates no work-record
+  directories or entries, and returns `project`, `actor`, `ai_policy`
+  (inherited and effective restrictions, restriction sources, active author
+  overrides, `local_only_excerpt_bounds`, and `source_permission_precedence`),
+  `work_record` (enabled state, verification status, counts, and summary), and
+  `agent_defaults`. It fails if the target Project is archived.
+- **Session tracking flags, logging scope, and environment variables:** pass
+  `--project` / `LIBRARY_PROJECT` and `--agent-name` / `LIBRARY_AGENT_NAME` on
+  `search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`,
+  `cite-selection`, `create-selection`, `selection`, `annotate`
+  (`--origin codex --status provisional`), `usage record`, and `usage list`
   (and on `agent context`). Explicit CLI flags override environment variables,
   except that an active `LIBRARY_PROJECT` with `forbid_all_ai` cannot be
-  bypassed by passing another `--project`. Exporting `LIBRARY_PROJECT` and
-  `LIBRARY_AGENT_NAME` also binds `status`, `books`, `browse`, `book`,
-  `project show`, `work-record show`, `work-record list-conversations`,
-  `correction show|preview|set|evidence`, and author-only governance guards for
-  the entire shell session (`correction` also accepts `--project`).
+  bypassed by passing another `--project`.
+  - **Automatically logged to enabled Project work records:** `search`, `read`,
+    `contents`, `read-unit`, `cite`, `cite-unit`, `cite-selection`,
+    `create-selection`, `selection`, `annotate`, and `usage record` append
+    attributed `ai_assistance` entries (and checkpoint `agent_policy_refusal`
+    entries when refused) whenever the project's work record is enabled.
+  - **Policy-checked and excerpt-bounded without appending allowed timeline
+    entries:** exporting `LIBRARY_PROJECT` and `LIBRARY_AGENT_NAME` also binds
+    `status`, `books`, `browse`, `book`, `project show`, `work-record show`,
+    `work-record list-conversations`, `usage list`, `correction show|preview|set|evidence`
+    (`correction` also accepts `--project`), and author-only governance guards.
+    These commands enforce Project AI policy (logging `agent_policy_refusal` on
+    checkpoint refusals when enabled) and bound restricted excerpts without
+    appending allowed timeline entries.
 - **Exact-by-default agent search:** whenever `--agent-name` or
   `LIBRARY_AGENT_NAME` is active, `search` defaults to wholly local `--exact`
   retrieval with zero paid API calls, even if semantic search is configured for
@@ -78,20 +93,26 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
   when configured, or uses `--exact` for wholly local text search.
 - **`local_only` bounded excerpts:** in agent mode, sources with `local_only` AI
   processing permission (and projects with narrowing Project AI policy caps)
-  return bounded payloads (`bounded: true` with `bound_reason`, `bound_scope`,
-  and `source_permission`, plus `max_excerpt_chars` and `max_excerpt_blocks`
-  where applicable; defaults are 600 characters and 3 blocks, configurable by
-  the author via `agent policy configure` within 100–4000 characters and 1–10
-  blocks). Continuation (`read --offset`, `read-unit --cursor`,
-  `read-unit --anchor`) and oversized `create-selection` requests are refused
-  with `code: "policy_refused"`. Shared character and block budgets bound
-  snippets, passage context, citation excerpts and component citations, curated
-  notes and evidence, structure diagnostics (`status`, `contents`, `book`,
-  `books`, `browse`), stored quotations (`selection`, `usage record`,
-  `usage list`, `project show`, `work-record show`, and attached
-  `work_record_entry` echoes), and metadata review payloads (`correction show`,
-  `correction preview`, and refreshed reviews returned by `correction set` and
-  `correction evidence`).
+  are capped to `max_excerpt_chars` and `max_excerpt_blocks` (defaults: 600
+  characters and 3 blocks, configurable by the author via `agent policy configure`
+  within 100–4000 characters and 1–10 blocks). Continuation (`read --offset`,
+  `read-unit --cursor`, `read-unit --anchor`) and oversized `create-selection`
+  requests are refused with `code: "policy_refused"`.
+  - **Top-level `bounded` / `bound_reason` markers:** emitted directly on
+    `search`, `read`, `read-unit`, `contents`, `cite`, `cite-unit`,
+    `cite-selection`, `create-selection`, `selection`, `usage record`,
+    `work-record show`, `correction show`, and `correction preview` (and on the
+    refreshed `review` object returned by `correction set` and
+    `correction evidence`).
+  - **Nested scrubbing/bounding (no top-level `bounded` key):** `status`
+    (scrubs `structure.reports` and `structure.review_books`), `books` /
+    `browse` / `book` (scrubs structure diagnostics and bounds curation
+    notes/evidence), `usage list` (marks each returned row with `bounded` /
+    `bound_reason`), and `project show` (bounds nested `usage_entries` and
+    `work_record`, sharing one per-work char and block budget).
+  Shared character and block budgets apply across snippets, passage context,
+  citation excerpts and component citations, curated notes and evidence,
+  stored quotations, attached `work_record_entry` echoes, and review payloads.
 - **Policy refusals and state errors:** when Project AI policy or source
   permission blocks an agent command, the CLI exits with status `1` and writes a
   JSON error object to stderr (with `--json`) containing `code: "policy_refused"`
@@ -358,7 +379,7 @@ All `course`, `series`, and `project` mutations (`create`, `rename`, `update`, `
 
 Project work records live under private `.library/work-records/` state, are on by default for Course projects, and can be enabled for any Project or Series (`--work-record` / `--no-work-record` on `series` and `project`, or author-only `work-record enable|disable|default`). Entries are append-only, SHA-256 hash-chained, and never deleted automatically. Projects without the record enabled record nothing and create no work-record files. Courses and Projects accept an optional `--retain-until YYYY-MM-DD` retention end date (clearable with `--clear-retain-until`).
 
-Author reading is never inferred from passive `read`, `read-unit`, `cite`, or page views: use explicit `work-record mark-read` scoped strictly to one `--unit` or `--passage` (never a whole book). Passing `--project PROJECT_ID` (without an agent name) to `create-selection`, `annotate`, `correction apply`, `usage record`, or a verified `cite` / `cite-unit` / `cite-selection --locator '{"verified":true,...}'` routes through the same shared recording function and records an author-attributed entry when the project's work record is enabled. In Agent CLI mode (`--project` / `LIBRARY_PROJECT` with `--agent-name` / `LIBRARY_AGENT_NAME`), library commands (`search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`, `cite-selection`, `create-selection`, `selection`, and `usage record`) automatically log attributed `ai_assistance` entries (and checkpoint `agent_policy_refusal` entries) whenever the project's work record is enabled.
+Author reading is never inferred from passive `read`, `read-unit`, `cite`, or page views: use explicit `work-record mark-read` scoped strictly to one `--unit` or `--passage` (never a whole book). Passing `--project PROJECT_ID` (without an agent name) to `create-selection`, `annotate`, `correction apply`, `usage record`, or a verified `cite` / `cite-unit` / `cite-selection --locator '{"verified":true,...}'` routes through the same shared recording function and records an author-attributed entry when the project's work record is enabled. In Agent CLI mode (`--project` / `LIBRARY_PROJECT` with `--agent-name` / `LIBRARY_AGENT_NAME`), library commands (`search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`, `cite-selection`, `create-selection`, `selection`, `annotate`, and `usage record`) automatically log attributed `ai_assistance` entries (and checkpoint `agent_policy_refusal` entries) whenever the project's work record is enabled; policy-checked inspection commands (`status`, `books`, `browse`, `book`, `project show`, `work-record show`, `work-record list-conversations`, `usage list`, and `correction show|preview|set|evidence`) enforce policy and excerpt bounds without appending allowed timeline entries.
 
 ```sh
 library work-record show PROJECT_ID --json
@@ -383,7 +404,7 @@ library work-record export PROJECT_ID --format markdown --json
 library work-record delete PROJECT_ID --confirm-delete PROJECT_ID --acknowledge-retention-risk --json
 ```
 
-`verify` exits non-zero and reports exact issues if any entry was altered, removed, inserted, or reordered, or if a linked archived conversation transcript is missing or hash-mismatched. `import-conversation` archives full Antigravity transcripts (`transcript_full.jsonl`; compact logs carrying `truncated_fields` are rejected) and Codex session logs byte-for-byte under private `.library/work-records/_conversations/` without modifying the source file; one conversation can link to several projects, and `unlink-conversation` appends a chained unlink entry without deleting the archived copy. `redact` appends a hash-chained visible export redaction referencing a validated span (entry `summary` or `details.<key>`, or conversation turn `text`, `thinking`, or `tool_call.<index>.args`) without altering original bytes; `unredact` appends a chained `redaction_removed` entry. `delete` requires explicit confirmation (`--confirm-delete PROJECT_ID`, or interactive typed confirmation on a TTY) and `--acknowledge-retention-risk` for Course projects inside a configured retention window or with no retention date set; it deletes only that project's chain files while keeping the Project and shared archived conversations intact. Author-only work-record mutations (`enable`, `disable`, `default`, `add-manual`, `add-entry`, `mark-read`, `verify-quotation`, `import-conversation`, `link-conversation`, `unlink-conversation`, `redact`, `unredact`, `delete`, and `export`) fail closed with `code: "policy_refused"` when `LIBRARY_AGENT_NAME` is set. Manual AI entries are labelled as attested by the author, not verified by the library. Exports place the process summary of the author's own work before AI assistance, followed by full unexcerpted linked conversations (distinguishing author prompts from assistant responses and harness-injected context) and the complete timeline appendix.
+`verify` exits non-zero and reports exact issues if any entry was altered, removed, inserted, or reordered, or if a linked archived conversation transcript is missing or hash-mismatched. `import-conversation` archives full Antigravity transcripts (`transcript_full.jsonl`; compact logs carrying `truncated_fields` are rejected) and Codex session logs byte-for-byte under private `.library/work-records/_conversations/` without modifying the source file; one conversation can link to several projects, and `unlink-conversation` appends a chained unlink entry without deleting the archived copy. `redact` appends a hash-chained visible export redaction referencing a validated span (entry `summary` or `details.<key>`, or conversation turn `text`, `thinking`, or `tool_call.<index>.args`) without altering original bytes; `unredact` appends a chained `redaction_removed` entry. `delete` requires explicit confirmation (`--confirm-delete PROJECT_ID`, or interactive typed confirmation on a TTY) and `--acknowledge-retention-risk` for Course projects inside a configured retention window or with no retention date set; it deletes only that project's chain files while keeping the Project and shared archived conversations intact. Author-only work-record actions (`enable`, `disable`, `default`, `mark-read`, `verify-quotation`, `add-manual`, `add-entry`, `import-conversation`, `link-conversation`, `unlink-conversation`, `redact`, `unredact`, `delete`, and `export`) fail closed with `code: "policy_refused"` when `LIBRARY_AGENT_NAME` is set. Manual AI entries are labelled as attested by the author, not verified by the library. Exports place the process summary of the author's own work before AI assistance, followed by full unexcerpted linked conversations (distinguishing author prompts from assistant responses and harness-injected context) and the complete timeline appendix.
 
 ## Usage history
 
@@ -403,7 +424,11 @@ ledger, which accounts for reservations, retries, and actual paid usage.
 
 `bookshare-download` owns authorization, format choice, source inspection, and
 meaningful filenames. After verified placement, follow [source-neutral intake](intake.md):
-`library intake --path /absolute/book/folder --context /absolute/context.json --json`.
+prepare the placed book folder and `/absolute/context.json`, then hand off the
+exact `library intake --path /absolute/book/folder --context /absolute/context.json --json`
+command for the author to submit directly without `LIBRARY_AGENT_NAME` (or via
+the Reading Room UI), because `intake` mutations are author-only in agent mode.
+Once submitted, the agent can track progress with `library intake status INTAKE_ID --json`.
 The job snapshots the user's semantic and metadata-review permissions. New
 libraries use local processing unless paid capabilities have been authorized.
 Use `--local-only` when explicitly requested; do not directly annotate generated
