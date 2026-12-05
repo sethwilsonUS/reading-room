@@ -303,15 +303,18 @@ def _run_project(lib, args):
             checkpoint.enforce_project_policy('project show')
             project = lib.project(project_id)
             shared_budget: dict[str, int] = {}
+            shared_blocks: dict[str, int] = {}
             return {
                 **project,
                 'usage_entries': checkpoint.apply_usage_list_bounds(
                     lib.usage(limit=50, project_id=project_id),
                     work_used_chars=shared_budget,
+                    work_used_blocks=shared_blocks,
                 ),
                 'work_record': checkpoint.apply_work_record_bounds(
                     lib.project_work_record(project_id),
                     work_used_chars=shared_budget,
+                    work_used_blocks=shared_blocks,
                 ),
             }
         project = lib.project(project_id)

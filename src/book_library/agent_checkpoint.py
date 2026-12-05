@@ -1056,10 +1056,11 @@ class AgentCheckpoint:
         *,
         max_chars: int | None,
         max_blocks: int | None,
-    ) -> tuple[list[dict[str, Any]], bool]:
+    ) -> tuple[list[dict[str, Any]], bool, int]:
         bounded: list[dict[str, Any]] = []
         remaining = max_chars
         truncated = False
+        consumed_chars = 0
 
         for idx, block in enumerate(blocks):
             if max_blocks is not None and len(bounded) >= max_blocks:
@@ -1084,33 +1085,35 @@ class AgentCheckpoint:
                         min(candidate_end, max_end) if is_strict_int(max_end) else candidate_end
                     )
                 bounded.append(item)
+                consumed_chars += len(clipped)
                 remaining = 0
                 truncated = True
                 break
             if item.get('fragment'):
                 _clear_block_extras(item)
             block_cost = len(text)
-            if 'cells' in item and remaining is not None:
+            if 'cells' in item:
                 serialized_cells = json.dumps(item['cells'], ensure_ascii=False, separators=(',', ':'))
-                if block_cost + len(serialized_cells) > remaining:
+                if remaining is not None and block_cost + len(serialized_cells) > remaining:
                     item.pop('cells', None)
                     item['fragment'] = True
                     _clear_block_extras(item)
                     truncated = True
                 else:
                     block_cost += len(serialized_cells)
-            if not item.get('fragment') and remaining is not None:
+            if not item.get('fragment'):
                 extras_cost = _block_extras_prose_chars(item)
                 if extras_cost > 0:
-                    if block_cost + extras_cost > remaining:
+                    if remaining is not None and block_cost + extras_cost > remaining:
                         _clear_block_extras(item)
                         truncated = True
                     else:
                         block_cost += extras_cost
             bounded.append(item)
+            consumed_chars += block_cost
             if remaining is not None:
                 remaining -= block_cost
-        return bounded, truncated
+        return bounded, truncated, consumed_chars
 
     @staticmethod
     def _scrub_structure_excerpts(value: Any) -> Any:
@@ -1138,10 +1141,17 @@ class AgentCheckpoint:
         return without_frag.split('?', 1)[0]
 
     @staticmethod
-    def _ranges_from_bounded_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Recompute selection-compatible source_ranges from actually returned bounded blocks."""
+    def _ranges_from_bounded_blocks(
+        blocks: list[dict[str, Any]],
+        *,
+        max_len: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Recompute selection-compatible source_ranges intersected with displayed passage_text extent."""
         ranges: list[dict[str, Any]] = []
+        budget = max_len
         for blk in blocks:
+            if budget is not None and budget <= 0:
+                break
             if not isinstance(blk, dict):
                 continue
             blk_id = blk.get('id')
@@ -1151,59 +1161,189 @@ class AgentCheckpoint:
             raw_len = len(text[:-1] if text.endswith('…') else text)
             if raw_len <= 0:
                 continue
+            if ranges and budget is not None:
+                # Account for the '\n\n' join separator between consecutive blocks in passage_text.
+                if budget <= 2:
+                    break
+                budget -= 2
             if is_strict_int(blk.get('source_char_start')) and is_strict_int(blk.get('source_char_end')):
                 start = int(blk['source_char_start'])
                 end = int(blk['source_char_end'])
-                if end > start:
-                    ranges.append({'block_id': blk_id, 'start': start, 'end': end})
+                avail = end - start
+                if avail <= 0:
                     continue
-            ranges.append({'block_id': blk_id, 'start': 0, 'end': raw_len})
+                take = min(avail, budget) if budget is not None else avail
+                if take <= 0:
+                    break
+                ranges.append({'block_id': blk_id, 'start': start, 'end': start + take})
+                if budget is not None:
+                    budget -= take
+                continue
+            take = min(raw_len, budget) if budget is not None else raw_len
+            if take <= 0:
+                break
+            ranges.append({'block_id': blk_id, 'start': 0, 'end': take})
+            if budget is not None:
+                budget -= take
         return ranges
+
+    @staticmethod
+    def _clip_joined_blocks_prefix(
+        text: str,
+        ranges: list[dict[str, Any]],
+        max_blocks: int,
+        *,
+        canonical_full: str | None = None,
+    ) -> tuple[str, list[dict[str, Any]], bool, int]:
+        """Clip a saved `'\\n\\n'`-joined quotation to at most ``max_blocks`` ranges without reading live DB text.
+
+        Verifies range spans against ``canonical_full`` (or ``text``) and never expands a truncated preview.
+        Fails closed (returns ``('', [], True, 0)``) if ranges and saved text cannot be reconciled.
+        """
+        if not isinstance(ranges, list) or not ranges:
+            return ('', [], True, 0) if text else ('', [], False, 0)
+        spans: list[int] = []
+        for rng in ranges:
+            if not isinstance(rng, dict):
+                return '', [], True, 0
+            blk_id = rng.get('block_id')
+            start = rng.get('start')
+            end = rng.get('end')
+            if not isinstance(blk_id, str) or not blk_id or not is_strict_int(start) or not is_strict_int(end):
+                return '', [], True, 0
+            span = abs(end - start)
+            if span <= 0:
+                return '', [], True, 0
+            spans.append(span)
+
+        canonical_source = canonical_full if canonical_full is not None else text
+        expected_total = sum(spans) + 2 * (len(spans) - 1)
+        if len(canonical_source) != expected_total:
+            return '', [], True, 0
+        cursor = 0
+        for idx, span in enumerate(spans):
+            cursor += span
+            if idx < len(spans) - 1:
+                if canonical_source[cursor : cursor + 2] != '\n\n':
+                    return '', [], True, 0
+                cursor += 2
+
+        if text == canonical_source:
+            base = text
+            lead_strip = 0
+        else:
+            base = text[:-1] if text.endswith('…') else text
+            if canonical_source.startswith(base):
+                lead_strip = 0
+            else:
+                lstripped = canonical_source.lstrip()
+                if base and lstripped.startswith(base):
+                    lead_strip = len(canonical_source) - len(lstripped)
+                else:
+                    return '', [], True, 0
+
+        if max_blocks <= 0:
+            return '', [], True, 0
+
+        def _blocks_covered(prefix_len: int, cap_blocks: int) -> int:
+            if prefix_len <= 0:
+                return 0
+            count = 0
+            pos = 0
+            for idx, span in enumerate(spans[:cap_blocks]):
+                if pos >= prefix_len:
+                    break
+                count += 1
+                pos += span + (2 if idx < cap_blocks - 1 else 0)
+            return count
+
+        if len(ranges) <= max_blocks:
+            return text, copy.deepcopy(ranges), False, _blocks_covered(lead_strip + len(base), len(ranges))
+
+        kept = copy.deepcopy(ranges[:max_blocks])
+        prefix_len = sum(spans[:max_blocks]) + 2 * (max_blocks - 1)
+        if lead_strip + len(base) <= prefix_len:
+            # Already within the first max_blocks (e.g. a 500-char work-record preview): never expand.
+            return text, kept, True, _blocks_covered(lead_strip + len(base), max_blocks)
+        clipped_text = canonical_source[lead_strip:prefix_len]
+        return clipped_text, kept, True, _blocks_covered(prefix_len, max_blocks)
 
     def _bound_selection_quotation_by_blocks(
         self,
         *,
         quotation: Any,
-        source_ranges: Any,
-        unit_id: Any,
         selection_id: Any,
+        expected_work_id: str,
         max_blocks: int,
-    ) -> tuple[str | None, list[dict[str, Any]] | None, bool]:
-        """Clip a multi-block saved selection to at most ``max_blocks`` ranges (fail-closed if unresolvable)."""
-        ranges = source_ranges
-        resolved_unit_id = unit_id if isinstance(unit_id, str) and unit_id.strip() else None
-        if not isinstance(ranges, list) and isinstance(selection_id, str) and selection_id.strip():
-            rec = _lookup_selection_record(self.lib, selection_id.strip())
-            if isinstance(rec, dict):
-                ranges = rec.get('source_ranges')
-                if not resolved_unit_id and isinstance(rec.get('unit_id'), str) and rec['unit_id'].strip():
-                    resolved_unit_id = rec['unit_id'].strip()
-        if not isinstance(ranges, list):
+    ) -> tuple[str | None, list[dict[str, Any]] | None, bool, int]:
+        """Clip a saved selection quotation to ``max_blocks`` using only its canonical saved record."""
+        if not isinstance(selection_id, str) or not selection_id.strip():
             if isinstance(quotation, str) and quotation:
-                return '', None, True
-            return None, None, False
-        if len(ranges) <= max_blocks:
-            return None, None, False
-        kept = copy.deepcopy(ranges[:max_blocks])
-        if not resolved_unit_id:
-            return '', kept, True
-        blocks = _unit_selectable_blocks(self.lib, resolved_unit_id)
-        by_id = {str(b['id']): str(b.get('text') or '') for b in blocks if isinstance(b.get('id'), str)}
-        parts: list[str] = []
-        for rng in kept:
-            if not isinstance(rng, dict):
-                return '', kept, True
-            blk_id = rng.get('block_id')
-            start = rng.get('start')
-            end = rng.get('end')
-            if not isinstance(blk_id, str) or blk_id not in by_id or not is_strict_int(start) or not is_strict_int(end):
-                return '', kept, True
-            text = by_id[blk_id]
-            lo, hi = (start, end) if start <= end else (end, start)
-            if not (0 <= lo <= hi <= len(text)):
-                return '', kept, True
-            parts.append(text[lo:hi])
-        return '\n\n'.join(parts), kept, True
+                return '', [], True, 0
+            return None, None, False, 0
+        rec = _lookup_selection_record(self.lib, selection_id.strip())
+        if not isinstance(rec, dict) or rec.get('work_id') != expected_work_id:
+            if isinstance(quotation, str) and quotation:
+                return '', [], True, 0
+            return None, None, False, 0
+        canonical_ranges = rec.get('source_ranges')
+        canonical_quote = rec.get('quotation')
+        if not isinstance(canonical_ranges, list) or not isinstance(canonical_quote, str):
+            if isinstance(quotation, str) and quotation:
+                return '', [], True, 0
+            return None, None, False, 0
+        if not isinstance(quotation, str) or not quotation:
+            if max_blocks <= 0:
+                return '', [], bool(canonical_ranges), 0
+            if len(canonical_ranges) > max_blocks:
+                return '', copy.deepcopy(canonical_ranges[:max_blocks]), True, 0
+            return None, None, False, 0
+        return self._clip_joined_blocks_prefix(
+            quotation,
+            canonical_ranges,
+            max_blocks,
+            canonical_full=canonical_quote,
+        )
+
+    @staticmethod
+    def _bound_notes_and_segments(container: dict[str, Any], remaining: int | None) -> int:
+        """Bound ``notes`` and ``segments[*].notes`` inside a passage/hit payload within ``remaining`` chars."""
+        if remaining is None or not isinstance(container, dict):
+            return 0
+        used_total = 0
+        rem = max(0, remaining)
+        if isinstance(container.get('notes'), str):
+            _, used = _clip_text_fields_in_budget(container, ('notes',), rem)
+            used_total += used
+            rem = max(0, rem - used)
+        segments = container.get('segments')
+        if isinstance(segments, list):
+            for seg in segments:
+                if isinstance(seg, dict) and isinstance(seg.get('notes'), str):
+                    _, used = _clip_text_fields_in_budget(seg, ('notes',), rem)
+                    used_total += used
+                    rem = max(0, rem - used)
+        return used_total
+
+    @staticmethod
+    def _bound_section_metadata(section: dict[str, Any], remaining: int | None) -> int:
+        """Bound prose evidence fields inside a section metadata dict within ``remaining`` chars."""
+        if remaining is None or not isinstance(section, dict):
+            return 0
+        used_total = 0
+        rem = max(0, remaining)
+        for field in ('attribution_evidence', 'bibliography_authors_evidence'):
+            if isinstance(section.get(field), str):
+                _, used = _clip_text_fields_in_budget(section, (field,), rem)
+                used_total += used
+                rem = max(0, rem - used)
+        bib = section.get('bibliography')
+        if isinstance(bib, dict) and isinstance(bib.get('locator'), dict):
+            bib['locator'] = dict(bib['locator'])
+            _, used = _clip_text_fields_in_budget(bib['locator'], ('evidence',), rem)
+            used_total += used
+            rem = max(0, rem - used)
+        return used_total
 
     def apply_read_bounds(
         self,
@@ -1242,7 +1382,7 @@ class AgentCheckpoint:
             blocks = [b for b in raw_blocks if isinstance(b, dict) and b.get('selected') is True]
         else:
             blocks = raw_blocks
-        bounded_blocks, blocks_truncated = self._bound_blocks(
+        bounded_blocks, blocks_truncated, blocks_used_chars = self._bound_blocks(
             blocks,
             max_chars=eff_max_chars,
             max_blocks=eff_max_blocks,
@@ -1259,16 +1399,26 @@ class AgentCheckpoint:
             text_clipped = False
         passage['text'] = bounded_text
 
+        rem_after_body = (
+            max(0, eff_max_chars - max(len(bounded_text), blocks_used_chars))
+            if eff_max_chars is not None
+            else None
+        )
+        if rem_after_body is not None:
+            used_p_notes = self._bound_notes_and_segments(passage, rem_after_body)
+            rem_after_body = max(0, rem_after_body - used_p_notes)
+            if isinstance(result.get('segments'), list):
+                used_top_segs = self._bound_notes_and_segments({'segments': result['segments']}, rem_after_body)
+                rem_after_body = max(0, rem_after_body - used_top_segs)
+            if isinstance(result.get('section'), dict):
+                used_sec = self._bound_section_metadata(result['section'], rem_after_body)
+                rem_after_body = max(0, rem_after_body - used_sec)
+
         if isinstance(result.get('work'), dict):
-            rem_for_work = (
-                max(0, eff_max_chars - len(bounded_text))
-                if eff_max_chars is not None
-                else None
-            )
             result['work'] = self.apply_book_structure_bounds(
                 result['work'],
                 source_policy=source_policy,
-                remaining_chars=rem_for_work,
+                remaining_chars=rem_after_body,
             )
 
         passage_chars = int(result.get('passage_chars') or len(raw_passage_text))
@@ -1360,13 +1510,12 @@ class AgentCheckpoint:
 
         blocks = list(result.get('blocks') or [])
         had_continuation = result.get('next_cursor') is not None
-        bounded_blocks, blocks_truncated = self._bound_blocks(
+        bounded_blocks, blocks_truncated, blocks_used_chars = self._bound_blocks(
             blocks,
             max_chars=eff_max_chars,
             max_blocks=source_policy.max_excerpt_blocks,
         )
         if isinstance(result.get('work'), dict):
-            blocks_used_chars = sum(len(str(b.get('text') or '')) for b in bounded_blocks)
             rem_for_work = (
                 max(0, eff_max_chars - blocks_used_chars)
                 if eff_max_chars is not None
@@ -1467,11 +1616,10 @@ class AgentCheckpoint:
             and result.get('target_scope') == 'selection'
         ):
             sel_id = result.get('target_id') or result.get('selection_id')
-            block_q, kept_ranges, block_clipped = self._bound_selection_quotation_by_blocks(
+            block_q, kept_ranges, block_clipped, _ = self._bound_selection_quotation_by_blocks(
                 quotation=result.get('quotation') or result.get('excerpt'),
-                source_ranges=result.get('source_ranges'),
-                unit_id=result.get('unit_id'),
                 selection_id=sel_id,
+                expected_work_id=source_policy.work_id,
                 max_blocks=source_policy.max_excerpt_blocks,
             )
             if block_clipped:
@@ -1487,56 +1635,45 @@ class AgentCheckpoint:
                         result['excerpt'] = block_q
                 components = result.get('component_citations')
                 if isinstance(components, list):
-                    kept_by_block = {
-                        str(r['block_id']): r
+                    kept_block_ids = {
+                        str(r['block_id'])
                         for r in (kept_ranges or [])
                         if isinstance(r, dict) and isinstance(r.get('block_id'), str)
                     }
-                    unit_blocks = (
-                        {
-                            str(b['id']): str(b.get('text') or '')
-                            for b in _unit_selectable_blocks(self.lib, str(result['unit_id']))
-                            if isinstance(b.get('id'), str)
-                        }
-                        if isinstance(result.get('unit_id'), str) and result['unit_id'].strip()
-                        else {}
-                    )
                     for comp in components:
                         if not isinstance(comp, dict):
                             continue
                         comp_ranges = comp.get('source_ranges')
-                        if isinstance(comp_ranges, list):
-                            comp_kept = [
-                                copy.deepcopy(kept_by_block[str(r['block_id'])])
-                                for r in comp_ranges
-                                if isinstance(r, dict) and str(r.get('block_id') or '') in kept_by_block
-                            ]
+                        prefix_count = 0
+                        prefix_clean = isinstance(comp_ranges, list)
+                        if prefix_clean:
+                            seen_dropped = False
+                            for rng in comp_ranges:
+                                blk_id = rng.get('block_id') if isinstance(rng, dict) else None
+                                if isinstance(blk_id, str) and blk_id in kept_block_ids:
+                                    if seen_dropped:
+                                        prefix_clean = False
+                                        break
+                                    prefix_count += 1
+                                else:
+                                    seen_dropped = True
+                        comp_raw_text = (
+                            comp.get('quotation')
+                            if isinstance(comp.get('quotation'), str)
+                            else (comp.get('excerpt') if isinstance(comp.get('excerpt'), str) else '')
+                        )
+                        if prefix_clean and isinstance(comp_ranges, list) and prefix_count > 0:
+                            comp_text, comp_kept, _, _ = self._clip_joined_blocks_prefix(
+                                comp_raw_text,
+                                comp_ranges,
+                                prefix_count,
+                            )
                         else:
-                            comp_kept = []
+                            comp_text, comp_kept = '', []
                         if 'source_ranges' in comp:
                             comp['source_ranges'] = copy.deepcopy(comp_kept)
                         if isinstance(comp.get('source_identity'), dict) and 'source_ranges' in comp['source_identity']:
                             comp['source_identity']['source_ranges'] = copy.deepcopy(comp_kept)
-                        parts: list[str] = []
-                        reconstruct_ok = True
-                        for rng in comp_kept:
-                            blk_id = rng.get('block_id')
-                            start, end = rng.get('start'), rng.get('end')
-                            if (
-                                not isinstance(blk_id, str)
-                                or blk_id not in unit_blocks
-                                or not is_strict_int(start)
-                                or not is_strict_int(end)
-                            ):
-                                reconstruct_ok = False
-                                break
-                            text = unit_blocks[blk_id]
-                            lo, hi = (start, end) if start <= end else (end, start)
-                            if not (0 <= lo <= hi <= len(text)):
-                                reconstruct_ok = False
-                                break
-                            parts.append(text[lo:hi])
-                        comp_text = '\n\n'.join(parts) if (reconstruct_ok and comp_kept) else ''
                         if isinstance(comp.get('quotation'), str):
                             comp['quotation'] = comp_text
                         if isinstance(comp.get('excerpt'), str):
@@ -1680,6 +1817,7 @@ class AgentCheckpoint:
             )
             if (remaining is not None and remaining <= 0) or (blocks_remaining is not None and blocks_remaining <= 0):
                 item['text'] = ''
+                self._bound_notes_and_segments(item, 0)
                 if 'excerpt_start' in item:
                     item['excerpt_start'] = None
                 if 'excerpt_end' in item:
@@ -1694,15 +1832,92 @@ class AgentCheckpoint:
                         'locator and heading metadata are retained without additional body text.'
                     )
             else:
+                raw_ranges = item.get('source_ranges')
+                valid_ranges = [
+                    r
+                    for r in (raw_ranges if isinstance(raw_ranges, list) else [])
+                    if isinstance(r, dict)
+                    and isinstance(r.get('block_id'), str)
+                    and r['block_id']
+                    and is_strict_int(r.get('start'))
+                    and is_strict_int(r.get('end'))
+                    and abs(r['end'] - r['start']) > 0
+                ]
+                distinct_block_ids = list(dict.fromkeys(r['block_id'] for r in valid_ranges))
+                snippet_block_count = len(distinct_block_ids) if distinct_block_ids else (1 if raw_text else 0)
+
+                working_text = raw_text
+                active_ranges = valid_ranges
+                block_was_clipped = False
+                if blocks_remaining is not None and snippet_block_count > blocks_remaining:
+                    block_was_clipped = True
+                    allowed_ids = set(distinct_block_ids[:blocks_remaining])
+                    kept_ranges = [r for r in valid_ranges if r['block_id'] in allowed_ids]
+                    lead = '…' if raw_text.startswith('…') else ''
+                    body = raw_text[1:] if lead else raw_text
+                    if body.endswith('…'):
+                        body = body[:-1]
+                    lead_nl = len(body) - len(body.lstrip('\n'))
+                    trimmed_body = body[lead_nl:]
+                    kept_len = sum(abs(r['end'] - r['start']) for r in kept_ranges) + 2 * max(0, len(kept_ranges) - 1)
+                    reconcilable = (
+                        bool(kept_ranges)
+                        and kept_len <= len(trimmed_body)
+                        and (kept_len == len(trimmed_body) or trimmed_body[kept_len : kept_len + 2] == '\n\n')
+                    )
+                    if reconcilable:
+                        working_text = lead + body[: lead_nl + kept_len]
+                        active_ranges = kept_ranges
+                        item['source_ranges'] = copy.deepcopy(kept_ranges)
+                        excerpt_start = item.get('excerpt_start')
+                        excerpt_end = item.get('excerpt_end')
+                        if is_strict_int(excerpt_start) and is_strict_int(excerpt_end):
+                            item['excerpt_end'] = min(excerpt_end, excerpt_start + lead_nl + kept_len)
+                        if 'read_url' in item:
+                            item['read_url'] = self._strip_read_url_match_params(item['read_url'])
+                    else:
+                        working_text = ''
+                        active_ranges = []
+                        if 'excerpt_start' in item:
+                            item['excerpt_start'] = None
+                        if 'excerpt_end' in item:
+                            item['excerpt_end'] = None
+                        if 'source_ranges' in item:
+                            item['source_ranges'] = []
+                        if 'read_url' in item:
+                            item['read_url'] = self._strip_read_url_match_params(item['read_url'])
+
                 if remaining is not None:
-                    clipped, was_clipped = truncate_excerpt(raw_text, remaining)
+                    clipped, char_was_clipped = truncate_excerpt(working_text, remaining)
                 else:
-                    clipped, was_clipped = raw_text, False
+                    clipped, char_was_clipped = working_text, False
                 item['text'] = clipped
-                work_used_chars[work_id] = used + len(clipped)
+                used_text_chars = len(clipped)
+                used_notes_chars = 0
+                if remaining is not None:
+                    used_notes_chars = self._bound_notes_and_segments(item, max(0, remaining - used_text_chars))
+                work_used_chars[work_id] = used + used_text_chars + used_notes_chars
+
                 if work_used_blocks is not None and clipped:
-                    work_used_blocks[work_id] = work_used_blocks.get(work_id, 0) + 1
-                if was_clipped:
+                    if active_ranges:
+                        surv_body = clipped[1:] if clipped.startswith('…') else clipped
+                        if surv_body.endswith('…'):
+                            surv_body = surv_body[:-1]
+                        surv_body = surv_body.lstrip('\n')
+                        covered_ids: list[str] = []
+                        pos = 0
+                        for idx, rng in enumerate(active_ranges):
+                            if pos >= len(surv_body):
+                                break
+                            if rng['block_id'] not in covered_ids:
+                                covered_ids.append(rng['block_id'])
+                            pos += abs(rng['end'] - rng['start']) + (2 if idx < len(active_ranges) - 1 else 0)
+                        returned_blocks = len(covered_ids) if covered_ids else 1
+                    else:
+                        returned_blocks = 1
+                    work_used_blocks[work_id] = work_used_blocks.get(work_id, 0) + returned_blocks
+
+                if char_was_clipped:
                     excerpt_start = item.get('excerpt_start')
                     excerpt_end = item.get('excerpt_end')
                     if is_strict_int(excerpt_start) and is_strict_int(excerpt_end):
@@ -1712,6 +1927,8 @@ class AgentCheckpoint:
                         item['source_ranges'] = []
                     if 'read_url' in item:
                         item['read_url'] = self._strip_read_url_match_params(item['read_url'])
+                elif block_was_clipped and 'read_url' in item:
+                    item['read_url'] = self._strip_read_url_match_params(item['read_url'])
         return item, snippet_bounded
 
     def apply_search_bounds(
@@ -1794,6 +2011,7 @@ class AgentCheckpoint:
                         ):
                             blocks_exhausted_for_cite = True
                             hit['text'] = ''
+                            self._bound_notes_and_segments(hit, 0)
                             if 'excerpt_start' in hit:
                                 hit['excerpt_start'] = None
                             if 'excerpt_end' in hit:
@@ -1884,7 +2102,8 @@ class AgentCheckpoint:
                                         hit['excerpt_end'] = pre_ellipsis_len if pre_ellipsis_len > 0 else None
                                     if 'source_ranges' in hit:
                                         hit['source_ranges'] = self._ranges_from_bounded_blocks(
-                                            bounded_reading.get('blocks') or []
+                                            bounded_reading.get('blocks') or [],
+                                            max_len=pre_ellipsis_len,
                                         )
                                     if 'read_url' in hit:
                                         hit['read_url'] = self._strip_read_url_match_params(hit['read_url'])
@@ -1913,6 +2132,18 @@ class AgentCheckpoint:
                                 }
                                 remaining_total = max(0, remaining_total - len(passage_text))
                                 work_used_chars[work_id] = used_before + len(passage_text)
+                                notes_cap = (
+                                    min(
+                                        max(0, decision.max_excerpt_chars - work_used_chars[work_id]),
+                                        remaining_total,
+                                    )
+                                    if decision.max_excerpt_chars is not None
+                                    else remaining_total
+                                )
+                                used_hit_notes = self._bound_notes_and_segments(hit, notes_cap)
+                                if used_hit_notes > 0:
+                                    work_used_chars[work_id] = work_used_chars.get(work_id, 0) + used_hit_notes
+                                    remaining_total = max(0, remaining_total - used_hit_notes)
                                 returned_blocks = len(bounded_reading.get('blocks') or [])
                                 used_block_delta = returned_blocks if returned_blocks > 0 else (1 if passage_text else 0)
                                 work_used_blocks[work_id] = used_blocks_before + used_block_delta
@@ -1974,7 +2205,11 @@ class AgentCheckpoint:
 
                     cite_budget: int | None = None
                     if decision.excerpt_bounded:
-                        if blocks_exhausted_for_cite:
+                        post_blocks_exhausted = (
+                            decision.max_excerpt_blocks is not None
+                            and work_used_blocks.get(work_id, 0) >= decision.max_excerpt_blocks
+                        )
+                        if blocks_exhausted_for_cite or post_blocks_exhausted:
                             cite_budget = 0
                         elif decision.max_excerpt_chars is not None:
                             work_left = max(0, decision.max_excerpt_chars - work_used_chars.get(work_id, 0))
@@ -2076,13 +2311,14 @@ class AgentCheckpoint:
         *,
         work_id: str | None = None,
         work_used_chars: dict[str, int] | None = None,
+        work_used_blocks: dict[str, int] | None = None,
         strict_missing_work: bool = True,
     ) -> dict[str, Any]:
         """Return a safe agent CLI response copy of a usage event without leaking unbounded prose.
 
         Shares one single character budget across ``quotation``, ``evidence``, and ``notes``
         AND any attached ``work_record_entry`` echo, plus enforces cumulative per-work
-        budgets when ``work_used_chars`` is supplied and clips multi-block selection quotes.
+        character and block budgets when ``work_used_chars`` / ``work_used_blocks`` are supplied.
         """
         event_copy = copy.deepcopy(saved_event)
         resolved_work_id = work_id if (isinstance(work_id, str) and work_id.strip()) else resolve_usage_work_id(self.lib, event_copy)
@@ -2137,21 +2373,42 @@ class AgentCheckpoint:
         sel_id = event_copy.get('selection_id') or (
             event_copy.get('target_id') if event_copy.get('target_scope') == 'selection' else None
         )
-        if source_policy.max_excerpt_blocks is not None and isinstance(sel_id, str) and sel_id.strip():
-            block_q, _, block_clipped = self._bound_selection_quotation_by_blocks(
-                quotation=event_copy.get('quotation'),
-                source_ranges=event_copy.get('source_ranges'),
-                unit_id=event_copy.get('unit_id'),
-                selection_id=sel_id,
-                max_blocks=source_policy.max_excerpt_blocks,
+        if source_policy.max_excerpt_blocks is not None:
+            blocks_remaining = (
+                max(0, source_policy.max_excerpt_blocks - work_used_blocks.get(resolved_work_id, 0))
+                if work_used_blocks is not None
+                else source_policy.max_excerpt_blocks
             )
-            if block_clipped and block_q is not None:
-                if isinstance(event_copy.get('quotation'), str):
-                    event_copy['quotation'] = block_q
-                wr_entry = event_copy.get('work_record_entry')
-                if isinstance(wr_entry, dict) and isinstance(wr_entry.get('details'), dict):
-                    if isinstance(wr_entry['details'].get('quotation'), str):
-                        wr_entry['details']['quotation'] = block_q
+            if isinstance(sel_id, str) and sel_id.strip():
+                block_q, kept_ranges, block_clipped, returned_blocks = self._bound_selection_quotation_by_blocks(
+                    quotation=event_copy.get('quotation'),
+                    selection_id=sel_id,
+                    expected_work_id=resolved_work_id,
+                    max_blocks=blocks_remaining,
+                )
+                if block_clipped:
+                    if kept_ranges is not None and 'source_ranges' in event_copy:
+                        event_copy['source_ranges'] = kept_ranges
+                    if block_q is not None:
+                        if isinstance(event_copy.get('quotation'), str):
+                            event_copy['quotation'] = block_q
+                        wr_entry = event_copy.get('work_record_entry')
+                        if isinstance(wr_entry, dict) and isinstance(wr_entry.get('details'), dict):
+                            if isinstance(wr_entry['details'].get('quotation'), str):
+                                wr_entry['details']['quotation'] = block_q
+                if work_used_blocks is not None and returned_blocks > 0:
+                    work_used_blocks[resolved_work_id] = work_used_blocks.get(resolved_work_id, 0) + returned_blocks
+            else:
+                has_quote = isinstance(event_copy.get('quotation'), str) and bool(event_copy.get('quotation'))
+                if has_quote:
+                    if blocks_remaining <= 0:
+                        event_copy['quotation'] = ''
+                        wr_entry = event_copy.get('work_record_entry')
+                        if isinstance(wr_entry, dict) and isinstance(wr_entry.get('details'), dict):
+                            if isinstance(wr_entry['details'].get('quotation'), str):
+                                wr_entry['details']['quotation'] = ''
+                    elif work_used_blocks is not None:
+                        work_used_blocks[resolved_work_id] = work_used_blocks.get(resolved_work_id, 0) + 1
         if source_policy.max_excerpt_chars is not None:
             remaining = (
                 max(0, source_policy.max_excerpt_chars - work_used_chars.get(resolved_work_id, 0))
@@ -2172,14 +2429,17 @@ class AgentCheckpoint:
         items: list[dict[str, Any]],
         *,
         work_used_chars: dict[str, int] | None = None,
+        work_used_blocks: dict[str, int] | None = None,
     ) -> list[dict[str, Any]]:
-        """Bound a list of usage events sharing a cumulative per-work excerpt budget."""
+        """Bound a list of usage events sharing cumulative per-work char and block budgets."""
         budget = work_used_chars if work_used_chars is not None else {}
+        block_budget = work_used_blocks if work_used_blocks is not None else {}
         return [
             self.apply_usage_record_bounds(
                 item,
                 work_id=resolve_usage_work_id(self.lib, item),
                 work_used_chars=budget,
+                work_used_blocks=block_budget,
                 strict_missing_work=False,
             )
             for item in items
@@ -2190,13 +2450,15 @@ class AgentCheckpoint:
         record: dict[str, Any],
         *,
         work_used_chars: dict[str, int] | None = None,
+        work_used_blocks: dict[str, int] | None = None,
     ) -> dict[str, Any]:
-        """Bound every entry in a Project work-record snapshot under per-work excerpt ceilings."""
+        """Bound every entry in a Project work-record snapshot under per-work char and block ceilings."""
         result = copy.deepcopy(record)
         entries = result.get('entries')
         if not isinstance(entries, list):
             return result
         budget = work_used_chars if work_used_chars is not None else {}
+        block_budget = work_used_blocks if work_used_blocks is not None else {}
         proj_cap = self._project_excerpt_cap()
         any_bounded = False
         bound_reasons: list[str] = []
@@ -2219,19 +2481,33 @@ class AgentCheckpoint:
                         if details.get('target_scope') == 'selection' or details.get('scope') == 'selection'
                         else None
                     )
-                    if source_policy.max_excerpt_blocks is not None and isinstance(sel_id, str) and sel_id.strip():
-                        block_q, _, block_clipped = self._bound_selection_quotation_by_blocks(
-                            quotation=details.get('quotation'),
-                            source_ranges=None,
-                            unit_id=details.get('unit_id'),
-                            selection_id=sel_id,
-                            max_blocks=source_policy.max_excerpt_blocks,
-                        )
-                        if block_clipped and block_q is not None and isinstance(details.get('quotation'), str):
-                            details['quotation'] = block_q
-                            any_bounded = True
-                            if source_policy.bound_reason and source_policy.bound_reason not in bound_reasons:
-                                bound_reasons.append(source_policy.bound_reason)
+                    if source_policy.max_excerpt_blocks is not None:
+                        blocks_remaining = max(0, source_policy.max_excerpt_blocks - block_budget.get(resolved_wid, 0))
+                        if isinstance(sel_id, str) and sel_id.strip():
+                            block_q, _, block_clipped, returned_blocks = self._bound_selection_quotation_by_blocks(
+                                quotation=details.get('quotation'),
+                                selection_id=sel_id,
+                                expected_work_id=resolved_wid,
+                                max_blocks=blocks_remaining,
+                            )
+                            if block_clipped and block_q is not None and isinstance(details.get('quotation'), str):
+                                details['quotation'] = block_q
+                                any_bounded = True
+                                if source_policy.bound_reason and source_policy.bound_reason not in bound_reasons:
+                                    bound_reasons.append(source_policy.bound_reason)
+                            if returned_blocks > 0:
+                                block_budget[resolved_wid] = block_budget.get(resolved_wid, 0) + returned_blocks
+                                any_bounded = True
+                                if source_policy.bound_reason and source_policy.bound_reason not in bound_reasons:
+                                    bound_reasons.append(source_policy.bound_reason)
+                        elif isinstance(details.get('quotation'), str) and details['quotation']:
+                            if blocks_remaining <= 0:
+                                details['quotation'] = ''
+                                any_bounded = True
+                                if source_policy.bound_reason and source_policy.bound_reason not in bound_reasons:
+                                    bound_reasons.append(source_policy.bound_reason)
+                            else:
+                                block_budget[resolved_wid] = block_budget.get(resolved_wid, 0) + 1
                     if source_policy.max_excerpt_chars is not None:
                         any_bounded = True
                         if source_policy.bound_reason and source_policy.bound_reason not in bound_reasons:
@@ -2358,11 +2634,10 @@ class AgentCheckpoint:
             result['source_permission'] = source_policy.source_permission
             return result
         if source_policy.max_excerpt_blocks is not None:
-            block_q, kept_ranges, block_clipped = self._bound_selection_quotation_by_blocks(
+            block_q, kept_ranges, block_clipped, _ = self._bound_selection_quotation_by_blocks(
                 quotation=result.get('quotation'),
-                source_ranges=result.get('source_ranges'),
-                unit_id=result.get('unit_id'),
                 selection_id=result.get('id'),
+                expected_work_id=source_policy.work_id,
                 max_blocks=source_policy.max_excerpt_blocks,
             )
             if block_clipped:
@@ -2530,6 +2805,11 @@ class AgentCheckpoint:
             if isinstance(item.get('notes'), str):
                 _, used_notes = _clip_text_fields_in_budget(item, ('notes',), remaining)
                 remaining = max(0, remaining - used_notes)
+            bib = item.get('bibliography')
+            if isinstance(bib, dict) and isinstance(bib.get('locator'), dict):
+                bib['locator'] = dict(bib['locator'])
+                _, used_bib_loc = _clip_text_fields_in_budget(bib['locator'], ('evidence',), remaining)
+                remaining = max(0, remaining - used_bib_loc)
             classifications = item.get('classifications')
             if isinstance(classifications, list):
                 for cls_event in classifications:
@@ -2537,9 +2817,28 @@ class AgentCheckpoint:
                         continue
                     _, used_ev = _clip_text_fields_in_budget(cls_event, ('evidence',), remaining)
                     remaining = max(0, remaining - used_ev)
-                    if cls_event.get('field') == 'notes' and isinstance(cls_event.get('value'), str):
+                    val = cls_event.get('value')
+                    if cls_event.get('field') == 'notes' and isinstance(val, str):
                         _, used_val = _clip_text_fields_in_budget(cls_event, ('value',), remaining)
                         remaining = max(0, remaining - used_val)
+                    elif isinstance(val, dict):
+                        if cls_event.get('profile_field') == 'locator' and isinstance(val.get('evidence'), str):
+                            cls_event['value'] = dict(val)
+                            _, used_loc_val = _clip_text_fields_in_budget(cls_event['value'], ('evidence',), remaining)
+                            remaining = max(0, remaining - used_loc_val)
+                        elif isinstance(val.get('locator'), dict) and isinstance(val['locator'].get('evidence'), str):
+                            cls_event['value'] = dict(val)
+                            cls_event['value']['locator'] = dict(val['locator'])
+                            _, used_loc_val = _clip_text_fields_in_budget(
+                                cls_event['value']['locator'], ('evidence',), remaining
+                            )
+                            remaining = max(0, remaining - used_loc_val)
+            sections = item.get('sections')
+            if isinstance(sections, list):
+                for sec in sections:
+                    if isinstance(sec, dict):
+                        used_sec = self._bound_section_metadata(sec, remaining)
+                        remaining = max(0, remaining - used_sec)
         return item
 
     def apply_status_bounds(self, raw: dict[str, Any]) -> dict[str, Any]:

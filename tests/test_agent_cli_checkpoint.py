@@ -2767,11 +2767,14 @@ def test_agent_curation_evidence_bounded_across_book_contents_read_unit_and_cite
     long_ev = ('Curated work evidence excerpt about brass harbor lenses. ' * 16) + 'CURATED_EV_TAIL_CANARY'
     long_notes = ('Curated work note quoting archival harbor notebooks. ' * 16) + 'CURATED_NOTES_TAIL_CANARY'
     long_bib_ev = ('Bibliography provenance quotation from title verso. ' * 16) + 'BIB_PROV_TAIL_CANARY'
+    long_bib_loc_ev = ('Bibliography locator quotation from colophon plate. ' * 16) + 'BIB_LOC_TAIL_CANARY'
     long_loc_ev = ('Verified page locator quotation from footer marker. ' * 16) + 'LOC_EV_TAIL_CANARY'
+    long_passage_notes = ('Curated passage note quoting harbor watch manuscript. ' * 16) + 'PASSAGE_NOTES_TAIL_CANARY'
     assert len(long_ev) > 700
     assert len(long_notes) > 700
 
-    # Human records long curation evidence on the local_only work and passage.
+    # Human records long curation evidence on the local_only work and passage, then syncs so indexed
+    # book/contents/read/read-unit/search payloads genuinely contain the curated prose.
     lib.annotate(
         local_wid,
         {
@@ -2802,22 +2805,65 @@ def test_agent_curation_evidence_bounded_across_book_contents_read_unit_and_cite
                 'authors': [{'family': 'Vance', 'given': 'Clara'}],
                 'publisher': 'Coastal Press',
                 'year': '2024',
+                'locator': {
+                    'type': 'page',
+                    'value': '12',
+                    'verified': True,
+                    'evidence': long_bib_loc_ev,
+                },
             },
             'evidence': long_bib_ev,
             'origin': 'user',
             'status': 'confirmed',
         },
     )
+    lib.annotate(
+        local_pid,
+        {
+            'field': 'notes',
+            'value': long_passage_notes,
+            'evidence': 'Editorial note on harbor watch passage.',
+            'origin': 'user',
+            'status': 'confirmed',
+        },
+    )
+    lib.sync(semantic=False)
+
+    # First prove the test is non-vacuous: unbounded human CLI payloads DO carry all curation canaries.
+    human_book = _run_json(monkeypatch, capsys, root, ['book', local_wid])
+    human_contents = _run_json(monkeypatch, capsys, root, ['contents', local_wid])
+    human_read = _run_json(monkeypatch, capsys, root, ['read', local_pid])
+    human_read_unit = _run_json(monkeypatch, capsys, root, ['read-unit', local_uid])
+    human_search = _run_json(monkeypatch, capsys, root, ['search', 'lantern', '--filter', f'book={local_wid}'])
+    for label, payload in (
+        ('human book', human_book),
+        ('human contents', human_contents),
+        ('human read-unit', human_read_unit),
+    ):
+        dumped_human = json.dumps(payload)
+        assert 'CURATED_EV_TAIL_CANARY' in dumped_human, f'Expected curation evidence canary in {label}'
+        assert 'CURATED_NOTES_TAIL_CANARY' in dumped_human, f'Expected curation notes canary in {label}'
+        assert 'BIB_LOC_TAIL_CANARY' in dumped_human, f'Expected bibliography locator.evidence canary in {label}'
+    assert 'PASSAGE_NOTES_TAIL_CANARY' in json.dumps(human_read)
+    assert 'PASSAGE_NOTES_TAIL_CANARY' in json.dumps(human_search)
 
     agent_env = {'LIBRARY_AGENT_NAME': 'Codex'}
 
-    # 1. book, books, browse, contents, read, and read-unit all bound work notes & classification evidence.
+    # 1. book, books, browse, contents, read, read-unit, and search all bound work/passage curation prose.
     book_out = _run_json(monkeypatch, capsys, root, ['book', local_wid], env=agent_env)
     books_out = _run_json(monkeypatch, capsys, root, ['books'], env=agent_env)
     browse_out = _run_json(monkeypatch, capsys, root, ['browse'], env=agent_env)
     contents_out = _run_json(monkeypatch, capsys, root, ['contents', local_wid], env=agent_env)
     read_out = _run_json(monkeypatch, capsys, root, ['read', local_pid], env=agent_env)
     read_unit_out = _run_json(monkeypatch, capsys, root, ['read-unit', local_uid], env=agent_env)
+    search_out = _run_json(monkeypatch, capsys, root, ['search', 'lantern', '--filter', f'book={local_wid}'], env=agent_env)
+    search_ctx_out = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['search', 'lantern', '--with-context', '--filter', f'book={local_wid}'],
+        env=agent_env,
+    )
 
     for label, payload in (
         ('book', book_out),
@@ -2826,21 +2872,36 @@ def test_agent_curation_evidence_bounded_across_book_contents_read_unit_and_cite
         ('contents', contents_out),
         ('read', read_out),
         ('read-unit', read_unit_out),
+        ('search', search_out),
+        ('search --with-context', search_ctx_out),
     ):
         dumped = json.dumps(payload)
         assert 'CURATED_EV_TAIL_CANARY' not in dumped, f'Leaked curation evidence in {label}'
         assert 'CURATED_NOTES_TAIL_CANARY' not in dumped, f'Leaked curation notes in {label}'
         assert 'BIB_PROV_TAIL_CANARY' not in dumped, f'Leaked bibliography evidence in {label}'
+        assert 'BIB_LOC_TAIL_CANARY' not in dumped, f'Leaked bibliography locator.evidence in {label}'
+        assert 'PASSAGE_NOTES_TAIL_CANARY' not in dumped, f'Leaked passage notes in {label}'
+
+    # read shares ONE 180-char ceiling across passage text, passage notes, and work metadata prose.
+    read_body_len = len(str(read_out['passage'].get('text') or ''))
+    read_p_notes_len = len(str(read_out['passage'].get('notes') or ''))
+    assert read_body_len + read_p_notes_len <= 180
 
     # read-unit shares ONE 180-char ceiling across returned blocks AND embedded work metadata prose.
     unit_block_chars = sum(len(str(b.get('text') or '')) for b in read_unit_out['blocks'])
     unit_work = read_unit_out.get('work') or {}
     unit_meta_chars = len(str(unit_work.get('notes') or ''))
+    unit_bib_loc = (unit_work.get('bibliography') or {}).get('locator')
+    if isinstance(unit_bib_loc, dict) and isinstance(unit_bib_loc.get('evidence'), str):
+        unit_meta_chars += len(unit_bib_loc['evidence'])
     for cls_ev in unit_work.get('classifications') or []:
         if isinstance(cls_ev, dict):
             unit_meta_chars += len(str(cls_ev.get('evidence') or ''))
-            if cls_ev.get('field') == 'notes' and isinstance(cls_ev.get('value'), str):
-                unit_meta_chars += len(cls_ev['value'])
+            val = cls_ev.get('value')
+            if cls_ev.get('field') == 'notes' and isinstance(val, str):
+                unit_meta_chars += len(val)
+            elif isinstance(val, dict) and cls_ev.get('profile_field') == 'locator' and isinstance(val.get('evidence'), str):
+                unit_meta_chars += len(val['evidence'])
     assert unit_block_chars + unit_meta_chars <= 180
 
     # 2. cite and cite-unit bound provenance[*].evidence AND locator.evidence (including metadata/source_identity copies)
@@ -3258,3 +3319,336 @@ def test_history_passage_lookup_schema_v1_validation_reserved_activity_and_real_
         assert code == 1, f'Expected clean exit code 1 for real deep JSON on {argv}'
         parsed_err = json.loads(err_text)
         assert parsed_err.get('error')
+
+
+def test_selection_block_clipping_never_substitutes_live_text_or_expands_preview(
+    synth_library, monkeypatch, capsys
+):
+    from book_library import exact_index
+    from book_library.agent_checkpoint import AgentCheckpoint
+    from book_library.storage import open_sqlite
+    from book_library.work_record.models import Actor
+
+    root = synth_library['root']
+    lib = synth_library['lib']
+    local_wid = synth_library['local_work_id']
+    ext_wid = synth_library['ext_work_id']
+    ext_uid = synth_library['ext_unit_id']
+
+    course = lib.create_course(
+        term='Spring 2027',
+        title='Canonical Selection Seminar',
+        ai_policy_restrictions={'max_excerpt_blocks': 1},
+    )
+    proj = lib.create_project(title='Canonical Selection Essay', course_id=course['id'], work_record_enabled=True)
+    pid = proj['id']
+
+    ext_blocks = [
+        b
+        for b in lib.read_unit(ext_uid)['blocks']
+        if not b.get('is_boilerplate') and b.get('kind') != 'pagebreak' and str(b.get('text') or '').strip()
+    ]
+    # Pick two long body paragraphs (skip heading) so block 0 is > 300 chars and total > 600 chars.
+    long_blocks = [b for b in ext_blocks if len(b['text']) >= 300]
+    assert len(long_blocks) >= 2
+    b0, b1 = long_blocks[0], long_blocks[1]
+    sel = lib.create_selection(
+        ext_uid,
+        [
+            {'block_id': b0['id'], 'start': 0, 'end': len(b0['text'])},
+            {'block_id': b1['id'], 'start': 0, 'end': len(b1['text'])},
+        ],
+        project_id=pid,
+    )
+    sel_id = sel['id']
+
+    # 1. Cross-work forgery: untrusted usage event pairing local_wid with ext_wid's selection_id/unit_id
+    # must NOT reconstruct live prose from ext_wid; it must withhold quotation fail-closed.
+    cp = AgentCheckpoint(lib, actor=Actor.agent('Codex'), project=lib.project(pid))
+    forged = {
+        'id': 'use_forged_cross_work',
+        'kind': 'used',
+        'work_id': local_wid,
+        'selection_id': sel_id,
+        'unit_id': ext_uid,
+        'source_ranges': sel['source_ranges'],
+        'quotation': 'Forged cross-work quotation text.',
+    }
+    bounded_forged = cp.apply_usage_record_bounds(forged, work_id=local_wid)
+    assert bounded_forged['quotation'] == ''
+    assert b0['text'][:25] not in json.dumps(bounded_forged)
+
+    # 2. Truncated 500-char work-record preview must NEVER expand beyond its stored preview length
+    # even when block 0 alone is longer than 500 chars or when clipping blocks.
+    short_preview = sel['quotation'][:120] + '…'
+    wr_payload = {
+        'entries': [
+            {
+                'entry_id': 'wre_preview_1',
+                'entry_type': 'selection_created',
+                'summary': 'Saved selection',
+                'details': {
+                    'work_id': ext_wid,
+                    'unit_id': ext_uid,
+                    'selection_id': sel_id,
+                    'quotation': short_preview,
+                },
+            }
+        ]
+    }
+    bounded_wr = cp.apply_work_record_bounds(wr_payload)
+    returned_preview = bounded_wr['entries'][0]['details']['quotation']
+    assert returned_preview == short_preview
+    assert len(returned_preview) == len(short_preview)
+
+    # 3. Stale/drifted live DB blocks must NEVER be substituted into saved selection quotations.
+    live_drift_canary = 'LIVE_DRIFT_CANARY_MUST_NOT_REPLACE_SAVED_SELECTION'
+    with lib._db() as db:
+        db_path = db.shard_path(ext_wid) if getattr(db, 'is_sharded', False) else (exact_index.generations_root(lib) / lib._active()['database'])
+    with open_sqlite(db_path) as db:
+        db.execute('UPDATE blocks SET text=? WHERE id=?', (live_drift_canary + ' ' + b0['text'], b0['id']))
+
+    sel_out = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['selection', sel_id],
+        env={'LIBRARY_AGENT_NAME': 'Codex', 'LIBRARY_PROJECT': pid},
+    )
+    assert sel_out['bounded'] is True
+    assert sel_out['quotation'] == b0['text']
+    assert live_drift_canary not in sel_out['quotation']
+    assert b1['text'][:25] not in sel_out['quotation']
+
+
+def test_snippet_block_counting_and_post_context_citation_block_recheck(
+    synth_library, monkeypatch
+):
+    from book_library.agent_checkpoint import AgentCheckpoint
+    from book_library.work_record.models import Actor
+
+    lib = synth_library['lib']
+    ext_wid = synth_library['ext_work_id']
+    ext_pid = synth_library['ext_passage_id']
+
+    # 1. Multi-block plain search snippets count actual distinct blocks (and clip when exceeding blocks_remaining).
+    course_b1 = lib.create_course(
+        term='Spring 2027',
+        title='Snippet Block 1 Seminar',
+        ai_policy_restrictions={'max_excerpt_blocks': 1},
+    )
+    proj_b1 = lib.create_project(title='Snippet Block 1 Essay', course_id=course_b1['id'])
+    cp_b1 = AgentCheckpoint(lib, actor=Actor.agent('Codex'), project=lib.project(proj_b1['id']))
+
+    blk_a_text = 'First snippet paragraph about hammered tin lanterns.'
+    blk_b_text = 'Second snippet paragraph about brass reflector rivets.'
+    two_block_text = blk_a_text + '\n\n' + blk_b_text
+    raw_search = {
+        'direct': [
+            {
+                'id': ext_pid,
+                'work_id': ext_wid,
+                'heading': 'Chapter 1',
+                'location': 'Ch. 1',
+                'text': two_block_text,
+                'excerpt_start': 0,
+                'excerpt_end': len(two_block_text),
+                'source_ranges': [
+                    {'block_id': 'blk_a', 'start': 0, 'end': len(blk_a_text)},
+                    {'block_id': 'blk_b', 'start': 0, 'end': len(blk_b_text)},
+                ],
+                'read_url': '/units/u1?anchor=blk_a&match=p1&start=0&end=100#blk_a',
+            },
+            {
+                'id': ext_pid,
+                'work_id': ext_wid,
+                'heading': 'Chapter 1',
+                'location': 'Ch. 1',
+                'text': 'Second hit single block text.',
+                'excerpt_start': 0,
+                'excerpt_end': 29,
+                'source_ranges': [{'block_id': 'blk_c', 'start': 0, 'end': 29}],
+                'read_url': '/units/u1?anchor=blk_c&match=p2#blk_c',
+            },
+        ],
+        'connections': [],
+    }
+    res_b1 = cp_b1.apply_search_bounds(raw_search, query='lantern', with_context=False)
+    assert res_b1['direct'][0]['text'] == blk_a_text
+    assert len(res_b1['direct'][0]['source_ranges']) == 1
+    assert '?' not in res_b1['direct'][0]['read_url']
+    assert res_b1['direct'][1]['text'] == ''
+
+    # Under max_excerpt_blocks=2, Hit 1 returns BOTH blocks and charges 2 blocks (not 1), so Hit 2 is blanked.
+    course_b2 = lib.create_course(
+        term='Spring 2027',
+        title='Snippet Block 2 Seminar',
+        ai_policy_restrictions={'max_excerpt_blocks': 2},
+    )
+    proj_b2 = lib.create_project(title='Snippet Block 2 Essay', course_id=course_b2['id'])
+    cp_b2 = AgentCheckpoint(lib, actor=Actor.agent('Codex'), project=lib.project(proj_b2['id']))
+    res_b2 = cp_b2.apply_search_bounds(raw_search, query='lantern', with_context=False)
+    assert res_b2['direct'][0]['text'] == two_block_text
+    assert res_b2['direct'][1]['text'] == ''
+
+    # 2. Post-context citation block re-check: when Hit 1's context spends the last allowed block
+    # (max_excerpt_blocks=1 with generous char budget), citation prose/component_citations are omitted (budget=0).
+    from book_library import agent_checkpoint as ac_mod
+
+    fake_cite = {
+        'full_note': 'Martin Hale, Workshop Lantern Notes.',
+        'quotation': 'Should be cleared once block allowance is spent.',
+        'locator': {'type': 'page', 'value': '4', 'verified': True, 'evidence': 'Footer marker prose.'},
+        'provenance': {'title': {'origin': 'user', 'status': 'confirmed', 'evidence': 'Title page prose.'}},
+        'component_citations': [
+            {
+                'quotation': 'Component prose from another block.',
+                'excerpt': 'Component excerpt from another block.',
+            }
+        ],
+    }
+    monkeypatch.setattr(ac_mod, 'citation_summary', lambda _lib, _pid: dict(fake_cite))
+    res_ctx = cp_b1.apply_search_bounds(
+        {'direct': [raw_search['direct'][0]], 'connections': []},
+        query='lantern',
+        with_context=True,
+    )
+    assert res_ctx['direct'][0]['context']['passage']
+    assert AgentCheckpoint._cite_body_chars(res_ctx['direct'][0]['citation']) == 0
+
+
+def test_shared_per_work_block_allowance_across_usage_list_work_record_and_project_show(
+    synth_library, monkeypatch, capsys
+):
+    root = synth_library['root']
+    lib = synth_library['lib']
+    ext_uid = synth_library['ext_unit_id']
+
+    course = lib.create_course(
+        term='Spring 2027',
+        title='Shared Block Cap Seminar',
+        ai_policy_restrictions={'max_excerpt_blocks': 1},
+    )
+    proj = lib.create_project(title='Shared Block Cap Essay', course_id=course['id'], work_record_enabled=True)
+    pid = proj['id']
+
+    ext_blocks = [
+        b
+        for b in lib.read_unit(ext_uid)['blocks']
+        if not b.get('is_boilerplate') and b.get('kind') != 'pagebreak' and str(b.get('text') or '').strip()
+    ]
+    body_blocks = [b for b in ext_blocks if len(b['text']) >= 120]
+    assert len(body_blocks) >= 2
+    sel_a = lib.create_selection(
+        ext_uid,
+        [{'block_id': body_blocks[0]['id'], 'start': 0, 'end': len(body_blocks[0]['text'])}],
+        project_id=pid,
+    )
+    sel_b = lib.create_selection(
+        ext_uid,
+        [{'block_id': body_blocks[1]['id'], 'start': 0, 'end': len(body_blocks[1]['text'])}],
+        project_id=pid,
+    )
+    lib.record_target_usage('selection', sel_a['id'], {'kind': 'selected', 'project_id': pid, 'evidence': 'First.'})
+    lib.record_target_usage('selection', sel_b['id'], {'kind': 'selected', 'project_id': pid, 'evidence': 'Second.'})
+
+    agent_env = {'LIBRARY_AGENT_NAME': 'Codex', 'LIBRARY_PROJECT': pid}
+
+    # 1. usage list shares 1 block per work across both selection usage events.
+    usage_list = _run_json(monkeypatch, capsys, root, ['usage', 'list', '--project', pid], env=agent_env)
+    non_empty_usage_quotes = [u['quotation'] for u in usage_list if u.get('quotation')]
+    assert len(non_empty_usage_quotes) == 1
+
+    # 2. work-record show shares 1 block per work across all selection entries.
+    wr_show = _run_json(monkeypatch, capsys, root, ['work-record', 'show', pid], env=agent_env)
+    assert wr_show['bounded'] is True
+    non_empty_wr_quotes = [
+        (e.get('details') or {}).get('quotation')
+        for e in wr_show['entries']
+        if (e.get('details') or {}).get('quotation')
+    ]
+    assert len(non_empty_wr_quotes) == 1
+
+    # 3. project show shares ONE 1-block allowance across BOTH usage_entries AND work_record entries combined.
+    proj_show = _run_json(monkeypatch, capsys, root, ['project', 'show', pid], env=agent_env)
+    proj_usage_quotes = [u['quotation'] for u in proj_show['usage_entries'] if u.get('quotation')]
+    proj_wr_quotes = [
+        (e.get('details') or {}).get('quotation')
+        for e in proj_show['work_record']['entries']
+        if (e.get('details') or {}).get('quotation')
+    ]
+    assert len(proj_usage_quotes) + len(proj_wr_quotes) == 1
+
+
+def test_block_table_link_spend_and_multiblock_search_source_ranges_intersection(
+    synth_library
+):
+    from book_library.agent_checkpoint import AgentCheckpoint
+    from book_library.work_record.models import Actor
+
+    lib = synth_library['lib']
+    local_wid = synth_library['local_work_id']
+    lib.configure_agent_policy(local_only_max_excerpt_chars=180, local_only_max_blocks=2)
+
+    cp = AgentCheckpoint(lib, actor=Actor.agent('Codex'))
+    policy = cp.resolve_source_policy(local_wid)
+
+    # 1. _bound_blocks full spend (text + serialized table cells + link extras) is deducted BEFORE
+    # allocating remaining chars to work metadata on apply_read_unit_bounds.
+    raw_unit = {
+        'work': {
+            'id': local_wid,
+            'notes': 'W' * 200,
+            'classifications': [],
+        },
+        'blocks': [
+            {
+                'id': 'blk_tbl_1',
+                'text': 'A' * 40,
+                'cells': [['CellAlpha' * 4, 'CellBeta' * 4]],
+                'links': [{'label': 'LinkLabelText', 'href': '/local'}],
+            }
+        ],
+        'next_cursor': None,
+        'previous_cursor': None,
+        'limitations': [],
+    }
+    bounded_unit = cp.apply_read_unit_bounds(raw_unit, policy)
+    returned_blk = bounded_unit['blocks'][0]
+    cells_cost = len(json.dumps(returned_blk['cells'], ensure_ascii=False, separators=(',', ':'))) if 'cells' in returned_blk else 0
+    links_cost = sum(len(str(lk.get('label') or '')) for lk in (returned_blk.get('links') or []))
+    block_total_spend = len(returned_blk['text']) + cells_cost + links_cost
+    work_notes_len = len(str(bounded_unit['work'].get('notes') or ''))
+    assert cells_cost > 0
+    assert block_total_spend + work_notes_len <= 180
+
+    # 2. _ranges_from_bounded_blocks intersects multi-block ranges with exact pre-ellipsis passage_text extent
+    # (accounting for '\n\n' join separator between consecutive blocks).
+    b1_text = 'X' * 100
+    b2_text = 'Y' * 100
+    bounded_blocks = [
+        {'id': 'blk_1', 'text': b1_text, 'source_char_start': 0, 'source_char_end': 100},
+        {'id': 'blk_2', 'text': b2_text, 'source_char_start': 0, 'source_char_end': 100},
+    ]
+    pre_ellipsis_len = 149
+    ranges = AgentCheckpoint._ranges_from_bounded_blocks(bounded_blocks, max_len=pre_ellipsis_len)
+    assert ranges == [
+        {'block_id': 'blk_1', 'start': 0, 'end': 100},
+        {'block_id': 'blk_2', 'start': 0, 'end': 47},
+    ]
+    reconstructed_span = sum(r['end'] - r['start'] for r in ranges) + 2 * (len(ranges) - 1)
+    assert reconstructed_span == pre_ellipsis_len
+
+    # End-to-end through apply_search_bounds(--with-context) on a multi-block passage where
+    # joined blocks exceed max_excerpt_chars by the '\n\n' join separator.
+    lib.configure_agent_policy(local_only_max_excerpt_chars=150, local_only_max_blocks=2)
+    cp_live = AgentCheckpoint(lib, actor=Actor.agent('Codex'))
+    raw_late = lib.search('storm shutters', filters={'book': local_wid}, engine='exact')
+    bounded_live = cp_live.apply_search_bounds(raw_late, query='storm shutters', with_context=True)
+    live_hit = bounded_live['direct'][0]
+    live_text = live_hit['text']
+    live_pre_ellipsis = len(live_text[:-1] if live_text.endswith('…') else live_text)
+    live_ranges = live_hit['source_ranges']
+    assert len(live_ranges) >= 1
+    live_span = sum(r['end'] - r['start'] for r in live_ranges) + 2 * (len(live_ranges) - 1)
+    assert live_span == live_hit['excerpt_end'] == live_pre_ellipsis
