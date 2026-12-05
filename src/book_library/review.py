@@ -984,6 +984,19 @@ def apply_review(
                     lib, target_id, request_id, project_id=clear_project_id
                 )
             out = {**receipt, 'duplicate': True}
+            if 'work_record_entry' in out:
+                raw_wre = out.get('work_record_entry')
+                fallback_pid = (
+                    raw_wre.get('record_id')
+                    if isinstance(raw_wre, dict) and isinstance(raw_wre.get('record_id'), str)
+                    else project_id
+                )
+                if work_records.is_decision_generation_superseded_locked(
+                    lib,
+                    saved_decision,
+                    fallback_project_id=fallback_pid,
+                ):
+                    out.pop('work_record_entry', None)
             if out.get('refresh_required') and 'refresh_pending' not in out and 'refresh' not in out:
                 out['refresh_pending'] = True
             return out
@@ -1095,6 +1108,11 @@ def apply_review(
                 entry_id=entry_id,
                 actor=actor,
                 producer=producer,
+                work_record_generation=(
+                    work_records.project_work_record_generation_locked(lib, project['id'])
+                    if project is not None
+                    else 0
+                ),
             )
             for event in events:
                 event['work_record_decision'] = decision

@@ -87,6 +87,9 @@ def add_parsers(subparsers):
     course.add_argument('--ai-policy-file', type=Path, default=None, help='UTF-8 text file with syllabus Project AI policy text')
     course.add_argument('--ai-restrictions', default=None, help='JSON object of machine-readable Project AI policy restrictions (replaces stored restrictions)')
     course.add_argument('--ai-restrictions-file', type=Path, default=None, help='UTF-8 JSON file with machine-readable Project AI policy restrictions')
+    course_retain = course.add_mutually_exclusive_group()
+    course_retain.add_argument('--retain-until', default=None, help='Optional YYYY-MM-DD end of the course work-record retention window (never auto-deletes)')
+    course_retain.add_argument('--clear-retain-until', action='store_true', help='Clear the course work-record retention end date (update only)')
     course.add_argument('--reading-list-file', type=Path, default=None, help='JSON list of initial reading entries for create')
     course.add_argument('--reading-id', default=None, help='Reading list entry ID for reading-update/reading-remove')
     course.add_argument('--author', default=None, help='Reading list entry author')
@@ -143,6 +146,9 @@ def add_parsers(subparsers):
     project.add_argument('--reason', default=None, help='Author-recorded reason for adding or revoking a Project AI policy override')
     project.add_argument('--override-id', default=None, help='Override ID for override-revoke')
     project.add_argument('--actor-name', default='Author', help='Author display name recorded on a Project AI policy override')
+    project_retain = project.add_mutually_exclusive_group()
+    project_retain.add_argument('--retain-until', default=None, help='Optional YYYY-MM-DD end of this project work-record retention window (never auto-deletes)')
+    project_retain.add_argument('--clear-retain-until', action='store_true', help='Clear this project work-record retention override (update only)')
     project.add_argument('--include-archived', action='store_true', help='Include archived projects when listing')
 
     return subparsers
@@ -152,6 +158,10 @@ def _run_course(lib, args):
     action = args.action
     if action not in ('list', 'show'):
         assert_author_only_cli(f'course {action}', action_label='modifying Course records or AI policies')
+    if getattr(args, 'retain_until', None) is not None and getattr(args, 'clear_retain_until', False):
+        raise ValueError('Use either --retain-until or --clear-retain-until, not both.')
+    if getattr(args, 'clear_retain_until', False) and action != 'update':
+        raise ValueError('--clear-retain-until can only be used with update.')
     if action == 'list':
         return lib.list_courses(include_archived=args.include_archived)
     if action == 'create':
@@ -168,6 +178,7 @@ def _run_course(lib, args):
             ai_policy=policy,
             ai_policy_restrictions=restrictions,
             reading_list=readings,
+            retain_until=args.retain_until,
         )
     course_id = _require_id(args.id, 'course')
     if action == 'show':
@@ -189,8 +200,12 @@ def _run_course(lib, args):
         restrictions = _resolve_ai_restrictions(args)
         if restrictions is not None:
             updates['ai_policy_restrictions'] = restrictions
+        if args.retain_until is not None:
+            updates['retain_until'] = args.retain_until
+        elif args.clear_retain_until:
+            updates['retain_until'] = None
         if not updates:
-            raise ValueError('Provide at least one field to update (--title, --term, --ai-policy, --ai-policy-file, --ai-restrictions, or --ai-restrictions-file).')
+            raise ValueError('Provide at least one field to update (--title, --term, --ai-policy, --ai-policy-file, --ai-restrictions, --ai-restrictions-file, --retain-until, or --clear-retain-until).')
         return lib.update_course(course_id, **updates)
     if action == 'archive':
         return lib.archive_course(course_id)
@@ -270,6 +285,10 @@ def _run_project(lib, args):
             f'project {action}',
             action_label='modifying Project records, AI policies, or overrides',
         )
+    if getattr(args, 'retain_until', None) is not None and getattr(args, 'clear_retain_until', False):
+        raise ValueError('Use either --retain-until or --clear-retain-until, not both.')
+    if getattr(args, 'clear_retain_until', False) and action != 'update':
+        raise ValueError('--clear-retain-until can only be used with update.')
     if action == 'list':
         return lib.list_projects(
             include_archived=args.include_archived,
@@ -295,6 +314,7 @@ def _run_project(lib, args):
             ai_policy=policy,
             ai_policy_restrictions=restrictions,
             work_record_enabled=work_record_opt,
+            retain_until=args.retain_until,
         )
     project_id = _require_id(args.id, 'project')
     if action == 'show':
@@ -376,12 +396,16 @@ def _run_project(lib, args):
         elif args.standalone:
             updates['course_id'] = None
             updates['series_id'] = None
+        if args.retain_until is not None:
+            updates['retain_until'] = args.retain_until
+        elif args.clear_retain_until:
+            updates['retain_until'] = None
         if args.work_record_mode is not None:
             desired: bool | None = True if args.work_record_mode == 'on' else (False if args.work_record_mode == 'off' else None)
             updates['work_record_enabled'] = desired
             updates['producer'] = 'reading_room_cli'
         if not updates:
-            raise ValueError('Provide at least one field to update (--title, --description, --course, --series, --standalone, --ai-policy, --ai-policy-file, --ai-restrictions, --ai-restrictions-file, --work-record, --no-work-record, or --work-record-default).')
+            raise ValueError('Provide at least one field to update (--title, --description, --course, --series, --standalone, --ai-policy, --ai-policy-file, --ai-restrictions, --ai-restrictions-file, --retain-until, --clear-retain-until, --work-record, --no-work-record, or --work-record-default).')
         return lib.update_project(project_id, **updates)
     if action == 'archive':
         return lib.archive_project(project_id)

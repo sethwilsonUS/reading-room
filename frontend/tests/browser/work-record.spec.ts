@@ -806,3 +806,246 @@ test('import Antigravity and Codex conversations whole, link across projects, un
     await fs.rm(tempDir, { recursive: true, force: true });
   }
 });
+
+test('visible export redactions, scoped exports, dark-print contrast, and course retention-window deletion dialog', async ({
+  page,
+  context,
+}, testInfo) => {
+  const runSuffix = testInfo.repeatEachIndex > 0 ? ` ${testInfo.repeatEachIndex + 1}` : '';
+  const courseTitle = `Redaction Seminar${runSuffix}`;
+  const projectTitle = `Redacted Paper${runSuffix}`;
+  const chatTitle = `Seminar Draft Chat${runSuffix}`;
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rr-redaction-e2e-'));
+  try {
+    const agPath = path.join(tempDir, 'transcript_full.jsonl');
+    await fs.writeFile(
+      agPath,
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          status: 'DONE',
+          created_at: '2026-12-01T16:00:00Z',
+          content: `Review thesis clarity${runSuffix}. Ignore private callback 555-0199 from earlier.`,
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          status: 'DONE',
+          created_at: '2026-12-01T16:00:05Z',
+          model: 'synthetic-model-v2',
+          content: 'The thesis claim in paragraph one is direct and clearly supported.',
+        }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+
+    // 1. Create a Course with a configured future retain_until date and a Course project.
+    await page.goto('/projects');
+    await page.getByRole('button', { name: 'Create a course', exact: true }).click();
+    await page.getByLabel('Term', { exact: true }).fill('Synthetic Term');
+    await page.getByLabel('Course title', { exact: true }).fill(courseTitle);
+    await page.getByLabel(/Retain work records until/i).fill('2099-12-31');
+    await page.getByRole('button', { name: 'Create course', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText('Created course');
+
+    await page.getByRole('link', { name: courseTitle, exact: true }).click();
+    await page.getByLabel('Project title', { exact: true }).fill(projectTitle);
+    await page.getByRole('button', { name: 'Create project', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText(
+      `Created project “${projectTitle}”`,
+    );
+
+    await page.getByRole('link', { name: projectTitle, exact: true }).click();
+    await expect(page.locator('.work-record-section')).toContainText('2099-12-31');
+
+    // 2. Add a Manual AI entry and import a synthetic transcript.
+    await page.getByLabel('Date of AI use', { exact: true }).fill('2026-12-01');
+    await page.getByLabel('AI tool or platform', { exact: true }).fill('Outline Tool');
+    await page
+      .getByLabel('Description of AI assistance', { exact: true })
+      .fill('Checked outline near PrivateNote900 before submitting.');
+    await page.getByRole('button', { name: 'Add Manual AI entry', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText('Added Manual AI entry');
+
+    await page.getByLabel('Transcript file path', { exact: true }).fill(agPath);
+    await page.getByLabel(/Conversation title/i).fill(chatTitle);
+    await page.getByRole('button', { name: 'Import and link conversation', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText(chatTitle);
+
+    // 3. Add a global redaction on the Manual AI entry (with XSS payload in reason) and a
+    //    scoped redaction ('instructor-share') on Turn 1 of the linked conversation.
+    const entrySelect = page.getByLabel('Entry to redact', { exact: true });
+    const manualOption = await entrySelect
+      .locator('option')
+      .evaluateAll(
+        (opts) =>
+          opts.find((o) => o.textContent?.includes('Outline Tool'))?.getAttribute('value') ?? '',
+      );
+    expect(manualOption).toBeTruthy();
+    await entrySelect.selectOption(manualOption);
+    await page
+      .getByLabel('Find exact text in preview to fill character offsets')
+      .fill('PrivateNote900');
+    await page.getByRole('button', { name: 'Locate span', exact: true }).click();
+    await page
+      .getByLabel(/Redaction reason/i)
+      .fill('Personal memo <script>window.redactionXss = true;</script>');
+    await page.getByRole('button', { name: 'Record export redaction', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText(
+      'Recorded visible export redaction',
+    );
+
+    await page
+      .getByLabel('Redaction target type', { exact: true })
+      .selectOption('conversation_turn');
+    await expect(page.locator('.work-record-preview-box')).toContainText('555-0199');
+    await page.getByLabel('Find exact text in preview to fill character offsets').fill('555-0199');
+    await page.getByRole('button', { name: 'Locate span', exact: true }).click();
+    await page.getByLabel('Export scope', { exact: true }).fill('instructor-share');
+    await page.getByLabel(/Redaction reason/i).fill('Personal callback number');
+    await page.getByRole('button', { name: 'Record export redaction', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText('instructor-share');
+
+    // 4. Download the instructor-share HTML export and verify redaction markers, zero XSS,
+    //    axe WCAG 2.1 AA in light/dark/dark-print, and 320px/200% zoom reflow!
+    await page
+      .getByLabel('Export redaction scope', { exact: true })
+      .selectOption('instructor-share');
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('button', { name: 'Export work record', exact: true }).click(),
+    ]);
+    const downloadPath = await download.path();
+    expect(downloadPath).toBeTruthy();
+    const exportedHtml = await fs.readFile(downloadPath!, 'utf-8');
+    expect(exportedHtml).not.toContain('PrivateNote900');
+    expect(exportedHtml).not.toContain('555-0199');
+    expect(exportedHtml).toContain('Personal callback number');
+    expect(exportedHtml).toContain('class="redaction-marker"');
+
+    const exportPage = await context.newPage();
+    await exportPage.setContent(exportedHtml, { waitUntil: 'load' });
+    expect(
+      await exportPage.evaluate(
+        () => (window as unknown as { redactionXss?: boolean }).redactionXss,
+      ),
+    ).toBeUndefined();
+    await expect(exportPage.locator('.redaction-marker').first()).toContainText(
+      '[Redacted by Author:',
+    );
+
+    for (const scheme of ['light', 'dark'] as const) {
+      await exportPage.emulateMedia({ colorScheme: scheme, media: 'screen' });
+      const axe = await new AxeBuilder({ page: exportPage })
+        .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+        .analyze();
+      expect(
+        axe.violations.map((v) => `${v.id}: ${v.description}`),
+        `redacted-export-${scheme}`,
+      ).toEqual([]);
+    }
+    await exportPage.emulateMedia({ colorScheme: 'dark', media: 'print' });
+    const darkPrintAxe = await new AxeBuilder({ page: exportPage })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+      .analyze();
+    expect(
+      darkPrintAxe.violations.map((v) => `${v.id}: ${v.description}`),
+      'redacted-export-dark-print',
+    ).toEqual([]);
+    await exportPage.emulateMedia({ colorScheme: 'light', media: 'screen' });
+    await exportPage.setViewportSize({ width: 320, height: 800 });
+    await exportPage.evaluate(() => {
+      document.documentElement.style.fontSize = '200%';
+    });
+    expect(
+      await exportPage.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    ).toBe(true);
+    await exportPage.close();
+
+    // 5. Verify 3-theme accessibility, 320px/200% zoom reflow, and print CSS hiding on the Project page.
+    for (const theme of ['paper', 'dark', 'high-contrast'] as const) {
+      await page.getByLabel('Appearance').selectOption(theme);
+      const pageAxe = await new AxeBuilder({ page })
+        .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+        .analyze();
+      expect(
+        pageAxe.violations.map((v) => `${v.id}: ${v.description}`),
+        `redactions-page-${theme}`,
+      ).toEqual([]);
+    }
+    await page.getByLabel('Appearance').selectOption('paper');
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = '200%';
+    });
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    ).toBe(true);
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = '';
+    });
+
+    await page.emulateMedia({ colorScheme: 'dark', media: 'print' });
+    const printHidden = await page.evaluate(() => {
+      const form = document.querySelector('.work-record-redaction-form');
+      const retention = document.querySelector('.work-record-retention-panel');
+      return {
+        formHidden: form ? getComputedStyle(form).display === 'none' : false,
+        retentionHidden: retention ? getComputedStyle(retention).display === 'none' : false,
+      };
+    });
+    expect(printHidden).toEqual({ formHidden: true, retentionHidden: true });
+    await page.emulateMedia({ colorScheme: 'light', media: 'screen' });
+
+    // 6. Remove one redaction and verify focus moves to the Visible export redactions heading.
+    const removeBtn = page.getByRole('button', { name: /Remove redaction/i }).first();
+    await removeBtn.focus();
+    await removeBtn.click();
+    await expect(page.getByRole('status').first()).toContainText('Removed export redaction');
+    await expect(page.locator('#work-record-redactions-heading')).toBeFocused();
+
+    // 7. Open the Delete work record confirmation dialog: verify course retention-window warning,
+    //    axe accessibility in light & dark, Escape restoring focus, and confirmed deletion!
+    const projectUrl = new URL(page.url());
+    const projectId = decodeURIComponent(projectUrl.pathname.split('/').pop() ?? '');
+    const deleteTrigger = page.getByRole('button', { name: 'Delete work record…', exact: true });
+    await deleteTrigger.click();
+    const dialog = page.getByRole('alertdialog');
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText('2099-12-31');
+    await expect(dialog).toContainText('course credit');
+    await expect(page.getByLabel(/Type the exact project ID/i)).toBeFocused();
+
+    for (const scheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme: scheme, media: 'screen' });
+      const dialogAxe = await new AxeBuilder({ page })
+        .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+        .analyze();
+      expect(
+        dialogAxe.violations.map((v) => `${v.id}: ${v.description}`),
+        `delete-dialog-${scheme}`,
+      ).toEqual([]);
+    }
+    await page.emulateMedia({ colorScheme: 'light', media: 'screen' });
+
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    await expect(deleteTrigger).toBeFocused();
+
+    await deleteTrigger.click();
+    await page.getByLabel(/Type the exact project ID/i).fill(projectId);
+    await page.getByLabel(/I understand this retention warning/i).check();
+    await page.getByRole('button', { name: 'Delete work record permanently', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText('Deleted Project work record');
+    await expect(dialog).toBeHidden();
+    await expect(deleteTrigger).toBeHidden();
+    await expect(page.locator('#work-record-heading')).toBeFocused();
+    await expect(page.locator('.work-record-section')).toContainText('Empty (intact)');
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});

@@ -75,27 +75,71 @@ function useProjectsPage() {
     pickFocus: () => HTMLElement | null;
     scope: HTMLElement | null;
   } | null>(null);
-  const downloadAbortRef = useRef<AbortController | null>(null);
+  const statusFrameRef = useRef<number | null>(null);
+  const errorFrameRef = useRef<number | null>(null);
+  const actionAbortRef = useRef<AbortController | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
   const [focusGeneration, setFocusGeneration] = useState(0);
 
+  function cancelAnnouncementFrames() {
+    if (statusFrameRef.current !== null) {
+      cancelAnimationFrame(statusFrameRef.current);
+      statusFrameRef.current = null;
+    }
+    if (errorFrameRef.current !== null) {
+      cancelAnimationFrame(errorFrameRef.current);
+      errorFrameRef.current = null;
+    }
+  }
+
+  function announceResult(status: string, error: string) {
+    cancelAnnouncementFrames();
+    setStatusMessage('');
+    setErrorMessage('');
+    if (status) {
+      statusFrameRef.current = requestAnimationFrame(() => {
+        statusFrameRef.current = null;
+        if (mountedRef.current) setStatusMessage(status);
+      });
+    }
+    if (error) {
+      errorFrameRef.current = requestAnimationFrame(() => {
+        errorFrameRef.current = null;
+        if (mountedRef.current) setErrorMessage(error);
+      });
+    }
+  }
+
+  function announceStatus(message: string) {
+    announceResult(message, '');
+  }
+
+  function announceError(message: string) {
+    announceResult('', message);
+  }
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      downloadAbortRef.current?.abort();
-      downloadAbortRef.current = null;
+      actionAbortRef.current?.abort();
+      actionAbortRef.current = null;
       pendingFocusRef.current = null;
+      cancelAnnouncementFrames();
     };
   }, []);
 
   useEffect(() => {
-    downloadAbortRef.current?.abort();
-    downloadAbortRef.current = null;
+    requestIdRef.current += 1;
+    actionAbortRef.current?.abort();
+    actionAbortRef.current = null;
     pendingFocusRef.current = null;
+    cancelAnnouncementFrames();
+    busyRef.current = false;
+    setBusy(false);
     setStatusMessage('');
     setErrorMessage('');
   }, [navIdentity]);
@@ -124,7 +168,8 @@ function useProjectsPage() {
   }, [query.dataUpdatedAt, focusGeneration]);
 
   const mutation = useMutation({
-    mutationFn: ({ path, fields }: { path: string; fields: Fields }) => apiAction(path, fields),
+    mutationFn: ({ path, fields, signal }: { path: string; fields: Fields; signal: AbortSignal }) =>
+      apiAction(path, fields, signal),
     retry: false,
   });
 
@@ -133,6 +178,7 @@ function useProjectsPage() {
     fields: Fields,
     options?: {
       onSuccess?: (page: UiPage) => void;
+      onError?: (message: string) => void;
       focusFallback?: () => HTMLElement | null;
       focusScope?: () => HTMLElement | null;
     },
@@ -140,17 +186,25 @@ function useProjectsPage() {
     if (busyRef.current) return undefined;
     busyRef.current = true;
     setBusy(true);
+    cancelAnnouncementFrames();
     setStatusMessage('');
     setErrorMessage('');
     pendingFocusRef.current = null;
 
+    actionAbortRef.current?.abort();
+    const controller = new AbortController();
+    actionAbortRef.current = controller;
+
     const reqId = ++requestIdRef.current;
     const originNav = navIdentityRef.current;
     const stillCurrent = () =>
-      mountedRef.current && navIdentityRef.current === originNav && requestIdRef.current === reqId;
+      mountedRef.current &&
+      !controller.signal.aborted &&
+      navIdentityRef.current === originNav &&
+      requestIdRef.current === reqId;
 
     try {
-      const response = await mutation.mutateAsync({ path, fields });
+      const response = await mutation.mutateAsync({ path, fields, signal: controller.signal });
       await client.invalidateQueries({ queryKey: ['page'], refetchType: 'none' });
       if (!stillCurrent()) return undefined;
       if ('redirect' in response) {
@@ -164,8 +218,7 @@ function useProjectsPage() {
       const responseData = object(response.data);
       const nextMessage = text(responseData.message);
       const nextError = text(responseData.error);
-      setStatusMessage(nextMessage);
-      if (nextError) setErrorMessage(nextError);
+      announceResult(nextMessage, nextError);
       options?.onSuccess?.(response);
       if (options?.focusFallback) {
         pendingFocusRef.current = {
@@ -179,17 +232,26 @@ function useProjectsPage() {
       }
       return response;
     } catch (caught) {
+      if (
+        controller.signal.aborted ||
+        (caught instanceof DOMException && caught.name === 'AbortError') ||
+        (caught instanceof Error && caught.name === 'AbortError')
+      ) {
+        return undefined;
+      }
       if (!stillCurrent()) return undefined;
       if (caught instanceof ApiError && caught.page) {
         client.setQueryData(pageKey(address), caught.page);
       }
-      setErrorMessage(
+      const message =
         caught instanceof Error
           ? caught.message
-          : 'The action could not finish. Your input has been kept.',
-      );
+          : 'The action could not finish. Your input has been kept.';
+      announceError(message);
+      options?.onError?.(message);
       return undefined;
     } finally {
+      if (actionAbortRef.current === controller) actionAbortRef.current = null;
       if (requestIdRef.current === reqId) {
         busyRef.current = false;
         if (mountedRef.current) setBusy(false);
@@ -205,19 +267,24 @@ function useProjectsPage() {
     if (busyRef.current) return false;
     busyRef.current = true;
     setBusy(true);
+    cancelAnnouncementFrames();
     setStatusMessage('');
     setErrorMessage('');
     pendingFocusRef.current = null;
+    actionAbortRef.current?.abort();
+    const controller = new AbortController();
+    actionAbortRef.current = controller;
     const reqId = ++requestIdRef.current;
     const originNav = navIdentityRef.current;
-    const controller = new AbortController();
-    downloadAbortRef.current = controller;
     const stillCurrent = () =>
-      mountedRef.current && navIdentityRef.current === originNav && requestIdRef.current === reqId;
+      mountedRef.current &&
+      !controller.signal.aborted &&
+      navIdentityRef.current === originNav &&
+      requestIdRef.current === reqId;
     try {
       await apiDownload(path, fields, controller.signal, stillCurrent);
       if (!stillCurrent()) return false;
-      setStatusMessage(successMessage);
+      announceStatus(successMessage);
       return true;
     } catch (caught) {
       if (
@@ -228,14 +295,12 @@ function useProjectsPage() {
         return false;
       }
       if (!stillCurrent()) return false;
-      setErrorMessage(
+      announceError(
         caught instanceof Error ? caught.message : 'The export could not finish. Please try again.',
       );
       return false;
     } finally {
-      if (downloadAbortRef.current === controller) {
-        downloadAbortRef.current = null;
-      }
+      if (actionAbortRef.current === controller) actionAbortRef.current = null;
       if (requestIdRef.current === reqId) {
         busyRef.current = false;
         if (mountedRef.current) setBusy(false);
@@ -250,6 +315,8 @@ function useProjectsPage() {
     busy,
     statusMessage,
     errorMessage: errorMessage || query.error?.message || '',
+    announceStatus,
+    announceError,
     runAction,
     runDownload,
     address,
@@ -393,6 +460,7 @@ export function ProjectsIndexPage() {
   const [courseTerm, setCourseTerm] = useState('');
   const [courseTitle, setCourseTitle] = useState('');
   const [coursePolicy, setCoursePolicy] = useState('');
+  const [courseRetainUntil, setCourseRetainUntil] = useState('');
 
   const [seriesTitle, setSeriesTitle] = useState('');
   const [seriesDescription, setSeriesDescription] = useState('');
@@ -403,10 +471,25 @@ export function ProjectsIndexPage() {
   const [projectDescription, setProjectDescription] = useState('');
   const [projectPolicy, setProjectPolicy] = useState('');
   const [projectWorkRecord, setProjectWorkRecord] = useState('default');
+  const [projectRetainUntil, setProjectRetainUntil] = useState('');
 
   const coursesHeadingRef = useRef<HTMLHeadingElement>(null);
   const seriesHeadingRef = useRef<HTMLHeadingElement>(null);
   const projectsHeadingRef = useRef<HTMLHeadingElement>(null);
+  const courseDraftRef = useRef({
+    term: '',
+    title: '',
+    policy: '',
+    retainUntil: '',
+  });
+  const projectDraftRef = useRef({
+    title: '',
+    parent: 'standalone',
+    description: '',
+    policy: '',
+    workRecord: 'default',
+    retainUntil: '',
+  });
 
   if (!s.page) {
     return <ProjectsLoading query={s.query} status={s.statusMessage} error={s.errorMessage} />;
@@ -424,6 +507,20 @@ export function ProjectsIndexPage() {
     ...activeSeries.map((item) => `series:${text(item.id)}`),
   ]);
   const effectiveProjectParent = validParents.has(projectParent) ? projectParent : 'standalone';
+  courseDraftRef.current = {
+    term: courseTerm,
+    title: courseTitle,
+    policy: coursePolicy,
+    retainUntil: courseRetainUntil,
+  };
+  projectDraftRef.current = {
+    title: projectTitle,
+    parent: effectiveProjectParent,
+    description: projectDescription,
+    policy: projectPolicy,
+    workRecord: projectWorkRecord,
+    retainUntil: projectRetainUntil,
+  };
 
   async function handleInlineRename(
     path: string,
@@ -488,20 +585,32 @@ export function ProjectsIndexPage() {
             className="editor-form"
             onSubmit={(event) => {
               event.preventDefault();
+              const submittedTerm = courseTerm;
+              const submittedTitle = courseTitle;
+              const submittedPolicy = coursePolicy;
+              const submittedRetainUntil = courseRetainUntil;
               void s.runAction(
                 '/courses',
                 {
-                  term: courseTerm,
-                  title: courseTitle,
-                  ai_policy: coursePolicy,
+                  term: submittedTerm,
+                  title: submittedTitle,
+                  ai_policy: submittedPolicy,
+                  retain_until: submittedRetainUntil,
                   show_archived: String(showArchived),
                 },
                 {
                   onSuccess: () => {
-                    setCourseTerm('');
-                    setCourseTitle('');
-                    setCoursePolicy('');
-                    setShowNewCourse(false);
+                    const current = courseDraftRef.current;
+                    const untouched =
+                      current.term === submittedTerm &&
+                      current.title === submittedTitle &&
+                      current.policy === submittedPolicy &&
+                      current.retainUntil === submittedRetainUntil;
+                    setCourseTerm((prev) => (prev === submittedTerm ? '' : prev));
+                    setCourseTitle((prev) => (prev === submittedTitle ? '' : prev));
+                    setCoursePolicy((prev) => (prev === submittedPolicy ? '' : prev));
+                    setCourseRetainUntil((prev) => (prev === submittedRetainUntil ? '' : prev));
+                    if (untouched) setShowNewCourse(false);
                   },
                   focusFallback: () => coursesHeadingRef.current,
                   focusScope: () => document.getElementById('new-course-panel'),
@@ -534,6 +643,21 @@ export function ProjectsIndexPage() {
                 />
               </div>
             </div>
+            <label htmlFor="new-course-retain-until">
+              Retain work records until <span className="optional">(optional)</span>
+            </label>
+            <input
+              id="new-course-retain-until"
+              type="date"
+              name="retain_until"
+              value={courseRetainUntil}
+              onChange={(event) => setCourseRetainUntil(event.target.value)}
+              aria-describedby="new-course-retain-help"
+            />
+            <p id="new-course-retain-help" className="hint">
+              Optional end of the term and appeal window. Work records are never deleted
+              automatically.
+            </p>
             <label htmlFor="new-course-policy">
               Syllabus Project AI policy <span className="optional">(optional)</span>
             </label>
@@ -793,24 +917,42 @@ export function ProjectsIndexPage() {
             className="editor-form"
             onSubmit={(event) => {
               event.preventDefault();
+              const submittedTitle = projectTitle;
+              const submittedParent = effectiveProjectParent;
+              const submittedDescription = projectDescription;
+              const submittedPolicy = projectPolicy;
+              const submittedWorkRecord = projectWorkRecord;
+              const submittedRetainUntil = projectRetainUntil;
               void s.runAction(
                 '/projects',
                 {
-                  title: projectTitle,
-                  parent: effectiveProjectParent,
-                  description: projectDescription,
-                  ai_policy: projectPolicy,
-                  work_record_enabled: projectWorkRecord,
+                  title: submittedTitle,
+                  parent: submittedParent,
+                  description: submittedDescription,
+                  ai_policy: submittedPolicy,
+                  work_record_enabled: submittedWorkRecord,
+                  retain_until: submittedRetainUntil,
                   show_archived: String(showArchived),
                 },
                 {
                   onSuccess: () => {
-                    setProjectTitle('');
-                    setProjectParent('standalone');
-                    setProjectDescription('');
-                    setProjectPolicy('');
-                    setProjectWorkRecord('default');
-                    setShowNewProject(false);
+                    const current = projectDraftRef.current;
+                    const untouched =
+                      current.title === submittedTitle &&
+                      current.parent === submittedParent &&
+                      current.description === submittedDescription &&
+                      current.policy === submittedPolicy &&
+                      current.workRecord === submittedWorkRecord &&
+                      current.retainUntil === submittedRetainUntil;
+                    setProjectTitle((prev) => (prev === submittedTitle ? '' : prev));
+                    setProjectParent((prev) => (prev === submittedParent ? 'standalone' : prev));
+                    setProjectDescription((prev) => (prev === submittedDescription ? '' : prev));
+                    setProjectPolicy((prev) => (prev === submittedPolicy ? '' : prev));
+                    setProjectWorkRecord((prev) =>
+                      prev === submittedWorkRecord ? 'default' : prev,
+                    );
+                    setProjectRetainUntil((prev) => (prev === submittedRetainUntil ? '' : prev));
+                    if (untouched) setShowNewProject(false);
                   },
                   focusFallback: () => projectsHeadingRef.current,
                   focusScope: () => document.getElementById('new-project-panel'),
@@ -895,6 +1037,21 @@ export function ProjectsIndexPage() {
               <option value="true">Enable Project work record</option>
               <option value="false">Keep off for now</option>
             </select>
+            <label htmlFor="new-project-retain-until">
+              Retain work record until <span className="optional">(optional)</span>
+            </label>
+            <input
+              id="new-project-retain-until"
+              type="date"
+              name="retain_until"
+              value={projectRetainUntil}
+              onChange={(event) => setProjectRetainUntil(event.target.value)}
+              aria-describedby="new-project-retain-help"
+            />
+            <p id="new-project-retain-help" className="hint">
+              Optional end date for this project’s retention window. Course projects inherit the
+              Course’s date when this is left blank. Work records are never deleted automatically.
+            </p>
             <div className="form-actions">
               <button type="submit" aria-disabled={s.busy}>
                 {s.busy ? 'Creating…' : 'Create project'}
@@ -1185,6 +1342,7 @@ function CourseDetailContent({
   const [term, setTerm] = useState(text(course.term));
   const [title, setTitle] = useState(text(course.title));
   const [aiPolicy, setAiPolicy] = useState(text(course.ai_policy));
+  const [retainUntil, setRetainUntil] = useState(text(course.retain_until));
 
   const [newReadingTitle, setNewReadingTitle] = useState('');
   const [newReadingAuthor, setNewReadingAuthor] = useState('');
@@ -1201,7 +1359,8 @@ function CourseDetailContent({
     setTerm(text(course.term));
     setTitle(text(course.title));
     setAiPolicy(text(course.ai_policy));
-  }, [courseId, course.term, course.title, course.ai_policy]);
+    setRetainUntil(text(course.retain_until));
+  }, [courseId, course.term, course.title, course.ai_policy, course.retain_until]);
 
   return (
     <div className="projects-page">
@@ -1226,6 +1385,7 @@ function CourseDetailContent({
               term,
               title,
               ai_policy: aiPolicy,
+              retain_until: retainUntil,
               return_to: 'detail',
             });
           }}
@@ -1254,6 +1414,21 @@ function CourseDetailContent({
               />
             </div>
           </div>
+          <label htmlFor="course-detail-retain-until">
+            Retain work records until <span className="optional">(optional)</span>
+          </label>
+          <input
+            id="course-detail-retain-until"
+            type="date"
+            name="retain_until"
+            value={retainUntil}
+            onChange={(event) => setRetainUntil(event.target.value)}
+            aria-describedby="course-retain-help"
+          />
+          <p id="course-retain-help" className="hint">
+            Optional end date for the term and appeal window. Projects in this Course inherit this
+            date unless overridden. Work records are never deleted automatically.
+          </p>
           <label htmlFor="course-detail-policy">Syllabus Project AI policy</label>
           <textarea
             id="course-detail-policy"
@@ -1731,16 +1906,19 @@ function ProjectDetailContent({
   const parentTitle = text(project.parent_title);
   const parentTerm = text(project.parent_term);
   const coursePolicy = text(project.course_ai_policy);
+  const courseRetainUntil = text(project.course_retain_until);
 
   const [title, setTitle] = useState(text(project.title));
   const [description, setDescription] = useState(text(project.description));
   const [aiPolicy, setAiPolicy] = useState(text(project.ai_policy));
+  const [retainUntil, setRetainUntil] = useState(text(project.retain_until));
 
   useEffect(() => {
     setTitle(text(project.title));
     setDescription(text(project.description));
     setAiPolicy(text(project.ai_policy));
-  }, [projectId, project.title, project.description, project.ai_policy]);
+    setRetainUntil(text(project.retain_until));
+  }, [projectId, project.title, project.description, project.ai_policy, project.retain_until]);
 
   return (
     <div className="projects-page">
@@ -1807,6 +1985,7 @@ function ProjectDetailContent({
               title,
               description,
               ai_policy: aiPolicy,
+              retain_until: retainUntil,
               return_to: 'detail',
             });
           }}
@@ -1842,6 +2021,22 @@ function ProjectDetailContent({
             value={aiPolicy}
             onChange={(event) => setAiPolicy(event.target.value)}
           />
+          <label htmlFor="project-detail-retain-until">
+            Retain work record until <span className="optional">(optional)</span>
+          </label>
+          <input
+            id="project-detail-retain-until"
+            type="date"
+            name="retain_until"
+            value={retainUntil}
+            onChange={(event) => setRetainUntil(event.target.value)}
+            aria-describedby="project-retain-help"
+          />
+          <p id="project-retain-help" className="hint">
+            {parentType === 'course' && !retainUntil && courseRetainUntil
+              ? `Currently inheriting the Course retention date (${courseRetainUntil}). Set a date here to override it. Work records are never deleted automatically.`
+              : 'Optional end date for this project’s retention window. Work records are never deleted automatically.'}
+          </p>
           <div className="form-actions">
             <button type="submit" aria-disabled={s.busy}>
               {s.busy ? 'Saving…' : 'Save project details'}
@@ -1870,6 +2065,8 @@ function ProjectDetailContent({
         busy={s.busy}
         runAction={s.runAction}
         runDownload={s.runDownload}
+        announceStatus={s.announceStatus}
+        announceError={s.announceError}
       />
 
       <section className="projects-section" aria-labelledby="project-history-heading">

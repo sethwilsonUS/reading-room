@@ -14,6 +14,7 @@ Glossary alignment:
 from __future__ import annotations
 
 import copy
+import datetime as dt
 import re
 from typing import Any
 
@@ -48,6 +49,7 @@ MAX_READING_ISBN = 40
 MAX_READINGS_PER_COURSE = 500
 
 _ID_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,160}$')
+_ISO_DATE_RE = re.compile(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
 _UNSET: Any = object()
 
 
@@ -97,6 +99,29 @@ def _clean_requirement(value: Any) -> str:
     cleaned = value.strip().lower()
     if cleaned not in REQUIREMENT_LEVELS:
         raise ValueError("Reading requirement must be 'required' or 'recommended'.")
+    return cleaned
+
+
+def _clean_optional_date(value: Any, label: str = 'Retention date') -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f'{label} must be in YYYY-MM-DD format.')
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        raise ValueError(f'{label} cannot contain unpaired Unicode surrogate characters.') from None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f'{label} cannot contain control characters or line breaks.')
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if not _ISO_DATE_RE.fullmatch(cleaned):
+        raise ValueError(f'{label} must be in YYYY-MM-DD format.')
+    try:
+        dt.date.fromisoformat(cleaned)
+    except ValueError:
+        raise ValueError(f'{label} must be a valid calendar date in YYYY-MM-DD format.') from None
     return cleaned
 
 
@@ -167,6 +192,7 @@ def _validate_mapping(container: Any, key: str) -> dict[str, dict[str, Any]]:
         _validate_optional_str(record, 'archived_at', f'Record {item_id!r}', allow_none=True)
         _validate_optional_str(record, 'created_at', f'Record {item_id!r}', allow_none=True)
         _validate_optional_str(record, 'updated_at', f'Record {item_id!r}', allow_none=True)
+        cleaned_retain: Any = _UNSET
         if key == 'courses':
             if not isinstance(record.get('term'), str):
                 raise PolicyConfigurationError(
@@ -176,6 +202,11 @@ def _validate_mapping(container: Any, key: str) -> dict[str, dict[str, Any]]:
             if 'ai_policy_restrictions' in record:
                 try:
                     validate_restrictions(record['ai_policy_restrictions'])
+                except ValueError as exc:
+                    raise PolicyConfigurationError(str(exc)) from None
+            if 'retain_until' in record:
+                try:
+                    cleaned_retain = _clean_optional_date(record['retain_until'], f'Course {item_id!r} retain_until')
                 except ValueError as exc:
                     raise PolicyConfigurationError(str(exc)) from None
         elif key == 'series':
@@ -207,10 +238,57 @@ def _validate_mapping(container: Any, key: str) -> dict[str, dict[str, Any]]:
                         raise
                     except ValueError as exc:
                         raise PolicyConfigurationError(str(exc)) from None
+            if 'retain_until' in record:
+                try:
+                    cleaned_retain = _clean_optional_date(record['retain_until'], f'Project {item_id!r} retain_until')
+                except ValueError as exc:
+                    raise PolicyConfigurationError(str(exc)) from None
             if 'work_record_enabled' in record and record['work_record_enabled'] is not None and not isinstance(record['work_record_enabled'], bool):
                 raise PolicyConfigurationError(
                     f'Project {item_id!r} in private projects store has an invalid work_record_enabled flag.'
                 )
+            if 'work_record_generation' in record:
+                raw_gen = record['work_record_generation']
+                if isinstance(raw_gen, bool) or not isinstance(raw_gen, int) or raw_gen < 0:
+                    raise PolicyConfigurationError(
+                        f'Project {item_id!r} in private projects store has an invalid work_record_generation.'
+                    )
+            if 'work_record_pending_delete' in record and record['work_record_pending_delete'] is not None:
+                pending_del = record['work_record_pending_delete']
+                target_gen = pending_del.get('target_generation') if isinstance(pending_del, dict) else None
+                expected_chain = pending_del.get('expected_chain') if isinstance(pending_del, dict) else None
+                chain_valid = expected_chain is None
+                if isinstance(expected_chain, dict):
+                    first_sha = expected_chain.get('first_line_sha256')
+                    log_size = expected_chain.get('log_byte_size')
+                    pending_first_sha = expected_chain.get('pending_first_line_sha256')
+                    file_hashes = expected_chain.get('file_hashes')
+                    chain_valid = (
+                        (first_sha is None or (isinstance(first_sha, str) and bool(re.fullmatch(r'[0-9a-f]{64}', first_sha))))
+                        and (log_size is None or (not isinstance(log_size, bool) and isinstance(log_size, int) and log_size >= 0))
+                        and (
+                            pending_first_sha is None
+                            or (isinstance(pending_first_sha, str) and bool(re.fullmatch(r'[0-9a-f]{64}', pending_first_sha)))
+                        )
+                        and isinstance(file_hashes, dict)
+                        and all(
+                            isinstance(k, str)
+                            and k in ('entries.jsonl', 'head.json', 'pending.json')
+                            and isinstance(v, str)
+                            and bool(re.fullmatch(r'[0-9a-f]{64}', v))
+                            for k, v in file_hashes.items()
+                        )
+                    )
+                if (
+                    not isinstance(pending_del, dict)
+                    or isinstance(target_gen, bool)
+                    or not isinstance(target_gen, int)
+                    or target_gen < 1
+                    or not chain_valid
+                ):
+                    raise PolicyConfigurationError(
+                        f'Project {item_id!r} in private projects store has an invalid work_record_pending_delete.'
+                    )
             if 'work_record_pending_event' in record and record['work_record_pending_event'] is not None:
                 pending_ev = record['work_record_pending_event']
                 target_updates = pending_ev.get('target_updates') if isinstance(pending_ev, dict) else None
@@ -258,7 +336,10 @@ def _validate_mapping(container: Any, key: str) -> dict[str, dict[str, Any]]:
                 raise PolicyConfigurationError(
                     f'Project {item_id!r} in private projects store cannot reference both a course and a series.'
                 )
-        result[item_id] = copy.deepcopy(record)
+        copied = copy.deepcopy(record)
+        if cleaned_retain is not _UNSET:
+            copied['retain_until'] = cleaned_retain
+        result[item_id] = copied
     return result
 
 
@@ -345,6 +426,7 @@ def _decorate_course(store: dict[str, Any], course: dict[str, Any]) -> dict[str,
         allow_none='ai_policy_restrictions' not in item,
     )
     item.setdefault('reading_list', [])
+    item['retain_until'] = _clean_optional_date(item.get('retain_until'), 'Course retention date')
     item['archived'] = bool(item.get('archived', False))
     active_count, archived_count = _project_counts(store, 'course_id', item['id'])
     item['reading_count'] = len(item['reading_list'])
@@ -367,6 +449,8 @@ def _decorate_series(store: dict[str, Any], series: dict[str, Any]) -> dict[str,
 def _decorate_project(store: dict[str, Any], project: dict[str, Any]) -> dict[str, Any]:
     item = copy.deepcopy(project)
     item.pop('work_record_pending_event', None)
+    item.pop('work_record_pending_delete', None)
+    item.pop('work_record_generation', None)
     item.setdefault('description', '')
     item.setdefault('ai_policy', '')
     item['archived'] = bool(item.get('archived', False))
@@ -383,6 +467,9 @@ def _decorate_project(store: dict[str, Any], project: dict[str, Any]) -> dict[st
         item['parent_term'] = course.get('term', '') if course else ''
         item['parent_archived'] = bool(course.get('archived', False)) if course else False
         item['course_ai_policy'] = course.get('ai_policy', '') if course else ''
+        item['course_retain_until'] = (
+            _clean_optional_date(course.get('retain_until'), 'Course retention date') if course else None
+        )
     elif series_id:
         series = store['series'].get(series_id)
         item['parent_type'] = 'series'
@@ -391,6 +478,7 @@ def _decorate_project(store: dict[str, Any], project: dict[str, Any]) -> dict[st
         item['parent_term'] = ''
         item['parent_archived'] = bool(series.get('archived', False)) if series else False
         item['course_ai_policy'] = ''
+        item['course_retain_until'] = None
         series_work_record = bool(series.get('work_record_enabled', False)) if series else False
     else:
         item['parent_type'] = None
@@ -399,6 +487,7 @@ def _decorate_project(store: dict[str, Any], project: dict[str, Any]) -> dict[st
         item['parent_term'] = ''
         item['parent_archived'] = False
         item['course_ai_policy'] = ''
+        item['course_retain_until'] = None
     resolved_policy = resolve_effective_project_policy(parent_course, item)
     item['ai_policy_restrictions'] = resolved_policy['project_restrictions']
     item['course_ai_policy_restrictions'] = resolved_policy['course_restrictions']
@@ -407,6 +496,17 @@ def _decorate_project(store: dict[str, Any], project: dict[str, Any]) -> dict[st
     item['ai_policy_restriction_sources'] = resolved_policy['restriction_sources']
     item['ai_policy_overrides'] = resolved_policy['all_overrides']
     item['active_ai_policy_overrides'] = resolved_policy['active_overrides']
+    own_retain = _clean_optional_date(item.get('retain_until'), 'Project retention date')
+    item['retain_until'] = own_retain
+    if own_retain:
+        item['effective_retain_until'] = own_retain
+        item['retain_until_source'] = 'project'
+    elif item['course_retain_until']:
+        item['effective_retain_until'] = item['course_retain_until']
+        item['retain_until_source'] = 'course'
+    else:
+        item['effective_retain_until'] = None
+        item['retain_until_source'] = 'unset'
     explicit_work_record = item.get('work_record_enabled')
     if explicit_work_record is True or explicit_work_record is False:
         item['work_record_enabled'] = explicit_work_record
@@ -499,11 +599,13 @@ def create_course(
     ai_policy: str = '',
     ai_policy_restrictions: dict[str, Any] | None = None,
     reading_list: list[dict[str, Any]] | None = None,
+    retain_until: str | None = None,
 ) -> dict[str, Any]:
     cleaned_term = _clean_line(term, 'Course term', maximum=MAX_TERM, required=True)
     cleaned_title = _clean_line(title, 'Course title', maximum=MAX_TITLE, required=True)
     cleaned_policy = _clean_multiline(ai_policy, 'Course AI policy', maximum=MAX_AI_POLICY)
     cleaned_restrictions = validate_restrictions(ai_policy_restrictions, allow_none=True)
+    cleaned_retain = _clean_optional_date(retain_until, 'Course retention date')
     stamp = now()
     readings: list[dict[str, Any]] = []
     if reading_list is not None:
@@ -519,6 +621,7 @@ def create_course(
         'title': cleaned_title,
         'ai_policy': cleaned_policy,
         'ai_policy_restrictions': cleaned_restrictions,
+        'retain_until': cleaned_retain,
         'reading_list': readings,
         'archived': False,
         'archived_at': None,
@@ -540,6 +643,7 @@ def update_course(
     term: Any = _UNSET,
     ai_policy: Any = _UNSET,
     ai_policy_restrictions: Any = _UNSET,
+    retain_until: Any = _UNSET,
 ) -> dict[str, Any]:
     cleaned_id = _clean_id(course_id, 'course')
     cleaned_title = _clean_line(title, 'Course title', maximum=MAX_TITLE, required=True) if title is not _UNSET else _UNSET
@@ -550,6 +654,7 @@ def update_course(
         if ai_policy_restrictions is not _UNSET
         else _UNSET
     )
+    cleaned_retain = _clean_optional_date(retain_until, 'Course retention date') if retain_until is not _UNSET else _UNSET
     with writer(lib.state):
         store = load_store(lib)
         course = _require_course(store, cleaned_id)
@@ -561,6 +666,8 @@ def update_course(
             course['ai_policy'] = cleaned_policy
         if cleaned_restrictions is not _UNSET:
             course['ai_policy_restrictions'] = cleaned_restrictions
+        if cleaned_retain is not _UNSET:
+            course['retain_until'] = cleaned_retain
         course['updated_at'] = now()
         _save_store(lib, store)
         return _decorate_course(store, course)
@@ -763,7 +870,7 @@ def update_series(
                 )
                 wr_store = work_record_store(lib)
                 for child in series_children:
-                    if child.get('work_record_pending_event'):
+                    if child.get('work_record_pending_delete') or child.get('work_record_pending_event'):
                         _flush_pending_governance_locked(lib, store, child, wr_store)
                     if child.get('work_record_enabled') is None:
                         _flush_pending_activities_locked(lib, wr_store, project_id=child['id'])
@@ -887,6 +994,7 @@ def _build_project_record_locked(
     ai_policy: str = '',
     ai_policy_restrictions: dict[str, Any] | None = None,
     work_record_enabled: bool | None = None,
+    retain_until: str | None = None,
     project_id: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Validate and construct a new project record in memory (caller holds writer lock)."""
@@ -896,6 +1004,7 @@ def _build_project_record_locked(
     cleaned_description = _clean_multiline(description, 'Project description', maximum=MAX_DESCRIPTION)
     cleaned_policy = _clean_multiline(ai_policy, 'Project AI policy', maximum=MAX_AI_POLICY)
     cleaned_restrictions = validate_restrictions(ai_policy_restrictions, allow_none=True)
+    cleaned_retain = _clean_optional_date(retain_until, 'Project retention date')
     resolved_course, resolved_series = _resolve_parent(store, course_id=course_id, series_id=series_id)
     stamp = now()
     resolved_id = _clean_id(project_id, 'project') if project_id is not None else uid('project')
@@ -909,6 +1018,7 @@ def _build_project_record_locked(
         'ai_policy_restrictions': cleaned_restrictions,
         'ai_policy_overrides': [],
         'work_record_enabled': work_record_enabled,
+        'retain_until': cleaned_retain,
         'archived': False,
         'archived_at': None,
         'created_at': stamp,
@@ -928,6 +1038,7 @@ def _apply_project_update_locked(
     course_id: Any = _UNSET,
     series_id: Any = _UNSET,
     work_record_enabled: Any = _UNSET,
+    retain_until: Any = _UNSET,
 ) -> dict[str, Any]:
     """Validate and apply metadata updates onto an in-memory project record (caller holds writer lock)."""
     cleaned_title = _clean_line(title, 'Project title', maximum=MAX_TITLE, required=True) if title is not _UNSET else _UNSET
@@ -938,6 +1049,7 @@ def _apply_project_update_locked(
         if ai_policy_restrictions is not _UNSET
         else _UNSET
     )
+    cleaned_retain = _clean_optional_date(retain_until, 'Project retention date') if retain_until is not _UNSET else _UNSET
     if work_record_enabled is not _UNSET and work_record_enabled is not None and not isinstance(work_record_enabled, bool):
         raise ValueError('Project work_record_enabled must be true, false, or null (default).')
     if course_id is not _UNSET or series_id is not _UNSET:
@@ -962,6 +1074,8 @@ def _apply_project_update_locked(
         project['ai_policy_restrictions'] = cleaned_restrictions
     if work_record_enabled is not _UNSET:
         project['work_record_enabled'] = work_record_enabled
+    if cleaned_retain is not _UNSET:
+        project['retain_until'] = cleaned_retain
     project['updated_at'] = now()
     return _decorate_project(store, project)
 
@@ -976,6 +1090,7 @@ def create_project(
     ai_policy: str = '',
     ai_policy_restrictions: dict[str, Any] | None = None,
     work_record_enabled: bool | None = None,
+    retain_until: str | None = None,
 ) -> dict[str, Any]:
     with writer(lib.state):
         store = load_store(lib)
@@ -988,6 +1103,7 @@ def create_project(
             ai_policy=ai_policy,
             ai_policy_restrictions=ai_policy_restrictions,
             work_record_enabled=work_record_enabled,
+            retain_until=retain_until,
         )
         store['projects'][record['id']] = record
         _save_store(lib, store)
@@ -1005,6 +1121,7 @@ def update_project(
     course_id: Any = _UNSET,
     series_id: Any = _UNSET,
     work_record_enabled: Any = _UNSET,
+    retain_until: Any = _UNSET,
     producer: str = 'reading_room',
 ) -> dict[str, Any]:
     if work_record_enabled is not _UNSET or course_id is not _UNSET or series_id is not _UNSET:
@@ -1019,6 +1136,7 @@ def update_project(
             course_id=course_id,
             series_id=series_id,
             work_record_enabled=work_record_enabled,
+            retain_until=retain_until,
             producer=producer,
         )
     cleaned_id = _clean_id(project_id, 'project')
@@ -1031,7 +1149,7 @@ def update_project(
             work_record_store,
         )
         wr_store = work_record_store(lib)
-        if project.get('work_record_pending_event'):
+        if project.get('work_record_pending_delete') or project.get('work_record_pending_event'):
             _flush_pending_governance_locked(lib, store, project, wr_store)
         _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
         decorated = _apply_project_update_locked(
@@ -1043,6 +1161,7 @@ def update_project(
             ai_policy_restrictions=ai_policy_restrictions,
             course_id=course_id,
             series_id=series_id,
+            retain_until=retain_until,
         )
         _save_store(lib, store)
         return decorated
@@ -1088,7 +1207,7 @@ def record_project_ai_override(
         project = _require_project(store, cleaned_id)
         if project.get('archived'):
             raise ValueError('Restore this archived project before recording a Project AI policy override.')
-        if project.get('work_record_pending_event'):
+        if project.get('work_record_pending_delete') or project.get('work_record_pending_event'):
             _flush_pending_governance_locked(lib, store, project, wr_store)
         _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
         existing_overrides = list(project.get('ai_policy_overrides') or [])
@@ -1182,7 +1301,7 @@ def revoke_project_ai_override(
         project = _require_project(store, cleaned_project_id)
         if project.get('archived'):
             raise ValueError('Restore this archived project before revoking a Project AI policy override.')
-        if project.get('work_record_pending_event'):
+        if project.get('work_record_pending_delete') or project.get('work_record_pending_event'):
             _flush_pending_governance_locked(lib, store, project, wr_store)
         _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_project_id)
         updated_overrides = copy.deepcopy(list(project.get('ai_policy_overrides') or []))
@@ -1263,7 +1382,7 @@ def archive_project(lib, project_id: str) -> dict[str, Any]:
             work_record_store,
         )
         wr_store = work_record_store(lib)
-        if project.get('work_record_pending_event'):
+        if project.get('work_record_pending_delete') or project.get('work_record_pending_event'):
             _flush_pending_governance_locked(lib, store, project, wr_store)
         _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
         if not project.get('archived'):
@@ -1286,7 +1405,7 @@ def unarchive_project(lib, project_id: str) -> dict[str, Any]:
             work_record_store,
         )
         wr_store = work_record_store(lib)
-        if project.get('work_record_pending_event'):
+        if project.get('work_record_pending_delete') or project.get('work_record_pending_event'):
             _flush_pending_governance_locked(lib, store, project, wr_store)
         _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
         if project.get('archived'):

@@ -3200,7 +3200,122 @@
     min-width: 0;
     max-width: 100%;
   }
-  .work-record-manual-form input[type='date'] {
+  .work-record-export-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 0.75rem 1rem;
+    margin-bottom: 0.5rem;
+  }
+  .work-record-export-controls > div {
+    flex: 1 1 13rem;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .work-record-export-controls select {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .work-record-export-submit {
+    flex: 0 0 auto;
+  }
+  .work-record-manual-form input[type='date'],
+  .projects-page input[type='date'] {
+    min-width: 0;
+    max-width: 100%;
+    width: 100%;
+  }
+  .work-record-section h2:focus-visible,
+  .work-record-redactions h3:focus-visible {
+    outline: 3px solid var(--focus);
+    outline-offset: 3px;
+  }
+  .work-record-redactions {
+    margin: 1.5rem 0;
+  }
+  .work-record-redaction-card .project-card-header h4 {
+    font-size: 1.15rem;
+    margin: 0;
+  }
+  .work-record-remove-redaction-form {
+    margin-top: 0.75rem;
+    padding-top: 0.75rem;
+    border-top: 1px solid var(--line);
+  }
+  .work-record-redaction-form select,
+  .work-record-redaction-form input {
+    min-width: 0;
+    max-width: 100%;
+    width: 100%;
+  }
+  .work-record-redaction-preview {
+    margin: 0.75rem 0 1rem;
+  }
+  .work-record-preview-box {
+    margin: 0.35rem 0 0.6rem;
+    padding: 0.65rem 0.8rem;
+    background: var(--paper-light);
+    color: var(--ink);
+    border: 1px solid var(--line);
+    border-radius: 3px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.88rem;
+    max-height: 14rem;
+    overflow-y: auto;
+  }
+  .work-record-retention-panel {
+    margin-top: 1.5rem;
+    border-left: 4px solid var(--binding);
+  }
+  .work-record-retention-warning h4 {
+    margin: 0 0 0.35rem;
+    font-size: 1.05rem;
+  }
+  .work-record-retention-warning p:last-child {
+    margin-bottom: 0;
+  }
+  button.danger-button {
+    background: var(--binding);
+    color: var(--button-ink);
+    border-color: var(--binding);
+  }
+  button.secondary.danger-button {
+    background: var(--paper-light);
+    color: var(--ink);
+    border: 2px solid var(--binding);
+  }
+  .work-record-dialog-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 200;
+    background: rgba(0, 0, 0, 0.65);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1rem;
+    overflow-y: auto;
+  }
+  .work-record-dialog {
+    width: 100%;
+    max-width: 38rem;
+    max-height: calc(100vh - 2rem);
+    overflow-y: auto;
+    padding: 1.35rem 1.45rem;
+    background: var(--paper-light);
+    color: var(--ink);
+    border: 2px solid var(--binding);
+    border-radius: 4px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+  }
+  .work-record-dialog h3 {
+    margin-top: 0;
+    font-size: 1.35rem;
+  }
+  .work-record-dialog input[type='text'] {
     min-width: 0;
     max-width: 100%;
     width: 100%;
@@ -3211,8 +3326,13 @@
     .project-card,
     .reading-entry,
     .work-record-panel,
-    .work-record-conversation {
+    .work-record-conversation,
+    .work-record-dialog {
       padding: 0.75rem 0.65rem;
+    }
+    .work-record-export-controls {
+      flex-direction: column;
+      align-items: stretch;
     }
   }
   .work-record-entry .project-card-header h4,
@@ -3353,7 +3473,10 @@
     :root[data-theme='high-contrast'] .work-record-panel,
     :root[data-theme='high-contrast'] .work-record-entry,
     :root[data-theme='high-contrast'] .work-record-conversation,
-    :root[data-theme='high-contrast'] .project-activity-bar {
+    :root[data-theme='high-contrast'] .project-activity-bar,
+    :root[data-theme='high-contrast'] .work-record-redaction-card,
+    :root[data-theme='high-contrast'] .work-record-preview-box,
+    :root[data-theme='high-contrast'] .work-record-dialog {
       border: 2px solid var(--control-border);
       box-shadow: none;
     }
@@ -3368,7 +3491,11 @@
     .work-record-panel,
     .work-record-entry,
     .work-record-conversation,
-    .project-activity-bar {
+    .project-activity-bar,
+    .work-record-redaction-card,
+    .work-record-preview-box,
+    .work-record-dialog,
+    button.danger-button {
       border: 1px solid CanvasText;
     }
   }
@@ -3387,6 +3514,11 @@
     .work-record-unlink-form,
     .project-activity-bar,
     .review-project-picker,
+    .work-record-redaction-form,
+    .work-record-remove-redaction-form,
+    .work-record-retention-panel,
+    .work-record-dialog-backdrop,
+    .danger-button,
     .live-regions {
       display: none !important;
     }
@@ -3402,7 +3534,8 @@
     .reading-entry,
     .work-record-panel,
     .work-record-entry,
-    .work-record-conversation {
+    .work-record-conversation,
+    .work-record-redaction-card {
       background: white;
       border: 1px solid #999;
       break-inside: avoid;

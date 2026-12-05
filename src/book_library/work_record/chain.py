@@ -13,6 +13,7 @@ from .models import (
     EXPECTED_PENDING_KEYS,
     GENESIS_HASH,
     MAX_SUMMARY,
+    RECORD_EVENT_ENTRY_TYPES,
     SCHEMA_VERSION,
     VerificationIssue,
     VerificationResult,
@@ -85,21 +86,30 @@ def build_entry(
         raise ValueError('First entry in a work record must link to the genesis hash.')
     resolved_actor = Actor.from_dict(actor)
     cleaned_type = validate_entry_type(entry_type)
-    resolved_category = (
-        validate_category(category)
-        if category is not None
-        else ('ai_assistance' if resolved_actor.kind == 'agent' or cleaned_type == 'manual_ai_entry' else 'author_work')
-    )
+    if category is not None:
+        resolved_category = validate_category(category)
+    elif cleaned_type in RECORD_EVENT_ENTRY_TYPES:
+        resolved_category = 'record_event'
+    elif resolved_actor.kind == 'agent' or cleaned_type in (
+        'manual_ai_entry',
+        'conversation_linked',
+        'conversation_unlinked',
+        'ai_revision',
+    ):
+        resolved_category = 'ai_assistance'
+    else:
+        resolved_category = 'author_work'
     cleaned_attestation = validate_attestation(attestation)
+    cleaned_producer = validate_producer(producer)
+    cleaned_summary = validate_line(summary, 'Entry summary', maximum=MAX_SUMMARY, required=True)
+    cleaned_details = validate_details(details)
     validate_entry_semantics(
         actor=resolved_actor,
         category=resolved_category,
         entry_type=cleaned_type,
         attestation=cleaned_attestation,
+        details=cleaned_details,
     )
-    cleaned_producer = validate_producer(producer)
-    cleaned_summary = validate_line(summary, 'Entry summary', maximum=MAX_SUMMARY, required=True)
-    cleaned_details = validate_details(details)
     cleaned_timestamp = validate_timestamp(timestamp or utc_now(), 'Entry timestamp')
     cleaned_entry_id = validate_identifier(entry_id or f'wre_{uuid.uuid4().hex[:20]}', 'entry')
 

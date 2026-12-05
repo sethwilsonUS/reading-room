@@ -1,5 +1,5 @@
-import { useRef, useState } from 'react';
-import { type Fields, type JsonObject, type UiPage } from '../api';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { apiGet, type Fields, type JsonObject, type UiPage } from '../api';
 import { humanize, number, object, records, text } from './AdminShared';
 
 type RunAction = (
@@ -7,12 +7,32 @@ type RunAction = (
   fields: Fields,
   options?: {
     onSuccess?: (page: UiPage) => void;
+    onError?: (message: string) => void;
     focusFallback?: () => HTMLElement | null;
     focusScope?: () => HTMLElement | null;
   },
 ) => Promise<UiPage | undefined>;
 
 type RunDownload = (path: string, fields: Fields, successMessage: string) => Promise<boolean>;
+
+interface ParsedTurnToolCall {
+  index: number;
+  name: string;
+  call_id: string;
+  args_text: string;
+}
+
+interface ParsedTurn {
+  index: number;
+  line_number: number;
+  speaker_role: string;
+  speaker_label: string;
+  record_type: string;
+  timestamp: string;
+  text: string;
+  thinking: string;
+  tool_calls: ParsedTurnToolCall[];
+}
 
 const CATEGORY_LABELS: Record<string, string> = {
   author_work: 'Author’s work',
@@ -48,6 +68,7 @@ const ENTRY_TYPE_LABELS: Record<string, string> = {
   work_record_enabled: 'Project work record enabled',
   work_record_disabled: 'Project work record paused',
   redaction: 'Visible export redaction',
+  redaction_removed: 'Visible export redaction removed',
   submission_seal: 'Submission seal',
   record_event: 'Record event',
 };
@@ -96,20 +117,160 @@ function entryHeading(entry: JsonObject): string {
   return `Entry #${seq}: ${typeLabel}`;
 }
 
+function entryTextFields(entry: JsonObject): { field: string; label: string; value: string }[] {
+  const fields: { field: string; label: string; value: string }[] = [];
+  const summaryVal = text(entry.summary).replace(/\r\n?/g, '\n');
+  if (summaryVal) {
+    fields.push({ field: 'summary', label: 'Summary (summary)', value: summaryVal });
+  }
+  const details = object(entry.details);
+  for (const key of Object.keys(details).sort()) {
+    const val = details[key];
+    if (typeof val === 'string' && val.length > 0) {
+      fields.push({
+        field: `details.${key}`,
+        label: `${humanize(key)} (details.${key})`,
+        value: val.replace(/\r\n?/g, '\n'),
+      });
+    }
+  }
+  return fields;
+}
+
+function turnTextFields(turn: ParsedTurn): { field: string; label: string; value: string }[] {
+  const fields: { field: string; label: string; value: string }[] = [];
+  if (turn.text.length > 0) {
+    fields.push({ field: 'text', label: 'Turn text (text)', value: turn.text });
+  }
+  if (turn.thinking.length > 0) {
+    fields.push({
+      field: 'thinking',
+      label: 'Model reasoning / thinking (thinking)',
+      value: turn.thinking,
+    });
+  }
+  for (const call of turn.tool_calls) {
+    if (call.args_text.length > 0) {
+      fields.push({
+        field: `tool_call.${call.index}.args`,
+        label: `Tool call #${call.index} (${call.name}) arguments`,
+        value: call.args_text,
+      });
+    }
+  }
+  return fields;
+}
+
+function parseConversationTurnsResponse(raw: unknown): ParsedTurn[] | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const payload = raw as Record<string, unknown>;
+  if (!Array.isArray(payload.turns)) return null;
+  const parsed: ParsedTurn[] = [];
+  for (const item of payload.turns) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.index !== 'number' || !Number.isInteger(rec.index) || rec.index < 1) return null;
+    if (typeof rec.line_number !== 'number' || !Number.isInteger(rec.line_number)) return null;
+    if (typeof rec.text !== 'string' || typeof rec.thinking !== 'string') return null;
+    const calls: ParsedTurnToolCall[] = [];
+    if (Array.isArray(rec.tool_calls)) {
+      for (const callItem of rec.tool_calls) {
+        if (!callItem || typeof callItem !== 'object' || Array.isArray(callItem)) return null;
+        const c = callItem as Record<string, unknown>;
+        if (typeof c.index !== 'number' || !Number.isInteger(c.index)) return null;
+        if (typeof c.args_text !== 'string') return null;
+        calls.push({
+          index: c.index,
+          name: typeof c.name === 'string' ? c.name : 'tool',
+          call_id: typeof c.call_id === 'string' ? c.call_id : '',
+          args_text: c.args_text,
+        });
+      }
+    }
+    parsed.push({
+      index: rec.index,
+      line_number: rec.line_number,
+      speaker_role: typeof rec.speaker_role === 'string' ? rec.speaker_role : 'system',
+      speaker_label: typeof rec.speaker_label === 'string' ? rec.speaker_label : 'Turn',
+      record_type: typeof rec.record_type === 'string' ? rec.record_type : '',
+      timestamp: typeof rec.timestamp === 'string' ? rec.timestamp : '',
+      text: rec.text,
+      thinking: rec.thinking,
+      tool_calls: calls,
+    });
+  }
+  return parsed;
+}
+
+function redactionTargetLabel(item: JsonObject): string {
+  const kind = text(item.target_kind);
+  const field = text(item.field);
+  const start = number(item.start);
+  const end = number(item.end);
+  if (kind === 'conversation_turn') {
+    const cid = text(item.conversation_id);
+    const turn = number(item.turn_index);
+    return `Conversation ${cid}, turn ${turn} (${field}, chars ${start}–${end})`;
+  }
+  const targetSeq = number(item.target_seq);
+  const entryId = text(item.entry_id);
+  const prefix = targetSeq > 0 ? `Entry #${targetSeq} (${entryId})` : `Entry ${entryId}`;
+  return `${prefix} (${field}, chars ${start}–${end})`;
+}
+
+function codePointLength(value: string): number {
+  return Array.from(value).length;
+}
+
+function locateCodePointSpan(
+  haystack: string,
+  needle: string,
+): { start: number; end: number; length: number } | null {
+  const utf16Idx = haystack.indexOf(needle);
+  if (utf16Idx === -1) return null;
+  const start = Array.from(haystack.slice(0, utf16Idx)).length;
+  const length = Array.from(needle).length;
+  return { start, end: start + length, length };
+}
+
+function isElementVisibleForFocus(el: HTMLElement): boolean {
+  let cur: HTMLElement | null = el;
+  while (cur) {
+    if (cur.hasAttribute('hidden')) return false;
+    const style = window.getComputedStyle(cur);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    cur = cur.parentElement;
+  }
+  return true;
+}
+
+function getDialogFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(
+    container.querySelectorAll<HTMLElement>(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  ).filter((el) => isElementVisibleForFocus(el));
+}
+
 export function WorkRecordSection({
   project,
   workRecord,
   busy,
   runAction,
   runDownload,
+  announceStatus,
+  announceError,
 }: {
   project: JsonObject;
   workRecord: JsonObject;
   busy: boolean;
   runAction: RunAction;
   runDownload: RunDownload;
+  announceStatus?: (message: string) => void;
+  announceError?: (message: string) => void;
 }) {
   const projectId = text(project.id);
+  const projectTitle = text(project.title, projectId);
   const archived = project.archived === true;
   const enabled =
     typeof workRecord.enabled === 'boolean'
@@ -121,23 +282,56 @@ export function WorkRecordSection({
   const source = text(workRecord.source, text(project.work_record_source, 'default'));
   const verification = object(workRecord.verification);
   const summary = object(workRecord.summary);
-  const entries = records(workRecord.entries);
+  const retention = object(workRecord.retention);
+  const entries = useMemo(() => records(workRecord.entries), [workRecord.entries]);
   const issues = records(verification.issues);
-  const linkedConversations = records(workRecord.linked_conversations);
+  const linkedConversations = useMemo(
+    () => records(workRecord.linked_conversations),
+    [workRecord.linked_conversations],
+  );
   const availableConversations = records(workRecord.available_conversations);
   const archiveListAvailable = workRecord.available_conversations_available !== false;
+  const activeRedactions = records(workRecord.redactions);
+  const rawExportScopes = Array.isArray(workRecord.export_scopes)
+    ? Array.from(
+        new Set(
+          workRecord.export_scopes
+            .filter((item): item is string => typeof item === 'string')
+            .map((item) => item.trim())
+            .filter((item) => item.length > 0 && item !== 'all'),
+        ),
+      )
+    : [];
 
   const verificationStatus = text(verification.status, entries.length > 0 ? 'valid' : 'empty');
   const tampered = verification.valid === false;
   const verificationUnavailable =
     !tampered && (verificationStatus === 'unavailable' || verification.valid === null);
+  const valid = !tampered && !verificationUnavailable;
   const entryCount = number(verification.entry_count, entries.length);
   const headHash = text(verification.head_hash);
+  const hasRecordFiles = verificationUnavailable
+    ? false
+    : typeof workRecord.has_record_files === 'boolean'
+      ? workRecord.has_record_files
+      : entryCount > 0 || tampered;
+
+  const retentionSummary = verificationUnavailable
+    ? 'Unavailable (refresh needed)'
+    : text(
+        retention.status_summary,
+        'No retention date set. Work records are never deleted automatically.',
+      );
+  const retentionWarnOnDelete = !verificationUnavailable && retention.warn_on_delete === true;
+  const retentionWarningTitle = text(retention.warning_title, 'Retention warning');
+  const retentionWarningMessage = text(retention.warning_message);
+  const retentionWindowState = text(retention.window_state, 'unset');
 
   const [manualDate, setManualDate] = useState('');
   const [manualTool, setManualTool] = useState('');
   const [manualDescription, setManualDescription] = useState('');
   const [exportFormat, setExportFormat] = useState<'html' | 'markdown'>('html');
+  const [rawExportScope, setRawExportScope] = useState('all');
 
   const [convSourcePath, setConvSourcePath] = useState('');
   const [convFormat, setConvFormat] = useState<'auto' | 'antigravity' | 'codex'>('auto');
@@ -152,23 +346,399 @@ export function WorkRecordSection({
     | { kind: 'link' }
     | { kind: 'unlink'; conversationId: string }
     | { kind: 'manual' }
+    | { kind: 'redact' }
+    | { kind: 'remove_redaction'; redactionId: string }
+    | { kind: 'delete' }
     | null
   >(null);
 
+  // Redaction form state
+  const [redactTargetKind, setRedactTargetKind] = useState<'entry' | 'conversation_turn'>('entry');
+  const [rawRedactEntryId, setRawRedactEntryId] = useState('');
+  const [rawRedactEntryField, setRawRedactEntryField] = useState('');
+  const [rawRedactConvId, setRawRedactConvId] = useState('');
+  const [loadedTurnsState, setLoadedTurnsState] = useState<{
+    conversationId: string;
+    turns: ParsedTurn[];
+    loading: boolean;
+    error: string;
+  }>({ conversationId: '', turns: [], loading: false, error: '' });
+  const [rawRedactTurnIndex, setRawRedactTurnIndex] = useState('');
+  const [rawRedactTurnField, setRawRedactTurnField] = useState('');
+  const [redactFindText, setRedactFindText] = useState('');
+  const [redactStart, setRedactStart] = useState('');
+  const [redactEnd, setRedactEnd] = useState('');
+  const [redactScope, setRedactScope] = useState('all');
+  const [redactReason, setRedactReason] = useState('');
+  const [removeRedactionReasons, setRemoveRedactionReasons] = useState<Record<string, string>>({});
+  const [localHelperStatus, setLocalHelperStatus] = useState('');
+
+  const redactDraftRef = useRef({
+    findText: redactFindText,
+    start: redactStart,
+    end: redactEnd,
+  });
+  redactDraftRef.current = {
+    findText: redactFindText,
+    start: redactStart,
+    end: redactEnd,
+  };
+
+  // Delete confirmation dialog state
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [deleteConfirmInput, setDeleteConfirmInput] = useState('');
+  const [deleteAckRisk, setDeleteAckRisk] = useState(false);
+  const [deleteDialogError, setDeleteDialogError] = useState('');
+  const [deleteDialogErrorField, setDeleteDialogErrorField] = useState<
+    'confirm' | 'ack' | 'both' | null
+  >(null);
+
+  const announceErrorRef = useRef(announceError);
+  useEffect(() => {
+    announceErrorRef.current = announceError;
+  }, [announceError]);
+
+  const mountedRef = useRef(false);
+  const turnsReqIdRef = useRef(0);
+  const openFocusFrameRef = useRef<number | null>(null);
+  const closeFocusFrameRef = useRef<number | null>(null);
+  const helperFrameRef = useRef<number | null>(null);
+  const dialogErrorFrameRef = useRef<number | null>(null);
+
+  const workRecordHeadingRef = useRef<HTMLHeadingElement>(null);
   const toggleButtonRef = useRef<HTMLButtonElement>(null);
   const verifyButtonRef = useRef<HTMLButtonElement>(null);
   const manualSubmitRef = useRef<HTMLButtonElement>(null);
   const conversationsHeadingRef = useRef<HTMLHeadingElement>(null);
   const importSubmitRef = useRef<HTMLButtonElement>(null);
+  const redactionsHeadingRef = useRef<HTMLHeadingElement>(null);
+  const redactSubmitRef = useRef<HTMLButtonElement>(null);
+  const deleteTriggerRef = useRef<HTMLButtonElement>(null);
+  const deleteDialogRef = useRef<HTMLDivElement>(null);
+  const deleteConfirmInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (openFocusFrameRef.current !== null) cancelAnimationFrame(openFocusFrameRef.current);
+      if (closeFocusFrameRef.current !== null) cancelAnimationFrame(closeFocusFrameRef.current);
+      if (helperFrameRef.current !== null) cancelAnimationFrame(helperFrameRef.current);
+      if (dialogErrorFrameRef.current !== null) cancelAnimationFrame(dialogErrorFrameRef.current);
+    };
+  }, []);
+
+  function clearHelperStatus() {
+    if (helperFrameRef.current !== null) {
+      cancelAnimationFrame(helperFrameRef.current);
+      helperFrameRef.current = null;
+    }
+    setLocalHelperStatus('');
+  }
+
+  function announceHelper(message: string) {
+    if (helperFrameRef.current !== null) {
+      cancelAnimationFrame(helperFrameRef.current);
+      helperFrameRef.current = null;
+    }
+    setLocalHelperStatus('');
+    announceStatus?.(message);
+    if (!message) return;
+    helperFrameRef.current = requestAnimationFrame(() => {
+      helperFrameRef.current = null;
+      if (mountedRef.current) setLocalHelperStatus(message);
+    });
+  }
+
+  const announceDialogError = useCallback(
+    (message: string, field: 'confirm' | 'ack' | 'both' | null = null) => {
+      if (dialogErrorFrameRef.current !== null) {
+        cancelAnimationFrame(dialogErrorFrameRef.current);
+        dialogErrorFrameRef.current = null;
+      }
+      setDeleteDialogError('');
+      setDeleteDialogErrorField(message ? field : null);
+      if (!message) return;
+      dialogErrorFrameRef.current = requestAnimationFrame(() => {
+        dialogErrorFrameRef.current = null;
+        if (mountedRef.current) setDeleteDialogError(message);
+      });
+    },
+    [],
+  );
 
   const encodedId = encodeURIComponent(projectId);
   const activeConvAction = busy ? pendingConvAction : null;
+  const effectiveExportScope = verificationUnavailable
+    ? rawExportScope
+    : rawExportScope === 'all' || rawExportScopes.includes(rawExportScope)
+      ? rawExportScope
+      : 'all';
   const selectedExistingId = availableConversations.some(
     (item) => text(item.conversation_id) === rawExistingId,
   )
     ? rawExistingId
     : text(availableConversations[0]?.conversation_id);
   const selectedExistingNote = selectedExistingId ? (existingNotes[selectedExistingId] ?? '') : '';
+
+  // Eligible entries for redaction (exclude redaction audit entries themselves)
+  const redactableEntries = useMemo(
+    () =>
+      entries.filter((entry) => {
+        const entryType = text(entry.entry_type);
+        if (entryType === 'redaction' || entryType === 'redaction_removed') return false;
+        return entryTextFields(entry).length > 0;
+      }),
+    [entries],
+  );
+
+  const effectiveTargetKind: 'entry' | 'conversation_turn' =
+    redactTargetKind === 'conversation_turn' && linkedConversations.length > 0
+      ? 'conversation_turn'
+      : 'entry';
+
+  const selectedRedactEntry =
+    redactableEntries.find((entry) => text(entry.entry_id) === rawRedactEntryId) ??
+    redactableEntries[0];
+  const selectedRedactEntryId = selectedRedactEntry ? text(selectedRedactEntry.entry_id) : '';
+  const selectedEntryFields = useMemo(
+    () => (selectedRedactEntry ? entryTextFields(selectedRedactEntry) : []),
+    [selectedRedactEntry],
+  );
+  const defaultEntryField =
+    selectedEntryFields.find((f) => f.field === 'details.description')?.field ??
+    selectedEntryFields[0]?.field ??
+    '';
+  const selectedEntryFieldObj =
+    selectedEntryFields.find((f) => f.field === rawRedactEntryField) ??
+    selectedEntryFields.find((f) => f.field === defaultEntryField) ??
+    selectedEntryFields[0];
+  const selectedEntryField = selectedEntryFieldObj?.field ?? '';
+
+  const selectedRedactConvId = linkedConversations.some(
+    (conv) => text(conv.conversation_id) === rawRedactConvId,
+  )
+    ? rawRedactConvId
+    : text(linkedConversations[0]?.conversation_id);
+
+  // Fetch linked conversation turns on demand with AbortController cleanup
+  useEffect(() => {
+    if (
+      effectiveTargetKind !== 'conversation_turn' ||
+      !selectedRedactConvId ||
+      archived ||
+      !enabled ||
+      !valid
+    ) {
+      return;
+    }
+    const controller = new AbortController();
+    const reqId = ++turnsReqIdRef.current;
+    setLoadedTurnsState({
+      conversationId: selectedRedactConvId,
+      turns: [],
+      loading: true,
+      error: '',
+    });
+
+    void apiGet<unknown>(
+      `/api/projects/${encodedId}/work-record/conversations/${encodeURIComponent(selectedRedactConvId)}/turns`,
+      controller.signal,
+    )
+      .then((payload) => {
+        if (controller.signal.aborted || turnsReqIdRef.current !== reqId) return;
+        const parsed = parseConversationTurnsResponse(payload);
+        if (!parsed) {
+          const msg = 'Received an unexpected turn listing from the local server.';
+          setLoadedTurnsState({
+            conversationId: selectedRedactConvId,
+            turns: [],
+            loading: false,
+            error: msg,
+          });
+          announceErrorRef.current?.(msg);
+          return;
+        }
+        setLoadedTurnsState({
+          conversationId: selectedRedactConvId,
+          turns: parsed,
+          loading: false,
+          error: '',
+        });
+      })
+      .catch((caught: unknown) => {
+        if (controller.signal.aborted || turnsReqIdRef.current !== reqId) return;
+        if (caught instanceof DOMException && caught.name === 'AbortError') return;
+        const msg =
+          caught instanceof Error
+            ? caught.message
+            : 'Could not load turns for this archived conversation.';
+        setLoadedTurnsState({
+          conversationId: selectedRedactConvId,
+          turns: [],
+          loading: false,
+          error: msg,
+        });
+        announceErrorRef.current?.(msg);
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [effectiveTargetKind, selectedRedactConvId, encodedId, archived, enabled, valid]);
+
+  const activeConversationTurns = useMemo(
+    () => (loadedTurnsState.conversationId === selectedRedactConvId ? loadedTurnsState.turns : []),
+    [loadedTurnsState.conversationId, loadedTurnsState.turns, selectedRedactConvId],
+  );
+  const turnsLoading =
+    effectiveTargetKind === 'conversation_turn' &&
+    loadedTurnsState.conversationId === selectedRedactConvId &&
+    loadedTurnsState.loading;
+  const turnsError =
+    effectiveTargetKind === 'conversation_turn' &&
+    loadedTurnsState.conversationId === selectedRedactConvId
+      ? loadedTurnsState.error
+      : '';
+
+  const redactableTurns = useMemo(
+    () => activeConversationTurns.filter((turn) => turnTextFields(turn).length > 0),
+    [activeConversationTurns],
+  );
+  const selectedTurn =
+    redactableTurns.find((turn) => String(turn.index) === rawRedactTurnIndex) ?? redactableTurns[0];
+  const selectedTurnIndexStr = selectedTurn ? String(selectedTurn.index) : '';
+  const selectedTurnFields = useMemo(
+    () => (selectedTurn ? turnTextFields(selectedTurn) : []),
+    [selectedTurn],
+  );
+  const selectedTurnFieldObj =
+    selectedTurnFields.find((f) => f.field === rawRedactTurnField) ?? selectedTurnFields[0];
+  const selectedTurnField = selectedTurnFieldObj?.field ?? '';
+
+  const previewText =
+    effectiveTargetKind === 'entry'
+      ? (selectedEntryFieldObj?.value ?? '')
+      : (selectedTurnFieldObj?.value ?? '');
+  const previewCodePointLength = useMemo(() => codePointLength(previewText), [previewText]);
+
+  const showDeleteDialog = deleteDialogOpen && !verificationUnavailable;
+
+  // Dialog open/close focus management
+  useEffect(() => {
+    if (!showDeleteDialog) return;
+    if (closeFocusFrameRef.current !== null) {
+      cancelAnimationFrame(closeFocusFrameRef.current);
+      closeFocusFrameRef.current = null;
+    }
+    if (openFocusFrameRef.current !== null) cancelAnimationFrame(openFocusFrameRef.current);
+    openFocusFrameRef.current = requestAnimationFrame(() => {
+      openFocusFrameRef.current = null;
+      if (mountedRef.current) {
+        deleteConfirmInputRef.current?.focus();
+      }
+    });
+    return () => {
+      if (openFocusFrameRef.current !== null) {
+        cancelAnimationFrame(openFocusFrameRef.current);
+        openFocusFrameRef.current = null;
+      }
+    };
+  }, [showDeleteDialog]);
+
+  function openDeleteDialog() {
+    if (busy || verificationUnavailable) return;
+    setDeleteConfirmInput('');
+    setDeleteAckRisk(false);
+    announceDialogError('');
+    setDeleteDialogOpen(true);
+  }
+
+  const closeDeleteDialog = useCallback(
+    (restoreTriggerFocus: boolean) => {
+      if (busy) return;
+      setDeleteDialogOpen(false);
+      announceDialogError('');
+      if (restoreTriggerFocus) {
+        if (closeFocusFrameRef.current !== null) cancelAnimationFrame(closeFocusFrameRef.current);
+        closeFocusFrameRef.current = requestAnimationFrame(() => {
+          closeFocusFrameRef.current = null;
+          if (!mountedRef.current) return;
+          const active = document.activeElement;
+          if (!active || active === document.body || !document.contains(active)) {
+            deleteTriggerRef.current?.focus();
+          }
+        });
+      }
+    },
+    [busy, announceDialogError],
+  );
+
+  // Document-level Escape and focus trap while delete confirmation alertdialog is open
+  useEffect(() => {
+    if (!showDeleteDialog) return;
+    function onDocumentKeyDown(event: globalThis.KeyboardEvent) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeDeleteDialog(true);
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const container = deleteDialogRef.current;
+      if (!container) return;
+      const focusable = getDialogFocusableElements(container);
+      if (focusable.length === 0) {
+        event.preventDefault();
+        container.focus();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const insideDialog = active !== null && container.contains(active);
+      if (!insideDialog || active === container) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+        return;
+      }
+      if (event.shiftKey && active === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+    document.addEventListener('keydown', onDocumentKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onDocumentKeyDown);
+    };
+  }, [showDeleteDialog, closeDeleteDialog]);
+
+  function handleLocateSpan() {
+    if (!redactFindText) {
+      announceHelper('Enter text to locate within the selected field preview.');
+      return;
+    }
+    if (!previewText) {
+      setRedactStart('');
+      setRedactEnd('');
+      announceHelper('No target field text is loaded to search.');
+      return;
+    }
+    const located = locateCodePointSpan(previewText, redactFindText);
+    if (!located) {
+      setRedactStart('');
+      setRedactEnd('');
+      announceHelper('That exact text was not found in the selected field.');
+      return;
+    }
+    setRedactStart(String(located.start));
+    setRedactEnd(String(located.end));
+    announceHelper(
+      `Selected characters ${located.start} to ${located.end} (${located.length} ${located.length === 1 ? 'character' : 'characters'}).`,
+    );
+  }
 
   const manualAiCount = number(summary.manual_ai_count);
   const agentActionCount = number(summary.agent_action_count);
@@ -183,7 +753,9 @@ export function WorkRecordSection({
     <section className="projects-section work-record-section" aria-labelledby="work-record-heading">
       <div className="projects-section-header">
         <div>
-          <h2 id="work-record-heading">Project work record</h2>
+          <h2 id="work-record-heading" ref={workRecordHeadingRef} tabIndex={-1}>
+            Project work record
+          </h2>
           <p className="hint">
             Append-only, hash-chained account of the author’s own work and AI assistance, stored in
             private <code>.library</code> state and never deleted automatically.
@@ -222,6 +794,17 @@ export function WorkRecordSection({
               ))}
             </ul>
           )}
+        </aside>
+      )}
+
+      {verificationUnavailable && (
+        <aside className="notice" aria-labelledby="work-record-refresh-heading">
+          <h3 id="work-record-refresh-heading">Work record refresh needed</h3>
+          <p>
+            The latest verification status, redactions, linked conversations, and retention rules
+            could not be reloaded. Reload the page before recording further changes or deleting this
+            work record.
+          </p>
         </aside>
       )}
 
@@ -267,6 +850,16 @@ export function WorkRecordSection({
                 ? 'Unavailable (refresh needed)'
                 : linkedConversations.length}
             </dd>
+          </div>
+          <div>
+            <dt>Active export redactions</dt>
+            <dd>
+              {verificationUnavailable ? 'Unavailable (refresh needed)' : activeRedactions.length}
+            </dd>
+          </div>
+          <div>
+            <dt>Retention</dt>
+            <dd>{retentionSummary}</dd>
           </div>
           <div>
             <dt>Total chained entries</dt>
@@ -333,42 +926,593 @@ export function WorkRecordSection({
           </button>
         </div>
 
-        <form
-          className="work-record-export-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (busy) return;
-            const label = exportFormat === 'html' ? 'HTML' : 'Markdown';
-            void runDownload(
-              `/projects/${encodedId}/work-record/export`,
-              { format: exportFormat },
-              `Exported Project work record as ${label}.`,
-            );
-          }}
-        >
-          <label htmlFor="work-record-export-format">Export readable timeline</label>
-          <div className="work-record-export-row">
-            <select
-              id="work-record-export-format"
-              name="format"
-              value={exportFormat}
-              onChange={(event) =>
-                setExportFormat(event.target.value === 'markdown' ? 'markdown' : 'html')
-              }
-            >
-              <option value="html">Screen-reader HTML (.html)</option>
-              <option value="markdown">Markdown (.md)</option>
-            </select>
-            <button type="submit" className="secondary" aria-disabled={busy}>
-              Export work record
-            </button>
-          </div>
+        {verificationUnavailable ? (
           <p className="hint">
-            Exports place a process summary of the author’s own work first, followed by AI
-            assistance, any linked agent conversations in full, and the complete hash-chained
-            timeline.
+            Reload the page to refresh the work record and its active export redactions before
+            exporting.
           </p>
-        </form>
+        ) : (
+          <form
+            className="work-record-export-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (busy) return;
+              const label = exportFormat === 'html' ? 'HTML' : 'Markdown';
+              const scopeSuffix =
+                effectiveExportScope === 'all' ? '' : ` (scope: ${effectiveExportScope})`;
+              void runDownload(
+                `/projects/${encodedId}/work-record/export`,
+                { format: exportFormat, export_scope: effectiveExportScope },
+                `Exported Project work record as ${label}${scopeSuffix}.`,
+              );
+            }}
+          >
+            <div className="work-record-export-controls">
+              <div>
+                <label htmlFor="work-record-export-format">Export readable timeline</label>
+                <select
+                  id="work-record-export-format"
+                  name="format"
+                  value={exportFormat}
+                  onChange={(event) =>
+                    setExportFormat(event.target.value === 'markdown' ? 'markdown' : 'html')
+                  }
+                >
+                  <option value="html">Screen-reader HTML (.html)</option>
+                  <option value="markdown">Markdown (.md)</option>
+                </select>
+              </div>
+              {rawExportScopes.length > 0 && (
+                <div>
+                  <label htmlFor="work-record-export-scope">Export redaction scope</label>
+                  <select
+                    id="work-record-export-scope"
+                    name="export_scope"
+                    value={effectiveExportScope}
+                    onChange={(event) => setRawExportScope(event.target.value)}
+                  >
+                    <option value="all">All exports (global redactions only)</option>
+                    {rawExportScopes.map((scope) => (
+                      <option key={scope} value={scope}>
+                        {scope} (global + scope redactions)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              <div className="work-record-export-submit">
+                <button type="submit" className="secondary" aria-disabled={busy}>
+                  Export work record
+                </button>
+              </div>
+            </div>
+            <p className="hint">
+              Exports place a process summary of the author’s own work first, followed by AI
+              assistance, any linked agent conversations in full, and the complete hash-chained
+              timeline. Active redactions for the selected scope appear as visible labelled markers
+              while original bytes remain intact.
+            </p>
+          </form>
+        )}
+      </div>
+
+      <div className="work-record-redactions">
+        <h3 ref={redactionsHeadingRef} id="work-record-redactions-heading" tabIndex={-1}>
+          Visible export redactions
+        </h3>
+        <p className="hint">
+          Redact an exact character span for one export scope or all exports without altering the
+          record. Each redaction and removal is appended as a hash-chained audit entry; original
+          bytes stay intact in the chain and archived transcripts.
+        </p>
+
+        {localHelperStatus ? <p className="hint">{localHelperStatus}</p> : null}
+
+        {activeRedactions.length > 0 ? (
+          <ol className="project-card-list work-record-redaction-list">
+            {activeRedactions.map((red) => {
+              const rid = text(red.redaction_id);
+              const targetSummary = redactionTargetLabel(red);
+              const scope = text(red.export_scope, 'all');
+              const reason = text(red.reason);
+              const timestamp = text(red.timestamp);
+              const actor = object(red.actor);
+              const spanDigest = text(red.span_sha256);
+              const seq = number(red.seq);
+              const cardHeadingId = `redaction-${rid}-heading`;
+              const removeReason = removeRedactionReasons[rid] ?? '';
+              return (
+                <li key={rid}>
+                  <article
+                    className="project-card work-record-redaction-card"
+                    aria-labelledby={cardHeadingId}
+                  >
+                    <div className="project-card-header">
+                      <h4 id={cardHeadingId}>
+                        Entry #{seq}: {targetSummary}
+                      </h4>
+                      <span className="status-badge">
+                        {scope === 'all' ? 'All exports' : `Export scope: ${scope}`}
+                      </span>
+                    </div>
+                    <dl className="work-record-entry-meta">
+                      <div>
+                        <dt>Redaction ID</dt>
+                        <dd>
+                          <code>{rid}</code>
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Recorded by</dt>
+                        <dd>{actorLabel(actor)}</dd>
+                      </div>
+                      {timestamp && (
+                        <div>
+                          <dt>Recorded (UTC)</dt>
+                          <dd>
+                            <time dateTime={timestamp}>{timestamp}</time>
+                          </dd>
+                        </div>
+                      )}
+                      {reason && (
+                        <div>
+                          <dt>Reason</dt>
+                          <dd>{reason}</dd>
+                        </div>
+                      )}
+                      {spanDigest && (
+                        <div>
+                          <dt>Redacted span SHA-256</dt>
+                          <dd>
+                            <code className="work-record-hash">{spanDigest}</code>
+                          </dd>
+                        </div>
+                      )}
+                    </dl>
+                    {!archived && enabled && valid && (
+                      <form
+                        className="work-record-remove-redaction-form"
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          if (busy) return;
+                          const submittedRemoveReason = removeReason;
+                          setPendingConvAction({ kind: 'remove_redaction', redactionId: rid });
+                          void runAction(
+                            `/projects/${encodedId}/work-record/redactions/remove`,
+                            {
+                              redaction_id: rid,
+                              reason: submittedRemoveReason,
+                            },
+                            {
+                              onSuccess: () => {
+                                setRemoveRedactionReasons((prev) => {
+                                  if ((prev[rid] ?? '') !== submittedRemoveReason) return prev;
+                                  const next = { ...prev };
+                                  delete next[rid];
+                                  return next;
+                                });
+                              },
+                              focusFallback: () => redactionsHeadingRef.current,
+                            },
+                          ).finally(() => {
+                            if (mountedRef.current) {
+                              setPendingConvAction((cur) =>
+                                cur?.kind === 'remove_redaction' && cur.redactionId === rid
+                                  ? null
+                                  : cur,
+                              );
+                            }
+                          });
+                        }}
+                      >
+                        <label htmlFor={`remove-redaction-reason-${rid}`}>
+                          Removal reason <span className="optional">(optional)</span>{' '}
+                          <span className="visually-hidden">for redaction {rid}</span>
+                        </label>
+                        <div className="work-record-unlink-row">
+                          <input
+                            id={`remove-redaction-reason-${rid}`}
+                            type="text"
+                            name="reason"
+                            maxLength={1000}
+                            aria-describedby={cardHeadingId}
+                            value={removeReason}
+                            onChange={(event) =>
+                              setRemoveRedactionReasons((prev) => ({
+                                ...prev,
+                                [rid]: event.target.value,
+                              }))
+                            }
+                            placeholder="Optional reason recorded when removing this redaction"
+                          />
+                          <button
+                            type="submit"
+                            className="secondary"
+                            aria-disabled={busy}
+                            aria-describedby={cardHeadingId}
+                          >
+                            {activeConvAction?.kind === 'remove_redaction' &&
+                            activeConvAction.redactionId === rid ? (
+                              <>
+                                Removing… <span className="visually-hidden">({rid})</span>
+                              </>
+                            ) : (
+                              <>
+                                Remove redaction <span className="visually-hidden">({rid})</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </article>
+                </li>
+              );
+            })}
+          </ol>
+        ) : verificationUnavailable ? (
+          <p className="hint">
+            Active export redactions could not be refreshed. Reload the page to view the latest
+            redactions.
+          </p>
+        ) : (
+          <p className="hint">No active export redactions on this project work record.</p>
+        )}
+
+        <div className="projects-subform work-record-redaction-form">
+          <h4 id="add-redaction-heading">Add a visible export redaction</h4>
+          {archived ? (
+            <p className="hint">
+              Restore this archived project before recording new redactions. Existing redactions
+              remain verifiable and applied on export.
+            </p>
+          ) : !enabled ? (
+            <p className="hint">
+              Enable the Project work record above before recording export redactions.
+            </p>
+          ) : verificationUnavailable ? (
+            <p className="hint">
+              Reload the page to refresh the work record before recording further export redactions.
+            </p>
+          ) : tampered ? (
+            <p className="hint">
+              New redactions cannot be appended while hash-chain verification is failing.
+            </p>
+          ) : redactableEntries.length === 0 && linkedConversations.length === 0 ? (
+            <p className="hint">
+              Record an entry or link an agent conversation before creating an export redaction.
+            </p>
+          ) : (
+            <form
+              className="editor-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (busy) return;
+                if (effectiveTargetKind === 'conversation_turn') {
+                  if (turnsLoading) {
+                    announceError?.('Wait for the conversation turns to finish loading first.');
+                    return;
+                  }
+                  if (!selectedTurnIndexStr || !selectedTurnField) {
+                    announceError?.(
+                      'Select a conversation turn with text before recording a redaction.',
+                    );
+                    return;
+                  }
+                }
+                const submittedFindText = redactFindText;
+                const submittedStart = redactStart;
+                const submittedEnd = redactEnd;
+                const submittedScope = redactScope.trim() || 'all';
+                const submittedReason = redactReason;
+                const fields: Fields =
+                  effectiveTargetKind === 'entry'
+                    ? {
+                        target_kind: 'entry',
+                        entry_id: selectedRedactEntryId,
+                        field: selectedEntryField,
+                        start: submittedStart,
+                        end: submittedEnd,
+                        export_scope: submittedScope,
+                        reason: submittedReason,
+                      }
+                    : {
+                        target_kind: 'conversation_turn',
+                        conversation_id: selectedRedactConvId,
+                        turn_index: selectedTurnIndexStr,
+                        field: selectedTurnField,
+                        start: submittedStart,
+                        end: submittedEnd,
+                        export_scope: submittedScope,
+                        reason: submittedReason,
+                      };
+                setPendingConvAction({ kind: 'redact' });
+                void runAction(`/projects/${encodedId}/work-record/redactions`, fields, {
+                  onSuccess: () => {
+                    const current = redactDraftRef.current;
+                    const helperUntouched =
+                      current.findText === submittedFindText &&
+                      current.start === submittedStart &&
+                      current.end === submittedEnd;
+                    setRedactFindText((prev) => (prev === submittedFindText ? '' : prev));
+                    setRedactStart((prev) => (prev === submittedStart ? '' : prev));
+                    setRedactEnd((prev) => (prev === submittedEnd ? '' : prev));
+                    setRedactReason((prev) => (prev === submittedReason ? '' : prev));
+                    if (helperUntouched) clearHelperStatus();
+                  },
+                  focusFallback: () => redactSubmitRef.current,
+                }).finally(() => {
+                  if (mountedRef.current) {
+                    setPendingConvAction((cur) => (cur?.kind === 'redact' ? null : cur));
+                  }
+                });
+              }}
+            >
+              <div className="form-grid">
+                <div>
+                  <label htmlFor="redaction-target-kind">Redaction target type</label>
+                  <select
+                    id="redaction-target-kind"
+                    name="target_kind"
+                    value={effectiveTargetKind}
+                    onChange={(event) => {
+                      const next =
+                        event.target.value === 'conversation_turn' ? 'conversation_turn' : 'entry';
+                      setRedactTargetKind(next);
+                      setRedactFindText('');
+                      setRedactStart('');
+                      setRedactEnd('');
+                      clearHelperStatus();
+                    }}
+                  >
+                    <option value="entry">Work-record entry</option>
+                    {linkedConversations.length > 0 && (
+                      <option value="conversation_turn">Linked conversation turn</option>
+                    )}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="redaction-export-scope">Export scope</label>
+                  <input
+                    id="redaction-export-scope"
+                    type="text"
+                    name="export_scope"
+                    maxLength={80}
+                    value={redactScope}
+                    onChange={(event) => setRedactScope(event.target.value)}
+                    placeholder="all or a named export (e.g., instructor-share)"
+                  />
+                </div>
+              </div>
+
+              {effectiveTargetKind === 'entry' ? (
+                <div className="form-grid">
+                  <div>
+                    <label htmlFor="redaction-entry-id">Entry to redact</label>
+                    <select
+                      id="redaction-entry-id"
+                      name="entry_id"
+                      value={selectedRedactEntryId}
+                      onChange={(event) => {
+                        setRawRedactEntryId(event.target.value);
+                        setRawRedactEntryField('');
+                        setRedactFindText('');
+                        setRedactStart('');
+                        setRedactEnd('');
+                        clearHelperStatus();
+                      }}
+                    >
+                      {redactableEntries.map((entry, idx) => {
+                        const eid = text(entry.entry_id);
+                        return (
+                          <option key={`${eid}-${idx}`} value={eid}>
+                            {entryHeading(entry)} ({eid})
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="redaction-entry-field">Field</label>
+                    <select
+                      id="redaction-entry-field"
+                      name="field"
+                      value={selectedEntryField}
+                      onChange={(event) => {
+                        setRawRedactEntryField(event.target.value);
+                        setRedactFindText('');
+                        setRedactStart('');
+                        setRedactEnd('');
+                        clearHelperStatus();
+                      }}
+                    >
+                      {selectedEntryFields.map((item) => (
+                        <option key={item.field} value={item.field}>
+                          {item.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="form-grid">
+                    <div>
+                      <label htmlFor="redaction-conversation-id">Linked conversation</label>
+                      <select
+                        id="redaction-conversation-id"
+                        name="conversation_id"
+                        value={selectedRedactConvId}
+                        onChange={(event) => {
+                          setRawRedactConvId(event.target.value);
+                          setRawRedactTurnIndex('');
+                          setRawRedactTurnField('');
+                          setRedactFindText('');
+                          setRedactStart('');
+                          setRedactEnd('');
+                          clearHelperStatus();
+                        }}
+                      >
+                        {linkedConversations.map((conv) => {
+                          const cid = text(conv.conversation_id);
+                          return (
+                            <option key={cid} value={cid}>
+                              {text(conv.title, cid)} ({cid})
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </div>
+                    <div>
+                      <label htmlFor="redaction-turn-index">Conversation turn</label>
+                      <select
+                        id="redaction-turn-index"
+                        name="turn_index"
+                        value={selectedTurnIndexStr}
+                        aria-invalid={turnsError ? true : undefined}
+                        aria-describedby={turnsError ? 'redaction-turns-error' : undefined}
+                        onChange={(event) => {
+                          setRawRedactTurnIndex(event.target.value);
+                          setRawRedactTurnField('');
+                          setRedactFindText('');
+                          setRedactStart('');
+                          setRedactEnd('');
+                          clearHelperStatus();
+                        }}
+                      >
+                        {redactableTurns.length > 0 ? (
+                          redactableTurns.map((turn) => (
+                            <option key={turn.index} value={String(turn.index)}>
+                              Turn {turn.index} — {turn.speaker_label} (line {turn.line_number})
+                            </option>
+                          ))
+                        ) : (
+                          <option value="">
+                            {turnsLoading
+                              ? 'Loading transcript turns…'
+                              : turnsError
+                                ? 'Could not load transcript turns'
+                                : 'No redactable turns available'}
+                          </option>
+                        )}
+                      </select>
+                    </div>
+                  </div>
+                  {turnsError && (
+                    <p id="redaction-turns-error" className="notice review-error">
+                      {turnsError}
+                    </p>
+                  )}
+                  {selectedTurnFields.length > 0 && (
+                    <div>
+                      <label htmlFor="redaction-turn-field">Turn field</label>
+                      <select
+                        id="redaction-turn-field"
+                        name="field"
+                        value={selectedTurnField}
+                        onChange={(event) => {
+                          setRawRedactTurnField(event.target.value);
+                          setRedactFindText('');
+                          setRedactStart('');
+                          setRedactEnd('');
+                          clearHelperStatus();
+                        }}
+                      >
+                        {selectedTurnFields.map((item) => (
+                          <option key={item.field} value={item.field}>
+                            {item.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {previewText && (
+                <div className="work-record-redaction-preview">
+                  <p className="hint">
+                    Selected field text ({previewCodePointLength} characters, valid offsets 0–
+                    {previewCodePointLength}):
+                  </p>
+                  <pre className="work-record-preview-box">{previewText}</pre>
+                  <div className="work-record-unlink-row">
+                    <label htmlFor="redaction-find-text" className="visually-hidden">
+                      Find exact text in preview to fill character offsets
+                    </label>
+                    <input
+                      id="redaction-find-text"
+                      type="text"
+                      value={redactFindText}
+                      onChange={(event) => setRedactFindText(event.target.value)}
+                      placeholder="Optional: paste exact phrase from preview to fill start/end"
+                    />
+                    <button
+                      type="button"
+                      className="secondary"
+                      aria-disabled={busy}
+                      onClick={() => {
+                        if (busy) return;
+                        handleLocateSpan();
+                      }}
+                    >
+                      Locate span
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="form-grid">
+                <div>
+                  <label htmlFor="redaction-start">Start character (inclusive)</label>
+                  <input
+                    id="redaction-start"
+                    type="number"
+                    name="start"
+                    min={0}
+                    step={1}
+                    value={redactStart}
+                    onChange={(event) => setRedactStart(event.target.value)}
+                    required
+                  />
+                </div>
+                <div>
+                  <label htmlFor="redaction-end">End character (exclusive)</label>
+                  <input
+                    id="redaction-end"
+                    type="number"
+                    name="end"
+                    min={1}
+                    step={1}
+                    value={redactEnd}
+                    onChange={(event) => setRedactEnd(event.target.value)}
+                    required
+                  />
+                </div>
+              </div>
+
+              <label htmlFor="redaction-reason">
+                Redaction reason{' '}
+                <span className="optional">(optional — shown in visible export marker)</span>
+              </label>
+              <input
+                id="redaction-reason"
+                type="text"
+                name="reason"
+                maxLength={1000}
+                value={redactReason}
+                onChange={(event) => setRedactReason(event.target.value)}
+                placeholder="e.g., Unrelated personal contact detail"
+              />
+
+              <div className="form-actions">
+                <button ref={redactSubmitRef} type="submit" aria-disabled={busy}>
+                  {activeConvAction?.kind === 'redact' ? 'Recording…' : 'Record export redaction'}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
       </div>
 
       <div className="work-record-conversations">
@@ -905,6 +2049,8 @@ export function WorkRecordSection({
               const isManual = entryType === 'manual_ai_entry';
               const isConversationEvent =
                 entryType === 'conversation_linked' || entryType === 'conversation_unlinked';
+              const isRedactionEvent =
+                entryType === 'redaction' || entryType === 'redaction_removed';
               const eventDate = text(details.event_date);
               const verifiedFields = Array.isArray(details.verified_fields)
                 ? details.verified_fields.map((item) => text(item)).filter(Boolean)
@@ -1032,6 +2178,45 @@ export function WorkRecordSection({
                             </div>
                           )}
                         </>
+                      ) : isRedactionEvent ? (
+                        <>
+                          <div>
+                            <dt>Summary</dt>
+                            <dd>{text(entry.summary)}</dd>
+                          </div>
+                          {text(details.redaction_id) && (
+                            <div>
+                              <dt>Redaction ID</dt>
+                              <dd>
+                                <code>{text(details.redaction_id)}</code>
+                              </dd>
+                            </div>
+                          )}
+                          {text(details.export_scope) && (
+                            <div>
+                              <dt>Export scope</dt>
+                              <dd>
+                                <code>{text(details.export_scope)}</code>
+                              </dd>
+                            </div>
+                          )}
+                          {text(details.reason) && (
+                            <div>
+                              <dt>Reason</dt>
+                              <dd>{text(details.reason)}</dd>
+                            </div>
+                          )}
+                          {text(details.span_sha256) && (
+                            <div>
+                              <dt>Redacted span SHA-256</dt>
+                              <dd>
+                                <code className="work-record-hash">
+                                  {text(details.span_sha256)}
+                                </code>
+                              </dd>
+                            </div>
+                          )}
+                        </>
                       ) : (
                         <>
                           <div>
@@ -1143,6 +2328,201 @@ export function WorkRecordSection({
           <p className="empty-state">No work-record entries recorded yet.</p>
         )}
       </div>
+
+      <div className="projects-subform work-record-retention-panel">
+        <h3 id="work-record-retention-heading">Retention and deletion</h3>
+        <p>{retentionSummary}</p>
+        <p className="hint">
+          Project work records are never deleted automatically. Rebuilding indexes, compacting
+          storage, creating backups, pausing recording, or archiving a project never prunes work
+          records.
+        </p>
+        {verificationUnavailable ? (
+          <p className="hint">
+            Retention status and stored work-record files could not be refreshed. Reload the page
+            before deleting this work record.
+          </p>
+        ) : hasRecordFiles ? (
+          <div className="form-actions">
+            <button
+              ref={deleteTriggerRef}
+              type="button"
+              className="secondary danger-button"
+              aria-disabled={busy}
+              aria-haspopup="dialog"
+              onClick={openDeleteDialog}
+            >
+              Delete work record…
+            </button>
+          </div>
+        ) : (
+          <p className="hint">No stored work-record files exist for this project.</p>
+        )}
+      </div>
+
+      {showDeleteDialog && (
+        <div
+          className="work-record-dialog-backdrop"
+          role="presentation"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) closeDeleteDialog(true);
+          }}
+        >
+          <div
+            ref={deleteDialogRef}
+            className="work-record-dialog"
+            role="alertdialog"
+            aria-modal="true"
+            tabIndex={-1}
+            aria-labelledby="delete-work-record-dialog-title"
+            aria-describedby={
+              retentionWarnOnDelete
+                ? 'delete-work-record-dialog-desc delete-work-record-retention-warning'
+                : 'delete-work-record-dialog-desc'
+            }
+          >
+            <h3 id="delete-work-record-dialog-title">
+              Permanently delete work record for “{projectTitle}”?
+            </h3>
+            <p id="delete-work-record-dialog-desc">
+              This permanently removes this project’s hash-chained work-record files ({entryCount}{' '}
+              {entryCount === 1 ? 'entry' : 'entries'}). The Project itself, your source books,
+              research-use history, and any shared archived conversations remain intact in private
+              storage.
+            </p>
+
+            {retentionWarnOnDelete && (
+              <div
+                id="delete-work-record-retention-warning"
+                className="notice review-error work-record-retention-warning"
+                data-window-state={retentionWindowState}
+              >
+                <h4>{retentionWarningTitle}</h4>
+                <p>{retentionWarningMessage}</p>
+              </div>
+            )}
+
+            <div id="delete-dialog-error" role="alert" aria-atomic="true">
+              {deleteDialogError ? (
+                <p className="notice review-error">{deleteDialogError}</p>
+              ) : null}
+            </div>
+
+            <form
+              className="editor-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (busy) return;
+                if (deleteConfirmInput.trim() !== projectId) {
+                  const msg = `Type the exact project ID (${projectId}) to confirm deleting this work record.`;
+                  announceDialogError(msg, 'confirm');
+                  return;
+                }
+                if (retentionWarnOnDelete && !deleteAckRisk) {
+                  const msg =
+                    'Check the retention-risk acknowledgment box before deleting this work record.';
+                  announceDialogError(msg, 'ack');
+                  return;
+                }
+                setPendingConvAction({ kind: 'delete' });
+                void runAction(
+                  `/projects/${encodedId}/work-record/delete`,
+                  {
+                    confirm: 'true',
+                    confirm_project_id: deleteConfirmInput.trim(),
+                    acknowledge_retention_risk: String(deleteAckRisk),
+                  },
+                  {
+                    onSuccess: () => {
+                      setDeleteDialogOpen(false);
+                      setDeleteConfirmInput('');
+                      setDeleteAckRisk(false);
+                      announceDialogError('');
+                    },
+                    onError: (message) => {
+                      announceDialogError(message);
+                    },
+                    focusFallback: () => workRecordHeadingRef.current,
+                    focusScope: () => deleteDialogRef.current,
+                  },
+                ).finally(() => {
+                  if (mountedRef.current) {
+                    setPendingConvAction((cur) => (cur?.kind === 'delete' ? null : cur));
+                  }
+                });
+              }}
+            >
+              <label htmlFor="delete-confirm-project-id">
+                Type the exact project ID (<code>{projectId}</code>) to confirm permanent deletion
+              </label>
+              <input
+                ref={deleteConfirmInputRef}
+                id="delete-confirm-project-id"
+                type="text"
+                name="confirm_project_id"
+                value={deleteConfirmInput}
+                onChange={(event) => setDeleteConfirmInput(event.target.value)}
+                autoComplete="off"
+                aria-invalid={
+                  deleteDialogError &&
+                  (deleteDialogErrorField === 'confirm' || deleteDialogErrorField === 'both')
+                    ? true
+                    : undefined
+                }
+                aria-describedby={
+                  deleteDialogError &&
+                  (deleteDialogErrorField === 'confirm' || deleteDialogErrorField === 'both')
+                    ? 'delete-dialog-error'
+                    : undefined
+                }
+                required
+              />
+
+              {retentionWarnOnDelete && (
+                <label className="checkbox-label" htmlFor="delete-ack-retention">
+                  <input
+                    id="delete-ack-retention"
+                    type="checkbox"
+                    name="acknowledge_retention_risk"
+                    checked={deleteAckRisk}
+                    onChange={(event) => setDeleteAckRisk(event.target.checked)}
+                    aria-invalid={
+                      deleteDialogError &&
+                      (deleteDialogErrorField === 'ack' || deleteDialogErrorField === 'both')
+                        ? true
+                        : undefined
+                    }
+                    aria-describedby={
+                      deleteDialogError &&
+                      (deleteDialogErrorField === 'ack' || deleteDialogErrorField === 'both')
+                        ? 'delete-dialog-error'
+                        : undefined
+                    }
+                  />
+                  I understand this retention warning and want to permanently delete this work
+                  record.
+                </label>
+              )}
+
+              <div className="form-actions">
+                <button type="submit" className="danger-button" aria-disabled={busy}>
+                  {activeConvAction?.kind === 'delete'
+                    ? 'Deleting…'
+                    : 'Delete work record permanently'}
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  aria-disabled={busy}
+                  onClick={() => closeDeleteDialog(true)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

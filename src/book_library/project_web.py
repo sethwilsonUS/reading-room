@@ -163,7 +163,14 @@ def register_project_routes(app, library, page, form, call, identifier):
         term = clean(data.get('term', ''), MAX_TERM)
         title = clean(data.get('title', ''), MAX_TITLE)
         ai_policy = clean(data.get('ai_policy', ''), MAX_AI_POLICY)
-        created = await run_mutation('create_course', term=term, title=title, ai_policy=ai_policy)
+        retain_until = clean(data.get('retain_until', ''), 20) or None
+        created = await run_mutation(
+            'create_course',
+            term=term,
+            title=title,
+            ai_policy=ai_policy,
+            retain_until=retain_until,
+        )
         return await render_index(
             request,
             show_archived=show_archived,
@@ -205,6 +212,7 @@ def register_project_routes(app, library, page, form, call, identifier):
             if 'work_record_enabled' in data
             else None
         )
+        retain_until = clean(data.get('retain_until', ''), 20) or None
         parent = data.get('parent', '').strip()
         course_id: str | None = None
         series_id: str | None = None
@@ -232,6 +240,7 @@ def register_project_routes(app, library, page, form, call, identifier):
             description=description,
             ai_policy=ai_policy,
             work_record_enabled=work_record_enabled,
+            retain_until=retain_until,
         )
         return await render_index(
             request,
@@ -258,6 +267,8 @@ def register_project_routes(app, library, page, form, call, identifier):
             updates['term'] = clean(data.get('term', ''), MAX_TERM)
         if 'ai_policy' in data:
             updates['ai_policy'] = clean(data.get('ai_policy', ''), MAX_AI_POLICY)
+        if 'retain_until' in data:
+            updates['retain_until'] = clean(data.get('retain_until', ''), 20) or None
         if not updates:
             raise HTTPException(400, 'Provide at least one course detail to save.')
         updated = await run_mutation('update_course', identifier(course_id), **updates)
@@ -346,6 +357,7 @@ def register_project_routes(app, library, page, form, call, identifier):
             course_id=identifier(course_id),
             description=clean(data.get('description', ''), MAX_DESCRIPTION),
             ai_policy=clean(data.get('ai_policy', ''), MAX_AI_POLICY),
+            retain_until=clean(data.get('retain_until', ''), 20) or None,
         )
         return await render_course(
             request,
@@ -409,6 +421,7 @@ def register_project_routes(app, library, page, form, call, identifier):
             series_id=identifier(series_id),
             description=clean(data.get('description', ''), MAX_DESCRIPTION),
             ai_policy=clean(data.get('ai_policy', ''), MAX_AI_POLICY),
+            retain_until=clean(data.get('retain_until', ''), 20) or None,
         )
         return await render_series(
             request,
@@ -435,6 +448,8 @@ def register_project_routes(app, library, page, form, call, identifier):
             updates['description'] = clean(data.get('description', ''), MAX_DESCRIPTION)
         if 'ai_policy' in data:
             updates['ai_policy'] = clean(data.get('ai_policy', ''), MAX_AI_POLICY)
+        if 'retain_until' in data:
+            updates['retain_until'] = clean(data.get('retain_until', ''), 20) or None
         if not updates:
             raise HTTPException(400, 'Provide at least one project detail to save.')
         updated = await run_mutation('update_project', identifier(project_id), **updates)
