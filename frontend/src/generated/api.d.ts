@@ -3978,6 +3978,18 @@ export interface components {
              * @default
              */
             reason: string;
+            /**
+             * Match Kind
+             * @default null
+             */
+            match_kind: string | null;
+            /**
+             * Fusion
+             * @default null
+             */
+            fusion: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
         } & {
             [key: string]: components["schemas"]["JsonValue"];
         };
@@ -4009,6 +4021,13 @@ export interface components {
             coverage?: {
                 [key: string]: components["schemas"]["JsonValue"];
             };
+            /**
+             * Hybrid
+             * @default null
+             */
+            hybrid: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
         } & {
             [key: string]: components["schemas"]["JsonValue"];
         };

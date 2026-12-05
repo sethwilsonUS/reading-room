@@ -40,6 +40,10 @@ def add_parser(subparsers):
     command.add_argument('--from-file', type=Path, default=None, help='baseline: explicit path to a pilot evaluation.json file')
     command.add_argument('--engine', action='append', default=[], help='run: registered engine name to evaluate (repeatable; default exact)')
     command.add_argument('--k', default=None, help='run/baseline: comma-separated top-k cutoffs (default 1,3,5,10)')
+    command.add_argument('--reranker', default=None, help='run: local reranker backend for hybrid_rerank (default: lexical; optional: fastembed, cross-encoder)')
+    command.add_argument('--reranker-model', default=None, help='run: override local reranker model identifier')
+    command.add_argument('--rrf-k', type=int, default=None, help='run: Reciprocal Rank Fusion constant k (default 60)')
+    command.add_argument('--rerank-top-n', type=int, default=None, help='run: top fused candidates sent to the local reranker (default 25)')
     command.add_argument('--resamples', type=int, default=None, help='run/baseline: bootstrap resamples (default 2000)')
     command.add_argument('--confidence', type=float, default=None, help='run/baseline: confidence level (default 0.95)')
     command.add_argument('--seed', type=int, default=None, help='extract/run/baseline: deterministic random seed')
@@ -73,6 +77,10 @@ _FLAG_NAMES: dict[str, str] = {
     'from_file': '--from-file',
     'engine': '--engine',
     'k': '--k',
+    'reranker': '--reranker',
+    'reranker_model': '--reranker-model',
+    'rrf_k': '--rrf-k',
+    'rerank_top_n': '--rerank-top-n',
     'resamples': '--resamples',
     'confidence': '--confidence',
     'seed': '--seed',
@@ -325,6 +333,7 @@ def format_report_text(report: dict[str, Any]) -> str:
     ks = [k for k in raw_ks if isinstance(k, int) and not isinstance(k, bool) and k > 0] if isinstance(raw_ks, list) else list(ev.DEFAULT_KS)
     if not ks:
         ks = list(ev.DEFAULT_KS)
+    max_k_key = str(max(ks))
     engines = report.get('engines') if isinstance(report.get('engines'), dict) else {}
     for name, engine in engines.items():
         if not isinstance(engine, dict):
@@ -338,20 +347,38 @@ def format_report_text(report: dict[str, Any]) -> str:
             h = hit_at.get(str(k))
             if isinstance(h, dict) and isinstance(h.get('mean'), (int, float)) and not isinstance(h.get('mean'), bool):
                 hits.append(f'Hit@{k}={_format_ci_metric(h)}')
+        ndcg_map = overall.get('ndcg_at') if isinstance(overall.get('ndcg_at'), dict) else {}
+        recall_map = overall.get('recall_at') if isinstance(overall.get('recall_at'), dict) else {}
+        ndcg_top = ndcg_map.get(max_k_key) if isinstance(ndcg_map.get(max_k_key), dict) else {}
+        recall_top = recall_map.get(max_k_key) if isinstance(recall_map.get(max_k_key), dict) else {}
+        extra_metrics = []
+        if isinstance(recall_top.get('mean'), (int, float)) and not isinstance(recall_top.get('mean'), bool):
+            extra_metrics.append(f"Recall@{max_k_key}={recall_top['mean']:.3f}")
+        if isinstance(ndcg_top.get('mean'), (int, float)) and not isinstance(ndcg_top.get('mean'), bool):
+            extra_metrics.append(f'nDCG@{max_k_key}={_format_ci_metric(ndcg_top)}')
         lat = overall.get('latency_ms') if isinstance(overall.get('latency_ms'), dict) else {}
-        med = lat.get('median')
-        p95 = lat.get('p95')
-        lat_str = (
-            f'median {med:.1f} ms, p95 {p95:.1f} ms'
-            if (
-                isinstance(med, (int, float)) and not isinstance(med, bool)
-                and isinstance(p95, (int, float)) and not isinstance(p95, bool)
-            )
-            else 'n/a'
-        )
+        lat_med = lat.get('median')
+        lat_p95 = lat.get('p95')
+        if isinstance(lat_med, (int, float)) and not isinstance(lat_med, bool):
+            lat_str = f'p50 {lat_med:.1f} ms'
+            if isinstance(lat_p95, (int, float)) and not isinstance(lat_p95, bool):
+                lat_str += f', p95 {lat_p95:.1f} ms'
+        else:
+            lat_str = 'n/a'
+        rr_lat = overall.get('rerank_latency_ms') if isinstance(overall.get('rerank_latency_ms'), dict) else {}
+        if not (isinstance(rr_lat.get('median'), (int, float)) and not isinstance(rr_lat.get('median'), bool)):
+            rr_lat = engine.get('rerank_latency_ms') if isinstance(engine.get('rerank_latency_ms'), dict) else {}
+        rr_med = rr_lat.get('median')
+        rr_p95 = rr_lat.get('p95')
+        if isinstance(rr_med, (int, float)) and not isinstance(rr_med, bool):
+            rr_part = f'rerank p50 {rr_med:.2f} ms'
+            if isinstance(rr_p95, (int, float)) and not isinstance(rr_p95, bool):
+                rr_part += f', p95 {rr_p95:.2f} ms'
+            lat_str += f' ({rr_part})'
         evaluated_q = overall.get('evaluated_queries', 0)
         answerable_q = overall.get('answerable_queries', 0)
-        lines.append(f'- Engine {name} (evaluated {evaluated_q}/{answerable_q}): MRR={mrr_str}; ' + ', '.join(hits) + f'; latency {lat_str}')
+        metrics_parts = [f'MRR={mrr_str}', *hits, *extra_metrics]
+        lines.append(f'- Engine {name} (evaluated {evaluated_q}/{answerable_q}): ' + '; '.join(metrics_parts) + f'; latency {lat_str}')
         meta = engine.get('metadata') if isinstance(engine.get('metadata'), dict) else {}
         cov_books = meta.get('coverage_books')
         tot_books = meta.get('total_books')
@@ -378,7 +405,14 @@ def format_report_text(report: dict[str, Any]) -> str:
                 continue
             qmrr = qmetrics.get('mrr') if isinstance(qmetrics.get('mrr'), dict) else {}
             qmrr_str = _format_ci_metric(qmrr)
-            lines.append(f'    {qtype} (n={qmetrics.get("evaluated_queries", 0)}): MRR={qmrr_str}')
+            qndcg_map = qmetrics.get('ndcg_at') if isinstance(qmetrics.get('ndcg_at'), dict) else {}
+            qndcg = qndcg_map.get(max_k_key) if isinstance(qndcg_map.get(max_k_key), dict) else {}
+            qndcg_str = (
+                f", nDCG@{max_k_key}={qndcg['mean']:.3f}"
+                if isinstance(qndcg.get('mean'), (int, float)) and not isinstance(qndcg.get('mean'), bool)
+                else ''
+            )
+            lines.append(f'    {qtype} (n={qmetrics.get("evaluated_queries", 0)}): MRR={qmrr_str}{qndcg_str}')
         ns = engine.get('no_support') if isinstance(engine.get('no_support'), dict) else {}
         ns_total = ns.get('total_queries', 0)
         if isinstance(ns_total, int) and not isinstance(ns_total, bool) and ns_total > 0:
@@ -407,10 +441,21 @@ def format_report_text(report: dict[str, Any]) -> str:
                 continue
             delta_obj = comp.get('mrr_delta') if isinstance(comp.get('mrr_delta'), dict) else {}
             delta_str = _format_ci_metric(delta_obj, signed=True)
+            ndcg_delta_map = comp.get('ndcg_at_delta') if isinstance(comp.get('ndcg_at_delta'), dict) else {}
+            ndcg_delta = ndcg_delta_map.get(max_k_key) if isinstance(ndcg_delta_map.get(max_k_key), dict) else {}
+            ndcg_str = (
+                f"; nDCG@{max_k_key} delta={ndcg_delta['mean']:+.3f}"
+                if isinstance(ndcg_delta.get('mean'), (int, float)) and not isinstance(ndcg_delta.get('mean'), bool)
+                else ''
+            )
+            rd = comp.get('rank_deltas') if isinstance(comp.get('rank_deltas'), dict) else {}
+            rd_str = ''
+            if rd:
+                rd_str = f"; ranks improved={rd.get('improved', 0)}, worsened={rd.get('worsened', 0)}, unchanged={rd.get('unchanged', 0)}"
             lines.append(
                 f'- {comp.get("candidate_engine", "")} vs {comp.get("reference_engine", "")} '
                 f'(n={comp.get("shared_queries", 0)}): MRR delta={delta_str} '
-                f'(wins={comp.get("mrr_wins", 0)}, losses={comp.get("mrr_losses", 0)}, ties={comp.get("mrr_ties", 0)})'
+                f'(wins={comp.get("mrr_wins", 0)}, losses={comp.get("mrr_losses", 0)}, ties={comp.get("mrr_ties", 0)}){ndcg_str}{rd_str}'
             )
     baseline = report.get('baseline_reference')
     baseline_engines = baseline.get('engines') if isinstance(baseline, dict) and isinstance(baseline.get('engines'), dict) else {}
@@ -623,7 +668,22 @@ def run(lib, args) -> Any:
         )
         _forbid_unsupported(
             args,
-            {'engine', 'status', 'query_type', 'k', 'resamples', 'confidence', 'seed', 'allow_paid', 'strict', 'no_save'},
+            {
+                'engine',
+                'status',
+                'query_type',
+                'k',
+                'reranker',
+                'reranker_model',
+                'rrf_k',
+                'rerank_top_n',
+                'resamples',
+                'confidence',
+                'seed',
+                'allow_paid',
+                'strict',
+                'no_save',
+            },
         )
         if args.status == 'all':
             statuses = ev.QUERY_STATUSES
@@ -643,6 +703,10 @@ def run(lib, args) -> Any:
             allow_paid=args.allow_paid,
             strict=args.strict,
             save=not args.no_save,
+            reranker=args.reranker,
+            reranker_model=args.reranker_model,
+            rrf_k=args.rrf_k,
+            rerank_top_n=args.rerank_top_n,
         )
         if not args.json:
             print(format_report_text(report), file=sys.stdout)

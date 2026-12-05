@@ -222,4 +222,16 @@ You can maintain a private golden query set inside your library's `.library/eval
 
 `eval extract` gathers candidate questions from private query-cache metadata (and optional `--include-pilot` or local `--source` files) and pools local candidate passages without making paid provider requests. You can spot-check and approve relevance judgments either in the terminal (`library eval review`) or in the Reading Room interface at **Library status → Open retrieval evaluation** (`/evaluation`). Both share the same private golden-set file.
 
-`eval baseline --import` imports aggregate metrics from an existing frozen pilot (`pilot/evaluation.json`) strictly read-only without modifying pilot files or rerunning pilot models. `eval run` reports top-k hit rates, MRR, per-query-type breakdowns, deterministic bootstrap confidence intervals, and latency statistics, defaulting to cached-only mode so OpenAI evaluations make zero new paid requests unless `--allow-paid` is passed explicitly.
+`eval baseline --import` imports aggregate metrics from an existing frozen pilot (`pilot/evaluation.json`) strictly read-only without modifying pilot files or rerunning pilot models. `eval run` reports top-k hit rates, Recall@k, nDCG@k, MRR, per-query-type breakdowns, deterministic bootstrap confidence intervals, paired rank deltas, and total plus local reranking latency (p50/p95), defaulting to cached-only mode so OpenAI evaluations make zero new paid requests unless `--allow-paid` is passed explicitly.
+
+### Feature-flagged hybrid rank fusion and local reranking
+
+Exact + semantic Reciprocal Rank Fusion (RRF) and on-device local reranking are **off by default** until evaluation comparisons settle the library default. You can opt in per search, compare engines in the evaluation harness, or toggle the local feature flag without changing paid permissions:
+
+```sh
+./bin/library hybrid status --json
+./bin/library search 'memory and place' --hybrid --rerank --reranker lexical --json
+./bin/library eval run --engine semantic --engine hybrid --engine hybrid_rerank --reranker lexical
+```
+
+Rank fusion combines exact and semantic ranks without raw score calibration assumptions and preserves honest match labels: direct matches stay distinct from possible connections even if a semantic-only candidate is reranked to #1. `--exact` remains wholly local and skips semantic retrieval. The built-in `lexical` reranker runs offline with no extra packages; optional on-device neural cross-encoders (`fastembed` via `.[rerank]` on Python <3.15, or `cross-encoder` via `.[rerank-cross-encoder]`) can be installed separately and default to locally cached model files (`local_files_only=True`) without initiating silent network downloads.

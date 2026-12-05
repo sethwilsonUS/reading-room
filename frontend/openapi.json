@@ -40481,6 +40481,33 @@
             "default": "",
             "title": "Reason",
             "type": "string"
+          },
+          "match_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Match Kind"
+          },
+          "fusion": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/JsonValue"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Fusion"
           }
         },
         "required": [
@@ -40549,6 +40576,21 @@
             },
             "title": "Coverage",
             "type": "object"
+          },
+          "hybrid": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/JsonValue"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Hybrid"
           }
         },
         "title": "SearchResult",

@@ -1601,20 +1601,81 @@ class Library:
         data=json.loads(row['data']); text=row['text']
         return {'id':row['id'],'work_id':row['work_id'],'section_id':row['section_id'],'title':w['title'],'edition':w.get('metadata',{}).get('edition'),'attribution':row['attribution'],'attribution_scope':data.get('attribution_scope','section'),'location':data['location'][:2000],'text':text[:700]+('…' if len(text)>700 else ''),'reason':'Exact text match','limitations':data.get('limitations',[]),'source_paths':data['source_paths'],'heading':row['heading'][:500]+('…' if len(row['heading'])>500 else ''),'score':0,'text_type':data.get('text_type','unknown'),'text_types':data.get('text_types',[data.get('text_type','unknown')]),'text_type_status':data.get('text_type_status','unknown'),'segments':data.get('segments',[]),**({'notes':data['notes']} if 'notes' in data else {}),**({'ocr':data['ocr']} if 'ocr' in data else {})}
 
-    def search(self,query,focus=None,mode=None,filters=None,limit=12,connections=5,engine=None):
+    def search(self,query,focus=None,mode=None,filters=None,limit=12,connections=5,engine=None,*,hybrid=None,rerank=None,reranker=None,reranker_model=None,rrf_k=None,rerank_top_n=None,_require_semantic=False):
         if mode is not None and mode not in ('focused','balanced','exploratory'): raise ValueError('Unknown search mode.')
         if not query.strip() or len(query)>1500: raise ValueError('Enter a query of 1–1500 characters.')
+        if hybrid is not None and type(hybrid) is not bool: raise ValueError('Hybrid fusion option must be true or false.')
+        if rerank is not None and type(rerank) is not bool: raise ValueError('Local rerank option must be true or false.')
         filters=filters or {}
         if any(k not in ('subject','form','book','author','scripture','text_type') for k in filters): raise ValueError('Unknown filter.')
         if filters.get('text_type'):
             from .passage_segments import validate_text_type
             validate_text_type(filters['text_type'])
+        from .hybrid import fuse_and_rerank, hybrid_settings, provenance_dict, validate_rerank_top_n, validate_rrf_k
+        from .rerank import MAX_RERANK_TEXT_CHARS, get_reranker, validate_rerank_query
+        if hybrid is False and rerank is True:
+            raise ValueError('Local reranking requires hybrid fusion; do not combine hybrid=False with rerank=True.')
+        hybrid_cfg=hybrid_settings(self.state,root_path=self.root)
+        if engine=='exact':
+            hybrid_enabled=bool(hybrid is True or rerank is True)
+            if hybrid is None and rerank is True:
+                rerank_enabled=True
+            else:
+                rerank_enabled=(hybrid_cfg['rerank'] if rerank is None else rerank) if hybrid_enabled else False
+        elif hybrid is False and rerank is None:
+            hybrid_enabled=False
+            rerank_enabled=False
+        elif hybrid is None and rerank is True:
+            hybrid_enabled=True
+            rerank_enabled=True
+        else:
+            hybrid_enabled=hybrid_cfg['enabled'] if hybrid is None else hybrid
+            rerank_enabled=(hybrid_cfg['rerank'] if rerank is None else rerank) if hybrid_enabled else False
+        effective_reranker=reranker if reranker is not None else hybrid_cfg['reranker']
+        if reranker_model is not None:
+            effective_reranker_model=reranker_model
+        elif reranker is None or (isinstance(reranker,str) and reranker==hybrid_cfg['reranker']):
+            effective_reranker_model=hybrid_cfg['reranker_model']
+        else:
+            effective_reranker_model=None
+        effective_rrf_k=validate_rrf_k(rrf_k) if rrf_k is not None else hybrid_cfg['rrf_k']
+        effective_rerank_top_n=validate_rerank_top_n(rerank_top_n) if rerank_top_n is not None else hybrid_cfg['rerank_top_n']
+        use_hybrid_pipeline=bool(hybrid_enabled)
+        if reranker is not None or reranker_model is not None:
+            resolved_reranker=get_reranker(effective_reranker,model=effective_reranker_model)
+        elif rerank_enabled:
+            resolved_reranker=get_reranker(effective_reranker,model=effective_reranker_model)
+        else:
+            resolved_reranker=None
+        if rerank_enabled:
+            validate_rerank_query(query)
+        def _rerank_window(text,start,end):
+            if len(text)<=MAX_RERANK_TEXT_CHARS: return text
+            if isinstance(start,int) and isinstance(end,int) and 0<=start<=end<=len(text):
+                center=(start+end)//2
+                win_start=max(0,center-(MAX_RERANK_TEXT_CHARS//2))
+                win_end=min(len(text),win_start+MAX_RERANK_TEXT_CHARS)
+                win_start=max(0,win_end-MAX_RERANK_TEXT_CHARS)
+                return text[win_start:win_end]
+            return text[:MAX_RERANK_TEXT_CHARS]
         ts=list(dict.fromkeys(terms(query)))[:20]
         if not ts: ts=re.findall(r'\w+',norm(query))[:10]
-        if not ts: return {'direct':[],'connections':[],'coverage':{},'warnings':[],'holdings_gap':'No searchable words.'}
+        if not ts:
+            if _require_semantic:
+                raise ValueError('No searchable words for semantic hybrid search.')
+            empty={'direct':[],'connections':[],'coverage':{},'warnings':[],'holdings_gap':'No searchable words.'}
+            if use_hybrid_pipeline:
+                empty['hybrid']={
+                    'enabled':True,'hybrid_fusion':False,
+                    'fusion':{'method':'rrf','rrf_k':effective_rrf_k,'exact_candidates':0,'semantic_candidates':0,'vocab_candidates':0,'fused_candidates':0,'latency_ms':0.0},
+                    'rerank':{'enabled':bool(rerank_enabled),'backend':resolved_reranker.name if (rerank_enabled and resolved_reranker) else None,'model':resolved_reranker.model if (rerank_enabled and resolved_reranker) else None,'candidates_reranked':0,'top_n':effective_rerank_top_n,'latency_ms':0.0 if rerank_enabled else None,'local_only':True},
+                    'ranked_ids':[],
+                }
+            return empty
         focusdata=next((f for f in self.focuses() if f['id']==focus),{})
         if focus and not focusdata: raise ValueError('Unknown focus: '+focus)
         mode=mode or focusdata.get('breadth','balanced')
+        exact_ranked_ids=[]; direct_ids=set(); vocab_ranked_ids=[]; rerank_texts={}
         with self._db() as db:
             ws={r['id']:json.loads(r['data']) for r in db.execute('SELECT id,data FROM works')}
             eligibility=[k for k,w in ws.items() if self._filter_work(w,{k:v for k,v in filters.items() if k not in ('subject','form','author')})]
@@ -1668,6 +1729,10 @@ class Library:
                 body_matches=[t for t in matched if t in set(terms(r['text']))]
                 hit['reason']=('Text contains '+', '.join(body_matches[:7]) if body_matches else 'Matched the indexed heading or credit; this excerpt does not contain the query wording.') if is_direct else 'Partial wording overlap; verify whether it supports the question.'
                 (candidates if is_direct else connection_candidates)[r['id']]=hit
+                if use_hybrid_pipeline:
+                    exact_ranked_ids.append(r['id'])
+                    rerank_texts[r['id']]=_rerank_window(r['text'],hit.get('excerpt_start'),hit.get('excerpt_end'))
+                    if is_direct: direct_ids.add(r['id'])
             # Small vocabulary expansion provides transparent lateral leads even without embeddings.
             taxonomy=read_json(self.state/'taxonomy.json',TAXONOMY); related=[]
             for term in taxonomy['terms']:
@@ -1695,7 +1760,12 @@ class Library:
                     lines=[line for line in r['text'].splitlines() if line.strip()]
                     if len(lines)>4 and sum(bool(re.match(r'^\d+\.',line)) for line in lines)/len(lines)>.4: continue
                     if r['id'] in candidates or not self._current_files(json.loads(r['data']),ws[r['work_id']]): continue
+                    if use_hybrid_pipeline:
+                        vocab_ranked_ids.append(r['id'])
+                        if r['id'] in connection_candidates: continue
                     hit=self._hit(r,ws[r['work_id']]); pair=next(((a,b) for a,b in related if norm(b) in norm(r['text'])),related[0]); hit['reason']=f'Vocabulary connection: {pair[0]} → {pair[1]}. This passage may supply another angle; it is not evidence of influence or direct support.'; hit.update(excerpt_range(r['text'],[pair[1]])); hit['score']=.009 + (1/(100+len(connection_candidates)))
+                    if use_hybrid_pipeline:
+                        rerank_texts[r['id']]=_rerank_window(r['text'],hit.get('excerpt_start'),hit.get('excerpt_end'))
                     connection_candidates[r['id']]=hit
         from .semantic_library import status as semantic_status
         warnings=[];semcoverage=semantic_status(self)
@@ -1703,11 +1773,14 @@ class Library:
         chosen=settings.get('engine') if settings.get('enabled') and settings.get('full_build_approved') else None
         if engine not in (None,'exact','local','openai'):raise ValueError('Unknown semantic engine.')
         use_full=bool(chosen and engine in (None,chosen))
+        semantic_ranked_ids=[]
+        semantic_active=False
         if use_full or engine in ('local','openai'):
             try:
                 if use_full:
-                    from .semantic_library import search as semantic_search
-                    semantic_results=semantic_search(self,query,limit=60)
+                    from .semantic_library import capture_search_meta, search as semantic_search
+                    with capture_search_meta() as sem_meta:
+                        semantic_results=semantic_search(self,query,limit=60)
                     if semcoverage.get('pending'):warnings.append('Semantic indexing has pending changes; exact search includes the current text index. Stale semantic candidates are excluded.')
                     if semcoverage.get('local_only_skipped_books',0)>0:
                         skipped=semcoverage['local_only_skipped_books']
@@ -1715,47 +1788,108 @@ class Library:
                             f"{skipped} local-only {'source is' if skipped==1 else 'sources are'} excluded from "
                             "external semantic search; exact search covers local-only files that are present and unchanged."
                         )
+                    semantic_skipped=bool(
+                        sem_meta.get('skipped')
+                        or semcoverage.get('permission_store_unavailable')
+                        or (not sem_meta.get('executed') and not semantic_results and int(semcoverage.get('coverage_books') or 0)<=0)
+                    )
+                    if semantic_skipped:
+                        semantic_active=False
+                        if _require_semantic:
+                            if semcoverage.get('permission_store_unavailable'):
+                                raise ValueError('Semantic search was skipped because source AI permissions could not be verified.')
+                            if sem_meta.get('skip_reason')=='all_indexed_works_restricted':
+                                raise ValueError('Semantic search was skipped because all indexed books are local-only; hybrid evaluation requires eligible semantic coverage.')
+                            raise ValueError('Semantic search was skipped because no eligible books are indexed; hybrid evaluation requires active semantic coverage.')
+                        if use_hybrid_pipeline:
+                            warnings.append('Hybrid semantic fusion skipped because no eligible books are currently indexed for semantic search; exact search remains active.')
+                    else:
+                        semantic_active=True
                 else:
                     from .semantic import semantic_search
                     semantic_results=semantic_search(self,query,engine,limit=60)
                     semcoverage=read_json(self.state/'pilot/manifest.json',{})
                     semcoverage={'scope':'frozen pilot only','coverage_books':len(semcoverage.get('work_ids',[])),'engine':engine}
                     warnings.append('This requested comparison engine searches only the frozen pilot subset.')
+                    semantic_active=True
                 for rank,result in enumerate(semantic_results):
                     pid=result['passage_id']
-                    if pid in candidates: candidates[pid]['score']+=1/(61+rank); candidates[pid]['reason']+='; also retrieved by semantic search (reciprocal-rank fusion).'
+                    if use_hybrid_pipeline:
+                        if pid in candidates or pid in connection_candidates:
+                            target_hit=candidates.get(pid) or connection_candidates[pid]
+                            if 'char_start' in result and 'semantic_window' not in target_hit:
+                                target_hit['semantic_window']={key:result[key] for key in ('window_id','char_start','char_end')}
+                            semantic_ranked_ids.append(pid)
+                        else:
+                            offset=max(0,int(result.get('char_start',0))-180)
+                            max_chars=max(500,min(20000,int(result.get('char_end',20000))-offset+180))
+                            try: hit=self.read(pid,context=0,offset=offset,max_chars=max_chars)['passage']
+                            except ValueError: continue
+                            if hit['work_id'] not in eligibility: continue
+                            if filters.get('text_type') and filters['text_type'] not in [hit.get('text_type','unknown'),*hit.get('text_types',[])]:continue
+                            if filters.get('author') and norm(filters['author']) not in norm(hit['attribution']) and norm(filters['author']) not in norm(ws[hit['work_id']]['author']): continue
+                            profile={**ws[hit['work_id']].get('profile',{}),**section_profiles.get(hit['section_id'],{})}
+                            if any(filters.get(k) and norm(filters[k]) not in [norm(v) for v in profile.get(k+'s',[])] for k in ('subject','form')): continue
+                            raw_text=hit['text']
+                            sample=excerpt_range(raw_text,ts);hit.update(sample)
+                            if 'char_start' in result:
+                                sem_rel_start=max(0,int(result['char_start'])-offset)
+                                sem_rel_end=min(len(raw_text),max(sem_rel_start,int(result.get('char_end',offset+len(raw_text)))-offset))
+                                rerank_texts[pid]=_rerank_window(raw_text,sem_rel_start,sem_rel_end)
+                            else:
+                                rerank_texts[pid]=_rerank_window(raw_text,sample.get('excerpt_start'),sample.get('excerpt_end'))
+                            hit['excerpt_start']+=offset;hit['excerpt_end']+=offset
+                            hit['read_offset']=offset
+                            if 'char_start' in result:
+                                hit['semantic_window']={key:result[key] for key in ('window_id','char_start','char_end')}
+                            connection_candidates[pid]=hit
+                            semantic_ranked_ids.append(pid)
                     else:
-                        offset=max(0,int(result.get('char_start',0))-180)
-                        max_chars=max(500,min(20000,int(result.get('char_end',20000))-offset+180))
-                        try: hit=self.read(pid,context=0,offset=offset,max_chars=max_chars)['passage']
-                        except ValueError: continue
-                        if hit['work_id'] not in eligibility: continue
-                        if filters.get('text_type') and filters['text_type'] not in [hit.get('text_type','unknown'),*hit.get('text_types',[])]:continue
-                        if filters.get('author') and norm(filters['author']) not in norm(hit['attribution']) and norm(filters['author']) not in norm(ws[hit['work_id']]['author']): continue
-                        profile={**ws[hit['work_id']].get('profile',{}),**section_profiles.get(hit['section_id'],{})}
-                        if any(filters.get(k) and norm(filters[k]) not in [norm(v) for v in profile.get(k+'s',[])] for k in ('subject','form')): continue
-                        sample=excerpt_range(hit['text'],ts);hit.update(sample)
-                        hit['excerpt_start']+=offset;hit['excerpt_end']+=offset
-                        hit['read_offset']=offset
-                        if 'char_start' in result:
-                            hit['semantic_window']={key:result[key] for key in ('window_id','char_start','char_end')}
-                        overlap=[term for term in ts if term in set(terms(hit['text']+' '+hit.get('heading','')))]
-                        hit['score']=1/(61+rank); hit['reason']=('Possible connection sharing language about '+', '.join(overlap[:5])+'. ' if overlap else 'Possible conceptual connection suggested by semantic search. ')+'Read the argument before treating it as support.'; connection_candidates[pid]=hit
-            except Exception as exc: warnings.append('Semantic search unavailable; exact search remains active: '+str(exc))
-        elif engine=='exact': warnings.append('Exact-text search only; this query was processed locally.')
-        else: warnings.append('Exact-text search across the library. No full-library semantic engine is configured.')
+                        if pid in candidates: candidates[pid]['score']+=1/(61+rank); candidates[pid]['reason']+='; also retrieved by semantic search (reciprocal-rank fusion).'
+                        else:
+                            offset=max(0,int(result.get('char_start',0))-180)
+                            max_chars=max(500,min(20000,int(result.get('char_end',20000))-offset+180))
+                            try: hit=self.read(pid,context=0,offset=offset,max_chars=max_chars)['passage']
+                            except ValueError: continue
+                            if hit['work_id'] not in eligibility: continue
+                            if filters.get('text_type') and filters['text_type'] not in [hit.get('text_type','unknown'),*hit.get('text_types',[])]:continue
+                            if filters.get('author') and norm(filters['author']) not in norm(hit['attribution']) and norm(filters['author']) not in norm(ws[hit['work_id']]['author']): continue
+                            profile={**ws[hit['work_id']].get('profile',{}),**section_profiles.get(hit['section_id'],{})}
+                            if any(filters.get(k) and norm(filters[k]) not in [norm(v) for v in profile.get(k+'s',[])] for k in ('subject','form')): continue
+                            sample=excerpt_range(hit['text'],ts);hit.update(sample)
+                            hit['excerpt_start']+=offset;hit['excerpt_end']+=offset
+                            hit['read_offset']=offset
+                            if 'char_start' in result:
+                                hit['semantic_window']={key:result[key] for key in ('window_id','char_start','char_end')}
+                            overlap=[term for term in ts if term in set(terms(hit['text']+' '+hit.get('heading','')))]
+                            hit['score']=1/(61+rank); hit['reason']=('Possible connection sharing language about '+', '.join(overlap[:5])+'. ' if overlap else 'Possible conceptual connection suggested by semantic search. ')+'Read the argument before treating it as support.'; connection_candidates[pid]=hit
+            except Exception as exc:
+                if _require_semantic: raise
+                warnings.append('Semantic search unavailable; exact search remains active: '+str(exc))
+        elif engine=='exact':
+            if _require_semantic: raise ValueError('Exact-text search only; hybrid evaluation requires semantic search.')
+            warnings.append('Exact-text search only; this query was processed locally.')
+            if use_hybrid_pipeline:
+                warnings.append('Hybrid semantic fusion skipped in exact-only mode; this query was processed locally.')
+        else:
+            if _require_semantic: raise ValueError('Exact-text search across the library. No full-library semantic engine is configured.')
+            warnings.append('Exact-text search across the library. No full-library semantic engine is configured.')
+        if _require_semantic and not semantic_active:
+            raise ValueError('Semantic search did not run; hybrid evaluation requires an active semantic engine.')
         used=collections.Counter(e.get('work_id') for e in self.usage(500) if e.get('kind') in ('used','selected'))
-        def score(hit):
+        def preference_delta(hit):
             w=ws[hit['work_id']]; profile={k:list(set(v+section_profiles.get(hit['section_id'],{}).get(k,[]))) for k,v in w.get('profile',{}).items()}
             for k,v in section_profiles.get(hit['section_id'],{}).items(): profile.setdefault(k,v)
             boost=sum(t in profile.get('subjects',[]) for t in focusdata.get('subjects',[]))*0.002 +sum(t in profile.get('forms',[]) for t in focusdata.get('forms',[]))*.001
             if hit['work_id'] in focusdata.get('books',[]): boost+=.005
+            return boost-(min(used[hit['work_id']],5)*.0001 if mode=='exploratory' else 0)
+        def score(hit):
             reference_heading=bool(re.fullmatch(r'(?:Table of )?Contents|List of (?:Figures|Illustrations|Tables)|Contributors|Bibliography|Index|Loans|Credits|Acknowledgments',hit.get('heading',''),re.I))
             # Weak ebook markup can leave real chapter prose under a lingering
             # Contents heading. Never demote long prose solely for that label.
             coarse_contents=bool(re.fullmatch(r'(?:Table of )?Contents',hit.get('heading',''),re.I)) and any(len(line)>250 for line in hit['text'].splitlines())
             reference_penalty=.008 if reference_heading and not coarse_contents else 0
-            return hit['score']+boost-reference_penalty-(min(used[hit['work_id']],5)*.0001 if mode=='exploratory' else 0)
+            return hit['score']+preference_delta(hit)-reference_penalty
         def grouped(pool,n,connection=False):
             result=[]; counts=collections.Counter(); max_per=n if filters.get('book') else (1 if mode=='exploratory' or connection else 2)
             for hit in sorted(pool.values(),key=score,reverse=True):
@@ -1765,12 +1899,132 @@ class Library:
                 hit['score']=round(score(hit),6); result.append(hit); counts[group]+=1
                 if len(result)>=n: break
             return result
-        direct=grouped(candidates,max(1,min(limit,30))); indirect=grouped({k:v for k,v in connection_candidates.items() if k not in candidates},max(0,min(connections,10)),connection=True) if connections else []
+        hybrid_meta=None
+        if use_hybrid_pipeline:
+            all_hits={**connection_candidates,**candidates}
+            candidate_lookup={
+                pid:{
+                    'title':hit.get('title',''),
+                    'heading':hit.get('heading',''),
+                    'attribution':hit.get('attribution',''),
+                    'text':hit.get('text',''),
+                    'rerank_text':rerank_texts.get(pid,hit.get('text','')),
+                }
+                for pid,hit in all_hits.items()
+            }
+            fusion_result=fuse_and_rerank(
+                query,
+                exact_ranked_ids,
+                semantic_ranked_ids,
+                direct_ids=direct_ids,
+                candidate_lookup=candidate_lookup,
+                vocab_ids=vocab_ranked_ids,
+                rrf_k=effective_rrf_k,
+                rerank=rerank_enabled,
+                reranker=resolved_reranker if rerank_enabled else None,
+                rerank_top_n=effective_rerank_top_n,
+            )
+            direct_ordered=[]; conn_ordered=[]
+            for fc in fusion_result.candidates:
+                hit=all_hits[fc.passage_id]
+                hit['match_kind']=fc.match_kind
+                hit['fusion']=provenance_dict(fc,rrf_k=fusion_result.rrf_k)
+                if fc.match_kind=='direct':
+                    if 'semantic' in fc.sources:
+                        hit['reason']+='; also retrieved by semantic search (rank fusion).'
+                    if fc.rerank_rank is not None:
+                        hit['reason']+=' Locally reranked.'
+                    hit['score']=round(fc.rerank_score,6) if fc.rerank_score is not None else round(fc.rrf_score,6)
+                    direct_ordered.append((fc,hit))
+                else:
+                    if 'semantic' in fc.sources and 'exact_partial' in fc.sources:
+                        hit['reason']='Partial wording overlap and possible semantic connection (rank fusion; not a direct text match). Verify whether it supports the question.'
+                    elif 'semantic' in fc.sources:
+                        overlap=[term for term in ts if term in set(terms(rerank_texts.get(fc.passage_id,hit['text'])+' '+hit.get('heading','')))]
+                        hit['reason']=('Possible connection sharing language about '+', '.join(overlap[:5])+' (rank fusion; not a direct text match). ' if overlap else 'Possible conceptual connection suggested by semantic search (rank fusion; not a direct text match). ')+'Read the argument before treating it as support.'
+                    if fc.rerank_rank is not None:
+                        hit['reason']+=' Locally reranked.'
+                    hit['score']=round(fc.rerank_score,6) if fc.rerank_score is not None else round(fc.rrf_score,6)
+                    conn_ordered.append((fc,hit))
+            def grouped_hybrid(ordered_pairs,n,connection=False):
+                if n<=0: return []
+                result=[]; counts=collections.Counter(); max_per=n if filters.get('book') else (1 if mode=='exploratory' or connection else 2)
+                rerank_pref_scores={}
+                if not rerank_enabled:
+                    # Apply gentle focus preference and reference-heading demotion on RRF scores only.
+                    ordered_pairs=sorted(ordered_pairs,key=lambda pair: (score(pair[1]), -pair[0].fused_rank),reverse=True)
+                elif ordered_pairs and any(preference_delta(pair[1])!=0.0 for pair in ordered_pairs):
+                    # Preserve focus preferences and exploratory recent-usage diversity on a
+                    # rank-based scale (never comparing raw neural logits directly to RRF scores),
+                    # while keeping raw rerank_rank/rerank_score provenance untouched in hit['fusion'].
+                    ranked_entries=[]
+                    for pos,(fc,hit) in enumerate(ordered_pairs,start=1):
+                        adj=(1.0/(effective_rrf_k+pos))+preference_delta(hit)
+                        rerank_pref_scores[fc.passage_id]=round(adj,6)
+                        ranked_entries.append((adj,-pos,fc,hit))
+                    ranked_entries.sort(key=lambda item: (item[0],item[1]),reverse=True)
+                    ordered_pairs=[(fc,hit) for _,_,fc,hit in ranked_entries]
+                for fc,hit in ordered_pairs:
+                    group='feasting-word' if hit['title'].startswith('Feasting on the Word') else ('feasting-gospels' if hit['title'].startswith('Feasting on the Gospels') else hit['work_id'])
+                    if counts[group]>=max_per: continue
+                    if not rerank_enabled:
+                        hit['score']=round(score(hit),6)
+                    elif fc.passage_id in rerank_pref_scores:
+                        hit['score']=rerank_pref_scores[fc.passage_id]
+                    result.append(hit); counts[group]+=1
+                    if len(result)>=n: break
+                return result
+            direct=grouped_hybrid(direct_ordered,max(1,min(limit,30)))
+            indirect=grouped_hybrid(conn_ordered,max(0,min(connections,10)),connection=True) if connections>0 else []
+            ranked_cap=max(limit+connections,60)
+            hybrid_meta={
+                'enabled':True,
+                'hybrid_fusion':bool(hybrid_enabled and semantic_active),
+                'fusion':{
+                    'method':'rrf',
+                    'rrf_k':fusion_result.rrf_k,
+                    'exact_candidates':fusion_result.exact_count,
+                    'semantic_candidates':fusion_result.semantic_count,
+                    'vocab_candidates':fusion_result.vocab_count,
+                    'fused_candidates':len(fusion_result.candidates),
+                    'latency_ms':fusion_result.fusion_ms,
+                },
+                'rerank':{
+                    'enabled':fusion_result.rerank_enabled,
+                    'backend':fusion_result.rerank_backend,
+                    'model':fusion_result.rerank_model,
+                    'candidates_reranked':fusion_result.reranked_count,
+                    'top_n':fusion_result.rerank_top_n,
+                    'latency_ms':fusion_result.rerank_ms,
+                    'local_only':True,
+                },
+                'ranked_ids':[
+                    {
+                        'id':fc.passage_id,
+                        'work_id':all_hits[fc.passage_id].get('work_id'),
+                        'section_id':all_hits[fc.passage_id].get('section_id'),
+                        'match_kind':fc.match_kind,
+                        'exact_rank':fc.exact_rank,
+                        'semantic_rank':fc.semantic_rank,
+                        'fused_rank':fc.fused_rank,
+                        'rerank_rank':fc.rerank_rank,
+                        'rrf_score':fc.rrf_score,
+                        'rerank_score':fc.rerank_score,
+                        'sources':list(fc.sources),
+                    }
+                    for fc in fusion_result.candidates[:ranked_cap]
+                ],
+            }
+        else:
+            direct=grouped(candidates,max(1,min(limit,30))); indirect=grouped({k:v for k,v in connection_candidates.items() if k not in candidates},max(0,min(connections,10)),connection=True) if connections else []
         gap=None
         if not direct: gap='No direct passage matched this query in the currently indexed, available holdings. This is a holdings/search gap, not evidence that the subject has no literature.'
         if 'enneagram' in ts and not any('enneagram' in norm(w['title']) or 'enneagram' in w.get('profile',{}).get('subjects',[]) for w in ws.values()): gap='No dedicated Enneagram book is currently identified in this library. Any incidental mentions or formation-related connections are not substitutes for Enneagram holdings.'
         from .unit_reading import attach_search_targets
-        return attach_search_targets(self,{'query':query,'focus':focus,'mode':mode,'direct':direct,'connections':indirect,'coverage':{'exact_books':len(ws),'eligible_books':len(eligibility),'semantic':semcoverage},'warnings':warnings,'holdings_gap':gap})
+        payload={'query':query,'focus':focus,'mode':mode,'direct':direct,'connections':indirect,'coverage':{'exact_books':len(ws),'eligible_books':len(eligibility),'semantic':semcoverage},'warnings':warnings,'holdings_gap':gap}
+        if hybrid_meta is not None:
+            payload['hybrid']=hybrid_meta
+        return attach_search_targets(self,payload)
 
     def _covers(self,w,reference,unknown_ok=False):
         title=w['title']; match=re.search(r'Feasting on the Gospels: (Matthew|Mark|Luke|John).*Chapters (\d+)[–-](\d+)',title,re.I)

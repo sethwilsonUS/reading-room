@@ -3480,9 +3480,33 @@ def record_cli_project_activity(
         exact = bool(ctx.get('exact', False))
         engine_label = 'exact' if exact else _clip_line(ctx.get('engine') or 'default', 40)
         with_context = bool(ctx.get('with_context', False))
-        ctx_suffix = ', with context' if with_context else ''
+        hybrid_raw = result.get('hybrid') if isinstance(result.get('hybrid'), dict) else None
+        hybrid_enabled = bool(hybrid_raw and hybrid_raw.get('enabled') is True)
+        hybrid_fusion = bool(hybrid_raw and hybrid_raw.get('hybrid_fusion') is True) if hybrid_enabled else False
+        rerank_raw = (
+            hybrid_raw.get('rerank')
+            if hybrid_enabled and hybrid_raw and isinstance(hybrid_raw.get('rerank'), dict)
+            else None
+        )
+        rerank_enabled = bool(rerank_raw and rerank_raw.get('enabled') is True)
+        reranker_backend = _clip_line(rerank_raw.get('backend'), 64) if rerank_enabled and rerank_raw else None
+        reranker_model = _clip_line(rerank_raw.get('model'), 200) if rerank_enabled and rerank_raw else None
+        fusion_raw = (
+            hybrid_raw.get('fusion')
+            if hybrid_enabled and hybrid_raw and isinstance(hybrid_raw.get('fusion'), dict)
+            else None
+        )
+        raw_rrf_k = fusion_raw.get('rrf_k') if fusion_raw else None
+        rrf_k = int(raw_rrf_k) if isinstance(raw_rrf_k, int) and not isinstance(raw_rrf_k, bool) else None
+        summary_flags: list[str] = [engine_label]
+        if hybrid_enabled:
+            summary_flags.append('hybrid' if hybrid_fusion else 'exact-only rank fusion')
+        if rerank_enabled:
+            summary_flags.append(f'rerank={reranker_backend}' if reranker_backend else 'rerank')
+        if with_context:
+            summary_flags.append('with context')
         summary = (
-            f'CLI search ({engine_label}{ctx_suffix}) for "{query_preview}" '
+            f'CLI search ({", ".join(summary_flags)}) for "{query_preview}" '
             f'({len(direct)} direct, {len(connections)} connections).'
         )
         raw_filters = ctx.get('filters') or {}
@@ -3507,6 +3531,17 @@ def record_cli_project_activity(
             'direct_passage_ids': all_direct_ids[:MAX_LOGGED_PASSAGE_IDS],
             'connection_passage_ids': all_conn_ids[:MAX_LOGGED_PASSAGE_IDS],
         }
+        if hybrid_enabled:
+            details['hybrid'] = True
+            details['hybrid_fusion'] = hybrid_fusion
+            if rrf_k is not None:
+                details['rrf_k'] = rrf_k
+            details['rerank'] = rerank_enabled
+            if rerank_enabled:
+                if reranker_backend:
+                    details['reranker'] = reranker_backend
+                if reranker_model:
+                    details['reranker_model'] = reranker_model
         if 'bounded' in result:
             details['bounded'] = bool(result['bounded'])
         if len(all_direct_ids) > MAX_LOGGED_PASSAGE_IDS:

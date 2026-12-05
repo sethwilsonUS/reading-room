@@ -415,9 +415,87 @@ function SearchEntry({ sessionKey }: { sessionKey: string }) {
   );
 }
 
+function formatFusionProvenance(value: unknown, isConnection = false): string {
+  const fusion = object(value);
+  if (typeof fusion.method !== 'string' || !fusion.method) return '';
+  const sources = strings(fusion.sources);
+  const parts: string[] = [];
+  if (
+    typeof fusion.exact_rank === 'number' &&
+    Number.isFinite(fusion.exact_rank) &&
+    fusion.exact_rank > 0
+  ) {
+    const exactLabel =
+      sources.includes('exact_partial') || isConnection ? 'partial wording' : 'exact';
+    parts.push(`${exactLabel} #${fusion.exact_rank}`);
+  }
+  if (
+    typeof fusion.semantic_rank === 'number' &&
+    Number.isFinite(fusion.semantic_rank) &&
+    fusion.semantic_rank > 0
+  ) {
+    parts.push(`semantic #${fusion.semantic_rank}`);
+  }
+  if (
+    typeof fusion.vocab_rank === 'number' &&
+    Number.isFinite(fusion.vocab_rank) &&
+    fusion.vocab_rank > 0
+  ) {
+    parts.push(`vocabulary #${fusion.vocab_rank}`);
+  }
+  if (
+    typeof fusion.fused_rank === 'number' &&
+    Number.isFinite(fusion.fused_rank) &&
+    fusion.fused_rank > 0
+  ) {
+    parts.push(`fused #${fusion.fused_rank}`);
+  }
+  if (
+    typeof fusion.rerank_rank === 'number' &&
+    Number.isFinite(fusion.rerank_rank) &&
+    fusion.rerank_rank > 0
+  ) {
+    const backend =
+      typeof fusion.reranker === 'string' && fusion.reranker ? ` (${fusion.reranker})` : '';
+    parts.push(`reranked #${fusion.rerank_rank}${backend}`);
+  }
+  return parts.length ? `Rank fusion: ${parts.join(' · ')}` : '';
+}
+
+function formatHybridSummary(value: unknown): string {
+  const hybrid = object(value);
+  if (hybrid.enabled !== true) return '';
+  const fusion = object(hybrid.fusion);
+  const rerank = object(hybrid.rerank);
+  const parts: string[] = [];
+  if (typeof fusion.rrf_k === 'number' && Number.isFinite(fusion.rrf_k) && fusion.rrf_k > 0) {
+    const ms =
+      typeof fusion.latency_ms === 'number' &&
+      Number.isFinite(fusion.latency_ms) &&
+      fusion.latency_ms >= 0
+        ? `, ${fusion.latency_ms.toFixed(1)} ms`
+        : '';
+    const fusionLabel =
+      hybrid.hybrid_fusion === false ? 'Exact-only rank fusion' : 'Reciprocal Rank Fusion';
+    parts.push(`${fusionLabel} (k=${fusion.rrf_k}${ms})`);
+  }
+  if (rerank.enabled === true) {
+    const backend = typeof rerank.backend === 'string' && rerank.backend ? rerank.backend : 'local';
+    const ms =
+      typeof rerank.latency_ms === 'number' &&
+      Number.isFinite(rerank.latency_ms) &&
+      rerank.latency_ms >= 0
+        ? ` (${rerank.latency_ms.toFixed(1)} ms)`
+        : '';
+    parts.push(`on-device reranker: ${backend}${ms}`);
+  }
+  return parts.join('; ');
+}
+
 function SearchResults({ result, query }: { result: JsonObject; query: string }) {
   const direct = records(result.direct),
     connections = records(result.connections);
+  const hybridSummary = formatHybridSummary(result.hybrid);
   return (
     <>
       <div className="results-summary" id="search-results" tabIndex={-1}>
@@ -479,6 +557,7 @@ function SearchResults({ result, query }: { result: JsonObject; query: string })
                     item.read_url ||
                       `/read/${encodeURIComponent(text(item.id))}${item.read_offset ? `?offset=${text(item.read_offset)}` : ''}`,
                   );
+                  const fusionProvenance = formatFusionProvenance(item.fusion, group.connection);
                   return (
                     <li className="result-item" key={text(item.id) + index}>
                       <article>
@@ -509,6 +588,7 @@ function SearchResults({ result, query }: { result: JsonObject; query: string })
                             {text(item.reason)}
                           </p>
                         )}
+                        {fusionProvenance && <p className="hint">{fusionProvenance}</p>}
                         <Limitations items={item.limitations} />
                         <Link className="text-link" to={href}>
                           Read {text(item.title)} in context <span aria-hidden="true">→</span>
@@ -531,6 +611,7 @@ function SearchResults({ result, query }: { result: JsonObject; query: string })
       {result.coverage && (
         <details className="coverage">
           <summary>What this search covered</summary>
+          {hybridSummary && <p className="hint">{hybridSummary}</p>}
           <ObjectDetails value={result.coverage} />
         </details>
       )}

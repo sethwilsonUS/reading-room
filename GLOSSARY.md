@@ -211,3 +211,13 @@ fixtures.
 passage answers a golden-set question, or whether the library has no supporting
 holding. Candidate passages pooled by search engines remain provisional until
 reviewed and approved.
+
+**Direct match**: A search result whose indexed source text, heading, or
+recorded credit directly matches the wording of a query and satisfies
+applicable coverage limits. Ranking or reranking a semantic-only candidate
+never turns it into a direct match.
+
+**Possible connection**: A search lead suggested by partial wording overlap,
+vocabulary relationships, or semantic similarity rather than direct wording
+support. Even when ranked highly, it is a suggestion to inspect in context,
+not evidence that a source makes the query's argument.

@@ -39,6 +39,8 @@ class SearchHit(Record):
     attribution: str = ""
     location: str = ""
     reason: str = ""
+    match_kind: str | None = None
+    fusion: dict[str, JsonValue] | None = None
 
 
 class SearchResult(Record):
@@ -46,6 +48,7 @@ class SearchResult(Record):
     connections: list[SearchHit] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     coverage: dict[str, JsonValue] = Field(default_factory=dict)
+    hybrid: dict[str, JsonValue] | None = None
 
 
 class CatalogResult(Record):

@@ -162,6 +162,7 @@ def set_review_default(lib, enabled, *, approval_evidence='Explicit automatic-re
 
 
 def settings_status(lib):
+    from .hybrid import hybrid_settings
     config = read_settings(lib.state)
     semantic = config.get('semantic', {})
     review = config.get('metadata_review', {})
@@ -170,6 +171,7 @@ def settings_status(lib):
             'semantic_enabled': bool(semantic.get('enabled') and semantic.get('full_build_approved')),
             'semantic_engine': semantic.get('engine'),
             'automatic_metadata_review': review.get('enabled') is True,
+            'hybrid_search': hybrid_settings(lib.state, root_path=getattr(lib, 'root', None)),
             'budget': budget,
             'budget_accepted': bool(budget['accepted_at'] or budget['legacy']),
             'review_default_scope': 'future intakes only; existing jobs retain their authorization'}

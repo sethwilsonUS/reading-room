@@ -39,7 +39,9 @@ library project ai-policy PROJECT_ID --json
 library work-record show PROJECT_ID --json
 library work-record verify PROJECT_ID --json
 library usage list --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_NAME" --json
+library hybrid status --json
 library eval status --json
+library eval run --engine semantic --engine hybrid --engine hybrid_rerank --json
 library serve
 ```
 
@@ -78,12 +80,13 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
   - **Policy-checked and excerpt-bounded without appending allowed timeline
     entries:** exporting `LIBRARY_PROJECT` and `LIBRARY_AGENT_NAME` also binds
     `status`, `books`, `browse`, `book`, `project show`, `work-record show`,
-    `work-record list-conversations`, `usage list`, `eval status`,
-    read-only `eval baseline`, `eval report`, `correction show|preview|set|evidence`
-    (`correction` also accepts `--project`), and author-only governance guards.
-    These commands enforce Project AI policy (logging `agent_policy_refusal` on
-    checkpoint refusals when enabled) and bound restricted excerpts without
-    appending allowed timeline entries.
+    `work-record list-conversations`, `usage list`, `hybrid status`,
+    `eval status`, read-only `eval baseline`, `eval report`,
+    `correction show|preview|set|evidence` (`correction` also accepts
+    `--project`), and author-only governance guards. These commands enforce
+    Project AI policy (logging `agent_policy_refusal` on checkpoint refusals
+    when enabled) and bound restricted excerpts without appending allowed
+    timeline entries.
 - **Exact-by-default agent search:** whenever `--agent-name` or
   `LIBRARY_AGENT_NAME` is active, `search` defaults to wholly local `--exact`
   retrieval with zero paid API calls, even if semantic search is configured for
@@ -92,7 +95,12 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
   (`--engine local` is also available when local semantic indexing is explicitly
   requested and permitted). Outside agent mode, ordinary search combines
   keyword/phrase matching with an explicitly enabled OpenAI large semantic index
-  when configured, or uses `--exact` for wholly local text search.
+  when configured, or uses `--exact` for wholly local text search. Feature-flagged
+  Reciprocal Rank Fusion (`--hybrid`) and on-device local reranking (`--rerank`,
+  `--reranker lexical|fastembed|cross-encoder`) are **off by default**; enabling
+  them never grants paid semantic permission, never bypasses exact-by-default
+  agent mode or `local_only` bounds, and never mislabels a semantic-only
+  connection as a direct match.
 - **`local_only` bounded excerpts:** in agent mode, sources with `local_only` AI
   processing permission (and projects with narrowing Project AI policy caps)
   are capped to `max_excerpt_chars` and `max_excerpt_blocks` (defaults: 600
@@ -136,9 +144,9 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
   `mark-read`, `verify-quotation`, `add-manual`, `add-entry`,
   `import-conversation`, `link-conversation`, `unlink-conversation`, `export`),
   `ai-permission set`, `budget configure`, `semantic enable|disable`,
-  `review enable|disable`, `intake` mutations (`add`, `review`, `pause`,
-  `resume`, `undo`), `sync` without `--exact`, `focus set`, `taxonomy set`,
-  `usage import`, `eval extract|list|show|add|judge|review|run`,
+  `hybrid enable|disable`, `review enable|disable`, `intake` mutations (`add`,
+  `review`, `pause`, `resume`, `undo`), `sync` without `--exact`, `focus set`,
+  `taxonomy set`, `usage import`, `eval extract|list|show|add|judge|review|run`,
   `eval baseline --import|--from-file`, `annotate` unless `--origin codex --status provisional`, and
   `correction unset|decide|recommendation|apply|discard|rebase` (plus
   `correction set|evidence --verified yes` and modifying an already

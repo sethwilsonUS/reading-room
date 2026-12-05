@@ -36,11 +36,25 @@ def parser():
     intake.add_argument('--ai-permission-origin',choices=['institutional_license','publisher_terms','user_choice','intake_default'],default=None,help='Origin recorded with the source AI processing permission')
     intake.add_argument('--confirm-less-restrictive',action='store_true',help='Explicitly confirm changing a local-only default or source to external-allowed')
     search=sub.add_parser('search'); search.add_argument('query'); search.add_argument('--focus'); search.add_argument('--mode',choices=['focused','balanced','exploratory'],default=None); search.add_argument('--filter',action='append',default=[]); search.add_argument('--limit',type=int,default=12); search.add_argument('--connections',type=int,default=5); engine=search.add_mutually_exclusive_group(); engine.add_argument('--engine',choices=['local','openai']); engine.add_argument('--exact',action='store_true',help='Wholly local exact-text search'); engine.add_argument('--semantic',action='store_true',help='Explicitly opt into authorized semantic search in agent mode')
+    search.add_argument('--hybrid',action=argparse.BooleanOptionalAction,default=None,help='Feature-flagged exact + semantic rank fusion (default: off unless enabled in library config)')
+    search.add_argument('--rerank',action=argparse.BooleanOptionalAction,default=None,help='Feature-flagged on-device local reranking of top candidates (default: off)')
+    search.add_argument('--reranker',default=None,help='Local reranker backend (default: lexical; optional: fastembed, cross-encoder)')
+    search.add_argument('--reranker-model',default=None,help='Override local reranker model identifier')
+    search.add_argument('--rrf-k',type=int,default=None,help='Reciprocal Rank Fusion constant k (default: 60)')
+    search.add_argument('--rerank-top-n',type=int,default=None,help='Maximum top fused candidates sent to the local reranker (default: 25)')
     search.add_argument('--with-context',action='store_true',help='Attach surrounding source text and a citation draft to every hit (for agents; pair with --json)')
     search.add_argument('--context',type=int,default=2,help='With --with-context: neighboring passages on each side (0-8, default 2)')
     search.add_argument('--max-chars',type=int,default=6000,help='With --with-context: source characters per hit (default 6000)')
     search.add_argument('--total-chars',type=int,default=60000,help='With --with-context: source characters across all hits (default 60000)')
     _add_project_tracking_args(search)
+    hybrid_cmd=sub.add_parser('hybrid',help='Inspect or toggle the feature-flagged local hybrid fusion and reranker setting (off by default)')
+    hybrid_cmd.add_argument('action',choices=['status','enable','disable'],nargs='?',default='status')
+    hybrid_cmd.add_argument('--rerank',action=argparse.BooleanOptionalAction,default=None,help='enable: also turn on on-device local reranking')
+    hybrid_cmd.add_argument('--reranker',default=None,help='enable: local reranker backend (default: lexical)')
+    hybrid_cmd.add_argument('--reranker-model',default=None,help='enable: override local reranker model identifier')
+    hybrid_cmd.add_argument('--clear-reranker-model',action='store_true',help='enable: reset reranker model to backend default')
+    hybrid_cmd.add_argument('--rrf-k',type=int,default=None,help='enable: Reciprocal Rank Fusion constant k (1-1000, default 60)')
+    hybrid_cmd.add_argument('--rerank-top-n',type=int,default=None,help='enable: maximum top fused candidates reranked locally (1-100, default 25)')
     read=sub.add_parser('read'); read.add_argument('passage_id'); read.add_argument('--context',type=int,default=3); read.add_argument('--offset',type=int,default=0); read.add_argument('--max-chars',type=int,default=20000); _add_project_tracking_args(read)
     contents=sub.add_parser('contents'); contents.add_argument('work_id'); contents.add_argument('--offset',type=int,default=0); contents.add_argument('--limit',type=int,default=100); _add_project_tracking_args(contents)
     unit=sub.add_parser('read-unit'); unit.add_argument('unit_id'); unit.add_argument('--anchor'); unit.add_argument('--cursor',type=int,default=0); unit.add_argument('--max-chars',type=int,default=200000); _add_project_tracking_args(unit)
@@ -302,12 +316,47 @@ def run(args):
         case 'storage':
             from .storage_maintenance import storage
             return storage(lib,compact=args.action=='compact')
+        case 'hybrid':
+            from .agent_checkpoint import assert_author_only_cli, resolve_agent_cli_checkpoint
+            from .hybrid import configure_hybrid, hybrid_status
+            if args.action=='status':
+                checkpoint=resolve_agent_cli_checkpoint(lib,command_name='hybrid status')
+                if checkpoint is not None:
+                    checkpoint.enforce_project_policy('hybrid status')
+                if any(v is not None for v in (args.rerank,args.reranker,args.reranker_model,args.rrf_k,args.rerank_top_n)) or args.clear_reranker_model:
+                    raise ValueError('Use `library hybrid enable` to change hybrid fusion or reranker options.')
+                return hybrid_status(lib)
+            assert_author_only_cli(
+                f'hybrid {args.action}',
+                action_label='changing hybrid search or local reranking settings',
+            )
+            if args.action=='disable':
+                if any(v is not None for v in (args.rerank,args.reranker,args.reranker_model,args.rrf_k,args.rerank_top_n)) or args.clear_reranker_model:
+                    raise ValueError('Use `library hybrid enable` to change hybrid fusion or reranker options.')
+                return configure_hybrid(lib,enabled=False,rerank=False)
+            return configure_hybrid(
+                lib,
+                enabled=True,
+                rerank=args.rerank,
+                reranker=args.reranker,
+                reranker_model=args.reranker_model,
+                clear_reranker_model=args.clear_reranker_model,
+                rrf_k=args.rrf_k,
+                rerank_top_n=args.rerank_top_n,
+            )
         case 'search':
             from .work_records import CLI_PRODUCER, record_cli_project_activity
             filters={}
             for f in args.filter:
                 if '=' not in f: raise ValueError('Filter syntax: subject=value, form=value, book=value, author=value, scripture=value, text_type=value')
                 k,v=f.split('=',1);filters[k]=v
+            hybrid_options={}
+            if args.hybrid is not None: hybrid_options['hybrid']=args.hybrid
+            if args.rerank is not None: hybrid_options['rerank']=args.rerank
+            if args.reranker is not None: hybrid_options['reranker']=args.reranker
+            if args.reranker_model is not None: hybrid_options['reranker_model']=args.reranker_model
+            if args.rrf_k is not None: hybrid_options['rrf_k']=args.rrf_k
+            if args.rerank_top_n is not None: hybrid_options['rerank_top_n']=args.rerank_top_n
             project_id,actor,checkpoint=_prepare_cli_context(lib,args)
             if checkpoint is not None:
                 effective_engine,is_exact=checkpoint.resolve_search_engine(
@@ -316,7 +365,7 @@ def run(args):
                     engine_arg=args.engine,
                     with_context=bool(args.with_context),
                 )
-                options=dict(focus=args.focus,mode=args.mode,filters=filters,limit=args.limit,connections=args.connections,engine=effective_engine)
+                options=dict(focus=args.focus,mode=args.mode,filters=filters,limit=args.limit,connections=args.connections,engine=effective_engine,**hybrid_options)
                 raw=lib.search(args.query,**options)
                 result=checkpoint.apply_search_bounds(
                     raw,
@@ -337,7 +386,7 @@ def run(args):
                 }
             else:
                 engine_val='exact' if args.exact else (None if args.semantic else args.engine)
-                options=dict(focus=args.focus,mode=args.mode,filters=filters,limit=args.limit,connections=args.connections,engine=engine_val)
+                options=dict(focus=args.focus,mode=args.mode,filters=filters,limit=args.limit,connections=args.connections,engine=engine_val,**hybrid_options)
                 if args.with_context:
                     from .research import search_with_context
                     result=search_with_context(lib,args.query,context=args.context,max_chars=args.max_chars,total_chars=args.total_chars,**options)
@@ -825,6 +874,15 @@ def main():
                         if h['context'][part]: print(f"   [{part}]\n   "+h['context'][part].replace('\n','\n   '))
                 if h.get('citation'): print('   Citation (draft): '+h['citation'].get('full_note',''))
                 print()
+        hyb=result.get('hybrid')
+        if isinstance(hyb,dict) and hyb.get('enabled'):
+            fus=hyb.get('fusion') if isinstance(hyb.get('fusion'),dict) else {}
+            rrk=hyb.get('rerank') if isinstance(hyb.get('rerank'),dict) else {}
+            fusion_label='Exact-only rank fusion' if hyb.get('hybrid_fusion') is False else 'Hybrid rank fusion'
+            summary=f"{fusion_label} (RRF k={fus.get('rrf_k')}, {fus.get('latency_ms')} ms)"
+            if rrk.get('enabled'):
+                summary+=f"; local reranker {rrk.get('backend')} ({rrk.get('latency_ms')} ms)"
+            print(summary)
         print('\n'.join(result['warnings']))
     else: print(json.dumps(result,ensure_ascii=False,indent=2))
     if args.command=='work-record' and args.action=='verify' and not result.get('valid',False):

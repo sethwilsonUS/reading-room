@@ -1431,6 +1431,18 @@ export function EvaluationPage() {
                       const overall = object(eng.overall);
                       const hitAt = object(overall.hit_at);
                       const latency = object(overall.latency_ms);
+                      const overallRerank = object(overall.rerank_latency_ms);
+                      const engineRerank = object(eng.rerank_latency_ms);
+                      const rerankMedian =
+                        typeof overallRerank.median === 'number' &&
+                        Number.isFinite(overallRerank.median) &&
+                        overallRerank.median >= 0
+                          ? overallRerank.median
+                          : typeof engineRerank.median === 'number' &&
+                              Number.isFinite(engineRerank.median) &&
+                              engineRerank.median >= 0
+                            ? engineRerank.median
+                            : null;
                       return (
                         <tr key={engineName}>
                           <th scope="row">{engineName}</th>
@@ -1443,9 +1455,15 @@ export function EvaluationPage() {
                             <td key={k}>{formatMetricCi(object(hitAt[String(k)]))}</td>
                           ))}
                           <td>
-                            {typeof latency.median === 'number'
-                              ? `${latency.median.toFixed(1)} ms`
-                              : 'n/a'}
+                            {`${
+                              typeof latency.median === 'number' &&
+                              Number.isFinite(latency.median) &&
+                              latency.median >= 0
+                                ? `${latency.median.toFixed(1)} ms`
+                                : 'n/a'
+                            }${
+                              rerankMedian !== null ? ` (rerank ${rerankMedian.toFixed(2)} ms)` : ''
+                            }`}
                           </td>
                         </tr>
                       );
@@ -1523,15 +1541,27 @@ export function EvaluationPage() {
                   <div className="eval-comparisons">
                     <h3>Paired engine comparisons</h3>
                     <ul>
-                      {records(latestReport.comparisons).map((comp, i) => (
-                        <li key={i}>
-                          <strong>{text(comp.candidate_engine)}</strong> vs{' '}
-                          <strong>{text(comp.reference_engine)}</strong> (n=
-                          {number(comp.shared_queries)}): MRR delta{' '}
-                          {formatDeltaCi(object(comp.mrr_delta))} (wins {number(comp.mrr_wins)},
-                          losses {number(comp.mrr_losses)}, ties {number(comp.mrr_ties)})
-                        </li>
-                      ))}
+                      {records(latestReport.comparisons).map((comp, i) => {
+                        const rankDeltas = object(comp.rank_deltas);
+                        const hasRankDeltas =
+                          typeof rankDeltas.improved === 'number' &&
+                          Number.isFinite(rankDeltas.improved) &&
+                          typeof rankDeltas.worsened === 'number' &&
+                          Number.isFinite(rankDeltas.worsened) &&
+                          typeof rankDeltas.unchanged === 'number' &&
+                          Number.isFinite(rankDeltas.unchanged);
+                        return (
+                          <li key={i}>
+                            <strong>{text(comp.candidate_engine)}</strong> vs{' '}
+                            <strong>{text(comp.reference_engine)}</strong> (n=
+                            {number(comp.shared_queries)}): MRR delta{' '}
+                            {formatDeltaCi(object(comp.mrr_delta))} (wins {number(comp.mrr_wins)},
+                            losses {number(comp.mrr_losses)}, ties {number(comp.mrr_ties)})
+                            {hasRankDeltas &&
+                              ` · ranks improved ${number(rankDeltas.improved)}, worsened ${number(rankDeltas.worsened)}, unchanged ${number(rankDeltas.unchanged)}`}
+                          </li>
+                        );
+                      })}
                     </ul>
                   </div>
                 )}
