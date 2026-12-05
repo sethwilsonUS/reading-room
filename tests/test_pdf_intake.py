@@ -273,7 +273,7 @@ def test_single_column_pdf_with_page_labels_and_outlines(tmp_path):
         "Preface",
         "Quiet lanterns illuminate the orchard bridge along the autumn river.",
         "Chapter One: Meadow Lamps",
-        "Travelers noted careful interpretation of the willow maps.",
+        "Travelers noted careful inter-pretation of the willow maps.",
         "A second paragraph describes cedar benches beside the stone kiln.",
         "Section One: Kiln Notes",
         "Copper vessels cooled overnight in the yard.",
@@ -2455,7 +2455,8 @@ def test_work_permission_strict_precedence_for_explicit_and_work_file_pdf_record
     assert res_file_unrec["is_local_only"] is True
     assert res_file_unrec["inferred_pdf_default"] is True
 
-    # Explicit external_allowed continues to cover direct-synced acquisition-less PDFs.
+    # Explicit external_allowed only covers direct-synced PDFs recorded at approval time;
+    # newly attached or unrecorded direct-synced PDFs fail closed until explicitly approved.
     cat_file_bare_pdf = {
         "works": {"w1": {"id": "w1", "title": "Mixed"}},
         "files": {
@@ -2463,15 +2464,34 @@ def test_work_permission_strict_precedence_for_explicit_and_work_file_pdf_record
                 "id": "f_pdf",
                 "work_id": "w1",
                 "path": "/synthetic/DirectSynced.pdf",
+                "sha256": "sha_direct_1",
             }
         },
         "acquisitions": {
             "acq_epub": {"id": "acq_epub", "work_id": "w1", "provider": "local"},
         },
     }
-    res_bare_covered = ai_permissions._work_permission_from_store(base_store, cat_file_bare_pdf, "w1")
+    res_bare_uncovered = ai_permissions._work_permission_from_store(base_store, cat_file_bare_pdf, "w1")
+    assert res_bare_uncovered["is_local_only"] is True
+    assert res_bare_uncovered["inferred_pdf_default"] is True
+
+    covered_pdf_store = copy.deepcopy(base_store)
+    covered_pdf_store["works"]["w1"]["covered_pdf_file_ids"] = ["f_pdf"]
+    covered_pdf_store["works"]["w1"]["covered_pdf_hashes"] = ["sha_direct_1"]
+    res_bare_covered = ai_permissions._work_permission_from_store(covered_pdf_store, cat_file_bare_pdf, "w1")
     assert res_bare_covered["is_local_only"] is False
     assert res_bare_covered["allows_external_ai"] is True
+
+    cat_file_second_pdf = copy.deepcopy(cat_file_bare_pdf)
+    cat_file_second_pdf["files"]["f_pdf_2"] = {
+        "id": "f_pdf_2",
+        "work_id": "w1",
+        "path": "/synthetic/SecondDirect.pdf",
+        "sha256": "sha_direct_2",
+    }
+    res_second_uncovered = ai_permissions._work_permission_from_store(covered_pdf_store, cat_file_second_pdf, "w1")
+    assert res_second_uncovered["is_local_only"] is True
+    assert res_second_uncovered["inferred_pdf_default"] is True
 
     # With no explicit work record, recorded LOCAL_ONLY on a later work_file beats an earlier unrecorded PDF
     # and folds its version into the effective work revision.
@@ -2711,3 +2731,558 @@ def test_agent_cli_checkpoint_enforces_local_only_pdf_bounds_refuses_intake_and_
     )
     with pytest.raises(ValueError, match="JSON constant"):
         cli.run(bad_ctx_args)
+
+
+def test_unreadable_pre_sync_acquisition_fails_closed_for_external_ai_while_exact_sync_continues(tmp_path):
+    from zipfile import ZipFile
+    from book_library import agent_checkpoint, intake_registration
+    from book_library.ai_permissions import ExternalAIProhibitedError
+    from book_library.work_record import Actor
+
+    root = tmp_path / "books"
+    docx_path = root / "SMU PreSync" / "PreSync.docx"
+    docx_path.parent.mkdir(parents=True, exist_ok=True)
+    with ZipFile(docx_path, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body><w:p><w:r><w:t>Pre-sync licensed Word prose about willow harbors.</w:t></w:r></w:p></w:body>"
+            "</w:document>",
+        )
+    lib = Library(root)
+    acq = intake_registration.register_intake(lib, docx_path, {"institution": "SMU Libraries"})
+    acq_path = lib.state / "acquisitions" / f"{acq['id']}.json"
+    saved_acq = acq_path.read_text(encoding="utf-8")
+
+    # Corrupt acquisition JSON BEFORE first sync so _inventory discovers the DOCX bare.
+    decoy = tmp_path / "decoy.json"
+    decoy.write_text("{}", encoding="utf-8")
+    for kind in ("corrupt", "null", "malformed", "symlink", "fifo"):
+        if acq_path.exists() or acq_path.is_symlink():
+            acq_path.unlink()
+        if kind == "corrupt":
+            acq_path.write_text("{corrupt", encoding="utf-8")
+        elif kind == "null":
+            acq_path.write_text("null", encoding="utf-8")
+        elif kind == "malformed":
+            acq_path.write_text('{"schema_version": 1, "id": "bad_only"}', encoding="utf-8")
+        elif kind == "symlink":
+            acq_path.symlink_to(decoy)
+        else:
+            os.mkfifo(acq_path)
+        try:
+            synced = lib.sync(semantic=False)
+            assert synced["errors"] == []
+            assert len(lib.search("willow harbors", engine="exact")["direct"]) == 1
+            wid = lib.books()[0]["id"]
+            perm = lib.ai_permission(wid)
+            assert perm["is_local_only"] is True
+            assert perm["allows_external_ai"] is False
+            assert perm.get("unavailable") is True
+            assert wid in ai_permissions.local_only_work_ids(lib)
+            with pytest.raises(ExternalAIProhibitedError):
+                ai_permissions.require_external_ai_allowed(lib, wid)
+            with pytest.raises(ExternalAIProhibitedError):
+                ai_permissions.require_sources_external_allowed(lib.state, work_ids=[wid])
+            cp = agent_checkpoint.AgentCheckpoint(lib, actor=Actor.agent("synthetic-agent"))
+            assert cp.resolve_source_policy(wid).source_permission == "local_only"
+        finally:
+            if acq_path.exists() or acq_path.is_symlink():
+                acq_path.unlink()
+
+    # Restoring the acquisition record allows bootstrap to reconcile it cleanly.
+    acq_path.write_text(saved_acq, encoding="utf-8")
+    assert lib.sync(semantic=False)["errors"] == []
+    wid = lib.books()[0]["id"]
+    reconciled = lib.ai_permission(wid)
+    assert reconciled["is_local_only"] is True
+    assert reconciled["origin"] == "institutional_license"
+    assert not reconciled.get("unavailable")
+
+
+def test_direct_sync_pdf_approval_binds_covered_files_and_blocks_later_pdf_additions(tmp_path):
+    root = tmp_path / "books"
+    folder = root / "Collected Notes"
+    pdf_one = make_synthetic_pdf(
+        folder / "Part1.pdf",
+        pages=[{"lines": [(72, 700, "First direct-synced PDF about pine bridges.", 11, "/F1")]}],
+    )
+    lib = Library(root)
+    assert lib.sync(semantic=False)["errors"] == []
+    wid = lib.books()[0]["id"]
+    assert lib.ai_permission(wid)["is_local_only"] is True
+
+    approved = lib.set_ai_permission(
+        wid,
+        "external_allowed",
+        reason="Confirmed personal notes rights for Part 1.",
+        origin="user_choice",
+        confirm_less_restrictive=True,
+    )
+    assert approved["allows_external_ai"] is True
+    assert lib.ai_permission(wid)["allows_external_ai"] is True
+
+    # Adding a second direct-synced PDF into the same work folder must flip the work back to local_only.
+    make_synthetic_pdf(
+        folder / "Part2.pdf",
+        pages=[{"lines": [(72, 700, "Second unapproved PDF added later.", 11, "/F1")]}],
+    )
+    assert lib.sync(semantic=False)["errors"] == []
+    after_second = lib.ai_permission(wid)
+    assert after_second["is_local_only"] is True
+    assert after_second["allows_external_ai"] is False
+    assert after_second["inferred_pdf_default"] is True
+
+    # Replacing an approved direct-synced PDF in place with new bytes also requires re-approval.
+    root2 = tmp_path / "books_replace"
+    pdf_replace = make_synthetic_pdf(
+        root2 / "Mutable Notes" / "Original.pdf",
+        pages=[{"lines": [(72, 700, "Original direct-synced PDF bytes.", 11, "/F1")]}],
+    )
+    lib2 = Library(root2)
+    assert lib2.sync(semantic=False)["errors"] == []
+    wid2 = lib2.books()[0]["id"]
+    lib2.set_ai_permission(
+        wid2,
+        "external_allowed",
+        reason="Approved original PDF bytes.",
+        origin="user_choice",
+        confirm_less_restrictive=True,
+    )
+    assert lib2.ai_permission(wid2)["allows_external_ai"] is True
+    make_synthetic_pdf(
+        pdf_replace,
+        pages=[{"lines": [(72, 700, "Completely different replacement PDF content.", 11, "/F1")]}],
+    )
+    assert lib2.sync(semantic=False)["errors"] == []
+    after_replace = lib2.ai_permission(wid2)
+    assert after_replace["is_local_only"] is True
+    assert after_replace["inferred_pdf_default"] is True
+
+
+def test_books_wrapped_intake_context_preserves_institution_and_infers_licensed_local_only(tmp_path):
+    root = tmp_path / "books"
+    pdf_path = make_synthetic_pdf(
+        root / "Wrapped SMU" / "WrappedSMU.pdf",
+        pages=[{"lines": [(72, 700, "Wrapped institutional context PDF prose.", 11, "/F1")]}],
+    )
+    lib = Library(root)
+    wrapped_ctx = {
+        "institution": "SMU Libraries",
+        "books": [{"title": "Wrapped SMU Volume"}],
+    }
+    job = lib.intake(pdf_path.parent, context=wrapped_ctx, local_only=True)
+    assert job["ai_processing_permission"]["is_local_only"] is True
+    assert job["ai_processing_permission"]["origin"] == "institutional_license"
+
+    pdf_path2 = make_synthetic_pdf(
+        root / "Wrapped SMU Override" / "WrappedSMU2.pdf",
+        pages=[{"lines": [(72, 700, "Second wrapped institutional context PDF prose.", 11, "/F1")]}],
+    )
+    with pytest.raises(PermissionConfirmationRequiredError):
+        lib.intake(
+            pdf_path2.parent,
+            context={"institution": "SMU Libraries", "books": [{"title": "Wrapped SMU Volume 2"}]},
+            ai_permission="external-allowed",
+            local_only=True,
+        )
+
+
+def test_mixed_epub_and_pdf_passage_never_certifies_epub_page_as_verified():
+    from book_library import citations
+
+    epub_block = {
+        "id": "b_epub",
+        "kind": "paragraph",
+        "text": "EPUB paragraph on page 12.",
+        "path": "/synthetic/Book.epub",
+        "locator": {"page": "12"},
+    }
+    pdf_block = {
+        "id": "b_pdf",
+        "kind": "paragraph",
+        "text": "PDF paragraph on PDF page 2.",
+        "path": "/synthetic/Book.pdf",
+        "locator": {"pdf_page": 2},
+    }
+    mixed_warnings: list[str] = []
+    mixed_loc = citations._locator(None, {}, [epub_block, pdf_block], {"title": "Chapter 1"}, None, mixed_warnings)
+    assert mixed_loc["verified"] is False
+    assert mixed_loc["origin"] == "mixed_epub_pdf_partial"
+    assert mixed_loc["partial_coverage"] is True
+    assert any("EPUB page markers and PDF blocks" in w for w in mixed_warnings)
+
+    pure_epub_warnings: list[str] = []
+    pure_epub_loc = citations._locator(None, {}, [epub_block], {"title": "Chapter 1"}, None, pure_epub_warnings)
+    assert pure_epub_loc["verified"] is True
+    assert pure_epub_loc["origin"] == "source_page_markers"
+    assert pure_epub_loc["value"] == "12"
+
+
+def test_unreadable_pdf_page_breaks_passage_and_resets_section_continuity(tmp_path):
+    root = tmp_path / "books"
+    make_synthetic_pdf(
+        root / "Gap Book" / "GapBook.pdf",
+        pages=[
+            {
+                "lines": [
+                    (72, 740, "Chapter 1: Opening Shore", 16, "/F2"),
+                    (72, 700, "Opening shore prose on page one.", 11, "/F1"),
+                ]
+            },
+            {"image_xobject": True},
+            {
+                "lines": [
+                    (72, 700, "Resumed prose on page three after image scan.", 11, "/F1"),
+                ]
+            },
+        ],
+    )
+    lib = Library(root)
+    assert lib.sync(semantic=False)["errors"] == []
+
+    with lib._db() as db:
+        passages = [dict(r) for r in db.execute("SELECT id, section_id, text, heading, data FROM passages ORDER BY ordinal")]
+        sections = {r["id"]: json.loads(r["data"]) for r in db.execute("SELECT id, data FROM sections")}
+
+    p1 = next(p for p in passages if "Opening shore prose" in p["text"])
+    p3 = next(p for p in passages if "Resumed prose on page three" in p["text"])
+    assert p1["id"] != p3["id"]
+    assert "Resumed prose on page three" not in p1["text"]
+    assert p1["section_id"] != p3["section_id"]
+    assert p3["heading"] == "Continuation after unavailable source part"
+    assert sections[p3["section_id"]].get("continuity_warning")
+    assert any("unavailable or unreadable" in lim.lower() for lim in json.loads(p3["data"]).get("limitations", []))
+
+
+def test_unique_heading_beside_printed_folio_is_preserved_while_folio_is_stripped(tmp_path):
+    pdf_path = make_synthetic_pdf(
+        tmp_path / "HeadingBesideFolio.pdf",
+        pages=[
+            {
+                "lines": [
+                    (72, 748, "Chapter 1: Harbor Lights", 14, "/F2"),
+                    (520, 748, "42", 10, "/F1"),
+                    (72, 680, "Body prose beneath the unique chapter heading.", 11, "/F1"),
+                ]
+            },
+            {
+                "lines": [
+                    (520, 748, "43", 10, "/F1"),
+                    (72, 680, "Continuation body prose on the next page.", 11, "/F1"),
+                ]
+            },
+        ],
+        outlines=[("Chapter 1: Harbor Lights", 0, None)],
+    )
+    result = extract_file(pdf_path)
+    assert [p["detected_folio"] for p in result["metadata"]["pdf"]["page_map"]] == ["42", "43"]
+    text_blocks = [b for b in result["blocks"] if b["kind"] != "pagebreak"]
+    texts = [b["text"] for b in text_blocks]
+    assert "Chapter 1: Harbor Lights" in texts
+    assert "42" not in texts
+    assert "43" not in texts
+    heading_block = next(b for b in text_blocks if b["text"] == "Chapter 1: Harbor Lights")
+    assert heading_block["kind"] == "heading"
+
+
+def test_form_xobject_enclosing_ctm_and_matrix_preserve_reading_order(tmp_path):
+    pdf_path = tmp_path / "FormXObjectOrder.pdf"
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=612, height=792)
+    font = DictionaryObject({
+        NameObject("/Type"): NameObject("/Font"),
+        NameObject("/Subtype"): NameObject("/Type1"),
+        NameObject("/BaseFont"): NameObject("/Helvetica"),
+    })
+    font_ref = writer._add_object(font)
+    form_resources = DictionaryObject({NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref})})
+
+    # Bottom Form written FIRST in content stream, translated to y=200.
+    fm_bottom = DecodedStreamObject()
+    fm_bottom.update({
+        NameObject("/Type"): NameObject("/XObject"),
+        NameObject("/Subtype"): NameObject("/Form"),
+        NameObject("/BBox"): ArrayObject([NumberObject(0), NumberObject(0), NumberObject(500), NumberObject(100)]),
+        NameObject("/Resources"): form_resources,
+    })
+    fm_bottom.set_data(b"BT /F1 11 Tf 1 0 0 1 72 20 Tm (Second paragraph placed lower on the page.) Tj ET\n")
+
+    # Top Form written SECOND in content stream, translated to y=650 with /Matrix y+20 -> y=670.
+    fm_top = DecodedStreamObject()
+    fm_top.update({
+        NameObject("/Type"): NameObject("/XObject"),
+        NameObject("/Subtype"): NameObject("/Form"),
+        NameObject("/BBox"): ArrayObject([NumberObject(0), NumberObject(0), NumberObject(500), NumberObject(100)]),
+        NameObject("/Matrix"): ArrayObject([
+            NumberObject(1), NumberObject(0), NumberObject(0), NumberObject(1), NumberObject(0), NumberObject(20),
+        ]),
+        NameObject("/Resources"): form_resources,
+    })
+    fm_top.set_data(b"BT /F1 11 Tf 1 0 0 1 72 20 Tm (First paragraph placed near top via enclosing transform.) Tj ET\n")
+
+    fm_bottom_ref = writer._add_object(fm_bottom)
+    fm_top_ref = writer._add_object(fm_top)
+    page[NameObject("/Resources")] = DictionaryObject({
+        NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+        NameObject("/XObject"): DictionaryObject({
+            NameObject("/FmBottom"): fm_bottom_ref,
+            NameObject("/FmTop"): fm_top_ref,
+        }),
+    })
+    stream = DecodedStreamObject()
+    stream.set_data(b"q 1 0 0 1 0 200 cm /FmBottom Do Q\nq 1 0 0 1 0 650 cm /FmTop Do Q\n")
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    with pdf_path.open("wb") as out:
+        writer.write(out)
+
+    result = extract_file(pdf_path)
+    texts = [b["text"] for b in result["blocks"] if b["kind"] != "pagebreak"]
+    assert texts == [
+        "First paragraph placed near top via enclosing transform.",
+        "Second paragraph placed lower on the page.",
+    ]
+
+
+def test_line_end_hyphens_preserved_unless_discretionary_soft_hyphen(tmp_path):
+    from book_library.pdf_extract import _join_paragraph_lines
+
+    pdf_path = make_synthetic_pdf(
+        tmp_path / "HyphenCompound.pdf",
+        pages=[
+            {
+                "lines": [
+                    (72, 700, "We visited well-", 11, "/F1"),
+                    (72, 685, "known archives yesterday.", 11, "/F1"),
+                ]
+            }
+        ],
+    )
+    result = extract_file(pdf_path)
+    texts = [b["text"] for b in result["blocks"] if b["kind"] != "pagebreak"]
+    assert texts == ["We visited well-known archives yesterday."]
+
+    # Discretionary soft hyphen (U+00AD) joins cleanly without retaining the soft hyphen.
+    assert _join_paragraph_lines(["Cataloging inter\u00ad", "national editions cleanly."]) == (
+        "Cataloging international editions cleanly."
+    )
+    assert _join_paragraph_lines(["We visited well-", "known archives yesterday."]) == (
+        "We visited well-known archives yesterday."
+    )
+
+
+def test_unreferenced_image_in_shared_resources_does_not_flag_blank_page_needs_ocr(tmp_path):
+    # Case A: Shared /Pages /Resources contains /Im0, Page 1 has text, Page 2 is intentionally blank.
+    shared_blank = tmp_path / "SharedBlank.pdf"
+    writer = PdfWriter()
+    p1 = writer.add_blank_page(width=612, height=792)
+    p2 = writer.add_blank_page(width=612, height=792)
+    font = DictionaryObject({
+        NameObject("/Type"): NameObject("/Font"),
+        NameObject("/Subtype"): NameObject("/Type1"),
+        NameObject("/BaseFont"): NameObject("/Helvetica"),
+    })
+    img = DecodedStreamObject()
+    img.update({
+        NameObject("/Type"): NameObject("/XObject"),
+        NameObject("/Subtype"): NameObject("/Image"),
+        NameObject("/Width"): NumberObject(1),
+        NameObject("/Height"): NumberObject(1),
+        NameObject("/ColorSpace"): NameObject("/DeviceRGB"),
+        NameObject("/BitsPerComponent"): NumberObject(8),
+    })
+    img.set_data(b"\xff\x00\x00")
+    shared_res = writer._add_object(DictionaryObject({
+        NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)}),
+        NameObject("/XObject"): DictionaryObject({NameObject("/Im0"): writer._add_object(img)}),
+    }))
+    writer._pages.get_object()[NameObject("/Resources")] = shared_res
+    p1[NameObject("/Resources")] = shared_res
+    p2.pop(NameObject("/Resources"), None)
+    s1 = DecodedStreamObject()
+    s1.set_data(b"BT /F1 11 Tf 1 0 0 1 72 700 Tm (Readable prose on page one.) Tj ET\n")
+    p1[NameObject("/Contents")] = writer._add_object(s1)
+    # p2 has no /Contents (intentionally blank) and never paints /Im0.
+    assert p2 is not None
+    with shared_blank.open("wb") as out:
+        writer.write(out)
+
+    res_blank = extract_file(shared_blank)
+    assert res_blank["metadata"]["pdf"]["text_layer_status"] == "present"
+    assert res_blank["metadata"]["pdf"]["needs_ocr"] is False
+    assert res_blank["metadata"]["pdf"]["image_only_pages"] == []
+    assert res_blank["metadata"]["pdf"]["page_map"][1]["image_count"] == 0
+
+    # Case B: Page 2 actually paints /Im0 inside an invoked Form XObject -> flagged needs_ocr.
+    painted_form = tmp_path / "PaintedFormImage.pdf"
+    w2 = PdfWriter()
+    q1 = w2.add_blank_page(width=612, height=792)
+    q2 = w2.add_blank_page(width=612, height=792)
+    font2 = w2._add_object(DictionaryObject({
+        NameObject("/Type"): NameObject("/Font"),
+        NameObject("/Subtype"): NameObject("/Type1"),
+        NameObject("/BaseFont"): NameObject("/Helvetica"),
+    }))
+    img2 = DecodedStreamObject()
+    img2.update({
+        NameObject("/Type"): NameObject("/XObject"),
+        NameObject("/Subtype"): NameObject("/Image"),
+        NameObject("/Width"): NumberObject(1),
+        NameObject("/Height"): NumberObject(1),
+        NameObject("/ColorSpace"): NameObject("/DeviceRGB"),
+        NameObject("/BitsPerComponent"): NumberObject(8),
+    })
+    img2.set_data(b"\xff\x00\x00")
+    img2_ref = w2._add_object(img2)
+    fm_img = DecodedStreamObject()
+    fm_img.update({
+        NameObject("/Type"): NameObject("/XObject"),
+        NameObject("/Subtype"): NameObject("/Form"),
+        NameObject("/BBox"): ArrayObject([NumberObject(0), NumberObject(0), NumberObject(400), NumberObject(600)]),
+        NameObject("/Resources"): DictionaryObject({
+            NameObject("/XObject"): DictionaryObject({NameObject("/Im0"): img2_ref}),
+        }),
+    })
+    fm_img.set_data(b"q 400 0 0 600 0 0 cm /Im0 Do Q\n")
+    fm_img_ref = w2._add_object(fm_img)
+    q1[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): DictionaryObject({NameObject("/F1"): font2})})
+    qs1 = DecodedStreamObject()
+    qs1.set_data(b"BT /F1 11 Tf 1 0 0 1 72 700 Tm (Readable prose on page one.) Tj ET\n")
+    q1[NameObject("/Contents")] = w2._add_object(qs1)
+    q2[NameObject("/Resources")] = DictionaryObject({NameObject("/XObject"): DictionaryObject({NameObject("/FmImg"): fm_img_ref})})
+    qs2 = DecodedStreamObject()
+    qs2.set_data(b"/FmImg Do\n")
+    q2[NameObject("/Contents")] = w2._add_object(qs2)
+    with painted_form.open("wb") as out:
+        w2.write(out)
+
+    res_painted = extract_file(painted_form)
+    assert res_painted["metadata"]["pdf"]["text_layer_status"] == "partial"
+    assert res_painted["metadata"]["pdf"]["needs_ocr"] is True
+    assert res_painted["metadata"]["pdf"]["image_only_pages"] == [2]
+    assert res_painted["metadata"]["pdf"]["page_map"][1]["image_count"] == 1
+
+
+def test_resume_after_transient_extraction_failure_requeues_skipped_review_targets(tmp_path, monkeypatch):
+    from book_library import extract as extract_mod
+    from book_library.storage import atomic_json, read_json
+
+    root = tmp_path / "books"
+    pdf_path = make_synthetic_pdf(
+        root / "Transient Book" / "Transient.pdf",
+        pages=[
+            {
+                "lines": [
+                    (72, 740, "Chapter 1: Harbor Notes", 16, "/F2"),
+                    (72, 700, "Substantive prose for transient recovery review.", 11, "/F1"),
+                ]
+            }
+        ],
+    )
+    lib = Library(root)
+    _accept_budget(lib)
+    job = lib.intake(
+        pdf_path.parent,
+        ai_permission="external-allowed",
+        review_metadata=True,
+    )
+
+    real_extract = extract_mod.extract_file
+
+    def fail_once(_path):
+        raise ExtractionError("Simulated transient read failure.")
+
+    monkeypatch.setattr(extract_mod, "extract_file", fail_once)
+    assert intake.run_next(lib) is True
+    failed_status = lib.intake_status(job["id"])
+    assert failed_status["status"] == "needs_attention"
+    assert failed_status["reason_code"] == "text_unavailable"
+    assert failed_status["readiness"]["text"] == "unavailable"
+    assert failed_status["readiness"]["metadata_review"] == "unavailable"
+    work_target = next(t for t in failed_status["targets"] if t["scope"] == "work")
+    assert work_target["status"] == "skipped"
+    assert work_target["attempts"] == 0
+
+    # Also seed a synthetic completed section-like target (attempts=1, status='applied') to verify it is NOT replayed.
+    job_path = lib.state / "intakes" / f"{job['id']}.json"
+    stored_job = read_json(job_path)
+    # Restore real extractor (same unchanged file bytes on disk) and resume explicitly.
+    monkeypatch.setattr(extract_mod, "extract_file", real_extract)
+    resumed = lib.resume_intake(job["id"])
+    assert resumed["status"] == "queued"
+    assert resumed["readiness"]["metadata_review"] == "pending"
+
+    # Run _index stage only; work target skipped solely due to unavailable text must be requeued!
+    assert intake.run_next(lib) is True
+    after_index = lib.intake_status(job["id"])
+    assert after_index["readiness"]["text"] == "ready"
+    assert after_index["readiness"]["metadata_review"] == "pending"
+    requeued_work = next(t for t in after_index["targets"] if t["scope"] == "work")
+    assert requeued_work["status"] == "queued"
+    assert "reason" not in requeued_work
+
+    # Verify a completed target (attempts=1, status='applied') is preserved across needs_ocr/partial_ocr resume.
+    stored_after = read_json(job_path)
+    for t in stored_after["targets"]:
+        if t["scope"] == "work":
+            t["status"] = "applied"
+            t["attempts"] = 1
+    stored_after.update(status="needs_attention", reason_code="partial_ocr", stage="complete")
+    atomic_json(job_path, stored_after)
+    lib.resume_intake(job["id"])
+    assert intake.run_next(lib) is True
+    preserved = lib.intake_status(job["id"])
+    preserved_work = next(t for t in preserved["targets"] if t["scope"] == "work")
+    assert preserved_work["status"] == "applied"
+    assert preserved_work["attempts"] == 1
+
+
+def test_inventory_skips_fifo_pdf_without_blocking_sync(tmp_path):
+    root = tmp_path / "books"
+    healthy = make_synthetic_pdf(
+        root / "Healthy Book" / "Healthy.pdf",
+        pages=[{"lines": [(72, 700, "Healthy cedar harbor prose beside a FIFO.", 11, "/F1")]}],
+    )
+    fifo_dir = root / "Pipe Book"
+    fifo_dir.mkdir(parents=True, exist_ok=True)
+    fifo_pdf = fifo_dir / "pipe.pdf"
+    os.mkfifo(fifo_pdf)
+
+    lib = Library(root)
+    inv = lib._inventory()
+    assert str(healthy) in inv
+    assert str(fifo_pdf) not in inv
+    res = lib.sync(semantic=False)
+    assert res["errors"] == []
+    assert all(f["path"] != str(fifo_pdf) for f in lib._catalog()["files"].values())
+
+
+def test_cli_intake_missing_context_file_raises_clean_value_error(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "books"
+    pdf_path = make_synthetic_pdf(
+        root / "Missing Ctx" / "Book.pdf",
+        pages=[{"lines": [(72, 700, "Prose for missing context file test.", 11, "/F1")]}],
+    )
+    missing_ctx = tmp_path / "does_not_exist.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "library",
+            "--root",
+            str(root),
+            "intake",
+            "add",
+            "--path",
+            str(pdf_path.parent),
+            "--context",
+            str(missing_ctx),
+            "--json",
+        ],
+    )
+    code = cli.main()
+    assert code != 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.err or captured.out)
+    assert "does not exist" in payload["error"].lower()

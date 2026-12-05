@@ -254,7 +254,10 @@ def run(args):
                 if not args.path: raise ValueError('Provide --path for one book file or folder.')
                 if args.context:
                     from .ai_policy import read_strict_text
-                    context_data=_parse_cli_json(read_strict_text(args.context,'Intake context',max_bytes=1_000_000),'Intake context')
+                    raw_ctx=read_strict_text(args.context,'Intake context',max_bytes=1_000_000)
+                    if raw_ctx is None:
+                        raise ValueError('Intake context file does not exist.')
+                    context_data=_parse_cli_json(raw_ctx,'Intake context')
                 else:
                     context_data=None
                 from .ai_permissions import PermissionRequiredError

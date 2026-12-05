@@ -1,5 +1,5 @@
 from __future__ import annotations
-import collections, copy, gzip, hashlib, json, os, re, sqlite3, time, unicodedata
+import collections, copy, gzip, hashlib, json, os, re, sqlite3, stat as stat_mod, time, unicodedata
 from pathlib import Path
 from . import block_records, exact_index
 from .storage import now, uid, stable, digest, read_json, atomic_json, writer, append_jsonl, jsonl, SCHEMA, connect
@@ -165,13 +165,21 @@ class Library:
             dirs[:]=[d for d in dirs if not d.startswith('.') and not (Path(base)/d).is_symlink()]
             for name in files:
                 p=Path(base)/name
-                if p.suffix.lower() in {'.docx','.epub','.pdf'} and not p.is_symlink():
-                    st=p.stat()
+                if p.suffix.lower() in {'.docx','.epub','.pdf'}:
+                    try:
+                        st=p.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not stat_mod.S_ISREG(st.st_mode):
+                        continue
                     alias=aliases.get(str(p),{})
                     if alias and (st.st_size,st.st_mtime_ns)==(alias.get('size'),alias.get('mtime_ns')) and [st.st_dev,st.st_ino,st.st_ctime_ns]==alias.get('signature'):
                         canonical=Path(alias.get('canonical_path',''))
-                        if canonical.is_file() and not canonical.is_symlink():
-                            original=canonical.stat()
+                        try:
+                            original=canonical.stat(follow_symlinks=False)
+                        except OSError:
+                            original=None
+                        if original is not None and stat_mod.S_ISREG(original.st_mode):
                             if (original.st_size,original.st_mtime_ns)==(alias.get('canonical_size'),alias.get('canonical_mtime_ns')) and [original.st_dev,original.st_ino,original.st_ctime_ns]==alias.get('canonical_signature'):
                                 continue
                     found[str(p)]={'size':st.st_size,'mtime_ns':st.st_mtime_ns}
@@ -452,6 +460,7 @@ class Library:
                 from .ai_permissions import (
                     _acquisitions_by_work,
                     _files_by_work,
+                    _has_unreconciled_unreadable_acquisitions,
                     _read_store,
                     _work_permission_from_store,
                     bind_acquisition_to_work,
@@ -479,6 +488,7 @@ class Library:
                     return missing
                 acqs_by_work=_acquisitions_by_work(cat)
                 files_by_work=_files_by_work(cat)
+                unreadable_acqs=_has_unreconciled_unreadable_acquisitions(self.state,cat)
                 need_locks_set=set(need_locks)
                 blocked_unlockable=need_locks_set & set(unlockable)
                 if blocked_unlockable:
@@ -493,6 +503,7 @@ class Library:
                                 wid,
                                 acquisitions_by_work=acqs_by_work,
                                 files_by_work=files_by_work,
+                                unreadable_acquisitions=unreadable_acqs,
                             )['is_local_only']
                         )
                         if not still_blocked:
@@ -991,6 +1002,12 @@ class Library:
                     native,signature=self._section_evidence(f,b,following)
                     heading_evidence[b['ordinal']]=(following,native or signature);evidence_counts[native or signature]+=1
             for b in source_blocks:
+                # Break passage and attribution continuity across unreadable/image-only PDF pages.
+                if b.get('kind')=='pagebreak' and (
+                    b.get('unreadable_page') or (b.get('locator') or {}).get('break_type')=='pdf_unreadable_page'
+                ):
+                    flush()
+                    continuity_gap=True
                 # Heading boundaries are logical; a Word-part boundary is not.
                 if b['kind']=='heading' and b['text'].strip() and not b.get('is_boilerplate'):
                     following,key=heading_evidence[b['ordinal']]

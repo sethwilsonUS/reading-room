@@ -29,6 +29,7 @@ from .ai_permissions import (
     LOCAL_ONLY,
     _acquisitions_by_work,
     _files_by_work,
+    _has_unreconciled_unreadable_acquisitions,
     _read_store as _read_ai_permission_store,
     _work_permission_from_store,
 )
@@ -730,6 +731,11 @@ class AgentCheckpoint:
         self._files_by_work: dict[str, list[dict[str, Any]]] = (
             _files_by_work(self._catalog) if self._catalog is not None else {}
         )
+        self._unreadable_acquisitions: bool = (
+            _has_unreconciled_unreadable_acquisitions(lib.state, self._catalog)
+            if self._catalog is not None
+            else False
+        )
         if project is not None:
             self.effective_restrictions: dict[str, Any] = dict(project['effective_ai_policy_restrictions'])
             self.restriction_sources: dict[str, str] = dict(project['ai_policy_restriction_sources'])
@@ -967,6 +973,7 @@ class AgentCheckpoint:
                 work_id,
                 acquisitions_by_work=self._acquisitions_by_work,
                 files_by_work=self._files_by_work,
+                unreadable_acquisitions=self._unreadable_acquisitions,
             )
         except (PolicyConfigurationError, ValueError, OSError) as exc:
             raise PolicyStateError(
@@ -1407,6 +1414,7 @@ class AgentCheckpoint:
             'Printed page evidence covers only part of this span; verify complete printed page numbers against the PDF.',
             'No printed page label or folio was detected in this PDF; PDF page indices are not printed pages. This citation uses the indexed section heading; verify that heading in the source before submission.',
             'No printed page label, folio, or section locator is recorded for this PDF. Extraction blocks, Word layout pages, and PDF page indices are not scholarly page numbers.',
+            'This passage spans both EPUB page markers and PDF blocks; printed page coverage is incomplete and requires verification against both sources before submission.',
             'This target is not verified as Scripture text only. Separate commentary, quotations, and translation notes before treating this as a citation of the complete passage.',
             'Scripture requires its biblical book, chapter, and verse; a page, heading, or extraction position is not sufficient.',
             'The passage exceeds the source-block inspection limit; verify complete reference coverage.',

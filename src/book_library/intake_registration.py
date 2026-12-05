@@ -53,7 +53,7 @@ def _context(value):
         if not isinstance(raw_outer_prov, dict) or not isinstance(raw_inner_prov, dict):
             raise ValueError('Acquisition provenance must be an object.')
         merged_provenance = {**raw_outer_prov, **raw_inner_prov}
-        for key in ('licensed_library', 'institutional_license', 'license', 'license_type', 'source_type'):
+        for key in LICENSE_PROVENANCE_KEYS:
             if key in raw and key not in book and key not in merged_provenance:
                 merged_provenance[key] = raw[key]
         raw = {
@@ -378,30 +378,16 @@ LICENSE_PROVENANCE_KEYS = (
 
 def acquisition_books(lib):
     """Adapt canonical records to the existing identity/bootstrap pipeline."""
-    from .ai_permissions import _iter_json_dir, _read_json_nofollow
+    from .ai_permissions import _iter_json_dir, _read_json_nofollow, is_valid_acquisition_record
     result = []
     for path in _iter_json_dir(lib.state / 'acquisitions'):
         try:
             record = _read_json_nofollow(path, None, label='Acquisition record')
         except (OSError, ValueError):
             continue
-        if (
-            not isinstance(record, dict)
-            or record.get('schema_version') != 1
-            or not isinstance(record.get('metadata'), dict)
-            or not isinstance(record.get('files'), list)
-            or not record['files']
-            or not isinstance(record.get('folder'), str)
-            or not record['folder']
-            or not isinstance(record.get('id'), str)
-            or not record['id']
-        ):
-            continue
-        if not all(isinstance(item, dict) and isinstance(item.get('path'), str) and item['path'] for item in record['files']):
+        if not is_valid_acquisition_record(record):
             continue
         metadata = copy.deepcopy(record['metadata'])
-        if not isinstance(metadata.get('title'), str) or not metadata['title']:
-            continue
         provider = record.get('provider') if isinstance(record.get('provider'), str) and record['provider'] else 'local'
         source_label = record.get('source_label') if isinstance(record.get('source_label'), str) else provider
         raw_prov = record.get('provenance')

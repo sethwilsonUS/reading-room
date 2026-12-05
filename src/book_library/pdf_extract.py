@@ -25,6 +25,7 @@ from pypdf.errors import PyPdfError
 from pypdf.generic import (
     ArrayObject,
     ByteStringObject,
+    ContentStream,
     DictionaryObject,
     IndirectObject,
     NameObject,
@@ -326,36 +327,8 @@ def _extract_explicit_page_labels(reader: PdfReader, page_count: int) -> tuple[b
     return True, labels
 
 
-def _count_page_images(page: Any) -> tuple[int, bool]:
-    """Count image XObjects and detect inline images without decoding image bytes."""
-    image_count = 0
-    visited_resources: set[int] = set()
-
-    def scan_resources(resources: Any, depth: int = 0) -> None:
-        nonlocal image_count
-        if depth > 5:
-            return
-        res = _deref(resources)
-        if not isinstance(res, DictionaryObject):
-            return
-        res_id = id(res)
-        if res_id in visited_resources:
-            return
-        visited_resources.add(res_id)
-        xobjects = _deref(res.get("/XObject"))
-        if not isinstance(xobjects, DictionaryObject):
-            return
-        for key in list(xobjects.keys())[:500]:
-            xobj = _deref(xobjects.get(key))
-            if not isinstance(xobj, DictionaryObject):
-                continue
-            subtype = str(_deref(xobj.get("/Subtype")) or "")
-            if subtype == "/Image":
-                image_count += 1
-            elif subtype == "/Form":
-                scan_resources(xobj.get("/Resources"), depth + 1)
-
-    # Walk page and inherited /Parent /Resources dictionaries (PDF spec §7.7.3.4).
+def _page_resources(page: Any) -> DictionaryObject | None:
+    """Resolve page or inherited /Parent /Resources dictionary (PDF spec §7.7.3.4)."""
     current_node = page
     visited_nodes: set[int] = set()
     for _ in range(16):
@@ -364,33 +337,94 @@ def _count_page_images(page: Any) -> tuple[int, bool]:
             break
         visited_nodes.add(id(resolved_node))
         if "/Resources" in resolved_node:
-            scan_resources(resolved_node.get("/Resources"))
-            break
+            res = _deref(resolved_node.get("/Resources"))
+            return res if isinstance(res, DictionaryObject) else None
         current_node = resolved_node.get("/Parent")
+    return None
 
+
+def _count_page_images(page: Any) -> tuple[int, bool]:
+    """Count painted /Image XObject invocations and inline images without decoding image bytes."""
+    image_count = 0
     has_inline_image = False
-    if image_count == 0:
+    ops_seen = 0
+    max_ops = 200_000
+    root_resources = _page_resources(page)
+
+    def scan_stream(
+        stream_obj: Any,
+        resources: DictionaryObject | None,
+        depth: int,
+        active_forms: set[int],
+    ) -> None:
+        nonlocal image_count, has_inline_image, ops_seen
+        if stream_obj is None or depth > 5 or ops_seen >= max_ops:
+            return
         try:
-            contents = page.get_contents()
-            if contents is not None:
-                raw = contents.get_data()
+            content = ContentStream(stream_obj, getattr(page, "pdf", None))
+            operations = content.operations
+        except Exception:
+            try:
+                raw = stream_obj.get_data()
                 if isinstance(raw, bytes) and _INLINE_IMAGE_RE.search(raw[:262_144]):
                     has_inline_image = True
-        except Exception:
-            has_inline_image = False
+            except Exception:
+                pass
+            return
+        xobjects = _deref(resources.get("/XObject")) if isinstance(resources, DictionaryObject) else None
+        for operands, operator in operations:
+            ops_seen += 1
+            if ops_seen > max_ops:
+                break
+            if operator in (b"INLINE IMAGE", b"BI"):
+                has_inline_image = True
+            elif operator == b"Do" and operands and isinstance(xobjects, DictionaryObject):
+                xobj = _deref(xobjects.get(operands[0]))
+                if not isinstance(xobj, DictionaryObject):
+                    continue
+                subtype = str(_deref(xobj.get("/Subtype")) or "")
+                if subtype == "/Image":
+                    image_count += 1
+                elif subtype == "/Form":
+                    xobj_id = id(xobj)
+                    if xobj_id in active_forms:
+                        continue
+                    form_res = _deref(xobj.get("/Resources"))
+                    next_res = form_res if isinstance(form_res, DictionaryObject) else resources
+                    active_forms.add(xobj_id)
+                    try:
+                        scan_stream(xobj, next_res, depth + 1, active_forms)
+                    finally:
+                        active_forms.discard(xobj_id)
+
+    try:
+        contents = page.get_contents()
+    except Exception:
+        contents = None
+    scan_stream(contents, root_resources, 0, set())
     return image_count, has_inline_image
+
+
+_IDENTITY_MATRIX = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+
+
+def _mat_mul(m1: list[float], m2: list[float]) -> list[float]:
+    """Compose two 2D affine PDF matrices in row-vector order (m1 then m2)."""
+    a1, b1, c1, d1, e1, f1 = (float(v) for v in m1[:6])
+    a2, b2, c2, d2, e2, f2 = (float(v) for v in m2[:6])
+    return [
+        a1 * a2 + b1 * c2,
+        a1 * b2 + b1 * d2,
+        c1 * a2 + d1 * c2,
+        c1 * b2 + d1 * d2,
+        e1 * a2 + f1 * c2 + e2,
+        e1 * b2 + f1 * d2 + f2,
+    ]
 
 
 def _transform_matrix(cm: list[float], tm: list[float]) -> tuple[float, float, float, float]:
     """Compute composite TM × CTM origin and axis scales."""
-    a1, b1, c1, d1, e1, f1 = (float(v) for v in tm[:6])
-    a2, b2, c2, d2, e2, f2 = (float(v) for v in cm[:6])
-    a = a1 * a2 + b1 * c2
-    b = a1 * b2 + b1 * d2
-    c = c1 * a2 + d1 * c2
-    d = c1 * b2 + d1 * d2
-    e = e1 * a2 + f1 * c2 + e2
-    f = e1 * b2 + f1 * d2 + f2
+    a, b, c, d, e, f = _mat_mul(tm, cm)
     return e, f, math.hypot(c, d) or 1.0, math.hypot(a, b) or 1.0
 
 
@@ -564,13 +598,60 @@ def _extract_page_spans(
 
     pending_ops: list[tuple[float, float]] = []
     raw_flushes: list[tuple[str, float, float, float, str, bool, list[tuple[float, float]]]] = []
+    root_resources = _page_resources(page)
+    # Track enclosing world CTM and active /Resources across nested Form XObject `Do` calls.
+    form_stack: list[tuple[list[float], DictionaryObject | None]] = [(_IDENTITY_MATRIX, root_resources)]
+    do_frames: list[dict[str, Any]] = []
 
-    def on_op(operator: bytes, _operands: Any, cm: list[float], tm: list[float]) -> None:
+    def _form_matrix(xobj: DictionaryObject) -> list[float]:
+        raw_mat = _deref(xobj.get("/Matrix"))
+        if isinstance(raw_mat, ArrayObject) and len(raw_mat) >= 6:
+            try:
+                vals = [float(_deref(v)) for v in raw_mat[:6]]
+                if all(math.isfinite(v) for v in vals):
+                    return vals
+            except (TypeError, ValueError):
+                pass
+        return _IDENTITY_MATRIX
+
+    def _activate_pending_do() -> None:
+        if not do_frames or do_frames[-1]["pending"] is None:
+            return
+        operands, outer_cm = do_frames[-1]["pending"]
+        do_frames[-1]["pending"] = None
+        enclosing_cm, active_res = form_stack[-1]
+        world_outer_cm = _mat_mul(outer_cm, enclosing_cm)
+        xobj = None
+        if operands and isinstance(active_res, DictionaryObject):
+            xobjects = _deref(active_res.get("/XObject"))
+            if isinstance(xobjects, DictionaryObject):
+                xobj = _deref(xobjects.get(operands[0]))
+        form_mat = _form_matrix(xobj) if isinstance(xobj, DictionaryObject) else _IDENTITY_MATRIX
+        form_res = _deref(xobj.get("/Resources")) if isinstance(xobj, DictionaryObject) else None
+        next_res = form_res if isinstance(form_res, DictionaryObject) else active_res
+        form_stack.append((_mat_mul(form_mat, world_outer_cm), next_res))
+        do_frames[-1]["pushed"] = True
+
+    def _world_cm(cm: list[float]) -> list[float]:
+        enclosing_cm = form_stack[-1][0]
+        if enclosing_cm is _IDENTITY_MATRIX:
+            return cm
+        return _mat_mul(cm, enclosing_cm)
+
+    def on_op_before(operator: bytes, operands: Any, cm: list[float], tm: list[float]) -> None:
+        _activate_pending_do()
+        if operator == b"Do":
+            try:
+                cm_copy = [float(v) for v in cm[:6]]
+            except (TypeError, ValueError):
+                cm_copy = list(_IDENTITY_MATRIX)
+            do_frames.append({"pending": (operands, cm_copy), "pushed": False})
+            return
         if operator in (b"Tj", b"TJ", b"'", b'"'):
             if len(pending_ops) >= 4096:
                 return
             try:
-                x, y, _, _ = _transform_matrix(cm, tm)
+                x, y, _, _ = _transform_matrix(_world_cm(cm), tm)
                 nx, ny, _, _ = _normalize_coords(x, y, left, bottom, right, top, rotation)
                 if math.isfinite(nx) and math.isfinite(ny):
                     pending_ops.append((nx, ny))
@@ -578,6 +659,12 @@ def _extract_page_spans(
                 pass
         elif operator == b"BT":
             pending_ops.clear()
+
+    def on_op_after(operator: bytes, _operands: Any, _cm: list[float], _tm: list[float]) -> None:
+        if operator == b"Do" and do_frames:
+            frame = do_frames.pop()
+            if frame["pushed"] and len(form_stack) > 1:
+                form_stack.pop()
 
     def on_text(text: str, cm: list[float], tm: list[float], font_dict: Any, font_size: float) -> None:
         ops_snapshot = list(pending_ops)
@@ -590,7 +677,7 @@ def _extract_page_spans(
             if char_budget[0] > MAX_PDF_CHARS:
                 raise ExtractionError("PDF extracted text exceeds the safety character limit.")
         try:
-            x, y, scale_y, _ = _transform_matrix(cm, tm)
+            x, y, scale_y, _ = _transform_matrix(_world_cm(cm), tm)
             nx, ny, _, _ = _normalize_coords(x, y, left, bottom, right, top, rotation)
         except (TypeError, ValueError, IndexError):
             return
@@ -608,7 +695,11 @@ def _extract_page_spans(
         is_bold = bool(_BOLD_FONT_RE.search(font_name))
         raw_flushes.append((cleaned, nx, ny, eff_size, font_name, is_bold, ops_snapshot))
 
-    page.extract_text(visitor_operand_before=on_op, visitor_text=on_text)
+    page.extract_text(
+        visitor_operand_before=on_op_before,
+        visitor_operand_after=on_op_after,
+        visitor_text=on_text,
+    )
 
     # Lazily consult pypdf layout mode ONLY if a flush contains a wide same-baseline
     # horizontal jump inside a single BT...ET block (interleaved multi-column PDFs).
@@ -831,7 +922,9 @@ def _margin_folio_candidate(
                     parsed = _valid_folio_token(match.group(1), prefixed=prefixed)
                     if parsed and (right_seg.x0 - left_seg.x1 >= 12.0 or folio_seg.x0 <= page_width * 0.25 or folio_seg.x1 >= page_width * 0.75):
                         raw = f"{left_seg.text}  {right_seg.text}"
-                        found.append((parsed[0], parsed[1], parsed[2], raw, line))
+                        # Strip only the folio segment here; neighboring text is stripped only
+                        # when independent cross-page repetition marks it as a running header.
+                        found.append((parsed[0], parsed[1], parsed[2], raw, [folio_seg]))
     if not found:
         return None
     non_year = next((item for item in found if not item[2]), None)
@@ -881,6 +974,15 @@ def _detect_folios_and_chrome(
             if key and len(key) <= 100:
                 margin_texts.setdefault(key, set()).add(page_idx)
                 margin_map.setdefault(page_idx, []).append((idx, key))
+            raw_seg = (seg.raw_text or seg.text).strip()
+            stripped = raw_seg
+            for regex, title_idx in ((_HEADER_LEADING_FOLIO_RE, 2), (_HEADER_TRAILING_FOLIO_RE, 1)):
+                match = regex.fullmatch(stripped)
+                if match:
+                    stripped = match.group(title_idx).strip()
+            title_key = _normalized(stripped).casefold()
+            if title_key and title_key != key and len(title_key) <= 100:
+                margin_texts.setdefault(title_key, set()).add(page_idx)
 
         # Check both bottom and top margins; prefer non-year-like candidates
         # before falling back to year-like numbers (bottom preferred on tie).
@@ -1110,8 +1212,10 @@ def _join_paragraph_lines(lines: list[str]) -> str:
         return ""
     result = lines[0]
     for nxt in lines[1:]:
-        if re.search(r"[A-Za-z]-$", result) and not result.endswith("--") and re.match(r"^[a-z]", nxt):
+        if result.endswith("\u00ad") and re.match(r"^[A-Za-z]", nxt):
             result = result[:-1] + nxt
+        elif re.search(r"[A-Za-z]-$", result) and not result.endswith("--") and re.match(r"^[A-Za-z]", nxt):
+            result = result + nxt
         else:
             result = result + " " + nxt
     return result
@@ -1481,6 +1585,22 @@ def extract_pdf(path: Path) -> dict[str, Any]:
                 })
 
                 if not page_blocks:
+                    if page_needs_ocr:
+                        unreadable_locator: dict[str, Any] = {
+                            "pdf_page": pdf_page,
+                            "break_type": "pdf_unreadable_page",
+                        }
+                        if printed_evidence is not None:
+                            unreadable_locator["printed_page_evidence"] = copy.deepcopy(printed_evidence)
+                        output.emit(
+                            "pagebreak",
+                            "",
+                            unreadable_locator,
+                            printed_page=False,
+                            unreadable_page=True,
+                            needs_ocr=True,
+                            page_evidence_pending=bool(printed_evidence),
+                        )
                     continue
 
                 if output.blocks:
@@ -1513,6 +1633,8 @@ def extract_pdf(path: Path) -> dict[str, Any]:
                     )
 
             pages_with_text = sum(1 for p in page_map if p["has_text_layer"])
+            if pages_with_text == 0:
+                output.blocks.clear()
             pages_needing_ocr = len(image_only_pages)
             if pages_with_text == 0 and pages_needing_ocr > 0:
                 text_layer_status = "missing_needs_ocr"

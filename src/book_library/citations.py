@@ -221,7 +221,12 @@ def _format_page_labels(pages):
     return ', '.join(pages[:20])[:500]
 
 
-PDF_PAGE_EVIDENCE_ORIGINS = frozenset({'pdf_page_labels', 'pdf_printed_folio', 'pdf_page_evidence'})
+PDF_PAGE_EVIDENCE_ORIGINS = frozenset({
+    'pdf_page_labels',
+    'pdf_printed_folio',
+    'pdf_page_evidence',
+    'mixed_epub_pdf_partial',
+})
 
 
 def _locator(lib, row, block_rows, section, override, warnings):
@@ -279,6 +284,26 @@ def _locator(lib, row, block_rows, section, override, warnings):
             value = pages[0] if len(pages) == 1 else pages[0] + '–' + pages[-1]
         else:
             value = ', '.join(pages[:20])
+        if has_pdf_blocks:
+            warnings.append(
+                'This passage spans both EPUB page markers and PDF blocks; printed page coverage '
+                'is incomplete and requires verification against both sources before submission.'
+            )
+            return {
+                'type': 'page',
+                'value': value,
+                'display': value,
+                'verified': False,
+                'status': 'pending_verification',
+                'origin': 'mixed_epub_pdf_partial',
+                'evidence': (
+                    'Explicit EPUB page labels cover only the EPUB portion of this mixed EPUB/PDF '
+                    'passage; PDF blocks lack verified printed page numbers.'
+                ),
+                'source_labels': pages[:20],
+                'pdf_pages': pdf_pages[:20],
+                'partial_coverage': True,
+            }
         return {'type': 'page', 'value': value, 'display': value, 'verified': True, 'origin': 'source_page_markers', 'evidence': 'Explicit EPUB page labels attached to the selected passage; not reflow or extraction ordinals.', 'source_labels': pages[:20]}
     if pdf_rejected_label:
         warnings.append(

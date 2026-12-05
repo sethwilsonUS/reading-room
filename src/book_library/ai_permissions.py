@@ -958,13 +958,130 @@ def _file_is_pdf(file_record) -> bool:
 
 def _files_by_work(catalog: dict) -> dict[str, list[dict]]:
     by_work: dict[str, list[dict]] = {}
-    for file_record in _catalog_mapping(catalog, 'files').values():
+    for fid, file_record in _catalog_mapping(catalog, 'files').items():
         if not isinstance(file_record, dict):
             continue
         wid = file_record.get('work_id')
         if isinstance(wid, str) and wid:
-            by_work.setdefault(wid, []).append(file_record)
+            entry = file_record if isinstance(file_record.get('id'), str) and file_record['id'] else {**file_record, 'id': fid}
+            by_work.setdefault(wid, []).append(entry)
     return by_work
+
+
+def is_valid_acquisition_record(record, *, allow_preindex_stub: bool = False) -> bool:
+    """Validate durable acquisition JSON shape used by catalog bootstrap and permission checks."""
+    if not isinstance(record, dict) or record.get('schema_version') != 1:
+        return False
+    if not isinstance(record.get('id'), str) or not record['id']:
+        return False
+    if allow_preindex_stub and 'files' not in record and isinstance(record.get('existing_work_ids'), list):
+        return True
+    if (
+        not isinstance(record.get('metadata'), dict)
+        or not isinstance(record.get('files'), list)
+        or not record['files']
+        or not isinstance(record.get('folder'), str)
+        or not record['folder']
+    ):
+        return False
+    if not all(
+        isinstance(item, dict) and isinstance(item.get('path'), str) and item['path']
+        for item in record['files']
+    ):
+        return False
+    title = record['metadata'].get('title')
+    return isinstance(title, str) and bool(title)
+
+
+def _has_unreconciled_unreadable_acquisitions(state, catalog: dict) -> bool:
+    """Return True when .library/acquisitions/ has an unreadable/malformed record not reconciled in catalog."""
+    acquisitions_dir = Path(state) / 'acquisitions'
+    try:
+        paths = _iter_json_dir(acquisitions_dir, label='Acquisitions directory')
+    except (OSError, ValueError):
+        return True
+    if not paths:
+        return False
+    cat_acquisitions = _catalog_mapping(catalog, 'acquisitions')
+    for path in paths:
+        try:
+            record = _read_json_nofollow(path, _MISSING, label='Acquisition record')
+        except (OSError, ValueError):
+            if path.stem not in cat_acquisitions:
+                return True
+            continue
+        if record is _MISSING:
+            continue
+        if not is_valid_acquisition_record(record, allow_preindex_stub=True):
+            if path.stem not in cat_acquisitions:
+                return True
+    return False
+
+
+def _pdf_file_covered_by_work(work_perm: dict | None, file_record: dict) -> bool:
+    if not isinstance(work_perm, dict) or not isinstance(file_record, dict):
+        return False
+    covered_ids = set(_str_list(work_perm.get('covered_pdf_file_ids')))
+    covered_hashes = set(_str_list(work_perm.get('covered_pdf_hashes')))
+    fid = file_record.get('id')
+    sha = file_record.get('sha256')
+    if isinstance(fid, str) and fid and fid in covered_ids:
+        if isinstance(sha, str) and sha and covered_hashes:
+            return sha in covered_hashes
+        return True
+    if isinstance(sha, str) and sha and sha in covered_hashes:
+        return True
+    return False
+
+
+def _pdf_coverage_fields(
+    work_files: list[dict],
+    prior_work: dict | None = None,
+    *,
+    allowed_acquisition_ids: set[str] | None = None,
+    acquisition_files: list[dict] | None = None,
+) -> dict[str, list[str]]:
+    carry_prior = isinstance(prior_work, dict) and prior_work.get('permission') == EXTERNAL_ALLOWED
+    covered_ids = set(_str_list(prior_work.get('covered_pdf_file_ids'))) if carry_prior else set()
+    covered_hashes = set(_str_list(prior_work.get('covered_pdf_hashes'))) if carry_prior else set()
+    acq_pdf_paths: set[str] = set()
+    acq_pdf_hashes: set[str] = set()
+    for item in acquisition_files or ():
+        if not isinstance(item, dict) or not _file_is_pdf(item):
+            continue
+        item_path = item.get('path')
+        if isinstance(item_path, str) and item_path:
+            acq_pdf_paths.add(item_path)
+        item_sha = item.get('sha256')
+        if isinstance(item_sha, str) and item_sha:
+            acq_pdf_hashes.add(item_sha)
+            covered_hashes.add(item_sha)
+    for rec in work_files:
+        if not _file_is_pdf(rec):
+            continue
+        if allowed_acquisition_ids is not None:
+            file_aid = rec.get('acquisition_id')
+            file_path = rec.get('path')
+            file_sha = rec.get('sha256')
+            matches_acq = (
+                (isinstance(file_aid, str) and file_aid in allowed_acquisition_ids)
+                or (isinstance(file_path, str) and file_path in acq_pdf_paths)
+                or (isinstance(file_sha, str) and file_sha in acq_pdf_hashes)
+            )
+            if not matches_acq:
+                continue
+        fid = rec.get('id')
+        if isinstance(fid, str) and fid:
+            covered_ids.add(fid)
+        sha = rec.get('sha256')
+        if isinstance(sha, str) and sha:
+            covered_hashes.add(sha)
+    fields: dict[str, list[str]] = {}
+    if covered_ids:
+        fields['covered_pdf_file_ids'] = sorted(covered_ids)
+    if covered_hashes:
+        fields['covered_pdf_hashes'] = sorted(covered_hashes)
+    return fields
 
 
 def _work_has_pdf(catalog: dict, work_id: str) -> bool:
@@ -1131,6 +1248,7 @@ def _work_permission_from_store(
     *,
     acquisitions_by_work: dict[str, list[dict]] | None = None,
     files_by_work: dict[str, list[dict]] | None = None,
+    unreadable_acquisitions: bool = False,
 ) -> dict:
     explicit = store['works'].get(work_id)
     works_map = _catalog_mapping(catalog, 'works')
@@ -1138,8 +1256,8 @@ def _work_permission_from_store(
         files_by_work.get(work_id, [])
         if files_by_work is not None
         else [
-            file_record
-            for file_record in _catalog_mapping(catalog, 'files').values()
+            file_record if isinstance(file_record.get('id'), str) and file_record['id'] else {**file_record, 'id': fid}
+            for fid, file_record in _catalog_mapping(catalog, 'files').items()
             if isinstance(file_record, dict) and file_record.get('work_id') == work_id
         ]
     )
@@ -1149,6 +1267,10 @@ def _work_permission_from_store(
         else _catalog_acquisitions_for_work(catalog, work_id)
     )
     work_rev = _work_revision(store, work_id, acquisitions, work_files)
+    unreadable_reason = (
+        'One or more acquisition records in .library/acquisitions/ are unreadable or invalid; '
+        'external AI processing is blocked until they are repaired.'
+    )
     if isinstance(explicit, dict):
         decorated_explicit = _decorate(explicit)
         if decorated_explicit['is_local_only']:
@@ -1181,22 +1303,25 @@ def _work_permission_from_store(
                     has_uncovered_pdf = True
         for file_record in work_files:
             file_aid = file_record.get('acquisition_id')
-            if not (isinstance(file_aid, str) and file_aid):
-                continue
-            stored_file_acq = store['acquisitions'].get(file_aid)
-            covered = _acquisition_covered_by_work(explicit, file_aid)
-            if (
-                isinstance(stored_file_acq, dict)
-                and normalize_permission(stored_file_acq['permission']) == LOCAL_ONLY
-                and (not covered or int(stored_file_acq.get('version', 0)) > int(explicit.get('version', 0)))
-            ):
-                return {**_decorate(stored_file_acq), 'version': work_rev}
-            if _file_is_pdf(file_record) and not covered and stored_file_acq is None:
+            if isinstance(file_aid, str) and file_aid:
+                stored_file_acq = store['acquisitions'].get(file_aid)
+                covered = _acquisition_covered_by_work(explicit, file_aid)
+                if (
+                    isinstance(stored_file_acq, dict)
+                    and normalize_permission(stored_file_acq['permission']) == LOCAL_ONLY
+                    and (not covered or int(stored_file_acq.get('version', 0)) > int(explicit.get('version', 0)))
+                ):
+                    return {**_decorate(stored_file_acq), 'version': work_rev}
+                if _file_is_pdf(file_record) and not covered and stored_file_acq is None and not _pdf_file_covered_by_work(explicit, file_record):
+                    has_uncovered_pdf = True
+            elif _file_is_pdf(file_record) and not _pdf_file_covered_by_work(explicit, file_record):
                 has_uncovered_pdf = True
         if has_uncovered_licensed:
             return {**_decorate(None, inferred_licensed=True), 'version': work_rev}
         if has_uncovered_pdf:
             return {**_decorate(None, inferred_pdf_default=True), 'version': work_rev}
+        if unreadable_acquisitions:
+            return {**unavailable_permission(unreadable_reason), 'version': max(decorated_explicit['version'], work_rev)}
         return {**decorated_explicit, 'version': max(decorated_explicit['version'], work_rev)}
     stored_acquisitions = []
     unrecorded_acquisitions = []
@@ -1228,6 +1353,8 @@ def _work_permission_from_store(
         return {**_decorate(None, inferred_licensed=True), 'version': work_rev}
     if any(acquisition_has_pdf(acq) for acq in unrecorded_acquisitions) or has_unrecorded_pdf_file:
         return {**_decorate(None, inferred_pdf_default=True), 'version': work_rev}
+    if unreadable_acquisitions:
+        return {**unavailable_permission(unreadable_reason), 'version': work_rev}
     if stored_acquisitions:
         return {**_decorate(stored_acquisitions[0]), 'version': work_rev}
     return {**_decorate(None), 'version': work_rev}
@@ -1255,7 +1382,8 @@ def work_permission(lib, work_id: str, *, catalog: dict | None = None) -> dict:
     """Resolve the current effective AI processing permission for a work."""
     cat = _catalog_for(lib, catalog)
     store = _read_store(lib.state)
-    return _work_permission_from_store(store, cat, work_id)
+    unreadable_acqs = _has_unreconciled_unreadable_acquisitions(lib.state, cat)
+    return _work_permission_from_store(store, cat, work_id, unreadable_acquisitions=unreadable_acqs)
 
 
 def _acquisition_permission_from_store(
@@ -1269,6 +1397,7 @@ def _acquisition_permission_from_store(
     acquisitions_by_work: dict[str, list[dict]] | None = None,
     files_by_work: dict[str, list[dict]] | None = None,
     fallback_context: dict | None = None,
+    unreadable_acquisitions: bool | None = None,
 ) -> dict:
     cat_works = _catalog_mapping(cat, 'works')
     cat_acquisitions = _catalog_mapping(cat, 'acquisitions')
@@ -1320,6 +1449,11 @@ def _acquisition_permission_from_store(
     if isinstance(stored_acq, dict):
         rev_candidates.append(stored_acq.get('version', 0))
     if linked_works:
+        has_unreadable_acqs = (
+            unreadable_acquisitions
+            if unreadable_acquisitions is not None
+            else _has_unreconciled_unreadable_acquisitions(lib.state, cat)
+        )
         resolved = [
             _work_permission_from_store(
                 store,
@@ -1327,6 +1461,7 @@ def _acquisition_permission_from_store(
                 wid,
                 acquisitions_by_work=acquisitions_by_work,
                 files_by_work=files_by_work,
+                unreadable_acquisitions=has_unreadable_acqs,
             )
             for wid in linked_works
         ]
@@ -1409,6 +1544,7 @@ def acquisition_permission(
     acquisitions_by_work: dict[str, list[dict]] | None = None,
     files_by_work: dict[str, list[dict]] | None = None,
     fallback_context: dict | None = None,
+    unreadable_acquisitions: bool | None = None,
 ) -> dict:
     """Resolve the current effective AI processing permission for an acquisition/intake."""
     if acquisition_id is not None and acquisition_id != '':
@@ -1425,6 +1561,7 @@ def acquisition_permission(
         acquisitions_by_work=acquisitions_by_work,
         files_by_work=files_by_work,
         fallback_context=fallback_context,
+        unreadable_acquisitions=unreadable_acquisitions,
     )
 
 
@@ -1441,11 +1578,17 @@ def local_only_work_ids(lib, *, catalog: dict | None = None) -> set[str]:
     store = _read_store(lib.state)
     by_work = _acquisitions_by_work(cat)
     files_by_work = _files_by_work(cat)
+    unreadable_acqs = _has_unreconciled_unreadable_acquisitions(lib.state, cat)
     return {
         work_id
         for work_id in _catalog_mapping(cat, 'works')
         if _work_permission_from_store(
-            store, cat, work_id, acquisitions_by_work=by_work, files_by_work=files_by_work
+            store,
+            cat,
+            work_id,
+            acquisitions_by_work=by_work,
+            files_by_work=files_by_work,
+            unreadable_acquisitions=unreadable_acqs,
         )['is_local_only']
     }
 
@@ -1554,6 +1697,7 @@ def require_sources_external_allowed(
     try:
         by_work = _acquisitions_by_work(cat)
         files_by_work = _files_by_work(cat)
+        unreadable_acqs = _has_unreconciled_unreadable_acquisitions(state, cat)
     except (OSError, ValueError) as exc:
         raise ExternalAIProhibitedError(
             f'Cannot verify AI processing permission for {operation}: {_safe_error_detail(exc)}'
@@ -1561,7 +1705,12 @@ def require_sources_external_allowed(
     for wid in sorted(targets):
         try:
             resolved = _work_permission_from_store(
-                store, cat, wid, acquisitions_by_work=by_work, files_by_work=files_by_work
+                store,
+                cat,
+                wid,
+                acquisitions_by_work=by_work,
+                files_by_work=files_by_work,
+                unreadable_acquisitions=unreadable_acqs,
             )
         except (OSError, ValueError) as exc:
             raise ExternalAIProhibitedError(
@@ -1763,7 +1912,16 @@ def set_work_permission(
                 raise LookupError('Unknown book.')
             store = _read_store(lib.state)
             _flush_pending_history(lib.state, store, persist_clear=True)
-            current = _work_permission_from_store(store, cat, work_id)
+            files_by_work = _files_by_work(cat)
+            work_files = files_by_work.get(work_id, [])
+            unreadable_acqs = _has_unreconciled_unreadable_acquisitions(lib.state, cat)
+            current = _work_permission_from_store(
+                store,
+                cat,
+                work_id,
+                files_by_work=files_by_work,
+                unreadable_acquisitions=unreadable_acqs,
+            )
             _check_expected_version(current, expected_version)
             less_restrictive = is_less_restrictive(current['permission'], normalized_permission)
             if less_restrictive and not confirm_less_restrictive:
@@ -1804,6 +1962,11 @@ def set_work_permission(
                     *acquisition_ids,
                 }
             )
+            pdf_coverage = (
+                _pdf_coverage_fields(work_files, existing_work)
+                if normalized_permission == EXTERNAL_ALLOWED
+                else {}
+            )
             record = {
                 'permission': normalized_permission,
                 'reason': normalized_reason,
@@ -1815,6 +1978,7 @@ def set_work_permission(
                 'updated_at': timestamp,
                 'work_id': work_id,
                 'covered_acquisition_ids': covered_acquisitions,
+                **pdf_coverage,
                 **({'confirmed_at': timestamp} if less_restrictive else {}),
             }
             store['works'][work_id] = copy.deepcopy(record)
@@ -2109,10 +2273,32 @@ def _set_acquisition_permission_locked(
                 )
             else:
                 covered = [acquisition_id]
+            acq_files_list = (
+                acquisition.get('files')
+                if isinstance(acquisition, dict) and isinstance(acquisition.get('files'), list)
+                else (
+                    acquisition['record'].get('files')
+                    if isinstance(acquisition, dict)
+                    and isinstance(acquisition.get('record'), dict)
+                    and isinstance(acquisition['record'].get('files'), list)
+                    else None
+                )
+            )
+            pdf_coverage = (
+                _pdf_coverage_fields(
+                    files_by_work.get(wid, []),
+                    prior_work,
+                    allowed_acquisition_ids={acquisition_id, *superseded_aids},
+                    acquisition_files=acq_files_list,
+                )
+                if normalized_permission == EXTERNAL_ALLOWED
+                else {}
+            )
             store['works'][wid] = {
                 **copy.deepcopy(record),
                 'work_id': wid,
                 'covered_acquisition_ids': covered,
+                **pdf_coverage,
             }
     _commit_store_and_history(
         lib.state,
@@ -2748,11 +2934,37 @@ def bind_acquisition_to_work(
                     if acq_perm.get('permission') == LOCAL_ONLY and other_rev >= acq_version
                     else max(acq_version, work_rev)
                 )
+                try:
+                    work_files_for_bind = _files_by_work(_catalog_for(lib, catalog)).get(work_id, [])
+                except (OSError, ValueError):
+                    work_files_for_bind = []
+                acq_files_list = (
+                    acquisition_record.get('files')
+                    if isinstance(acquisition_record, dict) and isinstance(acquisition_record.get('files'), list)
+                    else (
+                        acquisition_record['record'].get('files')
+                        if isinstance(acquisition_record, dict)
+                        and isinstance(acquisition_record.get('record'), dict)
+                        and isinstance(acquisition_record['record'].get('files'), list)
+                        else None
+                    )
+                )
+                pdf_coverage = (
+                    _pdf_coverage_fields(
+                        work_files_for_bind,
+                        None,
+                        allowed_acquisition_ids=set(covered),
+                        acquisition_files=acq_files_list,
+                    )
+                    if acq_perm.get('permission') == EXTERNAL_ALLOWED
+                    else {}
+                )
                 active_store['works'][work_id] = {
                     **copy.deepcopy(acq_perm),
                     'work_id': work_id,
                     'version': bound_version,
                     'covered_acquisition_ids': covered,
+                    **pdf_coverage,
                 }
                 _commit_store_and_history(lib.state, active_store)
                 return _decorate(active_store['works'][work_id])
@@ -2803,12 +3015,18 @@ def permission_summary(lib, *, catalog: dict | None = None, store: dict | None =
     works = _catalog_mapping(cat, 'works')
     by_work = _acquisitions_by_work(cat)
     files_by_work = _files_by_work(cat)
+    unreadable_acqs = _has_unreconciled_unreadable_acquisitions(lib.state, cat)
     by_origin: dict[str, int] = {}
     local_only_ids: list[str] = []
     external_allowed_ids: list[str] = []
     for work_id in sorted(works):
         resolved = _work_permission_from_store(
-            perm_store, cat, work_id, acquisitions_by_work=by_work, files_by_work=files_by_work
+            perm_store,
+            cat,
+            work_id,
+            acquisitions_by_work=by_work,
+            files_by_work=files_by_work,
+            unreadable_acquisitions=unreadable_acqs,
         )
         origin = resolved['origin']
         by_origin[origin] = by_origin.get(origin, 0) + 1
@@ -2830,6 +3048,7 @@ def list_work_permissions(lib, *, catalog: dict | None = None, store: dict | Non
     perm_store = store if store is not None else _read_store(lib.state)
     by_work = _acquisitions_by_work(cat)
     files_by_work = _files_by_work(cat)
+    unreadable_acqs = _has_unreconciled_unreadable_acquisitions(lib.state, cat)
     items = []
     for work_id, work in sorted(
         _catalog_mapping(cat, 'works').items(),
@@ -2839,7 +3058,12 @@ def list_work_permissions(lib, *, catalog: dict | None = None, store: dict | Non
             'work_id': work_id,
             'title': work.get('title', work_id) if isinstance(work, dict) else work_id,
             **_work_permission_from_store(
-                perm_store, cat, work_id, acquisitions_by_work=by_work, files_by_work=files_by_work
+                perm_store,
+                cat,
+                work_id,
+                acquisitions_by_work=by_work,
+                files_by_work=files_by_work,
+                unreadable_acquisitions=unreadable_acqs,
             ),
         })
     return items
