@@ -5399,6 +5399,19 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         #     (a) if re-syncing root for A2 raises EIO, setup MUST fail closed without creating B or .dir-ready;
         #     (b) when re-sync succeeds, Caller 2 MUST re-sync root covering A2's inode BEFORE writing .dir-ready
         #         and acknowledging append(), without touching unrelated 0111 no_read_root.
+        def _replace_dir_distinct_inode(target: Path) -> int:
+            """Simulate rmdir + mkdir while pinning the old inode open so POSIX filesystems cannot reuse it."""
+            old_ino = os.lstat(target).st_ino
+            old_fd = real_os_open(target, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+            try:
+                os.rmdir(target)
+                real_os_mkdir(target)
+                new_ino = os.lstat(target).st_ino
+            finally:
+                os.close(old_fd)
+            assert new_ino != old_ino
+            return new_ino
+
         repl_root_eio = no_read_ws / 'replace-root-eio'
         repl_root_eio.mkdir()
         repl_a_eio = repl_root_eio / 'A'
@@ -5414,10 +5427,7 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
                 if len(eio_root_syncs) == 1:
                     real_fsync_dir(p)
                     # Caller 1 rolls back A1, Caller 3 creates a distinct-inode unsynced A2 before B is created.
-                    os.rmdir(repl_a_eio)
-                    (repl_root_eio / 'inode-spacer').mkdir()
-                    os.mkdir(repl_a_eio)
-                    assert os.lstat(repl_a_eio).st_ino != a1_eio_ino
+                    _replace_dir_distinct_inode(repl_a_eio)
                     return
                 raise OSError(errno.EIO, 'Simulated A2 re-sync EIO')
             return real_fsync_dir(p)
@@ -5450,11 +5460,7 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
                     ok_root_sync_inodes.append(cur_ino)
                 ok_synced_paths.append(p)
                 if len(ok_root_sync_inodes) == 1:
-                    os.rmdir(repl_a_ok)
-                    (repl_root_ok / 'inode-spacer').mkdir()
-                    os.mkdir(repl_a_ok)
-                    a2_ok_ino = os.lstat(repl_a_ok).st_ino
-                    assert a2_ok_ino != a1_ok_ino
+                    a2_ok_ino = _replace_dir_distinct_inode(repl_a_ok)
                 return
             real_fsync_dir(p)
             ok_synced_paths.append(p)
@@ -5491,11 +5497,7 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
             nonlocal s3_swapped, s3_a2_ino
             if parent_dir == s3_a and not s3_swapped:
                 s3_swapped = True
-                os.rmdir(s3_a)
-                (s3_root / 'step3-spacer').mkdir()
-                os.mkdir(s3_a)
-                s3_a2_ino = os.lstat(s3_a).st_ino
-                assert s3_a2_ino != s3_a1_ino
+                s3_a2_ino = _replace_dir_distinct_inode(s3_a)
             return real_open_verified(parent_dir, expected_parent_entries)
 
         def fail_s3_resync_once(p: Path):
@@ -5530,7 +5532,6 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
             s3_swapped = False
             s3_root_sync_inodes.clear()
             s3_a1_ino = os.lstat(s3_a).st_ino
-            (s3_root / 'step3-spacer').rmdir()
             assert s3_store.append('proj_s3', actor=Actor.user(), entry_type='author_note', summary='Step3 swap ok.').seq == 1
         finally:
             monkeypatch.setattr(os, 'mkdir', real_os_mkdir)
