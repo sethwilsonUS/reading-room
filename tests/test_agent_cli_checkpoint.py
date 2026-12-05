@@ -3652,3 +3652,433 @@ def test_block_table_link_spend_and_multiblock_search_source_ranges_intersection
     assert len(live_ranges) >= 1
     live_span = sum(r['end'] - r['start'] for r in live_ranges) + 2 * (len(live_ranges) - 1)
     assert live_span == live_hit['excerpt_end'] == live_pre_ellipsis
+
+
+def test_snippet_bounds_without_source_ranges_and_literal_ellipsis(synth_library):
+    from book_library.agent_checkpoint import AgentCheckpoint
+    from book_library.work_record.models import Actor
+
+    lib = synth_library['lib']
+    ext_wid = synth_library['ext_work_id']
+    ext_pid = synth_library['ext_passage_id']
+
+    course = lib.create_course(
+        term='Spring 2027',
+        title='Snippet Boundary Seminar',
+        ai_policy_restrictions={'max_excerpt_blocks': 1},
+    )
+    proj = lib.create_project(title='Snippet Boundary Essay', course_id=course['id'])
+    cp = AgentCheckpoint(lib, actor=Actor.agent('Codex'), project=lib.project(proj['id']))
+
+    # 1. Missing source_ranges (as on needs_review reading units): resolves passage blocks directly
+    # from the exact DB and clips to 1 block instead of returning all paragraphs as 1 block.
+    reading = lib.read(ext_pid, context=0, max_chars=4000)
+    full_text = reading['passage']['text']
+    assert '\n\n' in full_text
+    first_para, second_para = full_text.split('\n\n', 1)
+    raw_without_ranges = {
+        'direct': [
+            {
+                'id': ext_pid,
+                'work_id': ext_wid,
+                'heading': 'Chapter 1',
+                'location': 'Ch. 1',
+                'text': full_text[:700] + ('…' if len(full_text) > 700 else ''),
+                'excerpt_start': 0,
+                'excerpt_end': min(700, len(full_text)),
+                'read_url': f'/read/{ext_pid}',
+            }
+        ],
+        'connections': [],
+    }
+    bounded_no_ranges = cp.apply_search_bounds(raw_without_ranges, query='lantern', with_context=False)
+    hit0 = bounded_no_ranges['direct'][0]
+    assert hit0['text'] == first_para
+    assert second_para[:30] not in hit0['text']
+
+    # Unresolvable passage without source_ranges fails closed under max_excerpt_blocks.
+    raw_unresolvable = {
+        'direct': [
+            {
+                'id': 'passage_nonexistent_999',
+                'work_id': ext_wid,
+                'heading': 'Unknown',
+                'location': 'Unknown',
+                'text': 'Para A line one.\n\nPara B line two.\n\nPara C line three.',
+                'excerpt_start': 0,
+                'excerpt_end': 54,
+            }
+        ],
+        'connections': [],
+    }
+    bounded_unres = cp.apply_search_bounds(raw_unresolvable, query='Para', with_context=False)
+    assert bounded_unres['direct'][0]['text'] == ''
+
+    # 2. Literal source ellipsis at offset 0 (or block end) is distinguished from display-only search ellipses.
+    literal_lead_raw = {
+        'direct': [
+            {
+                'id': ext_pid,
+                'work_id': ext_wid,
+                'heading': 'Chapter 1',
+                'location': 'Ch. 1',
+                'text': '…Wait\n\nNext',
+                'excerpt_start': 0,
+                'excerpt_end': 11,
+                'source_ranges': [
+                    {'block_id': 'blk_ell_1', 'start': 0, 'end': 5},
+                    {'block_id': 'blk_ell_2', 'start': 0, 'end': 4},
+                ],
+                'read_url': '/units/u1?anchor=blk_ell_1#blk_ell_1',
+            }
+        ],
+        'connections': [],
+    }
+    bounded_lead = cp.apply_search_bounds(literal_lead_raw, query='Wait', with_context=False)
+    assert bounded_lead['direct'][0]['text'] == '…Wait'
+    assert bounded_lead['direct'][0]['excerpt_end'] == 5
+    assert bounded_lead['direct'][0]['source_ranges'] == [{'block_id': 'blk_ell_1', 'start': 0, 'end': 5}]
+
+    literal_trail_raw = {
+        'direct': [
+            {
+                'id': ext_pid,
+                'work_id': ext_wid,
+                'heading': 'Chapter 1',
+                'location': 'Ch. 1',
+                'text': 'Wait…\n\nNext',
+                'excerpt_start': 0,
+                'excerpt_end': 11,
+                'source_ranges': [
+                    {'block_id': 'blk_ell_1', 'start': 0, 'end': 5},
+                    {'block_id': 'blk_ell_2', 'start': 0, 'end': 4},
+                ],
+                'read_url': '/units/u1?anchor=blk_ell_1#blk_ell_1',
+            }
+        ],
+        'connections': [],
+    }
+    bounded_trail = cp.apply_search_bounds(literal_trail_raw, query='Wait', with_context=False)
+    assert bounded_trail['direct'][0]['text'] == 'Wait…'
+    assert bounded_trail['direct'][0]['excerpt_end'] == 5
+
+
+def test_citation_component_block_budget_and_segment_notes_in_warnings(
+    synth_library, monkeypatch, capsys
+):
+    from book_library.agent_checkpoint import AgentCheckpoint
+
+    root = synth_library['root']
+    lib = synth_library['lib']
+    local_wid = synth_library['local_work_id']
+    local_pid = synth_library['local_passage_id']
+
+    reading = lib.read(local_pid, context=0, max_chars=8000)
+    selected_blocks = [
+        b for b in reading['blocks'] if b.get('selected') and str(b.get('text') or '').strip()
+    ]
+    assert len(selected_blocks) >= 4
+    seg1_note = ('Segment one editorial commentary note about optics. ' * 8) + 'CANARY_SEG1_WARN_NOTE'
+    seg2_note = ('Segment two editorial commentary note about regulators. ' * 8) + 'CANARY_SEG2_WARN_NOTE'
+    lib.annotate(
+        local_pid,
+        {
+            'field': 'segments',
+            'value': [
+                {
+                    'first_block_id': selected_blocks[0]['id'],
+                    'last_block_id': selected_blocks[1]['id'],
+                    'text_type': 'commentary',
+                    'attribution': 'Clara Vance',
+                    'bibliography': {'type': 'chapter', 'title': 'Harbor Optics'},
+                    'notes': seg1_note,
+                },
+                {
+                    'first_block_id': selected_blocks[2]['id'],
+                    'last_block_id': selected_blocks[-1]['id'],
+                    'text_type': 'commentary',
+                    'attribution': 'Harbor Editor',
+                    'bibliography': {'type': 'chapter', 'title': 'Harbor Regulators'},
+                    'notes': seg2_note,
+                },
+            ],
+            'evidence': 'Annotated two segments for boundary testing.',
+            'origin': 'user',
+            'status': 'confirmed',
+        },
+    )
+    lib.sync(semantic=False)
+
+    # First prove non-vacuity: unbounded human cite exposes both segment notes in warnings and both excerpts.
+    human_cite = _run_json(monkeypatch, capsys, root, ['cite', local_pid])
+    assert len(human_cite['component_citations']) == 2
+    assert 'CANARY_SEG1_WARN_NOTE' in json.dumps(human_cite)
+    assert 'CANARY_SEG2_WARN_NOTE' in json.dumps(human_cite)
+    assert human_cite['component_citations'][1]['excerpt']
+
+    agent_env = {'LIBRARY_AGENT_NAME': 'Codex'}
+
+    # 1. Direct agent cite with max_chars=180 & max_blocks=2 bounds segment notes in warnings
+    # and withholds component 2 (blocks 2 & 3 exceed the 2-block allowance already spent by component 1).
+    lib.configure_agent_policy(local_only_max_excerpt_chars=180, local_only_max_blocks=2)
+    agent_cite = _run_json(monkeypatch, capsys, root, ['cite', local_pid], env=agent_env)
+    assert 'CANARY_SEG1_WARN_NOTE' not in json.dumps(agent_cite)
+    assert 'CANARY_SEG2_WARN_NOTE' not in json.dumps(agent_cite)
+    assert agent_cite['component_citations'][1]['excerpt'] == ''
+    assert AgentCheckpoint._cite_body_chars(agent_cite, segment_notes={seg1_note, seg2_note}) <= 180
+
+    # 2. search --with-context under max_blocks=2 (generous char cap, tiny hit_max_chars so Hit 0
+    # context returns only block 0, leaving 1 block): component 1 (blocks 0,1 -> 1 new block) fits and
+    # charges +1 block (total 2), component 2 (blocks 2,3) is withheld, and Hit 1 from the same work gets ''.
+    lib.configure_agent_policy(local_only_max_excerpt_chars=4000, local_only_max_blocks=2)
+    search_ctx = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['search', 'lantern', '--with-context', '--max-chars', '40', '--filter', f'book={local_wid}'],
+        env=agent_env,
+    )
+    hits = [h for h in search_ctx['direct'] if h['work_id'] == local_wid]
+    assert len(hits) >= 2
+    hit0_comps = hits[0]['citation']['component_citations']
+    assert hit0_comps[1]['excerpt'] == ''
+    assert 'CANARY_SEG2_WARN_NOTE' not in json.dumps(hits[0]['citation'])
+    assert hits[1]['context']['passage'] == ''
+    assert hits[1]['text'] == ''
+
+    # 3. When cite_budget == 0 (all chars/blocks spent on Hit 0 context), ZERO segment notes leak in warnings.
+    lib.configure_agent_policy(local_only_max_excerpt_chars=180, local_only_max_blocks=1)
+    search_spent = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['search', 'lantern', '--with-context', '--filter', f'book={local_wid}'],
+        env=agent_env,
+    )
+    assert 'CANARY_SEG1_WARN_NOTE' not in json.dumps(search_spent)
+    assert 'CANARY_SEG2_WARN_NOTE' not in json.dumps(search_spent)
+
+
+def test_scripture_credit_and_source_bibliography_evidence_bounded_on_read(
+    synth_library, monkeypatch, capsys
+):
+    root = synth_library['root']
+    lib = synth_library['lib']
+    local_pid = synth_library['local_passage_id']
+    lib.configure_agent_policy(local_only_max_excerpt_chars=180, local_only_max_blocks=2)
+
+    human_before = lib.read(local_pid, context=0)
+    section_id = human_before['section']['id']
+
+    long_bib_ev = ('Scripture bibliography evidence citing archival translation preface. ' * 10) + 'CANARY_SCRIPTURE_BIB_EV'
+    long_loc_ev = ('Scripture locator evidence citing printed marginal chapter heading. ' * 10) + 'CANARY_SCRIPTURE_LOC_EV'
+    lib.annotate(
+        section_id,
+        {
+            'field': 'bibliography',
+            'value': {
+                'type': 'scripture',
+                'scripture_scope': 'text_only',
+                'bible_translation': 'Synthetic Revised Translation',
+                'bible_translation_short': 'SRT',
+                'locator': {
+                    'type': 'verse',
+                    'value': 'Ps. 23:1',
+                    'verified': True,
+                    'evidence': long_loc_ev,
+                },
+            },
+            'evidence': long_bib_ev,
+            'origin': 'user',
+            'status': 'confirmed',
+        },
+    )
+    lib.sync(semantic=False)
+
+    # First prove non-vacuity: unbounded human read exposes both canaries inside section.scripture_credit.event.
+    human_read = _run_json(monkeypatch, capsys, root, ['read', local_pid])
+    sc_dump = json.dumps(human_read['section'].get('scripture_credit') or {})
+    assert 'CANARY_SCRIPTURE_BIB_EV' in sc_dump
+    assert 'CANARY_SCRIPTURE_LOC_EV' in sc_dump
+
+    # Agent read bounds scripture_credit.event and source_bibliography evidence within the shared 180-char cap.
+    agent_read = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['read', local_pid],
+        env={'LIBRARY_AGENT_NAME': 'Codex'},
+    )
+    agent_dump = json.dumps(agent_read)
+    assert 'CANARY_SCRIPTURE_BIB_EV' not in agent_dump
+    assert 'CANARY_SCRIPTURE_LOC_EV' not in agent_dump
+
+
+def test_non_selection_block_verification_independent_wr_preview_and_single_pass_selections(
+    synth_library, monkeypatch, capsys
+):
+    from book_library import agent_checkpoint as ac_mod
+    from book_library.agent_checkpoint import AgentCheckpoint
+    from book_library.work_record.models import Actor
+
+    root = synth_library['root']
+    lib = synth_library['lib']
+    ext_wid = synth_library['ext_work_id']
+    ext_pid = synth_library['ext_passage_id']
+    ext_uid = synth_library['ext_unit_id']
+
+    course = lib.create_course(
+        term='Spring 2027',
+        title='Block Verification Seminar',
+        ai_policy_restrictions={'max_excerpt_blocks': 1},
+    )
+    proj = lib.create_project(title='Block Verification Essay', course_id=course['id'], work_record_enabled=True)
+    pid = proj['id']
+
+    # 1. Non-selection quotations under max_excerpt_blocks=1 (no char cap):
+    # multi-block and unverified quotations are withheld; verified single-block quotation is allowed and charged.
+    ext_read = lib.read(ext_pid, context=0, max_chars=8000)
+    paras = ext_read['passage']['text'].split('\n\n')
+    assert len(paras) >= 3
+    one_block_q = paras[1][:90]
+    two_block_q = paras[0] + '\n\n' + paras[1]
+    fake_three_para_q = 'First fabricated para.\n\nSecond fabricated para.\n\nThird fabricated para.'
+
+    lib.record_usage({
+        'id': 'use_non_sel_multi',
+        'kind': 'used',
+        'work_id': ext_wid,
+        'passage_id': ext_pid,
+        'project_id': pid,
+        'quotation': two_block_q,
+        'evidence': 'Two-block passage quote.',
+    })
+    lib.record_usage({
+        'id': 'use_non_sel_fake',
+        'kind': 'used',
+        'work_id': ext_wid,
+        'passage_id': ext_pid,
+        'project_id': pid,
+        'quotation': fake_three_para_q,
+        'evidence': 'Unverified quote.',
+    })
+    lib.record_usage({
+        'id': 'use_non_sel_ok1',
+        'kind': 'used',
+        'work_id': ext_wid,
+        'passage_id': ext_pid,
+        'project_id': pid,
+        'quotation': one_block_q,
+        'evidence': 'Verified 1-block quote.',
+    })
+    lib.record_usage({
+        'id': 'use_non_sel_ok2',
+        'kind': 'used',
+        'work_id': ext_wid,
+        'passage_id': ext_pid,
+        'project_id': pid,
+        'quotation': paras[2][:80],
+        'evidence': 'Second 1-block quote after budget spent.',
+    })
+
+    agent_env = {'LIBRARY_AGENT_NAME': 'Codex', 'LIBRARY_PROJECT': pid}
+    usage_list = _run_json(monkeypatch, capsys, root, ['usage', 'list', '--project', pid], env=agent_env)
+    by_id = {u['id']: u for u in usage_list}
+    assert by_id['use_non_sel_multi']['quotation'] == ''
+    assert by_id['use_non_sel_fake']['quotation'] == ''
+    # Exactly ONE of the verified single-block quotations survives (cumulative max_excerpt_blocks=1).
+    kept_non_sel = [by_id[k]['quotation'] for k in ('use_non_sel_ok1', 'use_non_sel_ok2') if by_id[k]['quotation']]
+    assert len(kept_non_sel) == 1
+
+    wr_show = _run_json(monkeypatch, capsys, root, ['work-record', 'show', pid], env=agent_env)
+    wr_quotes = [
+        (e.get('details') or {}).get('quotation')
+        for e in wr_show['entries']
+        if (e.get('details') or {}).get('quotation')
+    ]
+    assert len(wr_quotes) == 1
+    assert 'First fabricated para.' not in json.dumps(wr_show)
+
+    # 2. Attached work_record_entry.details.quotation preview (<= 500 chars) is clipped independently
+    # and NEVER expanded to block 0's full length (> 500 chars) under max_excerpt_blocks=1.
+    ext_blocks = [
+        b
+        for b in lib.read_unit(ext_uid)['blocks']
+        if not b.get('is_boilerplate') and b.get('kind') != 'pagebreak' and str(b.get('text') or '').strip()
+    ]
+    long_b0_idx = next(i for i, b in enumerate(ext_blocks[:-1]) if len(b['text']) > 510)
+    b0, b1 = ext_blocks[long_b0_idx], ext_blocks[long_b0_idx + 1]
+    assert len(b0['text']) > 510
+    long_sel = lib.create_selection(
+        ext_uid,
+        [
+            {'block_id': b0['id'], 'start': 0, 'end': len(b0['text'])},
+            {'block_id': b1['id'], 'start': 0, 'end': len(b1['text'])},
+        ],
+    )
+    rec_out = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        [
+            'usage',
+            'record',
+            '--event',
+            json.dumps({
+                'kind': 'inspected',
+                'target_scope': 'selection',
+                'target_id': long_sel['id'],
+                'evidence': 'Preview check.',
+            }),
+        ],
+        env=agent_env,
+    )
+    assert rec_out['quotation'] == b0['text']
+    wr_echo_q = rec_out['work_record_entry']['details']['quotation']
+    assert len(wr_echo_q) <= 500
+    assert len(wr_echo_q) < len(b0['text'])
+
+    # 3. Single-pass selections.jsonl loading (no O(N) rescans) and zero-read short-circuit when blocks_remaining=0.
+    proj_perf = lib.create_project(title='Single Pass Perf', course_id=course['id'], work_record_enabled=True)
+    pid_perf = proj_perf['id']
+    for idx in range(6):
+        lib.record_target_usage(
+            'selection',
+            long_sel['id'],
+            {'kind': 'selected', 'project_id': pid_perf, 'evidence': f'Row {idx}.'},
+        )
+
+    read_calls = {'n': 0}
+    orig_read_strict = ac_mod.read_strict_text
+
+    def counted_read_strict(path, label, *args, **kwargs):
+        if Path(path).name == 'selections.jsonl':
+            read_calls['n'] += 1
+        return orig_read_strict(path, label, *args, **kwargs)
+
+    monkeypatch.setattr(ac_mod, 'read_strict_text', counted_read_strict)
+
+    cp_perf = AgentCheckpoint(lib, actor=Actor.agent('Codex'), project=lib.project(pid_perf))
+    read_calls['n'] = 0
+    cp_perf.apply_usage_list_bounds(lib.usage(limit=50, project_id=pid_perf))
+    assert read_calls['n'] == 1, f'Expected 1 selections.jsonl read across 6 usage rows, got {read_calls["n"]}'
+
+    read_calls['n'] = 0
+    _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['project', 'show', pid_perf],
+        env={'LIBRARY_AGENT_NAME': 'Codex', 'LIBRARY_PROJECT': pid_perf},
+    )
+    assert read_calls['n'] == 1, f'Expected 1 selections.jsonl read across project show, got {read_calls["n"]}'
+
+    read_calls['n'] = 0
+    q_zero, ranges_zero, clipped_zero, blocks_zero = cp_perf._bound_selection_quotation_by_blocks(
+        quotation='anything',
+        selection_id=long_sel['id'],
+        expected_work_id=ext_wid,
+        max_blocks=0,
+    )
+    assert read_calls['n'] == 0
+    assert (q_zero, ranges_zero, clipped_zero, blocks_zero) == ('', [], True, 0)

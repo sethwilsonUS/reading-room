@@ -304,17 +304,38 @@ def _run_project(lib, args):
             project = lib.project(project_id)
             shared_budget: dict[str, int] = {}
             shared_blocks: dict[str, int] = {}
+            usage_items = lib.usage(limit=50, project_id=project_id)
+            wr_snapshot = lib.project_work_record(project_id)
+            from .agent_checkpoint import _load_selection_records_map
+
+            needs_sel_cache = any(
+                isinstance(item, dict)
+                and (item.get('selection_id') or item.get('target_scope') == 'selection')
+                for item in usage_items
+            ) or any(
+                isinstance(entry, dict)
+                and isinstance(entry.get('details'), dict)
+                and (
+                    entry['details'].get('selection_id')
+                    or entry['details'].get('target_scope') == 'selection'
+                    or entry['details'].get('scope') == 'selection'
+                )
+                for entry in (wr_snapshot.get('entries') or [])
+            )
+            shared_selections = _load_selection_records_map(lib) if needs_sel_cache else {}
             return {
                 **project,
                 'usage_entries': checkpoint.apply_usage_list_bounds(
-                    lib.usage(limit=50, project_id=project_id),
+                    usage_items,
                     work_used_chars=shared_budget,
                     work_used_blocks=shared_blocks,
+                    selections_by_id=shared_selections,
                 ),
                 'work_record': checkpoint.apply_work_record_bounds(
-                    lib.project_work_record(project_id),
+                    wr_snapshot,
                     work_used_chars=shared_budget,
                     work_used_blocks=shared_blocks,
+                    selections_by_id=shared_selections,
                 ),
             }
         project = lib.project(project_id)
