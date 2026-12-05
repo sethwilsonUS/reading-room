@@ -17,7 +17,7 @@ import shutil
 import stat
 import sys
 import tempfile
-from typing import Any, Callable, Iterator, Sequence, TypeVar
+from typing import Any, Callable, Iterator, Literal, Sequence, TypeVar
 
 from .chain import (
     build_entry,
@@ -77,6 +77,8 @@ HEAD_FILENAME = 'head.json'
 PENDING_FILENAME = 'pending.json'
 LOCK_FILENAME = '.lock'
 DIR_READY_FILENAME = '.dir-ready'
+_COMMIT_EVIDENCE_FILENAMES = (HEAD_FILENAME, LOG_FILENAME, PENDING_FILENAME)
+_MAX_READY_MARKER_BYTES = 16 * 1024
 _STAGING_PREFIX = '.importing-'
 MAX_CONVERSATION_META_BYTES = 1 * 1024 * 1024  # 1 MiB ceiling for immutable meta.json
 _T = TypeVar('_T')
@@ -294,34 +296,124 @@ def _fsync_dir(path: Path) -> None:
         os.close(dir_fd)
 
 
-def _has_ordinary_ready_marker(directory: Path, label: str = 'Work-record directory') -> bool:
-    """Return True iff ``directory`` contains an ordinary durable setup-completion marker."""
+def _same_mount_ancestors(base_dir: Path) -> list[Path]:
+    """Return ``base_dir`` followed by every same-mount ancestor directory up to mount/root boundary."""
+    ancestors: list[Path] = [base_dir]
+    base_st = _lstat_optional(base_dir)
+    base_dev = base_st.st_dev if base_st is not None else None
+    cursor = base_dir.parent
+    seen: set[Path] = {base_dir}
+    depth = 0
+    while cursor not in seen:
+        seen.add(cursor)
+        cur_st = _lstat_optional(cursor)
+        is_darwin_root_alias = (
+            sys.platform == 'darwin'
+            and len(cursor.parts) == 2
+            and cursor.parts[0] == '/'
+            and cursor.parts[1] in _DARWIN_ROOT_SYMLINKS
+        )
+        if (
+            depth > 0
+            and not is_darwin_root_alias
+            and base_dev is not None
+            and cur_st is not None
+            and cur_st.st_dev != base_dev
+        ):
+            break
+        ancestors.append(cursor)
+        if cursor == cursor.parent:
+            break
+        cursor = cursor.parent
+        depth += 1
+    return ancestors
+
+
+def _dir_fingerprint(paths: Sequence[Path]) -> str | None:
+    """Return a destination-bound SHA-256 fingerprint for ``paths``, or ``None`` if any is missing."""
+    entries: list[list[int | str]] = []
+    for path in paths:
+        st = _lstat_optional(path)
+        if st is None:
+            return None
+        entries.append([st.st_dev, st.st_ino, path.name])
+    return hashlib.sha256(canonical_json(entries).encode('utf-8')).hexdigest()
+
+
+def _ready_marker_state(
+    directory: Path,
+    expected_fingerprint: str | None,
+    label: str = 'Work-record directory',
+) -> Literal['valid', 'stale', 'missing']:
+    """Inspect ``directory/.dir-ready`` and validate it against live destination entries."""
     dir_fd = _open_ordinary_dir_fd(directory, label, allow_missing_tail=True)
     if dir_fd is None:
-        return False
+        return 'missing'
+    raw_bytes: bytes
     try:
         try:
             st = os.lstat(DIR_READY_FILENAME, dir_fd=dir_fd)
         except FileNotFoundError:
-            return False
+            return 'missing'
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError('Work-record setup marker must be an ordinary file.')
+        if st.st_size > _MAX_READY_MARKER_BYTES:
+            return 'stale'
+        open_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+        try:
+            marker_fd = os.open(DIR_READY_FILENAME, open_flags, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return 'missing'
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
+                raise ValueError('Work-record setup marker must be an ordinary file.') from None
+            raise
+        try:
+            opened_st = os.fstat(marker_fd)
+            if not stat.S_ISREG(opened_st.st_mode):
+                raise ValueError('Work-record setup marker must be an ordinary file.')
+            if opened_st.st_size > _MAX_READY_MARKER_BYTES:
+                return 'stale'
+            with os.fdopen(marker_fd, 'rb') as stream:
+                marker_fd = -1
+                raw_bytes = stream.read(_MAX_READY_MARKER_BYTES + 1)
+        finally:
+            if marker_fd >= 0:
+                os.close(marker_fd)
     finally:
         os.close(dir_fd)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise ValueError('Work-record setup marker must be an ordinary file.')
-    return True
+
+    if len(raw_bytes) > _MAX_READY_MARKER_BYTES or expected_fingerprint is None:
+        return 'stale'
+    try:
+        parsed = json.loads(raw_bytes.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        return 'stale'
+    if (
+        isinstance(parsed, dict)
+        and type(parsed.get('schema_version')) is int
+        and parsed.get('schema_version') == SCHEMA_VERSION
+        and isinstance(parsed.get('fingerprint'), str)
+        and parsed.get('fingerprint') == expected_fingerprint
+    ):
+        return 'valid'
+    return 'stale'
 
 
-def _write_ready_marker(directory: Path) -> None:
-    """Atomically record that ``directory`` and its parent entries are durably synced."""
+def _write_ready_marker(directory: Path, fingerprint: str) -> None:
+    """Atomically record that ``directory`` and its parent/ancestor entries are durably synced."""
     marker_path = directory / DIR_READY_FILENAME
     _assert_ordinary_file(marker_path, 'Work-record setup marker')
+    payload = (
+        canonical_json({'schema_version': SCHEMA_VERSION, 'fingerprint': fingerprint}) + '\n'
+    ).encode('utf-8')
     fd, temp_name = tempfile.mkstemp(prefix='.' + DIR_READY_FILENAME + '.', dir=directory)
     temp_removed = False
     try:
         with os.fdopen(fd, 'wb') as stream:
             fd = -1
             os.fchmod(stream.fileno(), 0o600)
-            stream.write(b'1\n')
+            stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp_name, marker_path)
@@ -335,6 +427,60 @@ def _write_ready_marker(directory: Path) -> None:
                 os.unlink(temp_name)
             except FileNotFoundError:
                 pass
+
+
+def _has_record_commit_evidence_fd(dir_fd: int) -> bool:
+    """Return True iff open directory ``dir_fd`` holds ordinary commit-protocol files."""
+    for filename in _COMMIT_EVIDENCE_FILENAMES:
+        try:
+            st = os.lstat(filename, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            continue
+        return True
+    return False
+
+
+def _has_record_commit_evidence(record_dir: Path) -> bool:
+    """Return True iff ``record_dir`` contains ordinary commit-protocol files from a completed setup."""
+    dir_fd = _open_ordinary_dir_fd(record_dir, 'Work-record directory', allow_missing_tail=True)
+    if dir_fd is None:
+        return False
+    try:
+        return _has_record_commit_evidence_fd(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _has_pre_upgrade_committed_record(base_dir: Path) -> bool:
+    """Return True iff ``base_dir`` holds at least one pre-upgrade record with commit-protocol files."""
+    dir_fd = _open_ordinary_dir_fd(base_dir, 'Work-record store directory', allow_missing_tail=True)
+    if dir_fd is None:
+        return False
+    open_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        with os.scandir(dir_fd) as entries:
+            child_names = [
+                entry.name
+                for entry in entries
+                if not entry.name.startswith(('.', '_'))
+                and not entry.is_symlink()
+                and entry.is_dir(follow_symlinks=False)
+            ]
+        for name in child_names:
+            try:
+                child_fd = os.open(name, open_flags, dir_fd=dir_fd)
+            except OSError:
+                continue
+            try:
+                if stat.S_ISDIR(os.fstat(child_fd).st_mode) and _has_record_commit_evidence_fd(child_fd):
+                    return True
+            finally:
+                os.close(child_fd)
+        return False
+    finally:
+        os.close(dir_fd)
 
 
 def _cleanup_stale_staging_dirs(conv_root: Path) -> None:
@@ -496,53 +642,38 @@ class WorkRecordStore:
                 raise ValueError('Invalid record identifier path.')
         return record_dir
 
-    def _fsync_store_ancestors(self) -> None:
+    def _fsync_store_ancestors(self) -> str:
         """Flush ``self.base_dir`` and every same-mount ancestor directory entry to stable storage."""
-        _fsync_dir(self.base_dir)
-        base_st = _lstat_optional(self.base_dir)
-        base_dev = base_st.st_dev if base_st is not None else None
-        cursor = self.base_dir.parent
-        seen: set[Path] = {self.base_dir}
-        depth = 0
-        while cursor not in seen:
-            seen.add(cursor)
-            cur_st = _lstat_optional(cursor)
-            is_darwin_root_alias = (
-                sys.platform == 'darwin'
-                and len(cursor.parts) == 2
-                and cursor.parts[0] == '/'
-                and cursor.parts[1] in _DARWIN_ROOT_SYMLINKS
-            )
-            if (
-                depth > 0
-                and not is_darwin_root_alias
-                and base_dev is not None
-                and cur_st is not None
-                and cur_st.st_dev != base_dev
-            ):
-                break
-            _fsync_dir(cursor)
-            if cursor == cursor.parent:
-                break
-            cursor = cursor.parent
-            depth += 1
+        ancestors = _same_mount_ancestors(self.base_dir)
+        for directory in ancestors:
+            _fsync_dir(directory)
+        fingerprint = _dir_fingerprint(ancestors)
+        assert fingerprint is not None
+        return fingerprint
 
-    def _ensure_store_ready(self) -> None:
-        """Ensure ``self.base_dir`` and its same-mount ancestors are durably synced once."""
+    def _ensure_store_ready(self, *, allow_pre_upgrade: bool = True) -> None:
+        """Ensure ``self.base_dir`` and its same-mount ancestors are durably synced for this destination."""
         _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
-        if _has_ordinary_ready_marker(self.base_dir, 'Work-record store directory'):
+        expected_fp = _dir_fingerprint(_same_mount_ancestors(self.base_dir))
+        state = _ready_marker_state(self.base_dir, expected_fp, 'Work-record store directory')
+        if state == 'valid':
+            return
+        if allow_pre_upgrade and state == 'missing' and _has_pre_upgrade_committed_record(self.base_dir):
             return
         self.base_dir.mkdir(parents=True, exist_ok=True)
         _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
-        self._fsync_store_ancestors()
-        _write_ready_marker(self.base_dir)
+        fingerprint = self._fsync_store_ancestors()
+        _write_ready_marker(self.base_dir, fingerprint)
 
     def _fsync_archive_dirs(self, conv_root: Path) -> None:
-        """Flush archive root (and incomplete store setup ancestors, if any) to stable storage."""
-        self._ensure_store_ready()
-        if not _has_ordinary_ready_marker(conv_root, 'Conversation archive directory'):
+        """Flush archive root (and any incomplete or relocated store setup) to stable storage."""
+        self._ensure_store_ready(allow_pre_upgrade=False)
+        conv_fp = _dir_fingerprint((conv_root, conv_root.parent))
+        if _ready_marker_state(conv_root, conv_fp, 'Conversation archive directory') != 'valid':
             _fsync_dir(conv_root.parent)
-            _write_ready_marker(conv_root)
+            fresh_fp = _dir_fingerprint((conv_root, conv_root.parent))
+            assert fresh_fp is not None
+            _write_ready_marker(conv_root, fresh_fp)
         _fsync_dir(conv_root)
 
     def _conversations_root(self) -> Path:
@@ -607,12 +738,22 @@ class WorkRecordStore:
     ) -> Iterator[None]:
         _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
         _assert_ordinary_dir(target_dir, label)
-        self._ensure_store_ready()
-        if not _has_ordinary_ready_marker(target_dir, label):
+        is_conv_root = target_dir.name == CONVERSATIONS_DIRNAME
+        self._ensure_store_ready(allow_pre_upgrade=not is_conv_root)
+        target_fp = _dir_fingerprint((target_dir, target_dir.parent))
+        target_state = _ready_marker_state(target_dir, target_fp, label)
+        is_legacy_record = (
+            target_state == 'missing'
+            and not is_conv_root
+            and _has_record_commit_evidence(target_dir)
+        )
+        if target_state != 'valid' and not is_legacy_record:
             target_dir.mkdir(parents=True, exist_ok=True)
             _assert_ordinary_dir(target_dir, label)
             _fsync_dir(target_dir.parent)
-            _write_ready_marker(target_dir)
+            fresh_fp = _dir_fingerprint((target_dir, target_dir.parent))
+            assert fresh_fp is not None
+            _write_ready_marker(target_dir, fresh_fp)
         lock_path = target_dir / LOCK_FILENAME
         lock_fd = _open_ordinary_file(
             lock_path,

@@ -821,6 +821,12 @@ def _codex_message_mirror_part(item: Any, *, _depth: int = 0) -> list[tuple[str,
         validated = _validate_export_json_depth(item, _depth=_depth + 1)
         return [('json', json.dumps(validated, ensure_ascii=False, sort_keys=True))]
     itype = str(item.get('type') or '')
+    if itype == 'encrypted_content' or 'encrypted_content' in item:
+        validated = _validate_export_json_depth(item, _depth=_depth + 1)
+        return [('encrypted', json.dumps(validated, ensure_ascii=False, sort_keys=True))]
+    if itype in ('image', 'input_image') or 'image_url' in item or 'uri' in item:
+        validated = _validate_export_json_depth(item, _depth=_depth + 1)
+        return [('media', json.dumps(validated, ensure_ascii=False, sort_keys=True))]
     if isinstance(item.get('text'), str):
         return [('text', item['text'])] if item['text'] else []
     if isinstance(item.get('content'), str):
@@ -828,28 +834,30 @@ def _codex_message_mirror_part(item: Any, *, _depth: int = 0) -> list[tuple[str,
     if isinstance(item.get('message'), str):
         return [('text', item['message'])] if item['message'] else []
     validated = _validate_export_json_depth(item, _depth=_depth + 1)
-    serialized = json.dumps(validated, ensure_ascii=False, sort_keys=True)
-    if itype == 'encrypted_content' or 'encrypted_content' in item:
-        return [('encrypted', serialized)]
-    if itype in ('image', 'input_image') or 'image_url' in item or 'uri' in item:
-        return [('media', serialized)]
-    return [('json', serialized)]
+    return [('json', json.dumps(validated, ensure_ascii=False, sort_keys=True))]
 
 
 def _codex_message_mirror_key(value: Any) -> tuple[tuple[str, str], ...]:
     """Return a typed, boundary-preserving mirror key independent of display formatting.
 
     Adjacent text parts (plain strings and ``text``/``content``/``message`` parts such as
-    ``input_text``/``output_text``) coalesce with ``\\n\\n`` so plain strings still match
-    equivalent text parts, while structured JSON values, media, and encrypted payloads
-    retain their exact per-part types and boundaries.
+    ``input_text``/``output_text``) are collected per run and joined once with ``\\n\\n``
+    so plain strings still match equivalent text parts in linear time, while structured
+    JSON values, media, and encrypted payloads retain their exact per-part types and
+    boundaries.
     """
     coalesced: list[tuple[str, str]] = []
+    text_run: list[str] = []
     for kind, payload in _codex_message_mirror_parts(value):
-        if kind == 'text' and coalesced and coalesced[-1][0] == 'text':
-            coalesced[-1] = ('text', coalesced[-1][1] + '\n\n' + payload)
+        if kind == 'text':
+            text_run.append(payload)
         else:
+            if text_run:
+                coalesced.append(('text', '\n\n'.join(text_run)))
+                text_run.clear()
             coalesced.append((kind, payload))
+    if text_run:
+        coalesced.append(('text', '\n\n'.join(text_run)))
     return tuple(coalesced)
 
 

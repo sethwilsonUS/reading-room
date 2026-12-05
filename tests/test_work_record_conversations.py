@@ -3743,9 +3743,12 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
             assert (surr_note in block) is expect_warn
 
     # 1e. Codex mirror keys preserve per-part types and boundaries: structured fallback content (including
-    #     mixed lists like [{"shared": 0}, {"x": 1}] vs [{"shared": 0}, '{"x": 1}'] and media/encrypted parts)
-    #     never suppresses literal prompts, while plain strings <-> input_text/output_text and identical
-    #     structured lists still deduplicate cleanly.
+    #     mixed lists like [{"shared": 0}, {"x": 1}] vs [{"shared": 0}, '{"x": 1}'] and media/encrypted parts,
+    #     even when media/encrypted objects also carry text/content keys) never suppresses literal prompts,
+    #     while plain strings <-> input_text/output_text and identical structured lists still deduplicate
+    #     cleanly in linear time per adjacent text run.
+    from book_library.work_record.conversations import _codex_message_mirror_key
+
     codex_struct_mirror_src = tmp_path / 'codex_structured_vs_literal_mirror.jsonl'
     codex_struct_mirror_src.write_bytes(
         (
@@ -3764,6 +3767,10 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
             '{"timestamp":"2026-12-01T16:45:12Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","content":[{"shared":0},{"x":1}]}}}\n'
             '{"timestamp":"2026-12-01T16:45:13Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"chart.png"}]}}\n'
             '{"timestamp":"2026-12-01T16:45:14Z","type":"event_msg","payload":{"type":"user_message","message":"[Attached media: chart.png]"}}\n'
+            '{"timestamp":"2026-12-01T16:45:15Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"chart.png","text":"Chart"}]}}\n'
+            '{"timestamp":"2026-12-01T16:45:16Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":"Chart"}}}\n'
+            '{"timestamp":"2026-12-01T16:45:17Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"encrypted_content","content":"Secret"}]}}\n'
+            '{"timestamp":"2026-12-01T16:45:18Z","type":"event_msg","payload":{"type":"user_message","message":"Secret"}}\n'
         ).encode('utf-8')
     )
     parsed_sm = detect_and_parse_transcript(codex_struct_mirror_src.read_bytes(), fmt='codex')
@@ -3779,20 +3786,55 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         'response_item.message',
         'response_item.message',
         'event_msg.user_message',
+        'response_item.message',
+        'event_msg.item_completed.UserMessage',
+        'response_item.message',
+        'event_msg.user_message',
     ]
-    assert parsed_sm.user_prompt_count == 7
+    assert parsed_sm.user_prompt_count == 11
     assert parsed_sm.assistant_response_count == 4
     assert parsed_sm.telemetry_record_count == 4  # session_meta + 2 Part A/B mirrors + 1 identical structured assistant mirror
     sm_cid = surr_store.import_conversation(codex_struct_mirror_src, fmt='codex', title='Typed Mirror Keys')['conversation']['conversation_id']
     surr_store.link_conversation(sm_cid, ['proj_sm_keys'])
-    for blocks in (
-        _md_turn_blocks(surr_store.export_markdown('proj_sm_keys')),
-        _html_turn_blocks(surr_store.export_html('proj_sm_keys')),
-    ):
-        assert len(blocks) == 11
-        assert 'response_item.message' in blocks[6] and 'shared' in blocks[6]
-        assert 'event_msg.item_completed.UserMessage' in blocks[7] and 'shared' in blocks[7]
-        assert 'event_msg.user_message' in blocks[10] and '[Attached media: chart.png]' in blocks[10]
+    sm_md_blocks = _md_turn_blocks(surr_store.export_markdown('proj_sm_keys'))
+    sm_html_blocks = _html_turn_blocks(surr_store.export_html('proj_sm_keys'))
+    assert len(sm_md_blocks) == 15
+    assert 'response_item.message' in sm_md_blocks[6] and '```text\n{"shared": 0}\n\n{"x": 1}\n```' in sm_md_blocks[6]
+    assert 'event_msg.item_completed.UserMessage' in sm_md_blocks[7] and '```text\n{"shared": 0}\n\n{"x": 1}\n```' in sm_md_blocks[7]
+    assert 'event_msg.user_message' in sm_md_blocks[10] and '[Attached media: chart.png]' in sm_md_blocks[10]
+    assert 'response_item.message' in sm_md_blocks[11] and '```text\nChart\n```' in sm_md_blocks[11]
+    assert 'event_msg.item_completed.UserMessage' in sm_md_blocks[12] and '```text\nChart\n```' in sm_md_blocks[12]
+    assert 'response_item.message' in sm_md_blocks[13] and '```text\nSecret\n```' in sm_md_blocks[13]
+    assert 'event_msg.user_message' in sm_md_blocks[14] and '```text\nSecret\n```' in sm_md_blocks[14]
+
+    assert len(sm_html_blocks) == 15
+    assert 'response_item.message' in sm_html_blocks[6] and '<div class="turn-text">{&quot;shared&quot;: 0}\n\n{&quot;x&quot;: 1}</div>' in sm_html_blocks[6]
+    assert 'event_msg.item_completed.UserMessage' in sm_html_blocks[7] and '<div class="turn-text">{&quot;shared&quot;: 0}\n\n{&quot;x&quot;: 1}</div>' in sm_html_blocks[7]
+    assert 'event_msg.user_message' in sm_html_blocks[10] and '[Attached media: chart.png]' in sm_html_blocks[10]
+    assert 'response_item.message' in sm_html_blocks[11] and '<div class="turn-text">Chart</div>' in sm_html_blocks[11]
+    assert 'event_msg.item_completed.UserMessage' in sm_html_blocks[12] and '<div class="turn-text">Chart</div>' in sm_html_blocks[12]
+    assert 'response_item.message' in sm_html_blocks[13] and '<div class="turn-text">Secret</div>' in sm_html_blocks[13]
+    assert 'event_msg.user_message' in sm_html_blocks[14] and '<div class="turn-text">Secret</div>' in sm_html_blocks[14]
+
+    # Linear-time run joining preserves exact \n\n coalescing across large adjacent text runs and
+    # keeps media/encrypted boundaries distinct from plain text wrappers.
+    many_text_parts = [{'type': 'input_text', 'text': f'p{i}'} for i in range(5000)]
+    assert _codex_message_mirror_key(many_text_parts) == (('text', '\n\n'.join(f'p{i}' for i in range(5000))),)
+    assert _codex_message_mirror_key(
+        [
+            {'type': 'input_text', 'text': 'lead-a'},
+            'lead-b',
+            {'type': 'input_image', 'image_url': 'pic.png', 'text': 'caption'},
+            {'type': 'encrypted_content', 'content': 'cipher'},
+            {'type': 'output_text', 'text': 'tail-a'},
+            'tail-b',
+        ]
+    ) == (
+        ('text', 'lead-a\n\nlead-b'),
+        ('media', '{"image_url": "pic.png", "text": "caption", "type": "input_image"}'),
+        ('encrypted', '{"content": "cipher", "type": "encrypted_content"}'),
+        ('text', 'tail-a\n\ntail-b'),
+    )
 
     # 2. Completed Codex Plan is NEVER suppressed merely because an assistant message shares identical text
     #    (while confirmed AgentMessage mirrors stay suppressed), summary labels include suppressed mirrors
@@ -4046,9 +4088,9 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     assert persisted_proj['verification']['valid'] is True
     assert [c['conversation_id'] for c in persisted_proj['linked_conversations']] == [rec_parent_cid]
 
-    # Once setup is complete (.dir-ready present on base_dir and proj_new_sync), routine append(),
-    # recover(), unlink_conversation(), and import_conversation() do NOT depend on unchanged
-    # base_dir or higher ancestor syncs (even when those ancestors fail with EIO)!
+    # Once setup is complete (.dir-ready valid on base_dir and proj_new_sync), routine append(),
+    # pending recovery (with an actual pending.json left after a log write), unlink_conversation(),
+    # and import_conversation() do NOT depend on unchanged base_dir or higher ancestor syncs!
     def fail_unrelated_ancestors(path: Path):
         if path == rec_parent_store.base_dir or path in rec_parent_store.base_dir.parents:
             raise OSError(errno.EIO, 'Simulated unrelated ancestor sync failure')
@@ -4062,13 +4104,236 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         summary='Routine append stays independent of unchanged ancestors.',
     )
     assert routine_entry.seq == 2
+
+    # Inject a post-log head-write failure so a real recoverable pending.json stays on disk,
+    # then verify recover() commits that pending entry and removes pending.json while ancestors fail.
+    real_atomic_write_json = store_mod._atomic_write_json
+    head_write_failed = False
+
+    def fail_head_write_once(path: Path, payload, *, on_replaced=None):
+        nonlocal head_write_failed
+        if path == rec_target_dir / store_mod.HEAD_FILENAME and not head_write_failed:
+            head_write_failed = True
+            raise OSError(errno.EIO, 'Simulated post-log head write failure')
+        return real_atomic_write_json(path, payload, on_replaced=on_replaced)
+
+    monkeypatch.setattr(store_mod, '_atomic_write_json', fail_head_write_once)
+    with pytest.raises(OSError, match='Simulated post-log head write failure'):
+        rec_parent_store.append(
+            'proj_new_sync',
+            actor=Actor.user(),
+            entry_type='author_note',
+            summary='Pending entry recovered while ancestor sync fails.',
+        )
+    monkeypatch.setattr(store_mod, '_atomic_write_json', real_atomic_write_json)
+    assert head_write_failed is True
+    assert (rec_target_dir / PENDING_FILENAME).exists()
+    assert len((rec_target_dir / LOG_FILENAME).read_text(encoding='utf-8').splitlines()) == 3
+
     rec_check = rec_parent_store.recover('proj_new_sync')
     assert rec_check.valid is True
-    assert rec_check.entry_count == 2
+    assert rec_check.entry_count == 3
+    assert not (rec_target_dir / PENDING_FILENAME).exists()
+    assert rec_parent_store.entries('proj_new_sync')[-1].summary == 'Pending entry recovered while ancestor sync fails.'
+
     routine_unlink = rec_parent_store.unlink_conversation(rec_parent_cid, ['proj_new_sync'], reason='routine check')
     assert routine_unlink['unlinked_record_ids'] == ['proj_new_sync']
     routine_imp = rec_parent_store.import_conversation(cx_src, title='Routine Import Independent Of Ancestors')
     assert routine_imp['already_imported'] is False
+    monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+
+    # Restored libraries (copied with existing .dir-ready markers) AND renamed libraries MUST
+    # re-establish destination directory durability before acknowledging either new or deduplicated imports.
+    restore_orig_sandbox = tmp_path / 'restore-orig-sandbox'
+    restore_orig_lib = restore_orig_sandbox / 'orig-library'
+    restore_orig_store = WorkRecordStore(restore_orig_lib / '.library' / 'work-records')
+    restore_seed_cid = restore_orig_store.import_conversation(ag_src, title='Restore Seed')['conversation']['conversation_id']
+    restore_orig_store.link_conversation(restore_seed_cid, ['proj_restored'])
+    assert (restore_orig_store.base_dir / store_mod.DIR_READY_FILENAME).exists()
+    assert (restore_orig_store.base_dir / CONVERSATIONS_DIRNAME / store_mod.DIR_READY_FILENAME).exists()
+
+    restore_new_sandbox = tmp_path / 'restore-new-sandbox'
+    restore_new_sandbox.mkdir()
+    restore_new_lib = restore_new_sandbox / 'restored-library'
+    shutil.copytree(restore_orig_lib, restore_new_lib)
+    restore_new_store = WorkRecordStore(restore_new_lib / '.library' / 'work-records')
+
+    restore_dedup_sandbox = tmp_path / 'restore-dedup-sandbox'
+    restore_dedup_sandbox.mkdir()
+    restore_dedup_lib = restore_dedup_sandbox / 'restored-library-dedup'
+    shutil.copytree(restore_orig_lib, restore_dedup_lib)
+    restore_dedup_store = WorkRecordStore(restore_dedup_lib / '.library' / 'work-records')
+    assert (restore_new_store.base_dir / store_mod.DIR_READY_FILENAME).exists()
+    assert (restore_dedup_store.base_dir / store_mod.DIR_READY_FILENAME).exists()
+
+    # Fail closed on restored libraries when destination ancestor sync fails (both new and dedup imports).
+    monkeypatch.setattr(
+        store_mod,
+        '_fsync_dir',
+        lambda p: (_ for _ in ()).throw(OSError(errno.EIO, 'Simulated restored ancestor failure'))
+        if p in (restore_new_sandbox, restore_dedup_sandbox)
+        else real_fsync_dir(p),
+    )
+    with pytest.raises(OSError, match='Simulated restored ancestor failure'):
+        restore_new_store.import_conversation(cx_src, title='Restored New Blocked')
+    with pytest.raises(OSError, match='Simulated restored ancestor failure'):
+        restore_dedup_store.import_conversation(ag_src, title='Restored Dedup Blocked')
+    monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+
+    # Restored imports sync every destination ancestor and archive directory, then update .dir-ready.
+    restore_new_syncs: list[Path] = []
+    monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (restore_new_syncs.append(p), real_fsync_dir(p))[1])
+    restore_new_res = restore_new_store.import_conversation(cx_src, title='Restored New Import')
+    assert restore_new_res['already_imported'] is False
+    for expected_dir in (
+        restore_new_store.base_dir / CONVERSATIONS_DIRNAME,
+        restore_new_store.base_dir,
+        restore_new_lib / '.library',
+        restore_new_lib,
+        restore_new_sandbox,
+    ):
+        assert expected_dir in restore_new_syncs, expected_dir
+
+    restore_dedup_syncs: list[Path] = []
+    monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (restore_dedup_syncs.append(p), real_fsync_dir(p))[1])
+    restore_dedup_res = restore_dedup_store.import_conversation(ag_src, title='Restored Dedup Import')
+    assert restore_dedup_res['already_imported'] is True
+    for expected_dir in (
+        restore_dedup_store.base_dir / CONVERSATIONS_DIRNAME,
+        restore_dedup_store.base_dir,
+        restore_dedup_lib / '.library',
+        restore_dedup_lib,
+        restore_dedup_sandbox,
+    ):
+        assert expected_dir in restore_dedup_syncs, expected_dir
+
+    # Once destination markers are refreshed, subsequent imports stay independent of destination ancestors.
+    monkeypatch.setattr(
+        store_mod,
+        '_fsync_dir',
+        lambda p: (_ for _ in ()).throw(OSError(errno.EIO, 'Simulated post-restore ancestor fault'))
+        if p == restore_new_sandbox
+        else real_fsync_dir(p),
+    )
+    assert restore_new_store.import_conversation(cx_src, title='Restored Follow-up Dedup')['already_imported'] is True
+    monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+
+    # In-place directory rename within the same parent also invalidates the fingerprint and re-syncs parent.
+    renamed_lib = restore_new_sandbox / 'renamed-library'
+    os.rename(restore_new_lib, renamed_lib)
+    renamed_store = WorkRecordStore(renamed_lib / '.library' / 'work-records')
+    renamed_syncs: list[Path] = []
+    monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (renamed_syncs.append(p), real_fsync_dir(p))[1])
+    assert renamed_store.import_conversation(cx_src, title='Renamed Dedup')['already_imported'] is True
+    monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+    assert restore_new_sandbox in renamed_syncs
+
+    # Corrupt or excessively nested .dir-ready files are treated as stale and safely re-established.
+    for bad_marker in ('not-json\n', '[' * 2000 + ']' * 2000):
+        (renamed_store.base_dir / store_mod.DIR_READY_FILENAME).write_text(bad_marker, encoding='utf-8')
+        corrupt_syncs: list[Path] = []
+        monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (corrupt_syncs.append(p), real_fsync_dir(p))[1])
+        assert renamed_store.import_conversation(cx_src, title='Corrupt Marker Refresh')['already_imported'] is True
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert restore_new_sandbox in corrupt_syncs
+
+    # Pre-upgrade stores (created before .dir-ready existed, recognized via ordinary commit-protocol files)
+    # keep accepting routine append() and pending recover() without syncing unrelated ancestors, while
+    # fresh/interrupted setups (directory existence without commit files) remain fail-closed.
+    legacy_sandbox = tmp_path / 'pre-upgrade-sandbox'
+    legacy_lib = legacy_sandbox / 'legacy-library'
+    legacy_store = WorkRecordStore(legacy_lib / '.library' / 'work-records')
+    legacy_store.append('proj_legacy', actor=Actor.user(), entry_type='author_note', summary='Legacy entry 1.')
+    (legacy_store.base_dir / store_mod.DIR_READY_FILENAME).unlink()
+    (legacy_store.base_dir / 'proj_legacy' / store_mod.DIR_READY_FILENAME).unlink()
+    legacy_rec_dir = legacy_store.base_dir / 'proj_legacy'
+
+    # Leave a real pending.json on proj_legacy after writing log line 2.
+    legacy_head_failed = False
+
+    def fail_legacy_head_once(path: Path, payload, *, on_replaced=None):
+        nonlocal legacy_head_failed
+        if path == legacy_rec_dir / store_mod.HEAD_FILENAME and not legacy_head_failed:
+            legacy_head_failed = True
+            raise OSError(errno.EIO, 'Simulated legacy head write failure')
+        return real_atomic_write_json(path, payload, on_replaced=on_replaced)
+
+    monkeypatch.setattr(store_mod, '_atomic_write_json', fail_legacy_head_once)
+    with pytest.raises(OSError, match='Simulated legacy head write failure'):
+        legacy_store.append('proj_legacy', actor=Actor.user(), entry_type='author_note', summary='Legacy pending 2.')
+    monkeypatch.setattr(store_mod, '_atomic_write_json', real_atomic_write_json)
+    assert legacy_head_failed is True
+    assert (legacy_rec_dir / PENDING_FILENAME).exists()
+    assert not (legacy_store.base_dir / store_mod.DIR_READY_FILENAME).exists()
+
+    def fail_legacy_base_and_ancestors(path: Path):
+        if path == legacy_store.base_dir or path in legacy_store.base_dir.parents:
+            raise OSError(errno.EIO, 'Simulated legacy ancestor failure')
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(store_mod, '_fsync_dir', fail_legacy_base_and_ancestors)
+    legacy_recovered = legacy_store.recover('proj_legacy')
+    assert legacy_recovered.valid is True
+    assert legacy_recovered.entry_count == 2
+    assert not (legacy_rec_dir / PENDING_FILENAME).exists()
+    legacy_appended = legacy_store.append(
+        'proj_legacy',
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Legacy routine append 3.',
+    )
+    assert legacy_appended.seq == 3
+    assert [e.summary for e in legacy_store.entries('proj_legacy')] == [
+        'Legacy entry 1.',
+        'Legacy pending 2.',
+        'Legacy routine append 3.',
+    ]
+    assert not (legacy_store.base_dir / store_mod.DIR_READY_FILENAME).exists()
+
+    # Creating a brand-new record inside a pre-upgrade store still syncs base_dir, without syncing
+    # unrelated ancestors above base_dir.
+    with pytest.raises(OSError, match='Simulated legacy ancestor failure'):
+        legacy_store.append('proj_legacy_new', actor=Actor.user(), entry_type='author_note', summary='Blocked on base_dir.')
+    monkeypatch.setattr(
+        store_mod,
+        '_fsync_dir',
+        lambda p: (_ for _ in ()).throw(OSError(errno.EIO, 'Simulated higher ancestor failure'))
+        if p in legacy_store.base_dir.parents
+        else real_fsync_dir(p),
+    )
+    legacy_new_entry = legacy_store.append(
+        'proj_legacy_new',
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='New record syncs base_dir only.',
+    )
+    assert legacy_new_entry.seq == 1
+    assert (legacy_store.base_dir / 'proj_legacy_new' / store_mod.DIR_READY_FILENAME).exists()
+
+    # First conversation import on a pre-upgrade store still requires destination ancestor durability
+    # (so even a restored pre-upgrade library cannot acknowledge an import before syncing ancestors).
+    with pytest.raises(OSError, match='Simulated higher ancestor failure'):
+        legacy_store.import_conversation(ag_src, title='Legacy First Import Blocked')
+    monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+    assert legacy_store.import_conversation(ag_src, title='Legacy First Import Ready')['already_imported'] is False
+    assert (legacy_store.base_dir / store_mod.DIR_READY_FILENAME).exists()
+
+    # Empty directories or symlinked head.json are NEVER treated as completed pre-upgrade stores.
+    interrupted_sandbox = tmp_path / 'interrupted-empty-sandbox'
+    interrupted_store = WorkRecordStore(interrupted_sandbox / 'empty-lib' / '.library' / 'work-records')
+    (interrupted_store.base_dir / 'proj_empty').mkdir(parents=True)
+    fake_head_target = tmp_path / 'fake-head-target.json'
+    fake_head_target.write_text('{}\n', encoding='utf-8')
+    (interrupted_store.base_dir / 'proj_empty' / store_mod.HEAD_FILENAME).symlink_to(fake_head_target)
+    monkeypatch.setattr(
+        store_mod,
+        '_fsync_dir',
+        lambda p: (_ for _ in ()).throw(OSError(errno.EIO, 'Simulated interrupted ancestor failure'))
+        if p == interrupted_sandbox
+        else real_fsync_dir(p),
+    )
+    with pytest.raises(OSError, match='Simulated interrupted ancestor failure'):
+        interrupted_store.append('proj_other', actor=Actor.user(), entry_type='author_note', summary='Must fail closed.')
     monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
 
     # Symlinked setup marker fails closed as a non-ordinary file.
