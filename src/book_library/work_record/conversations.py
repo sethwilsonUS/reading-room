@@ -1151,8 +1151,8 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
     provider_fallback_surr = False
     first_turn_model = ''
     first_turn_model_surr = False
-    canonical_item_ids: set[str] = set()
-    canonical_unkeyable_message_ids: set[str] = set()
+    canonical_item_ids: set[tuple[str, str]] = set()
+    canonical_unkeyable_message_ids: set[tuple[str, str]] = set()
     canonical_call_ids: set[str] = set()
     canonical_messages: Counter[tuple[str, tuple[tuple[str, str], ...]]] = Counter()
     canonical_web_search_queries: Counter[str] = Counter()
@@ -1181,32 +1181,44 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                     first_turn_model_surr = _contains_lone_surrogate(raw_turn_model)
             elif rec_type == 'response_item':
                 ptype = _sanitize_utf8_text(str(payload.get('type') or ''))
-                rendered_canonical = ptype in (
-                    'message',
-                    'agent_message',
+                canonical_kind: str | None = None
+                msg_role = ''
+                if ptype == 'message':
+                    msg_role = _sanitize_utf8_text(str(payload.get('role') or '')).strip().lower()
+                    if msg_role == 'user':
+                        canonical_kind = 'UserMessage'
+                    elif msg_role == 'assistant':
+                        canonical_kind = 'AgentMessage'
+                    else:
+                        canonical_kind = 'SystemMessage'
+                elif ptype == 'agent_message':
+                    canonical_kind = 'AgentMessage'
+                elif ptype in (
                     'function_call',
                     'function_call_output',
                     'custom_tool_call',
                     'custom_tool_call_output',
-                    'web_search_call',
-                    'compaction',
-                ) or (
-                    ptype == 'reasoning'
-                    and bool(
-                        _stringify_content(payload.get('summary'))
-                        or _stringify_content(payload.get('content'))
-                    )
-                )
+                ):
+                    canonical_kind = 'ToolCall'
+                elif ptype == 'web_search_call':
+                    canonical_kind = 'WebSearch'
+                elif ptype == 'compaction':
+                    canonical_kind = 'Compaction'
+                elif ptype == 'reasoning' and (
+                    _stringify_content(payload.get('summary'))
+                    or _stringify_content(payload.get('content'))
+                ):
+                    canonical_kind = 'Reasoning'
                 canonical_msg_mirror_key: tuple[tuple[str, str], ...] | None = None
                 is_canonical_message = ptype in ('message', 'agent_message')
                 if is_canonical_message:
                     canonical_msg_mirror_key = _codex_message_mirror_key(payload.get('content'))
-                if rendered_canonical:
+                if canonical_kind is not None:
                     item_id = _opt_clean_str(payload, 'id', sanitize=False)
                     if item_id:
-                        canonical_item_ids.add(item_id)
+                        canonical_item_ids.add((canonical_kind, item_id))
                         if is_canonical_message and canonical_msg_mirror_key is None:
-                            canonical_unkeyable_message_ids.add(item_id)
+                            canonical_unkeyable_message_ids.add((canonical_kind, item_id))
                 if ptype in (
                     'function_call',
                     'function_call_output',
@@ -1218,9 +1230,8 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                     if call_id:
                         canonical_call_ids.add(call_id)
                 if ptype == 'message':
-                    role = _sanitize_utf8_text(str(payload.get('role') or '')).strip().lower()
-                    if role in ('user', 'assistant') and canonical_msg_mirror_key is not None:
-                        canonical_messages[(role, canonical_msg_mirror_key)] += 1
+                    if msg_role in ('user', 'assistant') and canonical_msg_mirror_key is not None:
+                        canonical_messages[(msg_role, canonical_msg_mirror_key)] += 1
                 elif ptype == 'agent_message':
                     if canonical_msg_mirror_key is not None:
                         canonical_messages[('assistant', canonical_msg_mirror_key)] += 1
@@ -1588,9 +1599,16 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                     item_id = _opt_clean_str(item, 'id', sanitize=False)
                     item_call_id = _opt_clean_str(item, 'call_id', sanitize=False)
                     itype = _sanitize_utf8_text(str(item.get('type') or ''))
+                    completed_kind = (
+                        'ToolCall'
+                        if itype in ('CommandExecution', 'McpToolCall', 'FileChange', 'DynamicToolCall')
+                        else itype
+                    )
                     completed_msg_mirror_key: tuple[tuple[str, str], ...] | None = None
-                    has_canonical_id = bool(item_id and item_id in canonical_item_ids)
-                    is_unkeyable_shared_id = bool(item_id and item_id in canonical_unkeyable_message_ids)
+                    has_canonical_id = bool(item_id and (completed_kind, item_id) in canonical_item_ids)
+                    is_unkeyable_shared_id = bool(
+                        item_id and (completed_kind, item_id) in canonical_unkeyable_message_ids
+                    )
                     if itype in ('UserMessage', 'AgentMessage'):
                         completed_msg_mirror_key = _codex_message_mirror_key(item.get('content'))
                         if completed_msg_mirror_key is not None and has_canonical_id and not is_unkeyable_shared_id:
@@ -1611,7 +1629,27 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                             text = _stringify_content(item.get('content'))
                         except RecursionError:
                             if has_canonical_id:
-                                telemetry_count += 1
+                                safe_item_id = _sanitize_utf8_text(item_id)
+                                id_detail = f' (shared item ID {safe_item_id!r})' if safe_item_id else ''
+                                turns.append(
+                                    ConversationTurn(
+                                        index=len(turns) + 1,
+                                        line_number=line_no,
+                                        speaker_role='system',
+                                        speaker_label='Depth-limited UserMessage omitted',
+                                        timestamp=timestamp,
+                                        record_type='event_msg.item_completed.UserMessage.depth_limited',
+                                        text=(
+                                            f'Depth-limited UserMessage completion at source line {line_no}{id_detail} '
+                                            f'exceeded the maximum supported JSON nesting depth ({_MAX_NORMALIZE_DEPTH}) '
+                                            'and was not rendered. Sharing an item ID with a canonical turn does not '
+                                            'establish that both records contain identical content; inspect the archived '
+                                            'raw transcript if needed.'
+                                        ),
+                                        has_escaped_surrogates=ts_surr or _contains_lone_surrogate(item_id),
+                                    )
+                                )
+                                system_count += 1
                                 continue
                             raise
                         speaker_role, speaker_label = _classify_codex_user_message(raw_text, payload, item=item)
@@ -1644,7 +1682,27 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                             text = _stringify_content(item.get('content'))
                         except RecursionError:
                             if has_canonical_id:
-                                telemetry_count += 1
+                                safe_item_id = _sanitize_utf8_text(item_id)
+                                id_detail = f' (shared item ID {safe_item_id!r})' if safe_item_id else ''
+                                turns.append(
+                                    ConversationTurn(
+                                        index=len(turns) + 1,
+                                        line_number=line_no,
+                                        speaker_role='system',
+                                        speaker_label='Depth-limited AgentMessage omitted',
+                                        timestamp=timestamp,
+                                        record_type='event_msg.item_completed.AgentMessage.depth_limited',
+                                        text=(
+                                            f'Depth-limited AgentMessage completion at source line {line_no}{id_detail} '
+                                            f'exceeded the maximum supported JSON nesting depth ({_MAX_NORMALIZE_DEPTH}) '
+                                            'and was not rendered. Sharing an item ID with a canonical turn does not '
+                                            'establish that both records contain identical content; inspect the archived '
+                                            'raw transcript if needed.'
+                                        ),
+                                        has_escaped_surrogates=ts_surr or _contains_lone_surrogate(item_id),
+                                    )
+                                )
+                                system_count += 1
                                 continue
                             raise
                         turns.append(

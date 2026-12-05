@@ -950,11 +950,31 @@ class WorkRecordStore:
                     break
                 raise
 
-    def _create_store_dirs_durably(self, missing_dirs: Sequence[Path]) -> None:
-        """Create missing store directories top-down, syncing each intermediate parent before descending."""
-        # Create every intermediate directory strictly above self.base_dir top-down using a verified
-        # O_RDONLY parent dir_fd (which fails closed before mkdir on 0311 or symlinked parents),
-        # then immediately fsync that parent so no unsynced higher creation parent exists when base_dir appears.
+    def _create_store_dirs_durably(self, missing_dirs: Sequence[Path], first_existing: Path | None) -> None:
+        """Create missing store directories top-down, ensuring reachable parents are durable first."""
+        # 1. Fail closed BEFORE creating any directory if first_existing cannot be opened O_RDONLY
+        #    (e.g. a 0311 write+search-only or symlinked creation parent).
+        # 2. Sync readable same-mount ancestors strictly above first_existing (breaking cleanly only on
+        #    unrelated 0111 EACCES while propagating EIO/EROFS/EPERM) so both crash-before-parent-sync
+        #    retries and concurrent setup callers make first_existing itself durable before descending.
+        if first_existing is not None:
+            check_fd = _open_ordinary_dir_fd(
+                first_existing,
+                'Work-record parent directory',
+                allow_missing_tail=False,
+            )
+            assert check_fd is not None
+            os.close(check_fd)
+            for ancestor in _same_mount_ancestors(first_existing)[1:]:
+                try:
+                    _fsync_dir(ancestor)
+                except OSError as exc:
+                    if exc.errno == errno.EACCES:
+                        break
+                    raise
+
+        # 3. Create every intermediate directory strictly above self.base_dir top-down using a verified
+        #    O_RDONLY parent dir_fd, then immediately fsync that parent before descending.
         for step_dir in reversed(missing_dirs[1:]):
             parent_fd = _open_ordinary_dir_fd(
                 step_dir.parent,
@@ -992,10 +1012,10 @@ class WorkRecordStore:
                         pass
                 raise
 
-        # Finally create self.base_dir itself under a verified O_RDONLY parent dir_fd (again failing
-        # closed before mkdir on a 0311 or symlinked direct parent). Its direct parent (ancestors[1])
-        # is synced immediately via .dir-setup-pending + Branch #1 (and strictly by Branch #3 even if
-        # interrupted before .dir-setup-pending lands).
+        # 4. Finally create self.base_dir itself under a verified O_RDONLY parent dir_fd (again failing
+        #    closed before mkdir on a 0311 or symlinked direct parent). Its direct parent (ancestors[1])
+        #    is synced immediately via .dir-setup-pending + Branch #1 (and strictly by Branch #3 even if
+        #    interrupted before .dir-setup-pending lands).
         base_abs = missing_dirs[0]
         base_parent_fd = _open_ordinary_dir_fd(
             base_abs.parent,
@@ -1024,10 +1044,10 @@ class WorkRecordStore:
         if allow_pre_upgrade and state == 'missing' and _has_pre_upgrade_committed_record(self.base_dir):
             return
 
-        missing_dirs, _first_existing = _pending_setup_boundary(self.base_dir)
+        missing_dirs, first_existing = _pending_setup_boundary(self.base_dir)
         existing_pending: tuple[tuple[int, int], list[list[int | str]]] | None = None
         if missing_dirs:
-            self._create_store_dirs_durably(missing_dirs)
+            self._create_store_dirs_durably(missing_dirs, first_existing)
             existing_pending = _write_setup_pending(self.base_dir, self.base_dir.absolute().parent)
         else:
             existing_pending = _read_setup_pending(self.base_dir)

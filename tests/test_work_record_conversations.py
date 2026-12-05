@@ -4052,9 +4052,11 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         assert 'Shallow Shared User Mirror' not in full_doc
         assert 'Shallow Shared Agent Mirror' not in full_doc
 
-    # Depth-limited completion with a canonical counterpart (UserMessage & AgentMessage) omits the
-    # unrenderable completion without aborting the transcript while keeping canonical turns readable;
-    # standalone deep completions without a canonical counterpart still raise ValueError.
+    # Depth-limited completion with a same-type canonical counterpart (UserMessage & AgentMessage) emits
+    # a clearly labeled system notice at the completion's source line in BOTH Markdown and HTML exports
+    # (NOT silent telemetry, safely escaping HTML/Markdown/surrogate IDs) while keeping canonical turns
+    # readable; standalone deep completions and type-mismatched ID collisions (e.g. function_call or
+    # assistant message sharing an ID with UserMessage) still fail closed / never drop user turns.
     codex_deep_completion_with_canon = _write_jsonl(
         tmp_path / 'codex_deep_completion_with_canon.jsonl',
         [
@@ -4062,12 +4064,12 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
             {
                 'timestamp': '2026-12-01T16:46:41Z',
                 'type': 'response_item',
-                'payload': {'id': 'id_u_deep_omit', 'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Canonical User Safe'}]},
+                'payload': {'id': 'id_u_<script>_omit', 'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Canonical User Safe'}]},
             },
             {
                 'timestamp': '2026-12-01T16:46:42Z',
                 'type': 'event_msg',
-                'payload': {'type': 'item_completed', 'item': {'id': 'id_u_deep_omit', 'type': 'UserMessage', 'content': [deep_nested]}},
+                'payload': {'type': 'item_completed', 'item': {'id': 'id_u_<script>_omit', 'type': 'UserMessage', 'content': [deep_nested]}},
             },
             {
                 'timestamp': '2026-12-01T16:46:43Z',
@@ -4079,24 +4081,52 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
                 'type': 'event_msg',
                 'payload': {'type': 'item_completed', 'item': {'id': 'id_a_deep_omit', 'type': 'AgentMessage', 'content': [deep_nested]}},
             },
+            # Shallow UserMessage sharing an ID with a function_call MUST be retained as a user turn (NOT dropped!).
+            {
+                'timestamp': '2026-12-01T16:46:44Z',
+                'type': 'response_item',
+                'payload': {'id': 'shared_fc_id', 'type': 'function_call', 'call_id': 'call_fc_shared', 'name': 'lookup', 'arguments': '{}'},
+            },
+            {
+                'timestamp': '2026-12-01T16:46:44Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'shared_fc_id', 'type': 'UserMessage', 'content': [{'type': 'input_text', 'text': 'Shallow User Sharing FC ID'}]}},
+            },
         ],
     )
     parsed_dc = detect_and_parse_transcript(codex_deep_completion_with_canon.read_bytes(), fmt='codex')
-    assert [t.text for t in parsed_dc.turns] == ['Canonical User Safe', 'Canonical Agent Safe']
-    assert parsed_dc.user_prompt_count == 1
+    assert [t.record_type for t in parsed_dc.turns] == [
+        'response_item.message',
+        'event_msg.item_completed.UserMessage.depth_limited',
+        'response_item.message',
+        'event_msg.item_completed.AgentMessage.depth_limited',
+        'response_item.function_call',
+        'event_msg.item_completed.UserMessage',
+    ]
+    assert [t.line_number for t in parsed_dc.turns] == [2, 3, 4, 5, 6, 7]
+    assert parsed_dc.user_prompt_count == 2  # Canonical User Safe + Shallow User Sharing FC ID
     assert parsed_dc.assistant_response_count == 1
-    assert parsed_dc.telemetry_record_count == 3  # session_meta + 2 omitted depth-limited completions
+    assert parsed_dc.tool_event_count == 1
+    assert parsed_dc.system_event_count == 2  # 2 labeled depth-limited notices
+    assert parsed_dc.telemetry_record_count == 1  # session_meta ONLY (depth-limited omissions NOT counted as telemetry!)
     dc_cid = surr_store.import_conversation(
         codex_deep_completion_with_canon, fmt='codex', title='Depth Limited Completion Safe'
     )['conversation']['conversation_id']
     surr_store.link_conversation(dc_cid, ['proj_deep_comp_safe'])
-    for blocks in (
-        _md_turn_blocks(surr_store.export_markdown('proj_deep_comp_safe')),
-        _html_turn_blocks(surr_store.export_html('proj_deep_comp_safe')),
-    ):
-        assert len(blocks) == 2
+    dc_md = surr_store.export_markdown('proj_deep_comp_safe')
+    dc_html = surr_store.export_html('proj_deep_comp_safe')
+    assert '<script>' not in dc_html
+    for blocks in (_md_turn_blocks(dc_md), _html_turn_blocks(dc_html)):
+        assert len(blocks) == 6
         assert 'Canonical User Safe' in blocks[0]
-        assert 'Canonical Agent Safe' in blocks[1]
+        assert 'Depth-limited UserMessage omitted' in blocks[1]
+        assert 'Line 3' in blocks[1] and 'source line 3' in blocks[1]
+        assert 'does not establish that both records contain identical content' in blocks[1]
+        assert 'Canonical Agent Safe' in blocks[2]
+        assert 'Depth-limited AgentMessage omitted' in blocks[3]
+        assert 'Line 5' in blocks[3] and 'source line 5' in blocks[3]
+        assert 'id_a_deep_omit' in blocks[3]
+        assert 'Shallow User Sharing FC ID' in blocks[5]
 
     for standalone_type in ('UserMessage', 'AgentMessage'):
         standalone_deep_comp = _write_jsonl(
@@ -4112,6 +4142,27 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         )
         with pytest.raises(ValueError, match='maximum supported JSON nesting depth'):
             detect_and_parse_transcript(standalone_deep_comp.read_bytes(), fmt='codex')
+
+    # Type-mismatched canonical IDs (function_call or assistant message sharing an ID with a deep
+    # UserMessage completion) must NOT suppress or omit the deep UserMessage — it MUST raise ValueError!
+    for mismatch_name, canon_payload in (
+        ('fc', {'id': 'cross_id', 'type': 'function_call', 'call_id': 'c1', 'name': 'grep', 'arguments': '{}'}),
+        ('asst', {'id': 'cross_id', 'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Reply'}]}),
+    ):
+        mismatched_deep_src = _write_jsonl(
+            tmp_path / f'codex_mismatched_deep_{mismatch_name}.jsonl',
+            [
+                {'timestamp': '2026-12-01T16:46:47Z', 'type': 'session_meta', 'payload': {'id': f'syn_mm_{mismatch_name}'}},
+                {'timestamp': '2026-12-01T16:46:48Z', 'type': 'response_item', 'payload': canon_payload},
+                {
+                    'timestamp': '2026-12-01T16:46:49Z',
+                    'type': 'event_msg',
+                    'payload': {'type': 'item_completed', 'item': {'id': 'cross_id', 'type': 'UserMessage', 'content': [deep_nested]}},
+                },
+            ],
+        )
+        with pytest.raises(ValueError, match='maximum supported JSON nesting depth'):
+            detect_and_parse_transcript(mismatched_deep_src.read_bytes(), fmt='codex')
 
     # Unkeyable shared-ID pair (canonical A with deep media captioned 'Draft', shallow completion A
     # captioned 'Final') must NOT consult the session-wide text counter and lose A's completion to an
@@ -4717,7 +4768,7 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         assert rel_store.append('proj_rel', actor=Actor.user(), entry_type='author_note', summary='Rel 1.').seq == 1
         monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
         assert rel_cwd in rel_syncs
-        assert rel_outer not in rel_syncs
+        assert rel_outer in rel_syncs
 
         # Pre-rename append reuses .dir-ready and does NOT sync rel_cwd or rel_outer.
         rel_reuse_syncs: list[Path] = []
@@ -4758,6 +4809,7 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     no_read_rel_cwd.mkdir(parents=True)
     no_read_st = os.lstat(no_read_root)
     real_os_open = os.open
+    real_os_mkdir = os.mkdir
     traverse_bit = getattr(os, 'O_SEARCH', getattr(os, 'O_PATH', 0))
     denied_non_search_opens: list[int] = []
     allowed_search_opens: list[int] = []
@@ -4792,15 +4844,24 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         applied_real_0111 = True
     monkeypatch.setattr(os, 'open', simulated_0111_os_open)
     try:
-        # 1. Absolute fresh setup under 0111 ancestor succeeds and never calls _fsync_dir on no_read_root.
+        # 1. Absolute fresh setup under 0111 ancestor succeeds, syncs no_read_ws, and stops cleanly
+        #    on no_read_root EACCES without walking above no_read_root.
         nr_lib_a = no_read_ws / 'lib-a'
         nr_store_a = WorkRecordStore(nr_lib_a / '.library' / 'work-records')
-        nr_setup_syncs: list[Path] = []
-        monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (nr_setup_syncs.append(p), real_fsync_dir(p))[1])
+        nr_setup_attempts: list[Path] = []
+        nr_setup_synced: list[Path] = []
+
+        def track_nr_setup_sync(p: Path):
+            nr_setup_attempts.append(p)
+            real_fsync_dir(p)
+            nr_setup_synced.append(p)
+
+        monkeypatch.setattr(store_mod, '_fsync_dir', track_nr_setup_sync)
         assert nr_store_a.append('proj_nr', actor=Actor.user(), entry_type='author_note', summary='NR abs 1.').seq == 1
         monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
-        assert no_read_ws in nr_setup_syncs
-        assert no_read_root not in nr_setup_syncs
+        assert no_read_ws in nr_setup_synced
+        assert no_read_root not in nr_setup_synced
+        assert tmp_path not in nr_setup_attempts
         assert (nr_store_a.base_dir / store_mod.DIR_READY_FILENAME).exists()
         assert not (nr_store_a.base_dir / store_mod.DIR_SETUP_PENDING_FILENAME).exists()
 
@@ -4876,12 +4937,20 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         # 5. Relative store setup, reuse, and relocation under 0111 ancestor.
         monkeypatch.chdir(no_read_rel_cwd)
         nr_rel_store = WorkRecordStore(Path('rel-inner/work-records'))
-        nr_rel_syncs: list[Path] = []
-        monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (nr_rel_syncs.append(p), real_fsync_dir(p))[1])
+        nr_rel_attempts: list[Path] = []
+        nr_rel_synced: list[Path] = []
+
+        def track_nr_rel_setup(p: Path):
+            nr_rel_attempts.append(p)
+            real_fsync_dir(p)
+            nr_rel_synced.append(p)
+
+        monkeypatch.setattr(store_mod, '_fsync_dir', track_nr_rel_setup)
         assert nr_rel_store.append('proj_nr_rel', actor=Actor.user(), entry_type='author_note', summary='NR rel 1.').seq == 1
         monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
-        assert no_read_rel_cwd in nr_rel_syncs
-        assert no_read_root not in nr_rel_syncs
+        assert no_read_rel_cwd in nr_rel_synced
+        assert no_read_root not in nr_rel_synced
+        assert tmp_path not in nr_rel_attempts
 
         no_read_rel_cwd_b = no_read_rel_outer / 'cwd-b'
         os.rename(no_read_rel_cwd, no_read_rel_cwd_b)
@@ -4964,16 +5033,26 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         assert no_read_root not in pm_retry_syncs
         assert not (pend_moved_store.base_dir / store_mod.DIR_SETUP_PENDING_FILENAME).exists()
 
-        # 7. Simulated crash right between os.mkdir(base_dir) and _write_setup_pending: higher
-        #    intermediate parents were ALREADY synced before base_dir appeared, and retry strictly
-        #    syncs base_dir.parent (failing closed on EACCES) while skipping unrelated 0111 no_read_root.
+        # 7. Simulated crash right between os.mkdir(base_dir) and _write_setup_pending: verify BOTH
+        #    crash_root and crash_lib are ALREADY synced immediately BEFORE os.mkdir creates
+        #    work-records, and retry strictly syncs base_dir.parent (failing closed on EACCES) while
+        #    stopping cleanly on unrelated 0111 no_read_root.
         crash_root = no_read_ws / 'crash-mid-setup'
         crash_root.mkdir()
         crash_lib = crash_root / 'new-lib'
         crash_dotlib = crash_lib / '.library'
         crash_store = WorkRecordStore(crash_dotlib / 'work-records')
         crash_syncs_before: list[Path] = []
+        syncs_at_work_records_mkdir: list[Path] | None = None
         real_write_setup_pending = store_mod._write_setup_pending
+
+        def spy_mkdir_order(path, *args, **kwargs):
+            nonlocal syncs_at_work_records_mkdir
+            if os.fsdecode(path) == 'work-records' or os.fsdecode(path) == str(crash_store.base_dir):
+                syncs_at_work_records_mkdir = list(crash_syncs_before)
+            return real_os_mkdir(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'mkdir', spy_mkdir_order)
         monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (crash_syncs_before.append(p), real_fsync_dir(p))[1])
         monkeypatch.setattr(
             store_mod,
@@ -4982,9 +5061,11 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         )
         with pytest.raises(OSError, match='Simulated crash before pending marker'):
             crash_store.append('proj_crash', actor=Actor.user(), entry_type='author_note', summary='Mid crash.')
+        monkeypatch.setattr(os, 'mkdir', real_os_mkdir)
         monkeypatch.setattr(store_mod, '_write_setup_pending', real_write_setup_pending)
-        assert crash_root in crash_syncs_before
-        assert crash_lib in crash_syncs_before
+        assert syncs_at_work_records_mkdir is not None
+        assert crash_root in syncs_at_work_records_mkdir
+        assert crash_lib in syncs_at_work_records_mkdir
         assert crash_store.base_dir.exists()
         assert not (crash_store.base_dir / store_mod.DIR_SETUP_PENDING_FILENAME).exists()
         monkeypatch.setattr(
@@ -5011,22 +5092,141 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         assert no_read_root not in crash_retry_synced
         assert tmp_path not in crash_retry_attempts
 
+        # 8. Crash after creating intermediate dir root/A before _fsync_dir(root) (no rollback):
+        #    retry MUST sync root (and fail closed if root raises EIO) before acknowledging, while a
+        #    later unchanged .dir-setup-pending retry keeps the narrow path without re-syncing root.
+        inter_root = no_read_ws / 'inter-crash-root'
+        inter_root.mkdir()
+        inter_a = inter_root / 'A'
+        inter_a.mkdir()  # Simulates abrupt process kill right after mkdir(A) before _fsync_dir(inter_root)
+        inter_store = WorkRecordStore(inter_a / 'B' / 'work-records')
+        monkeypatch.setattr(
+            store_mod,
+            '_fsync_dir',
+            lambda p: (_ for _ in ()).throw(OSError(errno.EIO, 'Simulated inter_root EIO'))
+            if p == inter_root
+            else real_fsync_dir(p),
+        )
+        with pytest.raises(OSError, match='Simulated inter_root EIO'):
+            inter_store.append('proj_inter', actor=Actor.user(), entry_type='author_note', summary='Inter blocked.')
+        assert not (inter_a / 'B').exists()
+
+        inter_retry_synced: list[Path] = []
+        inter_fail_b_once = False
+
+        def track_and_fail_b_once(p: Path):
+            nonlocal inter_fail_b_once
+            if p == inter_a / 'B' and not inter_fail_b_once and inter_store.base_dir.exists():
+                inter_fail_b_once = True
+                raise OSError(errno.EIO, 'Simulated B pending failure')
+            real_fsync_dir(p)
+            inter_retry_synced.append(p)
+
+        monkeypatch.setattr(store_mod, '_fsync_dir', track_and_fail_b_once)
+        with pytest.raises(OSError, match='Simulated B pending failure'):
+            inter_store.append('proj_inter', actor=Actor.user(), entry_type='author_note', summary='Inter B fails.')
+        assert inter_root in inter_retry_synced
+        assert (inter_store.base_dir / store_mod.DIR_SETUP_PENDING_FILENAME).exists()
+        assert not (inter_store.base_dir / store_mod.DIR_READY_FILENAME).exists()
+        narrow_pending_syncs: list[Path] = []
+        monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (narrow_pending_syncs.append(p), real_fsync_dir(p))[1])
+        assert inter_store.append('proj_inter', actor=Actor.user(), entry_type='author_note', summary='Inter narrow ok.').seq == 1
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert (inter_a / 'B') in narrow_pending_syncs
+        assert inter_root not in narrow_pending_syncs
+        assert no_read_root not in narrow_pending_syncs
+
+        # 9. Concurrent setup: Caller 1 pauses right after mkdir(conc_root/A) and BEFORE _fsync_dir(conc_root);
+        #    Caller 2 observes A while Caller 1 is paused and MUST sync conc_root itself (and fail closed if
+        #    conc_root raises EIO) before writing .dir-ready and acknowledging its append!
+        import threading
+
+        conc_root = no_read_ws / 'conc-setup-root'
+        conc_root.mkdir()
+        conc_a = conc_root / 'A'
+        conc_store = WorkRecordStore(conc_a / 'B' / 'work-records')
+        c1_entered_sync = threading.Event()
+        c1_release_sync = threading.Event()
+        c1_tid = None
+        c2_synced_before_ready: list[Path] = []
+        c2_error_seen = False
+
+        def concurrent_fsync_hook(p: Path):
+            nonlocal c2_error_seen
+            tid = threading.get_ident()
+            if tid == c1_tid and p == conc_root and conc_a.exists():
+                c1_entered_sync.set()
+                assert c1_release_sync.wait(timeout=10.0)
+                return real_fsync_dir(p)
+            if tid != c1_tid and p == conc_root and not c2_error_seen:
+                c2_error_seen = True
+                raise OSError(errno.EIO, 'Simulated caller 2 conc_root EIO')
+            real_fsync_dir(p)
+            if tid != c1_tid and not (conc_store.base_dir / store_mod.DIR_READY_FILENAME).exists():
+                c2_synced_before_ready.append(p)
+
+        c1_exc: list[BaseException] = []
+
+        def run_caller_1():
+            nonlocal c1_tid
+            c1_tid = threading.get_ident()
+            try:
+                conc_store.append('proj_conc', actor=Actor.user(), entry_type='author_note', summary='Caller 1.')
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                c1_exc.append(exc)
+
+        monkeypatch.setattr(store_mod, '_fsync_dir', concurrent_fsync_hook)
+        t_c1 = threading.Thread(target=run_caller_1, daemon=True)
+        t_c1.start()
+        try:
+            assert c1_entered_sync.wait(timeout=10.0)
+            assert conc_a.exists()
+            with pytest.raises(OSError, match='Simulated caller 2 conc_root EIO'):
+                conc_store.append('proj_conc', actor=Actor.user(), entry_type='author_note', summary='Caller 2 blocked.')
+            assert not (conc_store.base_dir / store_mod.DIR_READY_FILENAME).exists()
+            c2_entry = conc_store.append('proj_conc', actor=Actor.user(), entry_type='author_note', summary='Caller 2 ok.')
+            assert c2_entry.seq == 1
+            assert conc_root in c2_synced_before_ready
+            assert (conc_store.base_dir / store_mod.DIR_READY_FILENAME).exists()
+        finally:
+            c1_release_sync.set()
+            t_c1.join(timeout=10.0)
+            monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert not c1_exc
+        assert len(conc_store.entries('proj_conc')) == 2
+
         # Verify the 0111 mock genuinely intercepted non-search opens and exercised the full search mask.
         assert len(denied_non_search_opens) > 0
         assert len(allowed_search_opens) > 0
         assert all((f & traverse_bit) == traverse_bit for f in allowed_search_opens)
     finally:
         monkeypatch.chdir(saved_cwd)
+        monkeypatch.setattr(os, 'mkdir', real_os_mkdir)
         monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
         monkeypatch.setattr(os, 'open', real_os_open)
         if applied_real_0111:
             os.chmod(no_read_root, 0o755)
 
-    # A 0311 (write+search, no read) creation parent fails closed BEFORE creating any subdirectory,
-    # and retries never acknowledge writes.
+    # A 0311 (write+search, no read) creation parent fails closed BEFORE creating any subdirectory
+    # (never even invoking os.mkdir for blocked-lib), and retries never acknowledge writes.
     parent_0311 = tmp_path / 'write-only-parent-0311'
     parent_0311.mkdir()
     parent_0311_st = os.lstat(parent_0311)
+    blocked_lib_mkdirs: list[str] = []
+
+    def spy_0311_mkdir(path, *args, **kwargs):
+        p_str = os.fsdecode(path)
+        dir_fd = kwargs.get('dir_fd')
+        if p_str == str(parent_0311 / 'blocked-lib'):
+            blocked_lib_mkdirs.append(p_str)
+        elif p_str == 'blocked-lib' and dir_fd is not None:
+            try:
+                st = os.fstat(dir_fd)
+                if (st.st_dev, st.st_ino) == (parent_0311_st.st_dev, parent_0311_st.st_ino):
+                    blocked_lib_mkdirs.append(p_str)
+            except OSError:
+                pass
+        return real_os_mkdir(path, *args, **kwargs)
 
     def simulated_0311_os_open(path, flags, *args, **kwargs):
         is_0311 = False
@@ -5050,6 +5250,7 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     if hasattr(os, 'geteuid') and os.geteuid() != 0:
         os.chmod(parent_0311, 0o311)
         applied_real_0311 = True
+    monkeypatch.setattr(os, 'mkdir', spy_0311_mkdir)
     monkeypatch.setattr(os, 'open', simulated_0311_os_open)
     try:
         store_0311 = WorkRecordStore(parent_0311 / 'blocked-lib' / '.library' / 'work-records')
@@ -5057,7 +5258,9 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
             with pytest.raises(PermissionError):
                 store_0311.append('proj_0311', actor=Actor.user(), entry_type='author_note', summary=f'Blocked {attempt}.')
             assert not (parent_0311 / 'blocked-lib').exists()
+        assert blocked_lib_mkdirs == []
     finally:
+        monkeypatch.setattr(os, 'mkdir', real_os_mkdir)
         monkeypatch.setattr(os, 'open', real_os_open)
         if applied_real_0311:
             os.chmod(parent_0311, 0o755)
