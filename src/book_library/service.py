@@ -1705,14 +1705,14 @@ class Library:
             public_work['ai_processing_permission']=perm
         return {'passage':hit,'blocks':blocks,'work':public_work,'section':section,'previous':prev[0] if prev else None,'next':nxt[0] if nxt else None,'context_limit':context,'truncated':end<len(p['text']) or offset>0 or omitted_context,'warnings':warnings,'offset':offset,'next_offset':end if end<len(p['text']) else None,'previous_offset':max(0,offset-max_chars) if offset else None,'passage_chars':len(p['text']),'max_chars':max_chars}
 
-    def cite(self,passage_id,locator=None,segment_id=None):
+    def cite(self,passage_id,locator=None,segment_id=None,*,_include_warning_provenance=False):
         with self._db() as db:
             exists=db.execute('SELECT 1 FROM passages WHERE id=?',(passage_id,)).fetchone()
         if not exists:
             from .passage_history import historical_cite
-            return historical_cite(self,passage_id,locator,segment_id)
+            return historical_cite(self,passage_id,locator,segment_id,_include_warning_provenance=_include_warning_provenance)
         from .citations import cite_passage
-        return cite_passage(self,passage_id,locator=locator,segment_id=segment_id)
+        return cite_passage(self,passage_id,locator=locator,segment_id=segment_id,_include_warning_provenance=_include_warning_provenance)
 
     def section(self,section_id,work_id=None):
         from .unit_reading import section

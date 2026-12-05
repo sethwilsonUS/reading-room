@@ -4132,9 +4132,13 @@ def test_mixed_citation_top_level_excerpt_cleared_and_curation_provenance_fails_
     lib.sync(semantic=False)
 
     # First prove non-vacuity: human mixed cite has top-level excerpt copied from component_citations[0].
+    # First prove non-vacuity: human mixed cite has top-level excerpt copied from component_citations[0]
+    # and does NOT expose internal warning provenance keys.
     human_cite = _run_json(monkeypatch, capsys, root, ['cite', local_pid])
     assert human_cite.get('excerpt')
     assert selected_blocks[1]['text'][:25] in human_cite['excerpt']
+    assert '_segment_warning_notes' not in human_cite
+    assert all('_segment_warning_notes' not in c for c in human_cite['component_citations'])
 
     # 1. Under max_excerpt_blocks=1 (generous chars), component_citations[0] spans 2 blocks -> cleared,
     # AND top-level result['excerpt'] MUST also be cleared (no leak of component 0's 2-block excerpt).
@@ -4150,25 +4154,52 @@ def test_mixed_citation_top_level_excerpt_cleared_and_curation_provenance_fails_
     assert agent_cite['component_citations'][1]['excerpt'] == ''
     assert agent_cite.get('excerpt', '') == ''
     assert selected_blocks[1]['text'][:25] not in json.dumps(agent_cite)
+    assert '_segment_warning_notes' not in json.dumps(agent_cite)
 
-    # 2. If curation.jsonl becomes unreadable after lib.cite() ran, apply_cite_bounds fails closed on
-    # unclassified warnings (stripping segment notes at budget=0 while keeping static diagnostics)
-    # and never poisons the checkpoint with a permanent empty cache.
-    raw_cite = lib.cite(local_pid)
+    # 2. Producer-side snapshot provenance survives curation.jsonl deletion, AND fallback without
+    # producer provenance fails closed on missing/malformed curation.jsonl (rejecting even notes
+    # starting with 'Catalog ' or 'Conflicting ' — exact static diagnostic messages only!).
+    curation_path = lib.state / 'curation.jsonl'
+    curation_backup = curation_path.read_text(encoding='utf-8')
+    raw_with_prov = lib.cite(local_pid, _include_warning_provenance=True)
+    raw_without_prov = lib.cite(local_pid)
+    # Inject a prefix-spoofed segment note into raw_without_prov to prove loose prefixes never bypass.
+    raw_without_prov['component_citations'][0]['warnings'].append('Catalog note spoofed prefix CANARY_SPOOF_CATALOG')
+    raw_without_prov['component_citations'][1]['warnings'].append('Conflicting note spoofed prefix CANARY_SPOOF_CONFLICT')
+
     cp = AgentCheckpoint(lib, actor=Actor.agent('Codex'))
     policy = cp.resolve_source_policy(local_wid)
 
-    def fail_curation():
-        raise OSError('Simulated curation read failure')
+    try:
+        # 2a. Delete curation.jsonl after cite(): producer provenance still strips exact notes + internal key.
+        curation_path.unlink()
+        bounded_prov = cp.apply_cite_bounds(raw_with_prov, policy, max_chars_override=0, passage_id=local_pid)
+        assert 'CANARY_UNVERIFIED_SEG_NOTE' not in json.dumps(bounded_prov)
+        assert 'CANARY_SEG2_MIXED_NOTE' not in json.dumps(bounded_prov)
+        assert '_segment_warning_notes' not in json.dumps(bounded_prov)
 
-    with monkeypatch.context() as mp:
-        mp.setattr(lib, '_curation', fail_curation)
-        failed_closed = cp.apply_cite_bounds(raw_cite, policy, max_chars_override=0, passage_id=local_pid)
-    assert 'CANARY_UNVERIFIED_SEG_NOTE' not in json.dumps(failed_closed)
-    assert 'CANARY_SEG2_MIXED_NOTE' not in json.dumps(failed_closed)
-    assert any('separately credited' in str(w) for w in failed_closed.get('warnings', []))
+        # 2b. Missing curation.jsonl without producer provenance is treated as UNVERIFIED (fail closed),
+        # stripping both real segment notes AND loose-prefix spoofed notes while preserving exact static warnings.
+        notes_missing, ok_missing = cp._passage_segment_notes(local_pid)
+        assert ok_missing is False
+        assert notes_missing == set()
+        bounded_missing = cp.apply_cite_bounds(raw_without_prov, policy, max_chars_override=0, passage_id=local_pid)
+        missing_dump = json.dumps(bounded_missing)
+        assert 'CANARY_UNVERIFIED_SEG_NOTE' not in missing_dump
+        assert 'CANARY_SEG2_MIXED_NOTE' not in missing_dump
+        assert 'CANARY_SPOOF_CATALOG' not in missing_dump
+        assert 'CANARY_SPOOF_CONFLICT' not in missing_dump
+        assert any('separately credited' in str(w) for w in bounded_missing.get('warnings', []))
 
-    # Once curation is readable again on the SAME checkpoint instance, provenance verifies cleanly.
+        # 2c. Malformed line in curation.jsonl (which lossy storage.jsonl() would skip) also returns unverified!
+        curation_path.write_text(curation_backup + '{malformed json line\n', encoding='utf-8')
+        notes_corrupt, ok_corrupt = cp._passage_segment_notes(local_pid)
+        assert ok_corrupt is False
+        assert notes_corrupt == set()
+    finally:
+        curation_path.write_text(curation_backup, encoding='utf-8')
+
+    # Once curation.jsonl is restored on the SAME checkpoint instance, strict parsing verifies cleanly.
     notes_recovered, ok_recovered = cp._passage_segment_notes(local_pid)
     assert ok_recovered is True
     assert seg1_note in notes_recovered
@@ -4254,6 +4285,34 @@ def test_usage_distinct_block_union_historical_passage_fallback_and_lazy_selecti
     assert res_pref['work_record_entry']['details']['quotation'] == p1_quote[:30] + '…'
     assert blocks_pref[ext_wid] == 1
 
+    # Order-independent worst-case block union for ambiguous repeated phrases:
+    # 'lantern' occurs in BOTH paras[1] and paras[2]; pairing unique paras[1] quote with non-prefix 'lantern'
+    # evaluates worst-case union {1} | {2} (size 2), withholding under max=1 and charging 2 under max=2.
+    assert 'lantern' in paras[1] and 'lantern' in paras[2]
+    ambiguous_event = {
+        'id': 'use_ambig_1',
+        'kind': 'used',
+        'work_id': ext_wid,
+        'passage_id': ext_pid,
+        'quotation': paras[1][:60],
+        'work_record_entry': {
+            'entry_id': 'wre_ambig_1',
+            'summary': 'Ambiguous quote',
+            'details': {'work_id': ext_wid, 'passage_id': ext_pid, 'quotation': 'lantern'},
+        },
+    }
+    blocks_amb1: dict[str, int] = {}
+    res_amb1 = cp_b1.apply_usage_record_bounds(ambiguous_event, work_id=ext_wid, work_used_blocks=blocks_amb1)
+    assert res_amb1['quotation'] == paras[1][:60]
+    assert res_amb1['work_record_entry']['details']['quotation'] == ''
+    assert blocks_amb1[ext_wid] == 1
+
+    blocks_amb2: dict[str, int] = {}
+    res_amb2 = cp_b2.apply_usage_record_bounds(ambiguous_event, work_id=ext_wid, work_used_blocks=blocks_amb2)
+    assert res_amb2['quotation'] == paras[1][:60]
+    assert res_amb2['work_record_entry']['details']['quotation'] == 'lantern'
+    assert blocks_amb2[ext_wid] == 2
+
     # 2. Historical passage fallback: a retired passage present only in passage-history.sqlite3
     # still verifies valid single-block quotations and rejects multi-block quotations.
     passage_history.snapshot(lib, work_ids={ext_wid})
@@ -4285,9 +4344,63 @@ def test_usage_distinct_block_union_historical_passage_fallback_and_lazy_selecti
     )
     assert hist_multi['quotation'] == ''
 
-    # 3. Lazy selection cache: unrestricted listings (explicit work_id, no block cap) and already-exhausted
-    # rows NEVER touch selections.jsonl (0 reads, surviving an unrelated corrupt line in selections.jsonl).
-    (lib.state / 'selections.jsonl').write_text('{corrupt unrelated json line\n', encoding='utf-8')
+    # 3. Single-ID lazy selection memo (single-record calls stop at matching row and do NOT call
+    # _load_selection_records_map to decode trailing unrelated rows).
+    ext_uid = synth_library['ext_unit_id']
+    sel_blocks = [
+        b
+        for b in lib.read_unit(ext_uid)['blocks']
+        if not b.get('is_boilerplate') and b.get('kind') != 'pagebreak' and str(b.get('text') or '').strip()
+    ]
+    saved_single = lib.create_selection(
+        ext_uid,
+        [{'block_id': sel_blocks[0]['id'], 'start': 0, 'end': len(sel_blocks[0]['text'])}],
+    )
+    sel_path = lib.state / 'selections.jsonl'
+    # Append a corrupt trailing line AFTER saved_single; single-ID lookup stops at saved_single and succeeds!
+    sel_path.write_text(
+        sel_path.read_text(encoding='utf-8').rstrip('\n') + '\n{corrupt trailing row after match\n',
+        encoding='utf-8',
+    )
+    full_map_calls = {'n': 0}
+    orig_load_map = ac_mod._load_selection_records_map
+
+    def counted_load_map(target_lib):
+        full_map_calls['n'] += 1
+        return orig_load_map(target_lib)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ac_mod, '_load_selection_records_map', counted_load_map)
+        bounded_single_sel = cp_b1.apply_selection_bounds(
+            {
+                **saved_single,
+                'work_record_entry': {
+                    'entry_id': 'wre_single_memo',
+                    'summary': 'Saved selection',
+                    'details': {'work_id': ext_wid, 'selection_id': saved_single['id'], 'quotation': saved_single['quotation']},
+                },
+            },
+            cp_b1.resolve_source_policy(ext_wid),
+        )
+    assert full_map_calls['n'] == 0
+    assert bounded_single_sel['quotation'] == saved_single['quotation']
+
+    # 4. Lazy selection cache: persist a real selection-tagged usage row on open_proj BEFORE corrupting
+    # selections.jsonl, then confirm apply_usage_list_bounds, exhausted rows, AND non-vacuous project show
+    # all succeed with 0 selections.jsonl reads while returning the persisted row.
+    open_proj = lib.create_project(title='Open Unrestricted Listing', work_record_enabled=True)
+    lib.record_usage({
+        'id': 'use_open_sel_persisted',
+        'kind': 'used',
+        'work_id': ext_wid,
+        'project_id': open_proj['id'],
+        'selection_id': saved_single['id'],
+        'target_scope': 'selection',
+        'target_id': saved_single['id'],
+        'quotation': 'Unrestricted persisted external quote.',
+        'evidence': 'Persisted selection-tagged usage row.',
+    })
+    sel_path.write_text('{corrupt unrelated json line\n', encoding='utf-8')
     read_calls = {'n': 0}
     orig_read_strict = ac_mod.read_strict_text
 
@@ -4298,29 +4411,19 @@ def test_usage_distinct_block_union_historical_passage_fallback_and_lazy_selecti
 
     monkeypatch.setattr(ac_mod, 'read_strict_text', counted_read)
 
-    open_proj = lib.create_project(title='Open Unrestricted Listing', work_record_enabled=True)
     cp_open = AgentCheckpoint(lib, actor=Actor.agent('Codex'), project=lib.project(open_proj['id']))
-    open_items = [
-        {
-            'id': 'use_open_sel_1',
-            'kind': 'used',
-            'work_id': ext_wid,
-            'selection_id': 'sel_unneeded_1',
-            'target_scope': 'selection',
-            'target_id': 'sel_unneeded_1',
-            'quotation': 'Unrestricted external quote.',
-        }
-    ]
+    open_items = lib.usage(limit=50, project_id=open_proj['id'])
+    assert any(item['id'] == 'use_open_sel_persisted' for item in open_items)
     listed_open = cp_open.apply_usage_list_bounds(open_items)
     assert read_calls['n'] == 0
-    assert listed_open[0]['quotation'] == 'Unrestricted external quote.'
+    assert listed_open[0]['quotation'] == 'Unrestricted persisted external quote.'
 
     # Exhausted bounded row also performs 0 selections.jsonl reads and returns quotation == ''.
     listed_exhausted = cp_b1.apply_usage_list_bounds(open_items, work_used_blocks={ext_wid: 1})
     assert read_calls['n'] == 0
     assert listed_exhausted[0]['quotation'] == ''
 
-    # project show on unrestricted project with selection-tagged usage also succeeds with 0 reads.
+    # Non-vacuous project show: persisted selection-tagged usage row IS returned with 0 selections.jsonl reads.
     proj_show = _run_json(
         monkeypatch,
         capsys,
@@ -4329,4 +4432,5 @@ def test_usage_distinct_block_union_historical_passage_fallback_and_lazy_selecti
         env={'LIBRARY_AGENT_NAME': 'Codex', 'LIBRARY_PROJECT': open_proj['id']},
     )
     assert proj_show['id'] == open_proj['id']
+    assert any(u['id'] == 'use_open_sel_persisted' for u in proj_show['usage_entries'])
     assert read_calls['n'] == 0

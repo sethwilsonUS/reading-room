@@ -520,10 +520,14 @@ def run(args):
             if checkpoint is not None:
                 checkpoint.enforce_project_policy('cite')
                 work_id=lookup_passage_work_id(lib,args.passage_id)
-                raw=lib.cite(args.passage_id,locator=locator_payload,segment_id=args.segment)
+                try:
+                    raw=lib.cite(args.passage_id,locator=locator_payload,segment_id=args.segment,_include_warning_provenance=True)
+                except TypeError as exc:
+                    if '_include_warning_provenance' not in str(exc): raise
+                    raw=lib.cite(args.passage_id,locator=locator_payload,segment_id=args.segment)
                 resolved_wid=work_id or str((raw.get('source_identity') or {}).get('work_id') or '')
                 source_policy=checkpoint.resolve_source_policy(resolved_wid)
-                result=checkpoint.apply_cite_bounds(raw,source_policy,segment_requested=bool(args.segment))
+                result=checkpoint.apply_cite_bounds(raw,source_policy,segment_requested=bool(args.segment),passage_id=args.passage_id)
                 if project_id is not None:
                     assert actor is not None
                     record_cli_project_activity(
