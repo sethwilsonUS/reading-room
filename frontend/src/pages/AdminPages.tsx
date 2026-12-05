@@ -637,6 +637,8 @@ export function HistoryPage() {
                   : '';
             const projectId = text(entry.project_id);
             const summary = projectId ? object(entry.project_summary) : null;
+            const migration = object(entry.project_migration);
+            const explicitlyUnassigned = !projectId && text(migration.status) === 'unassigned';
             const legacyLabel = text(
               entry.legacy_project_label || entry.project || entry.destination,
             );
@@ -650,7 +652,7 @@ export function HistoryPage() {
                       text(entry.title, 'Research note')
                     )}
                   </h2>
-                  {projectId && (
+                  {projectId ? (
                     <p className="history-project">
                       <strong>Project:</strong>{' '}
                       <Link to={`/projects/${encodeURIComponent(projectId)}`}>
@@ -675,7 +677,11 @@ export function HistoryPage() {
                         </>
                       )}
                     </p>
-                  )}
+                  ) : explicitlyUnassigned ? (
+                    <p className="history-project">
+                      <strong>Project:</strong> Unassigned (reviewed)
+                    </p>
+                  ) : null}
                   <DefinitionList
                     data={{
                       ...entry,
@@ -691,7 +697,11 @@ export function HistoryPage() {
                       ['purpose', 'Purpose'],
                       [
                         'legacy_label',
-                        projectId ? 'Original label' : 'Legacy project label (unmigrated)',
+                        projectId
+                          ? 'Original label'
+                          : explicitlyUnassigned
+                            ? 'Original label (unassigned)'
+                            : 'Legacy project label (unmigrated)',
                       ],
                       ['attribution', 'Attribution'],
                       ['location', 'Source location'],

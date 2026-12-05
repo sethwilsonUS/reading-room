@@ -62,7 +62,22 @@ def parser():
     book=sub.add_parser('book'); book.add_argument('id'); book.add_argument('--section-offset',type=int,default=0); book.add_argument('--section-limit',type=int,default=100)
     focus=sub.add_parser('focus'); focus.add_argument('action',choices=['list','show','set']); focus.add_argument('id',nargs='?'); focus.add_argument('--value'); focus.add_argument('--file',type=Path)
     annotate=sub.add_parser('annotate'); annotate.add_argument('target'); annotate.add_argument('--field',required=True); annotate.add_argument('--value',required=True); annotate.add_argument('--evidence',required=True); annotate.add_argument('--origin',choices=['user','codex','import'],default='user'); annotate.add_argument('--status',choices=['provisional','confirmed','disputed'],default='confirmed'); _add_project_tracking_args(annotate)
-    usage=sub.add_parser('usage',help='List, record, or import research-use events'); usage.add_argument('action',choices=['list','record','import'],default='list',nargs='?'); usage.add_argument('path',type=Path,nargs='?'); usage.add_argument('--event'); usage.add_argument('--project',dest='project_id',help='Project ID to attach when recording (overrides LIBRARY_PROJECT) or filter when listing'); usage.add_argument('--agent-name',default=None,help='Agent identity name enabling Agent CLI safeguards and attribution when recording (overrides LIBRARY_AGENT_NAME)'); usage.add_argument('--limit',type=int,default=50)
+    usage=sub.add_parser('usage',help='List, record, import, or migrate research-use events')
+    usage.add_argument('action',choices=['list','record','import','migrate-propose','migrate-validate','migrate-apply','migrate-rollback','migrate-status'],default='list',nargs='?')
+    usage.add_argument('path',type=Path,nargs='?')
+    usage.add_argument('--event')
+    usage.add_argument('--project',dest='project_id',help='Project ID to attach when recording (overrides LIBRARY_PROJECT) or filter when listing')
+    usage.add_argument('--agent-name',default=None,help='Agent identity name enabling Agent CLI safeguards and attribution when recording (overrides LIBRARY_AGENT_NAME)')
+    usage.add_argument('--limit',type=int,default=None)
+    usage.add_argument('--plan',help='Migration plan ID or .json path inside .library/usage-migrations (for migrate-validate/migrate-apply)')
+    usage.add_argument('--rules',type=Path,help='Optional JSON clustering rules file (for migrate-propose)')
+    usage.add_argument('--out',help='Optional output filename inside .library/usage-migrations (for migrate-propose)')
+    usage.add_argument('--include-unassigned',action='store_true',help='Include previously unassigned events in a new migration proposal')
+    usage.add_argument('--confirm',action='store_true',help='Explicitly confirm applying a reviewed migration plan (required for migrate-apply)')
+    usage.add_argument('--confirmed-by',default=None,help='Optional reviewer name recorded in the confirmation receipt (for migrate-apply)')
+    usage.add_argument('--note',default=None,help='Optional confirmation note recorded in the receipt (for migrate-apply)')
+    usage.add_argument('--backup',dest='backup_id',default=None,help='Backup snapshot ID to restore (for migrate-rollback; defaults to latest applied backup)')
+    usage.add_argument('--force',action='store_true',help='Allow rollback even if usage.jsonl or projects.json changed after migration')
     taxonomy=sub.add_parser('taxonomy'); taxonomy.add_argument('action',choices=['list','set']); taxonomy.add_argument('id',nargs='?'); taxonomy.add_argument('--value'); taxonomy.add_argument('--file',type=Path); taxonomy.add_argument('--query',default=''); taxonomy.add_argument('--offset',type=int,default=0)
     serve=sub.add_parser('serve'); serve.add_argument('--port',type=int,default=None,help=f'Override the configured local port (default {DEFAULT_PORT})')
     app=sub.add_parser('app',help='Open the Reading Room in its own window; reuses a running server for this library'); app.add_argument('--port',type=int,default=None,help=f'Override the configured local port (default {DEFAULT_PORT})')
@@ -641,7 +656,33 @@ def run(args):
                 producer=CLI_PRODUCER,
             )
         case 'usage':
+            migration_flags = [
+                flag for flag, active in [
+                    ('--plan', args.plan is not None),
+                    ('--rules', args.rules is not None),
+                    ('--out', args.out is not None),
+                    ('--include-unassigned', bool(args.include_unassigned)),
+                    ('--confirm', bool(args.confirm)),
+                    ('--confirmed-by', args.confirmed_by is not None),
+                    ('--note', args.note is not None),
+                    ('--backup', args.backup_id is not None),
+                    ('--force', bool(args.force)),
+                ] if active
+            ]
+            def _forbid(allowed, *, allow_path=False, allow_event=False, allow_project=False, allow_limit=False):
+                bad = [flag for flag in migration_flags if flag not in allowed]
+                if not allow_path and args.path is not None:
+                    bad.append('positional PATH')
+                if not allow_event and args.event is not None:
+                    bad.append('--event')
+                if not allow_project and args.project_id is not None:
+                    bad.append('--project')
+                if not allow_limit and args.limit is not None:
+                    bad.append('--limit')
+                if bad:
+                    raise ValueError(f"Unsupported option(s) for `usage {args.action}`: {', '.join(bad)}.")
             if args.action=='record':
+                _forbid(set(), allow_event=True, allow_project=True)
                 from .agent_checkpoint import resolve_usage_work_id
                 from .work_records import CLI_PRODUCER
                 event=_parse_cli_json(args.event or '{}','Usage --event')
@@ -675,15 +716,50 @@ def run(args):
                     action_label='importing bulk research-use events',
                     agent_name=agent_actor.name if agent_actor is not None else None,
                 )
+                _forbid(set(), allow_path=True)
                 from .usage_import import import_usage
                 return import_usage(lib,args.path)
+            if args.action in ('migrate-propose','migrate-validate','migrate-apply','migrate-rollback','migrate-status'):
+                from .agent_checkpoint import assert_author_only_cli
+                agent_actor=_resolve_cli_agent_actor(args)
+                migrate_action_labels={
+                    'migrate-propose': 'proposing and writing research-use migration plans',
+                    'migrate-validate': 'inspecting cross-project research-use migration plans',
+                    'migrate-apply': 'applying research-use label migrations and modifying projects or usage history',
+                    'migrate-rollback': 'rolling back research-use label migrations and restoring library state',
+                    'migrate-status': 'inspecting cross-project research-use migration status and history',
+                }
+                assert_author_only_cli(
+                    f'usage {args.action}',
+                    action_label=migrate_action_labels[args.action],
+                    agent_name=agent_actor.name if agent_actor is not None else None,
+                )
+            if args.action=='migrate-propose':
+                _forbid({'--rules', '--out', '--include-unassigned'})
+                return lib.propose_usage_migration(rules_path=args.rules, out=args.out, include_unassigned=args.include_unassigned)
+            if args.action=='migrate-validate':
+                _forbid({'--plan'})
+                if not args.plan: raise ValueError('Provide --plan with the migration plan ID or .json path inside .library/usage-migrations.')
+                return lib.validate_usage_migration(args.plan)
+            if args.action=='migrate-apply':
+                _forbid({'--plan', '--confirm', '--confirmed-by', '--note'})
+                if not args.plan: raise ValueError('Provide --plan with the reviewed migration plan ID or .json path.')
+                return lib.apply_usage_migration(args.plan, confirm=args.confirm, confirmed_by=args.confirmed_by or '', confirmation_note=args.note or '')
+            if args.action=='migrate-rollback':
+                _forbid({'--backup', '--force'})
+                return lib.rollback_usage_migration(args.backup_id, force=args.force)
+            if args.action=='migrate-status':
+                _forbid(set())
+                return lib.usage_migration_status()
+            _forbid(set(), allow_project=True, allow_limit=True)
+            resolved_limit = 50 if args.limit is None else args.limit
             agent_actor=_resolve_cli_agent_actor(args)
             if agent_actor is not None:
                 project_id, _, checkpoint=_prepare_cli_context(lib,args)
                 assert checkpoint is not None
                 checkpoint.enforce_project_policy('usage_list')
-                return checkpoint.apply_usage_list_bounds(lib.usage(args.limit,project_id=project_id))
-            return lib.usage(args.limit,project_id=args.project_id)
+                return checkpoint.apply_usage_list_bounds(lib.usage(resolved_limit,project_id=project_id))
+            return lib.usage(resolved_limit,project_id=args.project_id)
         case 'taxonomy':
             from .taxonomy import list_taxonomy,save_term
             if args.action=='list': return list_taxonomy(lib,query=args.query,offset=args.offset)

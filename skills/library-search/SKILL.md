@@ -107,6 +107,8 @@ local agent host:
    `budget configure`, `semantic enable|disable`, `review enable|disable`,
    `intake` mutations (`add`, `review`, `pause`, `resume`, `undo`),
    `sync` without `--exact`, `focus set`, `taxonomy set`, `usage import`,
+   `usage migrate-*` (`migrate-status`, `migrate-propose`, `migrate-validate`,
+   `migrate-apply`, `migrate-rollback`),
    `annotate` unless `--origin codex --status provisional`, and `correction`
    `unset|decide|recommendation|apply|discard|rebase` (or `--verified yes` /
    editing an already author-verified draft change). Only the author runs those

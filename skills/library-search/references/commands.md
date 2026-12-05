@@ -411,9 +411,14 @@ library work-record delete PROJECT_ID --confirm-delete PROJECT_ID --acknowledge-
 ```sh
 library usage record --project PROJECT_ID --agent-name HOST_NAME --event '{"kind":"inspected","work_id":"WORK_ID","passage_id":"PASSAGE_ID","evidence":"/absolute/path/to/research-note.md"}' --json
 library usage list --project PROJECT_ID --agent-name HOST_NAME --json
+library usage migrate-status --json
+library usage migrate-propose --json
+library usage migrate-validate --plan PLAN_PATH --json
+library usage migrate-apply --plan PLAN_PATH --confirm --json
+library usage migrate-rollback --json
 ```
 
-Prefer stable `project_id` references (via `--project PROJECT_ID` or `"project_id"` inside `--event`) for new research-use events rather than free-text `project` labels. Legacy free-text labels remain readable until migrated. Only record events that actually occurred. Prefer stable source IDs and exact
+Prefer stable `project_id` references (via `--project PROJECT_ID` or `"project_id"` inside `--event`) for new research-use events rather than free-text `project` labels. Legacy free-text labels remain readable until migrated. To migrate historical free-text labels into Series and Projects, start with `library usage migrate-propose` (optionally `--rules RULES.json`, `--out NAME.json`, or `--include-unassigned`), which writes a private review plan and Markdown summary inside `.library/usage-migrations/` without modifying library state. Nothing changes until the user reviews the plan and explicitly confirms `library usage migrate-apply --plan PLAN_PATH --confirm` (optionally `--confirmed-by` and `--note`). Every event maps to a verified `project_id` or is explicitly marked `unassigned`, original legacy labels are preserved alongside, re-running apply with the same confirmed plan is a no-op, and `library usage migrate-rollback` (optionally `--backup BACKUP_ID` or `--force`) restores the verified pre-migration snapshot. All five usage migration commands (`migrate-status`, `migrate-propose`, `migrate-validate`, `migrate-apply`, `migrate-rollback`) are author-only and fail closed with `code: "policy_refused"` when `LIBRARY_AGENT_NAME` (or `--agent-name`) is set. Only record events that actually occurred. Prefer stable source IDs and exact
 evidence links. Historical imports use `library usage import PATH --json` with
 the supported lesson or supplement source, preserving ambiguous matches and
 deduplicating repeated imports. Do not import entire personal-writing text
