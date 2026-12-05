@@ -577,8 +577,22 @@ def _write_ready_marker(
     _write_ordinary_marker_json(directory, DIR_READY_FILENAME, payload_obj)
 
 
-def _read_setup_pending(directory: Path) -> tuple[int, int] | None:
-    """Read any pending fresh-setup sync-root ``(st_dev, st_ino)`` recorded in ``directory``."""
+def _relocation_lca_index(
+    prior_ancestors: Sequence[list[int | str]],
+    current_entries: Sequence[list[int | str]],
+) -> int | None:
+    """Return the index in ``current_entries`` of the lowest common ancestor above the highest move/rename."""
+    common_tail = 0
+    max_common = min(len(prior_ancestors), len(current_entries))
+    while common_tail < max_common and prior_ancestors[-1 - common_tail] == current_entries[-1 - common_tail]:
+        common_tail += 1
+    if 0 < common_tail < len(current_entries):
+        return len(current_entries) - common_tail
+    return None
+
+
+def _read_setup_pending(directory: Path) -> tuple[tuple[int, int], list[list[int | str]]] | None:
+    """Read any pending fresh-setup ``(sync_root, ancestors)`` recorded in ``directory``."""
     status, raw_bytes = _read_ordinary_marker_bytes(
         directory, DIR_SETUP_PENDING_FILENAME, 'Work-record store directory'
     )
@@ -594,26 +608,40 @@ def _read_setup_pending(directory: Path) -> tuple[int, int] | None:
         and parsed.get('schema_version') == SCHEMA_VERSION
     ):
         sync_root = parsed.get('sync_root')
+        marker_fp = parsed.get('fingerprint')
         if (
             isinstance(sync_root, list)
             and len(sync_root) == 2
             and type(sync_root[0]) is int
             and type(sync_root[1]) is int
+            and isinstance(marker_fp, str)
         ):
-            return (sync_root[0], sync_root[1])
+            validated_ancestors = _validate_ancestor_entries(parsed.get('ancestors'), marker_fp)
+            if validated_ancestors is not None:
+                return ((sync_root[0], sync_root[1]), validated_ancestors)
     return None
 
 
-def _write_setup_pending(directory: Path, first_existing: Path) -> None:
-    """Persist the pre-existing parent boundary ``(st_dev, st_ino)`` across interrupted setup retries."""
+def _write_setup_pending(directory: Path, first_existing: Path) -> tuple[tuple[int, int], list[list[int | str]]] | None:
+    """Persist the pre-existing parent boundary and full ancestry across interrupted setup retries."""
     dev_ino = _dir_dev_ino(first_existing)
     if dev_ino is None:
-        return
+        return None
+    entries = _dir_entries(_same_mount_ancestors(directory))
+    if entries is None:
+        return None
+    fingerprint = _fingerprint_entries(entries)
     _write_ordinary_marker_json(
         directory,
         DIR_SETUP_PENDING_FILENAME,
-        {'schema_version': SCHEMA_VERSION, 'sync_root': [dev_ino[0], dev_ino[1]]},
+        {
+            'schema_version': SCHEMA_VERSION,
+            'sync_root': [dev_ino[0], dev_ino[1]],
+            'fingerprint': fingerprint,
+            'ancestors': entries,
+        },
     )
+    return (dev_ino, entries)
 
 
 def _clear_setup_pending(directory: Path) -> None:
@@ -858,29 +886,52 @@ class WorkRecordStore:
         ancestors: Sequence[Path],
         entries: Sequence[list[int | str]],
         *,
-        pending_root: tuple[int, int] | None,
+        pending_setup: tuple[tuple[int, int], list[list[int | str]]] | None,
         prior_ancestors: Sequence[list[int | str]] | None,
     ) -> None:
         """Sync only the directory entries created or relocated, without failing on unrelated 0111 ancestors."""
-        # 1. Fresh or interrupted setup with known pre-existing parent boundary:
-        #    sync strictly up through pending_root; never open unrelated ancestors above it.
-        if pending_root is not None:
+        # 1. Fresh or interrupted setup with validated .dir-setup-pending boundary and ancestry:
+        #    - Unchanged location: sync strictly up through sync_root (never opening ancestors above it).
+        #    - Relocated while pending: sync strictly up through max(sync_root, destination LCA).
+        #    - Cross-mount relocation while pending: sync base_dir, base_dir.parent, and sync_root (if
+        #      still present) strictly, then walk higher ancestors stopping cleanly on search-only EACCES.
+        if pending_setup is not None:
+            pending_root, pending_ancestors = pending_setup
+            sync_root_idx: int | None = None
             for idx, entry in enumerate(entries):
                 if (entry[0], entry[1]) == pending_root:
-                    for directory in ancestors[: idx + 1]:
+                    sync_root_idx = idx
+                    break
+            if pending_ancestors == entries:
+                if sync_root_idx is not None:
+                    for directory in ancestors[: sync_root_idx + 1]:
                         _fsync_dir(directory)
                     return
+            else:
+                lca_idx = _relocation_lca_index(pending_ancestors, entries)
+                if lca_idx is not None:
+                    stop_idx = max(sync_root_idx, lca_idx) if sync_root_idx is not None else lca_idx
+                    for directory in ancestors[: stop_idx + 1]:
+                        _fsync_dir(directory)
+                    return
+                strict_end = max(2, (sync_root_idx + 1) if sync_root_idx is not None else 2)
+                for directory in ancestors[:strict_end]:
+                    _fsync_dir(directory)
+                for directory in ancestors[strict_end:]:
+                    try:
+                        _fsync_dir(directory)
+                    except OSError as exc:
+                        if exc.errno == errno.EACCES:
+                            break
+                        raise
+                return
 
         # 2. Relocated or copied store with a verified prior ancestor chain:
         #    find the lowest common ancestor immediately above the highest differing entry,
         #    sync strictly up through that LCA, and never open unrelated ancestors above it.
         if prior_ancestors is not None:
-            common_tail = 0
-            max_common = min(len(prior_ancestors), len(entries))
-            while common_tail < max_common and prior_ancestors[-1 - common_tail] == entries[-1 - common_tail]:
-                common_tail += 1
-            if 0 < common_tail < len(entries):
-                lca_idx = len(entries) - common_tail
+            lca_idx = _relocation_lca_index(prior_ancestors, entries)
+            if lca_idx is not None:
                 for directory in ancestors[: lca_idx + 1]:
                     _fsync_dir(directory)
                 return
@@ -899,6 +950,68 @@ class WorkRecordStore:
                     break
                 raise
 
+    def _create_store_dirs_durably(self, missing_dirs: Sequence[Path]) -> None:
+        """Create missing store directories top-down, syncing each intermediate parent before descending."""
+        # Create every intermediate directory strictly above self.base_dir top-down using a verified
+        # O_RDONLY parent dir_fd (which fails closed before mkdir on 0311 or symlinked parents),
+        # then immediately fsync that parent so no unsynced higher creation parent exists when base_dir appears.
+        for step_dir in reversed(missing_dirs[1:]):
+            parent_fd = _open_ordinary_dir_fd(
+                step_dir.parent,
+                'Work-record parent directory',
+                allow_missing_tail=False,
+            )
+            assert parent_fd is not None
+            created_by_us = False
+            try:
+                try:
+                    os.mkdir(step_dir.name, dir_fd=parent_fd)
+                    created_by_us = True
+                except FileExistsError:
+                    pass
+            finally:
+                os.close(parent_fd)
+            if not created_by_us:
+                _assert_ordinary_dir(step_dir, 'Work-record parent directory')
+            try:
+                _fsync_dir(step_dir.parent)
+            except BaseException:
+                if created_by_us:
+                    try:
+                        rb_fd = _open_ordinary_dir_fd(
+                            step_dir.parent,
+                            'Work-record parent directory',
+                            allow_missing_tail=True,
+                        )
+                        if rb_fd is not None:
+                            try:
+                                os.rmdir(step_dir.name, dir_fd=rb_fd)
+                            finally:
+                                os.close(rb_fd)
+                    except (OSError, ValueError):
+                        pass
+                raise
+
+        # Finally create self.base_dir itself under a verified O_RDONLY parent dir_fd (again failing
+        # closed before mkdir on a 0311 or symlinked direct parent). Its direct parent (ancestors[1])
+        # is synced immediately via .dir-setup-pending + Branch #1 (and strictly by Branch #3 even if
+        # interrupted before .dir-setup-pending lands).
+        base_abs = missing_dirs[0]
+        base_parent_fd = _open_ordinary_dir_fd(
+            base_abs.parent,
+            'Work-record parent directory',
+            allow_missing_tail=False,
+        )
+        assert base_parent_fd is not None
+        try:
+            try:
+                os.mkdir(base_abs.name, dir_fd=base_parent_fd)
+            except FileExistsError:
+                pass
+        finally:
+            os.close(base_parent_fd)
+        _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
+
     def _ensure_store_ready(self, *, allow_pre_upgrade: bool = True) -> None:
         """Ensure ``self.base_dir`` and any created or relocated ancestors are durably synced."""
         _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
@@ -911,16 +1024,14 @@ class WorkRecordStore:
         if allow_pre_upgrade and state == 'missing' and _has_pre_upgrade_committed_record(self.base_dir):
             return
 
-        missing_dirs, first_existing = _pending_setup_boundary(self.base_dir)
-        existing_pending_root: tuple[int, int] | None = None
-        if not missing_dirs:
-            existing_pending_root = _read_setup_pending(self.base_dir)
-
-        self.base_dir.mkdir(parents=True, exist_ok=True)
-        _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
-        if missing_dirs and first_existing is not None:
-            _write_setup_pending(self.base_dir, first_existing)
-            existing_pending_root = _dir_dev_ino(first_existing)
+        missing_dirs, _first_existing = _pending_setup_boundary(self.base_dir)
+        existing_pending: tuple[tuple[int, int], list[list[int | str]]] | None = None
+        if missing_dirs:
+            self._create_store_dirs_durably(missing_dirs)
+            existing_pending = _write_setup_pending(self.base_dir, self.base_dir.absolute().parent)
+        else:
+            existing_pending = _read_setup_pending(self.base_dir)
+            _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
 
         ancestors = _same_mount_ancestors(self.base_dir)
         entries = _dir_entries(ancestors)
@@ -930,7 +1041,7 @@ class WorkRecordStore:
         self._sync_store_boundary(
             ancestors,
             entries,
-            pending_root=existing_pending_root if state == 'missing' else None,
+            pending_setup=existing_pending if state == 'missing' else None,
             prior_ancestors=prior_ancestors if state == 'stale' else None,
         )
         _write_ready_marker(self.base_dir, fingerprint, ancestors=entries)

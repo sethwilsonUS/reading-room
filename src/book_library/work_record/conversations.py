@@ -1589,28 +1589,31 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                     item_call_id = _opt_clean_str(item, 'call_id', sanitize=False)
                     itype = _sanitize_utf8_text(str(item.get('type') or ''))
                     completed_msg_mirror_key: tuple[tuple[str, str], ...] | None = None
+                    has_canonical_id = bool(item_id and item_id in canonical_item_ids)
+                    is_unkeyable_shared_id = bool(item_id and item_id in canonical_unkeyable_message_ids)
                     if itype in ('UserMessage', 'AgentMessage'):
                         completed_msg_mirror_key = _codex_message_mirror_key(item.get('content'))
-                        if (
-                            completed_msg_mirror_key is not None
-                            and item_id
-                            and item_id in canonical_item_ids
-                            and item_id not in canonical_unkeyable_message_ids
-                        ):
+                        if completed_msg_mirror_key is not None and has_canonical_id and not is_unkeyable_shared_id:
                             telemetry_count += 1
                             continue
-                    elif item_id and item_id in canonical_item_ids:
+                    elif has_canonical_id:
                         telemetry_count += 1
                         continue
                     if itype == 'UserMessage':
-                        if completed_msg_mirror_key is not None:
+                        if completed_msg_mirror_key is not None and not is_unkeyable_shared_id:
                             msg_key = ('user', completed_msg_mirror_key)
                             if item_completed_msg_mirrors[msg_key] > 0:
                                 item_completed_msg_mirrors[msg_key] -= 1
                                 telemetry_count += 1
                                 continue
-                        raw_text = _stringify_content(item.get('content'), sanitize=False)
-                        text = _stringify_content(item.get('content'))
+                        try:
+                            raw_text = _stringify_content(item.get('content'), sanitize=False)
+                            text = _stringify_content(item.get('content'))
+                        except RecursionError:
+                            if has_canonical_id:
+                                telemetry_count += 1
+                                continue
+                            raise
                         speaker_role, speaker_label = _classify_codex_user_message(raw_text, payload, item=item)
                         turns.append(
                             ConversationTurn(
@@ -1630,14 +1633,20 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                             user_count += 1
                         continue
                     if itype == 'AgentMessage':
-                        if completed_msg_mirror_key is not None:
+                        if completed_msg_mirror_key is not None and not is_unkeyable_shared_id:
                             msg_key = ('assistant', completed_msg_mirror_key)
                             if item_completed_msg_mirrors[msg_key] > 0:
                                 item_completed_msg_mirrors[msg_key] -= 1
                                 telemetry_count += 1
                                 continue
-                        raw_text = _stringify_content(item.get('content'), sanitize=False)
-                        text = _stringify_content(item.get('content'))
+                        try:
+                            raw_text = _stringify_content(item.get('content'), sanitize=False)
+                            text = _stringify_content(item.get('content'))
+                        except RecursionError:
+                            if has_canonical_id:
+                                telemetry_count += 1
+                                continue
+                            raise
                         turns.append(
                             ConversationTurn(
                                 index=len(turns) + 1,
