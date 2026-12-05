@@ -89,7 +89,7 @@ local agent host:
      user and stop that action. Active Project work records automatically log
      checkpoint refusals as `agent_policy_refusal` entries.
    - **Never bypass** bounded excerpts or `policy_refused` errors by reading raw
-     `.epub`, `.docx`, `.library`, or index files directly from disk, fetching
+     `.epub`, `.docx`, `.pdf`, `.library`, or index files directly from disk, fetching
      localhost `read_url` / web reader endpoints directly as an agent, stepping
      around caps, or unsetting/clearing `LIBRARY_AGENT_NAME` or omitting
      `--agent-name`.
@@ -156,7 +156,7 @@ local agent host:
    Project AI policy forbids it. A snippet, generated profile, or similarity score
    is not evidence.
 
-For newly acquired or explicitly selected existing EPUB/Word books, follow
+For newly acquired or explicitly selected existing EPUB, Word, or text-layer PDF books, follow
 [source-neutral intake](references/intake.md). It owns registration, automatic
 provisional enrichment, progress, and resumption. Ordinary research and sync do
 not authorize a new intake or an existing-library backfill.
