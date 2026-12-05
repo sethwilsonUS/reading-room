@@ -91,7 +91,7 @@ def _has_project_id(project_id: Any) -> bool:
 
 def work_record_store(lib) -> WorkRecordStore:
     """Return the standalone WorkRecordStore rooted in private ``.library`` state."""
-    return WorkRecordStore(lib.state / WORK_RECORDS_DIRNAME)
+    return WorkRecordStore(lib.state / WORK_RECORDS_DIRNAME, cli_root=getattr(lib, 'root', None))
 
 
 def _parent_label(project: dict[str, Any]) -> str:

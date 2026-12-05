@@ -735,53 +735,70 @@ def _validate_export_json_depth(value: Any, *, _depth: int = 0) -> Any:
     return value
 
 
-def _stringify_content(value: Any, *, _depth: int = 0, sanitize: bool = True) -> str:
+def _stringify_content_with_kind(value: Any, *, _depth: int = 0, sanitize: bool = True) -> tuple[str, bool]:
+    """Return ``(text, used_structured_fallback)`` so structured JSON/placeholders never collide with literal text."""
     if _depth > _MAX_NORMALIZE_DEPTH:
         raise RecursionError('Maximum JSON nesting depth exceeded.')
     if value is None:
-        return ''
+        return '', False
     if isinstance(value, str):
-        return _sanitize_utf8_text(value) if sanitize else value
+        return (_sanitize_utf8_text(value) if sanitize else value), False
     if isinstance(value, list):
         parts: list[str] = []
+        used_structured = False
         for item in value:
-            part = _extract_content_part(item, _depth=_depth + 1, sanitize=sanitize)
+            part, item_structured = _extract_content_part_with_kind(item, _depth=_depth + 1, sanitize=sanitize)
             if part:
                 parts.append(part)
-        return '\n\n'.join(parts)
+                used_structured = used_structured or item_structured
+        return '\n\n'.join(parts), used_structured
     if isinstance(value, dict):
-        return _extract_content_part(value, _depth=_depth + 1, sanitize=sanitize)
+        return _extract_content_part_with_kind(value, _depth=_depth + 1, sanitize=sanitize)
     raw_str = str(value)
-    return _sanitize_utf8_text(raw_str) if sanitize else raw_str
+    return (_sanitize_utf8_text(raw_str) if sanitize else raw_str), True
 
 
-def _extract_content_part(item: Any, *, _depth: int = 0, sanitize: bool = True) -> str:
+def _stringify_content(value: Any, *, _depth: int = 0, sanitize: bool = True) -> str:
+    return _stringify_content_with_kind(value, _depth=_depth, sanitize=sanitize)[0]
+
+
+def _extract_content_part_with_kind(item: Any, *, _depth: int = 0, sanitize: bool = True) -> tuple[str, bool]:
     if _depth > _MAX_NORMALIZE_DEPTH:
         raise RecursionError('Maximum JSON nesting depth exceeded.')
     if item is None:
-        return ''
+        return '', False
     if isinstance(item, str):
-        return _sanitize_utf8_text(item) if sanitize else item
+        return (_sanitize_utf8_text(item) if sanitize else item), False
     if not isinstance(item, dict):
         validated = _validate_export_json_depth(item, _depth=_depth + 1)
-        return dumps_export_json(validated, indent=None) if sanitize else json.dumps(validated, ensure_ascii=False, sort_keys=True)
+        rendered = (
+            dumps_export_json(validated, indent=None)
+            if sanitize
+            else json.dumps(validated, ensure_ascii=False, sort_keys=True)
+        )
+        return rendered, True
     itype = _sanitize_utf8_text(str(item.get('type') or '')) if sanitize else str(item.get('type') or '')
     if isinstance(item.get('text'), str):
-        return _sanitize_utf8_text(item['text']) if sanitize else item['text']
+        return (_sanitize_utf8_text(item['text']) if sanitize else item['text']), False
     if isinstance(item.get('content'), str):
-        return _sanitize_utf8_text(item['content']) if sanitize else item['content']
+        return (_sanitize_utf8_text(item['content']) if sanitize else item['content']), False
     if isinstance(item.get('message'), str):
-        return _sanitize_utf8_text(item['message']) if sanitize else item['message']
+        return (_sanitize_utf8_text(item['message']) if sanitize else item['message']), False
     if itype == 'encrypted_content' or 'encrypted_content' in item:
-        return '[Encrypted content preserved in archived transcript]'
+        return '[Encrypted content preserved in archived transcript]', True
     if itype in ('image', 'input_image') or 'image_url' in item or 'uri' in item:
         uri = item.get('uri') or item.get('image_url') or ''
         mime = item.get('mime_type') or ''
         joined = ' '.join(p for p in (str(mime), str(uri)) if p).strip()
         detail = _sanitize_utf8_text(joined) if sanitize else joined
-        return f'[Attached media: {detail}]' if detail else '[Attached media]'
+        return (f'[Attached media: {detail}]' if detail else '[Attached media]'), True
     validated = _validate_export_json_depth(item, _depth=_depth + 1)
-    return dumps_export_json(validated, indent=None) if sanitize else json.dumps(validated, ensure_ascii=False, sort_keys=True)
+    rendered = (
+        dumps_export_json(validated, indent=None)
+        if sanitize
+        else json.dumps(validated, ensure_ascii=False, sort_keys=True)
+    )
+    return rendered, True
 
 
 def _normalize_tool_calls(raw: Any) -> tuple[dict[str, Any], ...]:
@@ -926,7 +943,10 @@ def _parse_antigravity_records(records: list[tuple[int, dict[str, Any]]]) -> Par
                 speaker_role = 'system'
                 speaker_label = f'Transcript record ({rec_type})'
                 if not body_text and not thinking and not tool_calls:
-                    body_text = dumps_export_json(_validate_export_json_depth(obj), indent=None)
+                    validated_obj = _validate_export_json_depth(obj)
+                    body_text = dumps_export_json(validated_obj, indent=None)
+                    if _value_has_lone_surrogate(validated_obj):
+                        turn_has_surrogates = True
                 system_count += 1
         except RecursionError:
             raise ValueError(
@@ -1068,7 +1088,7 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
     first_turn_model_surr = False
     canonical_item_ids: set[str] = set()
     canonical_call_ids: set[str] = set()
-    canonical_messages: Counter[tuple[str, str]] = Counter()
+    canonical_messages: Counter[tuple[str, str, bool]] = Counter()
     canonical_web_search_queries: Counter[str] = Counter()
 
     # Pre-scan metadata and per-item canonical response_item counterparts so only matching mirrors are suppressed.
@@ -1128,9 +1148,11 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                 if ptype == 'message':
                     role = _sanitize_utf8_text(str(payload.get('role') or '')).strip().lower()
                     if role in ('user', 'assistant'):
-                        canonical_messages[(role, _stringify_content(payload.get('content'), sanitize=False))] += 1
+                        msg_raw, msg_structured = _stringify_content_with_kind(payload.get('content'), sanitize=False)
+                        canonical_messages[(role, msg_raw, msg_structured)] += 1
                 elif ptype == 'agent_message':
-                    canonical_messages[('assistant', _stringify_content(payload.get('content'), sanitize=False))] += 1
+                    msg_raw, msg_structured = _stringify_content_with_kind(payload.get('content'), sanitize=False)
+                    canonical_messages[('assistant', msg_raw, msg_structured)] += 1
                 elif ptype == 'web_search_call':
                     raw_action = payload.get('action')
                     ws_query = _opt_clean_str(payload, 'query', sanitize=False) or (
@@ -1144,8 +1166,8 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
             ) from None
 
     turns: list[ConversationTurn] = []
-    event_msg_mirrors: Counter[tuple[str, str]] = Counter(canonical_messages)
-    item_completed_msg_mirrors: Counter[tuple[str, str]] = Counter(canonical_messages)
+    event_msg_mirrors: Counter[tuple[str, str, bool]] = Counter(canonical_messages)
+    item_completed_msg_mirrors: Counter[tuple[str, str, bool]] = Counter(canonical_messages)
     item_completed_web_search_mirrors: Counter[str] = Counter(canonical_web_search_queries)
     first_model = first_turn_model or provider_fallback
     current_model = first_model
@@ -1437,9 +1459,9 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                     continue
                 if ptype == 'user_message':
                     raw_msg_src = payload.get('message') or payload.get('text') or payload.get('content')
-                    raw_text = _stringify_content(raw_msg_src, sanitize=False)
-                    if event_msg_mirrors[('user', raw_text)] > 0:
-                        event_msg_mirrors[('user', raw_text)] -= 1
+                    raw_text, raw_structured = _stringify_content_with_kind(raw_msg_src, sanitize=False)
+                    if event_msg_mirrors[('user', raw_text, raw_structured)] > 0:
+                        event_msg_mirrors[('user', raw_text, raw_structured)] -= 1
                         telemetry_count += 1
                         continue
                     text = _stringify_content(raw_msg_src)
@@ -1463,9 +1485,9 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                     continue
                 if ptype == 'agent_message':
                     raw_msg_src = payload.get('message') or payload.get('text') or payload.get('content')
-                    raw_text = _stringify_content(raw_msg_src, sanitize=False)
-                    if event_msg_mirrors[('assistant', raw_text)] > 0:
-                        event_msg_mirrors[('assistant', raw_text)] -= 1
+                    raw_text, raw_structured = _stringify_content_with_kind(raw_msg_src, sanitize=False)
+                    if event_msg_mirrors[('assistant', raw_text, raw_structured)] > 0:
+                        event_msg_mirrors[('assistant', raw_text, raw_structured)] -= 1
                         telemetry_count += 1
                         continue
                     text = _stringify_content(raw_msg_src)
@@ -1493,9 +1515,9 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                         telemetry_count += 1
                         continue
                     if itype == 'UserMessage':
-                        raw_text = _stringify_content(item.get('content'), sanitize=False)
-                        if item_completed_msg_mirrors[('user', raw_text)] > 0:
-                            item_completed_msg_mirrors[('user', raw_text)] -= 1
+                        raw_text, raw_structured = _stringify_content_with_kind(item.get('content'), sanitize=False)
+                        if item_completed_msg_mirrors[('user', raw_text, raw_structured)] > 0:
+                            item_completed_msg_mirrors[('user', raw_text, raw_structured)] -= 1
                             telemetry_count += 1
                             continue
                         text = _stringify_content(item.get('content'))
@@ -1518,9 +1540,9 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                             user_count += 1
                         continue
                     if itype == 'AgentMessage':
-                        raw_text = _stringify_content(item.get('content'), sanitize=False)
-                        if item_completed_msg_mirrors[('assistant', raw_text)] > 0:
-                            item_completed_msg_mirrors[('assistant', raw_text)] -= 1
+                        raw_text, raw_structured = _stringify_content_with_kind(item.get('content'), sanitize=False)
+                        if item_completed_msg_mirrors[('assistant', raw_text, raw_structured)] > 0:
+                            item_completed_msg_mirrors[('assistant', raw_text, raw_structured)] -= 1
                             telemetry_count += 1
                             continue
                         text = _stringify_content(item.get('content'))

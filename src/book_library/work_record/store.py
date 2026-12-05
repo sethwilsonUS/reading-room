@@ -382,14 +382,19 @@ def _resume_cli_hint(
     note: str = '',
     reason: str = '',
     actor: Actor | None = None,
+    cli_root: Path | str | None = None,
 ) -> str:
-    parts = [
-        'library',
+    parts = ['library']
+    if cli_root is not None:
+        root_str = str(cli_root)
+        if root_str:
+            parts.append(f'--root={shlex.quote(root_str)}')
+    parts.extend([
         'work-record',
         f'{action_label}-conversation',
         '--conversation',
         conv_id,
-    ]
+    ])
     for rid in target_ids:
         parts.extend(['--project', rid])
     if action_label == 'link' and note:
@@ -431,8 +436,9 @@ def _is_case_insensitive_volume(path: Path) -> bool:
 class WorkRecordStore:
     """Reusable append-only store for hash-chained project work records."""
 
-    def __init__(self, base_dir: Path | str):
+    def __init__(self, base_dir: Path | str, *, cli_root: Path | str | None = None):
         self.base_dir = Path(base_dir)
+        self.cli_root = Path(cli_root) if cli_root is not None else None
 
     def _record_dir(self, record_id: str) -> Path:
         cleaned = validate_identifier(record_id, 'record')
@@ -446,14 +452,13 @@ class WorkRecordStore:
                 raise ValueError('Invalid record identifier path.')
         return record_dir
 
-    def _fsync_archive_dirs(self, conv_root: Path) -> None:
-        """Flush archive root, store directory, and same-mount ancestor directory entries to stable storage."""
-        _fsync_dir(conv_root)
+    def _fsync_store_ancestors(self) -> None:
+        """Flush ``self.base_dir`` and every same-mount ancestor directory entry to stable storage."""
         _fsync_dir(self.base_dir)
         base_st = _lstat_optional(self.base_dir)
         base_dev = base_st.st_dev if base_st is not None else None
         cursor = self.base_dir.parent
-        seen: set[Path] = {conv_root, self.base_dir}
+        seen: set[Path] = {self.base_dir}
         depth = 0
         while cursor not in seen:
             seen.add(cursor)
@@ -472,16 +477,16 @@ class WorkRecordStore:
                 and cur_st.st_dev != base_dev
             ):
                 break
-            try:
-                _fsync_dir(cursor)
-            except OSError as exc:
-                if depth > 0 and exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
-                    break
-                raise
+            _fsync_dir(cursor)
             if cursor == cursor.parent:
                 break
             cursor = cursor.parent
             depth += 1
+
+    def _fsync_archive_dirs(self, conv_root: Path) -> None:
+        """Flush archive root, store directory, and same-mount ancestor directory entries to stable storage."""
+        _fsync_dir(conv_root)
+        self._fsync_store_ancestors()
 
     def _conversations_root(self) -> Path:
         _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
@@ -545,15 +550,11 @@ class WorkRecordStore:
     ) -> Iterator[None]:
         _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
         _assert_ordinary_dir(target_dir, label)
-        created_parents: list[Path] = []
-        cursor = target_dir
-        while _lstat_optional(cursor) is None and cursor != cursor.parent:
-            created_parents.append(cursor.parent)
-            cursor = cursor.parent
         target_dir.mkdir(parents=True, exist_ok=True)
         _assert_ordinary_dir(target_dir, label)
-        for parent in reversed(created_parents):
-            _fsync_dir(parent)
+        if target_dir.parent != self.base_dir:
+            _fsync_dir(target_dir.parent)
+        self._fsync_store_ancestors()
         lock_path = target_dir / LOCK_FILENAME
         lock_fd = _open_ordinary_file(
             lock_path,
@@ -1921,7 +1922,7 @@ class WorkRecordStore:
                     parts.append(f'unstarted targets {clean_unstarted_rids} were cleared;')
                 parts.append(
                     f'recover target state or retry with resume=True '
-                    f'({_resume_cli_hint(action_label, conv_id, hint_targets, note=hint_note, reason=hint_reason, actor=actor)}).'
+                    f'({_resume_cli_hint(action_label, conv_id, hint_targets, note=hint_note, reason=hint_reason, actor=actor, cli_root=self.cli_root)}).'
                 )
                 raise PartialWorkRecordOperationError(
                     ' '.join(parts),
@@ -2012,7 +2013,7 @@ class WorkRecordStore:
                     )
                 parts.append(
                     f'refresh target state after recovery or retry with resume=True '
-                    f'({_resume_cli_hint(action_label, conv_id, hint_targets, note=hint_note, reason=hint_reason, actor=actor)}).'
+                    f'({_resume_cli_hint(action_label, conv_id, hint_targets, note=hint_note, reason=hint_reason, actor=actor, cli_root=self.cli_root)}).'
                 )
                 raise PartialWorkRecordOperationError(
                     ' '.join(parts),

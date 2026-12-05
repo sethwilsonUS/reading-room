@@ -3514,7 +3514,9 @@ def test_bounded_archive_reads_retry_sync_metadata_discovery_resumable_partial_a
             assert 'application/json' in ui_responses[code]['content'], (ui_path, code)
         assert '422' not in ui_responses, ui_path
 
-    # Live check: JSON array contract matches handler (empty array rejected 400; ["", valid_id] accepted).
+    # Live check: JSON array contract matches handler on both unprefixed and /api/ui routes:
+    # empty array [] and trailing-empty [valid_id, ""] are rejected 400 with no link saved,
+    # while ["", valid_id] is accepted 200 and saves the link on both route prefixes.
     with TestClient(create_app(disc_lib), base_url='http://localhost') as client:
         tok = client.get('/api/ui/bootstrap').json()['csrf']
         r_empty_arr = client.post(
@@ -3523,12 +3525,42 @@ def test_bounded_archive_reads_retry_sync_metadata_discovery_resumable_partial_a
             json={'fields': {'conversation_id': []}},
         )
         assert r_empty_arr.status_code == 400
-        r_leading_empty = client.post(
+        assert [c['conversation_id'] for c in disc_store.inspect(disc_p1['id'])['linked_conversations']] == [disc_cid1]
+
+        r_trailing_unprefixed = client.post(
             f'/projects/{disc_p1["id"]}/work-record/conversations/link',
             headers={'Origin': 'http://localhost', 'X-CSRF-Token': tok},
-            json={'fields': {'conversation_id': ['', imp2['conversation']['conversation_id']]}},
+            json={'fields': {'conversation_id': [disc_cid2, '']}},
         )
-        assert r_leading_empty.status_code == 200
+        assert r_trailing_unprefixed.status_code == 400
+        assert [c['conversation_id'] for c in disc_store.inspect(disc_p1['id'])['linked_conversations']] == [disc_cid1]
+
+        r_trailing_ui = client.post(
+            f'/api/ui/projects/{disc_p3["id"]}/work-record/conversations/link',
+            headers={'Origin': 'http://localhost', 'X-CSRF-Token': tok},
+            json={'fields': {'conversation_id': [disc_cid2, '']}},
+        )
+        assert r_trailing_ui.status_code == 400
+        assert [c['conversation_id'] for c in disc_store.inspect(disc_p3['id'])['linked_conversations']] == []
+
+        r_leading_unprefixed = client.post(
+            f'/projects/{disc_p1["id"]}/work-record/conversations/link',
+            headers={'Origin': 'http://localhost', 'X-CSRF-Token': tok},
+            json={'fields': {'conversation_id': ['', disc_cid2]}},
+        )
+        assert r_leading_unprefixed.status_code == 200
+        assert [c['conversation_id'] for c in disc_store.inspect(disc_p1['id'])['linked_conversations']] == [
+            disc_cid1,
+            disc_cid2,
+        ]
+
+        r_leading_ui = client.post(
+            f'/api/ui/projects/{disc_p3["id"]}/work-record/conversations/link',
+            headers={'Origin': 'http://localhost', 'X-CSRF-Token': tok},
+            json={'fields': {'conversation_id': ['', disc_cid2]}},
+        )
+        assert r_leading_ui.status_code == 200
+        assert [c['conversation_id'] for c in disc_store.inspect(disc_p3['id'])['linked_conversations']] == [disc_cid2]
 
 
 def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_locks_and_single_observation(
@@ -3601,6 +3633,16 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     assert 'Literal \\ud800 text.' in surr_html
     assert '[non-UTF-8 escaped: Surrogate \\ud800 text.]' in surr_html
 
+    import re
+
+    def _md_turn_blocks(md_text: str) -> list[str]:
+        return re.findall(r'^#### Turn \d+.*?(?=^#### Turn \d+|^## |\Z)', md_text, flags=re.MULTILINE | re.DOTALL)
+
+    def _html_turn_blocks(html_text: str) -> list[str]:
+        return re.findall(r'<article class="transcript-turn\b[^>]*>.*?</article>', html_text, flags=re.DOTALL)
+
+    surr_note = 'Lone UTF-16 surrogates escaped for UTF-8 export'
+
     # 1b. Codex mirror matching uses unsanitized source text so literal "[non-UTF-8 escaped: ...]"
     #     is NEVER falsely suppressed by a canonical lone-surrogate message (while identical source
     #     surrogates still match as mirrors), and both rendered turns remain distinct in exports.
@@ -3623,13 +3665,20 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     surr_store.link_conversation(cm_cid, ['proj_cm_marker'])
     cm_md = surr_store.export_markdown('proj_cm_marker')
     cm_html = surr_store.export_html('proj_cm_marker')
-    assert cm_md.count('Lone UTF-16 surrogates escaped for UTF-8 export') == 2
-    assert cm_html.count('Lone UTF-16 surrogates escaped for UTF-8 export') == 2
-    assert 'event_msg.user_message' in cm_md and 'event_msg.agent_message' in cm_md
-    assert 'event_msg.user_message' in cm_html and 'event_msg.agent_message' in cm_html
+    cm_expected = [
+        ('response_item.message', True),
+        ('event_msg.user_message', False),
+        ('response_item.message', True),
+        ('event_msg.agent_message', False),
+    ]
+    for blocks in (_md_turn_blocks(cm_md), _html_turn_blocks(cm_html)):
+        assert len(blocks) == len(cm_expected)
+        for block, (rec_type, expect_warn) in zip(blocks, cm_expected, strict=True):
+            assert rec_type in block
+            assert (surr_note in block) is expect_warn
 
     # 1c. Codex compacted, function_call (raw str args), and item_completed tool turns propagate
-    #     has_escaped_surrogates consistently alongside ordinary UTF-8 turns.
+    #     has_escaped_surrogates consistently alongside ordinary UTF-8 turns — asserted per exported turn block.
     codex_tool_surr_src = tmp_path / 'codex_tool_and_compacted_surrogates.jsonl'
     codex_tool_surr_src.write_bytes(
         (
@@ -3656,8 +3705,74 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     surr_store.link_conversation(ts_cid, ['proj_tool_surr'])
     ts_md = surr_store.export_markdown('proj_tool_surr')
     ts_html = surr_store.export_html('proj_tool_surr')
-    assert ts_md.count('Lone UTF-16 surrogates escaped for UTF-8 export') == 5
-    assert ts_html.count('Lone UTF-16 surrogates escaped for UTF-8 export') == 5
+    ts_expected = [
+        ('Compacted \\ud800', True),
+        ('grep_notes', True),
+        ('CommandExecution', True),
+        ('McpToolCall', True),
+        ('WebSearch', True),
+        ('Clean compaction', False),
+    ]
+    for blocks in (_md_turn_blocks(ts_md), _html_turn_blocks(ts_html)):
+        assert len(blocks) == len(ts_expected)
+        for block, (marker, expect_warn) in zip(blocks, ts_expected, strict=True):
+            assert marker in block
+            assert (surr_note in block) is expect_warn
+
+    # 1d. Antigravity unknown-record full-record JSON fallback flags escaped surrogates in extra fields
+    #     while leaving ordinary UTF-8 fallback turns unflagged in both parser and exports.
+    ag_fallback_src = tmp_path / 'ag_unknown_fallback_surrogates.jsonl'
+    ag_fallback_src.write_bytes(
+        (
+            '{"step_index":0,"type":"CUSTOM_EVENT","created_at":"2026-12-01T16:40:00Z","extra":"\\ud800"}\n'
+            '{"step_index":1,"type":"CUSTOM_EVENT","created_at":"2026-12-01T16:40:01Z","extra":"clean utf-8"}\n'
+        ).encode('utf-8')
+    )
+    parsed_ag_fb = detect_and_parse_transcript(ag_fallback_src.read_bytes(), fmt='antigravity')
+    assert [t.has_escaped_surrogates for t in parsed_ag_fb.turns] == [True, False]
+    ag_fb_cid = surr_store.import_conversation(ag_fallback_src, fmt='antigravity', title='AG Fallback Surrogates')['conversation']['conversation_id']
+    surr_store.link_conversation(ag_fb_cid, ['proj_ag_fb'])
+    ag_fb_expected = [('\\ud800', True), ('clean utf-8', False)]
+    for blocks in (
+        _md_turn_blocks(surr_store.export_markdown('proj_ag_fb')),
+        _html_turn_blocks(surr_store.export_html('proj_ag_fb')),
+    ):
+        assert len(blocks) == 2
+        for block, (marker, expect_warn) in zip(blocks, ag_fb_expected, strict=True):
+            assert marker in block
+            assert (surr_note in block) is expect_warn
+
+    # 1e. Codex structured fallback content never suppresses a literal user/assistant/item_completed prompt
+    #     with the same JSON text, while plain string <-> input_text/output_text and structured <-> structured still match.
+    codex_struct_mirror_src = tmp_path / 'codex_structured_vs_literal_mirror.jsonl'
+    codex_struct_mirror_src.write_bytes(
+        (
+            '{"timestamp":"2026-12-01T16:45:00Z","type":"session_meta","payload":{"id":"syn_struct_01"}}\n'
+            '{"timestamp":"2026-12-01T16:45:01Z","type":"response_item","payload":{"type":"message","role":"user","content":{"x":"\\ud800"}}}\n'
+            '{"timestamp":"2026-12-01T16:45:02Z","type":"event_msg","payload":{"type":"user_message","message":"{\\"x\\": \\"\\ud800\\"}"}}\n'
+            '{"timestamp":"2026-12-01T16:45:03Z","type":"response_item","payload":{"type":"message","role":"assistant","content":{"y":"ok"}}}\n'
+            '{"timestamp":"2026-12-01T16:45:04Z","type":"event_msg","payload":{"type":"agent_message","message":"{\\"y\\": \\"ok\\"}"}}\n'
+            '{"timestamp":"2026-12-01T16:45:05Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","content":"{\\"y\\": \\"ok\\"}"}}}\n'
+            '{"timestamp":"2026-12-01T16:45:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Plain match"}]}}\n'
+            '{"timestamp":"2026-12-01T16:45:07Z","type":"event_msg","payload":{"type":"user_message","message":"Plain match"}}\n'
+            '{"timestamp":"2026-12-01T16:45:08Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"input_text","text":"Plain match"}]}}}\n'
+            '{"timestamp":"2026-12-01T16:45:09Z","type":"response_item","payload":{"type":"message","role":"user","content":{"z":1}}}\n'
+            '{"timestamp":"2026-12-01T16:45:10Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":{"z":1}}}}\n'
+        ).encode('utf-8')
+    )
+    parsed_sm = detect_and_parse_transcript(codex_struct_mirror_src.read_bytes(), fmt='codex')
+    assert [t.record_type for t in parsed_sm.turns] == [
+        'response_item.message',
+        'event_msg.user_message',
+        'response_item.message',
+        'event_msg.agent_message',
+        'event_msg.item_completed.AgentMessage',
+        'response_item.message',
+        'response_item.message',
+    ]
+    assert parsed_sm.user_prompt_count == 4  # structured x, literal x, Plain match, structured z
+    assert parsed_sm.assistant_response_count == 3  # structured y, event_msg literal y, item_completed literal y
+    assert parsed_sm.telemetry_record_count == 4  # session_meta + 2 Plain match mirrors + 1 structured z mirror
 
     # 2. Completed Codex Plan is NEVER suppressed merely because an assistant message shares identical text
     #    (while confirmed AgentMessage mirrors stay suppressed), summary labels include suppressed mirrors
@@ -3778,9 +3893,15 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     assert (parent_sync_store.base_dir / CONVERSATIONS_DIRNAME) in retry_synced_dirs
 
     # Deduplicated retry after post-rename base_dir.parent fsync failure also re-syncs base_dir.parent!
+    cx_expected_cid = f'conv_{hashlib.sha256(cx_src.read_bytes()).hexdigest()[:24]}'
+
     def fail_post_rename_sandbox_sync(path: Path):
         nonlocal dedup_sandbox_failed
-        if path == sandbox_dir and not dedup_sandbox_failed:
+        if (
+            path == sandbox_dir
+            and not dedup_sandbox_failed
+            and (parent_sync_store.base_dir / CONVERSATIONS_DIRNAME / cx_expected_cid).exists()
+        ):
             dedup_sandbox_failed = True
             raise OSError(errno.EIO, 'Simulated post-rename base_dir.parent fsync failure')
         retry_synced_dirs.append(path)
@@ -3834,7 +3955,11 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
 
     def fail_deep_sandbox_post_rename(path: Path):
         nonlocal deep_dedup_failed
-        if path == deep_sandbox and not deep_dedup_failed:
+        if (
+            path == deep_sandbox
+            and not deep_dedup_failed
+            and (deep_store.base_dir / CONVERSATIONS_DIRNAME / cx_expected_cid).exists()
+        ):
             deep_dedup_failed = True
             raise OSError(errno.EIO, 'Simulated deep post-rename sandbox fsync failure')
         retry_synced_dirs.append(path)
@@ -3856,6 +3981,80 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     ):
         assert ancestor in retry_synced_dirs, ancestor
     monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+
+    # Ancestor sync errors (EACCES, EPERM, EROFS) above base_dir.parent MUST propagate in
+    # _fsync_archive_dirs on BOTH new publication (post-rename) AND deduplicated retries.
+    deep_conv_root = deep_store.base_dir / CONVERSATIONS_DIRNAME
+    for idx_err, err_code in enumerate((errno.EACCES, errno.EPERM, errno.EROFS)):
+        new_pub_src = _write_jsonl(
+            tmp_path / f'ancestor_err_pub_{idx_err}.jsonl',
+            [
+                {
+                    'step_index': 0,
+                    'type': 'USER_INPUT',
+                    'source': 'USER_EXPLICIT',
+                    'created_at': '2026-12-01T16:50:00Z',
+                    'content': f'Ancestor sync error probe {idx_err}.',
+                },
+            ],
+        )
+        new_pub_cid = f'conv_{hashlib.sha256(new_pub_src.read_bytes()).hexdigest()[:24]}'
+
+        def fail_new_pub_archive_ancestor(path: Path, _code: int = err_code, _cid: str = new_pub_cid):
+            if path == deep_sandbox and (deep_conv_root / _cid).exists():
+                raise OSError(_code, f'Simulated post-rename ancestor sync failure {_code}')
+            return real_fsync_dir(path)
+
+        monkeypatch.setattr(store_mod, '_fsync_dir', fail_new_pub_archive_ancestor)
+        with pytest.raises(OSError) as new_pub_exc:
+            deep_store.import_conversation(new_pub_src, title=f'New Pub Err {idx_err}')
+        assert new_pub_exc.value.errno == err_code
+        assert (deep_conv_root / new_pub_cid).exists()
+
+        conv_root_synced = False
+
+        def fail_dedup_archive_ancestor(path: Path, _code: int = err_code):
+            nonlocal conv_root_synced
+            if path == deep_conv_root:
+                conv_root_synced = True
+            if path == deep_sandbox and conv_root_synced:
+                raise OSError(_code, f'Simulated dedup ancestor sync failure {_code}')
+            return real_fsync_dir(path)
+
+        monkeypatch.setattr(store_mod, '_fsync_dir', fail_dedup_archive_ancestor)
+        with pytest.raises(OSError) as dedup_err_exc:
+            deep_store.import_conversation(cx_src, title='Dedup Err Propagates')
+        assert dedup_err_exc.value.errno == err_code
+        assert conv_root_synced is True
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+
+    # Failed parent sync after creating a new record directory (mkdir base_dir/proj_new_sync)
+    # leaves proj_new_sync visible; retry MUST re-sync base_dir before acknowledging the link!
+    rec_parent_store = WorkRecordStore(tmp_path / 'rec-parent-retry-records')
+    rec_parent_cid = rec_parent_store.import_conversation(ag_src, title='Record Parent Retry')['conversation']['conversation_id']
+    rec_parent_failed = False
+    rec_parent_retry_syncs: list[Path] = []
+    rec_target_dir = rec_parent_store.base_dir / 'proj_new_sync'
+
+    def fail_first_rec_parent_sync(path: Path):
+        nonlocal rec_parent_failed
+        if path == rec_parent_store.base_dir and not rec_parent_failed and rec_target_dir.exists():
+            rec_parent_failed = True
+            raise OSError(errno.EIO, 'Simulated new record parent fsync failure')
+        rec_parent_retry_syncs.append(path)
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(store_mod, '_fsync_dir', fail_first_rec_parent_sync)
+    with pytest.raises(OSError, match='Simulated new record parent fsync failure'):
+        rec_parent_store.link_conversation(rec_parent_cid, ['proj_new_sync'])
+    assert rec_parent_failed is True
+    assert rec_target_dir.exists()
+    rec_parent_retry_syncs.clear()
+    rec_retry_res = rec_parent_store.link_conversation(rec_parent_cid, ['proj_new_sync'])
+    monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+    assert rec_retry_res['linked_record_ids'] == ['proj_new_sync']
+    assert rec_parent_store.base_dir in rec_parent_retry_syncs
+    assert rec_parent_store.verify('proj_new_sync').valid is True
 
     # 4. Excessively nested meta.json (< 1 MiB) reports conversation_archive_corrupt instead of crashing with RecursionError.
     nest_store = WorkRecordStore(tmp_path / 'nest-meta-records')
@@ -4085,10 +4284,13 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     }
 
     # 7. Partial multi-project import recovery binds strictly to the original archived conversation_id
-    #    via runnable `library work-record link-conversation --conversation <id> --project ... --note=... --resume`
-    #    (NOT by re-reading a mutable transcript file via import-conversation --resume!), and unlink preserves --reason.
+    #    via runnable `library --root=... work-record link-conversation --conversation <id> --project ... --note=... --resume`
+    #    (NOT by re-reading a mutable transcript file via import-conversation --resume!), preserves a non-default
+    #    --root (including paths with spaces) without needing a separate root argument, and unlink preserves --reason.
     import shlex
-    imp_cli_root = tmp_path / 'cli-import-resume-books'
+    imp_cli_root = tmp_path / 'cli import resume books'
+    decoy_root = tmp_path / 'wrong-default-library'
+    monkeypatch.setenv('LIBRARY_ROOT', str(decoy_root))
     imp_course = _run_cli(imp_cli_root, 'course', 'create', '--term', 'Spring 2027', '--title', 'Import Resume Seminar')
     ip1 = _run_cli(imp_cli_root, 'project', 'create', '--title', 'Import Proj 1', '--course', imp_course['id'])
     ip2 = _run_cli(imp_cli_root, 'project', 'create', '--title', 'Import Proj 2', '--course', imp_course['id'])
@@ -4100,6 +4302,14 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         if path.name == LOG_FILENAME and path.parent.name == ip_ids[1] and (flags & os.O_APPEND):
             raise OSError(errno.EIO, 'Simulated partial import link failure')
         return real_open_ordinary(path, flags, label, mode=mode)
+
+    def _run_printed_cli_hint(err_text: str) -> dict:
+        prefix = 'CLI: '
+        start = err_text.index(prefix) + len(prefix)
+        cmd_str = err_text[start:].rstrip(').')
+        tokens = shlex.split(cmd_str)
+        assert tokens[0] == 'library'
+        return cli_run(cli_parser().parse_args(tokens[1:]))
 
     link_note_text = '- primary seminar chat (draft 1)'
     monkeypatch.setattr(store_mod, '_open_ordinary_file', fail_second_import_link)
@@ -4119,7 +4329,8 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     monkeypatch.setattr(store_mod, '_open_ordinary_file', real_open_ordinary)
     orig_cid = imp_part_exc.value.conversation_id
     err_hint_text = str(imp_part_exc.value)
-    assert f'CLI: library work-record link-conversation --conversation {orig_cid}' in err_hint_text
+    expected_root_flag = f'--root={shlex.quote(str(imp_cli_root.resolve()))}'
+    assert f'CLI: library {expected_root_flag} work-record link-conversation --conversation {orig_cid}' in err_hint_text
     assert f'--project {ip_ids[0]}' in err_hint_text
     assert f'--project {ip_ids[1]}' in err_hint_text
     assert f'--note={shlex.quote(link_note_text)}' in err_hint_text
@@ -4147,11 +4358,10 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     with pytest.raises(ValueError, match='--resume'):
         _run_cli(imp_cli_root, 'work-record', 'show', ip_ids[0], '--resume')
 
-    # Run the EXACT emitted CLI hint (stripped of leading "library ") to prove it is directly runnable
-    # and preserves the original --note on ip_ids[1] without duplicating ip_ids[0] or linking V2!
-    cli_start = err_hint_text.index('CLI: library ') + len('CLI: library ')
-    cli_cmd_str = err_hint_text[cli_start:].rstrip(').')
-    resumed_link = _run_cli(imp_cli_root, *shlex.split(cli_cmd_str))
+    # Execute the EXACT emitted CLI command as-is (WITHOUT supplying --root separately, even while
+    # LIBRARY_ROOT points to decoy_root!) to prove it resolves straight to imp_cli_root and preserves --note!
+    resumed_link = _run_printed_cli_hint(err_hint_text)
+    assert not decoy_root.exists()
     assert resumed_link['linked_project_ids'] == [ip_ids[1]]
     assert resumed_link['already_linked_project_ids'] == [ip_ids[0]]
     imp_lib_check = Library(imp_cli_root)
@@ -4160,7 +4370,7 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         assert [c['conversation_id'] for c in rec_snap['linked_conversations']] == [orig_cid]
         assert rec_snap['linked_conversations'][0]['note'] == link_note_text
 
-    # Also verify partial unlink CLI hint preserves --reason and is directly runnable!
+    # Also verify partial unlink CLI hint preserves --root and --reason and is directly runnable as-is!
     unlink_reason_text = '- moved to separate anthology'
     monkeypatch.setattr(store_mod, '_open_ordinary_file', fail_second_import_link)
     with pytest.raises(PartialWorkRecordOperationError) as unlink_part_exc:
@@ -4178,11 +4388,10 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         )
     monkeypatch.setattr(store_mod, '_open_ordinary_file', real_open_ordinary)
     unlink_hint_text = str(unlink_part_exc.value)
-    assert f'CLI: library work-record unlink-conversation --conversation {orig_cid}' in unlink_hint_text
+    assert f'CLI: library {expected_root_flag} work-record unlink-conversation --conversation {orig_cid}' in unlink_hint_text
     assert f'--reason={shlex.quote(unlink_reason_text)}' in unlink_hint_text
-    u_start = unlink_hint_text.index('CLI: library ') + len('CLI: library ')
-    u_cmd_str = unlink_hint_text[u_start:].rstrip(').')
-    resumed_unlink = _run_cli(imp_cli_root, *shlex.split(u_cmd_str))
+    resumed_unlink = _run_printed_cli_hint(unlink_hint_text)
+    assert not decoy_root.exists()
     assert resumed_unlink['unlinked_record_ids' if 'unlinked_record_ids' in resumed_unlink else 'unlinked_project_ids'] == [ip_ids[1]]
     assert resumed_unlink['already_unlinked_project_ids'] == [ip_ids[0]]
     ip2_entries = work_record_store(imp_lib_check).entries(ip_ids[1])
@@ -4190,7 +4399,7 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     assert ip2_entries[-1].details['reason'] == unlink_reason_text
 
     # Also verify agent-attributed AND custom user-attributed partial link failures raise
-    # PartialWorkRecordOperationError (never AttributeError) with runnable --actor-* CLI hints!
+    # PartialWorkRecordOperationError (never AttributeError) with runnable --root + --actor-* CLI hints!
     agent_actor = Actor.agent('Codex Helper', actor_id='codex-1')
     monkeypatch.setattr(store_mod, '_open_ordinary_file', fail_second_import_link)
     with pytest.raises(PartialWorkRecordOperationError) as agent_part_exc:
@@ -4202,18 +4411,18 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         )
     monkeypatch.setattr(store_mod, '_open_ordinary_file', real_open_ordinary)
     agent_hint = str(agent_part_exc.value)
+    assert expected_root_flag in agent_hint
     assert '--actor-kind agent' in agent_hint
     assert "--actor-name='Codex Helper'" in agent_hint
     assert '--actor-id=codex-1' in agent_hint
-    a_start = agent_hint.index('CLI: library ') + len('CLI: library ')
-    a_cmd_str = agent_hint[a_start:].rstrip(').')
-    resumed_agent = _run_cli(imp_cli_root, *shlex.split(a_cmd_str))
+    resumed_agent = _run_printed_cli_hint(agent_hint)
+    assert not decoy_root.exists()
     assert resumed_agent['linked_project_ids'] == [ip_ids[1]]
     assert resumed_agent['already_linked_project_ids'] == [ip_ids[0]]
     agent_entry = work_record_store(imp_lib_check).entries(ip_ids[1])[-1]
     assert agent_entry.actor == agent_actor
 
-    # Custom non-default user actor on partial unlink preserves --actor-name and --actor-id too.
+    # Custom non-default user actor on partial unlink preserves --root, --actor-name, and --actor-id too.
     custom_user = Actor.user(name='Lead Researcher', actor_id='researcher-2')
     monkeypatch.setattr(store_mod, '_open_ordinary_file', fail_second_import_link)
     with pytest.raises(PartialWorkRecordOperationError) as user_part_exc:
@@ -4225,12 +4434,12 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         )
     monkeypatch.setattr(store_mod, '_open_ordinary_file', real_open_ordinary)
     user_hint = str(user_part_exc.value)
+    assert expected_root_flag in user_hint
     assert '--actor-kind' not in user_hint
     assert "--actor-name='Lead Researcher'" in user_hint
     assert '--actor-id=researcher-2' in user_hint
-    cu_start = user_hint.index('CLI: library ') + len('CLI: library ')
-    cu_cmd_str = user_hint[cu_start:].rstrip(').')
-    resumed_custom_user = _run_cli(imp_cli_root, *shlex.split(cu_cmd_str))
+    resumed_custom_user = _run_printed_cli_hint(user_hint)
+    assert not decoy_root.exists()
     assert resumed_custom_user['unlinked_project_ids'] == [ip_ids[1]]
     assert resumed_custom_user['already_unlinked_project_ids'] == [ip_ids[0]]
     cu_entry = work_record_store(imp_lib_check).entries(ip_ids[1])[-1]
@@ -4279,6 +4488,7 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         err_msg = r_uncertain.json()['error']
         assert 'may already be visible' in err_msg
         assert 'Reload the page' in err_msg
+        assert str(bad_list_root) not in err_msg
         # Also verify unprefixed HTML route returns HTTP 500 text/html with reload-before-retry guidance on unlink!
         uncertain_unlink_triggered = False
 
@@ -4306,6 +4516,7 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         assert 'text/html' in r_uncertain_html.headers['content-type']
         assert 'may already be visible' in r_uncertain_html.text
         assert 'Reload the page' in r_uncertain_html.text
+        assert str(bad_list_root) not in r_uncertain_html.text
 
     # Replace _conversations with a regular file to verify GET list routes return HTTP 400.
     shutil.rmtree(bl_store.base_dir / CONVERSATIONS_DIRNAME)
