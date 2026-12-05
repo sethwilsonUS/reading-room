@@ -958,6 +958,8 @@ def apply_review(
     validate_producer(producer)
     selected = list(dict.fromkeys(selected_fields))
     with writer(lib.state):
+        from .usage_migration import recover_pending_migrations_if_needed_locked
+        recover_pending_migrations_if_needed_locked(lib)
         context = review_context(lib, target_id)
         draft = _load(lib, target_id, context)
         receipt = next((r for r in draft.get('applications', []) if r['request_id'] == request_id), None)

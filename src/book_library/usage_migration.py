@@ -1877,13 +1877,34 @@ def _pick_canonical_title(counts: Counter[str]) -> str:
     return sorted(counts, key=_rank)[0]
 
 
+def _unique_active_series_by_title(store: dict[str, Any]) -> dict[str, str]:
+    """Return casefolded title -> series_id only when strictly one active Series has that title."""
+    grouped: dict[str, list[str]] = defaultdict(list)
+    for sid, item in store['series'].items():
+        if not item.get('archived'):
+            grouped[item['title'].casefold()].append(sid)
+    return {title_cf: sids[0] for title_cf, sids in grouped.items() if len(sids) == 1}
+
+
+def _unique_active_projects_by_key(store: dict[str, Any]) -> dict[tuple[str, str | None, str], str]:
+    """Return (parent_type, parent_id, casefolded title) -> project_id only when strictly one active Project matches."""
+    grouped: dict[tuple[str, str | None, str], list[str]] = defaultdict(list)
+    for pid, item in store['projects'].items():
+        if item.get('archived'):
+            continue
+        if item.get('course_id'):
+            key: tuple[str, str | None, str] = ('course', item['course_id'], item['title'].casefold())
+        elif item.get('series_id'):
+            key = ('series', item['series_id'], item['title'].casefold())
+        else:
+            key = ('standalone', None, item['title'].casefold())
+        grouped[key].append(pid)
+    return {proj_key: pids[0] for proj_key, pids in grouped.items() if len(pids) == 1}
+
+
 def _canonicalize_proposed_titles(mappings: list[dict[str, Any]], store: dict[str, Any]) -> None:
     """Unify case-only collisions across proposed new Series and Project titles."""
-    active_series_id_by_title: dict[str, str] = {
-        item['title'].casefold(): sid
-        for sid, item in store['series'].items()
-        if not item.get('archived')
-    }
+    active_series_id_by_title = _unique_active_series_by_title(store)
 
     # First unify any case-only collisions on proposed new Series titles.
     series_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -2865,11 +2886,7 @@ def _validate_plan_document(
     validated_mappings: dict[str, dict[str, Any]] = {}
     new_series_casing: dict[str, str] = {}
     new_project_casing: dict[tuple[str, str, str], str] = {}
-    active_series_id_by_title: dict[str, str] = {
-        item['title'].casefold(): sid
-        for sid, item in store['series'].items()
-        if not item.get('archived')
-    }
+    active_series_id_by_title = _unique_active_series_by_title(store)
 
     for idx, entry in enumerate(raw_mappings):
         if not isinstance(entry, dict):
@@ -3576,22 +3593,12 @@ def apply_usage_migration(
         migration_id = validated['migration_id']
 
         # Build the complete updated projects store in memory first.
+        # Only auto-reuse a pre-existing active Series or Project by casefolded title when strictly one
+        # pre-existing active record matches that key; when multiple pre-existing active records collide
+        # and the plan leaves series_id/project_id unset, create one new record and reuse it within this apply.
         new_store = copy.deepcopy(store)
-        active_series_by_title: dict[str, str] = {
-            item['title'].casefold(): sid
-            for sid, item in new_store['series'].items()
-            if not item.get('archived')
-        }
-        active_project_by_key: dict[tuple[str, str | None, str], str] = {}
-        for pid, item in new_store['projects'].items():
-            if item.get('archived'):
-                continue
-            if item.get('course_id'):
-                active_project_by_key[('course', item['course_id'], item['title'].casefold())] = pid
-            elif item.get('series_id'):
-                active_project_by_key[('series', item['series_id'], item['title'].casefold())] = pid
-            else:
-                active_project_by_key[('standalone', None, item['title'].casefold())] = pid
+        active_series_by_title = _unique_active_series_by_title(new_store)
+        active_project_by_key = _unique_active_projects_by_key(new_store)
 
         created_series_ids: list[str] = []
         reused_series_ids: list[str] = []

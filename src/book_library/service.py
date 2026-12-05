@@ -1195,6 +1195,8 @@ class Library:
             cleaned_signature=request_signature
         clean_data={k:v for k,v in data.items() if k not in (*self._INTERNAL_CURATION_KEYS,'request_id')}
         with writer(self.state):
+            from .usage_migration import recover_pending_migrations_if_needed_locked
+            recover_pending_migrations_if_needed_locked(self)
             if cleaned_request_id is not None:
                 existing_rec=next((e for e in self._curation() if e.get('request_id')==cleaned_request_id),None)
                 if existing_rec is not None:
@@ -1300,6 +1302,8 @@ class Library:
                 raise ValueError('Annotation request_signature must be a valid identifier.')
             cleaned_signature=request_signature
         with writer(self.state):
+            from .usage_migration import recover_pending_migrations_if_needed_locked
+            recover_pending_migrations_if_needed_locked(self)
             existing_rec=next((e for e in self._curation() if e.get('request_id')==request_id),None)
             if existing_rec is None:
                 return None

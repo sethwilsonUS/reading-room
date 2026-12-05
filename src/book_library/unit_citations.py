@@ -138,6 +138,8 @@ def create_selection(
     validate_producer(producer)
 
     with writer(lib.state):
+        from .usage_migration import recover_pending_migrations_if_needed_locked
+        recover_pending_migrations_if_needed_locked(lib)
         unit, work, blocks, _ = _load_unit(lib, unit_id)
         ranges, chosen = _ranges(blocks, source_ranges)
         files = _verify_files(lib, work, chosen)
