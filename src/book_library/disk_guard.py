@@ -1318,8 +1318,6 @@ def _scan_sources(lib, catalog: dict) -> tuple[int, int, set[str], dict[str, int
         match = bypath.get(source)
         fid = match[0] if match is not None else None
         record = match[1] if match is not None else None
-        if fid is None or not (record and record.get('available') and record.get('state') == 'ready'):
-            pending_unready_count += 1
         same_source = bool(
             record
             and record.get('size') == info.get('size')
@@ -1328,7 +1326,16 @@ def _scan_sources(lib, catalog: dict) -> tuple[int, int, set[str], dict[str, int
         )
         cache_path = _safe_child(extractions_dir, record.get('cache') if record else None)
         cache_ok = bool(cache_path is not None and _plain_file_size(cache_path) > 0)
-        if not (same_source and cache_ok and record.get('state') == 'ready' and record.get('extract_version') == EXTRACT_VERSION):
+        settled_needs_ocr = bool(
+            same_source
+            and cache_ok
+            and record.get('available')
+            and record.get('state') == 'needs_ocr'
+            and record.get('extract_version') == EXTRACT_VERSION
+        )
+        if fid is None or not (record and record.get('available') and (record.get('state') == 'ready' or settled_needs_ocr)):
+            pending_unready_count += 1
+        if not (same_source and cache_ok and record.get('state') in ('ready', 'needs_ocr') and record.get('extract_version') == EXTRACT_VERSION):
             pending += size
             if fid is not None:
                 stale_fids.add(fid)
@@ -2102,7 +2109,7 @@ def exact_build_needed(lib, *, rebuild: bool = False) -> bool:
         )
         cache_path = _safe_child(lib.state / 'extractions', record.get('cache') if record else None)
         cache_present = bool(cache_path is not None and _plain_file_size(cache_path) > 0)
-        if not (same_source and cache_present and record.get('state') == 'ready' and record.get('extract_version') == EXTRACT_VERSION):
+        if not (same_source and cache_present and record.get('state') in ('ready', 'needs_ocr') and record.get('extract_version') == EXTRACT_VERSION):
             return True
         if not record.get('available'):
             return True

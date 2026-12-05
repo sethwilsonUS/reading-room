@@ -27,6 +27,7 @@ pyobjc-framework-Quartz==13.0; sys_platform == "darwin"
 pyobjc-framework-Security==13.0; sys_platform == "darwin"
 pyobjc-framework-UniformTypeIdentifiers==13.0; sys_platform == "darwin"
 pyobjc-framework-WebKit==13.0; sys_platform == "darwin"
+pypdf==6.21.4
 pywebview==6.2.1; sys_platform == "darwin"
 regex==2026.9.29
 requests==2.34.2

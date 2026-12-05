@@ -316,29 +316,36 @@ def _render_extent(lib, work, section, blocks, edits, *, passage_id=None, compon
         if component:
             bibliography = component['bibliography']
         resolved = None
+        locator_warnings = []
         if locator is None and bibliography.get('type') != 'scripture':
-            candidate = citations._locator(lib, {}, blocks, section, None, [])
+            candidate = citations._locator(lib, {}, blocks, section, None, locator_warnings)
             if candidate['origin'] == 'source_page_markers':
                 # Verified endnotes may be far from the body. Express disjoint
                 # printed pages as disjoint ranges, never a misleading envelope.
                 pages = list(dict.fromkeys(str(b['locator']['page']) for b in blocks
                              if Path(b.get('path', '')).suffix.lower() == '.epub' and b.get('locator', {}).get('page')))
-                if pages and all(p.isdecimal() for p in pages) and [int(p) for p in pages] == sorted(int(p) for p in pages):
-                    runs = []
-                    for page in pages:
-                        if runs and int(page) == int(runs[-1][-1]) + 1:
-                            runs[-1].append(page)
-                        else:
-                            runs.append([page])
-                    value = ', '.join(run[0] if len(run) == 1 else run[0] + '–' + run[-1] for run in runs)
-                    if len(value) <= 500:
-                        candidate.update(value=value, display=value, source_labels=pages)
+                if pages:
+                    value = citations._format_page_labels(pages)
+                    candidate.update(value=value, display=value, source_labels=pages)
                 resolved = candidate
                 locator = {k: candidate[k] for k in ('type', 'value', 'verified', 'evidence')}
+            elif candidate['origin'] in citations.PDF_PAGE_EVIDENCE_ORIGINS and not bibliography.get('locator'):
+                resolved = candidate
+                override_candidate = {k: candidate[k] for k in ('type', 'value', 'verified', 'evidence')}
+                try:
+                    citations.validate_locator(override_candidate)
+                    locator = override_candidate
+                except ValueError:
+                    resolved = None
+                    locator_warnings.clear()
         result = citations._cite_passage(context, fake_id, locator, _segment=component)
     if resolved:
         result['locator'] = resolved
         result['metadata']['locator'] = resolved
+        if resolved.get('origin') in citations.PDF_PAGE_EVIDENCE_ORIGINS:
+            result['source_identity']['locator'] = resolved
+        if locator_warnings:
+            result['warnings'] = list(dict.fromkeys([*locator_warnings, *result['warnings']]))[:30]
         result['review_fields'] = [f for f in result['review_fields'] if f != 'locator.coverage']
         result['warnings'] = [w for w in result['warnings'] if '2,000 source blocks' not in w and 'source-block inspection limit' not in w]
         result.update(ready=not(result['missing_fields'] or result['review_fields']), needs_review=bool(result['missing_fields'] or result['review_fields']))

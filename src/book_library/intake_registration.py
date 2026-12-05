@@ -15,7 +15,7 @@ from zipfile import BadZipFile, ZipFile
 
 from .storage import atomic_json, digest, now, read_json, stable, writer
 
-FORMATS = {'.epub', '.docx'}
+FORMATS = {'.epub', '.docx', '.pdf'}
 METADATA = {'title', 'author', 'authors', 'editors', 'translators', 'publisher', 'publication_year',
             'edition', 'volume', 'volume_title', 'isbn', 'source_url', 'catalog_title', 'catalog_isbn',
             'catalog_discrepancy', 'format', 'edition_verification', 'coverage'}
@@ -93,7 +93,7 @@ def _context(value):
     provenance = copy.deepcopy(raw.get('provenance', {}))
     if not isinstance(provenance, dict):
         raise ValueError('Acquisition provenance must be an object.')
-    for key in ('source_file', 'source_sha256', 'source_bytes', 'archive_path', 'archive_sha256', 'archive_bytes', 'downloaded_at', 'format_reason', 'license', 'license_type', 'source_type', 'licensed_library', 'institutional_license'):
+    for key in ('source_file', 'source_sha256', 'source_bytes', 'archive_path', 'archive_sha256', 'archive_bytes', 'downloaded_at', 'format_reason', 'license', 'license_type', 'source_type', 'institution', 'licensed_library', 'institutional_license'):
         if key in raw:
             provenance[key] = raw[key]
     from .ai_permissions import parse_context_permission
@@ -190,11 +190,11 @@ def _prepare_intake_files(lib, path, context=None):
         paths = [resolved_path] if resolved_path.is_file() else [p for p in resolved_path.rglob('*') if p.is_file() and not any(part.startswith('.') for part in p.relative_to(resolved_path).parts) and p.suffix.lower() in FORMATS]
         if len({p.parent for p in paths}) > 1:
             raise ValueError('Several source folders were found. Choose one book folder or supply its exact ordered parts.')
-        if sum(p.suffix.lower() == '.epub' for p in paths) > 1 or len({p.suffix.lower() for p in paths}) > 1:
+        if sum(p.suffix.lower() in {'.epub', '.pdf'} for p in paths) > 1 or len({p.suffix.lower() for p in paths}) > 1:
             raise ValueError('Several possible copies were found. Provide the exact ordered files for one book.')
         selected = [{'path': str(p)} for p in sorted(paths, key=_natural)]
     if not selected or len(selected) > 1000:
-        raise ValueError('Choose between one and 1000 EPUB or Word parts for one book.')
+        raise ValueError('Choose between one and 1000 EPUB, Word, or PDF parts for one book.')
     files = []
     for order, item in enumerate(selected):
         if not isinstance(item, dict) or not item.get('path'):
@@ -202,7 +202,7 @@ def _prepare_intake_files(lib, path, context=None):
         original = Path(item['path']).expanduser()
         file_path = _regular(original)
         if file_path.suffix.lower() not in FORMATS or not _inside(file_path, resolved_path) or not _inside(file_path, lib.root) or any(p.startswith('.') for p in file_path.relative_to(lib.root).parts):
-            raise ValueError('Every selected EPUB or Word file must be inside the requested book path.')
+            raise ValueError('Every selected EPUB, Word, or PDF file must be inside the requested book path.')
         file_stat = file_path.stat()
         sha = digest(file_path)
         if item.get('sha256') not in (None, sha) or item.get('bytes') not in (None, file_stat.st_size):
@@ -274,12 +274,12 @@ def resolve_intake_registration(lib, prepared):
             pending['aliases'] = aliases
     folder = catalog['works'][next(iter(work_ids))]['folder'] if work_ids else str(path.parent if path.is_file() else path)
     identity = stable('source', folder, *[f['sha256'] for f in files])
+    from .ai_permissions import _is_safe_id, _iter_json_dir, _read_json_nofollow
     if not context:
-        from .ai_permissions import _is_safe_id
         prior_acquisitions = []
-        for prior_path in sorted((lib.state / 'acquisitions').glob('*.json')):
+        for prior_path in _iter_json_dir(lib.state / 'acquisitions'):
             try:
-                prior = read_json(prior_path, {})
+                prior = _read_json_nofollow(prior_path, None, label='Acquisition record')
             except (OSError, ValueError):
                 continue
             if not isinstance(prior, dict) or not _is_safe_id(prior.get('id')):
@@ -307,8 +307,18 @@ def resolve_intake_registration(lib, prepared):
                 return work_matches[0], pending
     record_id = stable('acquisition', identity, supplied['provider'], supplied.get('provider_id') or '')
     record_path = lib.state / 'acquisitions' / (record_id + '.json')
-    existing = read_json(record_path)
-    if existing:
+    missing = object()
+    try:
+        existing = _read_json_nofollow(record_path, missing, label='Acquisition record')
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            'Existing acquisition record is unreadable or invalid; inspect it before replacing.'
+        ) from exc
+    if existing is not missing:
+        if not isinstance(existing, dict) or not existing:
+            raise ValueError(
+                'Existing acquisition record is unreadable or invalid; inspect it before replacing.'
+            )
         changed = any(existing.get('supplied_metadata', existing.get('metadata', {})).get(key) != value for key, value in supplied['metadata'].items())
         changed = changed or any(value and value != existing.get(key) for key, value in
                                 ((key, supplied[key]) for key in ('inspection_evidence', 'discrepancies')))
@@ -354,22 +364,72 @@ def register_intake(lib, path, context=None):
         return record
 
 
+LICENSE_PROVENANCE_KEYS = (
+    'format_reason',
+    'license',
+    'license_type',
+    'source_type',
+    'institution',
+    'licensed_library',
+    'institutional_license',
+    'source_url',
+)
+
+
 def acquisition_books(lib):
     """Adapt canonical records to the existing identity/bootstrap pipeline."""
+    from .ai_permissions import _iter_json_dir, _read_json_nofollow
     result = []
-    for path in sorted((lib.state / 'acquisitions').glob('*.json')):
-        record = read_json(path, {})
-        if record.get('schema_version') != 1 or not record.get('files'):
+    for path in _iter_json_dir(lib.state / 'acquisitions'):
+        try:
+            record = _read_json_nofollow(path, None, label='Acquisition record')
+        except (OSError, ValueError):
+            continue
+        if (
+            not isinstance(record, dict)
+            or record.get('schema_version') != 1
+            or not isinstance(record.get('metadata'), dict)
+            or not isinstance(record.get('files'), list)
+            or not record['files']
+            or not isinstance(record.get('folder'), str)
+            or not record['folder']
+            or not isinstance(record.get('id'), str)
+            or not record['id']
+        ):
+            continue
+        if not all(isinstance(item, dict) and isinstance(item.get('path'), str) and item['path'] for item in record['files']):
             continue
         metadata = copy.deepcopy(record['metadata'])
-        metadata.update(folder=record['folder'], files=copy.deepcopy(record['files']),
-                        acquisition_provider=record['provider'], acquisition_source_label=record['source_label'],
-                        acquisition_context={'inspection_evidence': record.get('inspection_evidence', []),
-                                             'discrepancies': record.get('discrepancies', [])},
-                        _intake_acquisition_id=record['id'], _provider=record['provider'], _provider_id=record.get('provider_id'))
-        if isinstance(record.get('provenance'), dict) and record['provenance']:
-            metadata['_provenance'] = copy.deepcopy(record['provenance'])
-        if record['provider'] == 'bookshare' and record.get('provider_id'):
+        if not isinstance(metadata.get('title'), str) or not metadata['title']:
+            continue
+        provider = record.get('provider') if isinstance(record.get('provider'), str) and record['provider'] else 'local'
+        source_label = record.get('source_label') if isinstance(record.get('source_label'), str) else provider
+        raw_prov = record.get('provenance')
+        license_prov = (
+            {
+                key: copy.deepcopy(raw_prov[key])
+                for key in LICENSE_PROVENANCE_KEYS
+                if key in raw_prov
+            }
+            if isinstance(raw_prov, dict)
+            else {}
+        )
+        metadata.update(
+            folder=record['folder'],
+            files=copy.deepcopy(record['files']),
+            acquisition_provider=provider,
+            acquisition_source_label=source_label,
+            acquisition_context={
+                'inspection_evidence': record.get('inspection_evidence', []) if isinstance(record.get('inspection_evidence'), list) else [],
+                'discrepancies': record.get('discrepancies', []) if isinstance(record.get('discrepancies'), list) else [],
+            },
+            _intake_acquisition_id=record['id'],
+            _provider=provider,
+            _provider_id=record.get('provider_id'),
+        )
+        if license_prov:
+            metadata['_provenance'] = license_prov
+        if provider == 'bookshare' and record.get('provider_id'):
             metadata['bookshare_id'] = record['provider_id']
         result.append(metadata)
     return result

@@ -52,6 +52,7 @@ _FIELDS = set(SCHEMA['text_fields'] + SCHEMA['name_fields'] + ['type', 'locator'
 _NAME_FIELDS = set(SCHEMA['name_fields'])
 _LOCATOR_TYPES = set(SCHEMA['locator_types'])
 _BAD_HEADINGS = re.compile(r'^(?:front matter|(?:table of )?contents|list of (?:figures|illustrations|tables)|index|untitled)$', re.I)
+FORBIDDEN_PAGE_LABEL_RE = block_records.FORBIDDEN_PAGE_LABEL_RE
 
 
 def _text(value, limit=2000):
@@ -79,8 +80,8 @@ def validate_locator(value):
         raise ValueError('Locator evidence must be text of at most 4000 characters.')
     if value.get('verified') and not _text(value.get('evidence')):
         raise ValueError('A verified locator requires source evidence.')
-    if value.get('type') == 'page' and re.search(r'\b(block|paragraph|position|location|offset|rendered)\b', value['value'], re.I):
-        raise ValueError('Extraction and layout positions cannot be used as printed page numbers.')
+    if value.get('type') == 'page' and FORBIDDEN_PAGE_LABEL_RE.search(value['value']):
+        raise ValueError('Extraction, layout, and PDF page indices cannot be used as printed page numbers.')
 
 
 def validate_bibliography(value):
@@ -206,6 +207,23 @@ def _provenance(event, field, fallback=None):
     return {'origin': 'acquisition_catalog', 'status': 'candidate', 'evidence': _text(fallback, 4000)}
 
 
+def _format_page_labels(pages):
+    if all(p.isdecimal() for p in pages) and [int(p) for p in pages] == sorted(int(p) for p in pages):
+        runs = []
+        for page in pages:
+            if runs and int(page) == int(runs[-1][-1]) + 1:
+                runs[-1].append(page)
+            else:
+                runs.append([page])
+        value = ', '.join(run[0] if len(run) == 1 else run[0] + '–' + run[-1] for run in runs)
+        if len(value) <= 500:
+            return value
+    return ', '.join(pages[:20])[:500]
+
+
+PDF_PAGE_EVIDENCE_ORIGINS = frozenset({'pdf_page_labels', 'pdf_printed_folio', 'pdf_page_evidence'})
+
+
 def _locator(lib, row, block_rows, section, override, warnings):
     if override is not None:
         validate_locator(override)
@@ -216,29 +234,117 @@ def _locator(lib, row, block_rows, section, override, warnings):
         result['display'] = labels[result['type']] + result['value']
         return result
     pages = []
+    pdf_labels = []
+    pdf_sources = set()
+    pdf_pages = []
+    pdf_has_conflict = False
+    pdf_rejected_label = False
+    has_pdf_blocks = False
+    pdf_has_unlabelled = False
     for raw in block_rows:
         block = block_records.decode_block_row(raw)
         # A terminal marker announces the next page but is not content on it.
         # Following text/image blocks inherit its label and count normally.
         if block.get('kind') == 'pagebreak':
             continue
-        # extractor v2 locator.page means an explicit EPUB marker, never Word layout.
-        if Path(block.get('path', '')).suffix.lower() == '.epub' and block.get('locator', {}).get('page'):
-            page = _text(block['locator']['page'], 100)
+        suffix = Path(block.get('path', '')).suffix.lower()
+        loc = block.get('locator') or {}
+        # extractor v2 locator.page means an explicit EPUB marker, never Word layout or PDF index.
+        if suffix == '.epub' and loc.get('page'):
+            page = _text(loc['page'], 100)
             if page not in pages:
                 pages.append(page)
+        elif suffix == '.pdf':
+            has_pdf_blocks = True
+            pdf_idx = loc.get('pdf_page')
+            if isinstance(pdf_idx, int) and not isinstance(pdf_idx, bool) and pdf_idx not in pdf_pages:
+                pdf_pages.append(pdf_idx)
+            ev = loc.get('printed_page_evidence')
+            if isinstance(ev, dict) and _text(ev.get('label'), 100):
+                label = _text(ev['label'], 100)
+                if FORBIDDEN_PAGE_LABEL_RE.search(label):
+                    pdf_rejected_label = True
+                    pdf_has_unlabelled = True
+                    continue
+                if label not in pdf_labels:
+                    pdf_labels.append(label)
+                if ev.get('source') in ('pdf_page_labels', 'printed_folio'):
+                    pdf_sources.add(ev['source'])
+                if ev.get('conflict'):
+                    pdf_has_conflict = True
+            else:
+                pdf_has_unlabelled = True
     if pages:
         if all(p.isdecimal() for p in pages) and [int(p) for p in pages] == sorted(int(p) for p in pages):
             value = pages[0] if len(pages) == 1 else pages[0] + '–' + pages[-1]
         else:
             value = ', '.join(pages[:20])
         return {'type': 'page', 'value': value, 'display': value, 'verified': True, 'origin': 'source_page_markers', 'evidence': 'Explicit EPUB page labels attached to the selected passage; not reflow or extraction ordinals.', 'source_labels': pages[:20]}
+    if pdf_rejected_label:
+        warnings.append(
+            'Ignored a PDF page label that refers to a PDF page index or layout position rather than a printed page.'
+        )
+    if pdf_labels:
+        value = _format_page_labels(pdf_labels)
+        if pdf_sources == {'pdf_page_labels'}:
+            origin = 'pdf_page_labels'
+            source_desc = 'PDF page labels'
+        elif pdf_sources == {'printed_folio'}:
+            origin = 'pdf_printed_folio'
+            source_desc = 'detected printed folios'
+        else:
+            origin = 'pdf_page_evidence'
+            source_desc = 'PDF page labels and detected printed folios'
+        evidence_text = (
+            f'Unverified printed page evidence from {source_desc} (pending verification; distinct from '
+            'PDF page indices). Verify against the printed page before citing.'
+        )
+        warnings.append(
+            f'Printed page locator comes from {source_desc} and is pending verification against the '
+            'source copy before submission.'
+        )
+        if pdf_has_conflict:
+            warnings.append(
+                'PDF page labels and detected printed folios disagreed on at least one page in this '
+                'span; verify the actual printed page.'
+            )
+        if pdf_has_unlabelled:
+            warnings.append(
+                'Printed page evidence covers only part of this span; verify complete printed page '
+                'numbers against the PDF.'
+            )
+        return {
+            'type': 'page',
+            'value': value,
+            'display': value,
+            'verified': False,
+            'status': 'pending_verification',
+            'origin': origin,
+            'evidence': evidence_text,
+            'source_labels': pdf_labels[:20],
+            'pdf_pages': pdf_pages[:20],
+            **({'has_conflict': True} if pdf_has_conflict else {}),
+            **({'partial_coverage': True} if pdf_has_unlabelled else {}),
+        }
     heading = _text(section.get('title'), 500)
     if heading and not _BAD_HEADINGS.fullmatch(heading) and len(heading) < 300:
-        warnings.append('No fixed page marker is available. This citation uses the indexed section heading; verify that heading in the source before submission.')
-        return {'type': 'section', 'value': heading, 'display': 'sec. “' + heading + '”', 'verified': False, 'origin': 'indexed_heading', 'evidence': 'Source-derived heading; may be provisional or broader than the quoted passage.'}
-    warnings.append('No reliable page or section locator is recorded. Extraction blocks and Word layout pages are not scholarly page numbers.')
-    return {'type': None, 'value': None, 'display': '', 'verified': False, 'origin': 'unavailable', 'evidence': ''}
+        if has_pdf_blocks:
+            warnings.append(
+                'No printed page label or folio was detected in this PDF; PDF page indices are not '
+                'printed pages. This citation uses the indexed section heading; verify that heading '
+                'in the source before submission.'
+            )
+        else:
+            warnings.append('No fixed page marker is available. This citation uses the indexed section heading; verify that heading in the source before submission.')
+        return {'type': 'section', 'value': heading, 'display': 'sec. “' + heading + '”', 'verified': False, 'origin': 'indexed_heading', 'evidence': 'Source-derived heading; may be provisional or broader than the quoted passage.', **({'pdf_pages': pdf_pages[:20]} if pdf_pages else {})}
+    if has_pdf_blocks:
+        warnings.append(
+            'No printed page label, folio, or section locator is recorded for this PDF. Extraction '
+            'blocks, Word layout pages, and PDF page indices are not scholarly page numbers.'
+        )
+    else:
+        warnings.append('No reliable page or section locator is recorded. Extraction blocks and Word layout pages are not scholarly page numbers.')
+    return {'type': None, 'value': None, 'display': '', 'verified': False, 'origin': 'unavailable', 'evidence': '', **({'pdf_pages': pdf_pages[:20]} if pdf_pages else {})}
 
 
 def _sentence(text):
@@ -588,7 +694,7 @@ def _cite_passage(lib, passage_id, locator=None, _segment=None):
     file_ids = json.loads(row['data'])['file_ids']
     files = [cat['files'][fid] for fid in file_ids]
     formats = list(dict.fromkeys(Path(f['path']).suffix.lower().lstrip('.') for f in files))
-    format_name = _text(field('format')) or ('EPUB' if formats == ['epub'] else ('Bookshare Word edition' if meta.get('bookshare_id') else 'Microsoft Word document') if formats == ['docx'] else 'Electronic edition')
+    format_name = _text(field('format')) or ('EPUB' if formats == ['epub'] else 'PDF' if formats == ['pdf'] else ('Bookshare Word edition' if meta.get('bookshare_id') else 'Microsoft Word document') if formats == ['docx'] else 'Electronic edition')
     if 'url' in wb and canonical_url and not _verified(work_event, 'url'):
         review.append('url')
     if doi and not _verified(work_event, 'doi'):

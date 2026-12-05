@@ -109,8 +109,8 @@ def test_registration_rejects_outside_paths_symlinks_unsupported_and_wrong_hash(
         register_intake(lib, outside)
     linked = root / 'linked.docx'; linked.symlink_to(outside)
     with pytest.raises(ValueError): register_intake(lib, linked)
-    pdf = root / 'Book.pdf'; pdf.write_bytes(b'%PDF')
-    with pytest.raises(ValueError): register_intake(lib, pdf)
+    unsupported = root / 'Book.rtf'; unsupported.write_bytes(b'{\\rtf1}')
+    with pytest.raises(ValueError): register_intake(lib, unsupported)
     path = docx(root / 'Book' / 'Book.docx', ['Valid.'])
     with pytest.raises(ValueError, match='fingerprint'):
         register_intake(lib, path, {'files': [{'path': str(path), 'sha256': 'wrong'}]})

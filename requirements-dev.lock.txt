@@ -35,6 +35,7 @@ pyobjc-framework-Quartz==13.0; sys_platform == "darwin"
 pyobjc-framework-Security==13.0; sys_platform == "darwin"
 pyobjc-framework-UniformTypeIdentifiers==13.0; sys_platform == "darwin"
 pyobjc-framework-WebKit==13.0; sys_platform == "darwin"
+pypdf==6.21.4
 pyproject-hooks==1.3.3
 pytest==9.2.0
 pytest-xdist==3.8.0

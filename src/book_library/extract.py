@@ -1,4 +1,4 @@
-"""Complete, read-only text extraction with source locators for DOCX and EPUB."""
+"""Complete, read-only text extraction with source locators for DOCX, EPUB, and text-layer PDF."""
 
 from __future__ import annotations
 
@@ -704,14 +704,20 @@ class _Epub:
 def extract_file(path: Path) -> dict:
     """Extract all supported text blocks; never mutate a source or read image bytes.
 
-    Paragraph/element ordinals are navigation locators, not printed pages.
-    ``locator.page`` is present only for an explicitly labelled EPUB page marker.
+    Paragraph/element ordinals and ``locator.pdf_page`` are navigation locators,
+    not printed pages. ``locator.page`` is present only for an explicitly
+    labelled EPUB page marker; PDF printed page labels and detected folios live
+    under ``locator.printed_page_evidence`` as unverified page evidence.
     Package metadata is unverified bibliographic evidence. Fatal structural or
     unsafe-package errors raise ``ExtractionError``; source coverage gaps appear
     in ``warnings``. No external resources are fetched.
     """
+    file_path = Path(path)
+    if file_path.suffix.lower() == ".pdf":
+        from .pdf_extract import extract_pdf
+        return extract_pdf(file_path)
     try:
-        package = _Package(Path(path))
+        package = _Package(file_path)
         try:
             if "word/document.xml" in package.names:
                 output = _Output("docx")
@@ -720,7 +726,7 @@ def extract_file(path: Path) -> dict:
                 output = _Output("epub")
                 _Epub(package, output).extract()
             else:
-                raise ExtractionError("Expected a DOCX or EPUB package")
+                raise ExtractionError("Expected a DOCX, EPUB, or PDF package")
             return output.finish()
         finally:
             package.zip.close()

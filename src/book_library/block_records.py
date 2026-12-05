@@ -19,6 +19,13 @@ BLOCK_FORMAT = 'normalized_v1'
 COMPACT_RECORD_PREFIX = '!br:'
 
 _VERSION_TOKEN_RE = re.compile(r'^(?:0|[1-9][0-9]*)$')
+FORBIDDEN_PAGE_LABEL_RE = re.compile(
+    r'(?:^|[^a-z0-9])(?:'
+    r'(?:blocks?|paragraphs?|positions?|locations?|offsets?|rendered)(?:$|[^a-z])'
+    r'|pdf(?:\s*[-_./:#]*\s*(?:pages?|pgs?\.?|pp?\.?|index(?:es|ed)?|indices|num(?:ber)?s?|\d)|$|[^a-z])'
+    r')',
+    re.I,
+)
 _BLOCK_COLUMNS = 'id, work_id, section_id, ordinal, file_id, text, data'
 _QUALIFIED_BLOCK_COLUMNS = (
     'b.id, b.work_id, b.section_id, b.ordinal, b.file_id, b.text, b.data'
@@ -92,8 +99,22 @@ def format_block_location(
     parts = [Path(file_path).name]
     if loc.get('member'):
         parts.append(str(loc['member']))
+    raw_pdf_page = loc.get('pdf_page')
+    pdf_page = raw_pdf_page if isinstance(raw_pdf_page, int) and not isinstance(raw_pdf_page, bool) and raw_pdf_page > 0 else None
     if loc.get('page'):
         parts.append('page ' + str(loc['page']))
+    elif isinstance(loc.get('printed_page_evidence'), Mapping) and loc['printed_page_evidence'].get('label'):
+        ev = loc['printed_page_evidence']
+        label = str(ev['label']).strip()
+        if label and not FORBIDDEN_PAGE_LABEL_RE.search(label):
+            suffix = f' (pending verification; PDF page {pdf_page})' if pdf_page else ' (pending verification)'
+            parts.append('printed page ' + label + suffix)
+        elif pdf_page:
+            parts.append('PDF page ' + str(pdf_page))
+        else:
+            parts.append('block ' + str((0 if ordinal is None else ordinal) + 1))
+    elif pdf_page:
+        parts.append('PDF page ' + str(pdf_page))
     elif page:
         parts.append('page ' + str(page))
     else:

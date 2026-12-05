@@ -41,6 +41,7 @@ Regenerate this inventory after installing the locked dependencies with `.venv/b
 | pyobjc-framework-Security | 13.0 | MIT |
 | pyobjc-framework-UniformTypeIdentifiers | 13.0 | MIT |
 | pyobjc-framework-WebKit | 13.0 | MIT |
+| pypdf | 6.21.4 | BSD-3-Clause |
 | pywebview | 6.2.1 | BSD License |
 | regex | 2026.9.29 | Apache-2.0 AND CNRI-Python |
 | requests | 2.34.2 | Apache-2.0 |

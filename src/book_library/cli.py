@@ -196,6 +196,25 @@ def _prepare_cli_context(lib, args, *, event_project_id=None, has_event_project_
     return project_id, actor, checkpoint
 
 
+def _prompt_pdf_ai_permission():
+    print(
+        'This PDF intake does not identify a licensed library source.\n'
+        'Choose durable AI processing permission: local-only or external-allowed.',
+        file=sys.stderr,
+    )
+    try:
+        raw = input('AI processing permission [local-only]: ').strip().lower()
+    except EOFError as exc:
+        raise ValueError(
+            'PDF intake requires an AI processing permission. Pass --ai-permission local-only or --ai-permission external-allowed.'
+        ) from exc
+    if raw in ('', 'local', 'local-only', 'local_only', 'l'):
+        return 'local_only', 'intake_default' if not raw else 'user_choice'
+    if raw in ('external', 'external-allowed', 'external_allowed', 'e'):
+        return 'external_allowed', 'user_choice'
+    raise ValueError('Choose local-only or external-allowed for AI processing permission.')
+
+
 def run(args):
     lib=Library(args.root)
     if args.command in {'init','doctor','demo','autostart'}:
@@ -233,8 +252,19 @@ def run(args):
             )
             if args.action=='add':
                 if not args.path: raise ValueError('Provide --path for one book file or folder.')
-                if args.context and args.context.stat().st_size>1_000_000: raise ValueError('Intake context must be at most one million bytes.')
-                return lib.intake(args.path,json.loads(args.context.read_text()) if args.context else None,review_metadata=args.review_metadata,local_only=args.local_only,ai_permission=args.ai_permission,ai_permission_reason=args.ai_permission_reason,ai_permission_origin=args.ai_permission_origin,confirm_less_restrictive=args.confirm_less_restrictive)
+                if args.context:
+                    from .ai_policy import read_strict_text
+                    context_data=_parse_cli_json(read_strict_text(args.context,'Intake context',max_bytes=1_000_000),'Intake context')
+                else:
+                    context_data=None
+                from .ai_permissions import PermissionRequiredError
+                try:
+                    return lib.intake(args.path,context_data,review_metadata=args.review_metadata,local_only=args.local_only,ai_permission=args.ai_permission,ai_permission_reason=args.ai_permission_reason,ai_permission_origin=args.ai_permission_origin,confirm_less_restrictive=args.confirm_less_restrictive)
+                except PermissionRequiredError:
+                    if args.json or args.ai_permission is not None or not sys.stdin.isatty():
+                        raise
+                    chosen_permission,chosen_origin=_prompt_pdf_ai_permission()
+                    return lib.intake(args.path,context_data,review_metadata=args.review_metadata,local_only=args.local_only,ai_permission=chosen_permission,ai_permission_reason=args.ai_permission_reason,ai_permission_origin=args.ai_permission_origin or chosen_origin,confirm_less_restrictive=args.confirm_less_restrictive)
             if not args.intake_id: raise ValueError('Provide the intake identifier from intake status.')
             if args.action=='review': return lib.review_intake(args.intake_id,expected_version=args.version)
             if args.action=='pause': return lib.pause_intake(args.intake_id,expected_version=args.version)
