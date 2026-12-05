@@ -352,6 +352,26 @@ def format_report_text(report: dict[str, Any]) -> str:
         evaluated_q = overall.get('evaluated_queries', 0)
         answerable_q = overall.get('answerable_queries', 0)
         lines.append(f'- Engine {name} (evaluated {evaluated_q}/{answerable_q}): MRR={mrr_str}; ' + ', '.join(hits) + f'; latency {lat_str}')
+        meta = engine.get('metadata') if isinstance(engine.get('metadata'), dict) else {}
+        cov_books = meta.get('coverage_books')
+        tot_books = meta.get('total_books')
+        if (
+            isinstance(cov_books, int) and not isinstance(cov_books, bool)
+            and isinstance(tot_books, int) and not isinstance(tot_books, bool)
+        ):
+            cov_notes: list[str] = []
+            unindexed = meta.get('eligible_unindexed_books')
+            if isinstance(unindexed, int) and not isinstance(unindexed, bool) and unindexed > 0:
+                cov_notes.append(f'{unindexed} pending')
+            elif meta.get('pending'):
+                cov_notes.append('pending update')
+            skipped_local = meta.get('local_only_skipped_books')
+            if isinstance(skipped_local, int) and not isinstance(skipped_local, bool) and skipped_local > 0:
+                cov_notes.append(f'{skipped_local} local-only excluded')
+            if meta.get('permission_store_unavailable'):
+                cov_notes.append('permissions unavailable')
+            cov_suffix = f' ({", ".join(cov_notes)})' if cov_notes else ''
+            lines.append(f'    coverage: {cov_books}/{tot_books} books indexed{cov_suffix}')
         by_type = engine.get('by_query_type') if isinstance(engine.get('by_query_type'), dict) else {}
         for qtype, qmetrics in by_type.items():
             if not isinstance(qmetrics, dict):

@@ -15,6 +15,138 @@ import { ErrorMessage } from '../ui';
 
 type JudgmentValue = 'unjudged' | 'relevant' | 'not_relevant';
 
+type EvaluationDraft = {
+  baseVersion: number;
+  queryType: string;
+  notes: string;
+  manualIds: string;
+  manualNotRelevantIds: string;
+  explicitSectionIds: string;
+  judgments: Record<string, JudgmentValue>;
+};
+
+const MAX_IN_MEMORY_DRAFTS = 25;
+// In-memory SPA draft cache only; never persists private evaluation drafts to browser storage.
+const evaluationDraftCache = new Map<string, EvaluationDraft>();
+
+export function clearEvaluationDraftCache(): void {
+  evaluationDraftCache.clear();
+}
+
+function setCachedDraft(queryId: string, draft: EvaluationDraft): void {
+  if (evaluationDraftCache.has(queryId)) {
+    evaluationDraftCache.delete(queryId);
+  } else if (evaluationDraftCache.size >= MAX_IN_MEMORY_DRAFTS) {
+    const oldestKey = evaluationDraftCache.keys().next().value;
+    if (typeof oldestKey === 'string') {
+      evaluationDraftCache.delete(oldestKey);
+    }
+  }
+  evaluationDraftCache.set(queryId, draft);
+}
+
+function buildServerDraftSnapshot(currentQuery: JsonObject, version: number): EvaluationDraft {
+  const judgments: Record<string, JudgmentValue> = {};
+  for (const cand of records(currentQuery.candidates)) {
+    const pid = text(cand.passage_id);
+    const raw = text(cand.judgment, 'unjudged');
+    judgments[pid] = raw === 'relevant' || raw === 'not_relevant' ? raw : 'unjudged';
+  }
+  return {
+    baseVersion: version,
+    queryType: text(currentQuery.query_type, 'direct'),
+    notes: text(currentQuery.notes, ''),
+    manualIds: strings(currentQuery.extra_relevant_ids).join('\n'),
+    manualNotRelevantIds: strings(currentQuery.extra_not_relevant_ids).join('\n'),
+    explicitSectionIds: strings(currentQuery.explicit_relevant_section_ids).join('\n'),
+    judgments,
+  };
+}
+
+function draftsMatch(a: EvaluationDraft, b: EvaluationDraft): boolean {
+  if (
+    a.queryType !== b.queryType ||
+    a.notes !== b.notes ||
+    a.manualIds !== b.manualIds ||
+    a.manualNotRelevantIds !== b.manualNotRelevantIds ||
+    a.explicitSectionIds !== b.explicitSectionIds
+  ) {
+    return false;
+  }
+  const aKeys = Object.keys(a.judgments);
+  const bKeys = Object.keys(b.judgments);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (a.judgments[key] !== b.judgments[key]) return false;
+  }
+  return true;
+}
+
+function mergeJudgmentsWithCandidates(
+  prevJudgments: Record<string, JudgmentValue>,
+  currentQuery: JsonObject,
+): {
+  merged: Record<string, JudgmentValue>;
+  droppedRelevant: string[];
+  droppedNotRelevant: string[];
+} {
+  const merged: Record<string, JudgmentValue> = {};
+  for (const cand of records(currentQuery.candidates)) {
+    const pid = text(cand.passage_id);
+    if (Object.prototype.hasOwnProperty.call(prevJudgments, pid)) {
+      merged[pid] = prevJudgments[pid];
+    } else {
+      const raw = text(cand.judgment, 'unjudged');
+      merged[pid] = raw === 'relevant' || raw === 'not_relevant' ? raw : 'unjudged';
+    }
+  }
+  const droppedRelevant: string[] = [];
+  const droppedNotRelevant: string[] = [];
+  for (const [pid, state] of Object.entries(prevJudgments)) {
+    if (!Object.prototype.hasOwnProperty.call(merged, pid)) {
+      if (state === 'relevant') droppedRelevant.push(pid);
+      else if (state === 'not_relevant') droppedNotRelevant.push(pid);
+    }
+  }
+  return { merged, droppedRelevant, droppedNotRelevant };
+}
+
+function appendMissingIds(rawText: string, additions: string[]): string {
+  if (additions.length === 0) return rawText;
+  const existing = rawText.split(/[\s,]+/).filter(Boolean);
+  const nextAdditions = additions.filter((pid) => !existing.includes(pid));
+  return nextAdditions.length > 0 ? [...existing, ...nextAdditions].join('\n') : rawText;
+}
+
+function formatSemanticCoverageSummary(meta: JsonObject): string | null {
+  const cov = meta.coverage_books;
+  const total = meta.total_books;
+  if (
+    typeof cov !== 'number' ||
+    !Number.isInteger(cov) ||
+    typeof total !== 'number' ||
+    !Number.isInteger(total)
+  ) {
+    return null;
+  }
+  const notes: string[] = [];
+  const unindexed = meta.eligible_unindexed_books;
+  if (typeof unindexed === 'number' && Number.isInteger(unindexed) && unindexed > 0) {
+    notes.push(`${unindexed} eligible ${unindexed === 1 ? 'book' : 'books'} pending indexing`);
+  } else if (meta.pending === true) {
+    notes.push('pending indexing update');
+  }
+  const skipped = meta.local_only_skipped_books;
+  if (typeof skipped === 'number' && Number.isInteger(skipped) && skipped > 0) {
+    notes.push(`${skipped} local-only excluded`);
+  }
+  if (meta.permission_store_unavailable === true) {
+    notes.push('permissions unavailable');
+  }
+  const suffix = notes.length > 0 ? ` (${notes.join('; ')})` : '';
+  return `${cov} of ${total} ${total === 1 ? 'book' : 'books'} indexed${suffix}`;
+}
+
 function getBootstrapCi(metric: JsonObject): { low: number; high: number } | null {
   if (
     typeof metric.ci_low === 'number' &&
@@ -91,6 +223,9 @@ export function EvaluationPage() {
   const [explicitSectionIds, setExplicitSectionIds] = useState('');
   const [judgments, setJudgments] = useState<Record<string, JudgmentValue>>({});
   const [draftBaseVersion, setDraftBaseVersion] = useState<number>(version);
+  const [hydratedEntity, setHydratedEntity] = useState('');
+  const [draftRestored, setDraftRestored] = useState(false);
+  const [staleDraftServerVersion, setStaleDraftServerVersion] = useState<number | null>(null);
   const [conflictPage, setConflictPage] = useState<UiPage | null>(null);
   const [newQueryText, setNewQueryText] = useState('');
   const [newQueryType, setNewQueryType] = useState('');
@@ -108,6 +243,8 @@ export function EvaluationPage() {
   const preserveDraftOnRefreshRef = useRef<{ queryId: string; fromVersion: number } | null>(null);
   const judgmentsRef = useRef<Record<string, JudgmentValue>>(judgments);
   judgmentsRef.current = judgments;
+  const clearedDraftSignatureRef = useRef<string | null>(null);
+  const restoredAnnouncementRef = useRef('');
   const focusTargetAddressRef = useRef<string | null>(null);
   const pendingNavTargetRef = useRef<string | null>(null);
   const lastSyncedLocationRef = useRef('');
@@ -165,8 +302,8 @@ export function EvaluationPage() {
     }
     const pendingRefresh = preserveDraftOnRefreshRef.current;
     preserveDraftOnRefreshRef.current = null;
+    clearedDraftSignatureRef.current = null;
     syncedEntityRef.current = entitySignature;
-    setDraftBaseVersion(version);
     setConflictPage(null);
     if (
       pendingRefresh &&
@@ -176,64 +313,123 @@ export function EvaluationPage() {
       version >= pendingRefresh.fromVersion
     ) {
       // Refreshing local candidates updates the saved version without overwriting unsaved edits.
-      const prevJudgments = judgmentsRef.current;
-      const merged: Record<string, JudgmentValue> = {};
-      for (const cand of records(currentQuery.candidates)) {
-        const pid = text(cand.passage_id);
-        if (Object.prototype.hasOwnProperty.call(prevJudgments, pid)) {
-          merged[pid] = prevJudgments[pid];
-        } else {
-          const raw = text(cand.judgment, 'unjudged');
-          merged[pid] = raw === 'relevant' || raw === 'not_relevant' ? raw : 'unjudged';
-        }
-      }
-      const droppedRelevant: string[] = [];
-      const droppedNotRelevant: string[] = [];
-      for (const [pid, state] of Object.entries(prevJudgments)) {
-        if (!Object.prototype.hasOwnProperty.call(merged, pid)) {
-          if (state === 'relevant') droppedRelevant.push(pid);
-          else if (state === 'not_relevant') droppedNotRelevant.push(pid);
-        }
-      }
+      setDraftBaseVersion(version);
+      setStaleDraftServerVersion(null);
+      const { merged, droppedRelevant, droppedNotRelevant } = mergeJudgmentsWithCandidates(
+        judgmentsRef.current,
+        currentQuery,
+      );
       setJudgments(merged);
       if (droppedRelevant.length > 0) {
-        setManualIds((prev) => {
-          const existing = prev.split(/[\s,]+/).filter(Boolean);
-          const additions = droppedRelevant.filter((pid) => !existing.includes(pid));
-          return additions.length > 0 ? [...existing, ...additions].join('\n') : prev;
-        });
+        setManualIds((prev) => appendMissingIds(prev, droppedRelevant));
       }
       if (droppedNotRelevant.length > 0) {
-        setManualNotRelevantIds((prev) => {
-          const existing = prev.split(/[\s,]+/).filter(Boolean);
-          const additions = droppedNotRelevant.filter((pid) => !existing.includes(pid));
-          return additions.length > 0 ? [...existing, ...additions].join('\n') : prev;
-        });
+        setManualNotRelevantIds((prev) => appendMissingIds(prev, droppedNotRelevant));
       }
+      restoredAnnouncementRef.current = '';
+      setHydratedEntity(entitySignature);
       return;
     }
     if (currentQuery && currentQueryId) {
-      setQueryType(text(currentQuery.query_type, 'direct'));
-      setNotes(text(currentQuery.notes, ''));
-      setManualIds(strings(currentQuery.extra_relevant_ids).join('\n'));
-      setManualNotRelevantIds(strings(currentQuery.extra_not_relevant_ids).join('\n'));
-      setExplicitSectionIds(strings(currentQuery.explicit_relevant_section_ids).join('\n'));
-      const nextJudgments: Record<string, JudgmentValue> = {};
-      for (const cand of records(currentQuery.candidates)) {
-        const pid = text(cand.passage_id);
-        const raw = text(cand.judgment, 'unjudged');
-        nextJudgments[pid] = raw === 'relevant' || raw === 'not_relevant' ? raw : 'unjudged';
+      const serverSnapshot = buildServerDraftSnapshot(currentQuery, version);
+      const cached = evaluationDraftCache.get(currentQueryId);
+      if (cached) {
+        const { merged, droppedRelevant, droppedNotRelevant } = mergeJudgmentsWithCandidates(
+          cached.judgments,
+          currentQuery,
+        );
+        const restoredDraft: EvaluationDraft = {
+          baseVersion: cached.baseVersion,
+          queryType: cached.queryType,
+          notes: cached.notes,
+          manualIds: appendMissingIds(cached.manualIds, droppedRelevant),
+          manualNotRelevantIds: appendMissingIds(cached.manualNotRelevantIds, droppedNotRelevant),
+          explicitSectionIds: cached.explicitSectionIds,
+          judgments: merged,
+        };
+        if (!draftsMatch(restoredDraft, serverSnapshot)) {
+          setQueryType(restoredDraft.queryType);
+          setNotes(restoredDraft.notes);
+          setManualIds(restoredDraft.manualIds);
+          setManualNotRelevantIds(restoredDraft.manualNotRelevantIds);
+          setExplicitSectionIds(restoredDraft.explicitSectionIds);
+          setJudgments(restoredDraft.judgments);
+          setDraftBaseVersion(restoredDraft.baseVersion);
+          setDraftRestored(true);
+          const staleServer = version !== restoredDraft.baseVersion ? version : null;
+          setStaleDraftServerVersion(staleServer);
+          restoredAnnouncementRef.current =
+            staleServer !== null
+              ? `Restored your unsaved draft from version ${restoredDraft.baseVersion}; version ${staleServer} is now saved.`
+              : 'Restored your unsaved draft edits for this question.';
+          setHydratedEntity(entitySignature);
+          return;
+        }
+        evaluationDraftCache.delete(currentQueryId);
       }
-      setJudgments(nextJudgments);
+      setDraftBaseVersion(version);
+      setDraftRestored(false);
+      setStaleDraftServerVersion(null);
+      restoredAnnouncementRef.current = '';
+      setQueryType(serverSnapshot.queryType);
+      setNotes(serverSnapshot.notes);
+      setManualIds(serverSnapshot.manualIds);
+      setManualNotRelevantIds(serverSnapshot.manualNotRelevantIds);
+      setExplicitSectionIds(serverSnapshot.explicitSectionIds);
+      setJudgments(serverSnapshot.judgments);
+      setHydratedEntity(entitySignature);
     } else {
+      setDraftBaseVersion(version);
+      setDraftRestored(false);
+      setStaleDraftServerVersion(null);
+      restoredAnnouncementRef.current = '';
       setQueryType('direct');
       setNotes('');
       setManualIds('');
       setManualNotRelevantIds('');
       setExplicitSectionIds('');
       setJudgments({});
+      setHydratedEntity(entitySignature);
     }
   }, [query.data, entitySignature, currentQuery, currentQueryId, version]);
+
+  // Keep dirty edits in memory so navigating to /read/... and returning does not lose work.
+  useEffect(() => {
+    if (!query.data || !currentQuery || !currentQueryId) return;
+    if (hydratedEntity !== entitySignature) return;
+    if (clearedDraftSignatureRef.current === entitySignature) return;
+    const serverSnapshot = buildServerDraftSnapshot(currentQuery, version);
+    const currentDraft: EvaluationDraft = {
+      baseVersion: draftBaseVersion,
+      queryType,
+      notes,
+      manualIds,
+      manualNotRelevantIds,
+      explicitSectionIds,
+      judgments,
+    };
+    if (draftsMatch(currentDraft, serverSnapshot)) {
+      evaluationDraftCache.delete(currentQueryId);
+      setDraftRestored(false);
+      setStaleDraftServerVersion(null);
+    } else {
+      setCachedDraft(currentQueryId, currentDraft);
+    }
+  }, [
+    query.data,
+    currentQuery,
+    currentQueryId,
+    hydratedEntity,
+    entitySignature,
+    version,
+    draftBaseVersion,
+    queryType,
+    notes,
+    manualIds,
+    manualNotRelevantIds,
+    explicitSectionIds,
+    judgments,
+  ]);
 
   useEffect(() => {
     setActionError('');
@@ -262,7 +458,10 @@ export function EvaluationPage() {
       if (pendingNavTargetRef.current === address) {
         pendingNavTargetRef.current = null;
       }
-      setLiveMessage(text(data.message));
+      const serverMsg = text(data.message);
+      const restoredMsg = restoredAnnouncementRef.current;
+      restoredAnnouncementRef.current = '';
+      setLiveMessage(serverMsg || restoredMsg);
     }
   }, [query.data, query.error, data.message, location.key, address]);
 
@@ -285,6 +484,7 @@ export function EvaluationPage() {
       pendingAnnouncement?: string;
       focusAfter?: boolean;
       preserveDraftOnRefresh?: boolean;
+      clearDraftQueryId?: string;
       submittedAddForm?: { query: string; queryType: string; notes: string };
     },
   ) {
@@ -303,6 +503,14 @@ export function EvaluationPage() {
         setNewQueryText((prev) => (prev === submitted.query ? '' : prev));
         setNewQueryType((prev) => (prev === submitted.queryType ? '' : prev));
         setNewQueryNotes((prev) => (prev === submitted.notes ? '' : prev));
+      }
+      if (options?.clearDraftQueryId) {
+        evaluationDraftCache.delete(options.clearDraftQueryId);
+        clearedDraftSignatureRef.current = entitySignature;
+        if (stillHere()) {
+          setDraftRestored(false);
+          setStaleDraftServerVersion(null);
+        }
       }
       if (options?.preserveDraftOnRefresh && stillHere() && currentQueryId) {
         preserveDraftOnRefreshRef.current = {
@@ -330,6 +538,7 @@ export function EvaluationPage() {
                 setActionError(errMsg);
                 setLiveMessage(errMsg);
               } else {
+                clearedDraftSignatureRef.current = null;
                 setLiveMessage(text(object(refreshed.data?.data).message));
                 if (options?.focusAfter) scheduleFocusHeading();
               }
@@ -371,6 +580,9 @@ export function EvaluationPage() {
 
   function reloadFromConflict() {
     if (!conflictPage) return;
+    if (currentQueryId) {
+      evaluationDraftCache.delete(currentQueryId);
+    }
     const nextPage: UiPage =
       conflictPage.page === 'evaluation'
         ? {
@@ -383,6 +595,8 @@ export function EvaluationPage() {
         : conflictPage;
     setConflictPage(null);
     setActionError('');
+    setDraftRestored(false);
+    setStaleDraftServerVersion(null);
     syncedEntityRef.current = '';
     client.setQueryData<UiPage>(pageKey(address), nextPage);
     setLiveMessage('Loaded the newer saved version; previous unsaved edits were discarded.');
@@ -393,10 +607,41 @@ export function EvaluationPage() {
     if (!conflictPage) return;
     const serverVersion = number(object(conflictPage.data).version);
     setDraftBaseVersion(serverVersion);
+    setStaleDraftServerVersion(null);
     setConflictPage(null);
     setActionError('');
     setLiveMessage(
       `Kept your local edits and switched base to version ${serverVersion}. Submit again when ready.`,
+    );
+    scheduleFocusHeading();
+  }
+
+  function discardRestoredDraft() {
+    if (busyRef.current || !currentQuery || !currentQueryId) return;
+    evaluationDraftCache.delete(currentQueryId);
+    const serverSnapshot = buildServerDraftSnapshot(currentQuery, version);
+    setQueryType(serverSnapshot.queryType);
+    setNotes(serverSnapshot.notes);
+    setManualIds(serverSnapshot.manualIds);
+    setManualNotRelevantIds(serverSnapshot.manualNotRelevantIds);
+    setExplicitSectionIds(serverSnapshot.explicitSectionIds);
+    setJudgments(serverSnapshot.judgments);
+    setDraftBaseVersion(version);
+    setDraftRestored(false);
+    setStaleDraftServerVersion(null);
+    setConflictPage(null);
+    setActionError('');
+    setLiveMessage('Discarded unsaved draft and restored saved values.');
+    scheduleFocusHeading();
+  }
+
+  function keepStaleDraftForCurrentVersion() {
+    if (busyRef.current || staleDraftServerVersion === null) return;
+    const targetVersion = staleDraftServerVersion;
+    setDraftBaseVersion(targetVersion);
+    setStaleDraftServerVersion(null);
+    setLiveMessage(
+      `Kept your unsaved draft for version ${targetVersion}. Submit again when ready.`,
     );
     scheduleFocusHeading();
   }
@@ -438,7 +683,11 @@ export function EvaluationPage() {
         filter_status: filterStatus,
         filter_query_type: filterQueryType,
       },
-      { pendingAnnouncement: labels[actionKind], focusAfter: actionKind !== 'save' },
+      {
+        pendingAnnouncement: labels[actionKind],
+        focusAfter: actionKind !== 'save',
+        clearDraftQueryId: currentQueryId,
+      },
     );
   }
 
@@ -748,6 +997,40 @@ export function EvaluationPage() {
               </div>
 
               <form onSubmit={handleJudgeFormSubmit} className="eval-form">
+                {draftRestored && !conflictPage && (
+                  <div
+                    className="notice eval-draft-notice"
+                    role="region"
+                    aria-label="Unsaved draft"
+                  >
+                    <p>
+                      {staleDraftServerVersion !== null
+                        ? `Your unsaved draft was started on version ${draftBaseVersion}, while version ${staleDraftServerVersion} is now saved.`
+                        : 'Restored your unsaved draft edits for this question. Saving records them privately.'}
+                    </p>
+                    <div className="eval-actions">
+                      <button
+                        type="button"
+                        className="secondary"
+                        aria-disabled={busy}
+                        onClick={discardRestoredDraft}
+                      >
+                        {staleDraftServerVersion !== null
+                          ? `Discard draft and load version ${staleDraftServerVersion}`
+                          : 'Discard unsaved draft'}
+                      </button>
+                      {staleDraftServerVersion !== null && (
+                        <button
+                          type="button"
+                          aria-disabled={busy}
+                          onClick={keepStaleDraftForCurrentVersion}
+                        >
+                          Keep draft for version {staleDraftServerVersion}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
                 <div className="form-grid">
                   <div>
                     <label htmlFor="eval-query-type">Query type</label>
@@ -1169,6 +1452,29 @@ export function EvaluationPage() {
                     })}
                   </tbody>
                 </table>
+                {(() => {
+                  const coverageEntries = Object.entries(object(latestReport.engines))
+                    .map(([engineName, raw]) => {
+                      const summary = formatSemanticCoverageSummary(object(object(raw).metadata));
+                      return summary ? { engineName, summary } : null;
+                    })
+                    .filter(
+                      (item): item is { engineName: string; summary: string } => item !== null,
+                    );
+                  if (coverageEntries.length === 0) return null;
+                  return (
+                    <div className="eval-coverage">
+                      <h3>Semantic index coverage</h3>
+                      <ul>
+                        {coverageEntries.map((entry) => (
+                          <li key={entry.engineName}>
+                            <strong>{entry.engineName}:</strong> {entry.summary}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  );
+                })()}
                 {(number(latestReport.no_support_query_count) > 0 ||
                   Object.values(object(latestReport.engines)).some(
                     (raw) => number(object(object(raw).no_support).total_queries) > 0,

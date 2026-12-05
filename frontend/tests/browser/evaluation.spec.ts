@@ -58,10 +58,39 @@ test('evaluation review flow is accessible in paper, dark, and high-contrast mod
   });
   await page.setViewportSize({ width: 1280, height: 900 });
 
-  // Mark the first candidate relevant and approve the question.
+  // Mark the first candidate relevant, open Read candidate in context, and verify returning preserves unsaved edits in memory only.
   const firstGroup = page.getByRole('group', { name: /Relevance judgment for candidate 1/i });
   await firstGroup.getByRole('radio', { name: 'Relevant', exact: true }).check();
   await page.getByLabel('Reviewer notes (optional)').fill('Verified in browser evaluation test.');
+  await page.getByRole('link', { name: /Read candidate 1 .* in context/i }).click();
+  await expect(page).toHaveURL(/\/read\//);
+  const storageLeaked = await page.evaluate(() => {
+    const check = (store: Storage) => {
+      for (let i = 0; i < store.length; i += 1) {
+        const key = store.key(i) ?? '';
+        const val = store.getItem(key) ?? '';
+        if (val.includes('Verified in browser evaluation test.') || key.includes('eval')) {
+          return true;
+        }
+      }
+      return false;
+    };
+    return check(window.localStorage) || check(window.sessionStorage);
+  });
+  expect(storageLeaked).toBe(false);
+
+  await page.goBack();
+  await expect(page).toHaveURL(/\/evaluation(?:\?|$)/);
+  await expect(
+    page
+      .getByRole('group', { name: /Relevance judgment for candidate 1/i })
+      .getByRole('radio', { name: 'Relevant', exact: true }),
+  ).toBeChecked();
+  await expect(page.getByLabel('Reviewer notes (optional)')).toHaveValue(
+    'Verified in browser evaluation test.',
+  );
+  await expect(page.getByRole('region', { name: 'Unsaved draft' })).toBeVisible();
+
   await page.getByRole('button', { name: 'Approve and go to next' }).click();
 
   await expect(page.getByRole('heading', { name: 'No questions in this filter' })).toBeVisible();

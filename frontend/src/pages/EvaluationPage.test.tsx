@@ -1,9 +1,9 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createMemoryRouter, RouterProvider } from 'react-router-dom';
+import { Link, createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { pageKey, type Fields, type UiPage } from '../api';
-import { EvaluationPage } from './EvaluationPage';
+import { EvaluationPage, clearEvaluationDraftCache } from './EvaluationPage';
 
 function makeEvaluationPage(overrides: Record<string, unknown> = {}): UiPage {
   return {
@@ -221,7 +221,10 @@ function renderEvaluation(
   return { requests, router, client, ...view };
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  clearEvaluationDraftCache();
+});
 
 describe('EvaluationPage', () => {
   it('renders live region, candidate judgment radios, pilot baseline, and submits judgments', async () => {
@@ -1138,5 +1141,220 @@ describe('EvaluationPage', () => {
     expect(within(openaiRow).getByText('1 / 2')).toBeInTheDocument();
     expect(within(openaiRow).getByText('0.0%')).toBeInTheDocument();
     expect(within(openaiRow).getByText('2.00')).toBeInTheDocument();
+  });
+
+  it('preserves unsaved edits in memory across Read candidate in context, handles stale versions, and clears on save or discard', async () => {
+    const base = makeEvaluationPage();
+    let currentServerVersion = 1;
+    const makePageForVersion = (ver: number) =>
+      makeEvaluationPage({
+        version: ver,
+        current_query: {
+          ...(base.data.current_query as Record<string, unknown>),
+          id: 'evalq_1',
+          query_type: 'direct',
+          notes: '',
+          candidates: [
+            {
+              passage_id: 'passage_1',
+              work_id: 'work_1',
+              section_id: 'section_1',
+              title: 'River Voices',
+              attribution: 'Rowan Vale',
+              heading: 'Water and memory',
+              location: 'p. 12',
+              excerpt: 'Copper birds gather beside the river.',
+              candidate_engines: ['exact'],
+              candidate_rank: 1,
+              judgment: 'unjudged',
+              read_url: '/read/passage_1',
+            },
+          ],
+        },
+      });
+
+    const posted: Array<{ url: string; fields: Record<string, string> }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/ui/bootstrap') return Response.json({ csrf: 'test-csrf' });
+        if (init?.method === 'POST') {
+          const body = JSON.parse(String(init.body ?? '{}')) as { fields: Record<string, string> };
+          posted.push({ url, fields: body.fields });
+          currentServerVersion += 1;
+          return Response.json({
+            redirect: '/evaluation?query_id=evalq_1&saved=true&notice=saved',
+          });
+        }
+        return Response.json(makePageForVersion(currentServerVersion));
+      }),
+    );
+
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { staleTime: 0, retry: false },
+        mutations: { retry: false },
+      },
+    });
+    const router = createMemoryRouter(
+      [
+        { path: '/evaluation', element: <EvaluationPage /> },
+        {
+          path: '/read/:passageId',
+          element: (
+            <div>
+              <h1>Reading view</h1>
+              <Link to="/evaluation?query_id=evalq_1">Return to evaluation</Link>
+            </div>
+          ),
+        },
+      ],
+      { initialEntries: ['/evaluation?query_id=evalq_1'] },
+    );
+
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    await screen.findByRole('heading', { name: 'Question 1 of 2' });
+    fireEvent.change(screen.getByLabelText('Query type'), { target: { value: 'conceptual' } });
+    fireEvent.change(screen.getByLabelText('Reviewer notes (optional)'), {
+      target: { value: 'Checked passage in reading context' },
+    });
+    fireEvent.change(screen.getByLabelText(/Additional relevant passage IDs/i), {
+      target: { value: 'passage_extra_1' },
+    });
+    fireEvent.change(screen.getByLabelText(/Explicit relevant section IDs/i), {
+      target: { value: 'section_extra_1' },
+    });
+    const candGroup = screen.getByRole('group', { name: /Relevance judgment for candidate 1/i });
+    fireEvent.click(within(candGroup).getByLabelText('Relevant'));
+
+    // Private evaluation drafts must stay strictly in memory (never written to browser storage).
+    expect(window.localStorage.length).toBe(0);
+    expect(window.sessionStorage.length).toBe(0);
+
+    // Navigate to reading context (unmounts EvaluationPage) and return.
+    fireEvent.click(
+      screen.getByRole('link', { name: /Read candidate 1 \(River Voices\) in context/i }),
+    );
+    await screen.findByRole('heading', { name: 'Reading view' });
+    fireEvent.click(screen.getByRole('link', { name: 'Return to evaluation' }));
+
+    await screen.findByRole('heading', { name: 'Question 1 of 2' });
+    expect(screen.getByLabelText('Query type')).toHaveValue('conceptual');
+    expect(screen.getByLabelText('Reviewer notes (optional)')).toHaveValue(
+      'Checked passage in reading context',
+    );
+    expect(screen.getByLabelText(/Additional relevant passage IDs/i)).toHaveValue(
+      'passage_extra_1',
+    );
+    expect(screen.getByLabelText(/Explicit relevant section IDs/i)).toHaveValue('section_extra_1');
+    const restoredGroup = screen.getByRole('group', {
+      name: /Relevance judgment for candidate 1/i,
+    });
+    expect(within(restoredGroup).getByLabelText('Relevant')).toBeChecked();
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Restored your unsaved draft edits for this question.',
+    );
+
+    // Explicit discard clears the draft and restores saved server values.
+    fireEvent.click(screen.getByRole('button', { name: 'Discard unsaved draft' }));
+    expect(screen.getByLabelText('Query type')).toHaveValue('direct');
+    expect(screen.getByLabelText('Reviewer notes (optional)')).toHaveValue('');
+    expect(within(restoredGroup).getByLabelText('Unjudged')).toBeChecked();
+
+    // Re-edit, navigate away, advance server version to 2, and confirm stale-version banner + reconciliation.
+    fireEvent.change(screen.getByLabelText('Reviewer notes (optional)'), {
+      target: { value: 'Draft started on v1' },
+    });
+    fireEvent.click(
+      screen.getByRole('link', { name: /Read candidate 1 \(River Voices\) in context/i }),
+    );
+    await screen.findByRole('heading', { name: 'Reading view' });
+    currentServerVersion = 2;
+    client.invalidateQueries({ queryKey: ['page'], refetchType: 'none' });
+    fireEvent.click(screen.getByRole('link', { name: 'Return to evaluation' }));
+
+    await screen.findByText(
+      /Your unsaved draft was started on version 1, while version 2 is now saved/i,
+    );
+    expect(screen.getByLabelText('Reviewer notes (optional)')).toHaveValue('Draft started on v1');
+    fireEvent.click(screen.getByRole('button', { name: 'Keep draft for version 2' }));
+
+    // Saving submits version 2 and clears the in-memory draft cache.
+    fireEvent.click(screen.getByRole('button', { name: 'Save without approving' }));
+    await waitFor(() => expect(posted).toHaveLength(1));
+    expect(posted[0].fields.version).toBe('2');
+    expect(posted[0].fields.notes).toBe('Draft started on v1');
+
+    // Navigating away and back after a successful save loads saved server values (no stale replay).
+    const postSaveReadLink = await screen.findByRole('link', {
+      name: /Read candidate 1 \(River Voices\) in context/i,
+    });
+    fireEvent.click(postSaveReadLink);
+    await screen.findByRole('heading', { name: 'Reading view' });
+    fireEvent.click(screen.getByRole('link', { name: 'Return to evaluation' }));
+    await screen.findByRole('heading', { name: 'Question 1 of 2' });
+    expect(screen.getByLabelText('Reviewer notes (optional)')).toHaveValue('');
+    expect(screen.queryByRole('region', { name: 'Unsaved draft' })).not.toBeInTheDocument();
+  });
+
+  it('renders semantic index coverage counts and warnings in latest private evaluation report', () => {
+    const page = makeEvaluationPage({
+      latest_report: {
+        report_id: 'report_cov_1',
+        answerable_query_count: 1,
+        no_support_query_count: 0,
+        paid_requests_made: 0,
+        config: {
+          ks: [1, 5],
+          confidence_level: 0.95,
+          bootstrap_resamples: 0,
+        },
+        warnings: [
+          'Engine "semantic": Semantic indexing has pending changes (1 eligible book is not yet indexed); stale semantic candidates are excluded.',
+          'Engine "semantic": 1 local-only source is excluded from external semantic search; exact search covers local-only files that are present and unchanged.',
+        ],
+        engines: {
+          semantic: {
+            metadata: {
+              semantic_engine: 'openai',
+              coverage_books: 1,
+              total_books: 3,
+              eligible_books: 2,
+              eligible_unindexed_books: 1,
+              local_only_skipped_books: 1,
+              pending: true,
+            },
+            overall: {
+              evaluated_queries: 1,
+              answerable_queries: 1,
+              mrr: { mean: 0.5, n: 1, resamples: 0 },
+              hit_at: {
+                '1': { mean: 0.0, n: 1, resamples: 0 },
+                '5': { mean: 1.0, n: 1, resamples: 0 },
+              },
+              latency_ms: { median: 3.2 },
+            },
+          },
+        },
+        comparisons: [],
+      },
+    });
+    renderEvaluation(page);
+
+    expect(screen.getByRole('heading', { name: 'Semantic index coverage' })).toBeVisible();
+    expect(
+      screen.getByText(
+        /1 of 3 books indexed \(1 eligible book pending indexing; 1 local-only excluded\)/i,
+      ),
+    ).toBeVisible();
+    expect(
+      screen.getByText(/1 local-only source is excluded from external semantic search/i),
+    ).toBeVisible();
   });
 });

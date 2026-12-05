@@ -2114,28 +2114,21 @@ def import_pilot_baseline(
     manifest_path = raw_path.parent / 'manifest.json'
     manifest: dict[str, Any] = {}
     manifest_verified = False
-    try:
-        loaded = _read_ordinary_json(
-            manifest_path,
-            label='Pilot manifest',
-            max_bytes=MAX_SOURCE_FILE_BYTES,
-            missing=_MISSING,
-        )
-        if loaded is not _MISSING and isinstance(loaded, dict):
-            if expected_manifest_sha is None:
-                manifest = loaded
-                manifest_verified = True
-            else:
-                try:
-                    if _canonical_hash(loaded) == expected_manifest_sha:
-                        manifest = loaded
-                        manifest_verified = True
-                except (TypeError, ValueError):
-                    manifest = {}
-                    manifest_verified = False
-    except (OSError, ValueError):
-        manifest = {}
-        manifest_verified = False
+    if expected_manifest_sha is not None:
+        try:
+            loaded = _read_ordinary_json(
+                manifest_path,
+                label='Pilot manifest',
+                max_bytes=MAX_SOURCE_FILE_BYTES,
+                missing=_MISSING,
+            )
+            if loaded is not _MISSING and isinstance(loaded, dict):
+                if _canonical_hash(loaded) == expected_manifest_sha:
+                    manifest = loaded
+                    manifest_verified = True
+        except (OSError, TypeError, ValueError):
+            manifest = {}
+            manifest_verified = False
 
     details = raw.get('details') if isinstance(raw.get('details'), list) else []
     max_k = max(cleaned_ks)
@@ -2346,10 +2339,55 @@ def _run_semantic_engine(lib, query: str, top_k: int, options: dict[str, Any]) -
             match_kind='semantic',
         ))
     info = semantic_library.status(lib)
+    warnings: list[str] = []
+    if info.get('permission_store_unavailable'):
+        warnings.append(
+            'AI processing permissions are unavailable; external semantic search excluded all sources until permissions are restored.'
+        )
+    raw_unindexed = info.get('eligible_unindexed_books', 0)
+    unindexed_books = int(raw_unindexed) if (_is_real_int(raw_unindexed) and raw_unindexed > 0) else 0
+    if info.get('pending') or unindexed_books > 0:
+        if unindexed_books > 0:
+            warnings.append(
+                f'Semantic indexing has pending changes ({unindexed_books} eligible '
+                f'{"book is" if unindexed_books == 1 else "books are"} not yet indexed); stale semantic candidates are excluded.'
+            )
+        else:
+            warnings.append(
+                'Semantic indexing has pending changes; stale semantic candidates are excluded.'
+            )
+    raw_skipped = info.get('local_only_skipped_books', 0)
+    skipped_books = int(raw_skipped) if (_is_real_int(raw_skipped) and raw_skipped > 0) else 0
+    if skipped_books > 0:
+        warnings.append(
+            f'{skipped_books} local-only {"source is" if skipped_books == 1 else "sources are"} excluded from '
+            'external semantic search; exact search covers local-only files that are present and unchanged.'
+        )
+    metadata: dict[str, Any] = {
+        'semantic_engine': info.get('engine'),
+        'allow_paid': allow_paid,
+        'pending': bool(info.get('pending', False)),
+    }
+    for key in (
+        'coverage_books',
+        'total_books',
+        'eligible_books',
+        'eligible_unindexed_books',
+        'local_only_books',
+        'local_only_skipped_books',
+        'local_only_skipped_files',
+        'excluded_source_files',
+    ):
+        val = info.get(key)
+        if _is_real_int(val) and val >= 0:
+            metadata[key] = int(val)
+    if info.get('permission_store_unavailable'):
+        metadata['permission_store_unavailable'] = True
     return RetrievalResponse(
         hits=hits,
         direct_count=len(hits),
-        metadata={'semantic_engine': info.get('engine'), 'allow_paid': allow_paid},
+        warnings=tuple(warnings),
+        metadata=metadata,
     )
 
 

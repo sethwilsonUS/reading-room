@@ -2498,6 +2498,21 @@ def test_pilot_baseline_cutoff_limit_and_manifest_hash_verification(synthetic_li
     assert verified['coverage_books'] == 4
     assert '4-book pilot' in verified['comparability_note']
 
+    # Case D: Pilot report WITHOUT frozen_manifest_sha256 (or with blank digest) never trusts
+    # an adjacent manifest.json; coverage remains unverified.
+    for missing_sha_payload in (
+        {k: v for k, v in base_payload.items() if k != 'frozen_manifest_sha256'},
+        {**base_payload, 'frozen_manifest_sha256': '   '},
+    ):
+        atomic_json(standalone_eval, missing_sha_payload)
+        no_hash = ev.import_pilot_baseline(lib, source_path=standalone_eval, save=False, resamples=0)
+        assert no_hash['manifest_verified'] is False
+        assert no_hash['frozen_manifest_sha256'] is None
+        assert no_hash['coverage_books'] is None
+        assert no_hash['query_count'] is None
+        assert 'corpus book count unverified' in no_hash['comparability_note']
+        assert '4-book' not in no_hash['comparability_note']
+
     # CLI report formatter reflects verified vs unverified baseline coverage honestly.
     text_unverified = evaluation_cli.format_report_text({
         'report_id': 'rep_1',
@@ -2599,3 +2614,90 @@ def test_report_warnings_propagation_no_support_cli_format_and_review_pagination
     assert summary['reviewed'] == 3
     assert summary['remaining'] == 0
     assert any('Question 3 of 3' in line for line in lines)
+
+
+def test_semantic_engine_reports_coverage_counts_and_warnings_for_pending_and_local_only(synthetic_library, tmp_path, monkeypatch):
+    from book_library.ai_permissions import set_work_permission
+
+    lib, passages = synthetic_library
+    p_water = passages['Water and memory']['id']
+    w_quiet = passages['Julian of Norwich']['work_id']
+
+    set_work_permission(lib, w_quiet, 'local_only', reason='Keep synthetic volume local only')
+    approve(lib, 'openai')
+    fake_openai(monkeypatch, lib.state)
+    sem.build_index(lib)
+    # Cache the evaluation query vector so evaluation runs strictly at $0.00 (allow_paid=False).
+    sem.search(lib, 'copper birds beside the river', cached_only=False, allow_paid=True)
+
+    ev.add_query(
+        lib,
+        'copper birds beside the river',
+        query_type='direct',
+        relevant_passage_ids=[p_water],
+        status='approved',
+        populate_candidates=False,
+    )
+
+    rep_local_only = ev.evaluate_golden_set(
+        lib,
+        engines=['semantic'],
+        statuses=('approved',),
+        allow_paid=False,
+        resamples=0,
+        save=False,
+    )
+    sem_meta = rep_local_only['engines']['semantic']['metadata']
+    assert sem_meta['semantic_engine'] == 'openai'
+    assert sem_meta['coverage_books'] == 1
+    assert sem_meta['total_books'] == 2
+    assert sem_meta['eligible_books'] == 1
+    assert sem_meta['eligible_unindexed_books'] == 0
+    assert sem_meta['local_only_books'] == 1
+    assert sem_meta['local_only_skipped_books'] == 1
+    assert sem_meta['pending'] is False
+    assert any('1 local-only source is excluded from external semantic search' in w for w in rep_local_only['engines']['semantic']['warnings'])
+    assert any('Engine "semantic": 1 local-only source is excluded' in w for w in rep_local_only['warnings'])
+
+    formatted_local = evaluation_cli.format_report_text(rep_local_only)
+    assert 'coverage: 1/2 books indexed (1 local-only excluded)' in formatted_local
+    assert '1 local-only source is excluded from external semantic search' in formatted_local
+
+    # Add a third book and re-index exact text without rebuilding the semantic index
+    # so semantic_library.status genuinely reports pending=True and 1 eligible unindexed book.
+    book_c = docx(lib.root / 'HarborBook' / 'HarborBook.docx', [
+        ('Heading1', 'Tidal Lanterns'),
+        'Tidal lanterns shimmer across the winter pier at dusk.',
+    ])
+    catalog = read_json(lib.root / '.catalog' / 'library.json')
+    catalog['books'].append({
+        'folder': str(book_c.parent),
+        'title': 'Harbor Lights',
+        'author': 'C. Example',
+        'files': [{'path': str(book_c)}],
+    })
+    atomic_json(lib.root / '.catalog' / 'library.json', catalog)
+    lib.sync(semantic=False)
+
+    rep_pending = ev.evaluate_golden_set(
+        lib,
+        engines=['semantic'],
+        statuses=('approved',),
+        allow_paid=False,
+        resamples=0,
+        save=False,
+    )
+    pending_meta = rep_pending['engines']['semantic']['metadata']
+    assert pending_meta['coverage_books'] == 1
+    assert pending_meta['total_books'] == 3
+    assert pending_meta['eligible_books'] == 2
+    assert pending_meta['eligible_unindexed_books'] == 1
+    assert pending_meta['local_only_skipped_books'] == 1
+    assert pending_meta['pending'] is True
+    sem_warnings = rep_pending['engines']['semantic']['warnings']
+    assert any('pending changes (1 eligible book is not yet indexed)' in w for w in sem_warnings)
+    assert any('1 local-only source is excluded from external semantic search' in w for w in sem_warnings)
+
+    formatted_pending = evaluation_cli.format_report_text(rep_pending)
+    assert 'coverage: 1/3 books indexed (1 pending, 1 local-only excluded)' in formatted_pending
+    assert 'pending changes (1 eligible book is not yet indexed)' in formatted_pending
