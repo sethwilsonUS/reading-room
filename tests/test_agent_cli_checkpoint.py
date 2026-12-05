@@ -4082,3 +4082,251 @@ def test_non_selection_block_verification_independent_wr_preview_and_single_pass
     )
     assert read_calls['n'] == 0
     assert (q_zero, ranges_zero, clipped_zero, blocks_zero) == ('', [], True, 0)
+
+
+def test_mixed_citation_top_level_excerpt_cleared_and_curation_provenance_fails_closed(
+    synth_library, monkeypatch, capsys
+):
+    from book_library.agent_checkpoint import AgentCheckpoint
+    from book_library.work_record.models import Actor
+
+    root = synth_library['root']
+    lib = synth_library['lib']
+    local_wid = synth_library['local_work_id']
+    local_pid = synth_library['local_passage_id']
+
+    reading = lib.read(local_pid, context=0, max_chars=8000)
+    selected_blocks = [
+        b for b in reading['blocks'] if b.get('selected') and str(b.get('text') or '').strip()
+    ]
+    assert len(selected_blocks) >= 4
+    seg1_note = ('Unverified provenance canary note one. ' * 6) + 'CANARY_UNVERIFIED_SEG_NOTE'
+    seg2_note = ('Second component note two. ' * 6) + 'CANARY_SEG2_MIXED_NOTE'
+    lib.annotate(
+        local_pid,
+        {
+            'field': 'segments',
+            'value': [
+                {
+                    'first_block_id': selected_blocks[0]['id'],
+                    'last_block_id': selected_blocks[1]['id'],
+                    'text_type': 'commentary',
+                    'attribution': 'Clara Vance',
+                    'bibliography': {'type': 'chapter', 'title': 'Harbor Optics'},
+                    'notes': seg1_note,
+                },
+                {
+                    'first_block_id': selected_blocks[2]['id'],
+                    'last_block_id': selected_blocks[-1]['id'],
+                    'text_type': 'commentary',
+                    'attribution': 'Harbor Editor',
+                    'bibliography': {'type': 'chapter', 'title': 'Harbor Regulators'},
+                    'notes': seg2_note,
+                },
+            ],
+            'evidence': 'Mixed citation segments for top-level excerpt test.',
+            'origin': 'user',
+            'status': 'confirmed',
+        },
+    )
+    lib.sync(semantic=False)
+
+    # First prove non-vacuity: human mixed cite has top-level excerpt copied from component_citations[0].
+    human_cite = _run_json(monkeypatch, capsys, root, ['cite', local_pid])
+    assert human_cite.get('excerpt')
+    assert selected_blocks[1]['text'][:25] in human_cite['excerpt']
+
+    # 1. Under max_excerpt_blocks=1 (generous chars), component_citations[0] spans 2 blocks -> cleared,
+    # AND top-level result['excerpt'] MUST also be cleared (no leak of component 0's 2-block excerpt).
+    lib.configure_agent_policy(local_only_max_excerpt_chars=4000, local_only_max_blocks=1)
+    agent_cite = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['cite', local_pid],
+        env={'LIBRARY_AGENT_NAME': 'Codex'},
+    )
+    assert agent_cite['component_citations'][0]['excerpt'] == ''
+    assert agent_cite['component_citations'][1]['excerpt'] == ''
+    assert agent_cite.get('excerpt', '') == ''
+    assert selected_blocks[1]['text'][:25] not in json.dumps(agent_cite)
+
+    # 2. If curation.jsonl becomes unreadable after lib.cite() ran, apply_cite_bounds fails closed on
+    # unclassified warnings (stripping segment notes at budget=0 while keeping static diagnostics)
+    # and never poisons the checkpoint with a permanent empty cache.
+    raw_cite = lib.cite(local_pid)
+    cp = AgentCheckpoint(lib, actor=Actor.agent('Codex'))
+    policy = cp.resolve_source_policy(local_wid)
+
+    def fail_curation():
+        raise OSError('Simulated curation read failure')
+
+    with monkeypatch.context() as mp:
+        mp.setattr(lib, '_curation', fail_curation)
+        failed_closed = cp.apply_cite_bounds(raw_cite, policy, max_chars_override=0, passage_id=local_pid)
+    assert 'CANARY_UNVERIFIED_SEG_NOTE' not in json.dumps(failed_closed)
+    assert 'CANARY_SEG2_MIXED_NOTE' not in json.dumps(failed_closed)
+    assert any('separately credited' in str(w) for w in failed_closed.get('warnings', []))
+
+    # Once curation is readable again on the SAME checkpoint instance, provenance verifies cleanly.
+    notes_recovered, ok_recovered = cp._passage_segment_notes(local_pid)
+    assert ok_recovered is True
+    assert seg1_note in notes_recovered
+
+
+def test_usage_distinct_block_union_historical_passage_fallback_and_lazy_selection_cache(
+    synth_library, monkeypatch, capsys
+):
+    from book_library import agent_checkpoint as ac_mod
+    from book_library import passage_history
+    from book_library.agent_checkpoint import AgentCheckpoint
+    from book_library.storage import open_sqlite
+    from book_library.work_record.models import Actor
+
+    root = synth_library['root']
+    lib = synth_library['lib']
+    ext_wid = synth_library['ext_work_id']
+    ext_pid = synth_library['ext_passage_id']
+
+    ext_read = lib.read(ext_pid, context=0, max_chars=8000)
+    paras = ext_read['passage']['text'].split('\n\n')
+    assert len(paras) >= 3
+    p0_quote = paras[0]
+    p1_quote = paras[1][:80]
+
+    # 1. Distinct-block union across event['quotation'] and attached work_record_entry.details.quotation.
+    course_b1 = lib.create_course(
+        term='Spring 2027',
+        title='Union Block 1 Seminar',
+        ai_policy_restrictions={'max_excerpt_blocks': 1},
+    )
+    proj_b1 = lib.create_project(title='Union Block 1 Essay', course_id=course_b1['id'])
+    cp_b1 = AgentCheckpoint(lib, actor=Actor.agent('Codex'), project=lib.project(proj_b1['id']))
+
+    disjoint_event = {
+        'id': 'use_disjoint_1',
+        'kind': 'used',
+        'work_id': ext_wid,
+        'passage_id': ext_pid,
+        'quotation': p0_quote,
+        'work_record_entry': {
+            'entry_id': 'wre_disjoint_1',
+            'summary': 'Disjoint quote',
+            'details': {'work_id': ext_wid, 'passage_id': ext_pid, 'quotation': p1_quote},
+        },
+    }
+    blocks_b1: dict[str, int] = {}
+    res_b1 = cp_b1.apply_usage_record_bounds(disjoint_event, work_id=ext_wid, work_used_blocks=blocks_b1)
+    assert res_b1['quotation'] == p0_quote
+    assert res_b1['work_record_entry']['details']['quotation'] == ''
+    assert blocks_b1[ext_wid] == 1
+
+    # Under max_excerpt_blocks=2, both disjoint blocks fit AND charge 2 blocks (not 1).
+    course_b2 = lib.create_course(
+        term='Spring 2027',
+        title='Union Block 2 Seminar',
+        ai_policy_restrictions={'max_excerpt_blocks': 2},
+    )
+    proj_b2 = lib.create_project(title='Union Block 2 Essay', course_id=course_b2['id'])
+    cp_b2 = AgentCheckpoint(lib, actor=Actor.agent('Codex'), project=lib.project(proj_b2['id']))
+    blocks_b2: dict[str, int] = {}
+    res_b2 = cp_b2.apply_usage_record_bounds(disjoint_event, work_id=ext_wid, work_used_blocks=blocks_b2)
+    assert res_b2['quotation'] == p0_quote
+    assert res_b2['work_record_entry']['details']['quotation'] == p1_quote
+    assert blocks_b2[ext_wid] == 2
+
+    # When wr_details['quotation'] IS a truncated prefix of event['quotation'], both survive under max=1 (cost 1).
+    prefix_event = {
+        'id': 'use_prefix_1',
+        'kind': 'used',
+        'work_id': ext_wid,
+        'passage_id': ext_pid,
+        'quotation': p1_quote,
+        'work_record_entry': {
+            'entry_id': 'wre_prefix_1',
+            'summary': 'Prefix quote',
+            'details': {'work_id': ext_wid, 'passage_id': ext_pid, 'quotation': p1_quote[:30] + '…'},
+        },
+    }
+    blocks_pref: dict[str, int] = {}
+    res_pref = cp_b1.apply_usage_record_bounds(prefix_event, work_id=ext_wid, work_used_blocks=blocks_pref)
+    assert res_pref['quotation'] == p1_quote
+    assert res_pref['work_record_entry']['details']['quotation'] == p1_quote[:30] + '…'
+    assert blocks_pref[ext_wid] == 1
+
+    # 2. Historical passage fallback: a retired passage present only in passage-history.sqlite3
+    # still verifies valid single-block quotations and rejects multi-block quotations.
+    passage_history.snapshot(lib, work_ids={ext_wid})
+    hist_path = lib.state / 'passage-history.sqlite3'
+    retired_pid = 'passage_retired_hist_verify_01'
+    with open_sqlite(hist_path) as hdb:
+        row = hdb.execute('SELECT work_id, data FROM extents WHERE id=?', (ext_pid,)).fetchone()
+        assert row is not None
+        rec = json.loads(row[1])
+        rec['passage']['id'] = retired_pid
+        hdb.execute(
+            'INSERT OR REPLACE INTO extents(id, work_id, data) VALUES(?, ?, ?)',
+            (retired_pid, row[0], json.dumps(rec, ensure_ascii=False)),
+        )
+    hist_ok = cp_b1.apply_usage_record_bounds(
+        {'id': 'use_hist_ok', 'kind': 'used', 'work_id': ext_wid, 'passage_id': retired_pid, 'quotation': p1_quote},
+        work_id=ext_wid,
+    )
+    assert hist_ok['quotation'] == p1_quote
+    hist_multi = cp_b1.apply_usage_record_bounds(
+        {
+            'id': 'use_hist_multi',
+            'kind': 'used',
+            'work_id': ext_wid,
+            'passage_id': retired_pid,
+            'quotation': paras[0] + '\n\n' + paras[1],
+        },
+        work_id=ext_wid,
+    )
+    assert hist_multi['quotation'] == ''
+
+    # 3. Lazy selection cache: unrestricted listings (explicit work_id, no block cap) and already-exhausted
+    # rows NEVER touch selections.jsonl (0 reads, surviving an unrelated corrupt line in selections.jsonl).
+    (lib.state / 'selections.jsonl').write_text('{corrupt unrelated json line\n', encoding='utf-8')
+    read_calls = {'n': 0}
+    orig_read_strict = ac_mod.read_strict_text
+
+    def counted_read(path, label, *args, **kwargs):
+        if Path(path).name == 'selections.jsonl':
+            read_calls['n'] += 1
+        return orig_read_strict(path, label, *args, **kwargs)
+
+    monkeypatch.setattr(ac_mod, 'read_strict_text', counted_read)
+
+    open_proj = lib.create_project(title='Open Unrestricted Listing', work_record_enabled=True)
+    cp_open = AgentCheckpoint(lib, actor=Actor.agent('Codex'), project=lib.project(open_proj['id']))
+    open_items = [
+        {
+            'id': 'use_open_sel_1',
+            'kind': 'used',
+            'work_id': ext_wid,
+            'selection_id': 'sel_unneeded_1',
+            'target_scope': 'selection',
+            'target_id': 'sel_unneeded_1',
+            'quotation': 'Unrestricted external quote.',
+        }
+    ]
+    listed_open = cp_open.apply_usage_list_bounds(open_items)
+    assert read_calls['n'] == 0
+    assert listed_open[0]['quotation'] == 'Unrestricted external quote.'
+
+    # Exhausted bounded row also performs 0 selections.jsonl reads and returns quotation == ''.
+    listed_exhausted = cp_b1.apply_usage_list_bounds(open_items, work_used_blocks={ext_wid: 1})
+    assert read_calls['n'] == 0
+    assert listed_exhausted[0]['quotation'] == ''
+
+    # project show on unrestricted project with selection-tagged usage also succeeds with 0 reads.
+    proj_show = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['project', 'show', open_proj['id']],
+        env={'LIBRARY_AGENT_NAME': 'Codex', 'LIBRARY_PROJECT': open_proj['id']},
+    )
+    assert proj_show['id'] == open_proj['id']
+    assert read_calls['n'] == 0

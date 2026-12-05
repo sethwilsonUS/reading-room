@@ -16,6 +16,7 @@ bounded-excerpt / zero-external-provider boundary.
 """
 from __future__ import annotations
 
+import bisect
 import copy
 from dataclasses import dataclass
 import json
@@ -342,11 +343,24 @@ def _load_selection_records_map(lib) -> dict[str, dict[str, Any]]:
     return records
 
 
+class _LazySelectionCache:
+    """Load ``selections.jsonl`` at most once, and only on the first actual lookup."""
+
+    def __init__(self, lib) -> None:
+        self._lib = lib
+        self._records: dict[str, dict[str, Any]] | None = None
+
+    def get(self, selection_id: str) -> dict[str, Any] | None:
+        if self._records is None:
+            self._records = _load_selection_records_map(self._lib)
+        return self._records.get(selection_id)
+
+
 def _lookup_selection_record(
     lib,
     selection_id: str,
     *,
-    selections_by_id: dict[str, dict[str, Any]] | None = None,
+    selections_by_id: dict[str, dict[str, Any]] | _LazySelectionCache | None = None,
 ) -> dict[str, Any] | None:
     """Resolve a saved selection record from ``selections.jsonl`` using strict physical-line parsing."""
     if selections_by_id is not None:
@@ -375,7 +389,7 @@ def lookup_selection_work_id(
     lib,
     selection_id: str,
     *,
-    selections_by_id: dict[str, dict[str, Any]] | None = None,
+    selections_by_id: dict[str, dict[str, Any]] | _LazySelectionCache | None = None,
 ) -> str | None:
     """Resolve ``work_id`` for a saved selection without returning its quotation text."""
     item = _lookup_selection_record(lib, selection_id, selections_by_id=selections_by_id)
@@ -391,7 +405,7 @@ def resolve_usage_work_id(
     lib,
     event: dict[str, Any],
     *,
-    selections_by_id: dict[str, dict[str, Any]] | None = None,
+    selections_by_id: dict[str, dict[str, Any]] | _LazySelectionCache | None = None,
 ) -> str | None:
     """Resolve ``work_id`` for a usage event across explicit IDs and ``(target_scope, target_id)``."""
     if not isinstance(event, dict):
@@ -599,7 +613,7 @@ def _resolve_work_record_entry_work_id(
     lib,
     entry: dict[str, Any],
     *,
-    selections_by_id: dict[str, dict[str, Any]] | None = None,
+    selections_by_id: dict[str, dict[str, Any]] | _LazySelectionCache | None = None,
 ) -> str | None:
     """Resolve ``work_id`` for a work-record entry from its ``details`` dict."""
     details = entry.get('details')
@@ -698,6 +712,7 @@ class AgentCheckpoint:
             self.restriction_sources = {key: 'none' for key in self.effective_restrictions}
         self._source_cache: dict[str, SourcePolicyDecision] = {}
         self._segment_notes_by_passage: dict[str, set[str]] | None = None
+        self._segment_notes_cache_key: tuple[int, int] | None = None
 
     def _log_refusal(
         self,
@@ -1322,7 +1337,7 @@ class AgentCheckpoint:
         selection_id: Any,
         expected_work_id: str,
         max_blocks: int,
-        selections_by_id: dict[str, dict[str, Any]] | None = None,
+        selections_by_id: dict[str, dict[str, Any]] | _LazySelectionCache | None = None,
     ) -> tuple[str | None, list[dict[str, Any]] | None, bool, int]:
         """Clip a saved selection quotation to ``max_blocks`` using only its canonical saved record."""
         if max_blocks <= 0:
@@ -1353,34 +1368,77 @@ class AgentCheckpoint:
             canonical_full=canonical_quote,
         )
 
-    def _passage_segment_notes(self, passage_id: str | None) -> set[str]:
-        """Return curated segment notes for ``passage_id`` (cached once per checkpoint)."""
-        if self._segment_notes_by_passage is None:
-            notes_map: dict[str, set[str]] = {}
-            if hasattr(self.lib, '_curation'):
-                try:
-                    from .intake_curation import active_curation
+    _STATIC_CITATION_WARNING_PREFIXES: tuple[str, ...] = (
+        'This component still has an unresolved',
+        'This target is not verified as Scripture',
+        'Scripture is normally cited',
+        'No reliable page or section locator',
+        'The passage spans more than 2,000',
+        'The selected text crosses distinct',
+        'This passage contains separately credited',
+        'This is a containing-volume citation',
+        'This draft cites the volume as a whole',
+        'The reading unit’s complete boundaries',
+        'Catalog ',
+        'Passage contributor requires verification;',
+        'Section contributor requires verification;',
+        'Scripture scope requires verification;',
+        'Scripture classification is provisional',
+        'Bible translation requires verification;',
+        'Segment citation excerpt text was omitted',
+        'Citation quotation/excerpt text was bounded',
+        'This saved excerpt retains its original',
+        'Bounded excerpt enforced',
+        'Conflicting ',
+        'Reading-unit boundaries require review;',
+    )
 
-                    for event in active_curation(self.lib._curation()):
-                        if not isinstance(event, dict):
-                            continue
-                        tid = event.get('target_id')
-                        if not isinstance(tid, str) or not tid:
-                            continue
-                        field = event.get('field')
-                        val = event.get('value')
-                        if field == 'segments' and isinstance(val, list):
-                            for seg in val:
-                                if isinstance(seg, dict):
-                                    note = seg.get('notes')
-                                    if isinstance(note, str) and note:
-                                        notes_map.setdefault(tid, set()).add(note)
-                except (OSError, ValueError):
-                    pass
+    def _passage_segment_notes(self, passage_id: str | None) -> tuple[set[str], bool]:
+        """Return ``(curated_segment_notes, provenance_verified)`` with mtime-checked freshness.
+
+        Never caches an empty map on ``(OSError, ValueError)``; returns ``(set(), False)`` so
+        callers fail closed on unclassified warnings whenever curation state cannot be verified.
+        """
+        if not hasattr(self.lib, '_curation'):
+            return set(), True
+        curation_path = self.lib.state / 'curation.jsonl'
+        try:
+            st = curation_path.stat()
+            cache_key: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            self._segment_notes_by_passage = {}
+            self._segment_notes_cache_key = None
+            return set(), True
+        except OSError:
+            return set(), False
+
+        if self._segment_notes_by_passage is None or self._segment_notes_cache_key != cache_key:
+            notes_map: dict[str, set[str]] = {}
+            try:
+                from .intake_curation import active_curation
+
+                for event in active_curation(self.lib._curation()):
+                    if not isinstance(event, dict):
+                        continue
+                    tid = event.get('target_id')
+                    if not isinstance(tid, str) or not tid:
+                        continue
+                    field = event.get('field')
+                    val = event.get('value')
+                    if field == 'segments' and isinstance(val, list):
+                        for seg in val:
+                            if isinstance(seg, dict):
+                                note = seg.get('notes')
+                                if isinstance(note, str) and note:
+                                    notes_map.setdefault(tid, set()).add(note)
+            except (OSError, ValueError):
+                return set(), False
             self._segment_notes_by_passage = notes_map
+            self._segment_notes_cache_key = cache_key
+
         if isinstance(passage_id, str) and passage_id:
-            return set(self._segment_notes_by_passage.get(passage_id, ()))
-        return set()
+            return set(self._segment_notes_by_passage.get(passage_id, ())), True
+        return set(), True
 
     def _resolve_hit_source_ranges(self, hit: dict[str, Any], work_id: str) -> list[dict[str, Any]] | None:
         """Return validated hit ``source_ranges``, falling back to direct DB passage blocks when omitted."""
@@ -1439,24 +1497,29 @@ class AgentCheckpoint:
         passage_id: Any,
         unit_id: Any,
         max_blocks: int,
-    ) -> tuple[str, bool, int]:
-        """Verify non-selection quotation block extent against indexed passage/unit blocks (fail-closed)."""
+    ) -> tuple[str, bool, set[int]]:
+        """Verify non-selection quotation block extent against indexed (or historical) target blocks.
+
+        Returns ``(quotation_or_empty, was_clipped, matched_block_indices)`` using O(log B)
+        interval binary search with immediate early exit once any match exceeds ``max_blocks``.
+        """
         if not isinstance(quotation, str) or not quotation:
-            return '', False, 0
+            return '', False, set()
         if max_blocks <= 0:
-            return '', True, 0
+            return '', True, set()
         block_texts: list[str] = []
         try:
-            from . import block_records
+            from . import block_records, passage_history
             from .exact_index import resolve_work_db
 
             with self.lib._db() as db:
                 if isinstance(passage_id, str) and passage_id.strip():
+                    cleaned_pid = passage_id.strip()
                     target_db = resolve_work_db(db, work_id) if work_id else db
                     if target_db is not None:
                         p = target_db.execute(
                             'SELECT * FROM passages WHERE id=? AND work_id=?',
-                            (passage_id.strip(), work_id),
+                            (cleaned_pid, work_id),
                         ).fetchone()
                         if p is not None:
                             for b in block_records.iter_block_text_views_in_range(
@@ -1464,6 +1527,26 @@ class AgentCheckpoint:
                             ):
                                 if b.text.strip() and b.kind != 'pagebreak':
                                     block_texts.append(b.text)
+                        else:
+                            # Recoverable historical passage after resegmentation (verified against source bytes).
+                            hist = passage_history.resolve(
+                                self.lib,
+                                cleaned_pid,
+                                db=target_db,
+                                verify_bytes=True,
+                            )
+                            if (
+                                isinstance(hist, dict)
+                                and isinstance(hist.get('passage'), dict)
+                                and hist['passage'].get('work_id') == work_id
+                            ):
+                                for b in hist.get('blocks') or []:
+                                    if (
+                                        isinstance(b, dict)
+                                        and b.get('kind') != 'pagebreak'
+                                        and str(b.get('text') or '').strip()
+                                    ):
+                                        block_texts.append(str(b['text']))
                 elif isinstance(unit_id, str) and unit_id.strip():
                     row = db.execute(
                         'SELECT work_id FROM reading_units WHERE id=?',
@@ -1478,25 +1561,26 @@ class AgentCheckpoint:
                             ):
                                 block_texts.append(str(b['text']))
         except (ValueError, sqlite3.Error, OSError):
-            return '', True, 0
+            return '', True, set()
 
         if not block_texts:
-            return '', True, 0
+            return '', True, set()
 
         needle = quotation[:-1] if quotation.endswith('…') else quotation
         if not needle:
-            return '', True, 0
+            return '', True, set()
 
-        intervals: list[tuple[int, int]] = []
+        starts: list[int] = []
+        ends: list[int] = []
         pos = 0
         for idx, text in enumerate(block_texts):
-            start = pos
+            starts.append(pos)
             end = pos + len(text)
-            intervals.append((start, end))
+            ends.append(end)
             pos = end + (2 if idx < len(block_texts) - 1 else 0)
         joined = '\n\n'.join(block_texts)
 
-        max_covered = 0
+        worst_indices: set[int] = set()
         search_from = 0
         found_any = False
         while True:
@@ -1505,14 +1589,18 @@ class AgentCheckpoint:
                 break
             found_any = True
             hit_end = hit_pos + len(needle)
-            covered = sum(1 for s, e in intervals if e > hit_pos and s < hit_end)
-            if covered > max_covered:
-                max_covered = covered
+            lo = bisect.bisect_right(ends, hit_pos)
+            hi = bisect.bisect_left(starts, hit_end)
+            covered = hi - lo
+            if covered <= 0 or covered > max_blocks:
+                return '', True, set()
+            if covered > len(worst_indices):
+                worst_indices = set(range(lo, hi))
             search_from = hit_pos + 1
 
-        if not found_any or max_covered <= 0 or max_covered > max_blocks:
-            return '', True, 0
-        return quotation, False, max_covered
+        if not found_any or not worst_indices:
+            return '', True, set()
+        return quotation, False, worst_indices
 
     @staticmethod
     def _bound_notes_and_segments(container: dict[str, Any], remaining: int | None) -> int:
@@ -1833,15 +1921,25 @@ class AgentCheckpoint:
         result['max_excerpt_blocks'] = source_policy.max_excerpt_blocks
         return result
 
-    @staticmethod
-    def _is_segment_note_warning(warning: Any, seg_notes: set[str]) -> bool:
-        if not isinstance(warning, str) or not warning or not seg_notes:
+    @classmethod
+    def _is_segment_note_warning(
+        cls,
+        warning: Any,
+        seg_notes: set[str],
+        *,
+        provenance_verified: bool = True,
+    ) -> bool:
+        if not isinstance(warning, str) or not warning:
             return False
-        if warning in seg_notes:
-            return True
-        if warning.endswith('…') and len(warning) > 1:
-            prefix = warning[:-1]
-            return any(note.startswith(prefix) for note in seg_notes)
+        if seg_notes:
+            if warning in seg_notes:
+                return True
+            if warning.endswith('…') and len(warning) > 1:
+                prefix = warning[:-1]
+                if any(note.startswith(prefix) for note in seg_notes):
+                    return True
+        if not provenance_verified:
+            return not warning.startswith(cls._STATIC_CITATION_WARNING_PREFIXES)
         return False
 
     @classmethod
@@ -1850,6 +1948,7 @@ class AgentCheckpoint:
         payload: dict[str, Any],
         *,
         segment_notes: set[str] | None = None,
+        provenance_verified: bool = True,
     ) -> int:
         total = 0
         for field in ('quotation', 'excerpt', 'segment_notes'):
@@ -1871,11 +1970,15 @@ class AgentCheckpoint:
             for prov in provenance.values():
                 if isinstance(prov, dict) and isinstance(prov.get('evidence'), str):
                     total += len(prov['evidence'])
-        if segment_notes:
+        if segment_notes or not provenance_verified:
             warnings = payload.get('warnings')
             if isinstance(warnings, list):
                 for w in warnings:
-                    if cls._is_segment_note_warning(w, segment_notes):
+                    if cls._is_segment_note_warning(
+                        w,
+                        segment_notes or set(),
+                        provenance_verified=provenance_verified,
+                    ):
                         total += len(w)
         return total
 
@@ -1885,15 +1988,24 @@ class AgentCheckpoint:
         payload: dict[str, Any] | None,
         *,
         segment_notes: set[str] | None = None,
+        provenance_verified: bool = True,
     ) -> int:
         if not isinstance(payload, dict):
             return 0
-        total = cls._cite_single_body_chars(payload, segment_notes=segment_notes)
+        total = cls._cite_single_body_chars(
+            payload,
+            segment_notes=segment_notes,
+            provenance_verified=provenance_verified,
+        )
         components = payload.get('component_citations')
         if isinstance(components, list):
             for comp in components:
                 if isinstance(comp, dict):
-                    total += cls._cite_single_body_chars(comp, segment_notes=segment_notes)
+                    total += cls._cite_single_body_chars(
+                        comp,
+                        segment_notes=segment_notes,
+                        provenance_verified=provenance_verified,
+                    )
         return total
 
     @staticmethod
@@ -1980,8 +2092,17 @@ class AgentCheckpoint:
                     if isinstance(cpid, str) and cpid.strip():
                         candidate_pids.add(cpid.strip())
         seg_notes_set: set[str] = set()
-        for pid in candidate_pids:
-            seg_notes_set.update(self._passage_segment_notes(pid))
+        seg_notes_verified = True
+        if candidate_pids:
+            for pid in candidate_pids:
+                pid_notes, pid_ok = self._passage_segment_notes(pid)
+                seg_notes_set.update(pid_notes)
+                if not pid_ok:
+                    seg_notes_verified = False
+        else:
+            _, ok_any = self._passage_segment_notes(None)
+            if not ok_any:
+                seg_notes_verified = False
 
         any_clipped = False
         if (
@@ -2081,9 +2202,13 @@ class AgentCheckpoint:
                         if isinstance(container.get(field), str) and container[field]:
                             container[field] = ''
                             any_clipped = True
-                    if seg_notes_set and isinstance(container.get('warnings'), list):
+                    if (seg_notes_set or not seg_notes_verified) and isinstance(container.get('warnings'), list):
                         container['warnings'] = [
-                            w for w in container['warnings'] if not self._is_segment_note_warning(w, seg_notes_set)
+                            w
+                            for w in container['warnings']
+                            if not self._is_segment_note_warning(
+                                w, seg_notes_set, provenance_verified=seg_notes_verified
+                            )
                         ]
                     continue
                 distinct_ids = list(dict.fromkeys(block_ids))
@@ -2093,13 +2218,27 @@ class AgentCheckpoint:
                         if isinstance(container.get(field), str) and container[field]:
                             container[field] = ''
                             any_clipped = True
-                    if seg_notes_set and isinstance(container.get('warnings'), list):
+                    if (seg_notes_set or not seg_notes_verified) and isinstance(container.get('warnings'), list):
                         container['warnings'] = [
-                            w for w in container['warnings'] if not self._is_segment_note_warning(w, seg_notes_set)
+                            w
+                            for w in container['warnings']
+                            if not self._is_segment_note_warning(
+                                w, seg_notes_set, provenance_verified=seg_notes_verified
+                            )
                         ]
                 else:
                     seen_block_ids.update(new_ids)
                     rem_new_blocks -= len(new_ids)
+            # Mixed citations copy component_citations[0] onto top-level result; never leave stale top-level prose.
+            if isinstance(components, list) and components:
+                first_comp = components[0] if isinstance(components[0], dict) else None
+                for field in ('quotation', 'excerpt'):
+                    top_val = result.get(field)
+                    if isinstance(top_val, str) and top_val:
+                        kept_first = first_comp.get(field) if first_comp is not None else ''
+                        if not isinstance(kept_first, str) or not kept_first or top_val != kept_first:
+                            result[field] = ''
+                            any_clipped = True
 
         def _unlink_locator_copies(container: dict[str, Any]) -> None:
             for parent_key in ('metadata', 'source_identity'):
@@ -2133,10 +2272,10 @@ class AgentCheckpoint:
                         if prov['evidence']:
                             any_clipped = True
                         prov['evidence'] = ''
-            if seg_notes_set and isinstance(container.get('warnings'), list):
+            if (seg_notes_set or not seg_notes_verified) and isinstance(container.get('warnings'), list):
                 kept_warnings: list[Any] = []
                 for w in container['warnings']:
-                    if self._is_segment_note_warning(w, seg_notes_set):
+                    if self._is_segment_note_warning(w, seg_notes_set, provenance_verified=seg_notes_verified):
                         any_clipped = True
                     else:
                         kept_warnings.append(w)
@@ -2186,10 +2325,10 @@ class AgentCheckpoint:
                     for prov in provenance.values():
                         if isinstance(prov, dict):
                             _clip_field(prov, 'evidence')
-                if seg_notes_set and isinstance(container.get('warnings'), list):
+                if (seg_notes_set or not seg_notes_verified) and isinstance(container.get('warnings'), list):
                     updated_warnings: list[Any] = []
                     for w in container['warnings']:
-                        if self._is_segment_note_warning(w, seg_notes_set):
+                        if self._is_segment_note_warning(w, seg_notes_set, provenance_verified=seg_notes_verified):
                             if remaining <= 0:
                                 any_clipped = True
                             else:
@@ -2740,8 +2879,12 @@ class AgentCheckpoint:
                             passage_id=str(hit.get('id') or ''),
                         )
                         if decision.excerpt_bounded:
-                            seg_notes = self._passage_segment_notes(str(hit.get('id') or ''))
-                            cite_chars = self._cite_body_chars(hit['citation'], segment_notes=seg_notes)
+                            seg_notes, seg_ok = self._passage_segment_notes(str(hit.get('id') or ''))
+                            cite_chars = self._cite_body_chars(
+                                hit['citation'],
+                                segment_notes=seg_notes,
+                                provenance_verified=seg_ok,
+                            )
                             if cite_chars > 0:
                                 work_used_chars[work_id] = work_used_chars.get(work_id, 0) + cite_chars
                                 remaining_total = max(0, remaining_total - cite_chars)
@@ -2836,7 +2979,7 @@ class AgentCheckpoint:
         work_id: str | None = None,
         work_used_chars: dict[str, int] | None = None,
         work_used_blocks: dict[str, int] | None = None,
-        selections_by_id: dict[str, dict[str, Any]] | None = None,
+        selections_by_id: dict[str, dict[str, Any]] | _LazySelectionCache | None = None,
         strict_missing_work: bool = True,
     ) -> dict[str, Any]:
         """Return a safe agent CLI response copy of a usage event without leaking unbounded prose.
@@ -2915,15 +3058,9 @@ class AgentCheckpoint:
                 else None
             )
             if isinstance(sel_id, str) and sel_id.strip():
-                local_sel_cache = selections_by_id
-                if (
-                    local_sel_cache is None
-                    and blocks_remaining > 0
-                    and wr_details is not None
-                    and isinstance(wr_details.get('quotation'), str)
-                ):
-                    rec = _lookup_selection_record(self.lib, sel_id.strip())
-                    local_sel_cache = {sel_id.strip(): rec} if isinstance(rec, dict) else {}
+                local_sel_cache: dict[str, dict[str, Any]] | _LazySelectionCache = (
+                    selections_by_id if selections_by_id is not None else _LazySelectionCache(self.lib)
+                )
                 block_q, kept_ranges, block_clipped, returned_blocks = self._bound_selection_quotation_by_blocks(
                     quotation=event_copy.get('quotation'),
                     selection_id=sel_id,
@@ -2956,9 +3093,10 @@ class AgentCheckpoint:
                 unit_id = event_copy.get('unit_id') or (
                     event_copy.get('target_id') if event_copy.get('target_scope') == 'unit' else None
                 )
-                used_blocks_this_event = 0
+                event_block_indices: set[int] = set()
+                kept_event_q = ''
                 if isinstance(event_copy.get('quotation'), str) and event_copy['quotation']:
-                    verified_q, q_clipped, q_blocks = self._verify_non_selection_quotation_blocks(
+                    verified_q, q_clipped, q_indices = self._verify_non_selection_quotation_blocks(
                         quotation=event_copy['quotation'],
                         work_id=resolved_work_id,
                         passage_id=passage_id,
@@ -2967,20 +3105,32 @@ class AgentCheckpoint:
                     )
                     if q_clipped:
                         event_copy['quotation'] = verified_q
-                    used_blocks_this_event = max(used_blocks_this_event, q_blocks)
+                    kept_event_q = verified_q
+                    event_block_indices = q_indices
+                union_block_indices = set(event_block_indices)
                 if wr_details is not None and isinstance(wr_details.get('quotation'), str) and wr_details['quotation']:
-                    wr_q, wr_q_clipped, wr_q_blocks = self._verify_non_selection_quotation_blocks(
-                        quotation=wr_details['quotation'],
-                        work_id=resolved_work_id,
-                        passage_id=passage_id,
-                        unit_id=unit_id,
-                        max_blocks=blocks_remaining,
+                    raw_wr_q = wr_details['quotation']
+                    wr_prefix_base = raw_wr_q[:-1] if raw_wr_q.endswith('…') else raw_wr_q
+                    is_prefix_of_event = bool(kept_event_q) and (
+                        raw_wr_q == kept_event_q or (bool(wr_prefix_base) and kept_event_q.startswith(wr_prefix_base))
                     )
-                    if wr_q_clipped:
-                        wr_details['quotation'] = wr_q
-                    used_blocks_this_event = max(used_blocks_this_event, wr_q_blocks)
-                if work_used_blocks is not None and used_blocks_this_event > 0:
-                    work_used_blocks[resolved_work_id] = work_used_blocks.get(resolved_work_id, 0) + used_blocks_this_event
+                    if not is_prefix_of_event:
+                        wr_q, wr_q_clipped, wr_indices = self._verify_non_selection_quotation_blocks(
+                            quotation=raw_wr_q,
+                            work_id=resolved_work_id,
+                            passage_id=passage_id,
+                            unit_id=unit_id,
+                            max_blocks=blocks_remaining,
+                        )
+                        combined_indices = union_block_indices | wr_indices
+                        if wr_q_clipped or len(combined_indices) > blocks_remaining:
+                            wr_details['quotation'] = ''
+                        else:
+                            union_block_indices = combined_indices
+                if work_used_blocks is not None and union_block_indices:
+                    work_used_blocks[resolved_work_id] = work_used_blocks.get(resolved_work_id, 0) + len(
+                        union_block_indices
+                    )
         if source_policy.max_excerpt_chars is not None:
             remaining = (
                 max(0, source_policy.max_excerpt_chars - work_used_chars.get(resolved_work_id, 0))
@@ -3002,20 +3152,14 @@ class AgentCheckpoint:
         *,
         work_used_chars: dict[str, int] | None = None,
         work_used_blocks: dict[str, int] | None = None,
-        selections_by_id: dict[str, dict[str, Any]] | None = None,
+        selections_by_id: dict[str, dict[str, Any]] | _LazySelectionCache | None = None,
     ) -> list[dict[str, Any]]:
         """Bound a list of usage events sharing cumulative per-work char and block budgets."""
         budget = work_used_chars if work_used_chars is not None else {}
         block_budget = work_used_blocks if work_used_blocks is not None else {}
-        if selections_by_id is not None:
-            sel_cache = selections_by_id
-        else:
-            needs_sel = any(
-                isinstance(item, dict)
-                and (item.get('selection_id') or item.get('target_scope') == 'selection')
-                for item in items
-            )
-            sel_cache = _load_selection_records_map(self.lib) if needs_sel else {}
+        sel_cache: dict[str, dict[str, Any]] | _LazySelectionCache = (
+            selections_by_id if selections_by_id is not None else _LazySelectionCache(self.lib)
+        )
         return [
             self.apply_usage_record_bounds(
                 item,
@@ -3034,7 +3178,7 @@ class AgentCheckpoint:
         *,
         work_used_chars: dict[str, int] | None = None,
         work_used_blocks: dict[str, int] | None = None,
-        selections_by_id: dict[str, dict[str, Any]] | None = None,
+        selections_by_id: dict[str, dict[str, Any]] | _LazySelectionCache | None = None,
     ) -> dict[str, Any]:
         """Bound every entry in a Project work-record snapshot under per-work char and block ceilings."""
         result = copy.deepcopy(record)
@@ -3043,20 +3187,9 @@ class AgentCheckpoint:
             return result
         budget = work_used_chars if work_used_chars is not None else {}
         block_budget = work_used_blocks if work_used_blocks is not None else {}
-        if selections_by_id is not None:
-            sel_cache = selections_by_id
-        else:
-            needs_sel = any(
-                isinstance(entry, dict)
-                and isinstance(entry.get('details'), dict)
-                and (
-                    entry['details'].get('selection_id')
-                    or entry['details'].get('target_scope') == 'selection'
-                    or entry['details'].get('scope') == 'selection'
-                )
-                for entry in entries
-            )
-            sel_cache = _load_selection_records_map(self.lib) if needs_sel else {}
+        sel_cache: dict[str, dict[str, Any]] | _LazySelectionCache = (
+            selections_by_id if selections_by_id is not None else _LazySelectionCache(self.lib)
+        )
         proj_cap = self._project_excerpt_cap()
         any_bounded = False
         bound_reasons: list[str] = []
@@ -3110,7 +3243,7 @@ class AgentCheckpoint:
                                 if details.get('target_scope') == 'unit' or details.get('scope') == 'unit'
                                 else None
                             )
-                            verified_q, q_clipped, q_blocks = self._verify_non_selection_quotation_blocks(
+                            verified_q, q_clipped, q_indices = self._verify_non_selection_quotation_blocks(
                                 quotation=details['quotation'],
                                 work_id=resolved_wid,
                                 passage_id=passage_id,
@@ -3122,8 +3255,8 @@ class AgentCheckpoint:
                                 any_bounded = True
                                 if source_policy.bound_reason and source_policy.bound_reason not in bound_reasons:
                                     bound_reasons.append(source_policy.bound_reason)
-                            if q_blocks > 0:
-                                block_budget[resolved_wid] = block_budget.get(resolved_wid, 0) + q_blocks
+                            if q_indices:
+                                block_budget[resolved_wid] = block_budget.get(resolved_wid, 0) + len(q_indices)
                                 any_bounded = True
                                 if source_policy.bound_reason and source_policy.bound_reason not in bound_reasons:
                                     bound_reasons.append(source_policy.bound_reason)
@@ -3260,16 +3393,7 @@ class AgentCheckpoint:
                 if isinstance(wr_entry, dict) and isinstance(wr_entry.get('details'), dict)
                 else None
             )
-            local_sel_cache: dict[str, dict[str, Any]] | None = None
-            if (
-                source_policy.max_excerpt_blocks > 0
-                and isinstance(sel_id, str)
-                and sel_id.strip()
-                and wr_details is not None
-                and isinstance(wr_details.get('quotation'), str)
-            ):
-                rec = _lookup_selection_record(self.lib, sel_id.strip())
-                local_sel_cache = {sel_id.strip(): rec} if isinstance(rec, dict) else {}
+            local_sel_cache = _LazySelectionCache(self.lib)
             block_q, kept_ranges, block_clipped, _ = self._bound_selection_quotation_by_blocks(
                 quotation=result.get('quotation'),
                 selection_id=sel_id,

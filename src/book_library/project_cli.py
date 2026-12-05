@@ -306,23 +306,9 @@ def _run_project(lib, args):
             shared_blocks: dict[str, int] = {}
             usage_items = lib.usage(limit=50, project_id=project_id)
             wr_snapshot = lib.project_work_record(project_id)
-            from .agent_checkpoint import _load_selection_records_map
+            from .agent_checkpoint import _LazySelectionCache
 
-            needs_sel_cache = any(
-                isinstance(item, dict)
-                and (item.get('selection_id') or item.get('target_scope') == 'selection')
-                for item in usage_items
-            ) or any(
-                isinstance(entry, dict)
-                and isinstance(entry.get('details'), dict)
-                and (
-                    entry['details'].get('selection_id')
-                    or entry['details'].get('target_scope') == 'selection'
-                    or entry['details'].get('scope') == 'selection'
-                )
-                for entry in (wr_snapshot.get('entries') or [])
-            )
-            shared_selections = _load_selection_records_map(lib) if needs_sel_cache else {}
+            shared_selections = _LazySelectionCache(lib)
             return {
                 **project,
                 'usage_entries': checkpoint.apply_usage_list_bounds(
