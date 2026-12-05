@@ -707,7 +707,7 @@ def pause_intake(lib, intake_id, expected_version=None):
     with writer(lib.state):
         job = _load(lib, intake_id)
         _check_version(job, expected_version)
-        if job['status'] != 'complete':
+        if job['status'] not in ('complete', 'needs_attention'):
             _pause(job, 'user', 'Paused at your request. Any request already in progress may finish; no next paid request will start.')
             _save(lib, job)
         perm = _safe_job_permission(lib, job)
@@ -760,7 +760,15 @@ def resume_intake(lib, intake_id, expected_version=None):
             # A timestamp-only change still needs the exact index's source
             # stat refreshed, but must not repeat completed paid reviews.
             job.update(stage='indexing', preserve_targets_on_index=True)
-        elif job.get('reason_code') in ('needs_ocr', 'partial_ocr', 'text_unavailable'):
+        elif (
+            job.get('reason_code') in ('needs_ocr', 'partial_ocr', 'text_unavailable')
+            or (job.get('readiness') or {}).get('text') in ('needs_ocr', 'unavailable')
+            or (
+                job.get('stage') == 'complete'
+                and (job.get('readiness') or {}).get('text') == 'partial'
+                and job.get('needs_ocr')
+            )
+        ):
             # Re-check indexing without discarding or replaying any completed paid reviews.
             job.update(stage='indexing', preserve_targets_on_index=True)
             readiness = job.setdefault('readiness', {})

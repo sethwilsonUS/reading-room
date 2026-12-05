@@ -246,6 +246,7 @@ def _locator(lib, row, block_rows, section, override, warnings):
     pdf_rejected_label = False
     has_pdf_blocks = False
     pdf_has_unlabelled = False
+    non_pdf_unlabelled = False
     for raw in block_rows:
         block = block_records.decode_block_row(raw)
         # A terminal marker announces the next page but is not content on it.
@@ -255,10 +256,10 @@ def _locator(lib, row, block_rows, section, override, warnings):
         suffix = Path(block.get('path', '')).suffix.lower()
         loc = block.get('locator') or {}
         # extractor v2 locator.page means an explicit EPUB marker, never Word layout or PDF index.
-        if suffix == '.epub' and loc.get('page'):
-            page = _text(loc['page'], 100)
-            if page not in pages:
-                pages.append(page)
+        epub_page = _text(loc.get('page'), 100) if suffix == '.epub' and loc.get('page') else ''
+        if epub_page:
+            if epub_page not in pages:
+                pages.append(epub_page)
         elif suffix == '.pdf':
             has_pdf_blocks = True
             pdf_idx = loc.get('pdf_page')
@@ -279,6 +280,8 @@ def _locator(lib, row, block_rows, section, override, warnings):
                     pdf_has_conflict = True
             else:
                 pdf_has_unlabelled = True
+        else:
+            non_pdf_unlabelled = True
     if pages:
         if all(p.isdecimal() for p in pages) and [int(p) for p in pages] == sorted(int(p) for p in pages):
             value = pages[0] if len(pages) == 1 else pages[0] + '–' + pages[-1]
@@ -333,7 +336,8 @@ def _locator(lib, row, block_rows, section, override, warnings):
                 'PDF page labels and detected printed folios disagreed on at least one page in this '
                 'span; verify the actual printed page.'
             )
-        if pdf_has_unlabelled:
+        partial_coverage = pdf_has_unlabelled or non_pdf_unlabelled
+        if partial_coverage:
             warnings.append(
                 'Printed page evidence covers only part of this span; verify complete printed page '
                 'numbers against the PDF.'
@@ -349,7 +353,7 @@ def _locator(lib, row, block_rows, section, override, warnings):
             'source_labels': pdf_labels[:20],
             'pdf_pages': pdf_pages[:20],
             **({'has_conflict': True} if pdf_has_conflict else {}),
-            **({'partial_coverage': True} if pdf_has_unlabelled else {}),
+            **({'partial_coverage': True} if partial_coverage else {}),
         }
     heading = _text(section.get('title'), 500)
     if heading and not _BAD_HEADINGS.fullmatch(heading) and len(heading) < 300:

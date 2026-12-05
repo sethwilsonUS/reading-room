@@ -2920,6 +2920,56 @@ def test_mixed_epub_and_pdf_passage_never_certifies_epub_page_as_verified():
     assert pure_epub_loc["value"] == "12"
 
 
+def test_mixed_labelled_pdf_and_unlabelled_non_pdf_passage_marks_partial_coverage():
+    from book_library import citations
+
+    pdf_labelled = {
+        "id": "b_pdf_labelled",
+        "kind": "paragraph",
+        "text": "PDF paragraph with detected printed folio 14.",
+        "path": "/synthetic/Book.pdf",
+        "locator": {
+            "pdf_page": 2,
+            "printed_page_evidence": {
+                "label": "14",
+                "source": "printed_folio",
+                "status": "pending_verification",
+                "pdf_page": 2,
+            },
+        },
+    }
+    epub_unlabelled = {
+        "id": "b_epub_unlabelled",
+        "kind": "paragraph",
+        "text": "Unlabelled EPUB paragraph with no page marker.",
+        "path": "/synthetic/Companion.epub",
+        "locator": {},
+    }
+    docx_block = {
+        "id": "b_docx",
+        "kind": "paragraph",
+        "text": "DOCX paragraph without fixed printed page markers.",
+        "path": "/synthetic/Notes.docx",
+        "locator": {},
+    }
+
+    for extra_block in (epub_unlabelled, docx_block):
+        warnings: list[str] = []
+        loc = citations._locator(None, {}, [pdf_labelled, extra_block], {"title": "Chapter 1"}, None, warnings)
+        assert loc["verified"] is False
+        assert loc["partial_coverage"] is True
+        assert loc["origin"] == "pdf_printed_folio"
+        assert loc["value"] == "14"
+        assert any("covers only part of this span" in w for w in warnings)
+
+    # Pure labelled PDF passage remains complete (no partial_coverage flag or warning).
+    pure_pdf_warnings: list[str] = []
+    pure_pdf_loc = citations._locator(None, {}, [pdf_labelled], {"title": "Chapter 1"}, None, pure_pdf_warnings)
+    assert pure_pdf_loc["verified"] is False
+    assert "partial_coverage" not in pure_pdf_loc
+    assert not any("covers only part of this span" in w for w in pure_pdf_warnings)
+
+
 def test_unreadable_pdf_page_breaks_passage_and_resets_section_continuity(tmp_path):
     root = tmp_path / "books"
     make_synthetic_pdf(
@@ -2985,6 +3035,72 @@ def test_unique_heading_beside_printed_folio_is_preserved_while_folio_is_strippe
     assert "43" not in texts
     heading_block = next(b for b in text_blocks if b["text"] == "Chapter 1: Harbor Lights")
     assert heading_block["kind"] == "heading"
+
+
+def test_single_run_heading_with_folio_preserves_heading_and_strips_only_folio(tmp_path):
+    pdf_path = make_synthetic_pdf(
+        tmp_path / "SingleRunHeadingFolio.pdf",
+        pages=[
+            {
+                "lines": [
+                    (72, 748, "Chapter 1: Harbor Lights    42", 14, "/F2"),
+                    (72, 680, "Opening body prose beneath the trailing-folio heading.", 11, "/F1"),
+                ]
+            },
+            {
+                "lines": [
+                    (72, 748, "43\tChapter 2: Lantern Creek", 14, "/F2"),
+                    (72, 680, "Second page prose beneath the leading-folio heading.", 11, "/F1"),
+                ]
+            },
+        ],
+        outlines=[
+            ("Chapter 1: Harbor Lights", 0, None),
+            ("Chapter 2: Lantern Creek", 1, None),
+        ],
+    )
+    result = extract_file(pdf_path)
+    assert [p["detected_folio"] for p in result["metadata"]["pdf"]["page_map"]] == ["42", "43"]
+    text_blocks = [b for b in result["blocks"] if b["kind"] != "pagebreak"]
+    texts = [b["text"] for b in text_blocks]
+    assert "Chapter 1: Harbor Lights" in texts
+    assert "Chapter 2: Lantern Creek" in texts
+    assert all("42" not in t and "43" not in t for t in texts)
+    h1 = next(b for b in text_blocks if b["text"] == "Chapter 1: Harbor Lights")
+    h2 = next(b for b in text_blocks if b["text"] == "Chapter 2: Lantern Creek")
+    assert h1["kind"] == "heading"
+    assert h1["heading_evidence"]["origin"] == "pdf_outline"
+    assert h2["kind"] == "heading"
+    assert h2["heading_evidence"]["origin"] == "pdf_outline"
+
+    # Independent cross-page repetition of the remaining title still strips repeated running headers.
+    repeated_pdf = make_synthetic_pdf(
+        tmp_path / "SingleRunRepeatedHeader.pdf",
+        pages=[
+            {
+                "lines": [
+                    (72, 748, "HARBOR CHRONICLES    10", 9.5, "/F1"),
+                    (72, 680, "First page prose under repeated single-run header.", 11, "/F1"),
+                ]
+            },
+            {
+                "lines": [
+                    (72, 748, "11\tHARBOR CHRONICLES", 9.5, "/F1"),
+                    (72, 680, "Second page prose under repeated single-run header.", 11, "/F1"),
+                ]
+            },
+            {
+                "lines": [
+                    (72, 748, "HARBOR CHRONICLES    12", 9.5, "/F1"),
+                    (72, 680, "Third page prose under repeated single-run header.", 11, "/F1"),
+                ]
+            },
+        ],
+    )
+    repeated_res = extract_file(repeated_pdf)
+    assert [p["detected_folio"] for p in repeated_res["metadata"]["pdf"]["page_map"]] == ["10", "11", "12"]
+    repeated_text = " ".join(b["text"] for b in repeated_res["blocks"] if b["kind"] != "pagebreak")
+    assert "HARBOR CHRONICLES" not in repeated_text
 
 
 def test_form_xobject_enclosing_ctm_and_matrix_preserve_reading_order(tmp_path):
@@ -3236,6 +3352,138 @@ def test_resume_after_transient_extraction_failure_requeues_skipped_review_targe
     preserved_work = next(t for t in preserved["targets"] if t["scope"] == "work")
     assert preserved_work["status"] == "applied"
     assert preserved_work["attempts"] == 1
+
+
+def test_pausing_and_resuming_needs_attention_intake_retries_extraction_instead_of_completing(tmp_path, monkeypatch):
+    from book_library import extract as extract_mod
+    from book_library.storage import atomic_json, read_json
+
+    root = tmp_path / "books"
+    transient_pdf = make_synthetic_pdf(
+        root / "PauseRetry Book" / "PauseRetry.pdf",
+        pages=[
+            {
+                "lines": [
+                    (72, 740, "Chapter 1: Cedar Pier", 16, "/F2"),
+                    (72, 700, "Substantive prose for pause-and-resume extraction recovery.", 11, "/F1"),
+                ]
+            }
+        ],
+    )
+    scan_pdf = make_synthetic_pdf(
+        root / "PauseScan Book" / "PauseScan.pdf",
+        pages=[{"image_xobject": True}],
+    )
+    lib = Library(root)
+    _accept_budget(lib)
+    job = lib.intake(
+        transient_pdf.parent,
+        ai_permission="external-allowed",
+        review_metadata=True,
+    )
+
+    real_extract = extract_mod.extract_file
+
+    def fail_transient(_path):
+        raise ExtractionError("Simulated transient read failure.")
+
+    monkeypatch.setattr(extract_mod, "extract_file", fail_transient)
+    assert intake.run_next(lib) is True
+    failed = lib.intake_status(job["id"])
+    assert failed["status"] == "needs_attention"
+    assert failed["reason_code"] == "text_unavailable"
+    assert failed["readiness"]["text"] == "unavailable"
+
+    # Pausing a settled needs_attention job preserves its needs_attention state cleanly.
+    paused = lib.pause_intake(job["id"])
+    assert paused["status"] == "needs_attention"
+    assert paused["reason_code"] == "text_unavailable"
+
+    # Simulate a persisted job whose status/reason_code were already overwritten to paused/user
+    # while stage remained complete and text readiness remained unavailable.
+    job_path = lib.state / "intakes" / f"{job['id']}.json"
+    stored = read_json(job_path)
+    stored.update(status="paused", reason_code="user", reason="Paused at your request.", stage="complete")
+    atomic_json(job_path, stored)
+
+    monkeypatch.setattr(extract_mod, "extract_file", real_extract)
+    resumed = lib.resume_intake(job["id"])
+    assert resumed["status"] == "queued"
+    assert resumed["readiness"]["metadata_review"] == "pending"
+
+    assert intake.run_next(lib) is True
+    recovered = lib.intake_status(job["id"])
+    assert recovered["readiness"]["text"] == "ready"
+    assert recovered["readiness"]["metadata_review"] == "pending"
+    work_target = next(t for t in recovered["targets"] if t["scope"] == "work")
+    assert work_target["status"] == "queued"
+
+    # Pause the recovered job (now active in semantic/review stage) before exercising scan_job.
+    lib.pause_intake(job["id"])
+
+    # Image-only needs_ocr job paused/persisted with reason_code='user' and stage='complete'
+    # must still re-run indexing on resume and return to needs_attention (never status='complete').
+    scan_job = lib.intake(scan_pdf.parent, ai_permission="local-only")
+    assert intake.run_next(lib) is True
+    scan_failed = lib.intake_status(scan_job["id"])
+    assert scan_failed["status"] == "needs_attention"
+    assert scan_failed["reason_code"] == "needs_ocr"
+    assert scan_failed["readiness"]["text"] == "needs_ocr"
+
+    scan_paused = lib.pause_intake(scan_job["id"])
+    assert scan_paused["status"] == "needs_attention"
+    assert scan_paused["reason_code"] == "needs_ocr"
+
+    scan_job_path = lib.state / "intakes" / f"{scan_job['id']}.json"
+    stored_scan = read_json(scan_job_path)
+    stored_scan.update(status="paused", reason_code="user", reason="Paused at your request.", stage="complete")
+    atomic_json(scan_job_path, stored_scan)
+
+    scan_resumed = lib.resume_intake(scan_job["id"])
+    assert scan_resumed["status"] == "queued"
+    assert intake.run_next(lib) is True
+    scan_after = lib.intake_status(scan_job["id"])
+    assert scan_after["status"] == "needs_attention"
+    assert scan_after["reason_code"] == "needs_ocr"
+    assert scan_after["readiness"]["text"] == "needs_ocr"
+
+    # Settled partial_ocr job paused/persisted with reason_code='user' and stage='complete'
+    # must also re-index cleanly and preserve partial_ocr needs_attention rather than completing.
+    partial_pdf = make_synthetic_pdf(
+        root / "PausePartial Book" / "PausePartial.pdf",
+        pages=[
+            {"lines": [(72, 700, "Readable page one of partial scan PDF.", 11, "/F1")]},
+            {"image_xobject": True},
+        ],
+    )
+    partial_job = lib.intake(partial_pdf.parent, ai_permission="local-only")
+    for _ in range(5):
+        if not intake.run_next(lib):
+            break
+    partial_settled = lib.intake_status(partial_job["id"])
+    assert partial_settled["status"] == "needs_attention"
+    assert partial_settled["reason_code"] == "partial_ocr"
+    assert partial_settled["readiness"]["text"] == "partial"
+
+    partial_paused = lib.pause_intake(partial_job["id"])
+    assert partial_paused["status"] == "needs_attention"
+    assert partial_paused["reason_code"] == "partial_ocr"
+
+    partial_job_path = lib.state / "intakes" / f"{partial_job['id']}.json"
+    stored_partial = read_json(partial_job_path)
+    stored_partial.update(status="paused", reason_code="user", reason="Paused at your request.", stage="complete")
+    atomic_json(partial_job_path, stored_partial)
+
+    partial_resumed = lib.resume_intake(partial_job["id"])
+    assert partial_resumed["status"] == "queued"
+    assert read_json(partial_job_path)["stage"] == "indexing"
+    for _ in range(5):
+        if not intake.run_next(lib):
+            break
+    partial_after = lib.intake_status(partial_job["id"])
+    assert partial_after["status"] == "needs_attention"
+    assert partial_after["reason_code"] == "partial_ocr"
+    assert partial_after["readiness"]["text"] == "partial"
 
 
 def test_inventory_skips_fifo_pdf_without_blocking_sync(tmp_path):

@@ -9,7 +9,7 @@ explicitly as needing OCR rather than silently indexed empty.
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import errno
 import math
 import os
@@ -867,7 +867,7 @@ def _valid_folio_token(token: str, *, prefixed: bool = False) -> tuple[str, int 
 def _margin_folio_candidate(
     margin_segments: list[_Segment],
     page_width: float,
-) -> tuple[str, int | None, bool, str, list[_Segment]] | None:
+) -> tuple[str, int | None, bool, str, list[_Segment], list[tuple[_Segment, str]]] | None:
     """Inspect top or bottom margin segments for a printed page folio."""
     if not margin_segments:
         return None
@@ -879,7 +879,7 @@ def _margin_folio_candidate(
         else:
             lines.append([seg])
 
-    found: list[tuple[str, int | None, bool, str, list[_Segment]]] = []
+    found: list[tuple[str, int | None, bool, str, list[_Segment], list[tuple[_Segment, str]]]] = []
     for line in lines:
         line.sort(key=lambda s: s.x0)
         if len(line) == 1:
@@ -890,13 +890,13 @@ def _margin_folio_candidate(
             if match:
                 parsed = _valid_folio_token(match.group(1), prefixed=True)
                 if parsed:
-                    found.append((parsed[0], parsed[1], parsed[2], norm_raw, line))
+                    found.append((parsed[0], parsed[1], parsed[2], norm_raw, line, []))
                     continue
             match = _STANDALONE_FOLIO_RE.fullmatch(norm_raw)
             if match:
                 parsed = _valid_folio_token(match.group(1), prefixed=False)
                 if parsed:
-                    found.append((parsed[0], parsed[1], parsed[2], norm_raw, line))
+                    found.append((parsed[0], parsed[1], parsed[2], norm_raw, line, []))
                     continue
             for regex, num_idx in ((_HEADER_LEADING_FOLIO_RE, 1), (_HEADER_TRAILING_FOLIO_RE, 2)):
                 match = regex.fullmatch(raw)
@@ -905,7 +905,9 @@ def _margin_folio_candidate(
                     if not re.search(r"[.?!]$", title_part) and not re.search(r"\bcopyright\b", title_part, re.I):
                         parsed = _valid_folio_token(match.group(num_idx), prefixed=False)
                         if parsed:
-                            found.append((parsed[0], parsed[1], parsed[2], raw, line))
+                            # Strip only the folio portion here; preserve remaining heading/title
+                            # text unless independent cross-page repetition marks it as chrome.
+                            found.append((parsed[0], parsed[1], parsed[2], raw, [], [(seg, title_part)]))
         elif len(line) == 2:
             left_seg, right_seg = line
             # Outer-margin folio + short running title on the same margin baseline.
@@ -924,7 +926,7 @@ def _margin_folio_candidate(
                         raw = f"{left_seg.text}  {right_seg.text}"
                         # Strip only the folio segment here; neighboring text is stripped only
                         # when independent cross-page repetition marks it as a running header.
-                        found.append((parsed[0], parsed[1], parsed[2], raw, [folio_seg]))
+                        found.append((parsed[0], parsed[1], parsed[2], raw, [folio_seg], []))
     if not found:
         return None
     non_year = next((item for item in found if not item[2]), None)
@@ -933,12 +935,14 @@ def _margin_folio_candidate(
 
 def _detect_folios_and_chrome(
     pages: list[_PageLayout],
-) -> tuple[dict[int, dict[str, str]], dict[int, set[int]]]:
+) -> tuple[dict[int, dict[str, str]], dict[int, set[int]], dict[int, dict[int, str]]]:
     """Detect margin printed folios and repeated running headers/footers.
 
-    Returns ``(folios_by_page_idx, chrome_segment_indices_by_page_idx)``.
+    Returns ``(folios_by_page_idx, chrome_segment_indices_by_page_idx, trimmed_segment_text_by_page_idx)``.
     """
-    candidates: dict[int, tuple[str, int | None, bool, str, str, list[int]]] = {}
+    candidates: dict[
+        int, tuple[str, int | None, bool, str, str, list[int], list[tuple[int, str]]]
+    ] = {}
     margin_texts: dict[str, set[int]] = {}
     margin_map: dict[int, list[tuple[int, str]]] = {}
 
@@ -976,24 +980,39 @@ def _detect_folios_and_chrome(
                 margin_map.setdefault(page_idx, []).append((idx, key))
             raw_seg = (seg.raw_text or seg.text).strip()
             stripped = raw_seg
-            for regex, title_idx in ((_HEADER_LEADING_FOLIO_RE, 2), (_HEADER_TRAILING_FOLIO_RE, 1)):
+            for regex, num_idx, title_idx in (
+                (_HEADER_LEADING_FOLIO_RE, 1, 2),
+                (_HEADER_TRAILING_FOLIO_RE, 2, 1),
+            ):
                 match = regex.fullmatch(stripped)
                 if match:
-                    stripped = match.group(title_idx).strip()
+                    candidate_title = match.group(title_idx).strip()
+                    if (
+                        not re.search(r"[.?!]$", candidate_title)
+                        and not re.search(r"\bcopyright\b", candidate_title, re.I)
+                        and _valid_folio_token(match.group(num_idx), prefixed=False) is not None
+                    ):
+                        stripped = candidate_title
             title_key = _normalized(stripped).casefold()
             if title_key and title_key != key and len(title_key) <= 100:
                 margin_texts.setdefault(title_key, set()).add(page_idx)
+                margin_map.setdefault(page_idx, []).append((idx, title_key))
 
         # Check both bottom and top margins; prefer non-year-like candidates
         # before falling back to year-like numbers (bottom preferred on tie).
-        margin_candidates: list[tuple[str, int | None, bool, str, str, list[int]]] = []
+        margin_candidates: list[
+            tuple[str, int | None, bool, str, str, list[int], list[tuple[int, str]]]
+        ] = []
         for position, items in (("bottom", bottom_isolated), ("top", top_isolated)):
             seg_lookup = {id(s): i for i, s in items}
             cand = _margin_folio_candidate([s for _, s in items], page.width)
             if cand is not None:
-                label, num_val, is_year_like, raw, matched_segs = cand
+                label, num_val, is_year_like, raw, matched_segs, trimmed_segs = cand
                 seg_indices = [seg_lookup[id(s)] for s in matched_segs]
-                margin_candidates.append((label, num_val, is_year_like, raw, position, seg_indices))
+                trim_pairs = [(seg_lookup[id(s)], trimmed_raw) for s, trimmed_raw in trimmed_segs]
+                margin_candidates.append(
+                    (label, num_val, is_year_like, raw, position, seg_indices, trim_pairs)
+                )
         if margin_candidates:
             non_year = next((c for c in margin_candidates if not c[2]), None)
             candidates[page_idx] = non_year if non_year is not None else margin_candidates[0]
@@ -1001,7 +1020,8 @@ def _detect_folios_and_chrome(
     # Validate year-like numbers (1800..2100) only when corroborated sequentially.
     folios: dict[int, dict[str, str]] = {}
     chrome: dict[int, set[int]] = {}
-    for page_idx, (label, num_val, is_year_like, raw, position, seg_indices) in candidates.items():
+    trimmed: dict[int, dict[int, str]] = {}
+    for page_idx, (label, num_val, is_year_like, raw, position, seg_indices, trim_pairs) in candidates.items():
         if is_year_like and num_val is not None:
             corroborated = any(
                 other_idx != page_idx
@@ -1014,6 +1034,10 @@ def _detect_folios_and_chrome(
                 continue
         folios[page_idx] = {"label": label, "position": position, "raw": raw}
         chrome.setdefault(page_idx, set()).update(seg_indices)
+        if trim_pairs:
+            page_trimmed = trimmed.setdefault(page_idx, {})
+            for seg_idx, trimmed_raw in trim_pairs:
+                page_trimmed[seg_idx] = trimmed_raw
 
     # Also strip identical repeated running headers/footers occurring on >= 3 pages
     # (or >= 2 pages in a 2-3 page document) so chrome does not interrupt paragraphs.
@@ -1023,8 +1047,10 @@ def _detect_folios_and_chrome(
         for seg_idx, key in items:
             if key in repeated_keys:
                 chrome.setdefault(page_idx, set()).add(seg_idx)
+                if page_idx in trimmed:
+                    trimmed[page_idx].pop(seg_idx, None)
 
-    return folios, chrome
+    return folios, chrome, trimmed
 
 
 def _detect_two_column_split(
@@ -1447,14 +1473,25 @@ def extract_pdf(path: Path) -> dict[str, Any]:
                 )
 
             # Pass 2: Detect margin printed folios and repeated running headers/footers.
-            folios_by_page, chrome_by_page = _detect_folios_and_chrome(pages)
+            folios_by_page, chrome_by_page, trimmed_by_page = _detect_folios_and_chrome(pages)
 
             # Compute document-wide body font size distribution (excluding margin chrome).
             body_font_samples: list[float] = []
             body_segments_by_page: list[list[_Segment]] = []
             for page_idx, page in enumerate(pages):
                 chrome_indices = chrome_by_page.get(page_idx, set())
-                body_segs = [seg for i, seg in enumerate(page.segments) if i not in chrome_indices]
+                page_trims = trimmed_by_page.get(page_idx, {})
+                body_segs: list[_Segment] = []
+                for i, seg in enumerate(page.segments):
+                    if i in chrome_indices:
+                        continue
+                    if i in page_trims:
+                        trimmed_raw = page_trims[i]
+                        trimmed_text = _normalized(trimmed_raw)
+                        if not trimmed_text:
+                            continue
+                        seg = replace(seg, text=trimmed_text, raw_text=trimmed_raw)
+                    body_segs.append(seg)
                 body_segments_by_page.append(body_segs)
                 for seg in body_segs:
                     weight = max(1, min(len(seg.text), 80) // 10)
