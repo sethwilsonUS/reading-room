@@ -2888,47 +2888,92 @@ def test_dot_segment_id_traversal_and_plan_path_resolution_guards(tmp_path):
 
 
 def test_deep_json_recursion_error_markdown_escaping_and_root_safe_permission_errors(tmp_path, monkeypatch):
-    """Deeply nested JSON maps to ValueError, review Markdown escapes untrusted punctuation, and PermissionError handling runs root-safely."""
+    """Deeply nested JSON maps to ValueError across Python 3.12-3.15, review Markdown escapes untrusted punctuation, and PermissionError handling runs root-safely."""
     import book_library.usage_migration as um
+    from book_library.ai_policy import MAX_JSON_DEPTH
 
     depth = max(sys.getrecursionlimit() * 10, 10_000)
     deep_json = '[' * depth + ']' * depth
-    with pytest.raises(RecursionError):
-        json.loads(deep_json)
+    moderate_over_depth = MAX_JSON_DEPTH + 10
+    over_depth_obj = '{"a":' * moderate_over_depth + '0' + '}' * moderate_over_depth
+    depth_err_re = r'excessively nested JSON|maximum JSON nesting depth'
 
-    # 1. Deeply nested JSON in plan, rules, projects.json, usage.jsonl, and history.jsonl raises ValueError (never RecursionError).
+    # 1a. Real deeply nested JSON (both pathologically deep arrays and MAX_JSON_DEPTH+10 objects)
+    #     in plan, rules, history.jsonl, projects.json, and usage.jsonl raises ValueError (never RecursionError)
+    #     regardless of whether CPython's json.loads parses recursively (3.12) or iteratively (3.15).
     lib = Library(tmp_path / 'deep_json')
     _seed_events(lib, [
         {'id': 'u_d1', 'kind': 'inspected', 'title': 'Work 1', 'project': 'legacy-depth'},
     ])
     mig_dir = lib.state / MIGRATIONS_DIRNAME
     mig_dir.mkdir(parents=True, exist_ok=True)
-    deep_plan = mig_dir / 'deep-plan.json'
-    deep_plan.write_text(deep_json, encoding='utf-8')
-    with pytest.raises(ValueError, match='excessively nested JSON'):
-        lib.validate_usage_migration(f'{MIGRATIONS_DIRNAME}/deep-plan.json')
-    with pytest.raises(ValueError, match='excessively nested JSON'):
-        lib.apply_usage_migration(f'{MIGRATIONS_DIRNAME}/deep-plan.json', confirm=True)
+    for payload_idx, payload in enumerate((deep_json, over_depth_obj)):
+        deep_plan = mig_dir / f'deep-plan-{payload_idx}.json'
+        deep_plan.write_text(payload, encoding='utf-8')
+        with pytest.raises(ValueError, match=depth_err_re):
+            lib.validate_usage_migration(f'{MIGRATIONS_DIRNAME}/deep-plan-{payload_idx}.json')
+        with pytest.raises(ValueError, match=depth_err_re):
+            lib.apply_usage_migration(f'{MIGRATIONS_DIRNAME}/deep-plan-{payload_idx}.json', confirm=True)
+        deep_plan.unlink()
 
-    deep_rules = tmp_path / 'deep-rules.json'
-    deep_rules.write_text(deep_json, encoding='utf-8')
-    with pytest.raises(ValueError, match='excessively nested JSON'):
-        lib.propose_usage_migration(rules_path=deep_rules)
+        deep_rules = tmp_path / f'deep-rules-{payload_idx}.json'
+        deep_rules.write_text(payload, encoding='utf-8')
+        with pytest.raises(ValueError, match=depth_err_re):
+            lib.propose_usage_migration(rules_path=deep_rules)
 
-    deep_history = mig_dir / HISTORY_FILENAME
-    deep_history.write_text(deep_json + '\n', encoding='utf-8')
-    with pytest.raises(ValueError, match='excessively nested JSON'):
-        lib.usage_migration_status()
-    deep_history.unlink()
+        deep_history = mig_dir / HISTORY_FILENAME
+        deep_history.write_text(payload + '\n', encoding='utf-8')
+        with pytest.raises(ValueError, match=depth_err_re):
+            lib.usage_migration_status()
+        deep_history.unlink()
 
-    (lib.state / PROJECTS_STORE_FILENAME).write_text(deep_json, encoding='utf-8')
-    with pytest.raises(ValueError, match='excessively nested JSON'):
-        lib.usage_migration_status()
-    (lib.state / PROJECTS_STORE_FILENAME).unlink()
+        (lib.state / PROJECTS_STORE_FILENAME).write_text(payload, encoding='utf-8')
+        with pytest.raises(ValueError, match=depth_err_re):
+            lib.usage_migration_status()
+        (lib.state / PROJECTS_STORE_FILENAME).unlink()
 
-    (lib.state / USAGE_FILENAME).write_text(deep_json + '\n', encoding='utf-8')
-    with pytest.raises(ValueError, match='excessively nested JSON'):
-        lib.usage_migration_status()
+        orig_usage = (lib.state / USAGE_FILENAME).read_bytes()
+        (lib.state / USAGE_FILENAME).write_text(payload + '\n', encoding='utf-8')
+        with pytest.raises(ValueError, match=depth_err_re):
+            lib.usage_migration_status()
+        (lib.state / USAGE_FILENAME).write_bytes(orig_usage)
+
+    # 1b. Deterministically verify RecursionError -> ValueError mapping across all 5 JSON loaders
+    #     even on runtimes where json.loads never hits Python's recursion limit.
+    rec_plan = mig_dir / 'rec-plan.json'
+    rec_plan.write_text('{}\n', encoding='utf-8')
+    rec_rules = tmp_path / 'rec-rules.json'
+    rec_rules.write_text('{}\n', encoding='utf-8')
+    real_json_loads = um.json.loads
+
+    def raise_recursion_error(*args, **kwargs):
+        raise RecursionError('simulated parser stack overflow')
+
+    monkeypatch.setattr(um.json, 'loads', raise_recursion_error)
+    try:
+        with pytest.raises(ValueError, match='excessively nested JSON'):
+            lib.validate_usage_migration(f'{MIGRATIONS_DIRNAME}/rec-plan.json')
+        with pytest.raises(ValueError, match='excessively nested JSON'):
+            lib.apply_usage_migration(f'{MIGRATIONS_DIRNAME}/rec-plan.json', confirm=True)
+        with pytest.raises(ValueError, match='excessively nested JSON'):
+            lib.propose_usage_migration(rules_path=rec_rules)
+
+        rec_history = mig_dir / HISTORY_FILENAME
+        rec_history.write_text('{}\n', encoding='utf-8')
+        with pytest.raises(ValueError, match='excessively nested JSON'):
+            lib.usage_migration_status()
+        rec_history.unlink()
+
+        (lib.state / PROJECTS_STORE_FILENAME).write_text('{}\n', encoding='utf-8')
+        with pytest.raises(ValueError, match='excessively nested JSON'):
+            lib.usage_migration_status()
+        (lib.state / PROJECTS_STORE_FILENAME).unlink()
+
+        with pytest.raises(ValueError, match='excessively nested JSON'):
+            lib.usage_migration_status()
+    finally:
+        monkeypatch.setattr(um.json, 'loads', real_json_loads)
+    rec_plan.unlink()
 
     # 2. Review Markdown escapes untrusted inline Markdown punctuation and safely fences backticks.
     lib_md = Library(tmp_path / 'md_escape')
@@ -3892,3 +3937,302 @@ def test_duplicate_active_titles_create_new_record_instead_of_arbitrary_reuse(tm
     assert uniq_receipt['reused_series_ids'] == [s_uniq['id']]
     assert uniq_receipt['created_series_ids'] == []
     assert len(uniq_receipt['created_project_ids']) == 1
+
+
+def test_long_titles_preserve_distinguishing_suffixes_and_never_merge_distinct_projects(tmp_path):
+    """Long Series prefixes reserve room for date/subtitle suffixes, and any remaining post-truncation collisions are disambiguated and flagged for review."""
+    from book_library.projects import MAX_TITLE
+    from book_library.storage import jsonl
+
+    # 1. 228-character Series title with :2026-04-01 and :2026-04-02 preserves both full dates
+    #    and materializes two distinct Projects under one Series.
+    lib_dates = Library(tmp_path / 'long_series_dates')
+    long_stem = 's' * 228
+    lbl_d1 = f'{long_stem}:2026-04-01'
+    lbl_d2 = f'{long_stem}:2026-04-02'
+    _seed_events(lib_dates, [
+        {'id': 'ld1', 'kind': 'used', 'project': lbl_d1, 'evidence': 'E1'},
+        {'id': 'ld2', 'kind': 'used', 'project': lbl_d2, 'evidence': 'E2'},
+    ])
+    prop_dates = lib_dates.propose_usage_migration()
+    plan_dates = json.loads(Path(prop_dates['plan_path']).read_text(encoding='utf-8'))
+    by_lbl = {m['legacy_label']: m for m in plan_dates['mappings']}
+    t1 = by_lbl[lbl_d1]['target']['project_title']
+    t2 = by_lbl[lbl_d2]['target']['project_title']
+    assert len(t1) <= MAX_TITLE and len(t2) <= MAX_TITLE
+    assert t1.endswith(' — 2026-04-01')
+    assert t2.endswith(' — 2026-04-02')
+    assert t1 != t2
+
+    applied_dates = lib_dates.apply_usage_migration(prop_dates['plan_relative_path'], confirm=True)
+    receipt_dates = applied_dates['receipt']
+    assert len(receipt_dates['created_series_ids']) == 1
+    assert len(receipt_dates['created_project_ids']) == 2
+    ev_by_id = {e['id']: e for e in jsonl(lib_dates.state / USAGE_FILENAME)}
+    assert ev_by_id['ld1']['project_id'] != ev_by_id['ld2']['project_id']
+
+    # 2. Long truncated standalone labels AND long truncated sub-project titles that collide past
+    #    MAX_TITLE are disambiguated and marked needs_review so apply never silently merges them.
+    lib_coll = Library(tmp_path / 'long_truncated_collisions')
+    long_shared_standalone = 'topic-' + ('x' * 245)
+    s_lbl_1 = f'{long_shared_standalone}-alpha'
+    s_lbl_2 = f'{long_shared_standalone}-beta'
+    long_sub_base = 'detail-' + ('y' * 235)
+    sub_lbl_1 = f'{long_stem}:{long_sub_base}-one'
+    sub_lbl_2 = f'{long_stem}:{long_sub_base}-two'
+    _seed_events(lib_coll, [
+        {'id': 'lc1', 'kind': 'used', 'project': s_lbl_1, 'evidence': 'E1'},
+        {'id': 'lc2', 'kind': 'used', 'project': s_lbl_2, 'evidence': 'E2'},
+        {'id': 'lc3', 'kind': 'used', 'project': sub_lbl_1, 'evidence': 'E3'},
+        {'id': 'lc4', 'kind': 'used', 'project': sub_lbl_2, 'evidence': 'E4'},
+    ])
+    prop_coll = lib_coll.propose_usage_migration()
+    plan_coll = json.loads(Path(prop_coll['plan_path']).read_text(encoding='utf-8'))
+    coll_by_lbl = {m['legacy_label']: m for m in plan_coll['mappings']}
+    for lbl in (s_lbl_1, s_lbl_2, sub_lbl_1, sub_lbl_2):
+        assert coll_by_lbl[lbl]['confidence'] == 'needs_review'
+        assert 'truncated' in coll_by_lbl[lbl]['review_note'].lower()
+        assert len(coll_by_lbl[lbl]['target']['project_title']) <= MAX_TITLE
+    assert coll_by_lbl[s_lbl_1]['target']['project_title'] != coll_by_lbl[s_lbl_2]['target']['project_title']
+    assert coll_by_lbl[sub_lbl_1]['target']['project_title'] != coll_by_lbl[sub_lbl_2]['target']['project_title']
+
+    applied_coll = lib_coll.apply_usage_migration(prop_coll['plan_relative_path'], confirm=True)
+    assert len(applied_coll['receipt']['created_project_ids']) == 4
+    coll_events = {e['id']: e['project_id'] for e in jsonl(lib_coll.state / USAGE_FILENAME)}
+    assert len(set(coll_events.values())) == 4
+
+    # 3. Standalone dated_suffix labels with >227-char prefixes and the same date never merge.
+    lib_sd = Library(tmp_path / 'long_standalone_dated_suffix')
+    sd_lbl_1 = ('Echo ' + 'e' * 223) + ' Alpha 2026-04-01'
+    sd_lbl_2 = ('Echo ' + 'e' * 223) + ' Beta 2026-04-01'
+    _seed_events(lib_sd, [
+        {'id': 'sd1', 'kind': 'used', 'project': sd_lbl_1, 'evidence': 'E1'},
+        {'id': 'sd2', 'kind': 'used', 'project': sd_lbl_2, 'evidence': 'E2'},
+    ])
+    prop_sd = lib_sd.propose_usage_migration()
+    plan_sd = json.loads(Path(prop_sd['plan_path']).read_text(encoding='utf-8'))
+    sd_by_lbl = {m['legacy_label']: m for m in plan_sd['mappings']}
+    for lbl in (sd_lbl_1, sd_lbl_2):
+        assert sd_by_lbl[lbl]['confidence'] == 'needs_review'
+        assert len(sd_by_lbl[lbl]['target']['project_title']) <= MAX_TITLE
+    assert sd_by_lbl[sd_lbl_1]['target']['project_title'] != sd_by_lbl[sd_lbl_2]['target']['project_title']
+    applied_sd = lib_sd.apply_usage_migration(prop_sd['plan_relative_path'], confirm=True)
+    assert len(applied_sd['receipt']['created_project_ids']) == 2
+    sd_pids = {e['id']: e['project_id'] for e in jsonl(lib_sd.state / USAGE_FILENAME)}
+    assert sd_pids['sd1'] != sd_pids['sd2']
+
+    # 4. A single truncated Project label colliding with an existing 240-char active Project
+    #    (standalone or under an existing Series) never silently merges into the existing Project.
+    lib_ex_proj = Library(tmp_path / 'single_truncated_vs_existing_project')
+    existing_standalone_title = 'Alpha ' + ('a' * 234)
+    assert len(existing_standalone_title) == MAX_TITLE
+    ex_standalone = lib_ex_proj.create_project(title=existing_standalone_title)
+
+    ex_parent_series = lib_ex_proj.create_series(title='Study')
+    existing_child_title = 'Study — ' + ('c' * 232)
+    assert len(existing_child_title) == MAX_TITLE
+    ex_child = lib_ex_proj.create_project(title=existing_child_title, series_id=ex_parent_series['id'])
+
+    trunc_standalone_lbl = existing_standalone_title + ' Completely Different Topic'
+    trunc_child_lbl = 'Study:' + ('c' * 232) + ' Completely Different Subtitle'
+    _seed_events(lib_ex_proj, [
+        {'id': 'ep1', 'kind': 'used', 'project': trunc_standalone_lbl, 'evidence': 'E1'},
+        {'id': 'ep2', 'kind': 'used', 'project': trunc_child_lbl, 'evidence': 'E2'},
+    ])
+    prop_ep = lib_ex_proj.propose_usage_migration()
+    plan_ep = json.loads(Path(prop_ep['plan_path']).read_text(encoding='utf-8'))
+    ep_by_lbl = {m['legacy_label']: m for m in plan_ep['mappings']}
+    for lbl, ex_title in (
+        (trunc_standalone_lbl, existing_standalone_title),
+        (trunc_child_lbl, existing_child_title),
+    ):
+        assert ep_by_lbl[lbl]['target']['project_id'] is None
+        assert ep_by_lbl[lbl]['confidence'] == 'needs_review'
+        assert ep_by_lbl[lbl]['target']['project_title'].casefold() != ex_title.casefold()
+        assert len(ep_by_lbl[lbl]['target']['project_title']) <= MAX_TITLE
+
+    applied_ep = lib_ex_proj.apply_usage_migration(prop_ep['plan_relative_path'], confirm=True)
+    assert applied_ep['receipt']['reused_project_ids'] == []
+    assert len(applied_ep['receipt']['created_project_ids']) == 2
+    ep_pids = {e['id']: e['project_id'] for e in jsonl(lib_ex_proj.state / USAGE_FILENAME)}
+    assert ep_pids['ep1'] != ex_standalone['id']
+    assert ep_pids['ep2'] != ex_child['id']
+
+    # 5. A single truncated Series label colliding with an existing 240-char active Series never
+    #    silently binds or merges into it, while an exact non-truncated Series label still reuses it.
+    lib_ex_ser = Library(tmp_path / 'single_truncated_vs_existing_series')
+    existing_series_title = 'Beta ' + ('b' * 235)
+    assert len(existing_series_title) == MAX_TITLE
+    ex_series = lib_ex_ser.create_series(title=existing_series_title)
+    trunc_series_lbl = existing_series_title + ' Different Series:2026-04-01'
+    exact_series_lbl = existing_series_title + ':2026-04-02'
+    _seed_events(lib_ex_ser, [
+        {'id': 'es1', 'kind': 'used', 'project': trunc_series_lbl, 'evidence': 'E1'},
+        {'id': 'es2', 'kind': 'used', 'project': exact_series_lbl, 'evidence': 'E2'},
+    ])
+    prop_es = lib_ex_ser.propose_usage_migration()
+    plan_es = json.loads(Path(prop_es['plan_path']).read_text(encoding='utf-8'))
+    es_by_lbl = {m['legacy_label']: m for m in plan_es['mappings']}
+    assert es_by_lbl[trunc_series_lbl]['target']['series_id'] is None
+    assert es_by_lbl[trunc_series_lbl]['confidence'] == 'needs_review'
+    assert es_by_lbl[trunc_series_lbl]['target']['series_title'].casefold() != existing_series_title.casefold()
+    assert len(es_by_lbl[trunc_series_lbl]['target']['series_title']) <= MAX_TITLE
+    assert es_by_lbl[exact_series_lbl]['target']['series_id'] == ex_series['id']
+
+    applied_es = lib_ex_ser.apply_usage_migration(prop_es['plan_relative_path'], confirm=True)
+    assert applied_es['receipt']['reused_series_ids'] == [ex_series['id']]
+    assert len(applied_es['receipt']['created_series_ids']) == 1
+    new_sid = applied_es['receipt']['created_series_ids'][0]
+    assert new_sid != ex_series['id']
+    store_es = json.loads((lib_ex_ser.state / PROJECTS_STORE_FILENAME).read_text(encoding='utf-8'))
+    es_pids = {e['id']: e['project_id'] for e in jsonl(lib_ex_ser.state / USAGE_FILENAME)}
+    assert store_es['projects'][es_pids['es1']]['series_id'] == new_sid
+    assert store_es['projects'][es_pids['es2']]['series_id'] == ex_series['id']
+
+
+def test_durable_generation_floor_prevents_resurrection_after_project_removal_and_restore(tmp_path):
+    """Deleting a work record persists a monotonic generation floor so forced rollback removing the Project and later forced restore cannot resurrect deleted entries."""
+    from book_library import work_records
+    from book_library.work_record import Actor
+
+    lib = Library(tmp_path / 'durable_floor')
+    course = lib.create_course(term='Spring 2029', title='Historical Methods')
+
+    # Migration A creates an enabled Course project P at generation 0.
+    _seed_events(lib, [
+        {'id': 'u_a1', 'kind': 'used', 'project': 'legacy-a', 'evidence': 'EA'},
+    ])
+    prop_a = lib.propose_usage_migration(out='plan-a.json')
+    plan_a_path = Path(prop_a['plan_path'])
+    plan_a = json.loads(plan_a_path.read_text(encoding='utf-8'))
+    plan_a['mappings'][0]['action'] = 'map'
+    plan_a['mappings'][0]['target'] = {
+        'parent_type': 'course',
+        'course_id': course['id'],
+        'project_title': 'Migration A Essay',
+    }
+    plan_a_path.write_text(json.dumps(plan_a, indent=2) + '\n', encoding='utf-8')
+    app_a = lib.apply_usage_migration(prop_a['plan_relative_path'], confirm=True)
+    proj_a_id = app_a['receipt']['created_project_ids'][0]
+
+    # Record tracked usage U on P (capturing decision.work_record_generation == 0).
+    tracked_req = {
+        'kind': 'inspected',
+        'project_id': proj_a_id,
+        'title': 'Synthetic Archive',
+        'evidence': 'Checked primary text',
+        'request_id': 'req-durable-floor-001',
+    }
+    recorded = lib.record_usage(tracked_req, actor=Actor.user(), producer='reading_room_ui')
+    assert recorded['work_record_entry']['record_id'] == proj_a_id
+
+    # Migration B backs up projects.json containing P at generation 0.
+    _seed_events(lib, [
+        {'id': 'u_b1', 'kind': 'used', 'project': 'legacy-b', 'evidence': 'EB'},
+    ])
+    prop_b = lib.propose_usage_migration(out='plan-b.json')
+    app_b = lib.apply_usage_migration(prop_b['plan_relative_path'], confirm=True)
+
+    # Confirm deleting P's work record (generation increments 0 -> 1 and persists to durable floor).
+    lib.delete_work_record(
+        proj_a_id,
+        confirm=True,
+        confirm_project_id=proj_a_id,
+        acknowledge_retention_risk=True,
+    )
+    wr_log = lib.state / work_records.WORK_RECORDS_DIRNAME / proj_a_id / 'entries.jsonl'
+    assert not wr_log.exists()
+
+    # Forced rollback to A removes P completely from live projects.json.
+    rb_a = lib.rollback_usage_migration(app_a['backup_id'], force=True)
+    assert rb_a['rolled_back'] is True
+    live_after_a = json.loads((lib.state / PROJECTS_STORE_FILENAME).read_text(encoding='utf-8'))
+    assert proj_a_id not in live_after_a['projects']
+
+    # Forced restore of B brings P back from backup_B (where P had generation 0 in snapshot),
+    # yet durable floor enforces work_record_generation >= 1!
+    rb_b = lib.rollback_usage_migration(app_b['backup_id'], force=True)
+    assert rb_b['rolled_back'] is True
+    live_after_b = json.loads((lib.state / PROJECTS_STORE_FILENAME).read_text(encoding='utf-8'))
+    assert proj_a_id in live_after_b['projects']
+    assert live_after_b['projects'][proj_a_id]['work_record_generation'] >= 1
+
+    # Retrying the original usage request never resurrects the deleted work record.
+    retried = lib.record_usage(tracked_req, actor=Actor.user(), producer='reading_room_ui')
+    assert retried['duplicate'] is True
+    assert 'work_record_entry' not in retried
+    assert not wr_log.exists()
+
+
+def test_early_apply_crashes_before_live_mutation_recover_without_blocking_later_work(tmp_path, monkeypatch):
+    """Publishing .pending-apply.json before the applying manifest ensures pre-mutation crashes self-recover on ordinary writes without discarding later work or blocking later migrations."""
+    import book_library.usage_migration as um
+
+    real_atomic_json = um._atomic_json_fsync
+    real_atomic_bytes = um._atomic_bytes
+
+    # 1. Hard crash AFTER writing .pending-apply.json, BEFORE writing backup manifest.json.
+    lib_early = Library(tmp_path / 'crash_before_manifest')
+    _seed_events(lib_early, [
+        {'id': 'e1', 'kind': 'used', 'project': 'early-topic', 'evidence': 'E1'},
+    ])
+    prop_early = lib_early.propose_usage_migration(out='early-plan.json')
+
+    def crash_on_manifest(path, data):
+        if Path(path).name == 'manifest.json':
+            raise KeyboardInterrupt('simulated crash before manifest.json publish')
+        return real_atomic_json(path, data)
+
+    monkeypatch.setattr(um, '_atomic_json_fsync', crash_on_manifest)
+    try:
+        with pytest.raises(KeyboardInterrupt, match='simulated crash'):
+            lib_early.apply_usage_migration(prop_early['plan_relative_path'], confirm=True)
+    finally:
+        monkeypatch.setattr(um, '_atomic_json_fsync', real_atomic_json)
+
+    pending_path = lib_early.state / MIGRATIONS_DIRNAME / um.PENDING_APPLY_FILENAME
+    assert pending_path.is_file()
+    # Ordinary write triggers recovery, clears stale marker, and preserves the new usage event.
+    new_ev = lib_early.record_usage({'kind': 'inspected', 'title': 'Follow-up Book', 'evidence': 'Check'})
+    assert not pending_path.exists()
+    assert new_ev['id'] in {e['id'] for e in lib_early.usage(limit=20)}
+    # Subsequent propose + apply succeeds cleanly with zero blockage.
+    prop_next = lib_early.propose_usage_migration(out='next-plan.json')
+    assert lib_early.apply_usage_migration(prop_next['plan_relative_path'], confirm=True)['applied'] is True
+
+    # 2. Hard crash AFTER publishing BOTH .pending-apply.json AND applying manifest.json,
+    #    BEFORE projects.json or usage.jsonl is mutated.
+    lib_pre_mut = Library(tmp_path / 'crash_after_manifest_before_mutation')
+    _seed_events(lib_pre_mut, [
+        {'id': 'pm1', 'kind': 'used', 'project': 'pre-mut-topic', 'evidence': 'E1'},
+    ])
+    prop_pm = lib_pre_mut.propose_usage_migration(out='pm-plan.json')
+
+    def crash_before_projects(path, data):
+        if Path(path).name == PROJECTS_STORE_FILENAME:
+            raise KeyboardInterrupt('simulated crash before projects.json mutation')
+        return real_atomic_bytes(path, data)
+
+    monkeypatch.setattr(um, '_atomic_bytes', crash_before_projects)
+    try:
+        with pytest.raises(KeyboardInterrupt, match='simulated crash'):
+            lib_pre_mut.apply_usage_migration(prop_pm['plan_relative_path'], confirm=True)
+    finally:
+        monkeypatch.setattr(um, '_atomic_bytes', real_atomic_bytes)
+
+    pm_pending = lib_pre_mut.state / MIGRATIONS_DIRNAME / um.PENDING_APPLY_FILENAME
+    assert pm_pending.is_file()
+    pm_bak_dir = next((lib_pre_mut.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME).iterdir())
+    assert json.loads((pm_bak_dir / 'manifest.json').read_text(encoding='utf-8'))['status'] == 'applying'
+
+    # Ordinary write recovers FIRST, marks untouched applying backup failed_reverted, and keeps the new event.
+    later_ev = lib_pre_mut.record_usage({'kind': 'inspected', 'title': 'Post-Crash Book', 'evidence': 'Check'})
+    assert not pm_pending.exists()
+    assert json.loads((pm_bak_dir / 'manifest.json').read_text(encoding='utf-8'))['status'] == 'failed_reverted'
+    assert later_ev['id'] in {e['id'] for e in lib_pre_mut.usage(limit=20)}
+
+    # Later migration succeeds cleanly without discarding later_ev.
+    prop_pm2 = lib_pre_mut.propose_usage_migration(out='pm-plan-2.json')
+    app_pm2 = lib_pre_mut.apply_usage_migration(prop_pm2['plan_relative_path'], confirm=True)
+    assert app_pm2['applied'] is True
+    assert later_ev['id'] in {e['id'] for e in lib_pre_mut.usage(limit=20)}

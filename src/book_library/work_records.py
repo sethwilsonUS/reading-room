@@ -262,6 +262,8 @@ def _flush_pending_delete_locked(
     project['work_record_generation'] = next_gen
     project['work_record_pending_delete'] = None
     _save_store(lib, projects_store)
+    from .usage_migration import record_work_record_generation_floors_locked
+    record_work_record_generation_floors_locked(lib, {project_id: next_gen}, create_dir=False)
     return deleted
 
 
@@ -4229,6 +4231,12 @@ def delete_project_work_record(
                 pending_delete_payload['expected_chain'] = chain_identity
             raw_project['work_record_pending_delete'] = pending_delete_payload
             _save_store(lib, store)
+            from .usage_migration import record_work_record_generation_floors_locked
+            record_work_record_generation_floors_locked(
+                lib,
+                {project['id']: pending_delete_payload['target_generation']},
+                create_dir=False,
+            )
         deleted = _flush_pending_delete_locked(lib, store, raw_project, wr_store)
         assert deleted is not None
     return {
