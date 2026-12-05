@@ -1046,7 +1046,11 @@ def record_project_ai_override(
     cleaned_producer = validate_producer(producer)
     override = new_override_record(rule=rule, reason=reason, actor_name=actor_name)
 
-    from .work_records import _flush_pending_governance_locked, work_record_store
+    from .work_records import (
+        _flush_pending_activities_locked,
+        _flush_pending_governance_locked,
+        work_record_store,
+    )
 
     assert_ordinary_path(lib.state, 'Library state directory', expect_dir=True)
     assert_ordinary_path(lib.state / 'writer.lock', 'Library writer lock', expect_dir=False)
@@ -1058,6 +1062,7 @@ def record_project_ai_override(
             raise ValueError('Restore this archived project before recording a Project AI policy override.')
         if project.get('work_record_pending_event'):
             _flush_pending_governance_locked(lib, store, project, wr_store)
+        _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
         overrides = list(project.get('ai_policy_overrides') or [])
         if len(overrides) >= MAX_OVERRIDES_PER_PROJECT:
             raise ValueError(f'A project may record at most {MAX_OVERRIDES_PER_PROJECT} AI policy overrides.')
@@ -1119,7 +1124,11 @@ def revoke_project_ai_override(
     )
     actor = Actor.user(name=actor_name)
 
-    from .work_records import _flush_pending_governance_locked, work_record_store
+    from .work_records import (
+        _flush_pending_activities_locked,
+        _flush_pending_governance_locked,
+        work_record_store,
+    )
 
     assert_ordinary_path(lib.state, 'Library state directory', expect_dir=True)
     assert_ordinary_path(lib.state / 'writer.lock', 'Library writer lock', expect_dir=False)
@@ -1131,6 +1140,7 @@ def revoke_project_ai_override(
             raise ValueError('Restore this archived project before revoking a Project AI policy override.')
         if project.get('work_record_pending_event'):
             _flush_pending_governance_locked(lib, store, project, wr_store)
+        _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_project_id)
         overrides = list(project.get('ai_policy_overrides') or [])
         target = next((item for item in overrides if item.get('id') == cleaned_override_id), None)
         if target is None:

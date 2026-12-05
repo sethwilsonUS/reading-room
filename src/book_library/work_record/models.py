@@ -64,6 +64,8 @@ AUTHOR_ONLY_ENTRY_TYPES: frozenset[str] = frozenset({
     'citation_verified',
     'draft_snapshot',
     'editorial_decision',
+    'policy_override_recorded',
+    'policy_override_revoked',
     'author_action',
 })
 
@@ -202,6 +204,13 @@ def validate_entry_semantics(
             raise ValueError(f"A {entry_type} entry must belong to category 'ai_assistance'.")
         if attestation != 'system_recorded':
             raise ValueError(f"A {entry_type} entry must carry attestation 'system_recorded'.")
+    if entry_type in ('policy_override_recorded', 'policy_override_revoked'):
+        if actor.kind != 'user':
+            raise ValueError('Project AI policy override entries must be attributed to a user actor, not an agent.')
+        if category != 'author_work':
+            raise ValueError("Project AI policy override entries must belong to category 'author_work'.")
+        if attestation != 'user_attested':
+            raise ValueError("Project AI policy override entries must carry attestation 'user_attested'.")
 
 
 def validate_hex64(value: Any, label: str) -> str:

@@ -355,7 +355,7 @@ def test_active_project_cli_logs_all_eight_commands_with_actor_attribution(synth
 
     agent_entries = [e for e in entries if e['actor']['kind'] == 'agent']
     assert len(agent_entries) == 9
-    assert [e['details']['cli_command'] for e in agent_entries] == [
+    assert [e['details']['cli_command'] for e in agent_entries[:-1]] == [
         'search',
         'search',
         'read',
@@ -364,8 +364,10 @@ def test_active_project_cli_logs_all_eight_commands_with_actor_attribution(synth
         'cite',
         'cite-unit',
         'cite-selection',
-        'usage_record',
     ]
+    assert agent_entries[-1]['details']['usage_id'] == 'use_agent_1'
+    assert agent_entries[-1]['details']['usage_kind'] == 'selected'
+    assert agent_entries[-1]['producer'] == 'reading_room_cli'
     assert [e['entry_type'] for e in agent_entries] == [
         'agent_search',
         'agent_search',
@@ -1823,3 +1825,232 @@ def test_create_selection_file_rejects_symlink_and_strict_json_rejects_nan_infin
     with pytest.raises(OSError) as exc_info:
         ai_policy_mod._fsync_dir(lib.state)
     assert exc_info.value.errno == errno.EIO
+
+
+def test_jsonl_unicode_line_separator_and_oserror_path_redaction(
+    synth_library, monkeypatch
+):
+    import errno
+    import book_library.agent_checkpoint as cp_mod
+    import book_library.ai_policy as ai_policy_mod
+
+    lib = synth_library['lib']
+    selections_path = lib.state / 'selections.jsonl'
+    raw_entry = {
+        'id': 'sel_unicode_sep',
+        'work_id': synth_library['local_work_id'],
+        'unit_id': synth_library['local_unit_id'],
+        'quotation': 'First clause\u2028Second clause\u2029Third clause',
+    }
+    with selections_path.open('a', encoding='utf-8') as fh:
+        # Write unescaped U+2028/U+2029 inside JSON string to exercise physical \n splitting.
+        fh.write(json.dumps(raw_entry, ensure_ascii=False) + '\n')
+    assert cp_mod.lookup_selection_work_id(lib, 'sel_unicode_sep') == synth_library['local_work_id']
+
+    # OSError path redaction: private filesystem paths must not leak in surfaced errors.
+    secret_path = lib.state / 'private-secret-dir-canary'
+    def fail_lstat(_path):
+        raise PermissionError(errno.EACCES, 'Permission denied', str(secret_path))
+
+    monkeypatch.setattr(ai_policy_mod.os, 'lstat', fail_lstat)
+    with pytest.raises(ai_policy_mod.PolicyConfigurationError) as exc_info:
+        ai_policy_mod.assert_ordinary_path(secret_path, 'Library configuration', expect_dir=False)
+    assert 'private-secret-dir-canary' not in str(exc_info.value)
+    assert 'Permission denied' in str(exc_info.value)
+
+
+def test_attached_work_record_entry_quotation_bounded_in_agent_responses(
+    synth_library, monkeypatch, capsys
+):
+    root = synth_library['root']
+    lib = synth_library['lib']
+    course = lib.create_course(
+        term='Spring 2027',
+        title='Tight Cap Seminar',
+        ai_policy_restrictions={'max_excerpt_chars': 120},
+    )
+    proj = lib.create_project(title='Tight Cap Essay', course_id=course['id'])
+    env = {'LIBRARY_PROJECT': proj['id'], 'LIBRARY_AGENT_NAME': 'Codex'}
+
+    # 1. usage record with a quotation longer than 120 chars must bound BOTH top-level quotation
+    # AND the attached work_record_entry.details.quotation echoed in the CLI response.
+    long_quote = ' '.join(f'lantern{i}' for i in range(45))
+    assert len(long_quote) > 300
+    event = json.dumps({
+        'id': 'use_tight_cap_1',
+        'kind': 'selected',
+        'work_id': synth_library['ext_work_id'],
+        'quotation': long_quote,
+        'evidence': 'Tight cap verification note.',
+    })
+    res = _run_json(monkeypatch, capsys, root, ['usage', 'record', '--event', event], env=env)
+    assert res['bounded'] is True
+    assert len(res['quotation']) <= 120
+    assert 'work_record_entry' in res
+    assert res['work_record_entry']['entry_type'] == 'agent_action'
+    assert res['work_record_entry']['actor']['kind'] == 'agent'
+    assert len(res['work_record_entry']['details']['quotation']) <= 120
+
+    # 2. create-selection on a bounded work also bounds attached work_record_entry.details.quotation.
+    unit_payload = lib.read_unit(synth_library['ext_unit_id'])
+    first_block = next(b for b in unit_payload['blocks'] if len(b.get('text') or '') >= 110)
+    ranges = json.dumps([{'block_id': first_block['id'], 'start': 0, 'end': 100}])
+    sel = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['create-selection', synth_library['ext_unit_id'], '--ranges', ranges],
+        env=env,
+    )
+    assert sel['bounded'] is True
+    assert len(sel['quotation']) <= 120
+    assert sel['work_record_entry']['entry_type'] == 'agent_selection'
+    assert len(sel['work_record_entry']['details']['quotation']) <= 120
+
+
+def test_author_only_verification_and_governance_guards_in_agent_mode(
+    synth_library, monkeypatch, capsys
+):
+    from book_library.work_record.models import Actor, validate_entry_semantics
+
+    root = synth_library['root']
+    lib = synth_library['lib']
+    course = lib.create_course(term='Spring 2027', title='Governance Checks')
+    proj = lib.create_project(title='Governance Paper', course_id=course['id'])
+    pid = proj['id']
+    agent_env = {'LIBRARY_AGENT_NAME': 'Codex'}
+
+    # 1. Model-level author-only enforcement for policy override entries.
+    for entry_type in ('policy_override_recorded', 'policy_override_revoked'):
+        with pytest.raises(ValueError):
+            validate_entry_semantics(
+                actor=Actor.agent('Codex'),
+                category='ai_assistance',
+                entry_type=entry_type,
+                attestation='system_recorded',
+            )
+        with pytest.raises(ValueError, match="user_attested"):
+            validate_entry_semantics(
+                actor=Actor.user(),
+                category='author_work',
+                entry_type=entry_type,
+                attestation='system_recorded',
+            )
+
+    # 2. Agent CLI refuses author-only work-record, project/course creation, annotation, usage import, and correction apply.
+    blocked_commands = [
+        ['work-record', 'mark-read', pid, '--passage', synth_library['ext_passage_id']],
+        ['work-record', 'verify-quotation', pid, '--passage', synth_library['ext_passage_id'], '--evidence', 'Check'],
+        ['work-record', 'add-entry', pid, '--type', 'author_note', '--summary', 'Forged note'],
+        ['project', 'create', '--title', 'Unrestricted Shadow Project', '--no-work-record'],
+        ['course', 'create', '--term', 'Fall 2027', '--title', 'Shadow Course'],
+        ['series', 'create', '--title', 'Shadow Series'],
+        ['usage', 'import', str(root / 'missing.jsonl')],
+        ['focus', 'set', 'test-focus', '--value', '{}'],
+        ['taxonomy', 'set', 'test-term', '--value', '{}'],
+        ['correction', 'apply', synth_library['ext_work_id'], '--all'],
+        ['correction', 'set', synth_library['ext_work_id'], '--field', 'title', '--value', 'X', '--verified', 'yes'],
+    ]
+    for argv in blocked_commands:
+        err = _run_json(monkeypatch, capsys, root, argv, env=agent_env, expect_code=1)
+        assert err['code'] == 'policy_refused', f'Expected refusal for {argv}: {err}'
+        assert err['policy_refusal']['rule'] == 'author_only_governance'
+
+    # 3. annotate --origin user is refused even via explicit --agent-name without LIBRARY_AGENT_NAME env.
+    err_ann = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        [
+            'annotate',
+            synth_library['ext_work_id'],
+            '--field',
+            'notes',
+            '--value',
+            json.dumps('Attempted user note'),
+            '--evidence',
+            'Test check',
+            '--origin',
+            'user',
+            '--agent-name',
+            'Codex',
+            '--project',
+            pid,
+        ],
+        expect_code=1,
+    )
+    assert err_ann['code'] == 'policy_refused'
+    assert err_ann['policy_refusal']['rule'] == 'author_only_governance'
+
+    # 4. Human cite --project still requires verified locator while agent cite --project drafts without locator.
+    err_human_cite = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['cite', synth_library['ext_passage_id'], '--project', pid],
+        expect_code=1,
+    )
+    assert 'verified --locator' in err_human_cite['error']
+
+    verified_loc = json.dumps({'type': 'page', 'value': '12', 'verified': True, 'evidence': 'Checked p. 12'})
+    human_cite = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['cite', synth_library['ext_passage_id'], '--project', pid, '--locator', verified_loc],
+    )
+    assert human_cite['work_record_entry']['entry_type'] == 'quotation_verified'
+
+    agent_cite = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['cite', synth_library['ext_passage_id'], '--project', pid, '--agent-name', 'Codex'],
+    )
+    assert agent_cite['bounded'] is False
+    entries = lib.project_work_record(pid)['entries']
+    assert entries[-1]['entry_type'] == 'agent_citation'
+    assert entries[-1]['actor']['kind'] == 'agent'
+
+
+def test_independent_malformed_policy_fields_and_cli_nan_rejected(
+    synth_library, monkeypatch, capsys
+):
+    from book_library.ai_policy import PolicyConfigurationError, validate_override_record
+
+    root = synth_library['root']
+    lib = synth_library['lib']
+
+    # Active override with dangling revoked_reason must be rejected independently.
+    bad_override = {
+        'id': 'override_1',
+        'rule': 'forbid_reading',
+        'reason': 'Author needs spot checks.',
+        'actor': {'kind': 'user', 'id': 'author', 'name': 'Author'},
+        'recorded_by': 'user',
+        'active': True,
+        'created_at': '2027-01-01T00:00:00Z',
+        'revoked_at': None,
+        'revoked_reason': 'Should not be present while active',
+    }
+    with pytest.raises(PolicyConfigurationError, match='revoked_reason'):
+        validate_override_record(bad_override)
+
+    # CLI JSON flags reject NaN/Infinity independently.
+    err_ev = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['usage', 'record', '--event', '{"kind": "inspected", "evidence": "Check", "score": NaN}'],
+        expect_code=1,
+    )
+    assert 'Non-standard JSON constant' in err_ev['error']
+
+    err_loc = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['cite', synth_library['ext_passage_id'], '--locator', '{"type": "page", "value": Infinity}'],
+        expect_code=1,
+    )
+    assert 'Non-standard JSON constant' in err_loc['error']

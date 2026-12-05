@@ -23,11 +23,18 @@ import os
 import sqlite3
 from typing import Any, Literal
 
-from .ai_permissions import EXTERNAL_ALLOWED, LOCAL_ONLY, _read_store as _read_ai_permission_store
+from .ai_permissions import (
+    EXTERNAL_ALLOWED,
+    LOCAL_ONLY,
+    _acquisitions_by_work,
+    _read_store as _read_ai_permission_store,
+    _work_permission_from_store,
+)
 from .ai_policy import (
     PolicyConfigurationError,
     RESTRICTION_DESCRIPTIONS,
     SOURCE_PERMISSION_PRECEDENCE_NOTE,
+    _safe_os_error,
     assert_ordinary_path,
     default_restrictions,
     read_agent_policy_settings,
@@ -135,23 +142,30 @@ class SourcePolicyDecision:
     override_allowed: bool
 
 
-def assert_author_only_cli(command: str, *, action_label: str) -> None:
+def assert_author_only_cli(command: str, *, action_label: str, agent_name: str | None = None) -> None:
     """Fail closed if an agent session attempts an author-only policy mutation."""
     env_agent = os.environ.get('LIBRARY_AGENT_NAME')
-    if env_agent is not None and env_agent != '':
+    has_env_agent = env_agent is not None and env_agent != ''
+    has_explicit_agent = isinstance(agent_name, str) and bool(agent_name.strip())
+    if has_env_agent or has_explicit_agent:
+        trigger = (
+            'an agent identity (--agent-name / LIBRARY_AGENT_NAME) is set'
+            if has_explicit_agent
+            else 'LIBRARY_AGENT_NAME is set'
+        )
         raise PolicyRefusalError(
             command=command,
             rule='author_only_governance',
             scope='project_policy',
             policy_source='author_governance',
             explanation=(
-                f'Refused {action_label} because LIBRARY_AGENT_NAME is set. '
-                'Only the author may record or revoke Project AI policy overrides or change '
-                'local-only excerpt bounds, never an agent call.'
+                f'Refused {action_label} because {trigger}. '
+                'Only the author may perform author-only governance, verification, or policy changes, '
+                'never an agent call.'
             ),
             override_allowed=False,
             override_instructions=(
-                'Run this command directly as the author without LIBRARY_AGENT_NAME set.'
+                'Run this command directly as the author without --agent-name or LIBRARY_AGENT_NAME set.'
             ),
         )
 
@@ -198,8 +212,18 @@ def _block_extras_prose_chars(item: dict[str, Any]) -> int:
     return total
 
 
-def verify_private_policy_state(lib, *, check_projects: bool = False) -> dict[str, int]:
-    """Fail-closed preflight checking state dir, config, permissions, and catalog files."""
+def _format_policy_error(exc: BaseException) -> str:
+    if isinstance(exc, OSError):
+        return _safe_os_error(exc)
+    return str(exc)
+
+
+def _load_verified_policy_snapshot(
+    lib,
+    *,
+    check_projects: bool = False,
+) -> tuple[dict[str, int], dict[str, Any] | None, dict[str, Any]]:
+    """Fail-closed single-pass verification and snapshot of private policy and permission state."""
     try:
         assert_ordinary_path(lib.state, 'Library state directory', expect_dir=True)
         catalog = read_strict_json_object(lib.state / 'catalog.json', 'Library catalog')
@@ -209,11 +233,18 @@ def verify_private_policy_state(lib, *, check_projects: bool = False) -> dict[st
         if check_projects:
             load_store(lib)
         agent_settings = read_agent_policy_settings(lib.state)
-        _read_ai_permission_store(lib.state)
+        perm_store = _read_ai_permission_store(lib.state)
     except (PolicyConfigurationError, ValueError, OSError) as exc:
         raise PolicyStateError(
-            f'Refused agent command because private AI permission or policy state could not be safely verified: {exc}'
+            'Refused agent command because private AI permission or policy state could not be safely verified: '
+            f'{_format_policy_error(exc)}'
         ) from None
+    return agent_settings, catalog, perm_store
+
+
+def verify_private_policy_state(lib, *, check_projects: bool = False) -> dict[str, int]:
+    """Fail-closed preflight checking state dir, config, permissions, and catalog files."""
+    agent_settings, _, _ = _load_verified_policy_snapshot(lib, check_projects=check_projects)
     return agent_settings
 
 
@@ -227,8 +258,7 @@ def lookup_passage_work_id(lib, passage_id: str) -> str | None:
     except ValueError:
         return None
     history_path = lib.state / 'passage-history.sqlite3'
-    assert_ordinary_path(history_path, 'Passage history database', expect_dir=False)
-    if not history_path.exists():
+    if not assert_ordinary_path(history_path, 'Passage history database', expect_dir=False):
         return None
     try:
         uri = history_path.resolve().as_uri() + '?mode=ro'
@@ -237,7 +267,9 @@ def lookup_passage_work_id(lib, passage_id: str) -> str | None:
             if row is not None:
                 return str(row['work_id'])
     except (sqlite3.Error, OSError) as exc:
-        raise PolicyStateError(f'Passage history database could not be safely read: {exc}') from None
+        raise PolicyStateError(
+            f'Passage history database could not be safely read: {_format_policy_error(exc)}'
+        ) from None
     return None
 
 
@@ -259,7 +291,8 @@ def lookup_selection_work_id(lib, selection_id: str) -> str | None:
     raw = read_strict_text(selections_path, 'Saved selections log')
     if raw is None:
         return None
-    for line in raw.splitlines():
+    for raw_line in raw.split('\n'):
+        line = raw_line[:-1] if raw_line.endswith('\r') else raw_line
         if not line.strip():
             continue
         try:
@@ -437,7 +470,12 @@ class AgentCheckpoint:
         self.actor = actor
         self.project = project
         self.producer = producer
-        self.agent_settings = verify_private_policy_state(lib, check_projects=project is not None)
+        self.agent_settings, self._catalog, self._perm_store = _load_verified_policy_snapshot(
+            lib, check_projects=project is not None
+        )
+        self._acquisitions_by_work: dict[str, list[dict[str, Any]]] = (
+            _acquisitions_by_work(self._catalog) if self._catalog is not None else {}
+        )
         if project is not None:
             self.effective_restrictions: dict[str, Any] = dict(project['effective_ai_policy_restrictions'])
             self.restriction_sources: dict[str, str] = dict(project['ai_policy_restriction_sources'])
@@ -612,7 +650,8 @@ class AgentCheckpoint:
             config = read_strict_json_object(self.lib.state / 'config.json', 'Library configuration') or {}
         except (PolicyConfigurationError, OSError) as exc:
             raise PolicyStateError(
-                f'Refused semantic search because library configuration could not be safely read: {exc}'
+                'Refused semantic search because library configuration could not be safely read: '
+                f'{_format_policy_error(exc)}'
             ) from None
         sem_raw = config.get('semantic')
         if sem_raw is not None and not isinstance(sem_raw, dict):
@@ -655,22 +694,27 @@ class AgentCheckpoint:
         if cached is not None:
             return cached
         try:
-            catalog = read_strict_json_object(self.lib.state / 'catalog.json', 'Library catalog')
+            catalog = self._catalog
             if catalog is None:
                 raise PolicyConfigurationError(
                     'Private library catalog (catalog.json) is missing; cannot verify source AI processing permission.'
                 )
-            _validate_catalog_structure(catalog)
             works = catalog.get('works')
             if not isinstance(works, dict) or work_id not in works or not isinstance(works[work_id], dict):
                 raise PolicyConfigurationError(
                     f'Work {work_id!r} is missing from private library catalog (catalog.json); '
                     'cannot verify source AI processing permission.'
                 )
-            perm = self.lib.ai_permission(work_id, catalog=catalog)
+            perm = _work_permission_from_store(
+                self._perm_store,
+                catalog,
+                work_id,
+                acquisitions_by_work=self._acquisitions_by_work,
+            )
         except (PolicyConfigurationError, ValueError, OSError) as exc:
             raise PolicyStateError(
-                f'Refused agent command because source AI processing permission could not be verified: {exc}'
+                'Refused agent command because source AI processing permission could not be verified: '
+                f'{_format_policy_error(exc)}'
             ) from None
 
         is_local = bool(perm['is_local_only'])
@@ -1487,6 +1531,22 @@ class AgentCheckpoint:
             result['bound_reason'] = None
         return result
 
+    @staticmethod
+    def _bound_attached_work_record_entry(payload: dict[str, Any], max_chars: int | None) -> None:
+        """Ensure an attached `work_record_entry` response echo never leaks prose past `max_chars`."""
+        if max_chars is None:
+            return
+        entry = payload.get('work_record_entry')
+        if not isinstance(entry, dict):
+            return
+        details = entry.get('details')
+        if not isinstance(details, dict):
+            return
+        quotation = details.get('quotation')
+        if isinstance(quotation, str):
+            clipped, _ = truncate_excerpt(quotation, max_chars)
+            details['quotation'] = clipped
+
     def apply_usage_record_bounds(
         self,
         saved_event: dict[str, Any],
@@ -1498,6 +1558,12 @@ class AgentCheckpoint:
         resolved_work_id = work_id if (isinstance(work_id, str) and work_id.strip()) else resolve_usage_work_id(self.lib, event_copy)
         if not resolved_work_id:
             has_quotation = isinstance(event_copy.get('quotation'), str)
+            entry_details = (
+                event_copy['work_record_entry'].get('details')
+                if isinstance(event_copy.get('work_record_entry'), dict)
+                else None
+            )
+            has_entry_quotation = isinstance(entry_details, dict) and isinstance(entry_details.get('quotation'), str)
             eff = self.effective_restrictions
             proj_cap: int | None = None
             if eff['require_local_only']:
@@ -1509,12 +1575,14 @@ class AgentCheckpoint:
                 isinstance(event_copy.get(key), str) and event_copy[key].strip()
                 for key in ('passage_id', 'unit_id', 'selection_id', 'target_id')
             )
-            if has_quotation and (proj_cap is not None or has_unresolved_target):
+            if (has_quotation or has_entry_quotation) and (proj_cap is not None or has_unresolved_target):
                 cap = proj_cap if proj_cap is not None else self.agent_settings['local_only_max_excerpt_chars']
                 if has_unresolved_target and proj_cap is not None:
                     cap = min(proj_cap, self.agent_settings['local_only_max_excerpt_chars'])
-                clipped, _ = truncate_excerpt(event_copy['quotation'], cap)
-                event_copy['quotation'] = clipped
+                if has_quotation:
+                    clipped, _ = truncate_excerpt(event_copy['quotation'], cap)
+                    event_copy['quotation'] = clipped
+                self._bound_attached_work_record_entry(event_copy, cap)
                 event_copy['bounded'] = True
                 event_copy['bound_reason'] = (
                     'Bounded excerpt enforced because the referenced source could not be verified.'
@@ -1534,6 +1602,7 @@ class AgentCheckpoint:
         if isinstance(event_copy.get('quotation'), str) and source_policy.max_excerpt_chars is not None:
             clipped, _ = truncate_excerpt(event_copy['quotation'], source_policy.max_excerpt_chars)
             event_copy['quotation'] = clipped
+        self._bound_attached_work_record_entry(event_copy, source_policy.max_excerpt_chars)
         event_copy['bounded'] = True
         event_copy['bound_reason'] = source_policy.bound_reason
         event_copy['source_permission'] = source_policy.source_permission
@@ -1555,6 +1624,7 @@ class AgentCheckpoint:
         if isinstance(result.get('quotation'), str) and source_policy.max_excerpt_chars is not None:
             clipped, _ = truncate_excerpt(result['quotation'], source_policy.max_excerpt_chars)
             result['quotation'] = clipped
+        self._bound_attached_work_record_entry(result, source_policy.max_excerpt_chars)
         result['bounded'] = True
         result['bound_reason'] = source_policy.bound_reason
         result['bound_scope'] = source_policy.bound_scope

@@ -365,9 +365,10 @@ def run(args):
             return result
         case 'cite-unit':
             from .agent_checkpoint import lookup_unit_work_id
+            from .ai_policy import reject_json_constant
             from .work_records import CLI_PRODUCER, record_cli_project_activity
             project_id,actor,checkpoint=_prepare_cli_context(lib,args)
-            locator_payload=json.loads(args.locator) if args.locator else None
+            locator_payload=json.loads(args.locator,parse_constant=reject_json_constant) if args.locator else None
             if checkpoint is not None:
                 checkpoint.enforce_project_policy('cite-unit')
                 work_id=lookup_unit_work_id(lib,args.unit_id)
@@ -447,9 +448,10 @@ def run(args):
             return result
         case 'cite-selection':
             from .agent_checkpoint import lookup_selection_work_id
+            from .ai_policy import reject_json_constant
             from .work_records import CLI_PRODUCER, record_cli_project_activity
             project_id,actor,checkpoint=_prepare_cli_context(lib,args)
-            locator_payload=json.loads(args.locator) if args.locator else None
+            locator_payload=json.loads(args.locator,parse_constant=reject_json_constant) if args.locator else None
             if checkpoint is not None:
                 checkpoint.enforce_project_policy('cite-selection')
                 work_id=lookup_selection_work_id(lib,args.selection_id)
@@ -479,9 +481,10 @@ def run(args):
             return lib.cite_selection(args.selection_id,locator=locator_payload)
         case 'cite':
             from .agent_checkpoint import lookup_passage_work_id
+            from .ai_policy import reject_json_constant
             from .work_records import CLI_PRODUCER, record_cli_project_activity
             project_id,actor,checkpoint=_prepare_cli_context(lib,args)
-            locator_payload=json.loads(args.locator) if args.locator else None
+            locator_payload=json.loads(args.locator,parse_constant=reject_json_constant) if args.locator else None
             if checkpoint is not None:
                 checkpoint.enforce_project_policy('cite')
                 work_id=lookup_passage_work_id(lib,args.passage_id)
@@ -538,20 +541,27 @@ def run(args):
         case 'focus':
             if args.action=='list': return lib.focuses()
             if args.action=='show': return next((f for f in lib.focuses() if f['id']==args.id),None)
+            from .agent_checkpoint import assert_author_only_cli
+            assert_author_only_cli('focus set',action_label='modifying saved research focuses')
             if not args.id: raise ValueError('Provide a focus ID.')
             data=json.loads(args.file.read_text() if args.file else args.value or '{}')
             return lib.save_focus(args.id,data)
         case 'annotate':
             from .agent_checkpoint import assert_author_only_cli
+            from .ai_policy import reject_json_constant
             from .work_records import CLI_PRODUCER
             project_id,actor,checkpoint=_prepare_cli_context(lib,args)
             if checkpoint is not None:
                 if args.origin=='user':
-                    assert_author_only_cli('annotate --origin user',action_label='recording author-origin metadata annotations')
+                    assert_author_only_cli(
+                        'annotate --origin user',
+                        action_label='recording author-origin metadata annotations',
+                        agent_name=checkpoint.actor.name,
+                    )
                 checkpoint.enforce_project_policy('annotate')
             return lib.annotate(
                 args.target,
-                {'field':args.field,'value':json.loads(args.value),'evidence':args.evidence,'origin':args.origin,'status':args.status},
+                {'field':args.field,'value':json.loads(args.value,parse_constant=reject_json_constant),'evidence':args.evidence,'origin':args.origin,'status':args.status},
                 project_id=project_id,
                 actor=actor if checkpoint is not None else None,
                 producer=CLI_PRODUCER,
@@ -559,8 +569,9 @@ def run(args):
         case 'usage':
             if args.action=='record':
                 from .agent_checkpoint import resolve_usage_work_id
+                from .ai_policy import reject_json_constant
                 from .work_records import CLI_PRODUCER
-                event=json.loads(args.event or '{}')
+                event=json.loads(args.event or '{}',parse_constant=reject_json_constant)
                 if not isinstance(event,dict): raise ValueError('Usage --event must be a JSON object.')
                 project_id,actor,checkpoint=_prepare_cli_context(
                     lib,
@@ -581,6 +592,8 @@ def run(args):
                     return checkpoint.apply_usage_record_bounds(raw_result,work_id=resolved_wid)
                 return raw_result
             if args.action=='import':
+                from .agent_checkpoint import assert_author_only_cli
+                assert_author_only_cli('usage import',action_label='importing bulk research-use events')
                 from .usage_import import import_usage
                 return import_usage(lib,args.path)
             agent_actor=_resolve_cli_agent_actor(args)
@@ -597,6 +610,8 @@ def run(args):
         case 'taxonomy':
             from .taxonomy import list_taxonomy,save_term
             if args.action=='list': return list_taxonomy(lib,query=args.query,offset=args.offset)
+            from .agent_checkpoint import assert_author_only_cli
+            assert_author_only_cli('taxonomy set',action_label='modifying library taxonomy settings')
             if not args.id: raise ValueError('Provide a term ID.')
             return save_term(lib,args.id,json.loads(args.file.read_text() if args.file else args.value or '{}'))
         case 'serve':

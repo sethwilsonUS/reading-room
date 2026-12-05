@@ -103,6 +103,9 @@ def run(lib, args):
     result = None
     match args.action:
         case 'set':
+            if args.verified == 'yes':
+                from .agent_checkpoint import assert_author_only_cli
+                assert_author_only_cli('correction set --verified yes', action_label='marking metadata corrections as author-verified')
             key = _one_field(args)
             fields = {field['key']: field for field in context['fields']}
             if key not in fields or not fields[key].get('editable', True):
@@ -124,6 +127,9 @@ def run(lib, args):
             if args.evidence is not None:
                 changes[key]['evidence'] = args.evidence.strip()
             if args.verified is not None:
+                if args.verified == 'yes':
+                    from .agent_checkpoint import assert_author_only_cli
+                    assert_author_only_cli('correction evidence --verified yes', action_label='marking metadata corrections as author-verified')
                 changes[key]['verified'] = args.verified == 'yes'
             _save(lib, target, changes, revision, version)
         case 'decide':
@@ -136,6 +142,8 @@ def run(lib, args):
                                       revision=revision, expected_version=version, selected_item_ids=args.select,
                                       replace=args.replace)
         case 'apply':
+            from .agent_checkpoint import assert_author_only_cli
+            assert_author_only_cli('correction apply', action_label='applying verified metadata corrections')
             if args.all == bool(args.field):
                 raise ValueError('Choose the draft changes to save with --field (repeatable) or --all.')
             selected = list(changes) if args.all else args.field

@@ -10,6 +10,8 @@ import sys
 import tempfile
 from typing import Any
 
+from .agent_checkpoint import assert_author_only_cli
+from .ai_policy import read_strict_text, reject_json_constant
 from .work_record import ACTOR_KINDS, Actor, CATEGORIES
 
 MAX_TEXT_FILE_BYTES = 200_000
@@ -56,14 +58,10 @@ def _reject_json_constant(token: str) -> Any:
 
 
 def _read_text_file(path: Path, *, label: str) -> str:
-    if not path.is_file():
+    content = read_strict_text(path, label, max_bytes=MAX_TEXT_FILE_BYTES)
+    if content is None:
         raise ValueError(f'{label} must be an existing readable file.')
-    if path.stat().st_size > MAX_TEXT_FILE_BYTES:
-        raise ValueError(f'{label} must be at most {MAX_TEXT_FILE_BYTES:,} bytes.')
-    try:
-        return path.read_text(encoding='utf-8')
-    except UnicodeDecodeError:
-        raise ValueError(f'{label} must be UTF-8 text.') from None
+    return content
 
 
 def _write_export_file(path: Path, content: str) -> int:
@@ -265,21 +263,19 @@ def run(lib, args) -> dict[str, Any]:
     if action == 'show':
         return lib.project_work_record(project_id)
     if action == 'enable':
-        from .agent_checkpoint import assert_author_only_cli
         assert_author_only_cli('work-record enable', action_label='changing Project work record recording state')
         return lib.set_project_work_record(project_id, enabled=True, producer=args.producer)
     if action == 'disable':
-        from .agent_checkpoint import assert_author_only_cli
         assert_author_only_cli('work-record disable', action_label='changing Project work record recording state')
         return lib.set_project_work_record(project_id, enabled=False, producer=args.producer)
     if action == 'default':
-        from .agent_checkpoint import assert_author_only_cli
         assert_author_only_cli('work-record default', action_label='changing Project work record recording state')
         return lib.set_project_work_record(project_id, enabled=None, producer=args.producer)
     if action == 'verify':
         return lib.verify_work_record(project_id)
 
     if action == 'mark-read':
+        assert_author_only_cli('work-record mark-read', action_label='marking a source as read by the author')
         if args.selection_id is not None:
             raise ValueError('--selection is not supported for mark-read; specify --unit or --passage.')
         if args.segment_id is not None:
@@ -295,6 +291,10 @@ def run(lib, args) -> dict[str, Any]:
         )
 
     if action == 'verify-quotation':
+        assert_author_only_cli(
+            'work-record verify-quotation',
+            action_label='recording author quotation or citation verification',
+        )
         locator: dict[str, Any] | None = None
         if args.locator is not None:
             try:
@@ -317,7 +317,6 @@ def run(lib, args) -> dict[str, Any]:
         )
 
     if action == 'add-manual':
-        from .agent_checkpoint import assert_author_only_cli
         assert_author_only_cli('work-record add-manual', action_label='recording an author-attested Manual AI entry')
         if args.description is not None and args.description_file is not None:
             raise ValueError('Use either --description or --description-file, not both.')
@@ -341,6 +340,7 @@ def run(lib, args) -> dict[str, Any]:
         )
 
     if action == 'add-entry':
+        assert_author_only_cli('work-record add-entry', action_label='writing manual work-record entries')
         if args.details is not None and args.details_file is not None:
             raise ValueError('Use either --details or --details-file, not both.')
         if not args.entry_type:

@@ -146,14 +146,23 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
-def assert_ordinary_path(path: Path, label: str, *, expect_dir: bool = False) -> None:
-    """Fail closed on symlinks (including dangling symlinks), unreadable paths, and unexpected file types."""
+def _safe_os_error(exc: OSError) -> str:
+    """Return a clean OS error description without leaking private filesystem paths."""
+    return exc.strerror or type(exc).__name__
+
+
+def assert_ordinary_path(path: Path, label: str, *, expect_dir: bool = False) -> bool:
+    """Fail closed on symlinks (including dangling symlinks), unreadable paths, and unexpected file types.
+
+    Returns ``False`` only when ``path`` does not exist, and ``True`` when it exists
+    as the expected ordinary file or directory.
+    """
     try:
         st = os.lstat(path)
     except FileNotFoundError:
-        return
+        return False
     except OSError as exc:
-        raise PolicyConfigurationError(f'{label} could not be safely verified: {exc}') from None
+        raise PolicyConfigurationError(f'{label} could not be safely verified: {_safe_os_error(exc)}') from None
     if stat.S_ISLNK(st.st_mode):
         raise PolicyConfigurationError(
             f'{label} must be an ordinary {"directory" if expect_dir else "file"}, not a symlink.'
@@ -163,6 +172,7 @@ def assert_ordinary_path(path: Path, label: str, *, expect_dir: bool = False) ->
             raise PolicyConfigurationError(f'{label} must be an ordinary directory.')
     elif not stat.S_ISREG(st.st_mode):
         raise PolicyConfigurationError(f'{label} must be an ordinary file.')
+    return True
 
 
 def read_strict_text(path: Path, label: str, *, max_bytes: int | None = None) -> str | None:
@@ -181,7 +191,7 @@ def read_strict_text(path: Path, label: str, *, max_bytes: int | None = None) ->
             raise PolicyConfigurationError(f'{label} must be an ordinary file, not a symlink.') from None
         if exc.errno == errno.ENXIO:
             raise PolicyConfigurationError(f'{label} must be an ordinary file.') from None
-        raise PolicyConfigurationError(f'{label} could not be read: {exc}') from None
+        raise PolicyConfigurationError(f'{label} could not be read: {_safe_os_error(exc)}') from None
 
     try:
         st = os.fstat(fd)
@@ -205,7 +215,7 @@ def read_strict_text(path: Path, label: str, *, max_bytes: int | None = None) ->
     except PolicyConfigurationError:
         raise
     except OSError as exc:
-        raise PolicyConfigurationError(f'{label} could not be read: {exc}') from None
+        raise PolicyConfigurationError(f'{label} could not be read: {_safe_os_error(exc)}') from None
     finally:
         os.close(fd)
 
@@ -258,10 +268,7 @@ def _validate_excerpt_blocks(value: Any, label: str) -> int:
     return value
 
 
-def read_agent_policy_settings(state: Path) -> dict[str, int]:
-    """Read configurable Agent CLI local-only excerpt bounds from `.library/config.json`, failing closed."""
-    assert_ordinary_path(state, 'Library state directory', expect_dir=True)
-    config = read_strict_json_object(state / 'config.json', 'Library configuration')
+def _parse_agent_policy_section(config: dict[str, Any] | None) -> dict[str, int]:
     defaults = default_agent_policy_settings()
     if config is None or 'agent_policy' not in config:
         return defaults
@@ -284,6 +291,13 @@ def read_agent_policy_settings(state: Path) -> dict[str, int]:
         'local_only_max_excerpt_chars': chars,
         'local_only_max_blocks': blocks,
     }
+
+
+def read_agent_policy_settings(state: Path) -> dict[str, int]:
+    """Read configurable Agent CLI local-only excerpt bounds from `.library/config.json`, failing closed."""
+    assert_ordinary_path(state, 'Library state directory', expect_dir=True)
+    config = read_strict_json_object(state / 'config.json', 'Library configuration')
+    return _parse_agent_policy_section(config)
 
 
 def configure_agent_policy(
@@ -315,7 +329,7 @@ def configure_agent_policy(
         config = read_strict_json_object(config_path, 'Library configuration')
         if config is None:
             config = {}
-        current = read_agent_policy_settings(lib.state)
+        current = _parse_agent_policy_section(config)
         existing_section = dict(config.get('agent_policy') or {})
         existing_section['local_only_max_excerpt_chars'] = (
             validated_chars if validated_chars is not None else current['local_only_max_excerpt_chars']
@@ -451,6 +465,8 @@ def validate_override_record(raw: Any) -> dict[str, Any]:
             )
         if raw['active'] and revoked_at is not None:
             raise PolicyConfigurationError('Active Project AI policy override cannot have revoked_at set.')
+        if raw['active'] and revoked_reason is not None:
+            raise PolicyConfigurationError('Active Project AI policy override cannot have revoked_reason set.')
         if not raw['active'] and revoked_at is None:
             raise PolicyConfigurationError('Revoked Project AI policy override must include revoked_at.')
     except PolicyConfigurationError:

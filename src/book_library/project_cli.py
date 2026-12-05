@@ -151,6 +151,7 @@ def _run_course(lib, args):
     if action == 'list':
         return lib.list_courses(include_archived=args.include_archived)
     if action == 'create':
+        assert_author_only_cli('course create', action_label='creating a Course')
         if args.term is None:
             raise ValueError('Provide --term when creating a course.')
         if args.title is None:
@@ -228,6 +229,7 @@ def _run_series(lib, args):
     if action == 'list':
         return lib.list_series(include_archived=args.include_archived)
     if action == 'create':
+        assert_author_only_cli('series create', action_label='creating a Series')
         if args.title is None:
             raise ValueError('Provide --title when creating a series.')
         return lib.create_series(
@@ -274,6 +276,7 @@ def _run_project(lib, args):
             standalone=args.standalone,
         )
     if action == 'create':
+        assert_author_only_cli('project create', action_label='creating a Project')
         if args.title is None:
             raise ValueError('Provide --title when creating a project.')
         policy = _resolve_ai_policy(args, required_absent_default='')
