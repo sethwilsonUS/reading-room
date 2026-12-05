@@ -296,8 +296,18 @@ def _fsync_dir(path: Path) -> None:
         os.close(dir_fd)
 
 
+def _fsync_ordinary_file(path: Path, label: str) -> None:
+    """Flush an existing ordinary regular file to stable storage without modifying it."""
+    fd = _open_ordinary_file(path, os.O_RDONLY, label)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _same_mount_ancestors(base_dir: Path) -> list[Path]:
     """Return ``base_dir`` followed by every same-mount ancestor directory up to mount/root boundary."""
+    base_dir = base_dir.absolute()
     ancestors: list[Path] = [base_dir]
     base_st = _lstat_optional(base_dir)
     base_dev = base_st.st_dev if base_st is not None else None
@@ -333,10 +343,11 @@ def _dir_fingerprint(paths: Sequence[Path]) -> str | None:
     """Return a destination-bound SHA-256 fingerprint for ``paths``, or ``None`` if any is missing."""
     entries: list[list[int | str]] = []
     for path in paths:
-        st = _lstat_optional(path)
+        abs_path = path.absolute()
+        st = _lstat_optional(abs_path)
         if st is None:
             return None
-        entries.append([st.st_dev, st.st_ino, path.name])
+        entries.append([st.st_dev, st.st_ino, os.fsencode(abs_path.name).hex()])
     return hashlib.sha256(canonical_json(entries).encode('utf-8')).hexdigest()
 
 
@@ -387,7 +398,7 @@ def _ready_marker_state(
         return 'stale'
     try:
         parsed = json.loads(raw_bytes.decode('utf-8'))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         return 'stale'
     if (
         isinstance(parsed, dict)
@@ -1812,8 +1823,11 @@ class WorkRecordStore:
                     raise ValueError(
                         f'Conversation archive identifier collision for {conv_id!r} with a different SHA-256 digest.'
                     )
-                # Ensure the archive root, store directory, and store parent entry are durable on disk
-                # even if an earlier import failed after mkdir or os.rename.
+                # Ensure archived files, the conversation directory, archive root, and store ancestors
+                # are durable on disk even after an interrupted prior import or a copy-based restore.
+                _fsync_ordinary_file(conv_dir / CONVERSATION_RAW_FILENAME, 'Archived transcript file')
+                _fsync_ordinary_file(conv_dir / CONVERSATION_META_FILENAME, 'Archived conversation metadata')
+                _fsync_dir(conv_dir)
                 self._fsync_archive_dirs(conv_root)
                 return {
                     'conversation': existing_meta.to_dict(),

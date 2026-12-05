@@ -3816,10 +3816,34 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     assert 'response_item.message' in sm_html_blocks[13] and '<div class="turn-text">Secret</div>' in sm_html_blocks[13]
     assert 'event_msg.user_message' in sm_html_blocks[14] and '<div class="turn-text">Secret</div>' in sm_html_blocks[14]
 
-    # Linear-time run joining preserves exact \n\n coalescing across large adjacent text runs and
-    # keeps media/encrypted boundaries distinct from plain text wrappers.
-    many_text_parts = [{'type': 'input_text', 'text': f'p{i}'} for i in range(5000)]
+    # Linear-time run joining preserves exact \n\n coalescing across large adjacent text runs without
+    # repeated str concatenation, and keeps media/encrypted boundaries distinct from plain text wrappers.
+    import time
+
+    class _TrackedStr(str):
+        concat_calls = 0
+
+        def __add__(self, other: str) -> str:
+            _TrackedStr.concat_calls += 1
+            return super().__add__(other)
+
+        def __radd__(self, other: str) -> str:
+            _TrackedStr.concat_calls += 1
+            return str.__add__(other, self)
+
+    many_text_parts = [{'type': 'input_text', 'text': _TrackedStr(f'p{i}')} for i in range(5000)]
     assert _codex_message_mirror_key(many_text_parts) == (('text', '\n\n'.join(f'p{i}' for i in range(5000))),)
+    assert _TrackedStr.concat_calls == 0
+
+    chunk_4k = 'a' * 4096
+    large_parts = [{'type': 'input_text', 'text': chunk_4k} for _ in range(6000)]
+    t_join_start = time.perf_counter()
+    large_key = _codex_message_mirror_key(large_parts)
+    t_join_elapsed = time.perf_counter() - t_join_start
+    assert large_key is not None and len(large_key) == 1
+    assert len(large_key[0][1]) == 6000 * 4096 + 5999 * 2
+    assert t_join_elapsed < 5.0
+
     assert _codex_message_mirror_key(
         [
             {'type': 'input_text', 'text': 'lead-a'},
@@ -3835,6 +3859,76 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         ('encrypted', '{"content": "cipher", "type": "encrypted_content"}'),
         ('text', 'tail-a\n\ntail-b'),
     )
+
+    # Deep extra fields (>64 levels) inside renderable media/encrypted parts return None from
+    # _codex_message_mirror_key instead of aborting transcript import; messages without a key are
+    # neither counted as canonical messages nor suppressed as mirrors, while shallow messages in the
+    # same transcript still deduplicate and unrenderable deep fallback JSON still fails closed.
+    deep_nested: dict = {'leaf': 1}
+    for _ in range(70):
+        deep_nested = {'nested': deep_nested}
+    deep_media_part = {'type': 'input_image', 'image_url': 'chart.png', 'text': 'Deep Chart', 'extra': deep_nested}
+    deep_enc_part = {'type': 'encrypted_content', 'content': 'Deep Secret', 'extra': deep_nested}
+    assert _codex_message_mirror_key([deep_media_part]) is None
+    assert _codex_message_mirror_key([deep_enc_part]) is None
+
+    codex_deep_media_src = _write_jsonl(
+        tmp_path / 'codex_deep_media_and_shallow_mirror.jsonl',
+        [
+            {'timestamp': '2026-12-01T16:46:00Z', 'type': 'session_meta', 'payload': {'id': 'syn_deep_01'}},
+            {
+                'timestamp': '2026-12-01T16:46:01Z',
+                'type': 'response_item',
+                'payload': {'type': 'message', 'role': 'user', 'content': [deep_media_part]},
+            },
+            {
+                'timestamp': '2026-12-01T16:46:02Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'type': 'UserMessage', 'content': [deep_media_part]}},
+            },
+            {
+                'timestamp': '2026-12-01T16:46:03Z',
+                'type': 'response_item',
+                'payload': {'type': 'message', 'role': 'user', 'content': [deep_enc_part]},
+            },
+            {
+                'timestamp': '2026-12-01T16:46:04Z',
+                'type': 'response_item',
+                'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Shallow prompt'}]},
+            },
+            {
+                'timestamp': '2026-12-01T16:46:05Z',
+                'type': 'event_msg',
+                'payload': {'type': 'user_message', 'message': 'Shallow prompt'},
+            },
+        ],
+    )
+    parsed_deep = detect_and_parse_transcript(codex_deep_media_src.read_bytes(), fmt='codex')
+    assert [t.record_type for t in parsed_deep.turns] == [
+        'response_item.message',
+        'event_msg.item_completed.UserMessage',
+        'response_item.message',
+        'response_item.message',
+    ]
+    assert [t.text for t in parsed_deep.turns] == ['Deep Chart', 'Deep Chart', 'Deep Secret', 'Shallow prompt']
+    assert parsed_deep.user_prompt_count == 4
+    assert parsed_deep.telemetry_record_count == 2  # session_meta + deduplicated shallow user_message mirror
+    deep_imp = surr_store.import_conversation(codex_deep_media_src, fmt='codex', title='Deep Media Safe')
+    assert deep_imp['already_imported'] is False
+
+    codex_unrenderable_deep_src = _write_jsonl(
+        tmp_path / 'codex_unrenderable_deep_json.jsonl',
+        [
+            {'timestamp': '2026-12-01T16:46:10Z', 'type': 'session_meta', 'payload': {'id': 'syn_deep_02'}},
+            {
+                'timestamp': '2026-12-01T16:46:11Z',
+                'type': 'response_item',
+                'payload': {'type': 'message', 'role': 'user', 'content': [deep_nested]},
+            },
+        ],
+    )
+    with pytest.raises(ValueError, match='maximum supported JSON nesting depth'):
+        detect_and_parse_transcript(codex_unrenderable_deep_src.read_bytes(), fmt='codex')
 
     # 2. Completed Codex Plan is NEVER suppressed merely because an assistant message shares identical text
     #    (while confirmed AgentMessage mirrors stay suppressed), summary labels include suppressed mirrors
@@ -4194,18 +4288,77 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     ):
         assert expected_dir in restore_new_syncs, expected_dir
 
-    restore_dedup_syncs: list[Path] = []
-    monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (restore_dedup_syncs.append(p), real_fsync_dir(p))[1])
+    real_fsync_ordinary_file = store_mod._fsync_ordinary_file
+    restore_dedup_events: list[tuple[str, Path]] = []
+    restore_dedup_conv_dir = restore_dedup_store.base_dir / CONVERSATIONS_DIRNAME / restore_seed_cid
+    monkeypatch.setattr(
+        store_mod,
+        '_fsync_ordinary_file',
+        lambda p, label: (restore_dedup_events.append(('file', p)), real_fsync_ordinary_file(p, label))[1],
+    )
+    monkeypatch.setattr(
+        store_mod,
+        '_fsync_dir',
+        lambda p: (restore_dedup_events.append(('dir', p)), real_fsync_dir(p))[1],
+    )
     restore_dedup_res = restore_dedup_store.import_conversation(ag_src, title='Restored Dedup Import')
+    monkeypatch.setattr(store_mod, '_fsync_ordinary_file', real_fsync_ordinary_file)
+    monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
     assert restore_dedup_res['already_imported'] is True
+    restore_dedup_dirs = [p for kind, p in restore_dedup_events if kind == 'dir']
+    restore_dedup_files = [p for kind, p in restore_dedup_events if kind == 'file']
+    for expected_file in (
+        restore_dedup_conv_dir / CONVERSATION_RAW_FILENAME,
+        restore_dedup_conv_dir / CONVERSATION_META_FILENAME,
+    ):
+        assert expected_file in restore_dedup_files, expected_file
     for expected_dir in (
+        restore_dedup_conv_dir,
         restore_dedup_store.base_dir / CONVERSATIONS_DIRNAME,
         restore_dedup_store.base_dir,
         restore_dedup_lib / '.library',
         restore_dedup_lib,
         restore_dedup_sandbox,
     ):
-        assert expected_dir in restore_dedup_syncs, expected_dir
+        assert expected_dir in restore_dedup_dirs, expected_dir
+    raw_idx = restore_dedup_events.index(('file', restore_dedup_conv_dir / CONVERSATION_RAW_FILENAME))
+    meta_idx = restore_dedup_events.index(('file', restore_dedup_conv_dir / CONVERSATION_META_FILENAME))
+    conv_dir_idx = restore_dedup_events.index(('dir', restore_dedup_conv_dir))
+    conv_root_last_idx = len(restore_dedup_events) - 1 - list(reversed(restore_dedup_events)).index(
+        ('dir', restore_dedup_store.base_dir / CONVERSATIONS_DIRNAME)
+    )
+    assert raw_idx < conv_dir_idx and meta_idx < conv_dir_idx < conv_root_last_idx
+
+    # A failed restored-archive file fsync fails closed instead of acknowledging already_imported,
+    # and the retry re-syncs both archive files, the conversation dir, and the archive root.
+    fail_meta_once = False
+
+    def fail_dedup_meta_fsync(path: Path, label: str):
+        nonlocal fail_meta_once
+        if path == restore_dedup_conv_dir / CONVERSATION_META_FILENAME and not fail_meta_once:
+            fail_meta_once = True
+            raise OSError(errno.EIO, 'Simulated dedup archive file fsync failure')
+        return real_fsync_ordinary_file(path, label)
+
+    monkeypatch.setattr(store_mod, '_fsync_ordinary_file', fail_dedup_meta_fsync)
+    with pytest.raises(OSError, match='Simulated dedup archive file fsync failure'):
+        restore_dedup_store.import_conversation(ag_src, title='Restored Dedup File Sync Blocked')
+    assert fail_meta_once is True
+    retry_dedup_files: list[Path] = []
+    retry_dedup_dirs: list[Path] = []
+    monkeypatch.setattr(
+        store_mod,
+        '_fsync_ordinary_file',
+        lambda p, label: (retry_dedup_files.append(p), real_fsync_ordinary_file(p, label))[1],
+    )
+    monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (retry_dedup_dirs.append(p), real_fsync_dir(p))[1])
+    assert restore_dedup_store.import_conversation(ag_src, title='Restored Dedup File Sync Retry')['already_imported'] is True
+    monkeypatch.setattr(store_mod, '_fsync_ordinary_file', real_fsync_ordinary_file)
+    monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+    assert restore_dedup_conv_dir / CONVERSATION_RAW_FILENAME in retry_dedup_files
+    assert restore_dedup_conv_dir / CONVERSATION_META_FILENAME in retry_dedup_files
+    assert restore_dedup_conv_dir in retry_dedup_dirs
+    assert restore_dedup_store.base_dir / CONVERSATIONS_DIRNAME in retry_dedup_dirs
 
     # Once destination markers are refreshed, subsequent imports stay independent of destination ancestors.
     monkeypatch.setattr(
@@ -4228,14 +4381,68 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
     assert restore_new_sandbox in renamed_syncs
 
-    # Corrupt or excessively nested .dir-ready files are treated as stale and safely re-established.
-    for bad_marker in ('not-json\n', '[' * 2000 + ']' * 2000):
+    # Corrupt, oversized-integer (>4300 digits), or excessively nested .dir-ready files are treated
+    # as stale and safely re-established without crashing setup.
+    for bad_marker in ('not-json\n', '[' * 2000 + ']' * 2000, '9' * 5000):
         (renamed_store.base_dir / store_mod.DIR_READY_FILENAME).write_text(bad_marker, encoding='utf-8')
         corrupt_syncs: list[Path] = []
         monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (corrupt_syncs.append(p), real_fsync_dir(p))[1])
         assert renamed_store.import_conversation(cx_src, title='Corrupt Marker Refresh')['already_imported'] is True
         monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
         assert restore_new_sandbox in corrupt_syncs
+
+    # Non-UTF-8 POSIX directory names (surrogate-escaped in Path) fingerprint cleanly and distinctly
+    # without raising UnicodeEncodeError.
+    fake_st = os.lstat(tmp_path)
+    real_lstat_opt = store_mod._lstat_optional
+    surr_path_a = tmp_path / os.fsdecode(b'nonutf8-\xff')
+    surr_path_b = tmp_path / os.fsdecode(b'nonutf8-\xfe')
+    monkeypatch.setattr(
+        store_mod,
+        '_lstat_optional',
+        lambda p: fake_st if p in (surr_path_a, surr_path_b) else real_lstat_opt(p),
+    )
+    fp_surr_a = store_mod._dir_fingerprint([surr_path_a, tmp_path])
+    fp_surr_b = store_mod._dir_fingerprint([surr_path_b, tmp_path])
+    monkeypatch.setattr(store_mod, '_lstat_optional', real_lstat_opt)
+    assert fp_surr_a is not None and len(fp_surr_a) == 64
+    assert fp_surr_b is not None and len(fp_surr_b) == 64
+    assert fp_surr_a != fp_surr_b
+    # On POSIX filesystems that allow raw non-UTF-8 directory bytes (e.g. Linux ext4/tmpfs),
+    # verify end-to-end append() and recover() work cleanly too.
+    try:
+        surr_path_a.mkdir()
+    except OSError:
+        pass
+    else:
+        nonutf8_store = WorkRecordStore(surr_path_a / 'work-records')
+        assert nonutf8_store.append('proj_nonutf8', actor=Actor.user(), entry_type='author_note', summary='Raw bytes ok.').seq == 1
+        assert nonutf8_store.recover('proj_nonutf8').valid is True
+
+    # Relative store paths still walk, sync, and fingerprint ancestors above the working directory.
+    rel_outer = tmp_path / 'rel-ancestor-sandbox'
+    rel_cwd = rel_outer / 'cwd-origin'
+    rel_cwd.mkdir(parents=True)
+    saved_cwd = Path.cwd()
+    monkeypatch.chdir(rel_cwd)
+    try:
+        rel_store = WorkRecordStore(Path('inner/work-records'))
+        rel_syncs: list[Path] = []
+        monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (rel_syncs.append(p), real_fsync_dir(p))[1])
+        assert rel_store.append('proj_rel', actor=Actor.user(), entry_type='author_note', summary='Rel 1.').seq == 1
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert rel_outer in rel_syncs
+
+        rel_cwd_renamed = rel_outer / 'cwd-renamed'
+        os.rename(rel_cwd, rel_cwd_renamed)
+        monkeypatch.chdir(rel_cwd_renamed)
+        rel_renamed_syncs: list[Path] = []
+        monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (rel_renamed_syncs.append(p), real_fsync_dir(p))[1])
+        assert rel_store.append('proj_rel', actor=Actor.user(), entry_type='author_note', summary='Rel 2.').seq == 2
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert rel_outer in rel_renamed_syncs
+    finally:
+        monkeypatch.chdir(saved_cwd)
 
     # Pre-upgrade stores (created before .dir-ready existed, recognized via ordinary commit-protocol files)
     # keep accepting routine append() and pending recover() without syncing unrelated ancestors, while

@@ -837,18 +837,23 @@ def _codex_message_mirror_part(item: Any, *, _depth: int = 0) -> list[tuple[str,
     return [('json', json.dumps(validated, ensure_ascii=False, sort_keys=True))]
 
 
-def _codex_message_mirror_key(value: Any) -> tuple[tuple[str, str], ...]:
+def _codex_message_mirror_key(value: Any) -> tuple[tuple[str, str], ...] | None:
     """Return a typed, boundary-preserving mirror key independent of display formatting.
 
     Adjacent text parts (plain strings and ``text``/``content``/``message`` parts such as
     ``input_text``/``output_text``) are collected per run and joined once with ``\\n\\n``
     so plain strings still match equivalent text parts in linear time, while structured
     JSON values, media, and encrypted payloads retain their exact per-part types and
-    boundaries.
+    boundaries. Returns ``None`` when any part exceeds the JSON nesting depth limit so
+    renderable messages are neither rejected nor falsely matched as mirrors.
     """
+    try:
+        parts = _codex_message_mirror_parts(value)
+    except RecursionError:
+        return None
     coalesced: list[tuple[str, str]] = []
     text_run: list[str] = []
-    for kind, payload in _codex_message_mirror_parts(value):
+    for kind, payload in parts:
         if kind == 'text':
             text_run.append(payload)
         else:
@@ -1208,9 +1213,13 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                 if ptype == 'message':
                     role = _sanitize_utf8_text(str(payload.get('role') or '')).strip().lower()
                     if role in ('user', 'assistant'):
-                        canonical_messages[(role, _codex_message_mirror_key(payload.get('content')))] += 1
+                        mirror_key = _codex_message_mirror_key(payload.get('content'))
+                        if mirror_key is not None:
+                            canonical_messages[(role, mirror_key)] += 1
                 elif ptype == 'agent_message':
-                    canonical_messages[('assistant', _codex_message_mirror_key(payload.get('content')))] += 1
+                    mirror_key = _codex_message_mirror_key(payload.get('content'))
+                    if mirror_key is not None:
+                        canonical_messages[('assistant', mirror_key)] += 1
                 elif ptype == 'web_search_call':
                     raw_action = payload.get('action')
                     ws_query = _opt_clean_str(payload, 'query', sanitize=False) or (
@@ -1517,11 +1526,13 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                     continue
                 if ptype == 'user_message':
                     raw_msg_src = payload.get('message') or payload.get('text') or payload.get('content')
-                    msg_key = ('user', _codex_message_mirror_key(raw_msg_src))
-                    if event_msg_mirrors[msg_key] > 0:
-                        event_msg_mirrors[msg_key] -= 1
-                        telemetry_count += 1
-                        continue
+                    mirror_key = _codex_message_mirror_key(raw_msg_src)
+                    if mirror_key is not None:
+                        msg_key = ('user', mirror_key)
+                        if event_msg_mirrors[msg_key] > 0:
+                            event_msg_mirrors[msg_key] -= 1
+                            telemetry_count += 1
+                            continue
                     raw_text = _stringify_content(raw_msg_src, sanitize=False)
                     text = _stringify_content(raw_msg_src)
                     speaker_role, speaker_label = _classify_codex_user_message(raw_text, payload)
@@ -1544,11 +1555,13 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                     continue
                 if ptype == 'agent_message':
                     raw_msg_src = payload.get('message') or payload.get('text') or payload.get('content')
-                    msg_key = ('assistant', _codex_message_mirror_key(raw_msg_src))
-                    if event_msg_mirrors[msg_key] > 0:
-                        event_msg_mirrors[msg_key] -= 1
-                        telemetry_count += 1
-                        continue
+                    mirror_key = _codex_message_mirror_key(raw_msg_src)
+                    if mirror_key is not None:
+                        msg_key = ('assistant', mirror_key)
+                        if event_msg_mirrors[msg_key] > 0:
+                            event_msg_mirrors[msg_key] -= 1
+                            telemetry_count += 1
+                            continue
                     raw_text = _stringify_content(raw_msg_src, sanitize=False)
                     text = _stringify_content(raw_msg_src)
                     turns.append(
@@ -1575,11 +1588,13 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                         telemetry_count += 1
                         continue
                     if itype == 'UserMessage':
-                        msg_key = ('user', _codex_message_mirror_key(item.get('content')))
-                        if item_completed_msg_mirrors[msg_key] > 0:
-                            item_completed_msg_mirrors[msg_key] -= 1
-                            telemetry_count += 1
-                            continue
+                        mirror_key = _codex_message_mirror_key(item.get('content'))
+                        if mirror_key is not None:
+                            msg_key = ('user', mirror_key)
+                            if item_completed_msg_mirrors[msg_key] > 0:
+                                item_completed_msg_mirrors[msg_key] -= 1
+                                telemetry_count += 1
+                                continue
                         raw_text = _stringify_content(item.get('content'), sanitize=False)
                         text = _stringify_content(item.get('content'))
                         speaker_role, speaker_label = _classify_codex_user_message(raw_text, payload, item=item)
@@ -1601,11 +1616,13 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                             user_count += 1
                         continue
                     if itype == 'AgentMessage':
-                        msg_key = ('assistant', _codex_message_mirror_key(item.get('content')))
-                        if item_completed_msg_mirrors[msg_key] > 0:
-                            item_completed_msg_mirrors[msg_key] -= 1
-                            telemetry_count += 1
-                            continue
+                        mirror_key = _codex_message_mirror_key(item.get('content'))
+                        if mirror_key is not None:
+                            msg_key = ('assistant', mirror_key)
+                            if item_completed_msg_mirrors[msg_key] > 0:
+                                item_completed_msg_mirrors[msg_key] -= 1
+                                telemetry_count += 1
+                                continue
                         raw_text = _stringify_content(item.get('content'), sanitize=False)
                         text = _stringify_content(item.get('content'))
                         turns.append(
