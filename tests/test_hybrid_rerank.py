@@ -624,10 +624,11 @@ def test_eval_harness_compares_openai_only_vs_hybrid_and_hybrid_rerank_end_to_en
     assert hyb_eng['overall']['evaluated_queries'] == 5
     assert rr_eng['overall']['evaluated_queries'] == 5
 
-    # On this synthetic benchmark with near-neighbor dense distractors, hybrid improves over OpenAI-only,
-    # and hybrid + local rerank improves further over both OpenAI-only and RRF-only!
+    # On this synthetic benchmark with near-neighbor dense distractors, both hybrid and hybrid_rerank
+    # improve strongly over OpenAI-only on post-selection results (direct + connections).
     assert hyb_eng['overall']['mrr']['mean'] > sem_eng['overall']['mrr']['mean']
-    assert rr_eng['overall']['mrr']['mean'] > hyb_eng['overall']['mrr']['mean']
+    assert rr_eng['overall']['mrr']['mean'] >= hyb_eng['overall']['mrr']['mean']
+    assert rr_eng['overall']['mrr']['mean'] > sem_eng['overall']['mrr']['mean']
     assert rr_eng['overall']['hit_at']['1']['mean'] > sem_eng['overall']['hit_at']['1']['mean']
     assert rr_eng['overall']['ndcg_at']['10']['mean'] > sem_eng['overall']['ndcg_at']['10']['mean']
     assert rr_eng['overall']['recall_at']['5']['mean'] >= sem_eng['overall']['recall_at']['5']['mean']
@@ -2219,3 +2220,130 @@ def test_atomic_config_size_cap_and_project_work_record_hybrid_persistence(tmp_p
     exported_html = lib.export_work_record(pid, fmt='html')
     assert 'CLI search (default, hybrid, rerank=lexical) for &quot;' in exported_html['content']
     assert '[Redacted by ' in exported_html['content']
+
+
+def test_eval_hybrid_applies_same_post_selection_per_book_limits_and_reranks_direct_order(tmp_path, monkeypatch):
+    """Hybrid and hybrid_rerank evaluations score post-selection direct+connections with the exact same per-book limits and max_k as exact/combined, while still reflecting genuine reranker gains within returned results."""
+    root = tmp_path / 'apples-to-apples-eval'
+    book_three = docx(root / 'ThreeMatch' / 'ThreeMatch.docx', [
+        ('Heading1', 'Section one'),
+        'Emerald shoreline beacon shines brightly across the northern cove.',
+        ('Heading1', 'Section two'),
+        'Emerald shoreline beacon marks the tidal reef at low water.',
+        ('Heading1', 'Section three'),
+        'Emerald shoreline beacon steadies every night watch along the pier.',
+    ])
+    book_scattered = docx(root / 'Scattered' / 'Scattered.docx', [
+        ('Heading1', 'Harbor notes and lantern records'),
+        'Amber glass rests on a quiet desk; later a distant lantern glows far outside the old harbor. Separate amber lamps and harbor walls are cataloged beside another lantern.',
+    ])
+    book_phrase = docx(root / 'Phrase' / 'Phrase.docx', [
+        ('Heading1', 'Night navigation'),
+        'An amber harbor lantern guides returning boats safely through the misty channel.',
+    ])
+    lib = seed(root, [
+        {'title': 'Beacon Chronicles', 'author': 'A. Example', 'paths': [book_three]},
+        {'title': 'Scattered Observations', 'author': 'B. Example', 'paths': [book_scattered]},
+        {'title': 'Channel Watch', 'author': 'C. Example', 'paths': [book_phrase]},
+    ])
+
+    def fake_embed_openai(state, texts, scope='pilot'):
+        vecs = np.zeros((len(texts), provider.OPENAI_DIMENSIONS), dtype=np.float32)
+        for idx, raw in enumerate(texts):
+            low = raw.lower()
+            if 'emerald shoreline beacon' in low:
+                vecs[idx, 0] = 1.0
+            elif 'scattered note' in low or 'amber glass rests' in low:
+                vecs[idx, 1] = 0.99; vecs[idx, 2] = 0.14
+            elif 'amber harbor lantern guides' in low:
+                vecs[idx, 1] = 0.85; vecs[idx, 2] = 0.52
+            elif 'amber harbor lantern' in low:
+                vecs[idx, 1] = 0.99; vecs[idx, 2] = 0.14
+            else:
+                vecs[idx, 3] = 1.0
+        norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        return (vecs / norms).astype(np.float32)
+
+    monkeypatch.setattr(provider, 'embed_openai', fake_embed_openai)
+    monkeypatch.setenv('OPENAI_API_KEY', 'test-synthetic-key')
+    approve(lib, 'openai')
+    sem.build_index(lib)
+
+    # Warm semantic cache for both queries, then forbid paid provider calls.
+    sem.search(lib, 'emerald shoreline beacon', limit=20)
+    sem.search(lib, 'amber harbor lantern', limit=20)
+    monkeypatch.setattr(provider, 'embed_openai', lambda *a, **kw: pytest.fail('Paid OpenAI called during cached-only eval'))
+
+    books = {b['title']: b['id'] for b in lib.books()}
+    with lib._db() as db:
+        three_pids = [
+            row['id']
+            for row in db.execute(
+                'SELECT id FROM passages WHERE work_id=? AND boilerplate=0 ORDER BY ordinal',
+                (books['Beacon Chronicles'],),
+            )
+        ]
+        phrase_pid = db.execute(
+            'SELECT id FROM passages WHERE work_id=? AND boilerplate=0 LIMIT 1',
+            (books['Channel Watch'],),
+        ).fetchone()['id']
+    assert len(three_pids) == 3
+
+    # Verify raw hybrid.ranked_ids sees all 3 passages while Library.search caps direct to 2 per book.
+    raw_hybrid = lib.search('emerald shoreline beacon', hybrid=True, rerank=False)
+    assert len(raw_hybrid['direct']) == 2
+    assert len([e for e in raw_hybrid['hybrid']['ranked_ids'] if e['work_id'] == books['Beacon Chronicles']]) == 3
+
+    # 1. Per-book limit parity: all 4 Library.search-backed engines credit only the 2 returned passages (Recall@5 == 2/3).
+    q_cap = ev.add_query(
+        lib,
+        'emerald shoreline beacon',
+        query_type='direct',
+        relevant_passage_ids=three_pids,
+        status='approved',
+        populate_candidates=False,
+    )
+    q_cap_id = q_cap['query']['id']
+    cap_report = ev.evaluate_golden_set(
+        lib,
+        engines=['exact', 'combined', 'hybrid', 'hybrid_rerank'],
+        ks=(1, 3, 5),
+        resamples=0,
+        allow_paid=False,
+        save=False,
+    )
+    for eng_name in ('exact', 'combined', 'hybrid', 'hybrid_rerank'):
+        eng = cap_report['engines'][eng_name]
+        assert eng['overall']['recall_at']['5']['mean'] == pytest.approx(2.0 / 3.0, abs=1e-5)
+        detail = next(d for d in cap_report['details'] if d['engine'] == eng_name and d['query_id'] == q_cap_id)
+        assert len([p for p in detail['top_passage_ids'] if p in set(three_pids)]) == 2
+
+    # 2. Cutoff max_k=30 parity across exact, combined, hybrid, and hybrid_rerank.
+    for eng_name in ('hybrid', 'hybrid_rerank'):
+        with pytest.raises(ValueError, match='supported limit of 30'):
+            ev.evaluate_golden_set(lib, engines=[eng_name], ks=(1, 35), resamples=0, allow_paid=False, save=False)
+
+    # 3. Genuine post-selection reranker improvement: within returned direct hits, exact phrase beats scattered wording.
+    q_phrase = ev.add_query(
+        lib,
+        'amber harbor lantern',
+        query_type='direct',
+        relevant_passage_ids=[phrase_pid],
+        status='approved',
+        populate_candidates=False,
+    )
+    q_phrase_id = q_phrase['query']['id']
+    phrase_report = ev.evaluate_golden_set(
+        lib,
+        engines=['hybrid', 'hybrid_rerank'],
+        ks=(1, 3),
+        resamples=0,
+        allow_paid=False,
+        save=False,
+    )
+    hyb_phrase = next(d for d in phrase_report['details'] if d['engine'] == 'hybrid' and d['query_id'] == q_phrase_id)
+    rr_phrase = next(d for d in phrase_report['details'] if d['engine'] == 'hybrid_rerank' and d['query_id'] == q_phrase_id)
+    assert hyb_phrase['first_relevant_rank'] == 2
+    assert rr_phrase['first_relevant_rank'] == 1
+    assert phrase_report['engines']['hybrid_rerank']['overall']['mrr']['mean'] > phrase_report['engines']['hybrid']['overall']['mrr']['mean']

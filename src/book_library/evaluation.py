@@ -2333,10 +2333,8 @@ def load_pilot_baseline(lib) -> dict[str, Any] | None:
 # Engine registry & retrieval evaluation harness
 # ---------------------------------------------------------------------------
 
-def _run_exact_engine(lib, query: str, top_k: int, options: dict[str, Any]) -> RetrievalResponse:
-    limit = min(max(top_k, 12), 30)
-    connections = min(max(top_k, 5), 10)
-    result = lib.search(query, engine='exact', limit=limit, connections=connections, hybrid=False, rerank=False)
+def _hits_from_search_result(result: dict[str, Any], top_k: int) -> tuple[list[RetrievalHit], int]:
+    """Extract post-selection direct + connection hits identically across Library.search engines."""
     hits: list[RetrievalHit] = []
     seen: set[str] = set()
     direct = result.get('direct', [])
@@ -2364,9 +2362,17 @@ def _run_exact_engine(lib, query: str, top_k: int, options: dict[str, Any]) -> R
             score=float(item['score']) if _is_finite_number(item.get('score')) else None,
             match_kind='connection',
         ))
+    return hits[:top_k], len(direct)
+
+
+def _run_exact_engine(lib, query: str, top_k: int, options: dict[str, Any]) -> RetrievalResponse:
+    limit = min(max(top_k, 12), 30)
+    connections = min(max(top_k, 5), 10)
+    result = lib.search(query, engine='exact', limit=limit, connections=connections, hybrid=False, rerank=False)
+    hits, direct_count = _hits_from_search_result(result, top_k)
     return RetrievalResponse(
-        hits=hits[:top_k],
-        direct_count=len(direct),
+        hits=hits,
+        direct_count=direct_count,
         warnings=tuple(str(w) for w in result.get('warnings', [])),
     )
 
@@ -2492,36 +2498,10 @@ def _run_combined_engine(lib, query: str, top_k: int, options: dict[str, Any]) -
             active = semantic_library._current(lib)
             if active.get('engine') != approved_engine or not semantic_library._generation_ready(root, active):
                 raise RuntimeError('Semantic index is not ready for combined retrieval evaluation.')
-    hits: list[RetrievalHit] = []
-    seen: set[str] = set()
-    direct = result.get('direct', [])
-    for item in direct:
-        pid = item['id']
-        if pid in seen:
-            continue
-        seen.add(pid)
-        hits.append(RetrievalHit(
-            passage_id=pid,
-            work_id=item.get('work_id'),
-            section_id=item.get('section_id'),
-            score=float(item['score']) if _is_finite_number(item.get('score')) else None,
-            match_kind='direct',
-        ))
-    for item in result.get('connections', []):
-        pid = item['id']
-        if pid in seen:
-            continue
-        seen.add(pid)
-        hits.append(RetrievalHit(
-            passage_id=pid,
-            work_id=item.get('work_id'),
-            section_id=item.get('section_id'),
-            score=float(item['score']) if _is_finite_number(item.get('score')) else None,
-            match_kind='connection',
-        ))
+    hits, direct_count = _hits_from_search_result(result, top_k)
     return RetrievalResponse(
-        hits=hits[:top_k],
-        direct_count=len(direct),
+        hits=hits,
+        direct_count=direct_count,
         latency_ms=elapsed_ms,
         warnings=tuple(warnings),
         metadata={'allow_paid': allow_paid},
@@ -2572,26 +2552,7 @@ def _run_hybrid_search(lib, query: str, top_k: int, options: dict[str, Any], *, 
     hybrid_info = result.get('hybrid') if isinstance(result.get('hybrid'), dict) else {}
     if not hybrid_info.get('hybrid_fusion'):
         raise ValueError('Hybrid evaluation requires active semantic fusion; exact-only fallback cannot be scored as hybrid.')
-    ranked_entries = hybrid_info.get('ranked_ids') if isinstance(hybrid_info.get('ranked_ids'), list) else []
-    hits: list[RetrievalHit] = []
-    seen: set[str] = set()
-    for entry in ranked_entries:
-        if not isinstance(entry, dict):
-            continue
-        pid = str(entry.get('id') or '')
-        if not pid or pid in seen:
-            continue
-        seen.add(pid)
-        score_raw = entry.get('rerank_score') if (rerank and entry.get('rerank_score') is not None) else entry.get('rrf_score')
-        hits.append(RetrievalHit(
-            passage_id=pid,
-            work_id=entry.get('work_id'),
-            section_id=entry.get('section_id'),
-            score=float(score_raw) if _is_finite_number(score_raw) else None,
-            match_kind=str(entry.get('match_kind') or 'connection'),
-        ))
-        if len(hits) >= top_k:
-            break
+    hits, direct_count = _hits_from_search_result(result, top_k)
     fusion_info = hybrid_info.get('fusion') if isinstance(hybrid_info.get('fusion'), dict) else {}
     rerank_info = hybrid_info.get('rerank') if isinstance(hybrid_info.get('rerank'), dict) else {}
     sem_info = semantic_library.status(lib)
@@ -2608,7 +2569,7 @@ def _run_hybrid_search(lib, query: str, top_k: int, options: dict[str, Any], *, 
             merged_warnings.append(w)
     return RetrievalResponse(
         hits=hits,
-        direct_count=len(result.get('direct', [])),
+        direct_count=direct_count,
         latency_ms=elapsed_ms,
         fusion_ms=float(fusion_info['latency_ms']) if _is_finite_number(fusion_info.get('latency_ms')) else None,
         rerank_ms=float(rerank_info['latency_ms']) if _is_finite_number(rerank_info.get('latency_ms')) else None,
@@ -2661,14 +2622,14 @@ _BUILTIN_ENGINES: dict[str, EngineSpec] = {
         description='Feature-flagged exact + semantic Reciprocal Rank Fusion without reranking (cached-only for OpenAI unless allow_paid=True).',
         runner=_run_hybrid_engine,
         local_only=False,
-        max_k=60,
+        max_k=30,
     ),
     'hybrid_rerank': EngineSpec(
         name='hybrid_rerank',
         description='Feature-flagged exact + semantic Reciprocal Rank Fusion with on-device local reranking (cached-only for OpenAI unless allow_paid=True).',
         runner=_run_hybrid_rerank_engine,
         local_only=False,
-        max_k=60,
+        max_k=30,
     ),
 }
 _REGISTERED_ENGINES: dict[str, EngineSpec] = dict(_BUILTIN_ENGINES)
