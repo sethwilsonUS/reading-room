@@ -2885,3 +2885,132 @@ def test_dot_segment_id_traversal_and_plan_path_resolution_guards(tmp_path):
     good_out = lib_plan.propose_usage_migration(out='mig_safe_01')
     assert good_out['plan_relative_path'] == f'{MIGRATIONS_DIRNAME}/mig_safe_01-plan.json'
     assert lib_plan.validate_usage_migration('mig_safe_01')['valid'] is True
+
+
+def test_deep_json_recursion_error_markdown_escaping_and_root_safe_permission_errors(tmp_path, monkeypatch):
+    """Deeply nested JSON maps to ValueError, review Markdown escapes untrusted punctuation, and PermissionError handling runs root-safely."""
+    import book_library.usage_migration as um
+
+    depth = max(sys.getrecursionlimit() * 10, 10_000)
+    deep_json = '[' * depth + ']' * depth
+    with pytest.raises(RecursionError):
+        json.loads(deep_json)
+
+    # 1. Deeply nested JSON in plan, rules, projects.json, usage.jsonl, and history.jsonl raises ValueError (never RecursionError).
+    lib = Library(tmp_path / 'deep_json')
+    _seed_events(lib, [
+        {'id': 'u_d1', 'kind': 'inspected', 'title': 'Work 1', 'project': 'legacy-depth'},
+    ])
+    mig_dir = lib.state / MIGRATIONS_DIRNAME
+    mig_dir.mkdir(parents=True, exist_ok=True)
+    deep_plan = mig_dir / 'deep-plan.json'
+    deep_plan.write_text(deep_json, encoding='utf-8')
+    with pytest.raises(ValueError, match='excessively nested JSON'):
+        lib.validate_usage_migration(f'{MIGRATIONS_DIRNAME}/deep-plan.json')
+    with pytest.raises(ValueError, match='excessively nested JSON'):
+        lib.apply_usage_migration(f'{MIGRATIONS_DIRNAME}/deep-plan.json', confirm=True)
+
+    deep_rules = tmp_path / 'deep-rules.json'
+    deep_rules.write_text(deep_json, encoding='utf-8')
+    with pytest.raises(ValueError, match='excessively nested JSON'):
+        lib.propose_usage_migration(rules_path=deep_rules)
+
+    deep_history = mig_dir / HISTORY_FILENAME
+    deep_history.write_text(deep_json + '\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='excessively nested JSON'):
+        lib.usage_migration_status()
+    deep_history.unlink()
+
+    (lib.state / PROJECTS_STORE_FILENAME).write_text(deep_json, encoding='utf-8')
+    with pytest.raises(ValueError, match='excessively nested JSON'):
+        lib.usage_migration_status()
+    (lib.state / PROJECTS_STORE_FILENAME).unlink()
+
+    (lib.state / USAGE_FILENAME).write_text(deep_json + '\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='excessively nested JSON'):
+        lib.usage_migration_status()
+
+    # 2. Review Markdown escapes untrusted inline Markdown punctuation and safely fences backticks.
+    lib_md = Library(tmp_path / 'md_escape')
+    tricky_label = 'scratch `ticks` [click](https://example.invalid)'
+    _seed_events(lib_md, [
+        {'id': 'u_md1', 'kind': 'inspected', 'title': 'MD Source 1', 'project': 'notes:2026-04-04'},
+        {'id': 'u_md2', 'kind': 'inspected', 'title': 'MD Source 2', 'project': tricky_label},
+    ])
+    md_prop = lib_md.propose_usage_migration(
+        rules={'series_aliases': {'notes': 'Series [Link](https://example.invalid) *Star*'}},
+    )
+    md_text = Path(md_prop['review_markdown_path']).read_text(encoding='utf-8')
+    assert f'``{tricky_label}``' in md_text
+    assert 'Series \\[Link\\]\\(https://example.invalid\\) \\*Star\\*' in md_text
+    assert '[Link](https://example.invalid)' not in md_text
+
+    # 3. Root-safe deterministic PermissionError injection (runs even under UID 0) with explicit fault flags and path redaction.
+    lib_perm = Library(tmp_path / 'root_safe_perm')
+    _seed_events(lib_perm, [
+        {'id': 'u_p1', 'kind': 'inspected', 'title': 'Perm Source', 'project': 'perm-group'},
+    ])
+    p_perm = lib_perm.propose_usage_migration()
+    a_perm = lib_perm.apply_usage_migration(p_perm['plan_relative_path'], confirm=True)
+    bak_id = a_perm['backup_id']
+    bak_manifest_path = lib_perm.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME / bak_id / 'manifest.json'
+    target_dir = tmp_path / 'perm_target_dir'
+    target_dir.mkdir()
+    target_file = target_dir / 'item.json'
+    target_file.write_text('{}\n', encoding='utf-8')
+
+    real_lstat = os.lstat
+    real_scandir = os.scandir
+    real_open = os.open
+
+    # 3a. PermissionError on os.lstat for an individual backup manifest degrades to valid=False in status.
+    lstat_hits = {'count': 0}
+
+    def fail_lstat_eacces(path, *args, **kwargs):
+        if Path(path) in (bak_manifest_path, target_file):
+            lstat_hits['count'] += 1
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(um.os, 'lstat', fail_lstat_eacces)
+    st_perm = lib_perm.usage_migration_status()
+    assert lstat_hits['count'] >= 1
+    assert {b['backup_id']: b for b in st_perm['backups']}[bak_id] == {'backup_id': bak_id, 'valid': False}
+    with pytest.raises(ValueError, match='cannot be accessed safely') as lstat_exc:
+        um._lstat_optional(target_file, label='Target file')
+    assert str(tmp_path) not in str(lstat_exc.value)
+    monkeypatch.setattr(um.os, 'lstat', real_lstat)
+
+    # 3b. PermissionError on os.scandir and os.open map cleanly without leaking host paths.
+    scandir_hits = {'count': 0}
+
+    def fail_scandir_eacces(path, *args, **kwargs):
+        if Path(path) == target_dir:
+            scandir_hits['count'] += 1
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        return real_scandir(path, *args, **kwargs)
+
+    monkeypatch.setattr(um.os, 'scandir', fail_scandir_eacces)
+    with pytest.raises(ValueError, match='cannot be listed safely') as scan_exc:
+        um._scandir_sorted(target_dir, label='Target directory')
+    assert scandir_hits['count'] == 1
+    assert str(tmp_path) not in str(scan_exc.value)
+    monkeypatch.setattr(um.os, 'scandir', real_scandir)
+
+    open_hits = {'count': 0}
+
+    def fail_open_eacces(path, flags, *args, **kwargs):
+        if Path(path) in (target_dir, target_file):
+            open_hits['count'] += 1
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(um.os, 'open', fail_open_eacces)
+    with pytest.raises(PermissionError) as read_perm_exc:
+        um._read_regular_bytes_nofollow(target_file, label='Target file')
+    assert str(tmp_path) not in str(read_perm_exc.value)
+    with pytest.raises(PermissionError) as fsync_perm_exc:
+        um._fsync_dir(target_dir)
+    assert str(tmp_path) not in str(fsync_perm_exc.value)
+    assert open_hits['count'] == 2
+    monkeypatch.setattr(um.os, 'open', real_open)
