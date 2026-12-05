@@ -893,4 +893,250 @@ describe('EvaluationPage', () => {
     const openaiRow = screen.getByRole('row', { name: /OpenAI \(text-embedding-3-large\)/i });
     expect(within(openaiRow).getByText('22')).toBeInTheDocument();
   });
+
+  it('preserves unsaved draft edits and judgments across Refresh local candidates', async () => {
+    const base = makeEvaluationPage();
+    const initialPage = makeEvaluationPage({
+      version: 1,
+      current_query: {
+        ...(base.data.current_query as Record<string, unknown>),
+        candidates: [
+          {
+            passage_id: 'passage_1',
+            work_id: 'work_1',
+            section_id: 'section_1',
+            title: 'River Voices',
+            attribution: 'Rowan Vale',
+            heading: 'Water and memory',
+            location: 'p. 12',
+            excerpt: 'Copper birds gather beside the river.',
+            candidate_engines: ['exact'],
+            candidate_rank: 1,
+            judgment: 'unjudged',
+            read_url: '/read/passage_1',
+          },
+          {
+            passage_id: 'passage_2',
+            work_id: 'work_1',
+            section_id: 'section_2',
+            title: 'River Voices',
+            attribution: 'Rowan Vale',
+            heading: 'Evening bells',
+            location: 'p. 44',
+            excerpt: 'Evening bells ring across the valley.',
+            candidate_engines: ['exact'],
+            candidate_rank: 2,
+            judgment: 'unjudged',
+            read_url: '/read/passage_2',
+          },
+        ],
+      },
+    });
+    const refreshedPage = makeEvaluationPage({
+      version: 2,
+      message: 'Refreshed local candidate passages without paid requests.',
+      current_query: {
+        ...(base.data.current_query as Record<string, unknown>),
+        candidates: [
+          {
+            passage_id: 'passage_1',
+            work_id: 'work_1',
+            section_id: 'section_1',
+            title: 'River Voices',
+            attribution: 'Rowan Vale',
+            heading: 'Water and memory',
+            location: 'p. 12',
+            excerpt: 'Copper birds gather beside the river.',
+            candidate_engines: ['exact'],
+            candidate_rank: 1,
+            judgment: 'unjudged',
+            read_url: '/read/passage_1',
+          },
+          {
+            passage_id: 'passage_3',
+            work_id: 'work_2',
+            section_id: 'section_3',
+            title: 'Harbor Notes',
+            attribution: 'C. Example',
+            heading: 'Northern Shoals',
+            location: 'p. 88',
+            excerpt: '…Amber lighthouse beacon glows softly.',
+            candidate_engines: ['semantic_cached'],
+            candidate_rank: 2,
+            judgment: 'unjudged',
+            read_url: '/read/passage_3?offset=770',
+          },
+        ],
+      },
+    });
+
+    const posted: Array<{ url: string; fields: Record<string, string> }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/ui/bootstrap') return Response.json({ csrf: 'test-csrf' });
+        if (init?.method === 'POST') {
+          const body = JSON.parse(String(init.body ?? '{}')) as { fields: Record<string, string> };
+          posted.push({ url, fields: body.fields });
+          if (url === '/api/ui/evaluation/refresh-candidates') {
+            return Response.json({
+              redirect: '/evaluation?query_id=evalq_1&notice=refreshed',
+            });
+          }
+          return Response.json({
+            redirect: '/evaluation?query_id=evalq_1&saved=true&notice=saved',
+          });
+        }
+        if (url.includes('notice=refreshed')) return Response.json(refreshedPage);
+        return Response.json(initialPage);
+      }),
+    );
+
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { staleTime: Infinity, retry: false },
+        mutations: { retry: false },
+      },
+    });
+    client.setQueryData(pageKey('/evaluation?query_id=evalq_1'), initialPage);
+    const router = createMemoryRouter([{ path: '*', element: <EvaluationPage /> }], {
+      initialEntries: ['/evaluation?query_id=evalq_1'],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    // Make unsaved edits across all form fields and candidate judgments.
+    fireEvent.change(screen.getByLabelText('Query type'), { target: { value: 'conceptual' } });
+    fireEvent.change(screen.getByLabelText('Reviewer notes (optional)'), {
+      target: { value: 'Unsaved reviewer note' },
+    });
+    fireEvent.change(screen.getByLabelText(/Additional relevant passage IDs/i), {
+      target: { value: 'passage_manual_rel' },
+    });
+    fireEvent.change(screen.getByLabelText(/Explicit relevant section IDs/i), {
+      target: { value: 'section_explicit_1' },
+    });
+    const cand1Group = screen.getByRole('group', { name: /Relevance judgment for candidate 1/i });
+    fireEvent.click(within(cand1Group).getByLabelText('Relevant'));
+    const cand2Group = screen.getByRole('group', { name: /Relevance judgment for candidate 2/i });
+    fireEvent.click(within(cand2Group).getByLabelText('Not relevant'));
+
+    // Refresh local candidates (bumps version 1 -> 2, replaces passage_2 with passage_3).
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh local candidates' }));
+    const newCandLink = await screen.findByRole('link', {
+      name: /Read candidate 2 \(Harbor Notes\) in context/i,
+    });
+    expect(newCandLink).toHaveAttribute('href', '/read/passage_3?offset=770');
+
+    // All unsaved edits and judgments are preserved across the refresh.
+    expect(screen.getByLabelText('Query type')).toHaveValue('conceptual');
+    expect(screen.getByLabelText('Reviewer notes (optional)')).toHaveValue('Unsaved reviewer note');
+    expect(screen.getByLabelText(/Additional relevant passage IDs/i)).toHaveValue(
+      'passage_manual_rel',
+    );
+    expect(screen.getByLabelText(/Additional not-relevant passage IDs/i)).toHaveValue('passage_2');
+    expect(screen.getByLabelText(/Explicit relevant section IDs/i)).toHaveValue(
+      'section_explicit_1',
+    );
+    const refreshedCand1 = screen.getByRole('group', {
+      name: /Relevance judgment for candidate 1/i,
+    });
+    expect(within(refreshedCand1).getByLabelText('Relevant')).toBeChecked();
+    const refreshedCand2 = screen.getByRole('group', {
+      name: /Relevance judgment for candidate 2/i,
+    });
+    expect(within(refreshedCand2).getByLabelText('Unjudged')).toBeChecked();
+
+    // Submitting Save sends the refreshed base version (2) along with all preserved edits.
+    fireEvent.click(screen.getByRole('button', { name: 'Save without approving' }));
+    await waitFor(() => expect(posted).toHaveLength(2));
+    expect(posted[1].url).toBe('/api/ui/evaluation/judge');
+    expect(posted[1].fields.version).toBe('2');
+    expect(posted[1].fields.query_type).toBe('conceptual');
+    expect(posted[1].fields.notes).toBe('Unsaved reviewer note');
+    expect(posted[1].fields.relevant_ids).toBe('passage_1');
+    expect(posted[1].fields.manual_relevant_ids).toBe('passage_manual_rel');
+    expect(posted[1].fields.manual_not_relevant_ids).toBe('passage_2');
+    expect(posted[1].fields.explicit_section_ids).toBe('section_explicit_1');
+  });
+
+  it('renders no-support abstention summary table in latest private evaluation report', () => {
+    const page = makeEvaluationPage({
+      latest_report: {
+        report_id: 'report_ns_1',
+        answerable_query_count: 1,
+        no_support_query_count: 2,
+        paid_requests_made: 0,
+        config: {
+          ks: [1, 5],
+          confidence_level: 0.95,
+          bootstrap_resamples: 200,
+        },
+        warnings: [],
+        engines: {
+          exact: {
+            overall: {
+              evaluated_queries: 1,
+              answerable_queries: 1,
+              mrr: { mean: 1.0, n: 1, resamples: 200 },
+              hit_at: {
+                '1': { mean: 1.0, n: 1, resamples: 200 },
+                '5': { mean: 1.0, n: 1, resamples: 200 },
+              },
+              latency_ms: { median: 2.4 },
+            },
+            no_support: {
+              total_queries: 2,
+              evaluated_queries: 2,
+              uncached_queries: 0,
+              errored_queries: 0,
+              abstain_rate: { mean: 1.0, ci_low: 1.0, ci_high: 1.0, n: 2, resamples: 200 },
+              mean_direct_hits: 0.0,
+            },
+          },
+          openai: {
+            overall: {
+              evaluated_queries: 1,
+              answerable_queries: 1,
+              mrr: { mean: 0.5, n: 1, resamples: 200 },
+              hit_at: {
+                '1': { mean: 0.0, n: 1, resamples: 200 },
+                '5': { mean: 1.0, n: 1, resamples: 200 },
+              },
+              latency_ms: { median: 4.1 },
+            },
+            no_support: {
+              total_queries: 2,
+              evaluated_queries: 1,
+              uncached_queries: 1,
+              errored_queries: 0,
+              abstain_rate: { mean: 0.0, n: 1, resamples: 200 },
+              mean_direct_hits: 2.0,
+            },
+          },
+        },
+        comparisons: [],
+      },
+    });
+    renderEvaluation(page);
+
+    const heading = screen.getByRole('heading', { name: 'No-support abstention' });
+    expect(heading).toBeVisible();
+    const nsContainer = heading.closest('.eval-no-support');
+    expect(nsContainer).not.toBeNull();
+    const nsTable = within(nsContainer as HTMLElement).getByRole('table');
+    const exactRow = within(nsTable).getByRole('row', { name: /exact/i });
+    expect(within(exactRow).getByText('2 / 2')).toBeInTheDocument();
+    expect(within(exactRow).getByText('100.0% (100.0%–100.0%)')).toBeInTheDocument();
+    expect(within(exactRow).getByText('0.00')).toBeInTheDocument();
+
+    const openaiRow = within(nsTable).getByRole('row', { name: /openai/i });
+    expect(within(openaiRow).getByText('1 / 2')).toBeInTheDocument();
+    expect(within(openaiRow).getByText('0.0%')).toBeInTheDocument();
+    expect(within(openaiRow).getByText('2.00')).toBeInTheDocument();
+  });
 });

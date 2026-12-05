@@ -27,12 +27,13 @@ import numpy as np
 
 from . import semantic as provider
 from . import semantic_library
-from .budget import track_requests
+from .budget import paid_requests_are_allowed, track_requests
 from .storage import now, stable, uid
 
 SCHEMA_VERSION = 1
 REPORT_SCHEMA_VERSION = 1
 BASELINE_SCHEMA_VERSION = 1
+PILOT_MAX_K = 10
 
 QUERY_TYPES: tuple[str, ...] = (
     'direct',
@@ -146,7 +147,10 @@ def _validate_parsed_json_utf8(root: Any) -> Any:
         node, depth = stack.pop()
         if depth > MAX_JSON_DEPTH:
             raise ValueError('JSON nesting depth exceeds supported limit.')
-        if isinstance(node, str):
+        if isinstance(node, float):
+            if not math.isfinite(node):
+                raise ValueError('Non-finite JSON number is not allowed.')
+        elif isinstance(node, str):
             _ensure_utf8_text(node, 'JSON string')
         elif isinstance(node, list):
             next_depth = depth + 1
@@ -441,7 +445,13 @@ def _read_ordinary_json(
         raise ValueError(f'{label} is malformed JSON: {exc}') from None
 
 
-def _atomic_json_strict(path: Path, data: Any, *, label: str = 'Evaluation file') -> None:
+def _atomic_json_strict(
+    path: Path,
+    data: Any,
+    *,
+    label: str = 'Evaluation file',
+    max_bytes: int = MAX_STATE_FILE_BYTES,
+) -> None:
     target = Path(path)
     _check_ordinary_dir(target.parent, f'{label} directory')
     _ensure_ordinary_file(target, label)
@@ -449,6 +459,8 @@ def _atomic_json_strict(path: Path, data: Any, *, label: str = 'Evaluation file'
         payload = (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8')
     except (TypeError, ValueError, UnicodeEncodeError, RecursionError) as exc:
         raise ValueError(f'{label} contains non-serializable, non-finite, or invalid UTF-8 data: {exc}') from None
+    if len(payload) > max_bytes:
+        raise ValueError(f'{label} exceeds {max_bytes:,} bytes.')
     fd, name = tempfile.mkstemp(prefix='.' + target.name, dir=target.parent)
     replaced = False
     try:
@@ -624,6 +636,13 @@ def _normalize_candidate(raw: dict[str, Any]) -> dict[str, Any]:
         candidate_rank = int(raw_rank)
     else:
         raise ValueError('candidate_rank must be a positive integer or null.')
+    raw_offset = raw.get('read_offset', 0)
+    if raw_offset is None:
+        read_offset = 0
+    elif _is_real_int(raw_offset) and raw_offset >= 0:
+        read_offset = int(raw_offset)
+    else:
+        raise ValueError('candidate read_offset must be a nonnegative integer.')
     return {
         'passage_id': passage_id,
         'work_id': _optional_utf8_text(raw.get('work_id'), 'candidate work_id'),
@@ -633,6 +652,7 @@ def _normalize_candidate(raw: dict[str, Any]) -> dict[str, Any]:
         'heading': _optional_utf8_text(raw.get('heading'), 'candidate heading', max_len=500),
         'location': _optional_utf8_text(raw.get('location'), 'candidate location', max_len=500),
         'excerpt': _optional_utf8_text(raw.get('excerpt'), 'candidate excerpt', max_len=900),
+        'read_offset': read_offset,
         'candidate_engines': list(dict.fromkeys(engines)),
         'candidate_rank': candidate_rank,
     }
@@ -1055,11 +1075,7 @@ def _read_pilot_queries_readonly(lib) -> list[dict[str, Any]]:
         except ValueError:
             continue
         raw_kind = item.get('kind')
-        kind = raw_kind if isinstance(raw_kind, str) else 'direct'
-        try:
-            qtype = kind if kind in QUERY_TYPES else classify_query_type(item['query'])
-        except ValueError:
-            continue
+        explicit_qtype = raw_kind if isinstance(raw_kind, str) and raw_kind in QUERY_TYPES else None
         exp_p = item.get('expected_passage_ids')
         exp_s = item.get('expected_section_ids')
         work_id = item.get('work_id')
@@ -1067,7 +1083,7 @@ def _read_pilot_queries_readonly(lib) -> list[dict[str, Any]]:
         source_id = item_id if isinstance(item_id, str) and item_id.strip() else 'unknown'
         result.append({
             'query': item['query'],
-            'query_type': qtype,
+            'query_type': explicit_qtype,
             'source': 'pilot',
             'source_detail': f'pilot:{source_id}',
             'relevant_passage_ids': [p for p in exp_p if isinstance(p, str)] if isinstance(exp_p, list) else [],
@@ -1167,11 +1183,23 @@ def inspect_query_cache(lib) -> dict[str, Any]:
     }
 
 
+def _pilot_baseline_available(lib) -> bool:
+    """Cheap O(1) read-only check whether `.library/pilot/evaluation.json` exists as an ordinary file."""
+    state = Path(lib.state)
+    pilot_dir = state / 'pilot'
+    return (
+        _is_ordinary_directory(state)
+        and _is_ordinary_directory(pilot_dir)
+        and _is_ordinary_regular_file(pilot_dir / 'evaluation.json')
+    )
+
+
 def _passage_metadata(
     lib,
     passage_ids: list[str],
     *,
     work_hints: dict[str, str] | None = None,
+    window_hints: dict[str, tuple[int, int]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Resolve current index details for passage IDs without opening original books.
 
@@ -1182,21 +1210,31 @@ def _passage_metadata(
     if not unique_ids or not lib._active():
         return {}
     result: dict[str, dict[str, Any]] = {}
+    win_hints = window_hints or {}
 
     def record_row(row) -> None:
         data = _loads_strict_json(row['data'])
         if not isinstance(data, dict):
             raise ValueError('Passage metadata must be a JSON object.')
         text = row['text']
-        result[row['id']] = {
-            'passage_id': row['id'],
+        pid = row['id']
+        offset = 0
+        win = win_hints.get(pid)
+        if win is not None and text:
+            char_start = max(0, int(win[0]))
+            offset = min(max(0, char_start - 180), max(0, len(text) - 1))
+        snippet = text[offset:offset + 700]
+        excerpt = ('…' if offset > 0 else '') + snippet + ('…' if offset + 700 < len(text) else '')
+        result[pid] = {
+            'passage_id': pid,
             'work_id': row['work_id'],
             'section_id': row['section_id'],
             'title': row['title'],
             'attribution': row['attribution'],
             'heading': row['heading'],
             'location': str(data.get('location', ''))[:500],
-            'excerpt': text[:700] + ('…' if len(text) > 700 else ''),
+            'excerpt': excerpt,
+            'read_offset': offset,
         }
 
     by_work: dict[str, list[str]] = {}
@@ -1251,6 +1289,8 @@ def pool_local_candidates(
         pid = hit['id']
         if pid in pooled:
             continue
+        raw_read_offset = hit.get('read_offset', 0)
+        read_offset = int(raw_read_offset) if (_is_real_int(raw_read_offset) and raw_read_offset >= 0) else 0
         pooled[pid] = {
             'passage_id': pid,
             'work_id': hit.get('work_id', ''),
@@ -1260,13 +1300,14 @@ def pool_local_candidates(
             'heading': hit.get('heading', ''),
             'location': hit.get('location', ''),
             'excerpt': hit.get('text', '')[:700],
+            'read_offset': read_offset,
             'candidate_engines': ['exact'],
             'candidate_rank': rank,
         }
     if include_semantic_cached:
         try:
             sem_hits = semantic_library.search(lib, query, limit=limit, cached_only=True)
-        except (ValueError, RuntimeError, OSError):
+        except (ValueError, RuntimeError, OSError, ImportError):
             sem_hits = []
         missing_ids = [item['passage_id'] for item in sem_hits if item['passage_id'] not in pooled]
         hint_map = {
@@ -1274,7 +1315,17 @@ def pool_local_candidates(
             for item in sem_hits
             if item['passage_id'] not in pooled and isinstance(item.get('work_id'), str) and item['work_id']
         }
-        meta_map = _passage_metadata(lib, missing_ids, work_hints=hint_map)
+        window_hints: dict[str, tuple[int, int]] = {}
+        for item in sem_hits:
+            pid = item['passage_id']
+            if pid in pooled or pid in window_hints:
+                continue
+            cstart = item.get('char_start')
+            cend = item.get('char_end', cstart)
+            if _is_real_int(cstart) and cstart >= 0:
+                end_int = int(cend) if (_is_real_int(cend) and cend >= cstart) else int(cstart)
+                window_hints[pid] = (int(cstart), end_int)
+        meta_map = _passage_metadata(lib, missing_ids, work_hints=hint_map, window_hints=window_hints)
         for rank, item in enumerate(sem_hits[:limit], start=1):
             pid = item['passage_id']
             if pid in pooled:
@@ -1378,12 +1429,13 @@ def extract_candidates(
         sidecar_engine = _optional_engine_name(item.get('engine'))
         if item.get('has_vector') and sidecar_engine and str(raw_query) == query_text and sidecar_engine not in cached_engines:
             cached_engines = sorted({*cached_engines, sidecar_engine})
-        qtype = item.get('query_type')
-        if not isinstance(qtype, str) or qtype not in QUERY_TYPES:
-            qtype = classify_query_type(query_text)
+        raw_qtype = item.get('query_type')
+        explicit_qtype = isinstance(raw_qtype, str) and raw_qtype in QUERY_TYPES
+        qtype = raw_qtype if explicit_qtype else classify_query_type(query_text)
         candidate = {
             'query': query_text,
             'query_type': qtype,
+            '_explicit_query_type': explicit_qtype,
             'source': str(item.get('source') or 'semantic_query_cache'),
             'source_detail': str(item.get('source_detail') or ''),
             'has_cached_embedding': bool(cached_engines),
@@ -1406,13 +1458,22 @@ def extract_candidates(
                 merged_engines = sorted({*prior['cached_embedding_engines'], *candidate['cached_embedding_engines']})
                 prior['cached_embedding_engines'] = merged_engines
                 prior['has_cached_embedding'] = bool(merged_engines)
-            if not (prior['relevant_passage_ids'] or prior['relevant_section_ids']) and (
-                candidate['relevant_passage_ids'] or candidate['relevant_section_ids']
-            ):
+            prior_has_ids = bool(prior['relevant_passage_ids'] or prior['relevant_section_ids'])
+            cand_has_ids = bool(candidate['relevant_passage_ids'] or candidate['relevant_section_ids'])
+            if not prior_has_ids and cand_has_ids:
                 prior['relevant_passage_ids'] = candidate['relevant_passage_ids']
                 prior['relevant_section_ids'] = candidate['relevant_section_ids']
                 prior['relevant_work_ids'] = candidate['relevant_work_ids']
-                prior['query_type'] = candidate['query_type']
+                prior_has_ids = True
+                if candidate['_explicit_query_type'] or not prior['_explicit_query_type']:
+                    prior['query_type'] = candidate['query_type']
+                    prior['_explicit_query_type'] = candidate['_explicit_query_type']
+            elif not prior['_explicit_query_type'] and candidate['_explicit_query_type']:
+                if candidate['query_type'] != 'no_support' or not prior_has_ids:
+                    prior['query_type'] = candidate['query_type']
+                    prior['_explicit_query_type'] = True
+            if not prior['notes'] and candidate['notes']:
+                prior['notes'] = candidate['notes']
             if prior['source'] != 'semantic_query_cache' and candidate['source'] == 'semantic_query_cache':
                 prior['source'] = 'semantic_query_cache'
                 prior['source_detail'] = candidate['source_detail']
@@ -2007,8 +2068,11 @@ def import_pilot_baseline(
     model dependencies (`sentence-transformers`, `torch`). Retains aggregate
     metrics and provenance hashes only, omitting private pilot query text.
     """
-    if not ks or any(not _is_real_int(k) or k <= 0 or k > 200 for k in ks):
-        raise ValueError('Top-k cutoffs must be integers between 1 and 200.')
+    if not ks or any(not _is_real_int(k) or k <= 0 or k > PILOT_MAX_K for k in ks):
+        raise ValueError(
+            f'Top-k cutoffs for pilot baseline import must be integers between 1 and {PILOT_MAX_K} '
+            f'(the frozen pilot records top-{PILOT_MAX_K} ranks).'
+        )
     cleaned_ks = tuple(sorted({int(k) for k in ks}))
     if not _is_finite_number(confidence_level) or not 0.5 <= float(confidence_level) < 1.0:
         raise ValueError('Confidence level must be in [0.5, 1.0).')
@@ -2041,8 +2105,15 @@ def import_pilot_baseline(
     if not isinstance(raw, dict) or not isinstance(raw.get('metrics'), dict) or not raw['metrics']:
         raise ValueError('Pilot evaluation file is missing its metrics object.')
 
+    raw_frozen_sha = raw.get('frozen_manifest_sha256')
+    expected_manifest_sha = (
+        _ensure_utf8_text(raw_frozen_sha, 'frozen_manifest_sha256').strip()
+        if isinstance(raw_frozen_sha, str) and raw_frozen_sha.strip()
+        else None
+    )
     manifest_path = raw_path.parent / 'manifest.json'
     manifest: dict[str, Any] = {}
+    manifest_verified = False
     try:
         loaded = _read_ordinary_json(
             manifest_path,
@@ -2051,9 +2122,20 @@ def import_pilot_baseline(
             missing=_MISSING,
         )
         if loaded is not _MISSING and isinstance(loaded, dict):
-            manifest = loaded
+            if expected_manifest_sha is None:
+                manifest = loaded
+                manifest_verified = True
+            else:
+                try:
+                    if _canonical_hash(loaded) == expected_manifest_sha:
+                        manifest = loaded
+                        manifest_verified = True
+                except (TypeError, ValueError):
+                    manifest = {}
+                    manifest_verified = False
     except (OSError, ValueError):
         manifest = {}
+        manifest_verified = False
 
     details = raw.get('details') if isinstance(raw.get('details'), list) else []
     max_k = max(cleaned_ks)
@@ -2114,28 +2196,61 @@ def import_pilot_baseline(
     if not engines:
         raise ValueError('Pilot evaluation file contains no valid engine metric objects.')
 
-    raw_frozen_sha = raw.get('frozen_manifest_sha256')
-    raw_generation = raw.get('generation') or manifest.get('generation')
+    raw_generation = raw.get('generation') or (manifest.get('generation') if manifest_verified else None)
     raw_evaluated_at = raw.get('evaluated_at')
-    raw_query_count = manifest.get('query_count')
-    raw_limitations = raw.get('limitations') or manifest.get('judgment_policy') or ''
+    raw_query_count = manifest.get('query_count') if manifest_verified else None
+    raw_limitations = raw.get('limitations') or (manifest.get('judgment_policy') if manifest_verified else None) or ''
+    raw_work_ids = manifest.get('work_ids') if manifest_verified else None
+    coverage_books = (
+        len(raw_work_ids)
+        if isinstance(raw_work_ids, list) and len(raw_work_ids) > 0 and all(isinstance(w, str) and w.strip() for w in raw_work_ids)
+        else None
+    )
+    answerable_counts = {
+        eng['reported_metrics']['answerable_queries']
+        for eng in engines.values()
+        if eng['reported_metrics']['answerable_queries'] is not None
+    }
+    verified_answerable = next(iter(answerable_counts)) if len(answerable_counts) == 1 else None
+    if coverage_books is not None and verified_answerable is not None:
+        comparability_note = (
+            f'Historical reference imported read-only from the frozen {coverage_books}-book pilot '
+            f'({verified_answerable} answerable {"query" if verified_answerable == 1 else "queries"}). '
+            'Compare trends cautiously against full-library golden-set runs over different corpora or query sets.'
+        )
+    elif coverage_books is not None:
+        comparability_note = (
+            f'Historical reference imported read-only from a frozen {coverage_books}-book pilot '
+            '(answerable query count not recorded). Compare trends cautiously against full-library '
+            'golden-set runs over different corpora or query sets.'
+        )
+    elif verified_answerable is not None:
+        comparability_note = (
+            'Historical reference imported read-only from a pilot evaluation file '
+            f'(corpus book count unverified; {verified_answerable} answerable '
+            f'{"query" if verified_answerable == 1 else "queries"}). '
+            'Compare trends cautiously against full-library golden-set runs over different corpora or query sets.'
+        )
+    else:
+        comparability_note = (
+            'Historical reference imported read-only from a pilot evaluation file '
+            '(corpus book count and answerable query count unverified). '
+            'Compare trends cautiously against full-library golden-set runs over different corpora or query sets.'
+        )
     baseline = {
         'schema_version': BASELINE_SCHEMA_VERSION,
         'source_kind': 'frozen_pilot',
         'frozen_pilot_untouched': True,
         'imported_at': now(),
         'source_sha256': source_sha256,
-        'frozen_manifest_sha256': _ensure_utf8_text(raw_frozen_sha, 'frozen_manifest_sha256') if isinstance(raw_frozen_sha, str) else None,
+        'frozen_manifest_sha256': expected_manifest_sha,
+        'manifest_verified': manifest_verified,
         'generation': _ensure_utf8_text(raw_generation, 'generation') if isinstance(raw_generation, str) else None,
         'evaluated_at': _ensure_utf8_text(raw_evaluated_at, 'evaluated_at') if isinstance(raw_evaluated_at, str) else None,
-        'coverage_books': len(manifest.get('work_ids', [])) if isinstance(manifest.get('work_ids'), list) else 12,
+        'coverage_books': coverage_books,
         'query_count': int(raw_query_count) if (_is_real_int(raw_query_count) and raw_query_count >= 0) else None,
         'limitations': _ensure_utf8_text(raw_limitations, 'limitations') if isinstance(raw_limitations, str) else '',
-        'comparability_note': (
-            'Historical reference imported read-only from the frozen 12-book pilot '
-            '(22 answerable queries). Compare trends cautiously against full-library '
-            'golden-set runs over different corpora or query sets.'
-        ),
+        'comparability_note': comparability_note,
         'engines': engines,
     }
     if save:
@@ -2603,12 +2718,13 @@ def evaluate_golden_set(
             if isinstance(gen, str) and gen and gen not in observed_generations:
                 observed_generations.append(gen)
 
-    effective_allow_paid = bool(allow_paid and semantic_library._ALLOW_PAID_QUERIES.get())
+    effective_allow_paid = bool(allow_paid and semantic_library._ALLOW_PAID_QUERIES.get() and paid_requests_are_allowed())
     with track_requests() as paid_counter:
         for spec in specs:
             answerable_rows: list[dict[str, Any]] = []
             no_support_rows: list[dict[str, Any]] = []
             engine_metadata: dict[str, Any] = _ensure_finite_json_value(dict(spec.metadata), f'engine.{spec.name}.metadata')
+            engine_warnings: list[str] = []
 
             for q in selected:
                 gold_passages = set(q['relevant_passage_ids'])
@@ -2670,6 +2786,14 @@ def evaluate_golden_set(
                 )
                 if response and response.metadata:
                     engine_metadata.update(response.metadata)
+                row_warnings: list[str] = []
+                if response and response.warnings:
+                    for raw_w in response.warnings:
+                        cleaned_w = str(raw_w).strip()
+                        if cleaned_w and cleaned_w not in row_warnings:
+                            row_warnings.append(cleaned_w)
+                        if cleaned_w and cleaned_w not in engine_warnings:
+                            engine_warnings.append(cleaned_w)
 
                 ranked_passages: list[str] = []
                 ranked_sections: list[str | None] = []
@@ -2703,6 +2827,7 @@ def evaluate_golden_set(
                         'returned_count': len(ranked_passages) if status_code == 'ok' else 0,
                         'abstained': abstained,
                         'top_passage_ids': ranked_passages[:max_k] if status_code == 'ok' else [],
+                        **({'warnings': row_warnings} if row_warnings else {}),
                     }
                     no_support_rows.append(row)
                     all_details.append(row)
@@ -2753,6 +2878,7 @@ def evaluate_golden_set(
                     'direct_count': resolved_direct_count,
                     'returned_count': len(ranked_passages) if status_code == 'ok' else 0,
                     'top_passage_ids': ranked_passages[:max_k] if status_code == 'ok' else [],
+                    **({'warnings': row_warnings} if row_warnings else {}),
                 }
                 answerable_rows.append(row)
                 all_details.append(row)
@@ -2804,12 +2930,17 @@ def evaluate_golden_set(
                     f'Engine "{spec.name}" could not evaluate {overall["errored_queries"]} answerable '
                     f'{"query" if overall["errored_queries"] == 1 else "queries"}.'
                 )
+            for engine_warning in engine_warnings:
+                formatted_w = f'Engine "{spec.name}": {engine_warning}'
+                if formatted_w not in warnings:
+                    warnings.append(formatted_w)
 
             engine_reports[spec.name] = {
                 'name': spec.name,
                 'description': spec.description,
                 'local_only': spec.local_only,
                 'metadata': engine_metadata,
+                'warnings': engine_warnings,
                 'overall': overall,
                 'by_query_type': by_type,
                 'no_support': no_support_summary,
@@ -2982,7 +3113,7 @@ def load_report(lib, report_id: str | None = None) -> dict[str, Any] | None:
     return data
 
 
-def evaluation_view_snapshot(lib) -> dict[str, Any]:
+def evaluation_view_snapshot(lib, *, include_cache_scan: bool = True) -> dict[str, Any]:
     """Read-only single snapshot of golden set, status, baseline, and latest report without torn reads."""
     golden, golden_exists = _load_golden_set_with_exists(lib)
     queries = golden['queries']
@@ -3001,7 +3132,11 @@ def evaluation_view_snapshot(lib) -> dict[str, Any]:
     except (OSError, ValueError) as exc:
         latest_report_error = f'Latest evaluation report is unavailable: {_safe_exc_message(exc)}'
         warnings.append(latest_report_error)
-    cache_info = inspect_query_cache(lib)
+    cache_info = (
+        inspect_query_cache(lib)
+        if include_cache_scan
+        else {'pilot_baseline_available': _pilot_baseline_available(lib)}
+    )
     latest_summary = None
     if isinstance(latest, dict):
         cfg = latest.get('config') if isinstance(latest.get('config'), dict) else {}

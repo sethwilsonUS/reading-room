@@ -433,3 +433,52 @@ def test_evaluation_openapi_error_schemas_and_validation_status(eval_client):
         assert ('409' in resps) is has_409
         if has_409:
             assert _union_refs(resps['409']) == expected_page_or_error
+
+
+def test_evaluation_web_read_offset_url_and_no_cache_scan_on_view(eval_client, monkeypatch):
+    client, lib = eval_client
+    p1 = lib.search('copper birds', engine='exact')['direct'][0]['id']
+    p2 = lib.search('silver bells', engine='exact')['direct'][0]['id']
+
+    added = ev.add_query(lib, 'copper birds beside the river', populate_candidates=False)['query']
+    golden = ev.load_golden_set(lib)
+    golden['queries'][0]['candidates'] = [
+        ev._normalize_candidate({
+            'passage_id': p1,
+            'title': 'River Anthology',
+            'excerpt': '…Copper birds gather beside the river.',
+            'read_offset': 18,
+            'candidate_engines': ['semantic_cached'],
+            'candidate_rank': 1,
+        }),
+        ev._normalize_candidate({
+            'passage_id': p2,
+            'title': 'River Anthology',
+            'excerpt': 'Silver bells mark the quiet hours.',
+            'read_offset': 0,
+            'candidate_engines': ['exact'],
+            'candidate_rank': 2,
+        }),
+    ]
+    ev._save_golden_set_locked(lib, golden)
+
+    # Rendering /evaluation must NOT run a full query-cache scan.
+    def fail_cache_scan(*_args, **_kwargs):
+        raise AssertionError('inspect_query_cache must not run on GET /api/ui/evaluation')
+
+    monkeypatch.setattr(ev, 'inspect_query_cache', fail_cache_scan)
+
+    view = _page_data(client.get(f'/api/ui/evaluation?query_id={added["id"]}'))
+    assert view['status']['cache']['pilot_baseline_available'] is False
+    cands = view['current_query']['candidates']
+    assert cands[0]['read_url'] == f'/read/{p1}?offset=18'
+    assert cands[1]['read_url'] == f'/read/{p2}'
+
+    # Verify the offset query param works on the reading endpoint.
+    read_resp = client.get(f'/api/ui/read/{p1}?offset=18')
+    assert read_resp.status_code == 200
+
+    # Once a frozen pilot evaluation file exists, pilot_baseline_available flips True without scanning query cache.
+    _write_synthetic_pilot(lib)
+    view_with_pilot = _page_data(client.get(f'/api/ui/evaluation?query_id={added["id"]}'))
+    assert view_with_pilot['status']['cache']['pilot_baseline_available'] is True

@@ -155,8 +155,17 @@ def interactive_review(
     Never makes paid provider calls. Saves every decision immediately to the
     shared `.library/evaluation/golden-set.json` so CLI and web review stay in sync.
     """
-    listing = ev.list_queries(lib, status=status, query_type=query_type, limit=500)
-    queue_ids = [item['id'] for item in listing['queries']]
+    queue_ids: list[str] = []
+    offset = 0
+    while True:
+        listing = ev.list_queries(lib, status=status, query_type=query_type, limit=500, offset=offset)
+        batch = listing['queries']
+        if not batch:
+            break
+        queue_ids.extend(item['id'] for item in batch)
+        if not listing.get('has_more'):
+            break
+        offset += len(batch)
     if not queue_ids:
         output_fn('No golden-set questions match that filter.')
         return {'reviewed': 0, 'approved': 0, 'skipped': 0, 'remaining': 0}
@@ -350,6 +359,26 @@ def format_report_text(report: dict[str, Any]) -> str:
             qmrr = qmetrics.get('mrr') if isinstance(qmetrics.get('mrr'), dict) else {}
             qmrr_str = _format_ci_metric(qmrr)
             lines.append(f'    {qtype} (n={qmetrics.get("evaluated_queries", 0)}): MRR={qmrr_str}')
+        ns = engine.get('no_support') if isinstance(engine.get('no_support'), dict) else {}
+        ns_total = ns.get('total_queries', 0)
+        if isinstance(ns_total, int) and not isinstance(ns_total, bool) and ns_total > 0:
+            ns_eval = ns.get('evaluated_queries', 0)
+            ns_uncached = ns.get('uncached_queries', 0)
+            ns_errored = ns.get('errored_queries', 0)
+            ns_abstain = _format_ci_metric(ns.get('abstain_rate') if isinstance(ns.get('abstain_rate'), dict) else {})
+            extra_parts: list[str] = []
+            if isinstance(ns_uncached, int) and not isinstance(ns_uncached, bool) and ns_uncached > 0:
+                extra_parts.append(f'uncached {ns_uncached}')
+            if isinstance(ns_errored, int) and not isinstance(ns_errored, bool) and ns_errored > 0:
+                extra_parts.append(f'errored {ns_errored}')
+            extra_str = (', ' + ', '.join(extra_parts)) if extra_parts else ''
+            mean_direct = ns.get('mean_direct_hits')
+            direct_str = (
+                f'; mean_direct_hits={mean_direct:.2f}'
+                if isinstance(mean_direct, (int, float)) and not isinstance(mean_direct, bool)
+                else ''
+            )
+            lines.append(f'    no_support (evaluated {ns_eval}/{ns_total}{extra_str}): abstain_rate={ns_abstain}{direct_str}')
     comparisons = report.get('comparisons') if isinstance(report.get('comparisons'), list) else []
     if comparisons:
         lines.append('Paired comparisons:')
@@ -366,7 +395,13 @@ def format_report_text(report: dict[str, Any]) -> str:
     baseline = report.get('baseline_reference')
     baseline_engines = baseline.get('engines') if isinstance(baseline, dict) and isinstance(baseline.get('engines'), dict) else {}
     if baseline_engines:
-        lines.append('Frozen pilot baseline reference (12 books, historical reference only):')
+        cov = baseline.get('coverage_books') if isinstance(baseline, dict) else None
+        cov_label = (
+            f'{cov} books, historical reference only'
+            if isinstance(cov, int) and not isinstance(cov, bool) and cov > 0
+            else 'corpus book count unverified, historical reference only'
+        )
+        lines.append(f'Frozen pilot baseline reference ({cov_label}):')
         for name, item in baseline_engines.items():
             if not isinstance(item, dict):
                 continue

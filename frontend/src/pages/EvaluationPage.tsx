@@ -105,6 +105,9 @@ export function EvaluationPage() {
   locationKeyRef.current = location.key;
   const workspaceRef = useRef<HTMLDivElement | null>(null);
   const focusFrameRef = useRef<number | null>(null);
+  const preserveDraftOnRefreshRef = useRef<{ queryId: string; fromVersion: number } | null>(null);
+  const judgmentsRef = useRef<Record<string, JudgmentValue>>(judgments);
+  judgmentsRef.current = judgments;
   const focusTargetAddressRef = useRef<string | null>(null);
   const pendingNavTargetRef = useRef<string | null>(null);
   const lastSyncedLocationRef = useRef('');
@@ -156,10 +159,59 @@ export function EvaluationPage() {
   const entitySignature = `${currentQueryId}:${version}`;
   useEffect(() => {
     if (!query.data) return;
-    if (syncedEntityRef.current === entitySignature) return;
+    if (syncedEntityRef.current === entitySignature) {
+      preserveDraftOnRefreshRef.current = null;
+      return;
+    }
+    const pendingRefresh = preserveDraftOnRefreshRef.current;
+    preserveDraftOnRefreshRef.current = null;
     syncedEntityRef.current = entitySignature;
     setDraftBaseVersion(version);
     setConflictPage(null);
+    if (
+      pendingRefresh &&
+      currentQuery &&
+      currentQueryId &&
+      pendingRefresh.queryId === currentQueryId &&
+      version >= pendingRefresh.fromVersion
+    ) {
+      // Refreshing local candidates updates the saved version without overwriting unsaved edits.
+      const prevJudgments = judgmentsRef.current;
+      const merged: Record<string, JudgmentValue> = {};
+      for (const cand of records(currentQuery.candidates)) {
+        const pid = text(cand.passage_id);
+        if (Object.prototype.hasOwnProperty.call(prevJudgments, pid)) {
+          merged[pid] = prevJudgments[pid];
+        } else {
+          const raw = text(cand.judgment, 'unjudged');
+          merged[pid] = raw === 'relevant' || raw === 'not_relevant' ? raw : 'unjudged';
+        }
+      }
+      const droppedRelevant: string[] = [];
+      const droppedNotRelevant: string[] = [];
+      for (const [pid, state] of Object.entries(prevJudgments)) {
+        if (!Object.prototype.hasOwnProperty.call(merged, pid)) {
+          if (state === 'relevant') droppedRelevant.push(pid);
+          else if (state === 'not_relevant') droppedNotRelevant.push(pid);
+        }
+      }
+      setJudgments(merged);
+      if (droppedRelevant.length > 0) {
+        setManualIds((prev) => {
+          const existing = prev.split(/[\s,]+/).filter(Boolean);
+          const additions = droppedRelevant.filter((pid) => !existing.includes(pid));
+          return additions.length > 0 ? [...existing, ...additions].join('\n') : prev;
+        });
+      }
+      if (droppedNotRelevant.length > 0) {
+        setManualNotRelevantIds((prev) => {
+          const existing = prev.split(/[\s,]+/).filter(Boolean);
+          const additions = droppedNotRelevant.filter((pid) => !existing.includes(pid));
+          return additions.length > 0 ? [...existing, ...additions].join('\n') : prev;
+        });
+      }
+      return;
+    }
     if (currentQuery && currentQueryId) {
       setQueryType(text(currentQuery.query_type, 'direct'));
       setNotes(text(currentQuery.notes, ''));
@@ -232,6 +284,7 @@ export function EvaluationPage() {
     options?: {
       pendingAnnouncement?: string;
       focusAfter?: boolean;
+      preserveDraftOnRefresh?: boolean;
       submittedAddForm?: { query: string; queryType: string; notes: string };
     },
   ) {
@@ -251,6 +304,12 @@ export function EvaluationPage() {
         setNewQueryType((prev) => (prev === submitted.queryType ? '' : prev));
         setNewQueryNotes((prev) => (prev === submitted.notes ? '' : prev));
       }
+      if (options?.preserveDraftOnRefresh && stillHere() && currentQueryId) {
+        preserveDraftOnRefreshRef.current = {
+          queryId: currentQueryId,
+          fromVersion: draftBaseVersion,
+        };
+      }
       if ('redirect' in response) {
         const rawRedirect = response.redirect;
         const target =
@@ -263,6 +322,7 @@ export function EvaluationPage() {
             const refreshed = await query.refetch();
             if (stillHere()) {
               if (refreshed.error) {
+                preserveDraftOnRefreshRef.current = null;
                 const errMsg =
                   refreshed.error instanceof Error
                     ? refreshed.error.message
@@ -289,6 +349,7 @@ export function EvaluationPage() {
         }
       }
     } catch (caught) {
+      preserveDraftOnRefreshRef.current = null;
       if (caught instanceof ApiError && caught.status === 409 && caught.page) {
         // Keep the local judgment draft and its original base version intact.
         // Present the newer server state separately until the reviewer reconciles explicitly.
@@ -735,7 +796,10 @@ export function EvaluationPage() {
                           filter_status: filterStatus,
                           filter_query_type: filterQueryType,
                         },
-                        { pendingAnnouncement: 'Refreshing local candidate passages…' },
+                        {
+                          pendingAnnouncement: 'Refreshing local candidate passages…',
+                          preserveDraftOnRefresh: true,
+                        },
                       )
                     }
                   >
@@ -1105,6 +1169,50 @@ export function EvaluationPage() {
                     })}
                   </tbody>
                 </table>
+                {(number(latestReport.no_support_query_count) > 0 ||
+                  Object.values(object(latestReport.engines)).some(
+                    (raw) => number(object(object(raw).no_support).total_queries) > 0,
+                  )) && (
+                  <div className="eval-no-support">
+                    <h3>No-support abstention</h3>
+                    <table className="eval-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Engine</th>
+                          <th scope="col">Evaluated</th>
+                          <th scope="col">
+                            {showCiLabel ? `Abstain rate (${confidencePct} CI)` : 'Abstain rate'}
+                          </th>
+                          <th scope="col">Uncached</th>
+                          <th scope="col">Errored</th>
+                          <th scope="col">Mean direct hits</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {Object.entries(object(latestReport.engines)).map(([engineName, raw]) => {
+                          const ns = object(object(raw).no_support);
+                          const meanDirect = ns.mean_direct_hits;
+                          return (
+                            <tr key={engineName}>
+                              <th scope="row">{engineName}</th>
+                              <td>
+                                {number(ns.evaluated_queries)} / {number(ns.total_queries)}
+                              </td>
+                              <td>{formatMetricCi(object(ns.abstain_rate))}</td>
+                              <td>{number(ns.uncached_queries)}</td>
+                              <td>{number(ns.errored_queries)}</td>
+                              <td>
+                                {typeof meanDirect === 'number' && Number.isFinite(meanDirect)
+                                  ? meanDirect.toFixed(2)
+                                  : 'n/a'}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
                 {records(latestReport.comparisons).length > 0 && (
                   <div className="eval-comparisons">
                     <h3>Paired engine comparisons</h3>

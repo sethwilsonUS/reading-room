@@ -109,7 +109,7 @@ def _build_view_payload(
     if query_type and query_type not in ev.QUERY_TYPES:
         raise HTTPException(400, 'Choose a supported query type filter.')
 
-    snapshot = ev.evaluation_view_snapshot(library)
+    snapshot = ev.evaluation_view_snapshot(library, include_cache_scan=False)
     summary = snapshot['status']
     golden = snapshot['golden']
     latest_report = snapshot['latest_report']
@@ -148,10 +148,16 @@ def _build_view_payload(
         for cand in raw_current['candidates']:
             pid = cand['passage_id']
             judgment = 'relevant' if pid in rel_set else ('not_relevant' if pid in not_rel_set else 'unjudged')
+            read_offset = cand.get('read_offset', 0)
+            read_url = '/read/' + quote(pid, safe='') + (
+                f'?offset={read_offset}'
+                if isinstance(read_offset, int) and not isinstance(read_offset, bool) and read_offset > 0
+                else ''
+            )
             enriched_candidates.append({
                 **cand,
                 'judgment': judgment,
-                'read_url': '/read/' + quote(pid, safe=''),
+                'read_url': read_url,
             })
         cand_ids = {c['passage_id'] for c in enriched_candidates}
         extra_relevant_ids = [pid for pid in raw_current['relevant_passage_ids'] if pid not in cand_ids]

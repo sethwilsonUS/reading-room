@@ -115,7 +115,7 @@ def _write_synthetic_pilot(lib) -> Path:
             else:
                 details.append({'engine': engine, 'query_id': q['id'], 'query': q['query'], 'kind': q['kind'], 'latency_ms': 5.0 + idx * 0.1, 'known_anchor_rank': ranks[idx], 'results': []})
     evaluation = {
-        'frozen_manifest_sha256': 'a' * 64,
+        'frozen_manifest_sha256': ev._canonical_hash(manifest),
         'generation': 'gen_synthetic_pilot',
         'evaluated_at': '2026-10-30T13:00:00+00:00',
         'limitations': manifest['judgment_policy'],
@@ -1172,7 +1172,7 @@ def test_strict_identifier_control_chars_schema_sharded_batch_and_symlink_cache_
     queries_root.symlink_to(outside_dir)
     with pytest.raises(ValueError, match='ordinary directory'):
         sem.search(lib, 'copper birds beside the river')
-    with pytest.raises(sem.CachedQueryMissing):
+    with pytest.raises(ValueError, match='ordinary directory'):
         sem.search(lib, 'copper birds beside the river', cached_only=True)
     queries_root.unlink()
     sem.search(lib, 'copper birds beside the river')
@@ -2106,3 +2106,496 @@ def test_eval_cli_enforces_author_only_and_agent_policy_checkpoint(synthetic_lib
         with pytest.raises(PolicyRefusalError) as ban_err:
             run_cmd(*ro_inv)
         assert ban_err.value.refusal['rule'] == 'forbid_all_ai'
+
+
+def test_atomic_write_size_cap_and_non_finite_json_rejection(synthetic_library, tmp_path, monkeypatch):
+    lib, _passages = synthetic_library
+    ev.add_query(lib, 'copper birds beside the river', populate_candidates=False)
+    golden_path = ev._golden_set_path(lib)
+    original_bytes = golden_path.read_bytes()
+
+    # Direct atomic write rejects oversized payloads before replacing an existing file.
+    with pytest.raises(ValueError, match='exceeds 128 bytes'):
+        ev._atomic_json_strict(golden_path, {'blob': 'x' * 500}, label='Golden query set', max_bytes=128)
+    assert golden_path.read_bytes() == original_bytes
+    assert not [p for p in golden_path.parent.iterdir() if p.name.startswith('.golden-set.json')]
+
+    # Golden-set save enforces the configured byte limit before replacing golden-set.json.
+    monkeypatch.setattr(ev, 'MAX_STATE_FILE_BYTES', 200)
+    with pytest.raises(ValueError, match='exceeds 200 bytes'):
+        ev.add_query(lib, 'lanterns along the northern ridge', populate_candidates=False)
+    assert golden_path.read_bytes() == original_bytes
+
+    # Overflowing JSON numbers (parsed as +/-inf by json.loads) are rejected strictly.
+    for bad_json in ('{"score": 1e309}', '{"score": -1e309}', '[1e400]'):
+        with pytest.raises(ValueError, match='Non-finite JSON number'):
+            ev._loads_strict_json(bad_json)
+    bad_pilot = tmp_path / 'overflow-pilot.json'
+    bad_pilot.write_text(
+        '{"metrics": {"exact": {"mrr_at_10": 1e309, "known_anchor_hit_at_5": 0.5, "answerable_queries": 1}}}',
+        encoding='utf-8',
+    )
+    with pytest.raises(ValueError, match='Non-finite JSON number'):
+        ev.import_pilot_baseline(lib, source_path=bad_pilot, save=False, resamples=0)
+
+
+def test_no_paid_guard_blocks_shared_budget_and_openai_paths(synthetic_library, monkeypatch):
+    from book_library.budget import Budget, PaidRequestsDisabledError, paid_requests_are_allowed
+    from book_library.public_config import accept_budget
+
+    lib, passages = synthetic_library
+    p_water = passages['Water and memory']['id']
+    accept_budget(lib, initial_usd='10', monthly_usd='5', timezone='America/Chicago', approval_evidence='Test')
+    ev.add_query(
+        lib,
+        'copper birds beside the river',
+        query_type='direct',
+        relevant_passage_ids=[p_water],
+        status='approved',
+        populate_candidates=False,
+    )
+
+    # Ensure no real OpenAI client is ever constructed even if a runner calls embed_openai directly.
+    import openai as openai_mod
+
+    def fail_client(*_args, **_kwargs):
+        raise AssertionError('OpenAI client must not be constructed in no-paid mode')
+
+    monkeypatch.setattr(openai_mod, 'OpenAI', fail_client)
+    dispatched_calls = 0
+
+    def fake_embed(*_args, **_kwargs):
+        nonlocal dispatched_calls
+        dispatched_calls += 1
+        return np.ones((1, provider.OPENAI_DIMENSIONS), dtype=np.float32)
+
+    blocked: list[str] = []
+
+    def reserve_runner(lib_arg, _query, _top_k, _opts):
+        try:
+            Budget(lib_arg.state).reserve(100, 'monthly')
+        except PaidRequestsDisabledError:
+            blocked.append('reserve')
+            raise
+        return []
+
+    def reserve_review_runner(lib_arg, _query, _top_k, _opts):
+        try:
+            Budget(lib_arg.state).reserve_review()
+        except PaidRequestsDisabledError:
+            blocked.append('reserve_review')
+            raise
+        return []
+
+    def direct_embed_runner(lib_arg, query, _top_k, _opts):
+        try:
+            provider.embed_openai(lib_arg.state, [query], scope='monthly')
+        except PaidRequestsDisabledError:
+            blocked.append('embed_openai')
+            raise
+        return []
+
+    def dispatch_embed_runner(lib_arg, query, _top_k, _opts):
+        try:
+            provider.dispatch_embed_openai(fake_embed, lib_arg.state, [query], scope='monthly')
+        except PaidRequestsDisabledError:
+            blocked.append('dispatch_embed_openai')
+            raise
+        return []
+
+    costs_path = lib.state / 'costs.jsonl'
+    costs_before = costs_path.read_text(encoding='utf-8') if costs_path.exists() else ''
+
+    report = ev.evaluate_golden_set(
+        lib,
+        custom_engines={
+            'r_reserve': ev.EngineSpec(name='r_reserve', description='Reserve probe', runner=reserve_runner, local_only=False),
+            'r_review': ev.EngineSpec(name='r_review', description='Review probe', runner=reserve_review_runner, local_only=False),
+            'r_embed': ev.EngineSpec(name='r_embed', description='Embed probe', runner=direct_embed_runner, local_only=False),
+            'r_dispatch': ev.EngineSpec(name='r_dispatch', description='Dispatch probe', runner=dispatch_embed_runner, local_only=False),
+        },
+        engines=['r_reserve', 'r_review', 'r_embed', 'r_dispatch'],
+        statuses=('approved',),
+        allow_paid=False,
+        resamples=0,
+        save=False,
+    )
+    assert set(blocked) == {'reserve', 'reserve_review', 'embed_openai', 'dispatch_embed_openai'}
+    assert dispatched_calls == 0
+    assert report['paid_requests_made'] == 0
+    for name in ('r_reserve', 'r_review', 'r_embed', 'r_dispatch'):
+        assert report['engines'][name]['overall']['errored_queries'] == 1
+        assert report['engines'][name]['overall']['evaluated_queries'] == 0
+    costs_after = costs_path.read_text(encoding='utf-8') if costs_path.exists() else ''
+    assert costs_after == costs_before
+    assert paid_requests_are_allowed() is True
+
+
+def test_unreadable_or_symlinked_pilot_cache_fails_closed_before_openai_billing(synthetic_library, tmp_path, monkeypatch):
+    import errno as errno_mod
+    import os as os_mod
+
+    lib, _passages = synthetic_library
+    approve(lib, 'openai')
+    openai_calls = fake_openai(monkeypatch, lib.state)
+    sem.build_index(lib)
+    openai_calls.clear()  # Reset after initial index build; watch query-time billing only.
+
+    query_text = 'copper birds beside the river'
+    config = sem._current(lib)['config']
+    config_hash = provider.canonical_hash(config)
+    key = provider.canonical_hash({'query': query_text, 'kind': 'query', 'config': config}) + '.npy'
+
+    pilot_qdir = lib.state / 'pilot' / 'openai' / 'queries' / config_hash
+    pilot_qdir.mkdir(parents=True, exist_ok=True)
+    pilot_file = pilot_qdir / key
+
+    # Case A: Symlinked pilot query cache file raises ValueError before calling embed_openai.
+    outside_vec = tmp_path / 'outside.npy'
+    outside_vec.write_bytes(b'not-a-valid-cache')
+    pilot_file.symlink_to(outside_vec)
+    with pytest.raises(ValueError, match='Pilot query cache file must be an ordinary file'):
+        sem.search(lib, query_text, cached_only=False, allow_paid=True)
+    assert len(openai_calls) == 0
+
+    # Case B: Unreadable pilot query cache (PermissionError on lstat) fails closed before billing.
+    pilot_file.unlink()
+    pilot_file.write_bytes(b'placeholder')
+    real_lstat = os_mod.lstat
+    fault_hit = False
+
+    def deny_pilot_lstat(path, *args, **kwargs):
+        nonlocal fault_hit
+        if Path(path) == pilot_file:
+            fault_hit = True
+            raise PermissionError(errno_mod.EACCES, 'Permission denied', str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os_mod, 'lstat', deny_pilot_lstat)
+    with pytest.raises(ValueError, match='Pilot query cache file is not accessible'):
+        sem.search(lib, query_text, cached_only=False, allow_paid=True)
+    assert fault_hit is True
+    assert len(openai_calls) == 0
+
+    # Case C: Confirmed FileNotFoundError (pilot cache absent) allows normal paid OpenAI embedding.
+    monkeypatch.setattr(os_mod, 'lstat', real_lstat)
+    pilot_file.unlink()
+    hits = sem.search(lib, query_text, cached_only=False, allow_paid=True)
+    assert len(openai_calls) == 1
+    assert len(hits) >= 1
+
+
+def test_cached_local_pooling_skips_local_revision_and_survives_missing_optional_deps(synthetic_library, monkeypatch):
+    lib, passages = synthetic_library
+    p_water = passages['Water and memory']['id']
+    approve(lib, 'local')
+    sem.build_index(lib)
+    # Seed cached query embedding for the local semantic index while local_revision is available.
+    sem.search(lib, 'copper birds beside the river')
+
+    rev_calls: list[int] = []
+
+    def missing_local_deps():
+        rev_calls.append(1)
+        raise ModuleNotFoundError("No module named 'sentence_transformers'")
+
+    monkeypatch.setattr(provider, 'local_revision', missing_local_deps)
+
+    # Cached-only search and local candidate pooling must NOT invoke local_revision().
+    cached_hits = sem.search(lib, 'copper birds beside the river', cached_only=True)
+    assert cached_hits
+    assert rev_calls == []
+
+    pooled = ev.pool_local_candidates(lib, 'copper birds beside the river', include_semantic_cached=True)
+    assert any(c['passage_id'] == p_water for c in pooled)
+    assert any('semantic_cached' in c['candidate_engines'] for c in pooled)
+    assert rev_calls == []
+
+    # Even if semantic_library.search raises ImportError directly, exact pooling still succeeds.
+    import_hit = False
+
+    def broken_semantic_search(*_args, **_kwargs):
+        nonlocal import_hit
+        import_hit = True
+        raise ModuleNotFoundError("No module named 'torch'")
+
+    monkeypatch.setattr(sem, 'search', broken_semantic_search)
+    exact_only = ev.pool_local_candidates(lib, 'copper birds beside the river', include_semantic_cached=True)
+    assert import_hit is True
+    assert any(c['passage_id'] == p_water and c['candidate_engines'] == ['exact'] for c in exact_only)
+    added = ev.add_query(lib, 'copper birds beside the river', populate_candidates=True)['query']
+    assert any(c['passage_id'] == p_water for c in added['candidates'])
+    refreshed = ev.refresh_query_candidates(lib, added['id'])['query']
+    assert any(c['passage_id'] == p_water for c in refreshed['candidates'])
+
+
+def test_semantic_window_offset_retained_in_candidate_excerpt_and_read_offset(tmp_path, monkeypatch):
+    root = tmp_path / 'long-passage-books'
+    prefix = ('Quiet coastal stones line the outer harbor walkway. ' * 22).strip()
+    marker = 'Amber lighthouse beacon glows softly above the northern shoals at midnight.'
+    suffix = (' Distant gulls circle the harbor pilings until sunrise.' * 6).strip()
+    long_text = f'{prefix} {marker} {suffix}'
+    marker_start = long_text.index(marker)
+    assert marker_start > 900
+
+    book = docx(root / 'HarborBook' / 'HarborBook.docx', [
+        ('Heading1', 'Northern Shoals'),
+        long_text,
+    ])
+    lib = seed(root, [{'title': 'Harbor Notes', 'author': 'C. Example', 'paths': [book]}])
+    hit = lib.search('amber lighthouse beacon', engine='exact')['direct'][0]
+    pid = hit['id']
+    work_id = hit['work_id']
+
+    monkeypatch.setattr(
+        sem,
+        'search',
+        lambda *_a, **_kw: [{
+            'passage_id': pid,
+            'work_id': work_id,
+            'char_start': marker_start,
+            'char_end': marker_start + len(marker),
+            'score': 0.91,
+        }],
+    )
+    # Query has zero exact matches so pooling relies on the cached semantic window hit.
+    pooled = ev.pool_local_candidates(lib, 'solitary maritime night signal', include_semantic_cached=True)
+    assert len(pooled) == 1
+    cand = pooled[0]
+    expected_offset = marker_start - 180
+    assert cand['read_offset'] == expected_offset
+    assert cand['excerpt'].startswith('…')
+    assert marker in cand['excerpt']
+
+    added = ev.add_query(lib, 'solitary maritime night signal', populate_candidates=True)['query']
+    reloaded = ev.get_query(lib, added['id'])['query']
+    assert reloaded['candidates'][0]['read_offset'] == expected_offset
+    assert marker in reloaded['candidates'][0]['excerpt']
+
+    for bad_offset in (-1, True, '10'):
+        with pytest.raises(ValueError, match='read_offset'):
+            ev._normalize_candidate({'passage_id': pid, 'read_offset': bad_offset})
+
+
+def test_extract_dedupe_preserves_explicit_query_types_and_no_support(synthetic_library, tmp_path):
+    lib, passages = synthetic_library
+    p_water = passages['Water and memory']['id']
+
+    # Seed two cached semantic query sidecars (no explicit query_type in cache metadata).
+    qdir = lib.state / 'semantic' / 'queries' / 'cfg_explicit'
+    qdir.mkdir(parents=True, exist_ok=True)
+    for stem, qtext in (
+        ('a' * 64, 'Does the harbor mention obsidian towers?'),
+        ('b' * 64, 'Quiet bells across winter valleys'),
+    ):
+        (qdir / f'{stem}.npy').write_bytes(b'vec')
+        atomic_json(qdir / f'{stem}.json', {
+            'query': qtext,
+            'query_hash': stem,
+            'engine': 'openai',
+            'config_hash': 'cfg_explicit',
+            'cached_at': '2026-01-01T00:00:00Z',
+        })
+
+    # Seed source JSONL with explicit query_type labels colliding with the cached queries,
+    # plus a positive-ID query followed by a conflicting no_support duplicate.
+    src = tmp_path / 'explicit-queries.jsonl'
+    src.write_text(
+        '\n'.join([
+            json.dumps({
+                'query': 'does the harbor mention obsidian towers?',
+                'query_type': 'no_support',
+                'notes': 'Out-of-corpus verification',
+            }),
+            json.dumps({
+                'query': 'quiet bells across winter valleys',
+                'query_type': 'conceptual',
+            }),
+            json.dumps({
+                'query': 'copper birds beside the river',
+                'query_type': 'direct',
+                'relevant_passage_ids': [p_water],
+            }),
+            json.dumps({
+                'query': 'Copper Birds Beside The River',
+                'query_type': 'no_support',
+            }),
+        ]) + '\n',
+        encoding='utf-8',
+    )
+
+    ev.extract_candidates(lib, sources=[src], populate_candidates=False)
+    golden = ev.load_golden_set(lib)
+    by_norm = {ev._normalize_query(q['query']): q for q in golden['queries']}
+
+    nosup = by_norm[ev._normalize_query('Does the harbor mention obsidian towers?')]
+    assert nosup['query'] == 'Does the harbor mention obsidian towers?'
+    assert nosup['query_type'] == 'no_support'
+    assert nosup['has_cached_embedding'] is True
+    assert nosup['cached_embedding_engines'] == ['openai']
+    assert nosup['notes'] == 'Out-of-corpus verification'
+    assert '_explicit_query_type' not in nosup
+
+    conc = by_norm[ev._normalize_query('Quiet bells across winter valleys')]
+    assert conc['query'] == 'Quiet bells across winter valleys'
+    assert conc['query_type'] == 'conceptual'
+    assert conc['has_cached_embedding'] is True
+
+    positive = by_norm[ev._normalize_query('copper birds beside the river')]
+    assert positive['query_type'] == 'direct'
+    assert positive['relevant_passage_ids'] == [p_water]
+
+
+def test_pilot_baseline_cutoff_limit_and_manifest_hash_verification(synthetic_library, tmp_path):
+    lib, _passages = synthetic_library
+    _write_synthetic_pilot(lib)
+
+    # Cutoffs beyond the frozen pilot's top-10 record must be rejected.
+    for bad_ks in ((1, 5, 11), (1, 5, 20)):
+        with pytest.raises(ValueError, match='between 1 and 10'):
+            ev.import_pilot_baseline(lib, ks=bad_ks, save=False, resamples=0)
+    ok_baseline = ev.import_pilot_baseline(lib, ks=(1, 3, 5, 10), save=False, resamples=0)
+    assert ok_baseline['manifest_verified'] is True
+    assert ok_baseline['coverage_books'] == 12
+
+    # Case A: Standalone pilot evaluation file with no adjacent manifest.json.
+    standalone_dir = tmp_path / 'standalone-pilot'
+    standalone_dir.mkdir()
+    standalone_eval = standalone_dir / 'evaluation.json'
+    base_payload = {
+        'evaluated_at': '2026-04-12T00:00:00Z',
+        'generation': 'gen_standalone',
+        'frozen_manifest_sha256': 'a' * 64,
+        'metrics': {
+            'exact': {'mrr_at_10': 0.5, 'known_anchor_hit_at_5': 0.6, 'answerable_queries': 7},
+        },
+        'details': [],
+    }
+    atomic_json(standalone_eval, base_payload)
+    unverified = ev.import_pilot_baseline(lib, source_path=standalone_eval, save=False, resamples=0)
+    assert unverified['manifest_verified'] is False
+    assert unverified['coverage_books'] is None
+    assert 'corpus book count unverified' in unverified['comparability_note']
+    assert '12-book' not in unverified['comparability_note']
+    assert '7 answerable queries' in unverified['comparability_note']
+
+    # Case B: Adjacent manifest.json whose digest does NOT match frozen_manifest_sha256 is ignored.
+    wrong_manifest = {'generation': 'gen_other', 'work_ids': ['w1', 'w2', 'w3'], 'query_count': 99}
+    atomic_json(standalone_dir / 'manifest.json', wrong_manifest)
+    mismatched = ev.import_pilot_baseline(lib, source_path=standalone_eval, save=False, resamples=0)
+    assert mismatched['manifest_verified'] is False
+    assert mismatched['coverage_books'] is None
+    assert mismatched['query_count'] is None
+    assert 'corpus book count unverified' in mismatched['comparability_note']
+
+    # Case C: Adjacent manifest.json matching frozen_manifest_sha256 verifies exact book count.
+    matching_manifest = {'generation': 'gen_standalone', 'work_ids': ['w1', 'w2', 'w3', 'w4'], 'query_count': 7}
+    base_payload['frozen_manifest_sha256'] = ev._canonical_hash(matching_manifest)
+    atomic_json(standalone_eval, base_payload)
+    atomic_json(standalone_dir / 'manifest.json', matching_manifest)
+    verified = ev.import_pilot_baseline(lib, source_path=standalone_eval, save=False, resamples=0)
+    assert verified['manifest_verified'] is True
+    assert verified['coverage_books'] == 4
+    assert '4-book pilot' in verified['comparability_note']
+
+    # CLI report formatter reflects verified vs unverified baseline coverage honestly.
+    text_unverified = evaluation_cli.format_report_text({
+        'report_id': 'rep_1',
+        'generated_at': '2026-04-12T00:00:00Z',
+        'answerable_query_count': 0,
+        'no_support_query_count': 0,
+        'paid_requests_made': 0,
+        'engines': {},
+        'baseline_reference': unverified,
+    })
+    assert 'corpus book count unverified' in text_unverified
+    assert '12 books' not in text_unverified
+    text_verified = evaluation_cli.format_report_text({
+        'report_id': 'rep_2',
+        'generated_at': '2026-04-12T00:00:00Z',
+        'answerable_query_count': 0,
+        'no_support_query_count': 0,
+        'paid_requests_made': 0,
+        'engines': {},
+        'baseline_reference': verified,
+    })
+    assert '4 books, historical reference only' in text_verified
+
+
+def test_report_warnings_propagation_no_support_cli_format_and_review_pagination(synthetic_library, monkeypatch):
+    lib, passages = synthetic_library
+    p_water = passages['Water and memory']['id']
+
+    ev.add_query(
+        lib,
+        'copper birds beside the river',
+        query_type='direct',
+        relevant_passage_ids=[p_water],
+        status='approved',
+        populate_candidates=False,
+    )
+    ev.add_query(
+        lib,
+        'clockwork zeppelins on distant moons',
+        query_type='no_support',
+        status='approved',
+        populate_candidates=False,
+    )
+
+    coverage_msg = '1 source is local-only and excluded from external semantic search.'
+
+    def warning_runner(_lib_arg, query, _top_k, _opts):
+        if 'copper' in query:
+            return ev.RetrievalResponse(
+                hits=[ev.RetrievalHit(passage_id=p_water)],
+                direct_count=1,
+                warnings=(coverage_msg, coverage_msg),
+            )
+        return ev.RetrievalResponse(hits=[], direct_count=0, warnings=(coverage_msg,))
+
+    report = ev.evaluate_golden_set(
+        lib,
+        custom_engines={
+            'warn_eng': ev.EngineSpec(name='warn_eng', description='Warning probe', runner=warning_runner, local_only=True),
+        },
+        engines=['warn_eng'],
+        statuses=('approved',),
+        resamples=0,
+        save=False,
+    )
+    assert report['engines']['warn_eng']['warnings'] == [coverage_msg]
+    assert f'Engine "warn_eng": {coverage_msg}' in report['warnings']
+    assert all(row.get('warnings') == [coverage_msg] for row in report['details'])
+
+    formatted = evaluation_cli.format_report_text(report)
+    assert coverage_msg in formatted
+    assert 'no_support (evaluated 1/1): abstain_rate=1.000; mean_direct_hits=0.00' in formatted
+
+    # Interactive review paginates beyond the first 500-item page rather than truncating.
+    q1 = ev.add_query(lib, 'page one first question', populate_candidates=False)['query']
+    q2 = ev.add_query(lib, 'page one second question', populate_candidates=False)['query']
+    q3 = ev.add_query(lib, 'page two third question', populate_candidates=False)['query']
+    requested_offsets: list[int] = []
+
+    def paged_list_queries(_lib_arg, *, status='all', query_type=None, limit=500, offset=0):
+        requested_offsets.append(offset)
+        if offset == 0:
+            return {'queries': [q1, q2], 'total': 3, 'has_more': True}
+        if offset == 2:
+            return {'queries': [q3], 'total': 3, 'has_more': False}
+        return {'queries': [], 'total': 3, 'has_more': False}
+
+    monkeypatch.setattr(ev, 'list_queries', paged_list_queries)
+    responses = iter(['s', 's', 's'])
+    lines: list[str] = []
+    summary = evaluation_cli.interactive_review(
+        lib,
+        status='pending',
+        input_fn=lambda _prompt: next(responses),
+        output_fn=lines.append,
+    )
+    assert requested_offsets == [0, 2]
+    assert summary['skipped'] == 3
+    assert summary['reviewed'] == 3
+    assert summary['remaining'] == 0
+    assert any('Question 3 of 3' in line for line in lines)

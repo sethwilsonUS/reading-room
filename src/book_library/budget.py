@@ -12,6 +12,35 @@ _PAID_REQUEST_COUNTER: contextvars.ContextVar[tuple[dict[str, int], ...]] = cont
     'budget_paid_request_counter',
     default=(),
 )
+_PAID_REQUESTS_ALLOWED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    'budget_paid_requests_allowed',
+    default=True,
+)
+
+
+class PaidRequestsDisabledError(RuntimeError):
+    """Raised when a paid provider request or budget reservation is attempted in no-paid mode."""
+
+
+@contextlib.contextmanager
+def paid_requests_allowed(allowed: bool = False):
+    """Control whether paid budget reservations and provider calls may run in this execution context."""
+    token = _PAID_REQUESTS_ALLOWED.set(bool(allowed))
+    try:
+        yield
+    finally:
+        _PAID_REQUESTS_ALLOWED.reset(token)
+
+
+def paid_requests_are_allowed() -> bool:
+    return bool(_PAID_REQUESTS_ALLOWED.get())
+
+
+def require_paid_requests_allowed(operation: str = 'Paid provider request') -> None:
+    if not _PAID_REQUESTS_ALLOWED.get():
+        raise PaidRequestsDisabledError(
+            f'{operation} is disabled in cached-only / no-paid mode; no budget reservation or provider request was sent.'
+        )
 
 
 @contextlib.contextmanager
@@ -84,6 +113,7 @@ class Budget:
             if e['kind']=='settle': settlements[e['request_id']]=Decimal(e['dollars'])
         return sum((settlements.get(k,v) for k,v in reservations.items()),Decimal('0'))
     def reserve(self,tokens,scope='pilot',initial_approved=False,*,before_reserve=None):
+        require_paid_requests_allowed('Budget reservation')
         if not isinstance(tokens,int) or tokens<0: raise ValueError('Token reservation must be a nonnegative integer.')
         if scope not in CAPS: raise ValueError('Unknown budget scope.')
         if scope=='initial' and not initial_approved: raise BudgetExceeded('Full build awaits an explicit engine choice and authorization.')
@@ -91,6 +121,7 @@ class Budget:
         estimate=Decimal(int(tokens))*RATE_PER_MILLION/Decimal(1_000_000)
         period=self.period(scope)
         with writer(self.state):
+            require_paid_requests_allowed('Budget reservation')
             if before_reserve is not None:
                 before_reserve()
             spent=self._spent(scope,period)
@@ -112,6 +143,7 @@ class Budget:
 
     def reserve_review(self, stages=None, *, before_reserve=None):
         """Reserve all possible stages atomically against the existing monthly cap."""
+        require_paid_requests_allowed('AI metadata review budget reservation')
         require_budget(self.state)
         if stages is None:
             stages = list(REVIEW_STAGE_HOLDS)
@@ -121,6 +153,7 @@ class Budget:
         reserve = sum(holds.values(), Decimal('0'))
         period = self.period('monthly')
         with writer(self.state):
+            require_paid_requests_allowed('AI metadata review budget reservation')
             if before_reserve is not None:
                 before_reserve()
             if self._spent('monthly', period) + reserve > self._caps()['monthly']:
