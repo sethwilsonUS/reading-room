@@ -130,7 +130,7 @@ def storage(lib, *, compact=False):
         semantic_result = _semantic_plan(lib)
 
     from .disk_guard import disk_space_report
-    parts = ('generations', 'structure-analysis', 'extractions', 'semantic/generations',
+    parts = ('generations', 'structure-analysis', 'extractions', 'ocr', 'semantic/generations',
              'semantic/shards', 'semantic/snapshots', 'semantic/cache', 'semantic/queries', 'pilot', 'work-records')
     return {'root': str(lib.root), 'state': str(lib.state),
             'mode': 'compact' if compact else 'report',

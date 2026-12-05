@@ -3629,18 +3629,67 @@
     flex: none;
     margin-top: 0.2rem;
   }
+  .ocr-low-confidence-block {
+    border-left: 4px solid var(--binding);
+    padding-left: 1rem;
+  }
+  .ocr-confidence-warning {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.45rem 0.65rem;
+    margin: 0.2rem 0 0.65rem;
+    padding: 0.45rem 0.7rem;
+    border: 1.5px solid var(--binding);
+    border-radius: 3px;
+    background: var(--paper-light);
+    color: var(--ink);
+    font-size: 0.9rem;
+    line-height: 1.45;
+  }
+  .ocr-badge {
+    display: inline-block;
+    padding: 0.1rem 0.5rem;
+    border: 1.5px solid var(--binding);
+    border-radius: 3px;
+    background: var(--wash);
+    color: var(--ink);
+    font-weight: 700;
+    font-size: 0.84rem;
+  }
+  .ocr-citation-warning {
+    border-left: 4px solid var(--binding);
+  }
+  .ocr-coverage-panel {
+    margin: 1.5rem 0;
+    padding: 1.1rem 1.2rem;
+    border: 1px solid var(--line);
+    border-left: 4px solid var(--teal);
+    background: var(--paper-light);
+  }
   @media screen {
     :root[data-theme='high-contrast'] .ai-permission-panel,
     :root[data-theme='high-contrast'] .ai-permission-badge,
-    :root[data-theme='high-contrast'] .ai-permission-confirm {
+    :root[data-theme='high-contrast'] .ai-permission-confirm,
+    :root[data-theme='high-contrast'] .ocr-confidence-warning,
+    :root[data-theme='high-contrast'] .ocr-badge,
+    :root[data-theme='high-contrast'] .ocr-coverage-panel {
       border: 2px solid var(--control-border);
       box-shadow: none;
+    }
+    :root[data-theme='high-contrast'] .ocr-coverage-panel {
+      border-left: 4px solid var(--teal);
     }
   }
   @media (forced-colors: active) {
     .ai-permission-panel,
     .ai-permission-badge,
-    .ai-permission-confirm {
+    .ai-permission-confirm,
+    .ocr-low-confidence-block,
+    .ocr-confidence-warning,
+    .ocr-badge,
+    .ocr-citation-warning,
+    .ocr-coverage-panel {
       border: 2px solid ButtonText;
     }
   }
@@ -3655,6 +3704,18 @@
     .ai-permission-feedback,
     .ai-permission-error {
       display: none !important;
+    }
+    .ocr-low-confidence-block {
+      border-left: 3px solid #000000;
+      padding-left: 0.75rem;
+    }
+    .ocr-confidence-warning,
+    .ocr-badge,
+    .ocr-citation-warning,
+    .ocr-coverage-panel {
+      background: #ffffff;
+      color: #000000;
+      border: 1.5px solid #000000;
     }
   }
 }

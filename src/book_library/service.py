@@ -61,7 +61,14 @@ def location(block, file):
     )
 
 
-_VALID_PDF_TEXT_LAYER_STATUSES = frozenset({'present', 'partial', 'missing_needs_ocr', 'empty'})
+_VALID_PDF_TEXT_LAYER_STATUSES = frozenset({
+    'present',
+    'partial',
+    'missing_needs_ocr',
+    'empty',
+    'ocr',
+    'mixed_text_and_ocr',
+})
 
 
 def _valid_extraction_payload(extraction, path):
@@ -91,15 +98,36 @@ def _pdf_text_layer_summary(extraction):
     pdf_meta=(extraction.get('metadata') or {}).get('pdf') if isinstance(extraction,dict) else None
     if not isinstance(pdf_meta,dict):
         return None
-    return {
+    summary={
         'status': pdf_meta.get('text_layer_status','present'),
         'needs_ocr': bool(pdf_meta.get('needs_ocr')),
         'page_count': int(pdf_meta.get('page_count',0)),
         'pages_with_text': int(pdf_meta.get('pages_with_text',0)),
+        'pages_with_native_text': int(pdf_meta.get('pages_with_native_text',pdf_meta.get('pages_with_text',0))),
+        'pages_recognized_by_ocr': int(pdf_meta.get('pages_recognized_by_ocr',0)),
         'pages_needing_ocr': int(pdf_meta.get('pages_needing_ocr',0)),
         'image_only_pages': list(pdf_meta.get('image_only_pages',[]))[:100],
+        'ocr_pages': list(pdf_meta.get('ocr_pages',[]))[:100],
         'has_page_labels_tree': bool(pdf_meta.get('has_page_labels_tree')),
     }
+    if isinstance(pdf_meta.get('ocr'),dict):
+        summary['ocr']=copy.deepcopy(pdf_meta['ocr'])
+    return summary
+
+
+def _pdf_ocr_retryable(source, pdf_info, ocr_available):
+    if not ocr_available or Path(source).suffix.lower() != '.pdf':
+        return False
+    if not isinstance(pdf_info, dict) or not pdf_info.get('needs_ocr'):
+        return False
+    ocr_meta = pdf_info.get('ocr')
+    if not isinstance(ocr_meta, dict):
+        return True
+    return bool(
+        ocr_meta.get('status') in (None, 'unavailable', 'failed')
+        or ocr_meta.get('timed_out_pages')
+        or ocr_meta.get('failed_pages')
+    )
 
 
 def _apply_extraction_state(file_record, cache_name, extraction):
@@ -111,12 +139,20 @@ def _apply_extraction_state(file_record, cache_name, extraction):
     if pdf_summary and pdf_summary['status']=='missing_needs_ocr':
         pages_needed=pdf_summary['pages_needing_ocr']
         total_pages=pdf_summary['page_count']
+        ocr_meta=pdf_summary.get('ocr') or {}
+        if ocr_meta.get('status')=='unavailable' and ocr_meta.get('unavailable_reason'):
+            suffix=' '+str(ocr_meta['unavailable_reason'])
+        elif ocr_meta.get('status') in ('no_text_recognized','completed'):
+            suffix=' On-device OCR recognized no readable text on those pages.'
+        else:
+            suffix=''
         file_record.update(
             state='needs_ocr',
             cache=cache_name,
             error=(
                 f"This PDF has no readable text layer ({pages_needed} of {total_pages} "
                 f"{'page appears' if pages_needed==1 else 'pages appear'} to be image-only scans and require OCR)."
+                +suffix
             ),
         )
     elif pdf_summary and pdf_summary['status']=='empty':
@@ -130,10 +166,15 @@ def _apply_extraction_state(file_record, cache_name, extraction):
 
 
 class Library:
-    def __init__(self,root=None,*,free_space=None):
+    def __init__(self,root=None,*,free_space=None,ocr_backend=None):
         self.root=Path(root or os.environ.get('LIBRARY_ROOT') or default_library_root()).expanduser().resolve()
         self.state=self.root/'.library'
         self._free_space=free_space
+        self._ocr_backend=ocr_backend
+
+    def _ocr_available(self):
+        from .pdf_ocr import ocr_availability
+        return bool(ocr_availability(self._ocr_backend).get('available'))
 
     def _catalog(self): return read_json(self.state/'catalog.json',{'schema_version':1,'works':{},'files':{},'acquisitions':{},'updated_at':None})
     def _curation(self): return jsonl(self.state/'curation.jsonl')
@@ -145,7 +186,7 @@ class Library:
         from .public_config import initialize, is_existing_library
         existing = is_existing_library(self) or any((self.state/'focuses').glob('*.json'))
         initialize(self, locked=True)
-        for d in ('extractions','generations','focuses','pilot'): (self.state/d).mkdir(parents=True,exist_ok=True)
+        for d in ('extractions','ocr','generations','focuses','pilot'): (self.state/d).mkdir(parents=True,exist_ok=True)
         marker = self.state/'defaults-initialized.json'
         if not marker.exists():
             if not existing:
@@ -571,11 +612,20 @@ class Library:
             changed=bootstrapped; extracted=0; errors=[]
             from .extract import extract_file
             import zlib
+            ocr_available_cached=None
+            def _ocr_retryable_for(src, pdf_info):
+                nonlocal ocr_available_cached
+                if Path(src).suffix.lower() != '.pdf' or not isinstance(pdf_info, dict) or not pdf_info.get('needs_ocr'):
+                    return False
+                if ocr_available_cached is None:
+                    ocr_available_cached = self._ocr_available()
+                return _pdf_ocr_retryable(src, pdf_info, ocr_available_cached)
             for source,stat in inventory.items():
                 f=bypath.get(source)
                 same_source=bool(f and f.get('size')==stat['size'] and f.get('mtime_ns')==stat['mtime_ns'] and f.get('sha256'))
                 cache_present=bool(f and f.get('cache') and (self.state/'extractions'/f['cache']).is_file())
-                if same_source and cache_present and f.get('state') in ('ready','needs_ocr') and f.get('extract_version')==EXTRACT_VERSION:
+                ocr_retryable=_ocr_retryable_for(source,(f or {}).get('pdf_text_layer'))
+                if same_source and cache_present and not ocr_retryable and f.get('state') in ('ready','needs_ocr') and f.get('extract_version')==EXTRACT_VERSION:
                     if not f.get('available'):
                         if not checked_exact:
                             _check_exact_space(post_init=True)
@@ -604,8 +654,8 @@ class Library:
                 f.update(stat,available=True,sha256=sha,extract_version=EXTRACT_VERSION)
                 if not any(v['sha256']==sha for v in f['versions']): f['versions'].append({'sha256':sha,'size':stat['size'],'path':source,'seen_at':now()})
                 try:
-                    if not cache.exists():
-                        data=extract_file(Path(source)); tmp=cache.with_suffix('.tmp')
+                    if not cache.exists() or ocr_retryable:
+                        data=extract_file(Path(source),ocr_backend=self._ocr_backend,ocr_cache_dir=self.state/'ocr',pdf_sha256=sha); tmp=cache.with_suffix('.tmp')
                         with gzip.open(tmp,'wt',encoding='utf-8') as out: json.dump(data,out,ensure_ascii=False)
                         os.replace(tmp,cache); extracted+=1
                         _apply_extraction_state(f,cache.name,data)
@@ -616,9 +666,14 @@ class Library:
                             with gzip.open(cache,'rt',encoding='utf-8') as inp: data=json.load(inp)
                             if not _valid_extraction_payload(data, source):
                                 raise ValueError('Invalid cached extraction payload.')
+                            cached_pdf=(data.get('metadata') or {}).get('pdf') if isinstance(data,dict) else None
+                            if _ocr_retryable_for(source,cached_pdf):
+                                data=extract_file(Path(source),ocr_backend=self._ocr_backend,ocr_cache_dir=self.state/'ocr',pdf_sha256=sha); tmp=cache.with_suffix('.tmp')
+                                with gzip.open(tmp,'wt',encoding='utf-8') as out: json.dump(data,out,ensure_ascii=False)
+                                os.replace(tmp,cache); extracted+=1
                             _apply_extraction_state(f,cache.name,data)
                         except (OSError,EOFError,ValueError,TypeError,KeyError,zlib.error):
-                            data=extract_file(Path(source)); tmp=cache.with_suffix('.tmp')
+                            data=extract_file(Path(source),ocr_backend=self._ocr_backend,ocr_cache_dir=self.state/'ocr',pdf_sha256=sha); tmp=cache.with_suffix('.tmp')
                             with gzip.open(tmp,'wt',encoding='utf-8') as out: json.dump(data,out,ensure_ascii=False)
                             os.replace(tmp,cache); extracted+=1
                             _apply_extraction_state(f,cache.name,data)
@@ -704,7 +759,7 @@ class Library:
                                 raise ValueError('Invalid extraction cache block')
                         except (OSError,EOFError,ValueError,TypeError,zlib.error):
                             try:
-                                cached=extract_file(Path(f['path']));tmp=cache.with_suffix('.repair.tmp')
+                                cached=extract_file(Path(f['path']),ocr_backend=self._ocr_backend,ocr_cache_dir=self.state/'ocr',pdf_sha256=f.get('sha256'));tmp=cache.with_suffix('.repair.tmp')
                                 with gzip.open(tmp,'wt',encoding='utf-8') as out: json.dump(cached,out,ensure_ascii=False)
                                 os.replace(tmp,cache);extracted+=1
                                 _apply_extraction_state(f,cache.name,cached)
@@ -840,7 +895,8 @@ class Library:
         if ambiguous:
             # Identical repeated headings and content cannot safely inherit an edit
             # after source bytes change. Retain their identity only within that version.
-            native=None;signature=stable('ambiguous_section',file['id'],file['sha256'],block['ordinal'])
+            anchor_key=block.get('stable_anchor_key')
+            native=None;signature=stable('ambiguous_section',file['id'],file['sha256'],anchor_key if anchor_key is not None else block['ordinal'])
         choices=[]
         for key in [native,signature]:
             if key:
@@ -922,6 +978,23 @@ class Library:
             if section.get('identity_status')=='ambiguous_version_only':info['limitations'].append('Repeated section has ambiguous identity; editorial corrections do not automatically transfer to changed source versions.')
             if section.get('continuity_warning'):info['limitations'].append(section['continuity_warning'])
             if any(b.get('extraction_warnings') for b in buffer): info['limitations'].append('Extraction has warnings; inspect source context.')
+            from .pdf_ocr import summarize_blocks_ocr
+            ocr_summary=summarize_blocks_ocr(buffer)
+            if ocr_summary:
+                info['ocr']=ocr_summary
+                if ocr_summary['low_confidence']:
+                    if ocr_summary.get('low_confidence_text',bool(ocr_summary.get('low_confidence_block_count'))):
+                        min_tc=ocr_summary.get('min_text_confidence',ocr_summary.get('min_confidence'))
+                        tsuffix=f' (lowest confidence {int(round(min_tc*100))}%)' if isinstance(min_tc,(int,float)) and not isinstance(min_tc,bool) else ''
+                        info['limitations'].append(
+                            f'This passage contains low-confidence OCR text{tsuffix}; verify exact wording against the original scanned PDF before quoting or citing.'
+                        )
+                    if ocr_summary.get('low_confidence_folio'):
+                        min_fc=ocr_summary.get('min_folio_confidence')
+                        fsuffix=f' (confidence {int(round(min_fc*100))}%)' if isinstance(min_fc,(int,float)) and not isinstance(min_fc,bool) else ''
+                        info['limitations'].append(
+                            f'A printed page folio on this passage came from low-confidence OCR{fsuffix}; verify the printed page against the original scanned PDF.'
+                        )
             from .passage_curation import passage_credit, credit_limitations
             credit=passage_credit(pid,edits)
             attribution=credit['attribution'] if credit else section['attribution']
@@ -1034,14 +1107,14 @@ class Library:
                         section=owner_section
                     b={**b,'kind':'note','source_heading_path':b.get('heading_path',[]),
                        'heading_path':section.get('heading_path',[]),'note_ownership':note}
-                ordinal+=1; bid=stable('block',f['id'],f['sha256'],b['ordinal'])
+                ordinal+=1; anchor_key=b.get('stable_anchor_key'); bid=stable('block',f['id'],f['sha256'],anchor_key if anchor_key is not None else b['ordinal'])
                 rec={**b,'id':bid,'file_id':f['id'],'path':f['path'],'location':location(b,f),'global_ordinal':ordinal,'attribution':b.get('attribution') or section['attribution']}
                 if extraction.get('warnings'): rec['extraction_warnings']=extraction['warnings']
                 block_writer.add_block(bid,section['id'],ordinal,f['id'],b['text'],rec)
                 if not b['text'].strip():
                     if note:section=normal_section
                     continue
-                if buffer and (buffer[-1].get('is_boilerplate')!=b.get('is_boilerplate') or b['kind']=='note'): flush()
+                if buffer and (buffer[-1].get('is_boilerplate')!=b.get('is_boilerplate') or buffer[-1].get('text_source')!=b.get('text_source') or b['kind']=='note'): flush()
                 buffer.append(rec)
                 if sum(len(x['text']) for x in buffer)>=1800 or b['kind'] in ('table','note'): flush()
                 if note:section=normal_section
@@ -1080,6 +1153,15 @@ class Library:
         result['ai_review']=review_coverage_summary(self,works,catalog=cat,local_only_ids=set(result['ai_permissions']['local_only_work_ids']))
         from .citation_status import metadata_coverage
         result['citations']=metadata_coverage(works,edits,local_only_work_ids=result['ai_permissions']['local_only_work_ids'])
+        from .pdf_ocr import ocr_availability
+        ocr_files=[f for f in cat['files'].values() if f.get('available') and isinstance((f.get('pdf_text_layer') or {}).get('ocr'),dict)]
+        result['ocr']={
+            'availability': ocr_availability(self._ocr_backend),
+            'files_with_ocr': sum(int((f.get('pdf_text_layer') or {}).get('pages_recognized_by_ocr',0))>0 for f in ocr_files),
+            'pages_recognized': sum(int((f.get('pdf_text_layer') or {}).get('pages_recognized_by_ocr',0)) for f in ocr_files),
+            'low_confidence_blocks': sum(int(((f.get('pdf_text_layer') or {}).get('ocr') or {}).get('low_confidence_block_count',0)) for f in ocr_files),
+            'total_duration_ms': sum(int(((f.get('pdf_text_layer') or {}).get('ocr') or {}).get('duration_ms',0)) for f in ocr_files),
+        }
         source_signature=catalog_signature(cat)
         from .structure import ANALYZER_VERSION
         result['index_pending']=bool(current and (current.get('source_signature')!=source_signature or current.get('index_version')!=INDEX_VERSION or current.get('structure_version')!=ANALYZER_VERSION))
@@ -1477,7 +1559,7 @@ class Library:
 
     def _hit(self,row,w):
         data=json.loads(row['data']); text=row['text']
-        return {'id':row['id'],'work_id':row['work_id'],'section_id':row['section_id'],'title':w['title'],'edition':w.get('metadata',{}).get('edition'),'attribution':row['attribution'],'attribution_scope':data.get('attribution_scope','section'),'location':data['location'][:2000],'text':text[:700]+('…' if len(text)>700 else ''),'reason':'Exact text match','limitations':data.get('limitations',[]),'source_paths':data['source_paths'],'heading':row['heading'][:500]+('…' if len(row['heading'])>500 else ''),'score':0,'text_type':data.get('text_type','unknown'),'text_types':data.get('text_types',[data.get('text_type','unknown')]),'text_type_status':data.get('text_type_status','unknown'),'segments':data.get('segments',[]),**({'notes':data['notes']} if 'notes' in data else {})}
+        return {'id':row['id'],'work_id':row['work_id'],'section_id':row['section_id'],'title':w['title'],'edition':w.get('metadata',{}).get('edition'),'attribution':row['attribution'],'attribution_scope':data.get('attribution_scope','section'),'location':data['location'][:2000],'text':text[:700]+('…' if len(text)>700 else ''),'reason':'Exact text match','limitations':data.get('limitations',[]),'source_paths':data['source_paths'],'heading':row['heading'][:500]+('…' if len(row['heading'])>500 else ''),'score':0,'text_type':data.get('text_type','unknown'),'text_types':data.get('text_types',[data.get('text_type','unknown')]),'text_type_status':data.get('text_type_status','unknown'),'segments':data.get('segments',[]),**({'notes':data['notes']} if 'notes' in data else {}),**({'ocr':data['ocr']} if 'ocr' in data else {})}
 
     def search(self,query,focus=None,mode=None,filters=None,limit=12,connections=5,engine=None):
         if mode is not None and mode not in ('focused','balanced','exploratory'): raise ValueError('Unknown search mode.')
@@ -1679,9 +1761,15 @@ class Library:
         return True
 
     @staticmethod
-    def _reading_block(data,text=None,fragment=False):
+    def _reading_block(data,text=None,fragment=False,*,char_start=None,char_end=None):
         """A bounded public representation; the lossless block remains in the index."""
-        b={k:data[k] for k in ('id','kind','file_id','path','locator','global_ordinal','attribution_scope','text_type','segment_id','passage_id') if k in data}
+        b={k:data[k] for k in ('id','kind','file_id','path','locator','global_ordinal','attribution_scope','text_type','segment_id','passage_id','text_source') if k in data}
+        if 'ocr' in data and isinstance(data['ocr'],dict):
+            if fragment and char_start is not None and char_end is not None:
+                from .pdf_ocr import slice_block_ocr
+                b['ocr']=slice_block_ocr(data['ocr'],char_start,char_end)
+            else:
+                b['ocr']=copy.deepcopy(data['ocr'])
         b.update(text=data['text'] if text is None else text,location=str(data.get('location',''))[:2000],attribution=str(data.get('attribution',''))[:2000],selected=data.get('selected',False))
         b['heading_path']=[str(h)[:500] for h in data.get('heading_path',[])[:8]]
         for key in ('note_refs','image_refs','links'): b[key]=data.get(key,[])[:40]
@@ -1779,7 +1867,7 @@ class Library:
                     if len(chosen)>=80:
                         end=block_start;break
                     fragment=lo>block_start or hi<block_end
-                    part=self._reading_block(b,b['text'][lo-block_start:hi-block_start],fragment)
+                    part=self._reading_block(b,b['text'][lo-block_start:hi-block_start],fragment,char_start=lo-block_start,char_end=hi-block_start)
                     part['source_char_start']=lo-block_start;part['source_char_end']=hi-block_start
                     chosen.append(part)
                 if block_end>=end:break
@@ -1793,11 +1881,15 @@ class Library:
                 out=[];consumed=0
                 for b in (reversed(items) if reverse else items):
                     if len(chosen)+len(before)+len(out)>=80 or consumed>=budget:break
-                    allowance=budget-consumed;text=b['text']
-                    if len(text)>allowance:
-                        text=text[-allowance:] if reverse else text[:allowance]
+                    allowance=budget-consumed;text=b['text'];full_len=len(text)
+                    c_start,c_end=0,full_len
+                    if full_len>allowance:
+                        if reverse:
+                            c_start=full_len-allowance;text=text[c_start:]
+                        else:
+                            c_end=allowance;text=text[:c_end]
                     if not text:continue
-                    out.append(self._reading_block(b,text,len(text)<len(b['text'])));consumed+=len(text)
+                    out.append(self._reading_block(b,text,len(text)<full_len,char_start=c_start,char_end=c_end));consumed+=len(text)
                 return list(reversed(out)) if reverse else out,consumed
             before,before_used=context_blocks(earlier,before_budget,True)
             after,after_used=context_blocks(later,remaining-before_used)
@@ -1819,12 +1911,23 @@ class Library:
                 warnings.append(message);hit['limitations'].append(message)
             if offset or end<len(p['text']):warnings.append('This is a bounded fragment of the matched passage. Use continuation offsets to read the rest.')
             if omitted_context:warnings.append('Surrounding context reached the display limit; adjacent passages remain available.')
+            from .pdf_ocr import summarize_blocks_ocr
+            reading_ocr=summarize_blocks_ocr(blocks)
+            if reading_ocr and reading_ocr['low_confidence']:
+                if reading_ocr.get('low_confidence_text',bool(reading_ocr.get('low_confidence_block_count'))):
+                    min_tc=reading_ocr.get('min_text_confidence',reading_ocr.get('min_confidence'))
+                    tsuffix=f' (lowest confidence {int(round(min_tc*100))}%)' if isinstance(min_tc,(int,float)) and not isinstance(min_tc,bool) else ''
+                    warnings.append(f'Displayed text contains low-confidence OCR{tsuffix}; verify flagged blocks against the original scanned PDF.')
+                if reading_ocr.get('low_confidence_folio'):
+                    min_fc=reading_ocr.get('min_folio_confidence')
+                    fsuffix=f' (confidence {int(round(min_fc*100))}%)' if isinstance(min_fc,(int,float)) and not isinstance(min_fc,bool) else ''
+                    warnings.append(f'A printed page folio on displayed pages came from low-confidence OCR{fsuffix}; verify the printed page against the original scanned PDF.')
             public_work={k:w[k] for k in ('id','edition_id','volume_id','title','author','contributors','profile','ai_processing_permission','local_only') if k in w}
             public_work['metadata']={k:w.get('metadata',{}).get(k) for k in ('edition','publication_year','publisher','isbn','source_url') if w.get('metadata',{}).get(k) is not None}
         perm=self._reading_ai_permission(w['id'],w,include_default=False)
         if perm is not None:
             public_work['ai_processing_permission']=perm
-        return {'passage':hit,'blocks':blocks,'work':public_work,'section':section,'previous':prev[0] if prev else None,'next':nxt[0] if nxt else None,'context_limit':context,'truncated':end<len(p['text']) or offset>0 or omitted_context,'warnings':warnings,'offset':offset,'next_offset':end if end<len(p['text']) else None,'previous_offset':max(0,offset-max_chars) if offset else None,'passage_chars':len(p['text']),'max_chars':max_chars}
+        return {'passage':hit,'blocks':blocks,'work':public_work,'section':section,'previous':prev[0] if prev else None,'next':nxt[0] if nxt else None,'context_limit':context,'truncated':end<len(p['text']) or offset>0 or omitted_context,'warnings':warnings,'offset':offset,'next_offset':end if end<len(p['text']) else None,'previous_offset':max(0,offset-max_chars) if offset else None,'passage_chars':len(p['text']),'max_chars':max_chars,**({'ocr':reading_ocr} if reading_ocr else {})}
 
     def cite(self,passage_id,locator=None,segment_id=None,*,_include_warning_provenance=False):
         with self._db() as db:

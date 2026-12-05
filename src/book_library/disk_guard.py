@@ -1290,6 +1290,20 @@ def _consistent_file_weights(
     return {fid: 1 for fid in ready_files}, {fid: 1 for fid in pub_items}
 
 
+def _pdf_needs_ocr_retry(lib, source: str, record: dict | None, ocr_available_cache: list[bool | None]) -> bool:
+    """Return True when sync() would re-extract ``source`` to run or retry on-device OCR."""
+    if not record or Path(source).suffix.lower() != '.pdf':
+        return False
+    pdf_info = record.get('pdf_text_layer')
+    if not isinstance(pdf_info, dict) or not pdf_info.get('needs_ocr'):
+        return False
+    if ocr_available_cache[0] is None:
+        checker = getattr(lib, '_ocr_available', None)
+        ocr_available_cache[0] = bool(checker()) if callable(checker) else False
+    from .service import _pdf_ocr_retryable
+    return _pdf_ocr_retryable(source, pdf_info, ocr_available_cache[0])
+
+
 def _scan_sources(lib, catalog: dict) -> tuple[int, int, set[str], dict[str, int], int]:
     """Return (total_source_bytes, pending_source_bytes, stale_fids, pending_by_fid, pending_unready_count) without opening books."""
     from .service import EXTRACT_VERSION
@@ -1312,6 +1326,7 @@ def _scan_sources(lib, catalog: dict) -> tuple[int, int, set[str], dict[str, int
     pending_by_fid: dict[str, int] = {}
     pending_unready_count = 0
     extractions_dir = lib.state / 'extractions'
+    ocr_available_cache: list[bool | None] = [None]
     for source, info in inventory.items():
         size = int(info.get('size', 0))
         total += size
@@ -1326,16 +1341,18 @@ def _scan_sources(lib, catalog: dict) -> tuple[int, int, set[str], dict[str, int
         )
         cache_path = _safe_child(extractions_dir, record.get('cache') if record else None)
         cache_ok = bool(cache_path is not None and _plain_file_size(cache_path) > 0)
+        ocr_retryable = _pdf_needs_ocr_retry(lib, source, record, ocr_available_cache)
         settled_needs_ocr = bool(
             same_source
             and cache_ok
+            and not ocr_retryable
             and record.get('available')
             and record.get('state') == 'needs_ocr'
             and record.get('extract_version') == EXTRACT_VERSION
         )
         if fid is None or not (record and record.get('available') and (record.get('state') == 'ready' or settled_needs_ocr)):
             pending_unready_count += 1
-        if not (same_source and cache_ok and record.get('state') in ('ready', 'needs_ocr') and record.get('extract_version') == EXTRACT_VERSION):
+        if not (same_source and cache_ok and not ocr_retryable and record.get('state') in ('ready', 'needs_ocr') and record.get('extract_version') == EXTRACT_VERSION):
             pending += size
             if fid is not None:
                 stale_fids.add(fid)
@@ -2099,6 +2116,7 @@ def exact_build_needed(lib, *, rebuild: bool = False) -> bool:
         return True
     inventory = lib._inventory()
     bypath = {f['path']: f for f in cat['files'].values()}
+    ocr_available_cache: list[bool | None] = [None]
     for source, info in inventory.items():
         record = bypath.get(source)
         same_source = bool(
@@ -2109,7 +2127,8 @@ def exact_build_needed(lib, *, rebuild: bool = False) -> bool:
         )
         cache_path = _safe_child(lib.state / 'extractions', record.get('cache') if record else None)
         cache_present = bool(cache_path is not None and _plain_file_size(cache_path) > 0)
-        if not (same_source and cache_present and record.get('state') in ('ready', 'needs_ocr') and record.get('extract_version') == EXTRACT_VERSION):
+        ocr_retryable = _pdf_needs_ocr_retry(lib, source, record, ocr_available_cache)
+        if not (same_source and cache_present and not ocr_retryable and record.get('state') in ('ready', 'needs_ocr') and record.get('extract_version') == EXTRACT_VERSION):
             return True
         if not record.get('available'):
             return True

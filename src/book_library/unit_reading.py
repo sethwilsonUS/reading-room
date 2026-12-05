@@ -233,7 +233,7 @@ def read_unit(lib, unit_id, anchor=None, cursor=0, max_chars=200000, match=None,
             next_cursor = start; break
         hi = min(length, lo+available)
         fragment = lo > 0 or hi < length
-        public = lib._reading_block(b, b['text'][lo:hi], fragment)
+        public = lib._reading_block(b, b['text'][lo:hi], fragment, char_start=lo, char_end=hi)
         public.update(source_char_start=lo, source_char_end=hi, source_length=length,
                       role=b['role'], passage_id=by_block.get(b['id']),
                       heading_depth=max(2, int(b.get('structure_depth', b.get('level') or root_depth))-root_depth+2),
@@ -246,11 +246,27 @@ def read_unit(lib, unit_id, anchor=None, cursor=0, max_chars=200000, match=None,
         limitations.append('Some structural boundaries need review; this view contains the currently supported source membership.')
     if next_cursor is not None or cursor:
         limitations.append('This is a continuation within the same reading unit; use the continuation links for the remaining text.')
+    from .pdf_ocr import summarize_blocks_ocr
+    ocr_summary = summarize_blocks_ocr(output)
+    if ocr_summary and ocr_summary['low_confidence']:
+        if ocr_summary.get('low_confidence_text', bool(ocr_summary.get('low_confidence_block_count'))):
+            min_tc = ocr_summary.get('min_text_confidence', ocr_summary.get('min_confidence'))
+            tsuffix = f' (lowest confidence {int(round(min_tc * 100))}%)' if isinstance(min_tc, (int, float)) and not isinstance(min_tc, bool) else ''
+            limitations.append(
+                f'This reading unit contains low-confidence OCR text{tsuffix}; verify flagged blocks against the original scanned PDF before quoting or citing.'
+            )
+        if ocr_summary.get('low_confidence_folio'):
+            min_fc = ocr_summary.get('min_folio_confidence')
+            fsuffix = f' (confidence {int(round(min_fc * 100))}%)' if isinstance(min_fc, (int, float)) and not isinstance(min_fc, bool) else ''
+            limitations.append(
+                f'A printed page folio in this reading unit came from low-confidence OCR{fsuffix}; verify the printed page against the original scanned PDF.'
+            )
     return {'unit': unit, 'work': work, 'ancestors': ancestors, 'blocks': output,
             'previous': previous, 'next': following, 'cursor': cursor,
             'next_cursor': next_cursor, 'previous_cursor': max(0, cursor-max_chars) if cursor else None,
             'anchor': anchor, 'source_ranges': source_ranges, 'limitations': limitations, 'total_chars': total,
-            'source_paths': list(dict.fromkeys(b.get('path') for b in raw if b.get('path')))}
+            'source_paths': list(dict.fromkeys(b.get('path') for b in raw if b.get('path'))),
+            **({'ocr': ocr_summary} if ocr_summary else {})}
 
 
 def attach_search_targets(lib, result):

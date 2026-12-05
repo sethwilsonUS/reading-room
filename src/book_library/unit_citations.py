@@ -105,9 +105,12 @@ def _ranges(blocks, source_ranges):
     if sum(r['end'] - r['start'] for r in cleaned) > MAX_SELECTION_CHARS:
         raise ValueError('The selection is too long; cite the complete reading unit instead.')
     chosen = []
+    from .pdf_ocr import slice_block_ocr
     for value in cleaned:
         block = copy.deepcopy(blocks[positions[value['block_id']]])
         block['text'] = block['text'][value['start']:value['end']]
+        if isinstance(block.get('ocr'), dict):
+            block['ocr'] = slice_block_ocr(block['ocr'], value['start'], value['end'])
         chosen.append(block)
     return cleaned, chosen
 
@@ -196,7 +199,28 @@ def create_selection(
                   'source_anchors': [{'block_id': r['block_id'], 'locator': lookup[r['block_id']]['locator'],
                                       'text_sha256': _hash(lookup[r['block_id']]['text'])} for r in ranges],
                   'created_at': now(), 'offset_unit': 'unicode_code_points'}
-        candidate = {**record, 'available': True, 'links': _selection_links(lib, unit_id, selection_id)}
+        from .pdf_ocr import summarize_blocks_ocr
+        sel_ocr = summarize_blocks_ocr(chosen)
+        extra_ocr = {}
+        if sel_ocr:
+            extra_ocr['ocr'] = sel_ocr
+            if sel_ocr['low_confidence']:
+                ocr_warnings = []
+                if sel_ocr.get('low_confidence_text', bool(sel_ocr.get('low_confidence_block_count'))):
+                    min_tc = sel_ocr.get('min_text_confidence', sel_ocr.get('min_confidence'))
+                    tsuffix = f' (lowest confidence {int(round(min_tc * 100))}%)' if isinstance(min_tc, (int, float)) and not isinstance(min_tc, bool) else ''
+                    ocr_warnings.append(
+                        f'This selection includes low-confidence OCR text{tsuffix}; verify exact wording against the original scanned PDF before quoting or citing.'
+                    )
+                if sel_ocr.get('low_confidence_folio'):
+                    min_fc = sel_ocr.get('min_folio_confidence')
+                    fsuffix = f' (confidence {int(round(min_fc * 100))}%)' if isinstance(min_fc, (int, float)) and not isinstance(min_fc, bool) else ''
+                    ocr_warnings.append(
+                        f'A printed page folio on this selection came from low-confidence OCR{fsuffix}; verify the printed page against the original scanned PDF.'
+                    )
+                if ocr_warnings:
+                    extra_ocr['warnings'] = ocr_warnings
+        candidate = {**record, 'available': True, 'links': _selection_links(lib, unit_id, selection_id), **extra_ocr}
         prepared = None
         entry_id = None
         pending_id = None
@@ -263,6 +287,29 @@ def selection(lib, selection_id):
         if '\n\n'.join(b['text'] for b in chosen) != record['quotation']:
             raise ValueError('Saved selection text no longer matches its exact source coordinates.')
         result.update(available=True, source_files=files)
+        from .pdf_ocr import summarize_blocks_ocr
+        sel_ocr = summarize_blocks_ocr(chosen)
+        if sel_ocr:
+            result['ocr'] = sel_ocr
+            if sel_ocr['low_confidence']:
+                ocr_warnings = []
+                if sel_ocr.get('low_confidence_text', bool(sel_ocr.get('low_confidence_block_count'))):
+                    min_tc = sel_ocr.get('min_text_confidence', sel_ocr.get('min_confidence'))
+                    tsuffix = f' (lowest confidence {int(round(min_tc * 100))}%)' if isinstance(min_tc, (int, float)) and not isinstance(min_tc, bool) else ''
+                    ocr_warnings.append(
+                        f'This selection includes low-confidence OCR text{tsuffix}; verify exact wording against the original scanned PDF before quoting or citing.'
+                    )
+                if sel_ocr.get('low_confidence_folio'):
+                    min_fc = sel_ocr.get('min_folio_confidence')
+                    fsuffix = f' (confidence {int(round(min_fc * 100))}%)' if isinstance(min_fc, (int, float)) and not isinstance(min_fc, bool) else ''
+                    ocr_warnings.append(
+                        f'A printed page folio on this selection came from low-confidence OCR{fsuffix}; verify the printed page against the original scanned PDF.'
+                    )
+                if ocr_warnings:
+                    result['warnings'] = list(dict.fromkeys([
+                        *result.get('warnings', []),
+                        *ocr_warnings,
+                    ]))
     except ValueError as error:
         result.update(available=False, error=str(error))
     result['links'] = _selection_links(lib, record['unit_id'], selection_id)
@@ -425,15 +472,28 @@ def _credit_groups(lib, unit, blocks, sections, edits):
 
 def _mixed_result(components):
     result = copy.deepcopy(components[0])
+    mixed_ocr = citations._merge_component_ocr(components)
+    mixed_review = ['multiple_source_components']
+    mixed_warnings = ['The selected text crosses distinct citation scopes. Use the component citations; no single author or locator has been inferred for the combined text.']
+    if mixed_ocr and mixed_ocr['low_confidence']:
+        mixed_review.append('ocr.low_confidence')
+        if mixed_ocr.get('low_confidence_text', True):
+            mixed_warnings.append('One or more selected components contain low-confidence OCR text; verify exact wording against the original scanned PDF.')
+        if mixed_ocr.get('low_confidence_folio'):
+            mixed_warnings.append('A printed page folio on one or more selected components came from low-confidence OCR; verify the printed page against the original scanned PDF.')
     result.update(full_note='', short_note='', bibliography='',
                   html={'full_note': '', 'short_note': '', 'bibliography': ''},
                   markdown={'full_note': '', 'short_note': '', 'bibliography': ''},
                   ready=False, needs_review=True, metadata_scope='mixed',
                   metadata={'type': 'mixed', 'authors': [], 'editors': [], 'translators': []},
                   attribution='Separately credited source components', component_citations=components,
-                  missing_fields=[], review_fields=['multiple_source_components'], bibliography_required=False,
+                  missing_fields=[], review_fields=mixed_review, bibliography_required=False,
                   locator={'type': None, 'value': None, 'display': '', 'verified': False},
-                  warnings=['The selected text crosses distinct citation scopes. Use the component citations; no single author or locator has been inferred for the combined text.'])
+                  warnings=mixed_warnings)
+    if mixed_ocr:
+        result['ocr'] = mixed_ocr
+    else:
+        result.pop('ocr', None)
     for key in ('segment_id', 'text_type', 'contribution_target_id'):
         result.pop(key, None)
     for key in ('segment_id', 'passage_id'):

@@ -56,6 +56,12 @@ _Avoid_: Location, position, page (unless it is a printed page).
 print pagination, such as an EPUB page list. A layout break or reflowed screen
 page is not a printed page.
 
+**Recognized text (OCR)**: Derived text produced locally from a scanned page
+image, together with its recognition confidence. It leaves the original scan
+unchanged, stays distinct from verified transcription, and requires checking
+low-confidence wording and detected printed folios against the source image
+before quoting.
+
 **Standard reference**: An edition-independent division used to cite classic
 and ancient texts, such as a book, chapter, and section number. It locates the
 same text across editions and translations that share its numbering convention,

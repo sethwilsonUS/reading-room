@@ -21,6 +21,7 @@ import copy
 from dataclasses import dataclass
 import json
 import os
+import re
 import sqlite3
 from typing import Any, Literal
 
@@ -1173,8 +1174,14 @@ class AgentCheckpoint:
                 item['fragment'] = True
                 item.pop('cells', None)
                 _clear_block_extras(item)
+                pre_ellipsis = max(0, len(clipped) - (1 if clipped.endswith('…') else 0))
+                if isinstance(item.get('ocr'), dict):
+                    from .pdf_ocr import slice_block_ocr
+
+                    sliced_ocr = slice_block_ocr(item['ocr'], 0, pre_ellipsis)
+                    if sliced_ocr is not None:
+                        item['ocr'] = sliced_ocr
                 if is_strict_int(item.get('source_char_start')):
-                    pre_ellipsis = max(0, len(clipped) - (1 if clipped.endswith('…') else 0))
                     max_end = item.get('source_length')
                     candidate_end = item['source_char_start'] + pre_ellipsis
                     item['source_char_end'] = (
@@ -1449,8 +1456,43 @@ class AgentCheckpoint:
             'Source components are unavailable; recheck their recorded boundaries.',
             'This saved excerpt retains its original source extent after the book structure was updated.',
             'Reading-unit boundaries require review; open this source excerpt for bounded context.',
+            'Text in this cited passage was recognized on-device via OCR; verify exact wording against the original scanned PDF before quoting.',
+            'One or more components contain low-confidence OCR text; verify exact wording against the original scanned PDF.',
+            'A printed page folio on one or more components came from low-confidence OCR; verify the printed page against the original scanned PDF.',
+            'One or more selected components contain low-confidence OCR text; verify exact wording against the original scanned PDF.',
+            'A printed page folio on one or more selected components came from low-confidence OCR; verify the printed page against the original scanned PDF.',
         }
     )
+
+    _STATIC_CITATION_WARNING_PATTERNS: tuple[re.Pattern[str], ...] = (
+        re.compile(
+            r'^This cited passage contains low-confidence OCR text'
+            r'(?: \(lowest confidence (?:100|[1-9]?\d)%\))? from a scanned PDF; '
+            r'verify the exact wording against the original scan before quoting or submitting\.$'
+        ),
+        re.compile(
+            r'^A printed page folio on an affected page came from low-confidence OCR'
+            r'(?: \(confidence (?:100|[1-9]?\d)%\))?; '
+            r'verify the printed page number against the original scanned PDF\.$'
+        ),
+        re.compile(
+            r'^This selection includes low-confidence OCR text'
+            r'(?: \(lowest confidence (?:100|[1-9]?\d)%\))?; '
+            r'verify exact wording against the original scanned PDF before quoting or citing\.$'
+        ),
+        re.compile(
+            r'^A printed page folio on this selection came from low-confidence OCR'
+            r'(?: \(confidence (?:100|[1-9]?\d)%\))?; '
+            r'verify the printed page against the original scanned PDF\.$'
+        ),
+    )
+
+    @classmethod
+    def _is_static_citation_warning(cls, warning: str) -> bool:
+        return warning in cls._STATIC_CITATION_WARNINGS_EXACT or any(
+            pattern.fullmatch(warning) is not None
+            for pattern in cls._STATIC_CITATION_WARNING_PATTERNS
+        )
 
     @staticmethod
     def _extract_embedded_warning_notes(payload: dict[str, Any], *, strip: bool = False) -> tuple[set[str], bool]:
@@ -1985,6 +2027,14 @@ class AgentCheckpoint:
 
         result['passage'] = passage
         result['blocks'] = bounded_blocks
+        if 'ocr' in result:
+            from .pdf_ocr import summarize_blocks_ocr
+
+            bounded_ocr = summarize_blocks_ocr(bounded_blocks)
+            if bounded_ocr is not None:
+                result['ocr'] = bounded_ocr
+            else:
+                result.pop('ocr', None)
         result['previous'] = None
         result['next'] = None
         result['context_limit'] = 0
@@ -2080,6 +2130,14 @@ class AgentCheckpoint:
         if source_policy.bound_reason and source_policy.bound_reason not in limitations:
             limitations.append(source_policy.bound_reason)
         result['blocks'] = bounded_blocks
+        if 'ocr' in result:
+            from .pdf_ocr import summarize_blocks_ocr
+
+            bounded_ocr = summarize_blocks_ocr(bounded_blocks)
+            if bounded_ocr is not None:
+                result['ocr'] = bounded_ocr
+            else:
+                result.pop('ocr', None)
         result['next_cursor'] = None
         result['previous_cursor'] = None
         result['limitations'] = limitations
@@ -2124,7 +2182,7 @@ class AgentCheckpoint:
                 if any(note.startswith(prefix) for note in seg_notes):
                     return True
         if not provenance_verified:
-            return warning not in cls._STATIC_CITATION_WARNINGS_EXACT
+            return not cls._is_static_citation_warning(warning)
         return False
 
     @classmethod
@@ -3880,7 +3938,7 @@ class AgentCheckpoint:
             if isinstance(citation, dict) and isinstance(citation.get('warnings'), list):
                 bounded_warnings: list[Any] = []
                 for w in citation['warnings']:
-                    if isinstance(w, str) and w and w not in self._STATIC_CITATION_WARNINGS_EXACT:
+                    if isinstance(w, str) and w and not self._is_static_citation_warning(w):
                         if remaining <= 0:
                             continue
                         clipped, was_clipped = truncate_excerpt(w, remaining)

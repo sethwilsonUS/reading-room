@@ -1,10 +1,13 @@
-"""Read-only text-layer extraction for PDF files with page-evidence provenance.
+"""Read-only extraction for text-layer and on-device OCR PDFs with provenance.
 
 Original PDF bytes are never modified and external resources or scripts are never
 executed. Printed page labels from PDF ``/PageLabels`` or detected margin folios
 are recorded strictly as unverified page evidence distinct from 1-based PDF page
-indices (``locator.pdf_page``). Image-only PDFs without a text layer are reported
-explicitly as needing OCR rather than silently indexed empty.
+indices (``locator.pdf_page``). Image-only PDF pages are recognized strictly
+on-device via the macOS Vision framework (never a cloud service) when available,
+with per-region confidence recorded and low-confidence blocks flagged. When
+on-device OCR is unavailable or yields no readable text, those pages are
+reported explicitly as needing OCR rather than silently indexed empty.
 """
 from __future__ import annotations
 
@@ -36,6 +39,18 @@ from pypdf.generic import (
 
 from .citations import FORBIDDEN_PAGE_LABEL_RE
 from .extract import ExtractionError, _Output, _normalized
+from .pdf_ocr import (
+    DEFAULT_LOW_CONFIDENCE_THRESHOLD,
+    DEFAULT_MAX_OCR_PAGES,
+    OcrBackend,
+    OcrDocumentResult,
+    OcrPageResult,
+    _require_finite_float,
+    _require_strict_int,
+    _round_confidence,
+    is_non_text_graphic_artifact,
+    run_pdf_ocr,
+)
 
 MAX_PDF_BYTES = 512 * 1024 * 1024
 MAX_PDF_PAGES = 10_000
@@ -96,6 +111,10 @@ class _Segment:
     is_bold: bool
     text: str
     raw_text: str = ""
+    text_source: str = "text_layer"
+    ocr_confidence: float | None = None
+    ocr_bbox: list[float] | None = None
+    ocr_subspans: list[tuple[int, int, float, list[float] | None]] | None = None
 
 
 @dataclass
@@ -109,6 +128,9 @@ class _PageLayout:
     has_text_layer: bool
     needs_ocr: bool
     segments: list[_Segment]
+    text_source: str = "text_layer"
+    ocr_attempted: bool = False
+    ocr_recognition_level: str | None = None
 
 
 def _clean_text(value: Any, *, keep_newlines: bool = False) -> str:
@@ -845,6 +867,137 @@ def _build_visual_segments(spans: list[_Span], page_width: float) -> list[_Segme
     return segments
 
 
+def _build_ocr_segments(
+    page_result: OcrPageResult,
+    page_width: float,
+    page_height: float,
+    *,
+    char_budget: list[int] | None = None,
+) -> list[_Segment]:
+    """Convert normalized bottom-left Vision observations into visual segments."""
+    raw_items: list[_Segment] = []
+    for obs in page_result.observations:
+        if is_non_text_graphic_artifact(obs):
+            continue
+        raw_text = _clean_text(obs.text).strip()
+        text = _normalized(raw_text)
+        if not text:
+            continue
+        if char_budget is not None:
+            char_budget[0] += len(text)
+            if char_budget[0] > MAX_PDF_CHARS:
+                raise ExtractionError("PDF extracted text exceeds the safety character limit.")
+        x0 = max(0.0, min(page_width, obs.x * page_width))
+        x1 = max(x0 + 1.0, min(page_width, (obs.x + obs.width) * page_width))
+        y = max(0.0, min(page_height, (obs.y + obs.height * 0.2) * page_height))
+        font_size = max(6.0, min(72.0, obs.height * page_height * 0.85))
+        bbox = [
+            round(obs.x, 4),
+            round(obs.y, 4),
+            round(obs.width, 4),
+            round(obs.height, 4),
+        ]
+        raw_items.append(
+            _Segment(
+                x0=x0,
+                x1=x1,
+                y=y,
+                font_size=font_size,
+                font_name="OCR",
+                is_bold=False,
+                text=text,
+                raw_text=raw_text,
+                text_source="ocr",
+                ocr_confidence=float(obs.confidence),
+                ocr_bbox=bbox,
+            )
+        )
+    if not raw_items:
+        return []
+
+    # Group observations sharing a baseline only when separated by less than a column gutter,
+    # keeping distinct columns and running-header + outer-folio pairs separate.
+    raw_items.sort(key=lambda s: (-round(s.y, 1), s.x0))
+    rows: list[list[_Segment]] = []
+    row_ys: list[float] = []
+    for item in raw_items:
+        placed = False
+        for i in range(len(rows) - 1, -1, -1):
+            tol = max(2.5, min(item.font_size, rows[i][0].font_size) * 0.45)
+            if abs(item.y - row_ys[i]) <= tol:
+                rows[i].append(item)
+                placed = True
+                break
+            if row_ys[i] - item.y > max(item.font_size, 12.0) * 1.5:
+                break
+        if not placed:
+            rows.append([item])
+            row_ys.append(item.y)
+
+    merged: list[_Segment] = []
+    for row in rows:
+        row.sort(key=lambda s: s.x0)
+        groups: list[list[_Segment]] = [[row[0]]]
+        for seg in row[1:]:
+            prev = groups[-1][-1]
+            gutter_gap = max(min(prev.font_size, seg.font_size) * 1.15, 11.0)
+            if seg.x0 - prev.x1 >= gutter_gap:
+                groups.append([seg])
+            else:
+                groups[-1].append(seg)
+        for group in groups:
+            if len(group) == 1:
+                merged.append(group[0])
+                continue
+            parts: list[str] = []
+            subspans: list[tuple[int, int, float, list[float] | None]] = []
+            cursor = 0
+            for g in group:
+                part = g.text.strip()
+                if not part:
+                    continue
+                if parts:
+                    cursor += 1
+                part_start = cursor
+                parts.append(part)
+                cursor += len(part)
+                if g.ocr_confidence is not None:
+                    subspans.append((part_start, cursor, float(g.ocr_confidence), g.ocr_bbox))
+            if not parts:
+                continue
+            joined_parts = " ".join(parts)
+            raw_joined = " ".join(g.raw_text or g.text for g in group).strip()
+            text = _normalized(joined_parts)
+            if not text:
+                continue
+            valid_subspans = subspans if (text == joined_parts and subspans) else None
+            dominant = max(group, key=lambda g: len(g.text))
+            confs = [g.ocr_confidence for g in group if g.ocr_confidence is not None]
+            min_conf = min(confs) if confs else None
+            bx0 = min(g.ocr_bbox[0] for g in group if g.ocr_bbox)
+            by0 = min(g.ocr_bbox[1] for g in group if g.ocr_bbox)
+            bx1 = max(g.ocr_bbox[0] + g.ocr_bbox[2] for g in group if g.ocr_bbox)
+            by1 = max(g.ocr_bbox[1] + g.ocr_bbox[3] for g in group if g.ocr_bbox)
+            merged.append(
+                _Segment(
+                    x0=min(g.x0 for g in group),
+                    x1=max(g.x1 for g in group),
+                    y=sum(g.y for g in group) / len(group),
+                    font_size=dominant.font_size,
+                    font_name="OCR",
+                    is_bold=False,
+                    text=text,
+                    raw_text=raw_joined,
+                    text_source="ocr",
+                    ocr_confidence=min_conf,
+                    ocr_bbox=[round(bx0, 4), round(by0, 4), round(max(0.0, bx1 - bx0), 4), round(max(0.0, by1 - by0), 4)],
+                    ocr_subspans=valid_subspans,
+                )
+            )
+    merged.sort(key=lambda seg: (-seg.y, seg.x0))
+    return merged
+
+
 def _valid_folio_token(token: str, *, prefixed: bool = False) -> tuple[str, int | None, bool] | None:
     """Return ``(label, numeric_value, is_year_like)`` if ``token`` is a plausible folio."""
     cleaned = token.strip()
@@ -1018,7 +1171,7 @@ def _detect_folios_and_chrome(
             candidates[page_idx] = non_year if non_year is not None else margin_candidates[0]
 
     # Validate year-like numbers (1800..2100) only when corroborated sequentially.
-    folios: dict[int, dict[str, str]] = {}
+    folios: dict[int, dict[str, Any]] = {}
     chrome: dict[int, set[int]] = {}
     trimmed: dict[int, dict[int, str]] = {}
     for page_idx, (label, num_val, is_year_like, raw, position, seg_indices, trim_pairs) in candidates.items():
@@ -1032,7 +1185,23 @@ def _detect_folios_and_chrome(
             )
             if not corroborated:
                 continue
-        folios[page_idx] = {"label": label, "position": position, "raw": raw}
+        folio_entry: dict[str, Any] = {"label": label, "position": position, "raw": raw}
+        folio_source_indices = list(
+            dict.fromkeys([*seg_indices, *(seg_idx for seg_idx, _ in trim_pairs)])
+        )
+        matched_segs = [
+            pages[page_idx].segments[i]
+            for i in folio_source_indices
+            if 0 <= i < len(pages[page_idx].segments)
+        ]
+        if any(s.text_source == "ocr" for s in matched_segs):
+            confs = [s.ocr_confidence for s in matched_segs if s.ocr_confidence is not None]
+            folio_entry["text_source"] = "ocr"
+            if confs:
+                raw_min_conf = min(confs)
+                folio_entry["ocr_confidence_raw"] = raw_min_conf
+                folio_entry["ocr_confidence"] = round(raw_min_conf, 3)
+        folios[page_idx] = folio_entry
         chrome.setdefault(page_idx, set()).update(seg_indices)
         if trim_pairs:
             page_trimmed = trimmed.setdefault(page_idx, {})
@@ -1234,17 +1403,144 @@ def _is_typography_heading(seg: _Segment, median_body_size: float) -> bool:
 
 
 def _join_paragraph_lines(lines: list[str]) -> str:
-    if not lines:
-        return ""
-    result = lines[0]
-    for nxt in lines[1:]:
-        if result.endswith("\u00ad") and re.match(r"^[A-Za-z]", nxt):
-            result = result[:-1] + nxt
-        elif re.search(r"[A-Za-z]-$", result) and not result.endswith("--") and re.match(r"^[A-Za-z]", nxt):
-            result = result + nxt
+    """Join paragraph lines while preserving real hyphens and removing soft hyphens."""
+    result = ""
+    for line in lines:
+        piece = line.strip()
+        if not piece:
+            continue
+        if not result:
+            result = piece
+        elif result.endswith("\u00ad") and re.match(r"^[A-Za-z]", piece):
+            result = result[:-1] + piece
+        elif re.search(r"[A-Za-z]-$", result) and not result.endswith("--") and re.match(r"^[A-Za-z]", piece):
+            result += piece
         else:
-            result = result + " " + nxt
+            result += " " + piece
     return result
+
+
+def _join_paragraph_lines_with_spans(
+    segments: list[_Segment],
+) -> tuple[str, list[tuple[_Segment, int, int]]]:
+    """Join paragraph lines while recording exact Unicode code-point spans per segment."""
+    result = ""
+    spans: list[tuple[_Segment, int, int]] = []
+    for seg in segments:
+        piece = seg.text.strip()
+        if not piece:
+            continue
+        if not result:
+            start = 0
+            result = piece
+        elif result.endswith("\u00ad") and re.match(r"^[A-Za-z]", piece):
+            result = result[:-1]
+            if spans:
+                prev_seg, prev_start, prev_end = spans[-1]
+                spans[-1] = (prev_seg, prev_start, max(prev_start, prev_end - 1))
+            start = len(result)
+            result += piece
+        elif re.search(r"[A-Za-z]-$", result) and not result.endswith("--") and re.match(r"^[A-Za-z]", piece):
+            start = len(result)
+            result += piece
+        else:
+            result += " "
+            start = len(result)
+            result += piece
+        spans.append((seg, start, len(result)))
+    return result, spans
+
+
+MAX_LOW_CONFIDENCE_SPANS = 200
+
+
+def _summarize_block_ocr(
+    segs_with_spans: list[tuple[_Segment, int, int]],
+    *,
+    text_length: int,
+    engine: str | None,
+    recognition_level: str | None,
+    low_confidence_threshold: float,
+) -> dict[str, Any] | None:
+    ocr_items = [(seg, s, e) for seg, s, e in segs_with_spans if seg.text_source == "ocr"]
+    if not ocr_items:
+        return None
+    atomic_spans: list[tuple[int, int, float, list[float] | None]] = []
+    for seg, start, end in ocr_items:
+        if seg.ocr_subspans:
+            for rs, re_, conf, bbox in seg.ocr_subspans:
+                a_start = max(start, min(start + rs, end))
+                a_end = max(a_start, min(start + re_, end))
+                atomic_spans.append((a_start, a_end, float(conf), bbox))
+        else:
+            conf = float(seg.ocr_confidence) if seg.ocr_confidence is not None else 0.0
+            atomic_spans.append((start, end, conf, seg.ocr_bbox))
+    weighted_sum = 0.0
+    total_weight = 0
+    confs: list[float] = []
+    low_spans: list[dict[str, Any]] = []
+    segment_spans: list[dict[str, Any]] = []
+    low_count = 0
+    spans_truncated = False
+    segment_spans_truncated = False
+    for start, end, conf, bbox in atomic_spans:
+        confs.append(conf)
+        clamped_start = max(0, min(start, text_length))
+        clamped_end = max(clamped_start, min(end, text_length))
+        weight = max(1, clamped_end - clamped_start)
+        weighted_sum += conf * weight
+        total_weight += weight
+        rounded_conf = _round_confidence(conf, low_confidence_threshold)
+        if clamped_end > clamped_start:
+            if len(segment_spans) < MAX_LOW_CONFIDENCE_SPANS:
+                segment_spans.append(
+                    {
+                        "start": clamped_start,
+                        "end": clamped_end,
+                        "confidence": rounded_conf,
+                    }
+                )
+            else:
+                segment_spans_truncated = True
+        else:
+            segment_spans_truncated = True
+        if conf < low_confidence_threshold:
+            low_count += 1
+            if clamped_end > clamped_start:
+                if len(low_spans) < MAX_LOW_CONFIDENCE_SPANS:
+                    span_entry: dict[str, Any] = {
+                        "start": clamped_start,
+                        "end": clamped_end,
+                        "confidence": rounded_conf,
+                    }
+                    if bbox:
+                        span_entry["bbox"] = list(bbox)
+                    low_spans.append(span_entry)
+                else:
+                    spans_truncated = True
+            else:
+                spans_truncated = True
+    raw_min = min(confs) if confs else 0.0
+    raw_mean = (weighted_sum / total_weight) if total_weight else raw_min
+    is_low = bool(low_count > 0 or raw_min < low_confidence_threshold or raw_mean < low_confidence_threshold)
+    min_conf = _round_confidence(raw_min, low_confidence_threshold)
+    mean_conf = _round_confidence(raw_mean, low_confidence_threshold)
+    if mean_conf < min_conf:
+        mean_conf = min_conf
+    return {
+        "engine": engine or "macos_vision",
+        "recognition_level": recognition_level or "accurate",
+        "confidence": mean_conf,
+        "min_confidence": min_conf,
+        "low_confidence": is_low,
+        "low_confidence_threshold": low_confidence_threshold,
+        "segment_count": len(atomic_spans),
+        "low_confidence_segment_count": low_count,
+        "low_confidence_spans": low_spans,
+        "low_confidence_spans_truncated": spans_truncated,
+        "segment_spans": segment_spans,
+        "segment_spans_truncated": segment_spans_truncated,
+    }
 
 
 def _group_blocks_on_page(
@@ -1252,6 +1548,10 @@ def _group_blocks_on_page(
     median_body_size: float,
     heading_size_levels: dict[float, int],
     page_outlines: list[dict[str, Any]],
+    *,
+    ocr_engine: str | None = None,
+    ocr_recognition_level: str | None = None,
+    low_confidence_threshold: float = DEFAULT_LOW_CONFIDENCE_THRESHOLD,
 ) -> list[dict[str, Any]]:
     """Reconstruct headings and paragraphs in reading order on one PDF page."""
     if not ordered_segments:
@@ -1281,7 +1581,7 @@ def _group_blocks_on_page(
     typical_gap = statistics.median(body_gaps) if body_gaps else median_body_size * 1.25
 
     blocks: list[dict[str, Any]] = []
-    current_lines: list[str] = []
+    current_segs: list[_Segment] = []
     current_col: int | None = None
     prev_seg: _Segment | None = None
     prev_col: int | None = None
@@ -1299,13 +1599,25 @@ def _group_blocks_on_page(
         return None
 
     def flush_paragraph() -> None:
-        nonlocal current_lines, current_col
-        if not current_lines:
+        nonlocal current_segs, current_col
+        if not current_segs:
             return
-        text = _join_paragraph_lines(current_lines).strip()
+        text, spans = _join_paragraph_lines_with_spans(current_segs)
+        text = text.strip()
         if text:
-            blocks.append({"kind": "paragraph", "text": text, "column": current_col})
-        current_lines = []
+            block: dict[str, Any] = {"kind": "paragraph", "text": text, "column": current_col}
+            ocr_info = _summarize_block_ocr(
+                spans,
+                text_length=len(text),
+                engine=ocr_engine,
+                recognition_level=ocr_recognition_level,
+                low_confidence_threshold=low_confidence_threshold,
+            )
+            if ocr_info is not None:
+                block["text_source"] = "ocr"
+                block["ocr"] = ocr_info
+            blocks.append(block)
+        current_segs = []
         current_col = None
 
     for col, seg in ordered_segments:
@@ -1314,10 +1626,18 @@ def _group_blocks_on_page(
 
         if outline_match is not None or typo_heading:
             flush_paragraph()
+            heading_text = seg.text.strip()
+            ocr_info = _summarize_block_ocr(
+                [(seg, 0, len(heading_text))],
+                text_length=len(heading_text),
+                engine=ocr_engine,
+                recognition_level=ocr_recognition_level,
+                low_confidence_threshold=low_confidence_threshold,
+            )
             if outline_match is not None:
-                blocks.append({
+                heading_block: dict[str, Any] = {
                     "kind": "heading",
-                    "text": seg.text.strip(),
+                    "text": heading_text,
                     "level": outline_match["level"],
                     "column": col,
                     "heading_evidence": {
@@ -1327,29 +1647,36 @@ def _group_blocks_on_page(
                         "outline_level": outline_match["level"],
                         "pdf_page": outline_match["pdf_page"],
                     },
-                })
+                }
             else:
                 rounded = round(seg.font_size, 1)
                 level = heading_size_levels.get(rounded, 2)
-                blocks.append({
+                evidence: dict[str, Any] = {
+                    "origin": "pdf_typography",
+                    "status": "provisional",
+                    "font_size": round(seg.font_size, 2),
+                    "median_body_font_size": round(median_body_size, 2),
+                }
+                if ocr_info is not None:
+                    evidence["text_source"] = "ocr"
+                heading_block = {
                     "kind": "heading",
-                    "text": seg.text.strip(),
+                    "text": heading_text,
                     "level": level,
                     "column": col,
-                    "heading_evidence": {
-                        "origin": "pdf_typography",
-                        "status": "provisional",
-                        "font_size": round(seg.font_size, 2),
-                        "median_body_font_size": round(median_body_size, 2),
-                    },
-                })
+                    "heading_evidence": evidence,
+                }
+            if ocr_info is not None:
+                heading_block["text_source"] = "ocr"
+                heading_block["ocr"] = ocr_info
+            blocks.append(heading_block)
             prev_seg = seg
             prev_col = col
             continue
 
         # Decide whether this body line starts a new paragraph.
         start_new = False
-        if not current_lines or prev_seg is None:
+        if not current_segs or prev_seg is None:
             start_new = True
         elif col != prev_col:
             start_new = True
@@ -1369,7 +1696,7 @@ def _group_blocks_on_page(
         if start_new:
             flush_paragraph()
             current_col = col
-        current_lines.append(seg.text.strip())
+        current_segs.append(seg)
         prev_seg = seg
         prev_col = col
 
@@ -1377,8 +1704,23 @@ def _group_blocks_on_page(
     return blocks
 
 
-def extract_pdf(path: Path) -> dict[str, Any]:
-    """Extract text-layer blocks, page evidence, and scan diagnostics from a PDF."""
+def extract_pdf(
+    path: Path,
+    *,
+    ocr_backend: OcrBackend | None = None,
+    ocr_cache_dir: Path | None = None,
+    pdf_sha256: str | None = None,
+    ocr_max_pages: int = DEFAULT_MAX_OCR_PAGES,
+    low_confidence_threshold: float = DEFAULT_LOW_CONFIDENCE_THRESHOLD,
+) -> dict[str, Any]:
+    """Extract text-layer and on-device OCR blocks, page evidence, and diagnostics from a PDF."""
+    ocr_max_pages = _require_strict_int(ocr_max_pages, "ocr_max_pages", minimum=1)
+    low_confidence_threshold = _require_finite_float(
+        low_confidence_threshold,
+        "low_confidence_threshold",
+        minimum=0.0,
+        maximum=1.0,
+    )
     file_path = Path(path)
     open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
@@ -1469,8 +1811,70 @@ def extract_pdf(path: Path) -> dict[str, Any]:
                         has_text_layer=has_text,
                         needs_ocr=needs_ocr,
                         segments=segments,
+                        text_source="text_layer" if has_text else ("image_only" if needs_ocr else "empty"),
                     )
                 )
+
+            # Pass 1a: Identify scanned pages whose native text consists solely of margin folios
+            # or repeated running headers/footers so they are sent to OCR while retaining crisp
+            # native folio evidence.
+            native_folios_pre, native_chrome_pre, native_trimmed_pre = _detect_folios_and_chrome(pages)
+            preserved_native_folios: dict[int, dict[str, Any]] = {}
+            for page_idx, page in enumerate(pages):
+                if page.needs_ocr or not page.segments or not (page.image_count > 0 or page.has_inline_image):
+                    continue
+                chrome_pre = native_chrome_pre.get(page_idx, set())
+                trims_pre = native_trimmed_pre.get(page_idx, {})
+                native_body_chars = 0
+                for seg_i, seg in enumerate(page.segments):
+                    if seg_i in chrome_pre:
+                        continue
+                    seg_text = _normalized(trims_pre.get(seg_i, seg.text))
+                    native_body_chars += len(seg_text.strip())
+                if native_body_chars == 0:
+                    page.needs_ocr = True
+                    page.has_text_layer = False
+                    if page_idx in native_folios_pre:
+                        preserved_native_folios[page_idx] = copy.deepcopy(native_folios_pre[page_idx])
+
+            # Pass 1b: Strictly on-device OCR for image-only pages without a native body text layer.
+            initial_ocr_pages = [p.pdf_page for p in pages if p.needs_ocr]
+            ocr_result: OcrDocumentResult | None = None
+            if initial_ocr_pages:
+                ocr_result = run_pdf_ocr(
+                    file_path,
+                    initial_ocr_pages,
+                    backend=ocr_backend,
+                    cache_dir=ocr_cache_dir,
+                    pdf_sha256=pdf_sha256,
+                    max_pages=ocr_max_pages,
+                    low_confidence_threshold=low_confidence_threshold,
+                )
+                ocr_char_budget = [total_chars]
+                for page in pages:
+                    page_ocr = ocr_result.pages.get(page.pdf_page)
+                    if page_ocr is None:
+                        continue
+                    page.ocr_attempted = True
+                    page.ocr_recognition_level = page_ocr.recognition_level
+                    ocr_segs = _build_ocr_segments(
+                        page_ocr,
+                        page.width,
+                        page.height,
+                        char_budget=ocr_char_budget,
+                    )
+                    ocr_chars = sum(len(seg.text.strip()) for seg in ocr_segs)
+                    total_chars += ocr_chars
+                    if total_chars > MAX_PDF_CHARS:
+                        raise ExtractionError("PDF extracted text exceeds the safety character limit.")
+                    if ocr_chars > 0:
+                        page.segments = ocr_segs
+                        page.char_count = ocr_chars
+                        page.text_source = "ocr"
+                        page.needs_ocr = False
+                    else:
+                        page.text_source = "image_only"
+                        page.needs_ocr = True
 
             # Pass 2: Detect margin printed folios and repeated running headers/footers.
             folios_by_page, chrome_by_page, trimmed_by_page = _detect_folios_and_chrome(pages)
@@ -1490,7 +1894,7 @@ def extract_pdf(path: Path) -> dict[str, Any]:
                         trimmed_text = _normalized(trimmed_raw)
                         if not trimmed_text:
                             continue
-                        seg = replace(seg, text=trimmed_text, raw_text=trimmed_raw)
+                        seg = replace(seg, text=trimmed_text, raw_text=trimmed_raw, ocr_subspans=None)
                     body_segs.append(seg)
                 body_segments_by_page.append(body_segs)
                 for seg in body_segs:
@@ -1537,6 +1941,19 @@ def extract_pdf(path: Path) -> dict[str, Any]:
             page_map: list[dict[str, Any]] = []
             image_only_pages: list[int] = []
             empty_pages: list[int] = []
+            ocr_pages: list[int] = []
+            low_confidence_pages: list[int] = []
+            low_confidence_text_pages: list[int] = []
+            low_confidence_folio_pages: list[int] = []
+            ocr_block_count = 0
+            low_confidence_block_count = 0
+            ocr_block_confs: list[float] = []
+            ocr_block_min_confs: list[float] = []
+            ocr_folio_confs: list[float] = []
+            # Track the 0-based ordinal timeline that native-only extraction would assign so
+            # unchanged native blocks keep durable IDs when OCR later fills an earlier page.
+            native_ordinal = 0
+            native_emitted_any = False
 
             for page_idx, page in enumerate(pages):
                 pdf_page = page.pdf_page
@@ -1547,8 +1964,26 @@ def extract_pdf(path: Path) -> dict[str, Any]:
                         "PDF index or layout position rather than a printed page; it was not used as printed page evidence."
                     )
                     pdf_label = None
-                folio = folios_by_page.get(page_idx)
+                folio = preserved_native_folios.get(page_idx) or folios_by_page.get(page_idx)
                 printed_evidence: dict[str, Any] | None = None
+
+                folio_is_ocr = bool(folio and folio.get("text_source") == "ocr")
+                folio_ocr_raw = (
+                    folio.get("ocr_confidence_raw", folio.get("ocr_confidence"))
+                    if folio_is_ocr
+                    else None
+                )
+                folio_ocr_low = bool(
+                    folio_is_ocr
+                    and isinstance(folio_ocr_raw, (int, float))
+                    and not isinstance(folio_ocr_raw, bool)
+                    and float(folio_ocr_raw) < low_confidence_threshold
+                )
+                folio_ocr_conf = (
+                    _round_confidence(float(folio_ocr_raw), low_confidence_threshold)
+                    if folio_is_ocr and isinstance(folio_ocr_raw, (int, float)) and not isinstance(folio_ocr_raw, bool)
+                    else None
+                )
 
                 if pdf_label and folio:
                     if pdf_label.strip().casefold() == folio["label"].strip().casefold():
@@ -1588,6 +2023,12 @@ def extract_pdf(path: Path) -> dict[str, Any]:
                         "status": "pending_verification",
                         "pdf_page": pdf_page,
                     }
+                    if folio_is_ocr:
+                        printed_evidence["text_source"] = "ocr"
+                        if folio_ocr_conf is not None:
+                            printed_evidence["ocr_confidence"] = folio_ocr_conf
+                        if folio_ocr_low:
+                            printed_evidence["ocr_low_confidence"] = True
 
                 ordered_segments, column_count = _order_page_segments(
                     body_segments_by_page[page_idx],
@@ -1598,28 +2039,69 @@ def extract_pdf(path: Path) -> dict[str, Any]:
                     median_body_size,
                     heading_size_levels,
                     outlines_by_page.get(page_idx, []),
+                    ocr_engine=ocr_result.engine if ocr_result else None,
+                    ocr_recognition_level=page.ocr_recognition_level or (ocr_result.recognition_level_used if ocr_result else None),
+                    low_confidence_threshold=low_confidence_threshold,
                 )
 
                 body_char_count = sum(len(item["text"].strip()) for item in page_blocks)
                 has_body_text = body_char_count > 0
+                page_has_ocr_body = has_body_text and page.text_source == "ocr"
+                page_has_native_body = has_body_text and page.text_source == "text_layer"
                 page_needs_ocr = (not has_body_text) and (page.image_count > 0 or page.has_inline_image)
+
+                page_ocr_blocks = [b for b in page_blocks if b.get("text_source") == "ocr"]
+                page_low_blocks = [b for b in page_ocr_blocks if (b.get("ocr") or {}).get("low_confidence")]
+                folio_evidence_low = bool(printed_evidence and printed_evidence.get("ocr_low_confidence"))
+                page_min_conf: float | None = None
+                if page_ocr_blocks:
+                    confs = [float(b["ocr"]["min_confidence"]) for b in page_ocr_blocks if isinstance(b.get("ocr"), dict)]
+                    if confs:
+                        page_min_conf = round(min(confs), 3)
+                    ocr_block_count += len(page_ocr_blocks)
+                    low_confidence_block_count += len(page_low_blocks)
+                    ocr_block_confs.extend(float(b["ocr"]["confidence"]) for b in page_ocr_blocks if isinstance(b.get("ocr"), dict))
+                    ocr_block_min_confs.extend(confs)
+                if page_low_blocks:
+                    low_confidence_text_pages.append(pdf_page)
+                if folio_evidence_low:
+                    low_confidence_folio_pages.append(pdf_page)
+                    if isinstance(folio_ocr_conf, (int, float)) and not isinstance(folio_ocr_conf, bool):
+                        fc_val = float(folio_ocr_conf)
+                        ocr_folio_confs.append(fc_val)
+                        page_min_conf = round(min(page_min_conf, fc_val), 3) if page_min_conf is not None else round(fc_val, 3)
+                if page_low_blocks or folio_evidence_low:
+                    low_confidence_pages.append(pdf_page)
 
                 if page_needs_ocr:
                     image_only_pages.append(pdf_page)
+                elif page_has_ocr_body:
+                    ocr_pages.append(pdf_page)
                 elif not has_body_text:
                     empty_pages.append(pdf_page)
 
-                page_map.append({
+                page_entry: dict[str, Any] = {
                     "pdf_page": pdf_page,
                     "pdf_page_label": pdf_label,
                     "detected_folio": folio["label"] if folio else None,
                     "printed_page_evidence": copy.deepcopy(printed_evidence),
                     "char_count": body_char_count,
-                    "has_text_layer": has_body_text,
+                    "has_text_layer": page_has_native_body,
                     "image_count": page.image_count,
                     "needs_ocr": page_needs_ocr,
                     "column_count": column_count,
-                })
+                }
+                if page.text_source != "text_layer" or page.ocr_attempted:
+                    page_entry["text_source"] = "image_only" if page_needs_ocr else page.text_source
+                    page_entry["ocr_applied"] = page_has_ocr_body
+                if page_ocr_blocks:
+                    page_entry["ocr_block_count"] = len(page_ocr_blocks)
+                    page_entry["ocr_low_confidence_blocks"] = len(page_low_blocks)
+                if folio_evidence_low:
+                    page_entry["ocr_low_confidence_folio"] = True
+                if page_min_conf is not None:
+                    page_entry["ocr_min_confidence"] = page_min_conf
+                page_map.append(page_entry)
 
                 if not page_blocks:
                     if page_needs_ocr:
@@ -1629,6 +2111,12 @@ def extract_pdf(path: Path) -> dict[str, Any]:
                         }
                         if printed_evidence is not None:
                             unreadable_locator["printed_page_evidence"] = copy.deepcopy(printed_evidence)
+                        cur_native = native_ordinal
+                        native_ordinal += 1
+                        native_emitted_any = True
+                        unreadable_extra: dict[str, Any] = {}
+                        if cur_native != len(output.blocks):
+                            unreadable_extra["stable_anchor_key"] = cur_native
                         output.emit(
                             "pagebreak",
                             "",
@@ -1637,30 +2125,89 @@ def extract_pdf(path: Path) -> dict[str, Any]:
                             unreadable_page=True,
                             needs_ocr=True,
                             page_evidence_pending=bool(printed_evidence),
+                            **unreadable_extra,
+                        )
+                    continue
+
+                if page_has_ocr_body:
+                    # Reserve the single unreadable-page slot this scanned page occupied pre-OCR.
+                    native_ordinal += 1
+                    native_emitted_any = True
+                    if output.blocks:
+                        break_locator: dict[str, Any] = {"pdf_page": pdf_page, "break_type": "pdf_page"}
+                        if printed_evidence is not None:
+                            break_locator["printed_page_evidence"] = copy.deepcopy(printed_evidence)
+                        output.emit(
+                            "pagebreak",
+                            "",
+                            break_locator,
+                            printed_page=False,
+                            page_evidence_pending=bool(printed_evidence),
+                            stable_anchor_key=f"ocr:p{pdf_page}:pagebreak",
+                        )
+                    for page_block_idx, item in enumerate(page_blocks, start=1):
+                        locator: dict[str, Any] = {"pdf_page": pdf_page, "block": page_block_idx}
+                        if item.get("column") is not None:
+                            locator["column"] = item["column"]
+                        if printed_evidence is not None:
+                            locator["printed_page_evidence"] = copy.deepcopy(printed_evidence)
+                        extra: dict[str, Any] = {
+                            "stable_anchor_key": f"ocr:p{pdf_page}:{page_block_idx}",
+                        }
+                        if "heading_evidence" in item:
+                            extra["heading_evidence"] = item["heading_evidence"]
+                        if item.get("text_source") == "ocr":
+                            extra["text_source"] = "ocr"
+                        if "ocr" in item:
+                            extra["ocr"] = item["ocr"]
+                        output.emit(
+                            item["kind"],
+                            item["text"],
+                            locator,
+                            level=item.get("level"),
+                            **extra,
                         )
                     continue
 
                 if output.blocks:
-                    break_locator: dict[str, Any] = {"pdf_page": pdf_page, "break_type": "pdf_page"}
+                    break_locator = {"pdf_page": pdf_page, "break_type": "pdf_page"}
                     if printed_evidence is not None:
                         break_locator["printed_page_evidence"] = copy.deepcopy(printed_evidence)
+                    pb_extra: dict[str, Any] = {}
+                    if native_emitted_any:
+                        cur_native = native_ordinal
+                        native_ordinal += 1
+                        if cur_native != len(output.blocks):
+                            pb_extra["stable_anchor_key"] = cur_native
+                    else:
+                        pb_extra["stable_anchor_key"] = f"native:p{pdf_page}:pagebreak"
                     output.emit(
                         "pagebreak",
                         "",
                         break_locator,
                         printed_page=False,
                         page_evidence_pending=bool(printed_evidence),
+                        **pb_extra,
                     )
 
                 for page_block_idx, item in enumerate(page_blocks, start=1):
-                    locator: dict[str, Any] = {"pdf_page": pdf_page, "block": page_block_idx}
+                    locator = {"pdf_page": pdf_page, "block": page_block_idx}
                     if item.get("column") is not None:
                         locator["column"] = item["column"]
                     if printed_evidence is not None:
                         locator["printed_page_evidence"] = copy.deepcopy(printed_evidence)
-                    extra: dict[str, Any] = {}
+                    cur_native = native_ordinal
+                    native_ordinal += 1
+                    native_emitted_any = True
+                    extra = {}
+                    if cur_native != len(output.blocks):
+                        extra["stable_anchor_key"] = cur_native
                     if "heading_evidence" in item:
                         extra["heading_evidence"] = item["heading_evidence"]
+                    if item.get("text_source") == "ocr":
+                        extra["text_source"] = "ocr"
+                    if "ocr" in item:
+                        extra["ocr"] = item["ocr"]
                     output.emit(
                         item["kind"],
                         item["text"],
@@ -1669,31 +2216,82 @@ def extract_pdf(path: Path) -> dict[str, Any]:
                         **extra,
                     )
 
-            pages_with_text = sum(1 for p in page_map if p["has_text_layer"])
+            pages_with_native_text = sum(1 for p in page_map if p["has_text_layer"])
+            pages_recognized_by_ocr = len(ocr_pages)
+            pages_with_text = pages_with_native_text + pages_recognized_by_ocr
             if pages_with_text == 0:
                 output.blocks.clear()
             pages_needing_ocr = len(image_only_pages)
+
             if pages_with_text == 0 and pages_needing_ocr > 0:
                 text_layer_status = "missing_needs_ocr"
-                output.warn(
-                    f"This PDF has no readable text layer ({pages_needing_ocr} of {page_count} "
-                    f"{'page appears' if pages_needing_ocr == 1 else 'pages appear'} to be image-only "
-                    "scans and require OCR)."
-                )
+                if ocr_result and ocr_result.status == "unavailable":
+                    detail = f" {ocr_result.unavailable_reason}" if ocr_result.unavailable_reason else ""
+                    output.warn(
+                        f"This PDF has no readable text layer ({pages_needing_ocr} of {page_count} "
+                        f"{'page appears' if pages_needing_ocr == 1 else 'pages appear'} to be image-only "
+                        f"scans and require OCR).{detail}"
+                    )
+                elif ocr_result and ocr_result.status in ("no_text_recognized", "completed"):
+                    output.warn(
+                        f"This PDF has no readable text layer ({pages_needing_ocr} of {page_count} "
+                        f"{'page appears' if pages_needing_ocr == 1 else 'pages appear'} to be image-only "
+                        "scans and require OCR; on-device OCR recognized no readable text on those pages)."
+                    )
+                else:
+                    output.warn(
+                        f"This PDF has no readable text layer ({pages_needing_ocr} of {page_count} "
+                        f"{'page appears' if pages_needing_ocr == 1 else 'pages appear'} to be image-only "
+                        "scans and require OCR)."
+                    )
             elif pages_with_text > 0 and pages_needing_ocr > 0:
                 text_layer_status = "partial"
                 output.warn(
-                    f"This PDF has partial text-layer coverage: {pages_needing_ocr} of {page_count} "
-                    f"{'page lacks' if pages_needing_ocr == 1 else 'pages lack'} a text layer and "
-                    "require OCR."
+                    f"This PDF has partial text coverage: {pages_needing_ocr} of {page_count} "
+                    f"{'page lacks' if pages_needing_ocr == 1 else 'pages lack'} recognized text and "
+                    "still require OCR."
                 )
-            elif pages_with_text > 0:
+            elif pages_recognized_by_ocr > 0 and pages_with_native_text > 0:
+                text_layer_status = "mixed_text_and_ocr"
+            elif pages_recognized_by_ocr > 0:
+                text_layer_status = "ocr"
+            elif pages_with_native_text > 0:
                 text_layer_status = "present"
             else:
                 text_layer_status = "empty"
                 output.warn(
                     "This PDF contains no extractable text layer (pages may be blank or vector outlines without embedded text)."
                 )
+
+            if ocr_result is not None:
+                if pages_recognized_by_ocr > 0:
+                    secs = ocr_result.duration_ms / 1000.0
+                    cache_note = " (cached)" if ocr_result.cached else ""
+                    output.warn(
+                        f"Text on {pages_recognized_by_ocr} of {page_count} "
+                        f"{'page was' if pages_recognized_by_ocr == 1 else 'pages were'} recognized "
+                        f"on-device via {ocr_result.engine} OCR in {secs:.2f}s{cache_note}; "
+                        "verify exact wording against the original scanned PDF before quoting."
+                    )
+                pct = int(round(low_confidence_threshold * 100))
+                if low_confidence_block_count > 0:
+                    output.warn(
+                        f"{low_confidence_block_count} OCR "
+                        f"{'block' if low_confidence_block_count == 1 else 'blocks'} across "
+                        f"{len(low_confidence_text_pages)} "
+                        f"{'page has' if len(low_confidence_text_pages) == 1 else 'pages have'} low "
+                        f"recognition confidence (< {pct}%) and "
+                        f"{'is' if low_confidence_block_count == 1 else 'are'} flagged for verification."
+                    )
+                if low_confidence_folio_pages:
+                    output.warn(
+                        f"Detected printed page {'folio' if len(low_confidence_folio_pages) == 1 else 'folios'} "
+                        f"on {len(low_confidence_folio_pages)} "
+                        f"{'page has' if len(low_confidence_folio_pages) == 1 else 'pages have'} low "
+                        f"OCR confidence (< {pct}%) and should be verified against the original scanned PDF."
+                    )
+                for w in ocr_result.warnings:
+                    output.warn(w)
 
             has_any_page_evidence = any(p["printed_page_evidence"] is not None for p in page_map)
             if pages_with_text > 0 and not has_any_page_evidence:
@@ -1702,24 +2300,66 @@ def extract_pdf(path: Path) -> dict[str, Any]:
                     "navigation aids only and are not printed page numbers."
                 )
 
-            output.metadata["pdf"] = {
+            pdf_metadata: dict[str, Any] = {
                 "page_count": page_count,
                 "has_page_labels_tree": has_page_labels_tree,
                 "text_layer_status": text_layer_status,
                 "needs_ocr": pages_needing_ocr > 0,
                 "pages_with_text": pages_with_text,
+                "pages_with_native_text": pages_with_native_text,
+                "pages_recognized_by_ocr": pages_recognized_by_ocr,
                 "pages_needing_ocr": pages_needing_ocr,
                 "image_only_pages": image_only_pages,
+                "ocr_pages": ocr_pages,
                 "empty_pages": empty_pages,
                 "has_outlines": bool(outlines),
                 "outlines": outlines[:500],
                 "page_map": page_map,
             }
+            if ocr_result is not None:
+                mean_conf = round(sum(ocr_block_confs) / len(ocr_block_confs), 3) if ocr_block_confs else None
+                all_min_confs = ocr_block_min_confs + ocr_folio_confs
+                min_conf = round(min(all_min_confs), 3) if all_min_confs else None
+                pdf_metadata["ocr"] = {
+                    "status": ocr_result.status,
+                    "engine": ocr_result.engine,
+                    "local_only": True,
+                    "recognition_level_requested": ocr_result.recognition_level_requested,
+                    "recognition_level_used": ocr_result.recognition_level_used,
+                    "fallback_reason": ocr_result.fallback_reason,
+                    "cached": ocr_result.cached,
+                    "duration_ms": ocr_result.duration_ms,
+                    "duration_seconds": round(ocr_result.duration_ms / 1000.0, 3),
+                    "pages_requested": len(ocr_result.requested_pages),
+                    "pages_recognized": pages_recognized_by_ocr,
+                    "recognized_pages": ocr_pages[:100],
+                    "empty_ocr_pages": ocr_result.empty_ocr_pages[:100],
+                    "failed_pages": ocr_result.failed_pages[:100],
+                    "timed_out_pages": ocr_result.timed_out_pages[:100],
+                    "skipped_limit_pages": ocr_result.skipped_limit_pages[:100],
+                    "low_confidence_threshold": low_confidence_threshold,
+                    "low_confidence_pages": low_confidence_pages[:100],
+                    "low_confidence_page_count": len(low_confidence_pages),
+                    "low_confidence_folio_pages": low_confidence_folio_pages[:100],
+                    "low_confidence_folio_page_count": len(low_confidence_folio_pages),
+                    "low_confidence_block_count": low_confidence_block_count,
+                    "ocr_block_count": ocr_block_count,
+                    "mean_confidence": mean_conf,
+                    "min_confidence": min_conf,
+                    "limits": copy.deepcopy(ocr_result.limits),
+                    "limits_hit": list(ocr_result.limits_hit),
+                    "unavailable_reason": ocr_result.unavailable_reason,
+                }
+
+            output.metadata["pdf"] = pdf_metadata
             output.metadata["coverage"] = {
-                "text_layer": pages_with_text > 0,
-                "all_pages_text_layer": page_count > 0 and pages_with_text == page_count,
+                "text_layer": pages_with_native_text > 0,
+                "all_pages_text_layer": page_count > 0 and pages_with_native_text == page_count,
+                "ocr_applied": pages_recognized_by_ocr > 0,
                 "ocr_needed": pages_needing_ocr > 0,
-                "image_text": False,
+                "image_text": pages_recognized_by_ocr > 0,
+                "all_pages_readable": page_count > 0 and pages_with_text == page_count,
+                "has_low_confidence_ocr": bool(low_confidence_pages),
                 "printed_page_evidence": has_any_page_evidence,
                 "outlines": bool(outlines),
             }
