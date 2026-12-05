@@ -32,6 +32,7 @@ import stat
 import tempfile
 from typing import Any
 
+from .ai_policy import MAX_JSON_DEPTH, PolicyConfigurationError
 from .projects import (
     MAX_TITLE,
     SCHEMA_VERSION as PROJECTS_SCHEMA_VERSION,
@@ -399,19 +400,24 @@ def _check_utf8_text(value: str, label: str) -> str:
     return value
 
 
-def _check_no_surrogates_recursive(obj: Any, label: str) -> None:
-    stack = [obj]
+def _check_no_surrogates_recursive(obj: Any, label: str, *, max_depth: int = MAX_JSON_DEPTH) -> None:
+    stack: list[tuple[Any, int]] = [(obj, 0)]
     while stack:
-        current = stack.pop()
+        current, depth = stack.pop()
+        if depth > max_depth:
+            raise PolicyConfigurationError(f'{label} exceeds maximum JSON nesting depth ({max_depth}).')
         if isinstance(current, str):
             _check_utf8_text(current, label)
         elif isinstance(current, dict):
+            next_depth = depth + 1
             for k, v in current.items():
                 if isinstance(k, str):
                     _check_utf8_text(k, label)
-                stack.append(v)
+                stack.append((v, next_depth))
         elif isinstance(current, list):
-            stack.extend(current)
+            next_depth = depth + 1
+            for item in current:
+                stack.append((item, next_depth))
 
 
 def _is_non_bool_int(value: Any) -> bool:
@@ -507,25 +513,32 @@ def _load_projects_store_strict(lib) -> dict[str, Any]:
     try:
         text = raw_bytes.decode('utf-8')
     except UnicodeDecodeError:
-        raise ValueError('The private projects store must be valid UTF-8 text.') from None
+        raise PolicyConfigurationError('The private projects store must be valid UTF-8 text.') from None
     try:
         parsed = json.loads(text, parse_constant=_reject_json_constant)
     except json.JSONDecodeError as exc:
-        raise ValueError(f'The private projects store contains invalid JSON: {exc.msg}.') from None
+        raise PolicyConfigurationError(f'The private projects store contains invalid JSON: {exc.msg}.') from None
     except RecursionError:
-        raise ValueError('The private projects store contains excessively nested JSON.') from None
+        raise PolicyConfigurationError('The private projects store contains excessively nested JSON.') from None
     except ValueError as exc:
-        raise ValueError(f'The private projects store contains invalid JSON: {exc}.') from None
+        raise PolicyConfigurationError(f'The private projects store contains invalid JSON: {exc}.') from None
     if not isinstance(parsed, dict):
-        raise ValueError('The private projects store must be a JSON object.')
-    _check_no_surrogates_recursive(parsed, 'Private projects store')
+        raise PolicyConfigurationError('The private projects store must be a JSON object.')
+    try:
+        _check_no_surrogates_recursive(parsed, 'Private projects store')
+    except PolicyConfigurationError:
+        raise
+    except ValueError as exc:
+        raise PolicyConfigurationError(str(exc)) from None
     return validate_projects_store_data(parsed)
 
 
 def _flush_all_pending_work_records_locked(lib, store: dict[str, Any], *, force: bool = False) -> bool:
-    """Flush any pending work-record governance events on existing projects (caller holds writer(lib.state))."""
+    """Flush any pending work-record deletion or governance events on existing projects (caller holds writer(lib.state))."""
     pending_projects = [
-        proj for proj in store['projects'].values() if proj.get('work_record_pending_event')
+        proj
+        for proj in store['projects'].values()
+        if proj.get('work_record_pending_delete') or proj.get('work_record_pending_event')
     ]
     if not pending_projects:
         return False

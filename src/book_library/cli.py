@@ -713,7 +713,6 @@ def run(args):
                     return checkpoint.apply_usage_record_bounds(raw_result,work_id=resolved_wid)
                 return raw_result
             if args.action=='import':
-                _forbid(set(), allow_path=True)
                 from .agent_checkpoint import assert_author_only_cli
                 agent_actor=_resolve_cli_agent_actor(args)
                 assert_author_only_cli(
@@ -721,8 +720,24 @@ def run(args):
                     action_label='importing bulk research-use events',
                     agent_name=agent_actor.name if agent_actor is not None else None,
                 )
+                _forbid(set(), allow_path=True)
                 from .usage_import import import_usage
                 return import_usage(lib,args.path)
+            if args.action in ('migrate-propose','migrate-validate','migrate-apply','migrate-rollback','migrate-status'):
+                from .agent_checkpoint import assert_author_only_cli
+                agent_actor=_resolve_cli_agent_actor(args)
+                migrate_action_labels={
+                    'migrate-propose': 'proposing and writing research-use migration plans',
+                    'migrate-validate': 'inspecting cross-project research-use migration plans',
+                    'migrate-apply': 'applying research-use label migrations and modifying projects or usage history',
+                    'migrate-rollback': 'rolling back research-use label migrations and restoring library state',
+                    'migrate-status': 'inspecting cross-project research-use migration status and history',
+                }
+                assert_author_only_cli(
+                    f'usage {args.action}',
+                    action_label=migrate_action_labels[args.action],
+                    agent_name=agent_actor.name if agent_actor is not None else None,
+                )
             if args.action=='migrate-propose':
                 _forbid({'--rules', '--out', '--include-unassigned'})
                 return lib.propose_usage_migration(rules_path=args.rules, out=args.out, include_unassigned=args.include_unassigned)
