@@ -3241,7 +3241,6 @@ def test_bounded_archive_reads_retry_sync_metadata_discovery_resumable_partial_a
     retried = sync_store.import_conversation(ag_src, title='Post-Rename Retry Sync')
     assert retried['already_imported'] is True
     assert conv_root in retry_fsync_targets
-    assert sync_store.base_dir in retry_fsync_targets
     monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
 
     # 3. Metadata-only discovery in get_project_work_record & list_conversations(verify_content=False) avoids reading transcript.jsonl
@@ -3666,15 +3665,16 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     cm_md = surr_store.export_markdown('proj_cm_marker')
     cm_html = surr_store.export_html('proj_cm_marker')
     cm_expected = [
-        ('response_item.message', True),
-        ('event_msg.user_message', False),
-        ('response_item.message', True),
-        ('event_msg.agent_message', False),
+        ('response_item.message', '[non-UTF-8 escaped: Prompt \\ud801]', True),
+        ('event_msg.user_message', '[non-UTF-8 escaped: Prompt \\ud801]', False),
+        ('response_item.message', '[non-UTF-8 escaped: \\ud800]', True),
+        ('event_msg.agent_message', '[non-UTF-8 escaped: \\ud800]', False),
     ]
     for blocks in (_md_turn_blocks(cm_md), _html_turn_blocks(cm_html)):
         assert len(blocks) == len(cm_expected)
-        for block, (rec_type, expect_warn) in zip(blocks, cm_expected, strict=True):
+        for block, (rec_type, body_text, expect_warn) in zip(blocks, cm_expected, strict=True):
             assert rec_type in block
+            assert body_text in block
             assert (surr_note in block) is expect_warn
 
     # 1c. Codex compacted, function_call (raw str args), and item_completed tool turns propagate
@@ -3742,8 +3742,10 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
             assert marker in block
             assert (surr_note in block) is expect_warn
 
-    # 1e. Codex structured fallback content never suppresses a literal user/assistant/item_completed prompt
-    #     with the same JSON text, while plain string <-> input_text/output_text and structured <-> structured still match.
+    # 1e. Codex mirror keys preserve per-part types and boundaries: structured fallback content (including
+    #     mixed lists like [{"shared": 0}, {"x": 1}] vs [{"shared": 0}, '{"x": 1}'] and media/encrypted parts)
+    #     never suppresses literal prompts, while plain strings <-> input_text/output_text and identical
+    #     structured lists still deduplicate cleanly.
     codex_struct_mirror_src = tmp_path / 'codex_structured_vs_literal_mirror.jsonl'
     codex_struct_mirror_src.write_bytes(
         (
@@ -3753,11 +3755,15 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
             '{"timestamp":"2026-12-01T16:45:03Z","type":"response_item","payload":{"type":"message","role":"assistant","content":{"y":"ok"}}}\n'
             '{"timestamp":"2026-12-01T16:45:04Z","type":"event_msg","payload":{"type":"agent_message","message":"{\\"y\\": \\"ok\\"}"}}\n'
             '{"timestamp":"2026-12-01T16:45:05Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","content":"{\\"y\\": \\"ok\\"}"}}}\n'
-            '{"timestamp":"2026-12-01T16:45:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Plain match"}]}}\n'
-            '{"timestamp":"2026-12-01T16:45:07Z","type":"event_msg","payload":{"type":"user_message","message":"Plain match"}}\n'
-            '{"timestamp":"2026-12-01T16:45:08Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"input_text","text":"Plain match"}]}}}\n'
-            '{"timestamp":"2026-12-01T16:45:09Z","type":"response_item","payload":{"type":"message","role":"user","content":{"z":1}}}\n'
-            '{"timestamp":"2026-12-01T16:45:10Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":{"z":1}}}}\n'
+            '{"timestamp":"2026-12-01T16:45:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Part A"},{"type":"input_text","text":"Part B"}]}}\n'
+            '{"timestamp":"2026-12-01T16:45:07Z","type":"event_msg","payload":{"type":"user_message","message":"Part A\\n\\nPart B"}}\n'
+            '{"timestamp":"2026-12-01T16:45:08Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"input_text","text":"Part A"},{"type":"input_text","text":"Part B"}]}}}\n'
+            '{"timestamp":"2026-12-01T16:45:09Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"shared":0},{"x":1}]}}\n'
+            '{"timestamp":"2026-12-01T16:45:10Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"shared":0},"{\\"x\\": 1}"]}}}\n'
+            '{"timestamp":"2026-12-01T16:45:11Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"shared":0},{"x":1}]}}\n'
+            '{"timestamp":"2026-12-01T16:45:12Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","content":[{"shared":0},{"x":1}]}}}\n'
+            '{"timestamp":"2026-12-01T16:45:13Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"chart.png"}]}}\n'
+            '{"timestamp":"2026-12-01T16:45:14Z","type":"event_msg","payload":{"type":"user_message","message":"[Attached media: chart.png]"}}\n'
         ).encode('utf-8')
     )
     parsed_sm = detect_and_parse_transcript(codex_struct_mirror_src.read_bytes(), fmt='codex')
@@ -3769,10 +3775,24 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         'event_msg.item_completed.AgentMessage',
         'response_item.message',
         'response_item.message',
+        'event_msg.item_completed.UserMessage',
+        'response_item.message',
+        'response_item.message',
+        'event_msg.user_message',
     ]
-    assert parsed_sm.user_prompt_count == 4  # structured x, literal x, Plain match, structured z
-    assert parsed_sm.assistant_response_count == 3  # structured y, event_msg literal y, item_completed literal y
-    assert parsed_sm.telemetry_record_count == 4  # session_meta + 2 Plain match mirrors + 1 structured z mirror
+    assert parsed_sm.user_prompt_count == 7
+    assert parsed_sm.assistant_response_count == 4
+    assert parsed_sm.telemetry_record_count == 4  # session_meta + 2 Part A/B mirrors + 1 identical structured assistant mirror
+    sm_cid = surr_store.import_conversation(codex_struct_mirror_src, fmt='codex', title='Typed Mirror Keys')['conversation']['conversation_id']
+    surr_store.link_conversation(sm_cid, ['proj_sm_keys'])
+    for blocks in (
+        _md_turn_blocks(surr_store.export_markdown('proj_sm_keys')),
+        _html_turn_blocks(surr_store.export_html('proj_sm_keys')),
+    ):
+        assert len(blocks) == 11
+        assert 'response_item.message' in blocks[6] and 'shared' in blocks[6]
+        assert 'event_msg.item_completed.UserMessage' in blocks[7] and 'shared' in blocks[7]
+        assert 'event_msg.user_message' in blocks[10] and '[Attached media: chart.png]' in blocks[10]
 
     # 2. Completed Codex Plan is NEVER suppressed merely because an assistant message shares identical text
     #    (while confirmed AgentMessage mirrors stay suppressed), summary labels include suppressed mirrors
@@ -3859,9 +3879,15 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     assert plan_md.count(expected_md_path) == 3
     assert plan_html.count(f'<code>{str(codex_plan_src)}</code>') == 3
 
-    # 3. Parent-directory sync retry: if first import creates sandbox/records/_conversations and
-    #    _fsync_dir(sandbox) [base_dir.parent] fails, retry re-syncs base_dir.parent, base_dir, and conv_root
-    #    on BOTH new-publication retries and deduplicated retries!
+    # 3. Parent-directory setup durability & retry vs routine-append independence:
+    #    - Failed store setup (mkdir sandbox/records before .dir-ready) leaves directories visible;
+    #      retry re-syncs base_dir.parent, base_dir, and conv_root before writing .dir-ready.
+    #    - Multi-level newly created library root (sandbox/new-library/.library/work-records) re-syncs
+    #      every ancestor on retry for both new-publication and incomplete-setup deduplicated retries,
+    #      and propagates EACCES/EPERM/EROFS ancestor sync errors on both paths.
+    #    - Failed new-record parent sync after mkdir(proj_new_sync) re-syncs base_dir on retry and persists the link.
+    #    - Once setup is complete (.dir-ready present), routine append(), recover(), unlink_conversation(),
+    #      and import_conversation() stay independent of unrelated ancestor sync failures (EIO).
     ag_src = _synthetic_antigravity_transcript(tmp_path / 'r2_ag.jsonl')
     cx_src = _synthetic_codex_session(tmp_path / 'r2_cx.jsonl')
     sandbox_dir = tmp_path / 'parent-sync-sandbox'
@@ -3869,12 +3895,11 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     parent_sync_store = WorkRecordStore(sandbox_dir / 'records')
     real_fsync_dir = store_mod._fsync_dir
     sandbox_sync_failed = False
-    dedup_sandbox_failed = False
     retry_synced_dirs: list[Path] = []
 
     def fail_first_sandbox_sync(path: Path):
         nonlocal sandbox_sync_failed
-        if path == sandbox_dir and not sandbox_sync_failed and (parent_sync_store.base_dir / CONVERSATIONS_DIRNAME).exists():
+        if path == sandbox_dir and not sandbox_sync_failed and parent_sync_store.base_dir.exists():
             sandbox_sync_failed = True
             raise OSError(errno.EIO, 'Simulated base_dir.parent fsync failure after mkdir')
         retry_synced_dirs.append(path)
@@ -3884,54 +3909,29 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     with pytest.raises(OSError, match='Simulated base_dir.parent fsync failure'):
         parent_sync_store.import_conversation(ag_src, title='Parent Sync Retry')
     assert sandbox_sync_failed is True
-    assert (parent_sync_store.base_dir / CONVERSATIONS_DIRNAME).exists()
+    assert parent_sync_store.base_dir.exists()
+    assert not (parent_sync_store.base_dir / store_mod.DIR_READY_FILENAME).exists()
     retry_synced_dirs.clear()
     parent_res = parent_sync_store.import_conversation(ag_src, title='Parent Sync Retry')
     assert parent_res['already_imported'] is False
-    assert sandbox_dir in retry_synced_dirs
-    assert parent_sync_store.base_dir in retry_synced_dirs
-    assert (parent_sync_store.base_dir / CONVERSATIONS_DIRNAME) in retry_synced_dirs
-
-    # Deduplicated retry after post-rename base_dir.parent fsync failure also re-syncs base_dir.parent!
-    cx_expected_cid = f'conv_{hashlib.sha256(cx_src.read_bytes()).hexdigest()[:24]}'
-
-    def fail_post_rename_sandbox_sync(path: Path):
-        nonlocal dedup_sandbox_failed
-        if (
-            path == sandbox_dir
-            and not dedup_sandbox_failed
-            and (parent_sync_store.base_dir / CONVERSATIONS_DIRNAME / cx_expected_cid).exists()
-        ):
-            dedup_sandbox_failed = True
-            raise OSError(errno.EIO, 'Simulated post-rename base_dir.parent fsync failure')
-        retry_synced_dirs.append(path)
-        return real_fsync_dir(path)
-
-    monkeypatch.setattr(store_mod, '_fsync_dir', fail_post_rename_sandbox_sync)
-    with pytest.raises(OSError, match='Simulated post-rename base_dir.parent fsync failure'):
-        parent_sync_store.import_conversation(cx_src, title='Dedup Parent Sync Retry')
-    assert dedup_sandbox_failed is True
-    retry_synced_dirs.clear()
-    dedup_res = parent_sync_store.import_conversation(cx_src, title='Dedup Parent Sync Retry')
-    assert dedup_res['already_imported'] is True
+    assert (parent_sync_store.base_dir / store_mod.DIR_READY_FILENAME).exists()
     assert sandbox_dir in retry_synced_dirs
     assert parent_sync_store.base_dir in retry_synced_dirs
     assert (parent_sync_store.base_dir / CONVERSATIONS_DIRNAME) in retry_synced_dirs
 
     # Multi-level newly created library root: sandbox/new-library/.library/work-records.
-    # If syncing sandbox (parent of newly created new-library) fails on first import, BOTH new-publication
-    # retry and deduplicated retry re-sync every ancestor including new-library and sandbox!
+    # If syncing sandbox (parent of newly created new-library) fails during setup, BOTH new-publication
+    # retry and incomplete-setup deduplicated retry re-sync every ancestor including new-library and sandbox!
     deep_sandbox = tmp_path / 'deep-ancestor-sandbox'
     deep_sandbox.mkdir()
     deep_lib_root = deep_sandbox / 'new-library'
     deep_dotlib = deep_lib_root / '.library'
     deep_store = WorkRecordStore(deep_dotlib / 'work-records')
     deep_first_failed = False
-    deep_dedup_failed = False
 
     def fail_deep_sandbox_mkdir_sync(path: Path):
         nonlocal deep_first_failed
-        if path == deep_sandbox and not deep_first_failed and (deep_store.base_dir / CONVERSATIONS_DIRNAME).exists():
+        if path == deep_sandbox and not deep_first_failed and deep_store.base_dir.exists():
             deep_first_failed = True
             raise OSError(errno.EIO, 'Simulated deep ancestor sandbox fsync failure')
         retry_synced_dirs.append(path)
@@ -3941,6 +3941,7 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     with pytest.raises(OSError, match='Simulated deep ancestor sandbox fsync failure'):
         deep_store.import_conversation(ag_src, title='Deep Ancestor Retry')
     assert deep_first_failed is True
+    assert not (deep_store.base_dir / store_mod.DIR_READY_FILENAME).exists()
     retry_synced_dirs.clear()
     deep_res = deep_store.import_conversation(ag_src, title='Deep Ancestor Retry')
     assert deep_res['already_imported'] is False
@@ -3953,25 +3954,15 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     ):
         assert ancestor in retry_synced_dirs, ancestor
 
-    def fail_deep_sandbox_post_rename(path: Path):
-        nonlocal deep_dedup_failed
-        if (
-            path == deep_sandbox
-            and not deep_dedup_failed
-            and (deep_store.base_dir / CONVERSATIONS_DIRNAME / cx_expected_cid).exists()
-        ):
-            deep_dedup_failed = True
-            raise OSError(errno.EIO, 'Simulated deep post-rename sandbox fsync failure')
-        retry_synced_dirs.append(path)
-        return real_fsync_dir(path)
-
-    monkeypatch.setattr(store_mod, '_fsync_dir', fail_deep_sandbox_post_rename)
-    with pytest.raises(OSError, match='Simulated deep post-rename sandbox fsync failure'):
-        deep_store.import_conversation(cx_src, title='Deep Ancestor Dedup Retry')
-    assert deep_dedup_failed is True
+    # Deduplicated retry when store setup marker is missing (incomplete prior setup) also re-syncs all ancestors!
+    deep_store.import_conversation(cx_src, title='Deep Ancestor Dedup Seed')
+    (deep_store.base_dir / store_mod.DIR_READY_FILENAME).unlink()
     retry_synced_dirs.clear()
+    monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (retry_synced_dirs.append(p), real_fsync_dir(p))[1])
     deep_dedup_res = deep_store.import_conversation(cx_src, title='Deep Ancestor Dedup Retry')
+    monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
     assert deep_dedup_res['already_imported'] is True
+    assert (deep_store.base_dir / store_mod.DIR_READY_FILENAME).exists()
     for ancestor in (
         deep_store.base_dir / CONVERSATIONS_DIRNAME,
         deep_store.base_dir,
@@ -3980,12 +3971,13 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         deep_sandbox,
     ):
         assert ancestor in retry_synced_dirs, ancestor
-    monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
 
-    # Ancestor sync errors (EACCES, EPERM, EROFS) above base_dir.parent MUST propagate in
-    # _fsync_archive_dirs on BOTH new publication (post-rename) AND deduplicated retries.
-    deep_conv_root = deep_store.base_dir / CONVERSATIONS_DIRNAME
+    # Ancestor sync errors (EACCES, EPERM, EROFS) above base_dir.parent MUST propagate during
+    # setup on BOTH new publication AND incomplete-setup deduplicated retries.
     for idx_err, err_code in enumerate((errno.EACCES, errno.EPERM, errno.EROFS)):
+        err_sandbox = tmp_path / f'err-ancestor-sandbox-{idx_err}'
+        err_sandbox.mkdir()
+        err_store = WorkRecordStore(err_sandbox / 'new-library' / '.library' / 'work-records')
         new_pub_src = _write_jsonl(
             tmp_path / f'ancestor_err_pub_{idx_err}.jsonl',
             [
@@ -3998,38 +3990,32 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
                 },
             ],
         )
-        new_pub_cid = f'conv_{hashlib.sha256(new_pub_src.read_bytes()).hexdigest()[:24]}'
 
-        def fail_new_pub_archive_ancestor(path: Path, _code: int = err_code, _cid: str = new_pub_cid):
-            if path == deep_sandbox and (deep_conv_root / _cid).exists():
-                raise OSError(_code, f'Simulated post-rename ancestor sync failure {_code}')
+        def fail_setup_ancestor(path: Path, _code: int = err_code, _target: Path = err_sandbox):
+            if path == _target:
+                raise OSError(_code, f'Simulated setup ancestor sync failure {_code}')
             return real_fsync_dir(path)
 
-        monkeypatch.setattr(store_mod, '_fsync_dir', fail_new_pub_archive_ancestor)
+        monkeypatch.setattr(store_mod, '_fsync_dir', fail_setup_ancestor)
         with pytest.raises(OSError) as new_pub_exc:
-            deep_store.import_conversation(new_pub_src, title=f'New Pub Err {idx_err}')
+            err_store.import_conversation(new_pub_src, title=f'New Pub Err {idx_err}')
         assert new_pub_exc.value.errno == err_code
-        assert (deep_conv_root / new_pub_cid).exists()
+        assert not (err_store.base_dir / store_mod.DIR_READY_FILENAME).exists()
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
 
-        conv_root_synced = False
-
-        def fail_dedup_archive_ancestor(path: Path, _code: int = err_code):
-            nonlocal conv_root_synced
-            if path == deep_conv_root:
-                conv_root_synced = True
-            if path == deep_sandbox and conv_root_synced:
-                raise OSError(_code, f'Simulated dedup ancestor sync failure {_code}')
-            return real_fsync_dir(path)
-
-        monkeypatch.setattr(store_mod, '_fsync_dir', fail_dedup_archive_ancestor)
+        # Seed archive on disk, remove .dir-ready to simulate incomplete prior setup, and verify
+        # deduplicated retry propagates the exact ancestor error instead of reporting success.
+        err_store.import_conversation(cx_src, title=f'Dedup Err Seed {idx_err}')
+        (err_store.base_dir / store_mod.DIR_READY_FILENAME).unlink()
+        monkeypatch.setattr(store_mod, '_fsync_dir', fail_setup_ancestor)
         with pytest.raises(OSError) as dedup_err_exc:
-            deep_store.import_conversation(cx_src, title='Dedup Err Propagates')
+            err_store.import_conversation(cx_src, title=f'Dedup Err Retry {idx_err}')
         assert dedup_err_exc.value.errno == err_code
-        assert conv_root_synced is True
+        assert not (err_store.base_dir / store_mod.DIR_READY_FILENAME).exists()
         monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
 
     # Failed parent sync after creating a new record directory (mkdir base_dir/proj_new_sync)
-    # leaves proj_new_sync visible; retry MUST re-sync base_dir before acknowledging the link!
+    # leaves proj_new_sync visible without .dir-ready; retry MUST re-sync base_dir and persist the link!
     rec_parent_store = WorkRecordStore(tmp_path / 'rec-parent-retry-records')
     rec_parent_cid = rec_parent_store.import_conversation(ag_src, title='Record Parent Retry')['conversation']['conversation_id']
     rec_parent_failed = False
@@ -4049,12 +4035,50 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         rec_parent_store.link_conversation(rec_parent_cid, ['proj_new_sync'])
     assert rec_parent_failed is True
     assert rec_target_dir.exists()
+    assert not (rec_target_dir / store_mod.DIR_READY_FILENAME).exists()
     rec_parent_retry_syncs.clear()
     rec_retry_res = rec_parent_store.link_conversation(rec_parent_cid, ['proj_new_sync'])
     monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
     assert rec_retry_res['linked_record_ids'] == ['proj_new_sync']
     assert rec_parent_store.base_dir in rec_parent_retry_syncs
-    assert rec_parent_store.verify('proj_new_sync').valid is True
+    assert (rec_target_dir / store_mod.DIR_READY_FILENAME).exists()
+    persisted_proj = rec_parent_store.inspect('proj_new_sync')
+    assert persisted_proj['verification']['valid'] is True
+    assert [c['conversation_id'] for c in persisted_proj['linked_conversations']] == [rec_parent_cid]
+
+    # Once setup is complete (.dir-ready present on base_dir and proj_new_sync), routine append(),
+    # recover(), unlink_conversation(), and import_conversation() do NOT depend on unchanged
+    # base_dir or higher ancestor syncs (even when those ancestors fail with EIO)!
+    def fail_unrelated_ancestors(path: Path):
+        if path == rec_parent_store.base_dir or path in rec_parent_store.base_dir.parents:
+            raise OSError(errno.EIO, 'Simulated unrelated ancestor sync failure')
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(store_mod, '_fsync_dir', fail_unrelated_ancestors)
+    routine_entry = rec_parent_store.append(
+        'proj_new_sync',
+        actor=Actor.user(),
+        entry_type='author_note',
+        summary='Routine append stays independent of unchanged ancestors.',
+    )
+    assert routine_entry.seq == 2
+    rec_check = rec_parent_store.recover('proj_new_sync')
+    assert rec_check.valid is True
+    assert rec_check.entry_count == 2
+    routine_unlink = rec_parent_store.unlink_conversation(rec_parent_cid, ['proj_new_sync'], reason='routine check')
+    assert routine_unlink['unlinked_record_ids'] == ['proj_new_sync']
+    routine_imp = rec_parent_store.import_conversation(cx_src, title='Routine Import Independent Of Ancestors')
+    assert routine_imp['already_imported'] is False
+    monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+
+    # Symlinked setup marker fails closed as a non-ordinary file.
+    sym_marker_store = WorkRecordStore(tmp_path / 'sym-marker-records')
+    sym_marker_store.base_dir.mkdir(parents=True)
+    dummy_marker = tmp_path / 'dummy-marker-target'
+    dummy_marker.write_text('1\n', encoding='utf-8')
+    (sym_marker_store.base_dir / store_mod.DIR_READY_FILENAME).symlink_to(dummy_marker)
+    with pytest.raises(ValueError, match='setup marker must be an ordinary file'):
+        sym_marker_store.append('proj_sym_marker', actor=Actor.user(), entry_type='author_note', summary='Blocked.')
 
     # 4. Excessively nested meta.json (< 1 MiB) reports conversation_archive_corrupt instead of crashing with RecursionError.
     nest_store = WorkRecordStore(tmp_path / 'nest-meta-records')
@@ -4255,14 +4279,17 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     rb_res_b_dir = pstat_store.base_dir / 'proj_rbr_b'
     rb_res_c_dir = pstat_store.base_dir / 'proj_rbr_c'
     pstat_store.link_conversation(pstat_cid, ['proj_rbr_a'])
+    rbr_stage_c_failed = False
 
     def fail_rbr_stage_c(path: Path, payload: dict, *, on_replaced=None):
+        nonlocal rbr_stage_c_failed
         if path.parent == rb_res_c_dir and path.name == PENDING_FILENAME:
+            rbr_stage_c_failed = True
             raise OSError(errno.EIO, 'Simulated resume Phase 1 staging failure on C')
         return real_atomic_write(path, payload, on_replaced=on_replaced)
 
     def fail_rbr_rollback_b(path: Path):
-        if path == rb_res_b_dir and not (rb_res_b_dir / PENDING_FILENAME).exists():
+        if rbr_stage_c_failed and path == rb_res_b_dir and not (rb_res_b_dir / PENDING_FILENAME).exists():
             raise OSError(errno.EIO, 'Simulated resume Phase 1 rollback sync failure on B')
         return real_fsync_dir(path)
 

@@ -76,6 +76,7 @@ LOG_FILENAME = 'entries.jsonl'
 HEAD_FILENAME = 'head.json'
 PENDING_FILENAME = 'pending.json'
 LOCK_FILENAME = '.lock'
+DIR_READY_FILENAME = '.dir-ready'
 _STAGING_PREFIX = '.importing-'
 MAX_CONVERSATION_META_BYTES = 1 * 1024 * 1024  # 1 MiB ceiling for immutable meta.json
 _T = TypeVar('_T')
@@ -293,6 +294,49 @@ def _fsync_dir(path: Path) -> None:
         os.close(dir_fd)
 
 
+def _has_ordinary_ready_marker(directory: Path, label: str = 'Work-record directory') -> bool:
+    """Return True iff ``directory`` contains an ordinary durable setup-completion marker."""
+    dir_fd = _open_ordinary_dir_fd(directory, label, allow_missing_tail=True)
+    if dir_fd is None:
+        return False
+    try:
+        try:
+            st = os.lstat(DIR_READY_FILENAME, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return False
+    finally:
+        os.close(dir_fd)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError('Work-record setup marker must be an ordinary file.')
+    return True
+
+
+def _write_ready_marker(directory: Path) -> None:
+    """Atomically record that ``directory`` and its parent entries are durably synced."""
+    marker_path = directory / DIR_READY_FILENAME
+    _assert_ordinary_file(marker_path, 'Work-record setup marker')
+    fd, temp_name = tempfile.mkstemp(prefix='.' + DIR_READY_FILENAME + '.', dir=directory)
+    temp_removed = False
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            fd = -1
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(b'1\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, marker_path)
+        temp_removed = True
+        _fsync_dir(directory)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if not temp_removed:
+            try:
+                os.unlink(temp_name)
+            except FileNotFoundError:
+                pass
+
+
 def _cleanup_stale_staging_dirs(conv_root: Path) -> None:
     """Remove abandoned hidden staging directories left by an interrupted conversation import."""
     dir_fd = _open_ordinary_dir_fd(conv_root, 'Conversation archive directory', allow_missing_tail=False)
@@ -483,10 +527,23 @@ class WorkRecordStore:
             cursor = cursor.parent
             depth += 1
 
-    def _fsync_archive_dirs(self, conv_root: Path) -> None:
-        """Flush archive root, store directory, and same-mount ancestor directory entries to stable storage."""
-        _fsync_dir(conv_root)
+    def _ensure_store_ready(self) -> None:
+        """Ensure ``self.base_dir`` and its same-mount ancestors are durably synced once."""
+        _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
+        if _has_ordinary_ready_marker(self.base_dir, 'Work-record store directory'):
+            return
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
         self._fsync_store_ancestors()
+        _write_ready_marker(self.base_dir)
+
+    def _fsync_archive_dirs(self, conv_root: Path) -> None:
+        """Flush archive root (and incomplete store setup ancestors, if any) to stable storage."""
+        self._ensure_store_ready()
+        if not _has_ordinary_ready_marker(conv_root, 'Conversation archive directory'):
+            _fsync_dir(conv_root.parent)
+            _write_ready_marker(conv_root)
+        _fsync_dir(conv_root)
 
     def _conversations_root(self) -> Path:
         _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
@@ -550,11 +607,12 @@ class WorkRecordStore:
     ) -> Iterator[None]:
         _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
         _assert_ordinary_dir(target_dir, label)
-        target_dir.mkdir(parents=True, exist_ok=True)
-        _assert_ordinary_dir(target_dir, label)
-        if target_dir.parent != self.base_dir:
+        self._ensure_store_ready()
+        if not _has_ordinary_ready_marker(target_dir, label):
+            target_dir.mkdir(parents=True, exist_ok=True)
+            _assert_ordinary_dir(target_dir, label)
             _fsync_dir(target_dir.parent)
-        self._fsync_store_ancestors()
+            _write_ready_marker(target_dir)
         lock_path = target_dir / LOCK_FILENAME
         lock_fd = _open_ordinary_file(
             lock_path,
