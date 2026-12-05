@@ -116,15 +116,22 @@ current context format, commands, automatic-review policy, and resume workflow.
    the actual record ID, observed catalog metadata, and bounded inspection
    evidence in the shared intake context. Keep catalog claims and actual-copy
    observations separate. Do not relabel a print ISBN as an export identifier.
-2. Run `library intake --path /absolute/book/folder --context /absolute/context.json --json`.
+2. Hand off the intake submission to the author: `intake` mutations (`add`,
+   `review`, `pause`, `resume`, `undo`) are author-only when
+   `LIBRARY_AGENT_NAME` is set (`code: "policy_refused"`). In an agent
+   session, prepare the verified book folder and `/absolute/context.json`,
+   present the exact command for the author to run directly without
+   `LIBRARY_AGENT_NAME` (or submit via the Reading Room UI):
+   `library intake --path /absolute/book/folder --context /absolute/context.json --json`
+   (adding `--review-metadata`, `--no-review-metadata`, `--local-only`, or
+   `--ai-permission local-only` when requested).
    This registers durable intake using the library's already-approved settings.
-   Automatic metadata review follows the saved future-intake default; explicitly
-   use `--review-metadata`, `--no-review-metadata`, or `--local-only` when the user
-   requests an override. New libraries have paid features off. A download request
+   New libraries have paid features off. A download request
    does not authorize enabling paid features or changing spending limits. It returns a
    stable intake ID and progress URL. Ordinary `sync` alone does not authorize
    this review. Do not bypass intake with direct `annotate` enrichment.
-3. Use `library intake status INTAKE_ID --json` and the returned progress page
+3. Once the author submits intake, use `library intake status INTAKE_ID --json`
+   (which works in agent mode) and share the returned progress page link
    to check extraction, exact search, semantic indexing, and review separately.
    The local service reviews book details first and tracks every indexed
    heading. The book can be searchable while section review is still running.

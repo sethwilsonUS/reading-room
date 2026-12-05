@@ -18,10 +18,10 @@ Use a specific phrase for a direct wording search. With semantic search enabled,
 For agents and scripts, `--with-context` returns the same results as the interface's search, each with its surrounding source text and a citation draft, in one bounded JSON response:
 
 ```sh
-./bin/library search 'memory and place' --with-context --json
+./bin/library search 'memory and place' --project PROJECT_ID --agent-name codex --with-context --json
 ```
 
-Each hit's `context` separates the matched `passage` from the text `before` and `after` it. Its `citation` carries the notes, bibliography entry, and the warnings and missing fields to resolve before submission. See the [command reference](../skills/library-search/references/commands.md#search-with-context-in-one-call) for the size limits.
+In agent mode (`--agent-name` or `LIBRARY_AGENT_NAME`), `search` defaults to wholly local exact-text search (`--exact`) with zero paid API calls and enforces per-source `local_only` excerpt bounds and active Project AI policy restrictions. Each hit's `context` separates the matched `passage` from the text `before` and `after` it (on bounded `local_only` sources, neighboring passages and continuation offsets are disabled). Its `citation` carries the notes, bibliography entry, and the warnings and missing fields to resolve before submission. See the [command reference](../skills/library-search/references/commands.md#search-with-context-in-one-call) for the size limits.
 
 Status checks file size and modification time without rereading every original. Synchronize after adding, changing, or removing files. Stale candidate passages are hidden rather than presented as current evidence.
 
@@ -83,7 +83,7 @@ Keep these distinctions:
 - Verification records that you checked evidence for a particular value and scope.
 - An automatic intake correction is assistant work, not your personal verification.
 
-The same review is available in the terminal as `library correction` (`show`, `set`, `decide`, `apply`, and others; see the [command reference](../skills/library-search/references/commands.md#review-and-correct-metadata)). It shares the draft with the interface, so you can, for example, let an agent prepare changes and then review and save them in the window. Requesting paid AI suggestions is interface-only.
+The same review is available in the terminal as `library correction` (`show`, `set`, `evidence`, `preview`, `decide`, `apply`, and others; see the [command reference](../skills/library-search/references/commands.md#review-and-correct-metadata)). It shares the draft with the interface, so you can, for example, let an agent prepare unverified draft changes (`set`, `evidence`) and then decide, verify, and save them directly in the window or outside agent mode (`decide`, `recommendation`, `unset`, `apply`, `discard`, `rebase`, and `--verified yes` are author-only when `LIBRARY_AGENT_NAME` is set). Requesting paid AI suggestions is interface-only.
 
 Manual drafts survive navigation separately from effective library metadata. Changed source material or intervening edits require rechecking them. Undo preserves later user work. AI suggestions are optional; manual editing remains available without paid features.
 
@@ -160,6 +160,25 @@ A **Project work record** is a private, append-only, SHA-256 hash-chained log st
 ```
 
 You can also pass `--project PROJECT_ID` on `create-selection`, `annotate`, `correction apply`, `usage record`, and verified `cite` / `cite-unit` / `cite-selection` commands to record those author actions when the project's work record is enabled. You can manage the same controls—selecting an active project while reading or citing, toggling recording, importing and linking or unlinking agent conversations, adding Manual AI entries, recording or removing visible export redactions, verifying the hash chain, exporting HTML or Markdown timelines (with an optional export scope), and explicitly deleting a work record with a confirmation dialog—in the browser interface under **Courses & projects**. Work records and archived transcripts remain in private `.library` state, survive rebuilds and storage compaction, and are included when you back up your books directory and `.library`.
+
+## Use the Agent CLI across hosts
+
+Local agents—including **Antigravity (Gemini)**, **Codex**, and **Claude Code**—work with the library through the zero-dependency **Agent CLI** (`./bin/library` or `skills/library-search/scripts/library`). There is no local or remote MCP server in this release.
+
+1. Start every project-backed agent session by exporting `LIBRARY_PROJECT` and `LIBRARY_AGENT_NAME` (for example `antigravity`, `codex`, or `claude-code`) and running a stateless, read-only context snapshot (creates no work-record directory or entries and does not persist session state across processes):
+
+   ```sh
+   export LIBRARY_PROJECT=PROJECT_ID
+   export LIBRARY_AGENT_NAME=antigravity   # or codex, or claude-code
+   ./bin/library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_NAME" --json
+   ```
+
+2. Keep `LIBRARY_PROJECT` and `LIBRARY_AGENT_NAME` exported—or pass `--project` and `--agent-name`—on `search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`, `cite-selection`, `create-selection`, `selection`, `annotate` (`--origin codex --status provisional`), `usage record`, and `usage list`. Of those, `search`, `read`, `contents`, `read-unit`, `cite*`, `create-selection`, `selection`, `annotate`, and `usage record` automatically log attributed `ai_assistance` entries (plus checkpoint `agent_policy_refusal` entries) when the project's work record is enabled; exporting both variables also binds `status`, `books`, `browse`, `book`, `project show`, `work-record show`, `work-record list-conversations`, `usage list`, `correction show|preview|set|evidence`, and author-only governance guards (policy-checked and excerpt-bounded without appending allowed timeline entries).
+3. Agent-mode search defaults to wholly local exact-text retrieval (`--exact`) with zero paid requests unless `--semantic` or `--engine openai` is explicitly requested, authorized, and permitted by Project AI policy.
+4. Sources marked **Local only** (and projects with narrowing `--ai-restrictions` caps) are capped to `max_excerpt_chars` / `max_excerpt_blocks` (default 600 characters / 3 blocks, configurable by the author via `./bin/library agent policy configure`) and refuse continuation offsets/cursors or oversized selections with exit code `1` and `code: "policy_refused"`. Top-level `bounded: true` / `bound_reason` markers appear on `search`, `read`, `read-unit`, `contents`, `cite*`, `create-selection`, `selection`, `usage record`, `work-record show`, `correction show`, and `correction preview` (and on the refreshed `review` returned by `correction set|evidence`); `status`, `books`/`browse`/`book`, `usage list` (per-item), and `project show` (nested `usage_entries`/`work_record`) scrub or bound nested fields without adding a top-level `bounded` key.
+5. Governance, author-attestation, and paid-authorization commands (`agent policy configure`, all `course`/`series`/`project` mutations including `--retain-until`/`--clear-retain-until`, `work-record` mutations and `export` including `redact`, `unredact`, and `delete`, `ai-permission set`, `budget configure`, `semantic|review enable|disable`, `intake` mutations, `sync` without `--exact`, `focus set`, `taxonomy set`, `usage import`, non-provisional `annotate`, and `correction unset|decide|recommendation|apply|discard|rebase` or `--verified yes`) are author-only and fail closed when `LIBRARY_AGENT_NAME` (or `--agent-name`) is set. Inspect effective project rules with `./bin/library project ai-policy PROJECT_ID --json`, and verify multi-host attribution with `./bin/library work-record verify PROJECT_ID --json`.
+
+See [Agent CLI and skills](codex.md) for host-specific skill setup and rules.
 
 ## Record research use deliberately
 

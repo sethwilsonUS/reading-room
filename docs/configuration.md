@@ -24,6 +24,8 @@ A configured missing directory is an error for ordinary commands; it does not si
 | Variable | Purpose and default |
 | --- | --- |
 | `LIBRARY_ROOT` | Book directory. Overrides the checkout binding; `--root` takes priority. |
+| `LIBRARY_PROJECT` | Active Project ID for Agent CLI work-record logging and Project AI policy enforcement. Explicit `--project` takes priority, except an active `LIBRARY_PROJECT` enforcing `forbid_all_ai` cannot be bypassed with another `--project`. |
+| `LIBRARY_AGENT_NAME` | Agent host/identity name (for example `antigravity`, `codex`, or `claude-code`) enabling Agent CLI safeguards (exact-by-default search, `local_only` bounded excerpts, Project AI policy enforcement, author-only governance guards, and agent work-record attribution). Explicit `--agent-name` takes priority on commands that accept it; `LIBRARY_AGENT_NAME` also governs `status`, `books`, `browse`, `book`, `project show`, `work-record show|list-conversations`, `correction`, and author-only CLI mutations. |
 | `OPENAI_API_KEY` | Optional server-side API key. If nonempty, takes precedence over credential files. It does not enable paid features. |
 | `LIBRARY_OPENAI_ENV` | Path to a private environment file containing `OPENAI_API_KEY`. Used when the direct key is absent; overrides `openai_env_file`. |
 
@@ -62,6 +64,8 @@ Credential precedence is direct `OPENAI_API_KEY` → file named by `LIBRARY_OPEN
 | `budget.timezone` | IANA timezone for calendar-month accounting. New initialization detects the system zone when possible, otherwise UTC; review or choose it explicitly at opt-in. |
 | `semantic.enabled` and `semantic.engine` | Semantic authorization and selected engine; use `semantic enable` / `disable`. Public setup supports OpenAI. |
 | `metadata_review.enabled` | Remembered automatic-review default for future intake; use `review enable` / `disable`. |
+| `agent_policy.local_only_max_excerpt_chars` | Maximum excerpt characters returned per Agent CLI call for `local_only` sources (default `600`, allowed range `100`–`4000`); author-only change via `agent policy configure --local-only-max-excerpt-chars N`. |
+| `agent_policy.local_only_max_blocks` | Maximum source blocks returned per Agent CLI reading call for `local_only` sources (default `3`, allowed range `1`–`10`); author-only change via `agent policy configure --local-only-max-blocks N`. |
 
 The same file also contains schema/version and authorization bookkeeping, including approval evidence/times, accepted-budget records, and semantic initial-build completion. Preserve these fields. They are not a reset switch for spending or a shortcut to authorization.
 
@@ -77,13 +81,15 @@ Temporarily override the configured port:
 
 This process uses matching citation links without changing the saved address. To change the saved address, merge an appropriate `local_base_url` value into the private configuration and restart the service. Only HTTP loopback hosts (`127.0.0.1`, `localhost`, or `::1`) with a valid port and no path or credentials are accepted.
 
-The application is not a remotely hosted or authenticated multi-user service. Binding publicly, tunneling it, or reverse-proxying it is outside the supported configuration.
+The application is not a remotely hosted or authenticated multi-user service. Binding publicly, tunneling it, or reverse-proxying it is outside the supported configuration. There is no local or remote MCP server in this release; supported agent hosts (Antigravity, Codex, and Claude Code) invoke the zero-dependency local Agent CLI directly with no extra network listeners.
 
 ## Useful checks
 
 ```sh
 ./bin/library doctor --json
 ./bin/library status --json
+./bin/library agent policy status --json
+./bin/library agent context --project PROJECT_ID --agent-name HOST_NAME --json
 ./bin/library budget status --json
 ./bin/library semantic status --json
 ./bin/library review status --json

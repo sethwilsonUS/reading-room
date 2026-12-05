@@ -38,8 +38,12 @@ placed `path`. For a direct EPUB or DOCX, use `provenance.source_file` and optio
 Several unrelated books in one archive require deliberate source mappings;
 do not assign the entire archive independently to each book.
 
-Run `library intake --path BOOK_FOLDER --context CONTEXT_JSON --json` after
-verified placement. `library` means the absolute skill launcher above. Intake
+After verified placement, prepare the `/absolute/context.json` file and hand
+off `library intake --path BOOK_FOLDER --context CONTEXT_JSON --json` for the
+author to run directly without `LIBRARY_AGENT_NAME` (or submit in the Reading
+Room UI), because `intake` mutations are author-only in agent mode. Once
+submitted, track progress with `library intake status INTAKE_ID --json`.
+`library` means the absolute skill launcher above. Intake
 registers and publishes text, then performs only the paid stages authorized by
 library settings or explicit intake overrides. New libraries have AI off.
 `--local-only` skips both paid stages for that intake; it does not exclude the

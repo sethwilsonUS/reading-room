@@ -33,7 +33,7 @@ For an explicit location without an interactive prompt:
 ./bin/setup --root "$HOME/Books/ReadingRoom" --non-interactive
 ```
 
-Setup stores the chosen path in ignored `.reading-room/local.json` and links the originals in [`skills/`](../skills/README.md) into ignored `.agents/skills` for Codex project discovery. User-wide skill installation remains optional. The books folder contains a private `.library` directory for settings, indexes, corrections, and history. Do not add these local-state directories to Git.
+Setup stores the chosen path in ignored `.reading-room/local.json` and links the originals in [`skills/`](../skills/README.md) into ignored `.agents/skills` for project skill discovery. User-wide skill installation remains optional. The books folder contains a private `.library` directory for settings, indexes, corrections, and history. Do not add these local-state directories to Git.
 
 You do not need to activate the virtual environment for `./bin/library` commands. Running setup again preserves existing library records and settings. Setup also creates **Reading Room.app** at the checkout root, a double-click launcher for your library (generated locally and ignored by Git; keep it in this folder). Setup does not start the server, install login startup, scan books, or enable paid features.
 
@@ -65,7 +65,7 @@ The demo uses a temporary, read-only library with paid features disabled, even i
 
 ## Add your first book
 
-Use a local EPUB, DOCX, or text-layer PDF you are authorized to use. Bookshare users can follow the [Codex workflow](codex.md#bookshare-workflow); manual downloads work too.
+Use a local EPUB, DOCX, or text-layer PDF you are authorized to use. Bookshare users can follow the [Bookshare skill workflow](codex.md#bookshare-workflow); manual downloads work too.
 
 1. Keep the downloaded original. Place a byte-identical working copy in its own folder inside your chosen books directory.
 2. Open the Reading Room: double-click **Reading Room.app**, or run `./bin/library app` (or `./bin/library serve` for a browser tab) in one terminal. Keep it open while the book is prepared.
@@ -95,7 +95,7 @@ If you only need immediate exact indexing, `./bin/library sync --exact` indexes 
 
 ## Next steps
 
-- [Install the Codex skills](codex.md) for agent-assisted research.
+- [Set up the Agent CLI and skills](codex.md) for Antigravity, Codex, or Claude Code.
 - [Enable optional AI features](ai-and-privacy.md) with your own API key and accepted spending limits.
 - [Configure login startup](operations.md#start-at-login) after manual startup works.
 - [Back up your library](operations.md#back-up-and-restore) before making substantial changes.
