@@ -3014,3 +3014,193 @@ def test_deep_json_recursion_error_markdown_escaping_and_root_safe_permission_er
     assert str(tmp_path) not in str(fsync_perm_exc.value)
     assert open_hits['count'] == 2
     monkeypatch.setattr(um.os, 'open', real_open)
+
+
+def test_author_only_cli_json_depth_and_retention_pending_delete_interop(tmp_path, monkeypatch, capsys):
+    """Migration CLI commands enforce author-only governance, honor JSON depth limits and PolicyConfigurationError, and flush pending work-record deletions while preserving retention metadata."""
+    from book_library import work_records
+    from book_library.ai_policy import MAX_JSON_DEPTH, PolicyConfigurationError
+    from book_library.storage import writer
+
+    # 1. Every usage migrate-* CLI command is refused in Agent CLI sessions (both env var and --agent-name)
+    #    BEFORE creating or mutating any files.
+    lib = Library(tmp_path / 'agent_gate')
+    _seed_events(lib, [
+        {'id': 'u_ag1', 'kind': 'inspected', 'title': 'Source A', 'project': 'legacy-seminar'},
+    ])
+    prop = lib.propose_usage_migration()
+    usage_before = (lib.state / USAGE_FILENAME).read_bytes()
+    mig_dir = lib.state / MIGRATIONS_DIRNAME
+    mig_files_before = sorted(p.name for p in mig_dir.iterdir())
+
+    def _run_cli_error(argv: list[str], *, env_agent: str | None = None) -> dict:
+        if env_agent is not None:
+            monkeypatch.setenv('LIBRARY_AGENT_NAME', env_agent)
+        else:
+            monkeypatch.delenv('LIBRARY_AGENT_NAME', raising=False)
+        monkeypatch.setattr(sys, 'argv', ['library', '--root', str(lib.root), *argv, '--json'])
+        rc = main()
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert captured.out == ''
+        return json.loads(captured.err)
+
+    agent_blocked_commands = [
+        ['usage', 'migrate-status'],
+        ['usage', 'migrate-propose', '--out', 'agent-blocked.json'],
+        ['usage', 'migrate-validate', '--plan', prop['plan_relative_path']],
+        ['usage', 'migrate-apply', '--plan', prop['plan_relative_path'], '--confirm'],
+        ['usage', 'migrate-rollback', '--force'],
+    ]
+    for argv in agent_blocked_commands:
+        err_env = _run_cli_error(argv, env_agent='Codex')
+        assert err_env['code'] == 'policy_refused'
+        assert err_env['policy_refusal']['rule'] == 'author_only_governance'
+
+        err_flag = _run_cli_error([*argv, '--agent-name', 'Codex'], env_agent=None)
+        assert err_flag['code'] == 'policy_refused'
+        assert err_flag['policy_refusal']['rule'] == 'author_only_governance'
+
+    monkeypatch.delenv('LIBRARY_AGENT_NAME', raising=False)
+    assert (lib.state / USAGE_FILENAME).read_bytes() == usage_before
+    assert not (lib.state / PROJECTS_STORE_FILENAME).exists()
+    assert sorted(p.name for p in mig_dir.iterdir()) == mig_files_before
+
+    # 2. JSON nesting deeper than MAX_JSON_DEPTH (well below Python's recursion limit) raises
+    #    PolicyConfigurationError and maps to policy_state_error in CLI --json output.
+    over_depth = MAX_JSON_DEPTH + 5
+    over_nested_json = '[' * over_depth + ']' * over_depth
+    assert isinstance(json.loads(over_nested_json), list)
+
+    over_plan = mig_dir / 'over-depth-plan.json'
+    over_plan.write_text(over_nested_json, encoding='utf-8')
+    with pytest.raises(PolicyConfigurationError, match='maximum JSON nesting depth'):
+        lib.validate_usage_migration(f'{MIGRATIONS_DIRNAME}/over-depth-plan.json')
+    err_depth = _run_cli_error(['usage', 'migrate-validate', '--plan', f'{MIGRATIONS_DIRNAME}/over-depth-plan.json'])
+    assert err_depth['code'] == 'policy_state_error'
+    over_plan.unlink()
+
+    over_rules = tmp_path / 'over-depth-rules.json'
+    over_rules.write_text(over_nested_json, encoding='utf-8')
+    with pytest.raises(PolicyConfigurationError, match='maximum JSON nesting depth'):
+        lib.propose_usage_migration(rules_path=over_rules)
+
+    # Corrupt projects.json raises PolicyConfigurationError on status and non-forced rollback,
+    # while rollback --force still rescues cleanly.
+    applied_ok = lib.apply_usage_migration(prop['plan_relative_path'], confirm=True)
+    assert applied_ok['applied'] is True
+    (lib.state / PROJECTS_STORE_FILENAME).write_text('{"schema_version": 999, "courses": {}, "series": {}, "projects": {}}\n', encoding='utf-8')
+    with pytest.raises(PolicyConfigurationError):
+        lib.usage_migration_status()
+    with pytest.raises(PolicyConfigurationError):
+        lib.rollback_usage_migration(force=False)
+    err_store = _run_cli_error(['usage', 'migrate-status'])
+    assert err_store['code'] == 'policy_state_error'
+    rescued = lib.rollback_usage_migration(force=True)
+    assert rescued['rolled_back'] is True
+
+    # 3. Retention dates, work_record_generation, and staged work_record_pending_delete interop.
+    lib_ret = Library(tmp_path / 'retention_delete')
+    course = lib_ret.create_course(
+        term='Spring 2029',
+        title='Archival Seminar',
+        retain_until='2029-06-30',
+    )
+    proj_keep = lib_ret.create_project(
+        title='Kept Project',
+        course_id=course['id'],
+        retain_until='2028-12-31',
+    )
+    proj_del = lib_ret.create_project(
+        title='Pending Delete Project',
+        course_id=course['id'],
+    )
+    del_log = lib_ret.state / work_records.WORK_RECORDS_DIRNAME / proj_del['id'] / 'entries.jsonl'
+    keep_log = lib_ret.state / work_records.WORK_RECORDS_DIRNAME / proj_keep['id'] / 'entries.jsonl'
+    assert del_log.is_file() and keep_log.is_file()
+
+    # Stage an interrupted work_record_pending_delete + stale pending activity on proj_del.
+    with writer(lib_ret.state):
+        work_records.stage_pending_activity_locked(
+            lib_ret,
+            kind='usage',
+            project_id=proj_del['id'],
+            entry_id='wre_stale_del_001',
+            primary_key={'usage_id': 'u_stale_del'},
+            prepared={
+                'actor': {'kind': 'user', 'id': 'local_user', 'name': 'Author'},
+                'entry_type': 'usage_recorded',
+                'category': 'author_work',
+                'summary': 'Stale activity on deleted work record.',
+                'details': {},
+                'producer': 'reading_room',
+                'attestation': 'system_recorded',
+            },
+        )
+    pending_del_act = work_records.pending_activities_path(lib_ret, proj_del['id'])
+    assert pending_del_act.is_file()
+
+    projects_path = lib_ret.state / PROJECTS_STORE_FILENAME
+    store_raw = json.loads(projects_path.read_text(encoding='utf-8'))
+    store_raw['projects'][proj_del['id']]['work_record_pending_delete'] = {
+        'target_generation': 1,
+        'expected_chain': None,
+    }
+    projects_path.write_text(json.dumps(store_raw, indent=2) + '\n', encoding='utf-8')
+
+    _seed_events(lib_ret, [
+        {'id': 'u_ret1', 'kind': 'inspected', 'title': 'Archive Text', 'project': 'course-paper-draft'},
+    ])
+    p_ret = lib_ret.propose_usage_migration()
+    plan_doc = json.loads(Path(p_ret['plan_path']).read_text(encoding='utf-8'))
+    plan_doc['mappings'][0]['target'] = {
+        'parent_type': 'course',
+        'course_id': course['id'],
+        'project_title': 'Migrated Course Paper',
+    }
+    Path(p_ret['plan_path']).write_text(json.dumps(plan_doc, indent=2) + '\n', encoding='utf-8')
+
+    applied_ret = lib_ret.apply_usage_migration(p_ret['plan_relative_path'], confirm=True)
+    assert applied_ret['applied'] is True
+
+    # Staged pending delete was completed before snapshotting; retention and generation preserved.
+    assert not del_log.exists()
+    assert not pending_del_act.exists()
+    live_after = json.loads(projects_path.read_text(encoding='utf-8'))
+    assert live_after['projects'][proj_del['id']]['work_record_pending_delete'] is None
+    assert live_after['projects'][proj_del['id']]['work_record_generation'] == 1
+    assert live_after['courses'][course['id']]['retain_until'] == '2029-06-30'
+    assert live_after['projects'][proj_keep['id']]['retain_until'] == '2028-12-31'
+
+    backup_projects = json.loads(
+        (lib_ret.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME / applied_ret['backup_id'] / PROJECTS_STORE_FILENAME).read_text(encoding='utf-8')
+    )
+    assert backup_projects['projects'][proj_del['id']]['work_record_pending_delete'] is None
+    assert backup_projects['projects'][proj_del['id']]['work_record_generation'] == 1
+
+    created_pid = applied_ret['receipt']['created_project_ids'][0]
+    created_raw = live_after['projects'][created_pid]
+    assert created_raw['retain_until'] is None
+    assert isinstance(created_raw['ai_policy_restrictions'], dict)
+    assert created_raw['ai_policy_restrictions']['forbid_all_ai'] is False
+    assert created_raw['ai_policy_overrides'] == []
+    created_dec = lib_ret.project(created_pid)
+    assert created_dec['effective_retain_until'] == '2029-06-30'
+
+    # Post-migration staged pending delete on proj_keep flushes cleanly during rollback check,
+    # refuses non-forced rollback due to divergence, and allows forced rollback.
+    live_after['projects'][proj_keep['id']]['work_record_pending_delete'] = {
+        'target_generation': 1,
+        'expected_chain': None,
+    }
+    projects_path.write_text(json.dumps(live_after, indent=2) + '\n', encoding='utf-8')
+
+    with pytest.raises(ValueError, match='Pass --force'):
+        lib_ret.rollback_usage_migration(force=False)
+    assert not keep_log.exists()
+    after_flush = json.loads(projects_path.read_text(encoding='utf-8'))
+    assert after_flush['projects'][proj_keep['id']]['work_record_pending_delete'] is None
+    assert after_flush['projects'][proj_keep['id']]['work_record_generation'] == 1
+
+    rb_ret = lib_ret.rollback_usage_migration(force=True)
+    assert rb_ret['rolled_back'] is True
