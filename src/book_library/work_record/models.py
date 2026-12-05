@@ -194,6 +194,11 @@ def validate_entry_semantics(
             raise ValueError("A Manual AI entry must belong to category 'ai_assistance'.")
         if attestation != 'user_attested':
             raise ValueError("A Manual AI entry must carry attestation 'user_attested'.")
+    if strict_author_types and entry_type in ('conversation_linked', 'conversation_unlinked'):
+        if category != 'ai_assistance':
+            raise ValueError(f"A {entry_type} entry must belong to category 'ai_assistance'.")
+        if attestation != 'system_recorded':
+            raise ValueError(f"A {entry_type} entry must carry attestation 'system_recorded'.")
 
 
 def validate_hex64(value: Any, label: str) -> str:

@@ -2,9 +2,10 @@
 
 Export order follows ADR 0011:
 1. Process summary of the author's own work (FIRST)
-2. AI assistance (distinguishing system-recorded agent entries and user-attested Manual AI entries)
-3. Complete chronological evidence timeline (appendix)
-4. Integrity and hash-chain verification report
+2. AI assistance (distinguishing system-recorded agent entries, conversation links, and Manual AI entries)
+3. Linked agent conversations in full (unexcerpted, with author prompts distinguished from responses)
+4. Complete chronological evidence timeline (appendix)
+5. Integrity and hash-chain verification report
 """
 from __future__ import annotations
 
@@ -14,6 +15,16 @@ import json
 import re
 from typing import Any
 
+from .conversations import (
+    ConversationTurn,
+    LinkedConversationExport,
+    ParsedConversation,
+    UNCERTAIN_USER_HARNESS_LABEL,
+    _sanitize_utf8_text,
+    conversation_format_label,
+    derive_conversation_links,
+    dumps_export_json,
+)
 from .models import (
     ExportContext,
     VerificationResult,
@@ -51,7 +62,15 @@ def summarize_entries(entries: list[WorkRecordEntry]) -> dict[str, Any]:
     ai_entries = [e for e in entries if e.category == 'ai_assistance']
     record_events = [e for e in entries if e.category == 'record_event']
     manual_ai_entries = [e for e in ai_entries if e.entry_type == 'manual_ai_entry']
-    agent_entries = [e for e in ai_entries if e.entry_type != 'manual_ai_entry']
+    conversation_events = [
+        e for e in ai_entries if e.entry_type in ('conversation_linked', 'conversation_unlinked')
+    ]
+    agent_entries = [
+        e
+        for e in ai_entries
+        if e.entry_type not in ('manual_ai_entry', 'conversation_linked', 'conversation_unlinked')
+    ]
+    conversation_links = derive_conversation_links(entries)
 
     author_type_counts = Counter(e.entry_type for e in author_entries)
     ai_type_counts = Counter(e.entry_type for e in ai_entries)
@@ -72,6 +91,8 @@ def summarize_entries(entries: list[WorkRecordEntry]) -> dict[str, Any]:
         'ai_assistance_count': len(ai_entries),
         'manual_ai_count': len(manual_ai_entries),
         'agent_action_count': len(agent_entries),
+        'conversation_link_event_count': len(conversation_events),
+        'linked_conversation_count': len(conversation_links['linked']),
         'record_event_count': len(record_events),
         'author_type_counts': dict(sorted(author_type_counts.items())),
         'ai_type_counts': dict(sorted(ai_type_counts.items())),
@@ -163,6 +184,19 @@ def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str, str]]:
         'provisional_fields': 'Provisional fields',
         'status': 'Verification status',
         'evidence': 'Source evidence',
+        'conversation_id': 'Conversation ID',
+        'format': 'Transcript format',
+        'title': 'Conversation title',
+        'source_path': 'Original source path',
+        'content_sha256': 'Content SHA-256',
+        'byte_size': 'Byte size',
+        'imported_at': 'Imported (UTC)',
+        'source_session_id': 'Source session ID',
+        'turn_count': 'Rendered turns / events',
+        'user_prompt_count': 'User-role messages',
+        'assistant_response_count': 'Assistant responses',
+        'archive_relpath': 'Private archive path',
+        'archived_copy_retained': 'Archived transcript copy retained',
         'note': 'Note',
         'full_note': 'Citation note',
         'enabled': 'Recording enabled',
@@ -170,6 +204,7 @@ def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str, str]]:
         'reason': 'Reason',
         'retained': 'Existing entries retained',
     }
+    is_conv_entry = entry.entry_type in ('conversation_linked', 'conversation_unlinked')
     ordered_keys = [
         k for k in label_map if k in entry.details and k not in _INTERNAL_DETAIL_KEYS
     ] + [
@@ -177,22 +212,106 @@ def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str, str]]:
     ]
     pairs: list[tuple[str, str, str]] = []
     for key in ordered_keys:
-        label = label_map.get(key, key.replace('_', ' ').capitalize())
+        if key == 'note' and is_conv_entry:
+            label = 'Link note'
+        else:
+            label = label_map.get(key, key.replace('_', ' ').capitalize())
         pairs.append((key, label, _format_detail_value(entry.details[key])))
     return pairs
 
 
+def _speaker_role_badge(
+    role: str,
+    author_label: str = 'Author',
+    speaker_label: str = '',
+) -> str:
+    cleaned_author = author_label.strip() or 'Author'
+    if role == 'user':
+        if speaker_label and speaker_label != 'Author prompt':
+            return speaker_label
+        return f'{cleaned_author} prompt'
+    if role == 'assistant':
+        return 'Assistant response'
+    if role == 'tool':
+        return 'Tool event'
+    return 'System event'
+
+
+def _turn_heading_text(turn: ConversationTurn, author_label: str = 'Author') -> str:
+    cleaned_author = author_label.strip() or 'Author'
+    if turn.speaker_role == 'user':
+        if turn.speaker_label and turn.speaker_label != 'Author prompt':
+            return f'Turn {turn.index} — {turn.speaker_label}'
+        return f'Turn {turn.index} — {cleaned_author} prompt'
+    if turn.speaker_role == 'assistant':
+        label = turn.speaker_label or 'Assistant response'
+        if turn.model and f'({turn.model})' not in label:
+            return f'Turn {turn.index} — {label} ({turn.model})'
+        return f'Turn {turn.index} — {label}'
+    return f'Turn {turn.index} — {turn.speaker_label}'
+
+
+def _user_prompt_counts(parsed: ParsedConversation) -> tuple[int, int]:
+    """Return ``(author_prompt_count, uncertain_user_count)`` without merging uncertain messages into author prompts."""
+    uncertain_user_count = sum(
+        1
+        for turn in parsed.turns
+        if turn.speaker_role == 'user' and turn.speaker_label == UNCERTAIN_USER_HARNESS_LABEL
+    )
+    author_prompt_count = max(0, parsed.user_prompt_count - uncertain_user_count)
+    return author_prompt_count, uncertain_user_count
+
+
+def _transcript_records_summary(parsed: ParsedConversation) -> str:
+    """Format transcript record counts while keeping uncertain user-role messages distinct from author prompts."""
+    author_prompt_count, uncertain_user_count = _user_prompt_counts(parsed)
+    if uncertain_user_count > 0:
+        user_summary = (
+            f'{author_prompt_count} author prompts, '
+            f'{uncertain_user_count} uncertain-origin user-role messages'
+        )
+    else:
+        user_summary = f'{parsed.user_prompt_count} author prompts'
+    return (
+        f'{parsed.record_count} total JSONL records '
+        f'({user_summary}, {parsed.assistant_response_count} assistant responses, '
+        f'{parsed.tool_event_count} tool events, {parsed.system_event_count} system events, '
+        f'{parsed.telemetry_record_count} runtime metadata/telemetry or deduplicated mirror records preserved in archived copy)'
+    )
+
+
+def _format_tool_call_args(args: Any) -> str:
+    if isinstance(args, str):
+        return _sanitize_utf8_text(args)
+    return dumps_export_json(args, indent=2)
+
+
 def _md_inline(value: str) -> str:
-    return ' '.join(value.replace('\r\n', '\n').replace('\r', '\n').split())
+    cleaned = ' '.join(value.replace('\r\n', '\n').replace('\r', '\n').split())
+    escaped = cleaned.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+    return (
+        escaped.replace('\\', '\\\\')
+        .replace('!', '\\!')
+        .replace('[', '\\[')
+        .replace(']', '\\]')
+        .replace('`', '\\`')
+    )
 
 
 def _md_blockquote(value: str) -> str:
-    lines = value.replace('\r\n', '\n').replace('\r', '\n').split('\n')
+    escaped = (
+        value.replace('\r\n', '\n')
+        .replace('\r', '\n')
+        .replace('&', '&amp;')
+        .replace('<', '&lt;')
+        .replace('>', '&gt;')
+    )
+    lines = escaped.split('\n')
     return '\n'.join(f'> {line}' if line else '>' for line in lines)
 
 
 def _md_code_span(value: str) -> str:
-    cleaned = _md_inline(value)
+    cleaned = ' '.join(value.replace('\r\n', '\n').replace('\r', '\n').split())
     ticks = '`'
     while ticks in cleaned:
         ticks += '`'
@@ -200,11 +319,56 @@ def _md_code_span(value: str) -> str:
     return f'{ticks}{pad}{cleaned}{pad}{ticks}'
 
 
+def _md_literal_code_span(value: str) -> str:
+    """Format a single-line string as a CommonMark code span preserving leading, trailing, and internal whitespace."""
+    longest_run = max((len(match.group(0)) for match in re.finditer(r'`+', value)), default=0)
+    ticks = '`' * (longest_run + 1)
+    needs_pad = (
+        value.startswith('`')
+        or value.endswith('`')
+        or (len(value) >= 2 and value.startswith(' ') and value.endswith(' ') and bool(value.strip(' ')))
+    )
+    pad = ' ' if needs_pad else ''
+    return f'{ticks}{pad}{value}{pad}{ticks}'
+
+
+def _append_md_source_path(
+    out: list[str],
+    label: str,
+    value: str,
+    *,
+    fallback: str = 'Not recorded',
+) -> None:
+    """Append a Markdown metadata line preserving exact leading, trailing, and internal whitespace."""
+    if not value or not value.strip():
+        out.append(f'- **{label}:** {fallback}')
+    elif '\n' in value or '\r' in value:
+        out.extend([f'- **{label}:**', '', _md_verbatim_block(value)])
+    else:
+        out.append(f'- **{label}:** {_md_literal_code_span(value)}')
+
+
+def _md_verbatim_block(value: str, *, info: str = 'text') -> str:
+    """Render untrusted transcript content verbatim inside a CommonMark fenced code block.
+
+    Uses a backtick fence strictly longer than the longest contiguous run of
+    backticks in ``value`` so embedded code fences, raw HTML, headings, and
+    Markdown punctuation stay literal and cannot break out of the block.
+    """
+    normalized = value.replace('\r\n', '\n').replace('\r', '\n')
+    longest_run = max((len(match.group(0)) for match in re.finditer(r'`+', normalized)), default=0)
+    fence = '`' * max(3, longest_run + 1)
+    if normalized.endswith('\n'):
+        return f'{fence}{info}\n{normalized}{fence}'
+    return f'{fence}{info}\n{normalized}\n{fence}'
+
+
 def render_markdown(
     entries: list[WorkRecordEntry],
     verification: VerificationResult,
     *,
     context: ExportContext | None = None,
+    linked_conversations: list[LinkedConversationExport] | None = None,
 ) -> str:
     """Render a readable, structured Markdown timeline with the author's work first."""
     ctx = context or ExportContext(project_id=verification.record_id)
@@ -214,7 +378,15 @@ def render_markdown(
     author_entries = [e for e in entries if e.category == 'author_work']
     ai_entries = [e for e in entries if e.category == 'ai_assistance']
     manual_ai_entries = [e for e in ai_entries if e.entry_type == 'manual_ai_entry']
-    agent_entries = [e for e in ai_entries if e.entry_type != 'manual_ai_entry']
+    conversation_events = [
+        e for e in ai_entries if e.entry_type in ('conversation_linked', 'conversation_unlinked')
+    ]
+    agent_entries = [
+        e
+        for e in ai_entries
+        if e.entry_type not in ('manual_ai_entry', 'conversation_linked', 'conversation_unlinked')
+    ]
+    conversations = list(linked_conversations or [])
 
     out: list[str] = [
         f'# Project work record: {_md_inline(title)}',
@@ -226,6 +398,7 @@ def render_markdown(
     out.extend([
         f'- **Integrity status:** {_verification_label(verification)}',
         f'- **Recorded entries:** {stats["total_entries"]}',
+        f'- **Currently linked conversations:** {len(conversations)}',
         f'- **Head SHA-256 hash:** {_md_code_span(verification.head_hash)}',
         f'- **Exported (UTC):** {_md_inline(generated_at)}',
         '',
@@ -234,7 +407,7 @@ def render_markdown(
     if not verification.valid:
         out.extend([
             '> **Integrity warning:** Hash-chain verification failed for this project work record. '
-            'The entries below may have been altered, removed, inserted, or reordered.',
+            'The entries or archived transcripts below may have been altered, removed, inserted, or reordered.',
             '',
         ])
 
@@ -292,13 +465,16 @@ def render_markdown(
     out.extend([
         '## AI assistance',
         '',
-        'System-recorded agent actions and author-attested Manual AI entries are kept distinct. '
+        'System-recorded agent actions, linked conversations, and author-attested Manual AI entries are kept distinct. '
         'A Manual AI entry is attested by the author, not verified by the library.',
         '',
         f'- **Total AI-assistance entries:** {stats["ai_assistance_count"]}',
         f'- **Manual AI entries (attested by author):** {stats["manual_ai_count"]}',
         f'- **Recorded agent actions:** {stats["agent_action_count"]}',
+        f'- **Currently linked conversations:** {len(conversations)}',
     ])
+    if stats['conversation_link_event_count']:
+        out.append(f'- **Conversation link / unlink events:** {stats["conversation_link_event_count"]}')
     if stats['manual_tools']:
         out.append(f'- **Manual AI tools noted:** {", ".join(_md_inline(t) for t in stats["manual_tools"])}')
     if stats['named_agents']:
@@ -345,13 +521,148 @@ def render_markdown(
                     out.append(f'- **{label}:** {_md_inline(val)}')
             out.append('')
 
+    if conversation_events:
+        out.extend(['### Conversation link and unlink records', ''])
+        for entry in conversation_events:
+            out.extend([
+                f'#### Entry {entry.seq}: {_md_inline(entry_type_label(entry.entry_type))} ({entry.timestamp})',
+                '',
+                f'- **Actor:** {_md_inline(_actor_display(entry))}',
+                f'- **Producer:** {_md_code_span(entry.producer)}',
+                f'- **Summary:** {_md_inline(entry.summary)}',
+            ])
+            for key, label, val in _detail_pairs(entry):
+                if key == 'source_path':
+                    _append_md_source_path(out, label, val)
+                elif '\n' in val:
+                    out.append(f'- **{label}:**')
+                    out.append('')
+                    out.append(_md_verbatim_block(val))
+                else:
+                    out.append(f'- **{label}:** {_md_inline(val)}')
+            out.append('')
+
     if not ai_entries:
         out.extend([
             'No AI-assistance entries have been recorded in this chain.',
             '',
         ])
 
-    # Section 3: Complete evidence timeline appendix THIRD.
+    # Section 3: Linked agent conversations IN FULL (unexcerpted).
+    out.extend([
+        '## Linked agent conversations (full transcripts)',
+        '',
+        'Each currently linked conversation is included in full from its byte-identical private archive copy, '
+        'with author prompts structurally separated from assistant responses and tool/system events. '
+        'Unlinking a conversation records an unlink entry without deleting the archived copy.',
+        '',
+    ])
+    if conversations:
+        for idx, conv in enumerate(conversations, start=1):
+            fmt_label = conversation_format_label(conv.format)
+            linked_entry_meta = (
+                f'#{conv.linked_seq} ({_md_inline(conv.linked_at)}, {_md_inline(conv.linked_by)})'
+                if conv.linked_at.strip()
+                else f'#{conv.linked_seq} ({_md_inline(conv.linked_by)})'
+            )
+            out.extend([
+                f'### Conversation {idx}: {_md_inline(conv.title)} ({_md_inline(fmt_label)})',
+                '',
+                f'- **Conversation ID:** {_md_code_span(conv.conversation_id)}',
+                f'- **Transcript format:** {_md_inline(fmt_label)}',
+            ])
+            _append_md_source_path(out, 'Original source path', conv.source_path)
+            out.extend([
+                f'- **Content SHA-256:** {_md_code_span(conv.content_sha256) if conv.content_sha256 else "Not recorded"}',
+                f'- **Byte size:** {conv.byte_size:,} bytes',
+                f'- **Imported (UTC):** {_md_inline(conv.imported_at) if conv.imported_at else "Not recorded"}',
+                f'- **Linked in entry:** {linked_entry_meta}',
+            ])
+            if conv.source_session_id:
+                out.append(f'- **Source session ID:** {_md_code_span(conv.source_session_id)}')
+            if conv.link_note:
+                out.append('- **Link note:**')
+                out.append('')
+                out.append(_md_verbatim_block(conv.link_note))
+            if conv.integrity_error:
+                out.extend([
+                    '',
+                    f'> **Archive integrity warning:** {_md_inline(conv.integrity_error)}',
+                    '',
+                ])
+                continue
+            if conv.parsed is not None:
+                parsed = conv.parsed
+                if parsed.model:
+                    out.append(f'- **Model noted in log:** {_md_inline(parsed.model)}')
+                out.append(f'- **Transcript records:** {_transcript_records_summary(parsed)}')
+                out.append('')
+                if parsed.turns:
+                    for turn in parsed.turns:
+                        heading = _turn_heading_text(turn, ctx.author_label)
+                        time_suffix = f' — {_md_inline(turn.timestamp)}' if turn.timestamp else ''
+                        out.extend([
+                            f'#### {_md_inline(heading)} (Line {turn.line_number}{time_suffix})',
+                            '',
+                            f'- **Speaker role:** {_md_inline(_speaker_role_badge(turn.speaker_role, ctx.author_label, turn.speaker_label))}',
+                            f'- **Record type:** {_md_code_span(turn.record_type)}',
+                        ])
+                        if turn.timestamp:
+                            out.append(f'- **Timestamp:** {_md_inline(turn.timestamp)}')
+                        if turn.has_escaped_surrogates:
+                            out.append(
+                                '- **Encoding note:** Lone UTF-16 surrogates escaped for UTF-8 export '
+                                '(original bytes preserved in archive).'
+                            )
+                        if turn.text:
+                            out.extend(['', _md_verbatim_block(turn.text)])
+                        if turn.thinking:
+                            out.extend([
+                                '',
+                                '**Model reasoning / thinking:**',
+                                '',
+                                _md_verbatim_block(turn.thinking),
+                            ])
+                        if turn.tool_calls:
+                            out.extend(['', '**Tool calls:**', ''])
+                            for call in turn.tool_calls:
+                                call_name = str(call.get('name') or 'tool')
+                                call_id = str(call.get('call_id') or '')
+                                id_part = f' ({_md_code_span(call_id)})' if call_id else ''
+                                out.append(f'- {_md_code_span(call_name)}{id_part}')
+                                if 'args' in call and call['args'] is not None:
+                                    out.append('')
+                                    out.append(_md_verbatim_block(_format_tool_call_args(call['args'])))
+                        if turn.media:
+                            out.extend(['', '**Attached media references:**', ''])
+                            for item in turn.media:
+                                mime = item.get('mime_type', '')
+                                uri = item.get('uri', '')
+                                out.append(
+                                    f'- {_md_code_span(mime or "media")}: {_md_code_span(uri or "(no uri)")}'
+                                )
+                        out.append('')
+                else:
+                    out.extend([
+                        'No conversational turns were present in this transcript (all lines were runtime metadata/telemetry or deduplicated mirror records preserved in the archived file).',
+                        '',
+                    ])
+            else:
+                out.append('')
+    else:
+        if conversation_events:
+            out.extend([
+                'No agent conversations are currently linked to this project. '
+                'Previously linked conversations remain preserved in private archive storage and appear in the timeline below.',
+                '',
+            ])
+        else:
+            out.extend([
+                'No agent conversations are currently linked to this project.',
+                '',
+            ])
+
+    # Section 4: Complete evidence timeline appendix.
     out.extend([
         '## Complete evidence timeline',
         '',
@@ -370,11 +681,14 @@ def render_markdown(
                 f'- **Producer:** {_md_code_span(entry.producer)}',
                 f'- **Summary:** {_md_inline(entry.summary)}',
             ])
-            for _, label, val in _detail_pairs(entry):
-                if '\n' in val:
+            is_conv_entry = entry.entry_type in ('conversation_linked', 'conversation_unlinked')
+            for key, label, val in _detail_pairs(entry):
+                if key == 'source_path' and is_conv_entry:
+                    _append_md_source_path(out, label, val)
+                elif '\n' in val:
                     out.append(f'- **{label}:**')
                     out.append('')
-                    out.append(_md_blockquote(val))
+                    out.append(_md_verbatim_block(val) if is_conv_entry else _md_blockquote(val))
                 else:
                     out.append(f'- **{label}:** {_md_inline(val)}')
             out.extend([
@@ -388,7 +702,7 @@ def render_markdown(
             '',
         ])
 
-    # Section 4: Integrity and verification FOURTH.
+    # Section 5: Integrity and verification.
     out.extend([
         '## Integrity and verification',
         '',
@@ -396,7 +710,7 @@ def render_markdown(
         f'- **Entry count:** {verification.entry_count}',
         f'- **Head sequence:** #{verification.head_seq}',
         f'- **Head SHA-256 hash:** {_md_code_span(verification.head_hash)}',
-        '- **Chain method:** Append-only SHA-256 hash chain over canonical JSON with head checkpoint verification.',
+        '- **Chain method:** Append-only SHA-256 hash chain over canonical JSON with head checkpoint and archived conversation SHA-256 verification.',
         '',
     ])
     if verification.issues:
@@ -422,6 +736,22 @@ _HTML_STYLES = """\
   --warn-ink: #6e1a11;
   --badge-bg: #eef3f3;
   --focus: #0a58ca;
+  --user-bg: #edf5f6;
+  --user-border: #0e5a63;
+  --user-badge-bg: #0e5a63;
+  --user-badge-ink: #ffffff;
+  --assistant-bg: #f7f4ee;
+  --assistant-border: #6b5335;
+  --assistant-badge-bg: #ebe3d5;
+  --assistant-badge-ink: #1b1a18;
+  --tool-bg: #f3f1f7;
+  --tool-border: #4f4668;
+  --tool-badge-bg: #e6e2f0;
+  --tool-badge-ink: #1b1a18;
+  --system-bg: #f3f3f1;
+  --system-border: #595954;
+  --system-badge-bg: #e6e6e1;
+  --system-badge-ink: #1b1a18;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -436,6 +766,22 @@ _HTML_STYLES = """\
     --warn-ink: #ffd8d4;
     --badge-bg: #263135;
     --focus: #8ac4ff;
+    --user-bg: #162a2e;
+    --user-border: #7fd4dd;
+    --user-badge-bg: #7fd4dd;
+    --user-badge-ink: #101618;
+    --assistant-bg: #24211c;
+    --assistant-border: #d7ba92;
+    --assistant-badge-bg: #383126;
+    --assistant-badge-ink: #f3f1eb;
+    --tool-bg: #22202b;
+    --tool-border: #c0b1eb;
+    --tool-badge-bg: #342f45;
+    --tool-badge-ink: #f3f1eb;
+    --system-bg: #222326;
+    --system-border: #a5a8ad;
+    --system-badge-bg: #323438;
+    --system-badge-ink: #f3f1eb;
   }
 }
 * { box-sizing: border-box; }
@@ -518,21 +864,119 @@ dl.meta-list {
 }
 dl.meta-list dt { font-weight: 600; }
 dl.meta-list dd { margin: 0; min-width: 0; }
-@media (max-width: 40rem) {
-  dl.meta-list { display: block; }
-  dl.meta-list dt { margin-top: 0.5rem; }
-}
-ol.entry-list {
+ol.entry-list,
+ol.conversation-list,
+ol.transcript-turns {
   list-style: none;
   padding: 0;
   margin: 1rem 0;
 }
 ol.entry-list > li + li { margin-top: 1rem; }
-article.entry-card {
+ol.conversation-list > li + li { margin-top: 1.75rem; }
+ol.transcript-turns > li + li { margin-top: 0.9rem; }
+article.entry-card,
+article.conversation-card {
   padding: 0.95rem 1.1rem;
   background: var(--surface);
   border: 1px solid var(--line);
   border-left: 4px solid var(--accent);
+}
+article.transcript-turn {
+  padding: 0.85rem 1rem;
+  border-radius: 4px;
+}
+article.transcript-turn--user {
+  background: var(--user-bg);
+  border: 1px solid var(--user-border);
+  border-left: 6px solid var(--user-border);
+  margin-right: 1.5rem;
+}
+article.transcript-turn--assistant {
+  background: var(--assistant-bg);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--assistant-border);
+  margin-left: 1.5rem;
+}
+article.transcript-turn--tool {
+  background: var(--tool-bg);
+  border: 1px dashed var(--tool-border);
+  border-left: 4px solid var(--tool-border);
+  margin-left: 1.5rem;
+}
+article.transcript-turn--system {
+  background: var(--system-bg);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--system-border);
+}
+.turn-heading {
+  margin: 0 0 0.35rem;
+}
+.turn-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.75rem;
+  font-size: 0.88rem;
+  color: var(--muted);
+  margin-bottom: 0.55rem;
+}
+.speaker-badge {
+  display: inline-block;
+  padding: 0.12rem 0.55rem;
+  border-radius: 3px;
+  font-size: 0.84rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+.speaker-badge--user {
+  background: var(--user-badge-bg);
+  color: var(--user-badge-ink);
+  border: 1px solid var(--user-border);
+}
+.speaker-badge--assistant {
+  background: var(--assistant-badge-bg);
+  color: var(--assistant-badge-ink);
+  border: 1px solid var(--assistant-border);
+}
+.speaker-badge--tool {
+  background: var(--tool-badge-bg);
+  color: var(--tool-badge-ink);
+  border: 1px solid var(--tool-border);
+}
+.speaker-badge--system {
+  background: var(--system-badge-bg);
+  color: var(--system-badge-ink);
+  border: 1px solid var(--system-border);
+}
+.turn-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0.35rem 0 0;
+}
+.turn-subblock {
+  margin-top: 0.75rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid var(--line);
+}
+.turn-sublabel {
+  margin: 0 0 0.35rem;
+  font-size: 0.92rem;
+}
+.turn-tool-list {
+  margin: 0.35rem 0 0;
+  padding-left: 1.25rem;
+}
+.turn-tool-args {
+  margin: 0.35rem 0 0.5rem;
+  padding: 0.55rem 0.7rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.86rem;
+  max-width: 100%;
 }
 .badge-row {
   display: flex;
@@ -552,6 +996,7 @@ article.entry-card {
 code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 0.9em;
+  white-space: pre-wrap;
   word-break: break-all;
 }
 footer {
@@ -560,11 +1005,32 @@ footer {
   font-size: 0.9rem;
   margin-top: 2rem;
 }
+@media (max-width: 40rem) {
+  dl.meta-list { display: block; }
+  dl.meta-list dt { margin-top: 0.5rem; }
+  article.transcript-turn--user,
+  article.transcript-turn--assistant,
+  article.transcript-turn--tool {
+    margin-left: 0;
+    margin-right: 0;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   * { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
 }
 @media (forced-colors: active) {
-  .badge, article.entry-card, .alert-banner, .policy-box { border: 1px solid CanvasText; }
+  .badge,
+  .speaker-badge,
+  article.entry-card,
+  article.conversation-card,
+  article.transcript-turn,
+  .alert-banner,
+  .policy-box {
+    border: 1px solid CanvasText;
+  }
+  article.transcript-turn--user {
+    border-left: 6px solid Highlight;
+  }
 }
 @media print {
   :root {
@@ -580,15 +1046,54 @@ footer {
     --warn-ink: #000000;
     --badge-bg: #f2f2f2;
     --focus: #000000;
+    --user-bg: #ffffff;
+    --user-border: #000000;
+    --user-badge-bg: #e6e6e6;
+    --user-badge-ink: #000000;
+    --assistant-bg: #ffffff;
+    --assistant-border: #444444;
+    --assistant-badge-bg: #eeeeee;
+    --assistant-badge-ink: #000000;
+    --tool-bg: #ffffff;
+    --tool-border: #555555;
+    --tool-badge-bg: #f2f2f2;
+    --tool-badge-ink: #000000;
+    --system-bg: #ffffff;
+    --system-border: #555555;
+    --system-badge-bg: #f2f2f2;
+    --system-badge-ink: #000000;
   }
   .skip-link, nav { display: none !important; }
   body { background: #ffffff; color: #000000; }
+  .speaker-badge--user {
+    border: 2px solid #000000;
+  }
   dl.meta-list { display: block; }
   dl.meta-list dt { margin-top: 0.35rem; }
+  article.transcript-turn--user,
+  article.transcript-turn--assistant,
+  article.transcript-turn--tool {
+    margin-left: 0;
+    margin-right: 0;
+  }
   article.entry-card, .policy-box, .alert-banner {
     background: #ffffff;
     border: 1px solid #666666;
     break-inside: avoid;
+  }
+  article.conversation-card {
+    background: #ffffff;
+    border: 1px solid #666666;
+  }
+  article.transcript-turn {
+    background: #ffffff;
+    border: 1px solid #666666;
+  }
+  article.transcript-turn--user {
+    border-left: 6px solid #000000;
+  }
+  article.transcript-turn--assistant {
+    border-left: 4px solid #444444;
   }
 }
 """
@@ -670,10 +1175,14 @@ def _render_html_entry(
         ('Summary', entry.summary),
     ]
 
+    code_detail_keys = {'conversation_id', 'content_sha256', 'source_path', 'archive_relpath', 'source_session_id'}
+    time_detail_keys = {'event_date', 'imported_at'}
     for key, label, val in _detail_pairs(entry):
         raw_val = entry.details.get(key)
-        if key == 'event_date' and isinstance(raw_val, str) and raw_val.strip():
+        if key in time_detail_keys and isinstance(raw_val, str) and raw_val.strip():
             pairs.append((label, _html_time(raw_val.strip())))
+        elif key in code_detail_keys and isinstance(raw_val, str) and raw_val.strip():
+            pairs.append((label, _html_code(raw_val if key == 'source_path' else raw_val.strip())))
         else:
             pairs.append((label, val))
 
@@ -692,11 +1201,187 @@ def _render_html_entry(
     )
 
 
+def _render_html_turn(
+    turn: ConversationTurn,
+    *,
+    conv_index: int,
+    author_label: str,
+) -> str:
+    turn_id = f'conv-{conv_index}-turn-{turn.index}'
+    heading_id = f'{turn_id}-heading'
+    role = turn.speaker_role if turn.speaker_role in ('user', 'assistant', 'tool', 'system') else 'system'
+    heading_text = _turn_heading_text(turn, author_label)
+    role_badge = _speaker_role_badge(role, author_label, turn.speaker_label)
+
+    meta_parts: list[str] = [
+        f'<span class="speaker-badge speaker-badge--{_esc(role)}">{_esc(role_badge)}</span>',
+        f'<span>Line {turn.line_number}</span>',
+        f'<code>{_esc(turn.record_type)}</code>',
+    ]
+    if turn.timestamp.strip():
+        meta_parts.append(_html_time(turn.timestamp.strip()).html)
+
+    body_parts: list[str] = []
+    if turn.text:
+        normalized_text = turn.text.replace('\r\n', '\n').replace('\r', '\n')
+        body_parts.append(f'<div class="turn-text">{_esc(normalized_text)}</div>')
+    if turn.thinking:
+        normalized_thinking = turn.thinking.replace('\r\n', '\n').replace('\r', '\n')
+        body_parts.append(
+            '<div class="turn-subblock">'
+            '<p class="turn-sublabel"><strong>Model reasoning / thinking</strong></p>'
+            f'<div class="turn-text">{_esc(normalized_thinking)}</div>'
+            '</div>'
+        )
+    if turn.tool_calls:
+        call_items: list[str] = []
+        for call in turn.tool_calls:
+            call_name = str(call.get('name') or 'tool')
+            call_id = str(call.get('call_id') or '')
+            id_html = f' (<code>{_esc(call_id)}</code>)' if call_id else ''
+            args_html = ''
+            if 'args' in call and call['args'] is not None:
+                args_html = f'<pre class="turn-tool-args">{_esc(_format_tool_call_args(call["args"]))}</pre>'
+            call_items.append(f'<li><code>{_esc(call_name)}</code>{id_html}{args_html}</li>')
+        body_parts.append(
+            '<div class="turn-subblock">'
+            '<p class="turn-sublabel"><strong>Tool calls</strong></p>'
+            f'<ul class="turn-tool-list">{"".join(call_items)}</ul>'
+            '</div>'
+        )
+    if turn.media:
+        media_items = ''.join(
+            f'<li><code>{_esc(item.get("mime_type") or "media")}</code>: '
+            f'<code>{_esc(item.get("uri") or "(no uri)")}</code></li>'
+            for item in turn.media
+        )
+        body_parts.append(
+            '<div class="turn-subblock">'
+            '<p class="turn-sublabel"><strong>Attached media references</strong></p>'
+            f'<ul class="turn-tool-list">{media_items}</ul>'
+            '</div>'
+        )
+    if turn.has_escaped_surrogates:
+        body_parts.append(
+            '<p class="scope-note">Lone UTF-16 surrogates escaped for UTF-8 export '
+            '(original bytes preserved in archive).</p>'
+        )
+    if turn.truncated_fields:
+        fields_html = ', '.join(f'<code>{_esc(field)}</code>' for field in turn.truncated_fields)
+        body_parts.append(
+            f'<p class="scope-note">Source transcript marked truncated fields on this step: {fields_html}</p>'
+        )
+    if not body_parts:
+        body_parts.append('<p class="muted">(Empty step content in source log.)</p>')
+
+    return (
+        f'<li id="{_esc(turn_id)}">'
+        f'<article class="transcript-turn transcript-turn--{_esc(role)}" '
+        f'data-speaker-role="{_esc(role)}" aria-labelledby="{_esc(heading_id)}">'
+        f'<h4 id="{_esc(heading_id)}" class="turn-heading">{_esc(heading_text)}</h4>'
+        f'<div class="turn-meta">{"".join(meta_parts)}</div>'
+        f'<div class="turn-body">{"".join(body_parts)}</div>'
+        '</article></li>'
+    )
+
+
+def _render_html_conversation(
+    conv: LinkedConversationExport,
+    *,
+    index: int,
+    author_label: str,
+) -> str:
+    conv_anchor = f'linked-conversation-{index}'
+    heading_id = f'{conv_anchor}-heading'
+    fmt_label = conversation_format_label(conv.format)
+    heading_text = f'Conversation {index}: {conv.title} ({fmt_label})'
+
+    badges = [fmt_label]
+    if conv.integrity_error:
+        badges.append('Archive integrity warning')
+    elif conv.parsed is not None:
+        author_prompt_count, uncertain_user_count = _user_prompt_counts(conv.parsed)
+        badges.append(
+            f'{author_prompt_count} '
+            f'{"author prompt" if author_prompt_count == 1 else "author prompts"}'
+        )
+        if uncertain_user_count > 0:
+            badges.append(
+                f'{uncertain_user_count} '
+                f'{"uncertain user-role message" if uncertain_user_count == 1 else "uncertain user-role messages"}'
+            )
+        badges.append(
+            f'{conv.parsed.assistant_response_count} '
+            f'{"assistant response" if conv.parsed.assistant_response_count == 1 else "assistant responses"}'
+        )
+
+    linked_display: str | _TrustedHtml
+    if conv.linked_at.strip():
+        linked_display = _TrustedHtml(
+            f'#{conv.linked_seq} ({_html_time(conv.linked_at.strip()).html}, {_esc(conv.linked_by)})'
+        )
+    else:
+        linked_display = f'#{conv.linked_seq} ({conv.linked_by})'
+
+    pairs: list[tuple[str, str | _TrustedHtml]] = [
+        ('Conversation ID', _html_code(conv.conversation_id)),
+        ('Transcript format', fmt_label),
+        ('Original source path', _html_code(conv.source_path) if conv.source_path.strip() else 'Not recorded'),
+        ('Content SHA-256', _html_code(conv.content_sha256) if conv.content_sha256.strip() else 'Not recorded'),
+        ('Byte size', f'{conv.byte_size:,} bytes'),
+        ('Imported (UTC)', _html_time(conv.imported_at.strip()) if conv.imported_at.strip() else 'Not recorded'),
+        ('Linked in entry', linked_display),
+    ]
+    if conv.source_session_id:
+        pairs.append(('Source session ID', _html_code(conv.source_session_id)))
+    if conv.link_note:
+        pairs.append(('Link note', conv.link_note))
+
+    transcript_html = ''
+    if conv.integrity_error:
+        transcript_html = (
+            '<div class="alert-banner" role="alert">'
+            f'<strong>Archive integrity warning:</strong> {_esc(conv.integrity_error)}'
+            '</div>'
+        )
+    elif conv.parsed is not None:
+        parsed = conv.parsed
+        if parsed.model:
+            pairs.append(('Model noted in log', parsed.model))
+        pairs.append(('Transcript records', _transcript_records_summary(parsed)))
+        if parsed.turns:
+            turns_html = '\n'.join(
+                _render_html_turn(turn, conv_index=index, author_label=author_label)
+                for turn in parsed.turns
+            )
+            transcript_html = (
+                f'<ol class="transcript-turns" aria-label="Full transcript for {_esc(conv.title)}">'
+                f'{turns_html}</ol>'
+            )
+        else:
+            transcript_html = (
+                '<p class="muted">No conversational turns were present in this transcript '
+                '(all lines were runtime metadata/telemetry or deduplicated mirror records preserved in the archived file).</p>'
+            )
+
+    badge_html = ''.join(f'<span class="badge">{_esc(b)}</span>' for b in badges)
+    return (
+        f'<li id="{_esc(conv_anchor)}">'
+        f'<article class="conversation-card" aria-labelledby="{_esc(heading_id)}">'
+        f'<h3 id="{_esc(heading_id)}">{_esc(heading_text)}</h3>'
+        f'<div class="badge-row">{badge_html}</div>'
+        f'{_html_dl(pairs)}'
+        f'{transcript_html}'
+        '</article></li>'
+    )
+
+
 def render_html(
     entries: list[WorkRecordEntry],
     verification: VerificationResult,
     *,
     context: ExportContext | None = None,
+    linked_conversations: list[LinkedConversationExport] | None = None,
 ) -> str:
     """Render a standalone, self-contained, screen-reader-friendly semantic HTML timeline."""
     ctx = context or ExportContext(project_id=verification.record_id)
@@ -706,7 +1391,15 @@ def render_html(
     author_entries = [e for e in entries if e.category == 'author_work']
     ai_entries = [e for e in entries if e.category == 'ai_assistance']
     manual_ai_entries = [e for e in ai_entries if e.entry_type == 'manual_ai_entry']
-    agent_entries = [e for e in ai_entries if e.entry_type != 'manual_ai_entry']
+    conversation_events = [
+        e for e in ai_entries if e.entry_type in ('conversation_linked', 'conversation_unlinked')
+    ]
+    agent_entries = [
+        e
+        for e in ai_entries
+        if e.entry_type not in ('manual_ai_entry', 'conversation_linked', 'conversation_unlinked')
+    ]
+    conversations = list(linked_conversations or [])
 
     header_pairs: list[tuple[str, str | _TrustedHtml]] = [
         ('Project ID', _html_code(ctx.project_id)),
@@ -716,6 +1409,7 @@ def render_html(
     header_pairs.extend([
         ('Integrity status', _verification_label(verification)),
         ('Recorded entries', str(stats['total_entries'])),
+        ('Currently linked conversations', str(len(conversations))),
         ('Head SHA-256 hash', _html_code(verification.head_hash)),
         ('Exported (UTC)', _html_time(generated_at)),
     ])
@@ -725,7 +1419,7 @@ def render_html(
         alert_html = (
             '<div class="alert-banner" role="alert">'
             '<strong>Integrity warning:</strong> Hash-chain verification failed for this project work record. '
-            'The entries below may have been altered, removed, inserted, or reordered. '
+            'The entries or archived transcripts below may have been altered, removed, inserted, or reordered. '
             'Review the Integrity and verification section for exact details.'
             '</div>'
         )
@@ -768,7 +1462,10 @@ def render_html(
         ('Total AI-assistance entries', str(stats['ai_assistance_count'])),
         ('Manual AI entries (attested by author)', str(stats['manual_ai_count'])),
         ('Recorded agent actions', str(stats['agent_action_count'])),
+        ('Currently linked conversations', str(len(conversations))),
     ]
+    if stats['conversation_link_event_count']:
+        ai_meta.append(('Conversation link / unlink events', str(stats['conversation_link_event_count'])))
     if stats['manual_tools']:
         ai_meta.append(('Manual AI tools noted', ', '.join(stats['manual_tools'])))
     if stats['named_agents']:
@@ -797,10 +1494,35 @@ def render_html(
             f'<ol class="entry-list">{agent_items}</ol>'
             '</section>'
         )
+    if conversation_events:
+        conv_event_items = '\n'.join(
+            _render_html_entry(e, heading_level=4, anchor_id=f'conversation-event-{idx}')
+            for idx, e in enumerate(conversation_events, start=1)
+        )
+        ai_body_parts.append(
+            '<section aria-labelledby="conversation-events-heading">'
+            '<h3 id="conversation-events-heading">Conversation link and unlink records</h3>'
+            f'<ol class="entry-list">{conv_event_items}</ol>'
+            '</section>'
+        )
     if not ai_body_parts:
         ai_body_parts.append('<p class="muted">No AI-assistance entries have been recorded in this chain.</p>')
 
-    # Section 3: Complete evidence timeline (THIRD).
+    # Section 3: Linked agent conversations IN FULL (THIRD).
+    if conversations:
+        conversations_html = '<ol class="conversation-list">' + '\n'.join(
+            _render_html_conversation(conv, index=idx, author_label=ctx.author_label)
+            for idx, conv in enumerate(conversations, start=1)
+        ) + '</ol>'
+    elif conversation_events:
+        conversations_html = (
+            '<p class="muted">No agent conversations are currently linked to this project. '
+            'Previously linked conversations remain preserved in private archive storage and appear in the Complete evidence timeline below.</p>'
+        )
+    else:
+        conversations_html = '<p class="muted">No agent conversations are currently linked to this project.</p>'
+
+    # Section 4: Complete evidence timeline (FOURTH).
     if entries:
         timeline_html = '<ol class="entry-list">' + '\n'.join(
             _render_html_entry(e, heading_level=3, anchor_id=f'entry-{idx}', include_hashes=True)
@@ -809,13 +1531,16 @@ def render_html(
     else:
         timeline_html = '<p class="muted">No entries have been recorded in this chain yet.</p>'
 
-    # Section 4: Integrity and verification (FOURTH).
+    # Section 5: Integrity and verification (FIFTH).
     verify_pairs: list[tuple[str, str | _TrustedHtml]] = [
         ('Status', _verification_label(verification)),
         ('Entry count', str(verification.entry_count)),
         ('Head sequence', f'#{verification.head_seq}'),
         ('Head SHA-256 hash', _html_code(verification.head_hash)),
-        ('Chain method', 'Append-only SHA-256 hash chain over canonical JSON with head checkpoint verification.'),
+        (
+            'Chain method',
+            'Append-only SHA-256 hash chain over canonical JSON with head checkpoint and archived conversation SHA-256 verification.',
+        ),
     ]
     issues_html = ''
     if verification.issues:
@@ -854,6 +1579,7 @@ def render_html(
 <ul>
 <li><a href="#authors-work">Process summary: Author’s work</a></li>
 <li><a href="#ai-assistance">AI assistance</a></li>
+<li><a href="#linked-conversations">Linked agent conversations</a></li>
 <li><a href="#complete-timeline">Complete evidence timeline</a></li>
 <li><a href="#chain-verification">Integrity and verification</a></li>
 </ul>
@@ -867,9 +1593,14 @@ def render_html(
 </section>
 <section id="ai-assistance" aria-labelledby="ai-assistance-heading">
 <h2 id="ai-assistance-heading">AI assistance</h2>
-<p class="scope-note">System-recorded agent actions and author-attested Manual AI entries are kept distinct. A Manual AI entry is attested by the author, not verified by the library.</p>
+<p class="scope-note">System-recorded agent actions, linked conversations, and author-attested Manual AI entries are kept distinct. A Manual AI entry is attested by the author, not verified by the library.</p>
 {_html_dl(ai_meta)}
 {''.join(ai_body_parts)}
+</section>
+<section id="linked-conversations" aria-labelledby="linked-conversations-heading">
+<h2 id="linked-conversations-heading">Linked agent conversations (full transcripts)</h2>
+<p class="scope-note">Each currently linked conversation is included in full from its byte-identical private archive copy, with author prompts visually and structurally distinguished from assistant responses and tool/system events. Unlinking appends an unlink entry without deleting the archived copy.</p>
+{conversations_html}
 </section>
 <section id="complete-timeline" aria-labelledby="complete-timeline-heading">
 <h2 id="complete-timeline-heading">Complete evidence timeline</h2>

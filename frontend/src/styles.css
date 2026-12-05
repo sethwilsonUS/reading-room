@@ -3210,13 +3210,50 @@
     .projects-subform,
     .project-card,
     .reading-entry,
-    .work-record-panel {
+    .work-record-panel,
+    .work-record-conversation {
       padding: 0.75rem 0.65rem;
     }
   }
-  .work-record-entry .project-card-header h4 {
+  .work-record-entry .project-card-header h4,
+  .work-record-conversation .project-card-header h4 {
     font-size: 1.15rem;
     margin: 0;
+  }
+  .work-record-conversations {
+    margin: 1.5rem 0;
+  }
+  .work-record-conversations h3:focus-visible {
+    outline: 3px solid var(--focus);
+    outline-offset: 3px;
+  }
+  .work-record-unlink-form {
+    margin-top: 0.75rem;
+    padding-top: 0.75rem;
+    border-top: 1px solid var(--line);
+  }
+  .work-record-unlink-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.65rem 0.9rem;
+    margin-top: 0.35rem;
+  }
+  .work-record-unlink-row input {
+    flex: 1 1 14rem;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .work-record-link-existing-form {
+    margin-top: 1.5rem;
+    padding-top: 1.25rem;
+    border-top: 1px solid var(--line);
+  }
+  .work-record-conversation-forms select,
+  .work-record-conversation-forms input {
+    min-width: 0;
+    max-width: 100%;
+    width: 100%;
   }
   .work-record-tamper-alert h3 {
     margin-top: 0;
@@ -3315,6 +3352,7 @@
     :root[data-theme='high-contrast'] .reading-entry,
     :root[data-theme='high-contrast'] .work-record-panel,
     :root[data-theme='high-contrast'] .work-record-entry,
+    :root[data-theme='high-contrast'] .work-record-conversation,
     :root[data-theme='high-contrast'] .project-activity-bar {
       border: 2px solid var(--control-border);
       box-shadow: none;
@@ -3329,6 +3367,7 @@
     .status-badge,
     .work-record-panel,
     .work-record-entry,
+    .work-record-conversation,
     .project-activity-bar {
       border: 1px solid CanvasText;
     }
@@ -3344,6 +3383,8 @@
     .work-record-actions,
     .work-record-export-form,
     .work-record-manual-form,
+    .work-record-conversation-forms,
+    .work-record-unlink-form,
     .project-activity-bar,
     .review-project-picker,
     .live-regions {
@@ -3360,7 +3401,8 @@
     .project-card,
     .reading-entry,
     .work-record-panel,
-    .work-record-entry {
+    .work-record-entry,
+    .work-record-conversation {
       background: white;
       border: 1px solid #999;
       break-inside: avoid;

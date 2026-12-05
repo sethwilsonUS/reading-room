@@ -27,6 +27,7 @@ from .ui_models import (
     UiError,
     UiResponse,
 )
+from .work_record_web import CONVERSATION_UI_JSON_SCHEMAS
 
 COOKIE = "book_library_csrf"
 NONCE_PLACEHOLDER = "__READING_ROOM_NONCE__"
@@ -214,8 +215,9 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             _, path, endpoint, methods, response_model, response_class, name, operation_id, is_mutation = spec
             extra = None
             if is_mutation:
+                action_schema = deepcopy(CONVERSATION_UI_JSON_SCHEMAS.get(name, _UI_ACTION_SCHEMA))
                 extra = {
-                    "requestBody": {"required": True, "content": {"application/json": {"schema": deepcopy(_UI_ACTION_SCHEMA)}}},
+                    "requestBody": {"required": True, "content": {"application/json": {"schema": action_schema}}},
                     "parameters": [{"in": "header", "name": "X-CSRF-Token", "required": True, "schema": {"type": "string"}}],
                 }
             responses = {status: dict(entry) for status, entry in _UI_ERROR_RESPONSES.items()}
@@ -223,6 +225,13 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
                 responses[400] = {"model": _UI_PAGE_400_MODELS[name]}
             if name in _UI_DISK_GUARD_ROUTES:
                 responses[507] = {"model": UiResponse | UiError}
+            if name in CONVERSATION_UI_JSON_SCHEMAS:
+                responses[413] = {"model": UiError, "description": "Request body too large"}
+                responses[415] = {"model": UiError, "description": "Unsupported request content type"}
+                responses[500] = {
+                    "model": UiError,
+                    "description": "Uncertain commit or partial work-record durability failure",
+                }
             schema_router.add_api_route(
                 path, endpoint, methods=methods,
                 response_model=response_model,
@@ -253,15 +262,22 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
         components.update(page_schema.pop("$defs", {}))
         components["UiPage"] = page_schema
         components["UiAction"] = deepcopy(_UI_ACTION_SCHEMA)
-        # Activity POST endpoints handle validation through form() + RequestValidationError -> HTTP 400 UiError,
-        # never HTTP 422 HTTPValidationError; remove FastAPI's auto-injected 422 from those two operations.
-        for activity_path in (
-            "/api/projects/{project_id}/work-record/mark-read",
-            "/api/projects/{project_id}/work-record/verify-quotation",
+        # Endpoints that convert validation errors into HTTP 400 UiError never emit HTTP 422;
+        # remove FastAPI's auto-injected 422 response from those operations.
+        for activity_path, method in (
+            ("/api/projects/{project_id}/work-record/mark-read", "post"),
+            ("/api/projects/{project_id}/work-record/verify-quotation", "post"),
+            ("/api/projects/{project_id}/work-record/conversations", "get"),
+            ("/projects/{project_id}/work-record/conversations/import", "post"),
+            ("/projects/{project_id}/work-record/conversations/link", "post"),
+            ("/projects/{project_id}/work-record/conversations/unlink", "post"),
+            ("/api/ui/projects/{project_id}/work-record/conversations/import", "post"),
+            ("/api/ui/projects/{project_id}/work-record/conversations/link", "post"),
+            ("/api/ui/projects/{project_id}/work-record/conversations/unlink", "post"),
         ):
-            post_op = schema.get("paths", {}).get(activity_path, {}).get("post")
-            if isinstance(post_op, dict) and isinstance(post_op.get("responses"), dict):
-                post_op["responses"].pop("422", None)
+            op = schema.get("paths", {}).get(activity_path, {}).get(method)
+            if isinstance(op, dict) and isinstance(op.get("responses"), dict):
+                op["responses"].pop("422", None)
         app.openapi_schema = schema
         cached_routes = current_routes
         return schema

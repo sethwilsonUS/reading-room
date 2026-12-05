@@ -51,6 +51,10 @@ def _atomic_rename_no_clobber(src: str, dst: Path) -> None:
     raise OSError(errno.EOPNOTSUPP, 'Atomic no-clobber rename is unavailable on this platform.')
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f'Invalid JSON constant {token!r}.')
+
+
 def _read_text_file(path: Path, *, label: str) -> str:
     if not path.is_file():
         raise ValueError(f'{label} must be an existing readable file.')
@@ -109,21 +113,42 @@ def _write_export_file(path: Path, content: str) -> int:
 def add_parsers(subparsers):
     wr = subparsers.add_parser(
         'work-record',
-        help='Inspect, enable, record into, verify, or export a Project work record',
+        help='Inspect, enable, record into, import/link conversations for, verify, or export a Project work record',
     )
     wr.add_argument(
         'action',
-        choices=['show', 'enable', 'disable', 'default', 'mark-read', 'verify-quotation', 'add-manual', 'add-entry', 'verify', 'export'],
+        choices=[
+            'show',
+            'enable',
+            'disable',
+            'default',
+            'mark-read',
+            'verify-quotation',
+            'add-manual',
+            'add-entry',
+            'import-conversation',
+            'link-conversation',
+            'unlink-conversation',
+            'list-conversations',
+            'verify',
+            'export',
+        ],
         help='Work-record action to run',
     )
-    wr.add_argument('project_id', help='Project ID')
+    wr.add_argument('project_id', nargs='?', default=None, help='Project ID (optional for conversation archive commands)')
     wr.add_argument('--unit', dest='unit_id', default=None, help='Reading unit ID (mark-read / verify-quotation)')
     wr.add_argument('--passage', dest='passage_id', default=None, help='Passage ID (mark-read / verify-quotation)')
     wr.add_argument('--selection', dest='selection_id', default=None, help='Selection ID (verify-quotation)')
     wr.add_argument('--segment', dest='segment_id', default=None, help='Source component segment ID for multi-component passages (verify-quotation)')
-    wr.add_argument('--note', default='', help='Optional author note (mark-read / verify-quotation)')
     wr.add_argument('--evidence', default=None, help='Verification evidence (verify-quotation)')
     wr.add_argument('--locator', default=None, help='Optional JSON verified locator object (verify-quotation)')
+    wr.add_argument('--project', dest='projects', action='append', default=[], help='Project ID to link/unlink (repeatable for multi-project linking)')
+    wr.add_argument('--file', dest='conversation_file', type=Path, default=None, help='Path to full Antigravity transcript_full.jsonl or Codex session JSONL file (import-conversation)')
+    wr.add_argument('--conversation', dest='conversation_id', default=None, help='Archived conversation ID (link-conversation / unlink-conversation)')
+    wr.add_argument('--title', default='', help='Optional conversation title (import-conversation)')
+    wr.add_argument('--note', default='', help='Optional note (mark-read / verify-quotation / conversation link entries)')
+    wr.add_argument('--reason', default='', help='Optional reason recorded on conversation unlink entries')
+    wr.add_argument('--resume', action='store_true', help='Recover pending records and skip targets already linked/unlinked (link-conversation / unlink-conversation)')
     wr.add_argument('--date', dest='event_date', default=None, help='Date of AI use in YYYY-MM-DD format (add-manual)')
     wr.add_argument('--tool', default=None, help='AI tool or platform name (add-manual)')
     wr.add_argument('--description', default=None, help='Description of AI assistance (add-manual)')
@@ -131,20 +156,111 @@ def add_parsers(subparsers):
     wr.add_argument('--type', dest='entry_type', default=None, help='Entry type identifier (add-entry)')
     wr.add_argument('--summary', default=None, help='Concise entry summary (add-entry)')
     wr.add_argument('--category', choices=list(CATEGORIES), default=None, help='Entry section category (add-entry)')
-    wr.add_argument('--actor-kind', choices=list(ACTOR_KINDS), default='user', help='Actor attribution kind (add-entry)')
+    wr.add_argument('--actor-kind', choices=list(ACTOR_KINDS), default='user', help='Actor attribution kind (add-entry / conversation links)')
     wr.add_argument('--actor-name', default=None, help='Actor display name; required when --actor-kind agent')
-    wr.add_argument('--actor-id', default=None, help='Optional stable actor identifier (add-entry)')
-    wr.add_argument('--producer', default='reading_room_cli', help='Producer identifier (add-entry / add-manual)')
+    wr.add_argument('--actor-id', default=None, help='Optional stable actor identifier (add-entry / conversation links)')
+    wr.add_argument('--producer', default='reading_room_cli', help='Producer identifier')
     wr.add_argument('--details', default=None, help='Optional JSON object of structured entry details (add-entry)')
     wr.add_argument('--details-file', type=Path, default=None, help='Optional JSON file of structured entry details (add-entry)')
-    wr.add_argument('--format', dest='export_format', choices=['html', 'markdown', 'md'], default='html', help='Export format (export)')
+    wr.add_argument('--format', dest='format_arg', default=None, help='Export format (html|markdown|md) or transcript format (auto|antigravity|codex)')
     wr.add_argument('--output', type=Path, default=None, help='Write exported HTML or Markdown to this file path (export)')
     return wr
+
+
+def _resolve_actor(args) -> Actor:
+    if args.actor_kind == 'agent':
+        if not args.actor_name:
+            raise ValueError('Provide --actor-name when recording an agent-attributed entry.')
+        return Actor.agent(args.actor_name, actor_id=args.actor_id)
+    return Actor.user(
+        name=args.actor_name or 'Author',
+        actor_id=args.actor_id or 'author',
+    )
+
+
+def _collect_project_ids(args) -> list[str]:
+    ids: list[str] = []
+    if args.project_id:
+        ids.append(args.project_id)
+    for pid in args.projects or []:
+        if pid not in ids:
+            ids.append(pid)
+    return ids
 
 
 def run(lib, args) -> dict[str, Any]:
     action = args.action
     project_id = args.project_id
+
+    if getattr(args, 'resume', False):
+        if action == 'import-conversation':
+            raise ValueError(
+                '--resume is not supported on import-conversation because the source transcript file may have '
+                'changed since archival. To finish a partial multi-project link for an already-archived snapshot, '
+                'run link-conversation --conversation <conversation_id> --project <project_id> --resume using the '
+                'archived conversation ID reported by the partial operation.'
+            )
+        if action not in ('link-conversation', 'unlink-conversation'):
+            raise ValueError(
+                '--resume is only supported on link-conversation and unlink-conversation.'
+            )
+
+    if action == 'import-conversation':
+        if args.conversation_file is None:
+            raise ValueError('Provide --file with the path to an Antigravity transcript or Codex session log.')
+        fmt = args.format_arg or 'auto'
+        target_projects = _collect_project_ids(args)
+        actor = _resolve_actor(args) if target_projects else None
+        return lib.import_work_record_conversation(
+            args.conversation_file,
+            fmt=fmt,
+            title=args.title or '',
+            project_ids=target_projects or None,
+            note=args.note or '',
+            actor=actor,
+            producer=args.producer,
+        )
+
+    if action == 'link-conversation':
+        if not args.conversation_id:
+            raise ValueError('Provide --conversation with an archived conversation ID.')
+        target_projects = _collect_project_ids(args)
+        if not target_projects:
+            raise ValueError('Provide one or more projects via project_id or --project.')
+        return lib.link_work_record_conversation(
+            args.conversation_id,
+            target_projects,
+            note=args.note or '',
+            actor=_resolve_actor(args),
+            producer=args.producer,
+            resume=bool(args.resume),
+        )
+
+    if action == 'unlink-conversation':
+        if not args.conversation_id:
+            raise ValueError('Provide --conversation with an archived conversation ID.')
+        target_projects = _collect_project_ids(args)
+        if not target_projects:
+            raise ValueError('Provide one or more projects via project_id or --project.')
+        return lib.unlink_work_record_conversation(
+            args.conversation_id,
+            target_projects,
+            reason=args.reason or '',
+            actor=_resolve_actor(args),
+            producer=args.producer,
+            resume=bool(args.resume),
+        )
+
+    if action == 'list-conversations':
+        target_projects = _collect_project_ids(args)
+        if len(target_projects) > 1:
+            raise ValueError('Provide at most one project ID when listing project conversations.')
+        return lib.list_work_record_conversations(
+            project_id=target_projects[0] if target_projects else None,
+        )
+
+    if not project_id:
+        raise ValueError(f'Provide a project_id for work-record {action}.')
 
     if action == 'show':
         return lib.project_work_record(project_id)
@@ -176,7 +292,7 @@ def run(lib, args) -> dict[str, Any]:
         locator: dict[str, Any] | None = None
         if args.locator is not None:
             try:
-                parsed_locator = json.loads(args.locator)
+                parsed_locator = json.loads(args.locator, parse_constant=_reject_json_constant)
             except ValueError:
                 raise ValueError('--locator must be a valid JSON object.') from None
             if not isinstance(parsed_locator, dict):
@@ -223,20 +339,12 @@ def run(lib, args) -> dict[str, Any]:
             raise ValueError('Provide --type when recording a work-record entry.')
         if not args.summary:
             raise ValueError('Provide --summary when recording a work-record entry.')
-        if args.actor_kind == 'agent':
-            if not args.actor_name:
-                raise ValueError('Provide --actor-name when recording an agent-attributed entry.')
-            actor = Actor.agent(args.actor_name, actor_id=args.actor_id)
-        else:
-            actor = Actor.user(
-                name=args.actor_name or 'Author',
-                actor_id=args.actor_id or 'author',
-            )
+        actor = _resolve_actor(args)
         details: dict[str, Any] | None = None
         if args.details_file is not None:
             raw_details = _read_text_file(args.details_file, label='Details file')
             try:
-                parsed_details = json.loads(raw_details)
+                parsed_details = json.loads(raw_details, parse_constant=_reject_json_constant)
             except ValueError:
                 raise ValueError('Details file must contain valid JSON.') from None
             if not isinstance(parsed_details, dict):
@@ -244,7 +352,7 @@ def run(lib, args) -> dict[str, Any]:
             details = parsed_details
         elif args.details is not None:
             try:
-                parsed_details = json.loads(args.details)
+                parsed_details = json.loads(args.details, parse_constant=_reject_json_constant)
             except ValueError:
                 raise ValueError('--details must be a valid JSON object.') from None
             if not isinstance(parsed_details, dict):
@@ -261,7 +369,8 @@ def run(lib, args) -> dict[str, Any]:
         )
 
     if action == 'export':
-        exported = lib.export_work_record(project_id, fmt=args.export_format)
+        export_fmt = args.format_arg or 'html'
+        exported = lib.export_work_record(project_id, fmt=export_fmt)
         if args.output is not None:
             written_bytes = _write_export_file(args.output, exported['content'])
             return {

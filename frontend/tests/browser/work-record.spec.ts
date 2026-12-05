@@ -1,6 +1,8 @@
 import { expect, test } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 
 test('project work record defaults, manual AI entry, verification, exports, and VoiceOver-ready HTML structure', async ({
   page,
@@ -436,4 +438,371 @@ test('explicit mark-as-read, selections, verifications, and notes capture author
   };
   expect(disabledWr.verification.status).toBe('empty');
   expect(disabledWr.verification.entry_count).toBe(0);
+});
+
+test('import Antigravity and Codex conversations whole, link across projects, unlink append-only, and verify accessible full export', async ({
+  page,
+  context,
+}) => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rr-conv-e2e-'));
+  const agFile = path.join(tempDir, 'synthetic-antigravity.jsonl');
+  const cxFile = path.join(tempDir, 'synthetic-codex.jsonl');
+
+  const agLines = [
+    {
+      step_index: 0,
+      type: 'USER_INPUT',
+      source: 'USER_EXPLICIT',
+      status: 'DONE',
+      created_at: '2026-12-01T14:00:00Z',
+      content:
+        'Outline the two coastal lantern optic designs from our synthetic maritime notebook. <script>window.convXss = true;</script>',
+    },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      status: 'DONE',
+      created_at: '2026-12-01T14:00:06Z',
+      model: 'synthetic-planner-v1',
+      thinking: 'Comparing reflector and stepped lens notes.',
+      content:
+        'The brass reflector directed beam energy laterally while the stepped lens reduced dispersion in winter fog.',
+    },
+  ];
+  const cxLines = [
+    {
+      timestamp: '2026-12-01T15:00:00Z',
+      type: 'session_meta',
+      payload: {
+        id: 'syn_browser_codex_01',
+        session_id: 'syn_browser_codex_01',
+        timestamp: '2026-12-01T15:00:00Z',
+        model_provider: 'synthetic_provider',
+      },
+    },
+    {
+      timestamp: '2026-12-01T15:00:02Z',
+      type: 'response_item',
+      payload: {
+        type: 'message',
+        id: 'cx_user_1',
+        role: 'user',
+        content: [
+          {
+            type: 'input_text',
+            text: 'List three recurring motifs from the synthetic tide-table anthology.',
+          },
+        ],
+      },
+    },
+    {
+      timestamp: '2026-12-01T15:00:05Z',
+      type: 'response_item',
+      payload: {
+        type: 'message',
+        id: 'cx_asst_1',
+        role: 'assistant',
+        content: [
+          {
+            type: 'output_text',
+            text: 'Three recurring motifs appear: lunar periodicity, brass tide gauges, and seasonal equinox tables.',
+          },
+        ],
+      },
+    },
+  ];
+
+  await fs.writeFile(
+    agFile,
+    agLines.map((line) => JSON.stringify(line)).join('\n') + '\n',
+    'utf-8',
+  );
+  await fs.writeFile(
+    cxFile,
+    cxLines.map((line) => JSON.stringify(line)).join('\n') + '\n',
+    'utf-8',
+  );
+
+  try {
+    // 1. Create a Course with two projects (both default ON for Project work record).
+    await page.goto('/projects');
+    await page.getByRole('button', { name: 'Create a course', exact: true }).click();
+    await page.getByLabel('Term', { exact: true }).fill('Spring 2027');
+    await page.getByLabel('Course title', { exact: true }).fill('Maritime Seminar');
+    await page.getByRole('button', { name: 'Create course', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText('Created course');
+
+    await page.getByRole('link', { name: 'Maritime Seminar', exact: true }).click();
+    await page.getByLabel('Project title', { exact: true }).fill('Harbor Optics Paper');
+    await page.getByRole('button', { name: 'Create project', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText(
+      'Created project “Harbor Optics Paper”',
+    );
+
+    await page.getByLabel('Project title', { exact: true }).fill('Tide Anthology Paper');
+    await page.getByRole('button', { name: 'Create project', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText(
+      'Created project “Tide Anthology Paper”',
+    );
+
+    // 2. Open Project 1 and import BOTH synthetic Antigravity and Codex conversations.
+    await page.getByRole('link', { name: 'Harbor Optics Paper', exact: true }).click();
+    await page.getByLabel('Transcript file path', { exact: true }).fill(agFile);
+    await page.getByLabel('Transcript format', { exact: true }).selectOption('antigravity');
+    await page.getByLabel(/Conversation title/i).fill('Lantern Optics Chat');
+    await page
+      .getByLabel(/^Link note/i)
+      .first()
+      .fill('Primary research chat.');
+    await page.getByRole('button', { name: 'Import and link conversation', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText(
+      'Imported and linked Antigravity transcript “Lantern Optics Chat”',
+    );
+    await expect(page.locator('.work-record-conversation')).toHaveCount(1);
+
+    await page.getByLabel('Transcript file path', { exact: true }).fill(cxFile);
+    await page.getByLabel('Transcript format', { exact: true }).selectOption('auto');
+    await page.getByLabel(/Conversation title/i).fill('Tide Motifs Session');
+    await page.getByRole('button', { name: 'Import and link conversation', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText(
+      'Imported and linked Codex session log “Tide Motifs Session”',
+    );
+    await expect(page.locator('.work-record-conversation')).toHaveCount(2);
+
+    // 3. Accessibility, reflow & print check on Project 1 with linked conversations across all three themes.
+    for (const theme of ['paper', 'dark', 'high-contrast'] as const) {
+      await page.getByLabel('Appearance').selectOption(theme);
+      const axe = await new AxeBuilder({ page })
+        .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+        .analyze();
+      expect(
+        axe.violations.map((v) => `${v.id}: ${v.description}`),
+        `work-record-conversations-${theme}`,
+      ).toEqual([]);
+    }
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = '200%';
+    });
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    ).toBe(true);
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = '';
+    });
+    await page.emulateMedia({ media: 'print' });
+    await expect(page.locator('.work-record-conversation').first()).toBeVisible();
+    await expect(
+      page.getByRole('button', { name: 'Import and link conversation', exact: true }),
+    ).toBeHidden();
+    await expect(
+      page.getByRole('button', { name: 'Unlink from project (Lantern Optics Chat)', exact: true }),
+    ).toBeHidden();
+    await page.emulateMedia({ media: 'screen' });
+
+    // 4. Unlink Tide Motifs Session using its unique accessible names (WCAG 2.4.6), confirming focus moves to section heading.
+    await page
+      .getByLabel('Unlink reason (optional) for Tide Motifs Session', { exact: true })
+      .fill('Belongs to Tide Anthology Paper.');
+    await page
+      .getByRole('button', { name: 'Unlink from project (Tide Motifs Session)', exact: true })
+      .click();
+    await expect(page.getByRole('status').first()).toContainText(
+      'The archived transcript copy remains intact.',
+    );
+    await expect(page.locator('.work-record-conversation')).toHaveCount(1);
+    await expect(page.locator('#work-record-conversations-heading')).toBeFocused();
+    // Verify Project 1's append-only timeline retains BOTH the original link event AND the unlink event with its reason on the unlink article itself.
+    const timelineList = page.locator('.work-record-list');
+    await expect(
+      timelineList.locator('article.work-record-entry', {
+        has: page.getByRole('heading', {
+          name: /^Entry #\d+: Linked agent conversation — Tide Motifs Session$/,
+        }),
+      }),
+    ).toHaveCount(1);
+    const unlinkArticle = timelineList.locator('article.work-record-entry', {
+      has: page.getByRole('heading', {
+        name: /^Entry #\d+: Unlinked agent conversation — Tide Motifs Session$/,
+      }),
+    });
+    await expect(unlinkArticle).toHaveCount(1);
+    await expect(unlinkArticle).toContainText('Belongs to Tide Anthology Paper.');
+
+    // 5. Navigate to Project 2 and link BOTH already-archived conversations without re-importing!
+    await page.getByRole('link', { name: 'Maritime Seminar', exact: true }).click();
+    await page.getByRole('link', { name: 'Tide Anthology Paper', exact: true }).click();
+    const existingSelect = page.getByLabel('Archived conversation', { exact: true });
+    await expect(existingSelect).toBeVisible();
+    await page.getByRole('button', { name: 'Link archived conversation', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText('Linked conversation');
+    await page.getByRole('button', { name: 'Link archived conversation', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText('Linked conversation');
+    await expect(page.locator('.work-record-conversation')).toHaveCount(2);
+
+    // 6. Export standalone HTML & Markdown from Project 2 and verify full transcripts, visual/structural speaker distinction, XSS safety, and axe contrast.
+    await page.getByLabel('Export readable timeline', { exact: true }).selectOption('markdown');
+    const [mdDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('button', { name: 'Export work record', exact: true }).click(),
+    ]);
+    const mdText = await fs.readFile((await mdDownload.path())!, 'utf-8');
+    const mdAuthorIdx = mdText.indexOf("## Process summary: Author's work");
+    const mdAiIdx = mdText.indexOf('## AI assistance');
+    const mdConvIdx = mdText.indexOf('## Linked agent conversations (full transcripts)');
+    expect(mdAuthorIdx).toBeGreaterThanOrEqual(0);
+    expect(mdAiIdx).toBeGreaterThanOrEqual(0);
+    expect(mdConvIdx).toBeGreaterThanOrEqual(0);
+    expect(mdAuthorIdx).toBeLessThan(mdAiIdx);
+    expect(mdAiIdx).toBeLessThan(mdConvIdx);
+    // Extract ONLY the Linked agent conversations section (up to the next top-level ## heading or EOF),
+    // then slice EACH fixture under its own ### Conversation heading and verify speaker attribution per turn.
+    const nextSectionOffset = mdText.indexOf('\n## ', mdConvIdx + 1);
+    const mdConvSection =
+      nextSectionOffset >= 0 ? mdText.slice(mdConvIdx, nextSectionOffset) : mdText.slice(mdConvIdx);
+    const extractConversationBlock = (title: string): string => {
+      const headingPattern = new RegExp(`### Conversation \\d+: ${title} \\([^)]+\\)`);
+      const match = headingPattern.exec(mdConvSection);
+      expect(match, `Missing Markdown conversation heading for ${title}`).not.toBeNull();
+      const start = match!.index;
+      const nextConv = mdConvSection.indexOf('\n### Conversation ', start + 1);
+      return nextConv >= 0 ? mdConvSection.slice(start, nextConv) : mdConvSection.slice(start);
+    };
+    const assertTurnAttribution = (
+      block: string,
+      expectedPrompt: string,
+      expectedResponse: string,
+    ) => {
+      const turn1Idx = block.indexOf('#### Turn 1 — Author prompt');
+      const turn2Idx = block.indexOf('#### Turn 2 — Assistant response');
+      expect(turn1Idx).toBeGreaterThanOrEqual(0);
+      expect(turn2Idx).toBeGreaterThan(turn1Idx);
+      const turn1Block = block.slice(turn1Idx, turn2Idx);
+      const turn2Block = block.slice(turn2Idx);
+      expect(turn1Block).toContain(expectedPrompt);
+      expect(turn1Block).not.toContain(expectedResponse);
+      expect(turn2Block).toContain(expectedResponse);
+      expect(turn2Block).not.toContain(expectedPrompt);
+    };
+    assertTurnAttribution(
+      extractConversationBlock('Lantern Optics Chat'),
+      'Outline the two coastal lantern optic designs from our synthetic maritime notebook. <script>window.convXss = true;</script>',
+      'The brass reflector directed beam energy laterally while the stepped lens reduced dispersion in winter fog.',
+    );
+    assertTurnAttribution(
+      extractConversationBlock('Tide Motifs Session'),
+      'List three recurring motifs from the synthetic tide-table anthology.',
+      'Three recurring motifs appear: lunar periodicity, brass tide gauges, and seasonal equinox tables.',
+    );
+
+    await page.getByLabel('Export readable timeline', { exact: true }).selectOption('html');
+    const [htmlDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('button', { name: 'Export work record', exact: true }).click(),
+    ]);
+    const htmlText = await fs.readFile((await htmlDownload.path())!, 'utf-8');
+
+    const exportPage = await context.newPage();
+    await exportPage.setContent(htmlText, { waitUntil: 'load' });
+    expect(
+      await exportPage.evaluate(() => (window as unknown as { convXss?: boolean }).convXss),
+    ).toBeUndefined();
+    await expect(exportPage.locator('script')).toHaveCount(0);
+    await expect(exportPage.locator('#linked-conversations')).toContainText(
+      'Outline the two coastal lantern optic designs from our synthetic maritime notebook. <script>window.convXss = true;</script>',
+    );
+    await expect(exportPage.locator('#linked-conversations')).toContainText(
+      'The brass reflector directed beam energy laterally while the stepped lens reduced dispersion in winter fog.',
+    );
+    await expect(exportPage.locator('#linked-conversations')).toContainText(
+      'List three recurring motifs from the synthetic tide-table anthology.',
+    );
+    await expect(exportPage.locator('#linked-conversations')).toContainText(
+      'Three recurring motifs appear: lunar periodicity, brass tide gauges, and seasonal equinox tables.',
+    );
+
+    // Confirm Author prompts and Assistant responses are BOTH structurally AND visually distinct!
+    const distinction = await exportPage.evaluate(() => {
+      const userTurn = document.querySelector<HTMLElement>('[data-speaker-role="user"]');
+      const asstTurn = document.querySelector<HTMLElement>('[data-speaker-role="assistant"]');
+      if (!userTurn || !asstTurn) return null;
+      const uStyle = getComputedStyle(userTurn);
+      const aStyle = getComputedStyle(asstTurn);
+      const authors = document.getElementById('authors-work');
+      const ai = document.getElementById('ai-assistance');
+      const convs = document.getElementById('linked-conversations');
+      const timeline = document.getElementById('complete-timeline');
+      const verification = document.getElementById('chain-verification');
+      const orderOk = Boolean(
+        authors &&
+        ai &&
+        convs &&
+        timeline &&
+        verification &&
+        authors.compareDocumentPosition(ai) & Node.DOCUMENT_POSITION_FOLLOWING &&
+        ai.compareDocumentPosition(convs) & Node.DOCUMENT_POSITION_FOLLOWING &&
+        convs.compareDocumentPosition(timeline) & Node.DOCUMENT_POSITION_FOLLOWING &&
+        timeline.compareDocumentPosition(verification) & Node.DOCUMENT_POSITION_FOLLOWING,
+      );
+      const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, h6')).map((el) =>
+        Number(el.tagName.slice(1)),
+      );
+      let skipped = false;
+      for (let i = 1; i < headings.length; i += 1) {
+        if (headings[i] > headings[i - 1] + 1) skipped = true;
+      }
+      return {
+        orderOk,
+        h1Count: headings.filter((h) => h === 1).length,
+        skipped,
+        userHeading: userTurn.querySelector('h4')?.textContent ?? '',
+        asstHeading: asstTurn.querySelector('h4')?.textContent ?? '',
+        visuallyDistinct:
+          uStyle.backgroundColor !== aStyle.backgroundColor ||
+          uStyle.borderLeftWidth !== aStyle.borderLeftWidth ||
+          uStyle.borderLeftColor !== aStyle.borderLeftColor,
+      };
+    });
+    expect(distinction).toMatchObject({
+      orderOk: true,
+      h1Count: 1,
+      skipped: false,
+      visuallyDistinct: true,
+    });
+    expect(distinction?.userHeading).toContain('Author prompt');
+    expect(distinction?.asstHeading).toContain('Assistant response');
+
+    // Axe WCAG 2.1 AA in light, dark, and dark-mode print, plus 320px/200% zoom reflow.
+    for (const scheme of ['light', 'dark'] as const) {
+      await exportPage.emulateMedia({ colorScheme: scheme, media: 'screen' });
+      const exportAxe = await new AxeBuilder({ page: exportPage })
+        .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+        .analyze();
+      expect(
+        exportAxe.violations.map((v) => `${v.id}: ${v.description}`),
+        `exported-conv-html-${scheme}`,
+      ).toEqual([]);
+    }
+    await exportPage.emulateMedia({ colorScheme: 'dark', media: 'print' });
+    const darkPrintAxe = await new AxeBuilder({ page: exportPage })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+      .analyze();
+    expect(
+      darkPrintAxe.violations.map((v) => `${v.id}: ${v.description}`),
+      'exported-conv-html-dark-print',
+    ).toEqual([]);
+    await exportPage.emulateMedia({ colorScheme: 'light', media: 'screen' });
+    await exportPage.setViewportSize({ width: 320, height: 800 });
+    await exportPage.evaluate(() => {
+      document.documentElement.style.fontSize = '200%';
+    });
+    expect(
+      await exportPage.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    ).toBe(true);
+    await exportPage.close();
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
 });

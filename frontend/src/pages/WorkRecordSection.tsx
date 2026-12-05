@@ -20,6 +20,11 @@ const CATEGORY_LABELS: Record<string, string> = {
   record_event: 'Record event',
 };
 
+const FORMAT_LABELS: Record<string, string> = {
+  antigravity: 'Antigravity transcript',
+  codex: 'Codex session log',
+};
+
 const ENTRY_TYPE_LABELS: Record<string, string> = {
   author_note: 'Author note',
   reading_marked: 'Marked as read',
@@ -47,6 +52,10 @@ const ENTRY_TYPE_LABELS: Record<string, string> = {
   record_event: 'Record event',
 };
 
+function formatLabel(fmt: string): string {
+  return FORMAT_LABELS[fmt] ?? (fmt ? humanize(fmt) : 'Agent conversation');
+}
+
 function sourceDescription(enabled: boolean, source: string): string {
   if (source === 'course_default') return 'On by default for Course projects';
   if (source === 'series_default') return 'On by Series default';
@@ -73,6 +82,11 @@ function entryHeading(entry: JsonObject): string {
     const tool = text(details.tool, 'Manual AI entry');
     const eventDate = text(details.event_date);
     return `Entry #${seq}: ${tool}${eventDate ? ` (${eventDate})` : ''}`;
+  }
+  if (entryType === 'conversation_linked' || entryType === 'conversation_unlinked') {
+    const typeLabel = ENTRY_TYPE_LABELS[entryType] ?? humanize(entryType);
+    const title = text(details.title) || text(details.conversation_id);
+    return title ? `Entry #${seq}: ${typeLabel} — ${title}` : `Entry #${seq}: ${typeLabel}`;
   }
   const typeLabel = ENTRY_TYPE_LABELS[entryType] ?? humanize(entryType);
   const actor = object(entry.actor);
@@ -109,6 +123,9 @@ export function WorkRecordSection({
   const summary = object(workRecord.summary);
   const entries = records(workRecord.entries);
   const issues = records(verification.issues);
+  const linkedConversations = records(workRecord.linked_conversations);
+  const availableConversations = records(workRecord.available_conversations);
+  const archiveListAvailable = workRecord.available_conversations_available !== false;
 
   const verificationStatus = text(verification.status, entries.length > 0 ? 'valid' : 'empty');
   const tampered = verification.valid === false;
@@ -122,11 +139,45 @@ export function WorkRecordSection({
   const [manualDescription, setManualDescription] = useState('');
   const [exportFormat, setExportFormat] = useState<'html' | 'markdown'>('html');
 
+  const [convSourcePath, setConvSourcePath] = useState('');
+  const [convFormat, setConvFormat] = useState<'auto' | 'antigravity' | 'codex'>('auto');
+  const [convTitle, setConvTitle] = useState('');
+  const [convNote, setConvNote] = useState('');
+
+  const [rawExistingId, setRawExistingId] = useState('');
+  const [existingNotes, setExistingNotes] = useState<Record<string, string>>({});
+  const [unlinkReasons, setUnlinkReasons] = useState<Record<string, string>>({});
+  const [pendingConvAction, setPendingConvAction] = useState<
+    | { kind: 'import' }
+    | { kind: 'link' }
+    | { kind: 'unlink'; conversationId: string }
+    | { kind: 'manual' }
+    | null
+  >(null);
+
   const toggleButtonRef = useRef<HTMLButtonElement>(null);
   const verifyButtonRef = useRef<HTMLButtonElement>(null);
   const manualSubmitRef = useRef<HTMLButtonElement>(null);
+  const conversationsHeadingRef = useRef<HTMLHeadingElement>(null);
+  const importSubmitRef = useRef<HTMLButtonElement>(null);
 
   const encodedId = encodeURIComponent(projectId);
+  const activeConvAction = busy ? pendingConvAction : null;
+  const selectedExistingId = availableConversations.some(
+    (item) => text(item.conversation_id) === rawExistingId,
+  )
+    ? rawExistingId
+    : text(availableConversations[0]?.conversation_id);
+  const selectedExistingNote = selectedExistingId ? (existingNotes[selectedExistingId] ?? '') : '';
+
+  const manualAiCount = number(summary.manual_ai_count);
+  const agentActionCount = number(summary.agent_action_count);
+  const convEventCount = number(summary.conversation_link_event_count);
+  const linkedTitleCounts = new Map<string, number>();
+  for (const conv of linkedConversations) {
+    const label = text(conv.title) || text(conv.conversation_id);
+    linkedTitleCounts.set(label, (linkedTitleCounts.get(label) ?? 0) + 1);
+  }
 
   return (
     <section className="projects-section work-record-section" aria-labelledby="work-record-heading">
@@ -159,8 +210,8 @@ export function WorkRecordSection({
         >
           <h3 id="work-record-tamper-heading">Hash-chain verification failed</h3>
           <p>
-            One or more entries in this project work record may have been altered, removed,
-            inserted, or reordered.
+            One or more entries or archived transcripts in this project work record may have been
+            altered, removed, inserted, or reordered.
           </p>
           {issues.length > 0 && (
             <ul>
@@ -198,12 +249,23 @@ export function WorkRecordSection({
                 'Unavailable (refresh needed)'
               ) : (
                 <>
-                  {number(summary.ai_assistance_count)} ({number(summary.manual_ai_count)} Manual AI{' '}
-                  {number(summary.manual_ai_count) === 1 ? 'entry' : 'entries'},{' '}
-                  {number(summary.agent_action_count)} agent{' '}
-                  {number(summary.agent_action_count) === 1 ? 'action' : 'actions'})
+                  {number(summary.ai_assistance_count)} ({manualAiCount} Manual AI{' '}
+                  {manualAiCount === 1 ? 'entry' : 'entries'}, {agentActionCount} agent{' '}
+                  {agentActionCount === 1 ? 'action' : 'actions'}
+                  {convEventCount > 0
+                    ? `, ${convEventCount} conversation ${convEventCount === 1 ? 'event' : 'events'}`
+                    : ''}
+                  )
                 </>
               )}
+            </dd>
+          </div>
+          <div>
+            <dt>Linked conversations</dt>
+            <dd>
+              {verificationUnavailable
+                ? 'Unavailable (refresh needed)'
+                : linkedConversations.length}
             </dd>
           </div>
           <div>
@@ -303,9 +365,433 @@ export function WorkRecordSection({
           </div>
           <p className="hint">
             Exports place a process summary of the author’s own work first, followed by AI
-            assistance and the complete hash-chained timeline.
+            assistance, any linked agent conversations in full, and the complete hash-chained
+            timeline.
           </p>
         </form>
+      </div>
+
+      <div className="work-record-conversations">
+        <h3 ref={conversationsHeadingRef} id="work-record-conversations-heading" tabIndex={-1}>
+          Linked agent conversations
+        </h3>
+        <p className="hint">
+          Import whole Antigravity full transcripts (<code>transcript_full.jsonl</code>) or Codex
+          session logs into private <code>.library</code> storage. Conversations are archived
+          byte-for-byte without excerpting (compact Antigravity logs with truncated fields are
+          rejected) and can link to several projects; unlinking appends an unlink entry without
+          deleting the archived copy.
+        </p>
+
+        {linkedConversations.length > 0 ? (
+          <ol className="project-card-list work-record-conversation-list">
+            {linkedConversations.map((conv) => {
+              const convId = text(conv.conversation_id);
+              const convDisplayTitle = text(conv.title, convId);
+              const convAccessibleLabel =
+                (linkedTitleCounts.get(convDisplayTitle) ?? 0) > 1
+                  ? `${convDisplayTitle} (${convId})`
+                  : convDisplayTitle;
+              const cardHeadingId = `linked-conv-${convId}-heading`;
+              const convFmt = text(conv.format);
+              const prompts = number(conv.user_prompt_count);
+              const responses = number(conv.assistant_response_count);
+              const byteSize = number(conv.byte_size);
+              const sourcePath = text(conv.source_path);
+              const contentSha256 = text(conv.content_sha256);
+              const integrityValid = conv.integrity_valid !== false;
+              const integrityError = text(conv.integrity_error);
+              const importedAt = text(conv.imported_at);
+              const linkedAt = text(conv.linked_at);
+              const linkedSeq = number(conv.linked_seq);
+              const linkNote = text(conv.note);
+              const reasonValue = unlinkReasons[convId] ?? '';
+              return (
+                <li key={convId}>
+                  <article
+                    className="project-card work-record-conversation"
+                    aria-labelledby={cardHeadingId}
+                  >
+                    <div className="project-card-header">
+                      <h4 id={cardHeadingId}>{convDisplayTitle}</h4>
+                      <span className="status-badge">{formatLabel(convFmt)}</span>
+                      <span className="status-badge">
+                        {prompts} {prompts === 1 ? 'prompt' : 'prompts'} · {responses}{' '}
+                        {responses === 1 ? 'response' : 'responses'}
+                      </span>
+                      {!integrityValid && (
+                        <span className="status-badge status-badge-error">
+                          Archive integrity warning
+                        </span>
+                      )}
+                    </div>
+                    {!integrityValid && integrityError && (
+                      <p className="notice review-error">{integrityError}</p>
+                    )}
+                    <dl className="work-record-entry-meta">
+                      <div>
+                        <dt>Conversation ID</dt>
+                        <dd>
+                          <code>{convId}</code>
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Byte size</dt>
+                        <dd>{byteSize.toLocaleString()} bytes</dd>
+                      </div>
+                      <div>
+                        <dt>Original source path</dt>
+                        <dd>
+                          {sourcePath ? (
+                            <code className="work-record-hash">{sourcePath}</code>
+                          ) : (
+                            'Not recorded'
+                          )}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Content SHA-256</dt>
+                        <dd>
+                          {contentSha256 ? (
+                            <code className="work-record-hash">{contentSha256}</code>
+                          ) : (
+                            'Not recorded'
+                          )}
+                        </dd>
+                      </div>
+                      {importedAt && (
+                        <div>
+                          <dt>Imported (UTC)</dt>
+                          <dd>
+                            <time dateTime={importedAt}>{importedAt}</time>
+                          </dd>
+                        </div>
+                      )}
+                      {linkedAt && (
+                        <div>
+                          <dt>Linked (UTC)</dt>
+                          <dd>
+                            <time dateTime={linkedAt}>{linkedAt}</time>
+                            {linkedSeq > 0 ? ` (Entry #${linkedSeq})` : ''}
+                          </dd>
+                        </div>
+                      )}
+                      {linkNote && (
+                        <div>
+                          <dt>Link note</dt>
+                          <dd className="policy-text">{linkNote}</dd>
+                        </div>
+                      )}
+                    </dl>
+                    {!archived && enabled && !tampered && !verificationUnavailable && (
+                      <form
+                        className="work-record-unlink-form"
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          if (busy) return;
+                          const submittedReason = reasonValue;
+                          setPendingConvAction({ kind: 'unlink', conversationId: convId });
+                          void runAction(
+                            `/projects/${encodedId}/work-record/conversations/unlink`,
+                            {
+                              conversation_id: convId,
+                              reason: submittedReason,
+                            },
+                            {
+                              onSuccess: () => {
+                                setUnlinkReasons((prev) => {
+                                  if ((prev[convId] ?? '') !== submittedReason) return prev;
+                                  const next = { ...prev };
+                                  delete next[convId];
+                                  return next;
+                                });
+                              },
+                              focusFallback: () => conversationsHeadingRef.current,
+                            },
+                          ).finally(() => setPendingConvAction(null));
+                        }}
+                      >
+                        <label htmlFor={`unlink-reason-${convId}`}>
+                          Unlink reason <span className="optional">(optional)</span>{' '}
+                          <span className="visually-hidden">for {convAccessibleLabel}</span>
+                        </label>
+                        <div className="work-record-unlink-row">
+                          <input
+                            id={`unlink-reason-${convId}`}
+                            type="text"
+                            name="reason"
+                            maxLength={2000}
+                            aria-describedby={cardHeadingId}
+                            value={reasonValue}
+                            onChange={(event) =>
+                              setUnlinkReasons((prev) => ({
+                                ...prev,
+                                [convId]: event.target.value,
+                              }))
+                            }
+                            placeholder="Optional reason recorded on the unlink entry"
+                          />
+                          <button
+                            type="submit"
+                            className="secondary"
+                            aria-disabled={busy}
+                            aria-describedby={cardHeadingId}
+                          >
+                            {activeConvAction?.kind === 'unlink' &&
+                            activeConvAction.conversationId === convId ? (
+                              <>
+                                Unlinking…{' '}
+                                <span className="visually-hidden">({convAccessibleLabel})</span>
+                              </>
+                            ) : (
+                              <>
+                                Unlink from project{' '}
+                                <span className="visually-hidden">({convAccessibleLabel})</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </article>
+                </li>
+              );
+            })}
+          </ol>
+        ) : verificationUnavailable ? (
+          <p className="empty-state">
+            Linked conversations could not be loaded. Reload the page to view linked conversations.
+          </p>
+        ) : (
+          <p className="hint">No agent conversations are currently linked to this project.</p>
+        )}
+
+        <div className="projects-subform work-record-conversation-forms">
+          <h4 id="import-conversation-heading">Import and link a conversation</h4>
+          {archived ? (
+            <p className="hint">
+              Restore this archived project before linking conversations. Existing links remain
+              verifiable and exportable.
+            </p>
+          ) : !enabled ? (
+            <p className="hint">
+              Enable the Project work record above before importing or linking agent conversations.
+            </p>
+          ) : tampered ? (
+            <p className="hint">
+              Conversation linking and unlinking are disabled while hash-chain verification reports
+              tampering or corruption. Inspect the integrity issues above before making changes.
+            </p>
+          ) : verificationUnavailable ? (
+            <p className="hint">
+              Reload the page to verify the Project work record before importing, linking, or
+              unlinking conversations.
+            </p>
+          ) : (
+            <>
+              <form
+                className="editor-form"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (busy) return;
+                  const submittedSourcePath = convSourcePath;
+                  const submittedFormat = convFormat;
+                  const submittedTitle = convTitle;
+                  const submittedNote = convNote;
+                  setPendingConvAction({ kind: 'import' });
+                  void runAction(
+                    `/projects/${encodedId}/work-record/conversations/import`,
+                    {
+                      source_path: submittedSourcePath,
+                      format: submittedFormat,
+                      title: submittedTitle,
+                      note: submittedNote,
+                    },
+                    {
+                      onSuccess: () => {
+                        setConvSourcePath((current) =>
+                          current === submittedSourcePath ? '' : current,
+                        );
+                        setConvFormat((current) =>
+                          current === submittedFormat ? 'auto' : current,
+                        );
+                        setConvTitle((current) => (current === submittedTitle ? '' : current));
+                        setConvNote((current) => (current === submittedNote ? '' : current));
+                      },
+                      focusFallback: () =>
+                        importSubmitRef.current ?? conversationsHeadingRef.current,
+                    },
+                  ).finally(() => setPendingConvAction(null));
+                }}
+              >
+                <div className="form-grid">
+                  <div>
+                    <label htmlFor="conversation-source-path">Transcript file path</label>
+                    <input
+                      id="conversation-source-path"
+                      type="text"
+                      name="source_path"
+                      value={convSourcePath}
+                      onChange={(event) => setConvSourcePath(event.target.value)}
+                      maxLength={2000}
+                      placeholder="/path/to/transcript_full.jsonl or session rollout.jsonl"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="conversation-format">Transcript format</label>
+                    <select
+                      id="conversation-format"
+                      name="format"
+                      value={convFormat}
+                      onChange={(event) => {
+                        const val = event.target.value;
+                        setConvFormat(val === 'antigravity' || val === 'codex' ? val : 'auto');
+                      }}
+                    >
+                      <option value="auto">Auto-detect (Antigravity or Codex)</option>
+                      <option value="antigravity">Antigravity transcript (.jsonl)</option>
+                      <option value="codex">Codex session log (.jsonl)</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="form-grid">
+                  <div>
+                    <label htmlFor="conversation-title">
+                      Conversation title <span className="optional">(optional)</span>
+                    </label>
+                    <input
+                      id="conversation-title"
+                      type="text"
+                      name="title"
+                      value={convTitle}
+                      onChange={(event) => setConvTitle(event.target.value)}
+                      maxLength={240}
+                      placeholder="Optional label for timeline and export"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="conversation-note">
+                      Link note <span className="optional">(optional)</span>
+                    </label>
+                    <input
+                      id="conversation-note"
+                      type="text"
+                      name="note"
+                      value={convNote}
+                      onChange={(event) => setConvNote(event.target.value)}
+                      maxLength={2000}
+                      placeholder="Optional note on how this chat relates to the project"
+                    />
+                  </div>
+                </div>
+                <div className="form-actions">
+                  <button ref={importSubmitRef} type="submit" aria-disabled={busy}>
+                    {activeConvAction?.kind === 'import'
+                      ? 'Importing…'
+                      : 'Import and link conversation'}
+                  </button>
+                </div>
+              </form>
+
+              {!archiveListAvailable ? (
+                <p className="hint work-record-link-existing-form">
+                  Previously archived conversations could not be loaded right now. Reload the page
+                  to link an existing archive.
+                </p>
+              ) : (
+                availableConversations.length > 0 && (
+                  <form
+                    className="editor-form work-record-link-existing-form"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      if (busy || !selectedExistingId) return;
+                      const submittedExistingId = selectedExistingId;
+                      const submittedExistingNote = existingNotes[submittedExistingId] ?? '';
+                      setPendingConvAction({ kind: 'link' });
+                      void runAction(
+                        `/projects/${encodedId}/work-record/conversations/link`,
+                        {
+                          conversation_id: submittedExistingId,
+                          note: submittedExistingNote,
+                        },
+                        {
+                          onSuccess: () => {
+                            setRawExistingId((current) =>
+                              current === submittedExistingId ? '' : current,
+                            );
+                            setExistingNotes((prev) => {
+                              if ((prev[submittedExistingId] ?? '') !== submittedExistingNote)
+                                return prev;
+                              const next = { ...prev };
+                              delete next[submittedExistingId];
+                              return next;
+                            });
+                          },
+                          focusFallback: () => conversationsHeadingRef.current,
+                        },
+                      ).finally(() => setPendingConvAction(null));
+                    }}
+                  >
+                    <h4 id="link-existing-conversation-heading">Link an archived conversation</h4>
+                    <p className="hint">
+                      One archived conversation can be linked to several projects without
+                      duplicating its transcript bytes.
+                    </p>
+                    <div className="form-grid">
+                      <div>
+                        <label htmlFor="existing-conversation-id">Archived conversation</label>
+                        <select
+                          id="existing-conversation-id"
+                          name="conversation_id"
+                          value={selectedExistingId}
+                          onChange={(event) => setRawExistingId(event.target.value)}
+                        >
+                          {availableConversations.map((item) => {
+                            const cid = text(item.conversation_id);
+                            const label = `${text(item.title) || cid} (${formatLabel(text(item.format))} — ${cid})`;
+                            return (
+                              <option key={cid} value={cid}>
+                                {label}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+                      <div>
+                        <label htmlFor="existing-conversation-note">
+                          Link note <span className="optional">(optional)</span>
+                        </label>
+                        <input
+                          id="existing-conversation-note"
+                          type="text"
+                          name="note"
+                          value={selectedExistingNote}
+                          onChange={(event) => {
+                            if (!selectedExistingId) return;
+                            const nextVal = event.target.value;
+                            setExistingNotes((prev) => ({
+                              ...prev,
+                              [selectedExistingId]: nextVal,
+                            }));
+                          }}
+                          maxLength={2000}
+                        />
+                      </div>
+                    </div>
+                    <div className="form-actions">
+                      <button type="submit" className="secondary" aria-disabled={busy}>
+                        {activeConvAction?.kind === 'link'
+                          ? 'Linking…'
+                          : 'Link archived conversation'}
+                      </button>
+                    </div>
+                  </form>
+                )
+              )}
+            </>
+          )}
+        </div>
       </div>
 
       <div className="projects-subform work-record-manual-form">
@@ -328,9 +814,11 @@ export function WorkRecordSection({
             className="editor-form"
             onSubmit={(event) => {
               event.preventDefault();
+              if (busy) return;
               const submittedDate = manualDate;
               const submittedTool = manualTool;
               const submittedDescription = manualDescription;
+              setPendingConvAction({ kind: 'manual' });
               void runAction(
                 `/projects/${encodedId}/work-record/manual-ai`,
                 {
@@ -348,7 +836,7 @@ export function WorkRecordSection({
                   },
                   focusFallback: () => manualSubmitRef.current,
                 },
-              );
+              ).finally(() => setPendingConvAction(null));
             }}
           >
             <div className="form-grid">
@@ -389,7 +877,7 @@ export function WorkRecordSection({
             />
             <div className="form-actions">
               <button ref={manualSubmitRef} type="submit" aria-disabled={busy}>
-                {busy ? 'Recording…' : 'Add Manual AI entry'}
+                {activeConvAction?.kind === 'manual' ? 'Recording…' : 'Add Manual AI entry'}
               </button>
             </div>
           </form>
@@ -413,7 +901,10 @@ export function WorkRecordSection({
               const attestation = text(entry.attestation);
               const timestamp = text(entry.timestamp);
               const contentHash = text(entry.content_hash);
-              const isManual = text(entry.entry_type) === 'manual_ai_entry';
+              const entryType = text(entry.entry_type);
+              const isManual = entryType === 'manual_ai_entry';
+              const isConversationEvent =
+                entryType === 'conversation_linked' || entryType === 'conversation_unlinked';
               const eventDate = text(details.event_date);
               const verifiedFields = Array.isArray(details.verified_fields)
                 ? details.verified_fields.map((item) => text(item)).filter(Boolean)
@@ -481,6 +972,65 @@ export function WorkRecordSection({
                             <dt>Description</dt>
                             <dd className="policy-text">{text(details.description)}</dd>
                           </div>
+                        </>
+                      ) : isConversationEvent ? (
+                        <>
+                          <div>
+                            <dt>Summary</dt>
+                            <dd>{text(entry.summary)}</dd>
+                          </div>
+                          {text(details.conversation_id) && (
+                            <div>
+                              <dt>Conversation ID</dt>
+                              <dd>
+                                <code>{text(details.conversation_id)}</code>
+                              </dd>
+                            </div>
+                          )}
+                          {text(details.format) && (
+                            <div>
+                              <dt>Transcript format</dt>
+                              <dd>{formatLabel(text(details.format))}</dd>
+                            </div>
+                          )}
+                          {text(details.source_path) && (
+                            <div>
+                              <dt>Original source path</dt>
+                              <dd>
+                                <code className="work-record-hash">
+                                  {text(details.source_path)}
+                                </code>
+                              </dd>
+                            </div>
+                          )}
+                          {text(details.content_sha256) && (
+                            <div>
+                              <dt>Transcript SHA-256</dt>
+                              <dd>
+                                <code className="work-record-hash">
+                                  {text(details.content_sha256)}
+                                </code>
+                              </dd>
+                            </div>
+                          )}
+                          {text(details.note) && (
+                            <div>
+                              <dt>Link note</dt>
+                              <dd className="policy-text">{text(details.note)}</dd>
+                            </div>
+                          )}
+                          {text(details.reason) && (
+                            <div>
+                              <dt>Unlink reason</dt>
+                              <dd className="policy-text">{text(details.reason)}</dd>
+                            </div>
+                          )}
+                          {entryType === 'conversation_unlinked' && (
+                            <div>
+                              <dt>Archived copy retained</dt>
+                              <dd>{details.archived_copy_retained !== false ? 'Yes' : 'No'}</dd>
+                            </div>
+                          )}
                         </>
                       ) : (
                         <>

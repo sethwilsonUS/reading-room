@@ -67,12 +67,20 @@ function useProjectsPage() {
   navIdentityRef.current = navIdentity;
   const requestIdRef = useRef(0);
   const busyRef = useRef(false);
-  const frameRef = useRef<number | null>(null);
+  const lastUpdateAtRef = useRef(0);
+  const pendingFocusRef = useRef<{
+    reqId: number;
+    originNav: string;
+    expectedUpdatedAt: number;
+    pickFocus: () => HTMLElement | null;
+    scope: HTMLElement | null;
+  } | null>(null);
   const downloadAbortRef = useRef<AbortController | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
+  const [focusGeneration, setFocusGeneration] = useState(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -80,19 +88,40 @@ function useProjectsPage() {
       mountedRef.current = false;
       downloadAbortRef.current?.abort();
       downloadAbortRef.current = null;
-      if (frameRef.current !== null) {
-        cancelAnimationFrame(frameRef.current);
-        frameRef.current = null;
-      }
+      pendingFocusRef.current = null;
     };
   }, []);
 
   useEffect(() => {
     downloadAbortRef.current?.abort();
     downloadAbortRef.current = null;
+    pendingFocusRef.current = null;
     setStatusMessage('');
     setErrorMessage('');
   }, [navIdentity]);
+
+  useEffect(() => {
+    const pending = pendingFocusRef.current;
+    if (!pending) return;
+    if (
+      !mountedRef.current ||
+      navIdentityRef.current !== pending.originNav ||
+      requestIdRef.current !== pending.reqId
+    ) {
+      pendingFocusRef.current = null;
+      return;
+    }
+    // Wait until TanStack Query has flushed the setQueryData update and React has committed
+    // the updated DOM before testing whether focus was lost from an unmounted control.
+    if (query.dataUpdatedAt < pending.expectedUpdatedAt) return;
+    pendingFocusRef.current = null;
+    const active = document.activeElement;
+    const lost = !active || active === document.body || !document.contains(active);
+    const insideClosedScope = Boolean(pending.scope && active && pending.scope.contains(active));
+    if (lost || insideClosedScope) {
+      pending.pickFocus()?.focus({ preventScroll: false });
+    }
+  }, [query.dataUpdatedAt, focusGeneration]);
 
   const mutation = useMutation({
     mutationFn: ({ path, fields }: { path: string; fields: Fields }) => apiAction(path, fields),
@@ -113,10 +142,7 @@ function useProjectsPage() {
     setBusy(true);
     setStatusMessage('');
     setErrorMessage('');
-    if (frameRef.current !== null) {
-      cancelAnimationFrame(frameRef.current);
-      frameRef.current = null;
-    }
+    pendingFocusRef.current = null;
 
     const reqId = ++requestIdRef.current;
     const originNav = navIdentityRef.current;
@@ -131,7 +157,10 @@ function useProjectsPage() {
         await navigate(response.redirect);
         return undefined;
       }
-      client.setQueryData(pageKey(address), response);
+      const currentUpdatedAt = client.getQueryState(pageKey(address))?.dataUpdatedAt ?? 0;
+      const updatedAt = Math.max(Date.now(), currentUpdatedAt + 1, lastUpdateAtRef.current + 1);
+      lastUpdateAtRef.current = updatedAt;
+      client.setQueryData(pageKey(address), response, { updatedAt });
       const responseData = object(response.data);
       const nextMessage = text(responseData.message);
       const nextError = text(responseData.error);
@@ -139,18 +168,14 @@ function useProjectsPage() {
       if (nextError) setErrorMessage(nextError);
       options?.onSuccess?.(response);
       if (options?.focusFallback) {
-        const pickFocus = options.focusFallback;
-        const scope = options.focusScope?.() ?? null;
-        frameRef.current = requestAnimationFrame(() => {
-          frameRef.current = null;
-          if (!stillCurrent()) return;
-          const active = document.activeElement;
-          const lost = !active || active === document.body || !document.contains(active);
-          const insideClosedScope = Boolean(scope && active && scope.contains(active));
-          if (lost || insideClosedScope) {
-            pickFocus()?.focus({ preventScroll: false });
-          }
-        });
+        pendingFocusRef.current = {
+          reqId,
+          originNav,
+          expectedUpdatedAt: updatedAt,
+          pickFocus: options.focusFallback,
+          scope: options.focusScope?.() ?? null,
+        };
+        setFocusGeneration((n) => n + 1);
       }
       return response;
     } catch (caught) {
@@ -182,10 +207,7 @@ function useProjectsPage() {
     setBusy(true);
     setStatusMessage('');
     setErrorMessage('');
-    if (frameRef.current !== null) {
-      cancelAnimationFrame(frameRef.current);
-      frameRef.current = null;
-    }
+    pendingFocusRef.current = null;
     const reqId = ++requestIdRef.current;
     const originNav = navIdentityRef.current;
     const controller = new AbortController();
@@ -1842,6 +1864,7 @@ function ProjectDetailContent({
       </section>
 
       <WorkRecordSection
+        key={projectId}
         project={project}
         workRecord={workRecord}
         busy={s.busy}

@@ -133,7 +133,8 @@ A **Project work record** is a private, append-only, SHA-256 hash-chained log st
 - **Explicit “Mark as read” (unit or passage scope only):** Opening a page, reading in context, or starting read-aloud never records reading automatically. Select an active Project with recording enabled on a reading unit or passage page—or run `library work-record mark-read`—to mark that specific reading unit or passage as read with its exact source locator (never marking a whole book from one section or passage).
 - **Selections, verifications, and notes in a Project context:** When you create a source selection, verify a quotation or citation locator, save verified citation/bibliography details, or record a research note linked to an enabled Project, the library appends a library-recorded entry under **Author's work** attributed to the author.
 - A **Manual AI entry** records AI use on a platform that left no importable trace (date, tool, and description). It is explicitly labelled as attested by the author, not verified by the library.
-- Pausing a Project work record stops new recording while keeping all existing entries intact, verifiable, and exportable.
+- **Linked agent conversations** import whole Antigravity full transcripts (`transcript_full.jsonl`; compact `transcript.jsonl` logs carrying `truncated_fields` are rejected so conversations are never silently excerpted) or Codex session logs (`*.jsonl`) byte-for-byte into private `.library/work-records/_conversations/` storage with source path, SHA-256 hash, byte size, and UTC import time. One archived conversation can link to several projects; unlinking appends a hash-chained unlink entry without deleting the archived copy. Exports include every currently linked conversation in full with author prompts visually and structurally distinguished from assistant responses and harness-injected context.
+- Pausing a Project work record stops new recording while keeping all existing entries and archived conversations intact, verifiable, and exportable.
 
 ```sh
 ./bin/library work-record show PROJECT_ID --json
@@ -142,12 +143,16 @@ A **Project work record** is a private, append-only, SHA-256 hash-chained log st
 ./bin/library work-record mark-read PROJECT_ID --passage PASSAGE_ID --json
 ./bin/library work-record verify-quotation PROJECT_ID --selection SELECTION_ID --evidence 'Checked against printed page 42.' --json
 ./bin/library work-record add-manual PROJECT_ID --date 2026-12-01 --tool 'Web assistant' --description 'Checked outline flow.' --json
+./bin/library work-record import-conversation --file /path/to/transcript_full.jsonl --project PROJECT_ID --json
+./bin/library work-record link-conversation --conversation CONVERSATION_ID --project PROJECT_ID --project OTHER_PROJECT_ID --json
+./bin/library work-record unlink-conversation --conversation CONVERSATION_ID --project PROJECT_ID --reason 'Moved to other essay' --json
+./bin/library work-record list-conversations PROJECT_ID --json
 ./bin/library work-record verify PROJECT_ID --json
 ./bin/library work-record export PROJECT_ID --format html --output work-record.html --json
 ./bin/library work-record export PROJECT_ID --format markdown --output work-record.md --json
 ```
 
-You can also pass `--project PROJECT_ID` on `create-selection`, `annotate`, `correction apply`, `usage record`, and verified `cite` / `cite-unit` / `cite-selection` commands to record those author actions when the project's work record is enabled. You can manage the same controls—selecting an active project while reading or citing, toggling recording, adding Manual AI entries, verifying the hash chain, and exporting HTML or Markdown timelines—in the browser interface. Work records remain in private `.library` state, survive rebuilds and storage compaction, and are included when you back up your books directory and `.library`.
+You can also pass `--project PROJECT_ID` on `create-selection`, `annotate`, `correction apply`, `usage record`, and verified `cite` / `cite-unit` / `cite-selection` commands to record those author actions when the project's work record is enabled. You can manage the same controls—selecting an active project while reading or citing, toggling recording, importing and linking or unlinking agent conversations, adding Manual AI entries, verifying the hash chain, and exporting HTML or Markdown timelines—in the browser interface. Work records and archived transcripts remain in private `.library` state, survive rebuilds and storage compaction, and are included when you back up your books directory and `.library`.
 
 ## Record research use deliberately
 

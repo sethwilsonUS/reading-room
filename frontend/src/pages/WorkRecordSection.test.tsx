@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { notifyManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ReactNode } from 'react';
@@ -489,7 +489,7 @@ describe('Project work record UI controls', () => {
     );
     expect(screen.getByRole('alert')).toHaveTextContent('could not refresh research history');
     expect(screen.getByText('Refresh needed')).toBeInTheDocument();
-    expect(screen.getAllByText('Unavailable (refresh needed)')).toHaveLength(3);
+    expect(screen.getAllByText('Unavailable (refresh needed)')).toHaveLength(4);
     expect(
       screen.getByText(/Showing the most recently saved entry\. Reload the page/i),
     ).toBeInTheDocument();
@@ -522,6 +522,14 @@ describe('Project work record UI controls', () => {
       ),
     ).toBeInTheDocument();
     expect(screen.queryByText('No work-record entries recorded yet.')).not.toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'Linked conversations could not be loaded. Reload the page to view linked conversations.',
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('No agent conversations are currently linked to this project.'),
+    ).not.toBeInTheDocument();
     // Explicit null workRecord.override must NOT fall back to project.work_record_override.
     expect(screen.queryByRole('button', { name: 'Use default setting' })).not.toBeInTheDocument();
     unmount();
@@ -718,5 +726,916 @@ describe('Project work record UI controls', () => {
     // Entry #2 explicitly lists verified_fields -> renders Verified fields.
     expect(within(items[1]).getByText('Verified fields')).toBeInTheDocument();
     expect(within(items[1]).getByText('bibliography.publisher')).toBeInTheDocument();
+  });
+
+  it('imports, links an archived conversation, and unlinks while preserving focus and archive copy notice', async () => {
+    const convA = {
+      conversation_id: 'conv_' + 'a'.repeat(24),
+      format: 'antigravity',
+      title: 'Synthetic Lantern Chat',
+      content_sha256: 'a'.repeat(64),
+      byte_size: 1024,
+      source_path: '/synthetic/ag/transcript_full.jsonl',
+      imported_at: '2026-12-01T14:00:00+00:00',
+      linked_at: '2026-12-01T14:01:00+00:00',
+      linked_seq: 2,
+      user_prompt_count: 2,
+      assistant_response_count: 2,
+      integrity_valid: true,
+      integrity_error: '',
+      note: 'Primary brainstorm.',
+    };
+    const convB = {
+      conversation_id: 'conv_' + 'b'.repeat(24),
+      format: 'codex',
+      title: 'Synthetic Tide Session',
+      content_sha256: 'b'.repeat(64),
+      byte_size: 2048,
+      source_path: '/synthetic/codex/rollout.jsonl',
+      imported_at: '2026-12-01T14:10:00+00:00',
+      linked_at: '2026-12-01T14:11:00+00:00',
+      linked_seq: 3,
+      user_prompt_count: 1,
+      assistant_response_count: 1,
+      integrity_valid: true,
+      integrity_error: '',
+      note: '',
+    };
+
+    const initial = makeProjectPage({
+      work_record: {
+        linked_conversations: [],
+        available_conversations: [convB],
+      },
+    });
+
+    let importAttempt = 0;
+    const { requests } = renderWithMockFetch(
+      <ProjectDetailPage />,
+      initial,
+      '/projects/project_01',
+      (url, fields) => {
+        if (url.endsWith('/work-record/conversations/import')) {
+          importAttempt += 1;
+          if (importAttempt === 1) {
+            return Response.json(
+              { error: 'Transcript file does not exist: /synthetic/ag/transcript_full.jsonl' },
+              { status: 400 },
+            );
+          }
+          return Response.json(
+            makeProjectPage({
+              message: `Imported and linked Antigravity transcript “${convA.title}” (${convA.conversation_id}).`,
+              work_record: {
+                linked_conversations: [convA],
+                available_conversations: [convB],
+                summary: {
+                  total_entries: 2,
+                  author_work_count: 0,
+                  ai_assistance_count: 1,
+                  manual_ai_count: 0,
+                  agent_action_count: 0,
+                  conversation_link_event_count: 1,
+                  linked_conversation_count: 1,
+                  record_event_count: 1,
+                },
+                entries: [
+                  ...(initial.data.work_record as { entries: unknown[] }).entries,
+                  {
+                    seq: 2,
+                    entry_id: 'wre_conv_link',
+                    timestamp: '2026-12-01T14:01:00+00:00',
+                    actor: { kind: 'user', id: 'author', name: 'Author' },
+                    producer: 'reading_room_ui',
+                    category: 'ai_assistance',
+                    entry_type: 'conversation_linked',
+                    attestation: 'system_recorded',
+                    summary: `Linked Antigravity transcript: ${convA.title} (${convA.conversation_id})`,
+                    details: {
+                      conversation_id: convA.conversation_id,
+                      format: 'antigravity',
+                      title: convA.title,
+                      content_sha256: convA.content_sha256,
+                      source_path: String(fields.source_path),
+                      note: String(fields.note ?? ''),
+                    },
+                    prev_hash: 'a'.repeat(64),
+                    content_hash: 'c'.repeat(64),
+                  },
+                ],
+              },
+            }),
+          );
+        }
+        if (url.endsWith('/work-record/conversations/link')) {
+          expect(fields.conversation_id).toBe(convB.conversation_id);
+          return Response.json(
+            makeProjectPage({
+              message: `Linked conversation “${convB.title}” (${convB.conversation_id}) to this project.`,
+              work_record: {
+                linked_conversations: [convA, convB],
+                available_conversations: [],
+              },
+            }),
+          );
+        }
+        return Response.json(
+          makeProjectPage({
+            message: `Unlinked conversation “${convA.title}” (${convA.conversation_id}) from this project. The archived transcript copy remains intact.`,
+            work_record: {
+              linked_conversations: [convB],
+              available_conversations: [convA],
+              entries: [
+                ...(initial.data.work_record as { entries: unknown[] }).entries,
+                {
+                  seq: 4,
+                  entry_id: 'wre_conv_unlink',
+                  timestamp: '2026-12-01T14:20:00+00:00',
+                  actor: { kind: 'user', id: 'author', name: 'Author' },
+                  producer: 'reading_room_ui',
+                  category: 'ai_assistance',
+                  entry_type: 'conversation_unlinked',
+                  attestation: 'system_recorded',
+                  summary: `Unlinked Antigravity transcript: ${convA.title}. Archived transcript copy remains intact.`,
+                  details: {
+                    conversation_id: convA.conversation_id,
+                    format: 'antigravity',
+                    title: convA.title,
+                    content_sha256: convA.content_sha256,
+                    reason: String(fields.reason ?? ''),
+                    archived_copy_retained: true,
+                  },
+                  prev_hash: 'c'.repeat(64),
+                  content_hash: 'd'.repeat(64),
+                },
+              ],
+            },
+          }),
+        );
+      },
+    );
+
+    // 1. Import a new conversation via path form: first attempt returns 400 and preserves inputs.
+    fireEvent.change(screen.getByLabelText('Transcript file path'), {
+      target: { value: '/synthetic/ag/transcript_full.jsonl' },
+    });
+    fireEvent.change(screen.getByLabelText('Transcript format'), {
+      target: { value: 'antigravity' },
+    });
+    fireEvent.change(screen.getByLabelText(/Conversation title/i), {
+      target: { value: 'Synthetic Lantern Chat' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Import and link conversation' }));
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('does not exist'));
+    expect(screen.getByLabelText('Transcript file path')).toHaveValue(
+      '/synthetic/ag/transcript_full.jsonl',
+    );
+    expect(screen.getByLabelText(/Conversation title/i)).toHaveValue('Synthetic Lantern Chat');
+
+    // Second attempt succeeds and resets the form.
+    fireEvent.click(screen.getByRole('button', { name: 'Import and link conversation' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Imported and linked Antigravity'),
+    );
+    expect(screen.getByLabelText('Transcript file path')).toHaveValue('');
+    expect(
+      screen.getByRole('heading', { name: 'Synthetic Lantern Chat', level: 4 }),
+    ).toBeInTheDocument();
+
+    // 2. Link the available archived Codex conversation (form unmounts when last option is linked & focus moves to heading).
+    const linkBtn = screen.getByRole('button', { name: 'Link archived conversation' });
+    linkBtn.focus();
+    expect(linkBtn).toHaveFocus();
+    fireEvent.click(linkBtn);
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Linked conversation “Synthetic Tide Session”',
+      ),
+    );
+    expect(
+      screen.queryByRole('button', { name: 'Link archived conversation' }),
+    ).not.toBeInTheDocument();
+    const convHeading = screen.getByRole('heading', {
+      name: 'Linked agent conversations',
+      level: 3,
+    });
+    await waitFor(() => expect(convHeading).toHaveFocus());
+
+    // 3. Each linked conversation has distinct accessible names for unlink input & button (WCAG 2.4.6).
+    expect(
+      screen.getByLabelText('Unlink reason (optional) for Synthetic Tide Session'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Unlink from project (Synthetic Tide Session)' }),
+    ).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Unlink reason (optional) for Synthetic Lantern Chat'), {
+      target: { value: 'Belongs to another essay.' },
+    });
+    const unlinkBtn = screen.getByRole('button', {
+      name: 'Unlink from project (Synthetic Lantern Chat)',
+    });
+    unlinkBtn.focus();
+    expect(unlinkBtn).toHaveFocus();
+    fireEvent.click(unlinkBtn);
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'archived transcript copy remains intact',
+      ),
+    );
+    await waitFor(() => expect(convHeading).toHaveFocus());
+    expect(screen.getByText('Archived copy retained')).toBeInTheDocument();
+    expect(screen.getByText('Belongs to another essay.')).toBeInTheDocument();
+    expect(requests.map((r) => r.path)).toEqual([
+      '/api/ui/projects/project_01/work-record/conversations/import',
+      '/api/ui/projects/project_01/work-record/conversations/import',
+      '/api/ui/projects/project_01/work-record/conversations/link',
+      '/api/ui/projects/project_01/work-record/conversations/unlink',
+    ]);
+  });
+
+  it('preserves mid-request edits typed into conversation import and unlink forms', async () => {
+    const convA = {
+      conversation_id: 'conv_' + 'e'.repeat(24),
+      format: 'antigravity',
+      title: 'Existing Lantern Chat',
+      content_sha256: 'e'.repeat(64),
+      byte_size: 512,
+      source_path: '/synthetic/ag/existing.jsonl',
+      imported_at: '2026-12-01T14:00:00+00:00',
+      linked_at: '2026-12-01T14:01:00+00:00',
+      linked_seq: 2,
+      user_prompt_count: 1,
+      assistant_response_count: 1,
+      integrity_valid: true,
+      integrity_error: '',
+      note: '',
+    };
+    const convB = {
+      conversation_id: 'conv_' + 'f'.repeat(24),
+      format: 'codex',
+      title: 'Second Codex Chat',
+      content_sha256: 'f'.repeat(64),
+      byte_size: 640,
+      source_path: '/synthetic/codex/second.jsonl',
+      imported_at: '2026-12-01T14:02:00+00:00',
+      linked_at: '2026-12-01T14:03:00+00:00',
+      linked_seq: 3,
+      user_prompt_count: 1,
+      assistant_response_count: 1,
+      integrity_valid: true,
+      integrity_error: '',
+      note: '',
+    };
+    const initial = makeProjectPage({
+      work_record: {
+        linked_conversations: [convA, convB],
+        available_conversations: [],
+      },
+    });
+    let resolveImport!: (resp: Response) => void;
+    let resolveUnlink!: (resp: Response) => void;
+    let resolveRelink!: (resp: Response) => void;
+    const unlinkPayloads: Array<Record<string, unknown>> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/ui/bootstrap') return Promise.resolve(Response.json({ csrf: 'tok' }));
+        if (url.endsWith('/work-record/conversations/import')) {
+          return new Promise<Response>((resolve) => {
+            resolveImport = resolve;
+          });
+        }
+        if (url.endsWith('/work-record/conversations/unlink')) {
+          if (typeof init?.body === 'string') {
+            unlinkPayloads.push(JSON.parse(init.body) as Record<string, unknown>);
+          }
+          return new Promise<Response>((resolve) => {
+            resolveUnlink = resolve;
+          });
+        }
+        if (url.endsWith('/work-record/conversations/link')) {
+          return new Promise<Response>((resolve) => {
+            resolveRelink = resolve;
+          });
+        }
+        return Promise.resolve(Response.json(initial));
+      }),
+    );
+
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { staleTime: Infinity, retry: false },
+        mutations: { retry: false },
+      },
+    });
+    client.setQueryData(pageKey('/projects/project_01'), initial);
+    const router = createMemoryRouter([{ path: '*', element: <ProjectDetailPage /> }], {
+      initialEntries: ['/projects/project_01'],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    // 1. Submit import and edit the title while in flight: unchanged path clears, edited title stays.
+    fireEvent.change(screen.getByLabelText('Transcript file path'), {
+      target: { value: '/synthetic/ag/first.jsonl' },
+    });
+    fireEvent.change(screen.getByLabelText(/Conversation title/i), {
+      target: { value: 'First Title' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Import and link conversation' }));
+    await waitFor(() => expect(resolveImport).toBeTypeOf('function'));
+
+    // While import is pending, only the import button shows progress; both unlink buttons keep their names.
+    expect(screen.getByRole('button', { name: 'Importing…' })).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Unlink from project (Existing Lantern Chat)' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Unlink from project (Second Codex Chat)' }),
+    ).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/Conversation title/i), {
+      target: { value: 'Next Draft Title' },
+    });
+    resolveImport(
+      Response.json(
+        makeProjectPage({
+          message: 'Imported and linked Antigravity transcript “First Title”.',
+          work_record: { linked_conversations: [convA, convB] },
+        }),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Imported and linked'),
+    );
+    expect(screen.getByLabelText('Transcript file path')).toHaveValue('');
+    expect(screen.getByLabelText(/Conversation title/i)).toHaveValue('Next Draft Title');
+
+    // 2. Submit unlink, edit reason mid-flight, receive unlinked response removing convA, then relink
+    //    and verify the live unlink reason input preserves the mid-flight edit.
+    const reasonInput = screen.getByLabelText('Unlink reason (optional) for Existing Lantern Chat');
+    fireEvent.change(reasonInput, { target: { value: 'Initial reason.' } });
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Unlink from project (Existing Lantern Chat)' }),
+    );
+    await waitFor(() => expect(resolveUnlink).toBeTypeOf('function'));
+    expect(unlinkPayloads).toEqual([
+      {
+        fields: {
+          conversation_id: convA.conversation_id,
+          reason: 'Initial reason.',
+        },
+      },
+    ]);
+
+    // While unlinking convA, only convA's button says Unlinking…; the second linked conversation's
+    // unlink button keeps "Unlink from project" while staying aria-disabled.
+    expect(
+      screen.getByRole('button', { name: 'Unlinking… (Existing Lantern Chat)' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Unlink from project (Second Codex Chat)' }),
+    ).toHaveAttribute('aria-disabled', 'true');
+    expect(
+      screen.getByRole('button', { name: 'Import and link conversation' }),
+    ).toBeInTheDocument();
+
+    fireEvent.change(reasonInput, { target: { value: 'Edited reason mid-flight.' } });
+    resolveUnlink(
+      Response.json(
+        makeProjectPage({
+          message: 'Unlinked conversation “Existing Lantern Chat”.',
+          work_record: {
+            linked_conversations: [convB],
+            available_conversations: [convA],
+          },
+        }),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Unlinked conversation'),
+    );
+    expect(
+      screen.queryByLabelText('Unlink reason (optional) for Existing Lantern Chat'),
+    ).not.toBeInTheDocument();
+
+    // Relink convA and inspect the newly mounted live unlink input.
+    fireEvent.click(screen.getByRole('button', { name: 'Link archived conversation' }));
+    await waitFor(() => expect(resolveRelink).toBeTypeOf('function'));
+    resolveRelink(
+      Response.json(
+        makeProjectPage({
+          message: 'Linked conversation “Existing Lantern Chat”.',
+          work_record: {
+            linked_conversations: [convA],
+            available_conversations: [],
+          },
+        }),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Linked conversation'),
+    );
+    const liveReasonInput = screen.getByLabelText(
+      'Unlink reason (optional) for Existing Lantern Chat',
+    );
+    expect(liveReasonInput).toHaveValue('Edited reason mid-flight.');
+  });
+
+  it('disambiguates unlink accessible names when linked conversations share a title and shows Not recorded fallbacks', () => {
+    const idOne = 'conv_' + '1'.repeat(24);
+    const idTwo = 'conv_' + '2'.repeat(24);
+    const duplicatePage = makeProjectPage({
+      work_record: {
+        linked_conversations: [
+          {
+            conversation_id: idOne,
+            format: 'antigravity',
+            title: 'Shared Research Chat',
+            content_sha256: '',
+            byte_size: 512,
+            source_path: '',
+            imported_at: '',
+            linked_at: '2026-12-01T14:01:00+00:00',
+            linked_seq: 2,
+            user_prompt_count: 1,
+            assistant_response_count: 1,
+            integrity_valid: true,
+            integrity_error: '',
+            note: '',
+          },
+          {
+            conversation_id: idTwo,
+            format: 'codex',
+            title: 'Shared Research Chat',
+            content_sha256: '2'.repeat(64),
+            byte_size: 1024,
+            source_path: '/synthetic/codex/session.jsonl',
+            imported_at: '2026-12-01T14:05:00+00:00',
+            linked_at: '2026-12-01T14:06:00+00:00',
+            linked_seq: 3,
+            user_prompt_count: 2,
+            assistant_response_count: 2,
+            integrity_valid: true,
+            integrity_error: '',
+            note: '',
+          },
+        ],
+        available_conversations: [],
+      },
+    });
+    renderWithMockFetch(<ProjectDetailPage />, duplicatePage, '/projects/project_01', () =>
+      Response.json(duplicatePage),
+    );
+    expect(
+      screen.getByLabelText(`Unlink reason (optional) for Shared Research Chat (${idOne})`),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByLabelText(`Unlink reason (optional) for Shared Research Chat (${idTwo})`),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', {
+        name: `Unlink from project (Shared Research Chat (${idOne}))`,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', {
+        name: `Unlink from project (Shared Research Chat (${idTwo}))`,
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText('Not recorded')).toHaveLength(2);
+  });
+
+  it('hides conversation unlink, import, and link-existing forms when tampered or verification is unavailable', () => {
+    const linkedConv = {
+      conversation_id: 'conv_' + '3'.repeat(24),
+      format: 'antigravity',
+      title: 'Linked Lantern Chat',
+      content_sha256: '3'.repeat(64),
+      byte_size: 512,
+      source_path: '/synthetic/ag/linked.jsonl',
+      imported_at: '2026-12-01T14:00:00+00:00',
+      linked_at: '2026-12-01T14:01:00+00:00',
+      linked_seq: 2,
+      user_prompt_count: 1,
+      assistant_response_count: 1,
+      integrity_valid: true,
+      integrity_error: '',
+      note: '',
+    };
+    const availableConv = {
+      conversation_id: 'conv_' + '4'.repeat(24),
+      format: 'codex',
+      title: 'Available Codex Chat',
+      content_sha256: '4'.repeat(64),
+      byte_size: 512,
+      source_path: '/synthetic/codex/avail.jsonl',
+      imported_at: '2026-12-01T14:02:00+00:00',
+      integrity_valid: true,
+      integrity_error: '',
+    };
+
+    const tamperedPage = makeProjectPage({
+      work_record: {
+        verification: {
+          record_id: 'project_01',
+          valid: false,
+          status: 'tampered',
+          entry_count: 2,
+          head_seq: 2,
+          head_hash: 'a'.repeat(64),
+          issues: [{ code: 'content_hash_mismatch', message: 'Hash mismatch.', seq: 1, line: 1 }],
+        },
+        linked_conversations: [linkedConv],
+        available_conversations: [availableConv],
+      },
+    });
+    const tamperedView = renderWithMockFetch(
+      <ProjectDetailPage />,
+      tamperedPage,
+      '/projects/project_01',
+      () => Response.json(tamperedPage),
+    );
+    expect(
+      screen.getByText(/Conversation linking and unlinking are disabled while hash-chain/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Unlink from project/i })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Import and link conversation' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Link archived conversation' }),
+    ).not.toBeInTheDocument();
+    tamperedView.unmount();
+
+    const unavailablePage = makeProjectPage({
+      work_record: {
+        verification: {
+          record_id: 'project_01',
+          valid: null,
+          status: 'unavailable',
+          entry_count: 0,
+          head_seq: 0,
+          head_hash: '',
+          issues: [],
+        },
+        linked_conversations: [linkedConv],
+        available_conversations: [availableConv],
+      },
+    });
+    renderWithMockFetch(<ProjectDetailPage />, unavailablePage, '/projects/project_01', () =>
+      Response.json(unavailablePage),
+    );
+    expect(
+      screen.getByText(/Reload the page to verify the Project work record before importing/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Unlink from project/i })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Import and link conversation' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Link archived conversation' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('handles empty timeline title fallback, unavailable archive list guidance, per-archive link notes, and import-refresh-failure focus return', async () => {
+    const cidEmpty = 'conv_' + '5'.repeat(24);
+    const convA = {
+      conversation_id: 'conv_' + '6'.repeat(24),
+      format: 'antigravity',
+      title: 'Archive Alpha',
+    };
+    const convB = {
+      conversation_id: 'conv_' + '7'.repeat(24),
+      format: 'codex',
+      title: 'Archive Beta',
+    };
+
+    // 1. Empty timeline title falls back to conversation_id, and archive list unavailable shows reload guidance.
+    const unavailableListPage = makeProjectPage({
+      work_record: {
+        linked_conversations: [],
+        available_conversations: [],
+        available_conversations_available: false,
+        entries: [
+          {
+            seq: 2,
+            entry_id: 'wre_empty_title',
+            timestamp: '2026-12-01T15:00:00+00:00',
+            actor: { kind: 'user', id: 'author', name: 'Author' },
+            producer: 'reading_room_ui',
+            category: 'ai_assistance',
+            entry_type: 'conversation_linked',
+            attestation: 'system_recorded',
+            summary: 'Linked conversation without title.',
+            details: { conversation_id: cidEmpty, title: '' },
+            prev_hash: 'a'.repeat(64),
+            content_hash: 'b'.repeat(64),
+          },
+        ],
+      },
+    });
+    const firstView = renderWithMockFetch(
+      <ProjectDetailPage />,
+      unavailableListPage,
+      '/projects/project_01',
+      () => Response.json(unavailableListPage),
+    );
+    expect(
+      screen.getByRole('heading', {
+        name: `Entry #2: Linked agent conversation — ${cidEmpty}`,
+        level: 4,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Previously archived conversations could not be loaded right now/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Link archived conversation' }),
+    ).not.toBeInTheDocument();
+    firstView.unmount();
+
+    // 2. Archive list available but empty hides link form without any reload warning.
+    const emptyListPage = makeProjectPage({
+      work_record: {
+        linked_conversations: [],
+        available_conversations: [],
+        available_conversations_available: true,
+      },
+    });
+    const secondView = renderWithMockFetch(
+      <ProjectDetailPage />,
+      emptyListPage,
+      '/projects/project_01',
+      () => Response.json(emptyListPage),
+    );
+    expect(
+      screen.queryByText(/Previously archived conversations could not be loaded right now/i),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Link archived conversation' }),
+    ).not.toBeInTheDocument();
+    secondView.unmount();
+
+    // 3. Per-archive link notes never leak from A to B across pending submission,
+    //    and import returning verification unavailable moves focus to the Linked conversations heading.
+    const twoArchivePage = makeProjectPage({
+      work_record: {
+        linked_conversations: [],
+        available_conversations: [convA, convB],
+        available_conversations_available: true,
+      },
+    });
+    const linkPayloads: Fields[] = [];
+    let resolveLinkA!: (resp: Response) => void;
+    let resolveLinkB!: (resp: Response) => void;
+    let resolveUnavailableImport!: (resp: Response) => void;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/ui/bootstrap') return Promise.resolve(Response.json({ csrf: 'tok' }));
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        const fields = (body.fields ?? {}) as Fields;
+        if (url.endsWith('/work-record/conversations/link')) {
+          linkPayloads.push(fields);
+          return new Promise<Response>((resolve) => {
+            if (linkPayloads.length === 1) resolveLinkA = resolve;
+            else resolveLinkB = resolve;
+          });
+        }
+        if (url.endsWith('/work-record/conversations/import')) {
+          return new Promise<Response>((resolve) => {
+            resolveUnavailableImport = resolve;
+          });
+        }
+        return Promise.resolve(Response.json(twoArchivePage));
+      }),
+    );
+
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { staleTime: Infinity, retry: false },
+        mutations: { retry: false },
+      },
+    });
+    client.setQueryData(pageKey('/projects/project_01'), twoArchivePage);
+    const router = createMemoryRouter([{ path: '*', element: <ProjectDetailPage /> }], {
+      initialEntries: ['/projects/project_01'],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    const existingNoteInput = screen.getAllByLabelText(/Link note/i)[1];
+    fireEvent.change(existingNoteInput, { target: { value: 'Note for Alpha' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Link archived conversation' }));
+    await waitFor(() => expect(resolveLinkA).toBeTypeOf('function'));
+    expect(linkPayloads[0].conversation_id).toBe(convA.conversation_id);
+    expect(linkPayloads[0].note).toBe('Note for Alpha');
+    expect(screen.getByRole('button', { name: 'Linking…' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    expect(screen.getByRole('button', { name: 'Import and link conversation' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    expect(screen.getByRole('button', { name: 'Add Manual AI entry' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+
+    // Edit Alpha's note while link request for Alpha is in flight; when selector advances to Beta, Beta's note stays blank!
+    fireEvent.change(existingNoteInput, { target: { value: 'Edited Alpha note mid-flight' } });
+    resolveLinkA(
+      Response.json(
+        makeProjectPage({
+          message: 'Linked conversation “Archive Alpha”.',
+          work_record: {
+            linked_conversations: [
+              {
+                ...convA,
+                content_sha256: '6'.repeat(64),
+                byte_size: 256,
+                source_path: '/synthetic/a.jsonl',
+                imported_at: '2026-12-01T14:00:00+00:00',
+                linked_at: '2026-12-01T14:01:00+00:00',
+                linked_seq: 2,
+                integrity_valid: true,
+              },
+            ],
+            available_conversations: [convB],
+            available_conversations_available: true,
+          },
+        }),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Linked conversation “Archive Alpha”'),
+    );
+    expect(existingNoteInput).toHaveValue('');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Link archived conversation' }));
+    await waitFor(() => expect(resolveLinkB).toBeTypeOf('function'));
+    expect(linkPayloads[1].conversation_id).toBe(convB.conversation_id);
+    expect(linkPayloads[1].note).toBe('');
+    resolveLinkB(
+      Response.json(
+        makeProjectPage({
+          message: 'Linked conversation “Archive Beta”.',
+          work_record: {
+            linked_conversations: [],
+            available_conversations: [],
+            available_conversations_available: true,
+          },
+        }),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Linked conversation “Archive Beta”'),
+    );
+
+    // Import returns HTTP 200 with verification unavailable (unmounting import button) -> focus moves to heading.
+    fireEvent.change(screen.getByLabelText('Transcript file path'), {
+      target: { value: '/synthetic/unavail.jsonl' },
+    });
+    const importBtn = screen.getByRole('button', { name: 'Import and link conversation' });
+    importBtn.focus();
+    expect(importBtn).toHaveFocus();
+    fireEvent.click(importBtn);
+    await waitFor(() => expect(resolveUnavailableImport).toBeTypeOf('function'));
+    resolveUnavailableImport(
+      Response.json(
+        makeProjectPage({
+          message: 'Imported and linked Antigravity transcript.',
+          error: 'Your change was saved, but the page could not refresh work record entries.',
+          work_record: {
+            verification: {
+              record_id: 'project_01',
+              valid: null,
+              status: 'unavailable',
+              entry_count: 0,
+              head_seq: 0,
+              head_hash: '',
+              issues: [],
+            },
+            linked_conversations: [],
+            available_conversations: [],
+            available_conversations_available: false,
+          },
+        }),
+      ),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole('heading', { name: 'Linked agent conversations', level: 3 }),
+      ).toHaveFocus(),
+    );
+  });
+
+  it('restores focus to the Linked agent conversations heading even when cache notification lags past animation frames', async () => {
+    const convA = {
+      conversation_id: 'conv_' + '5'.repeat(24),
+      format: 'codex',
+      title: 'Delayed Flush Chat',
+      content_sha256: '5'.repeat(64),
+      byte_size: 420,
+      source_path: '/synthetic/codex/delayed.jsonl',
+      imported_at: '2026-12-01T14:00:00+00:00',
+      linked_at: '2026-12-01T14:01:00+00:00',
+      linked_seq: 2,
+      user_prompt_count: 1,
+      assistant_response_count: 1,
+      integrity_valid: true,
+      integrity_error: '',
+      note: '',
+    };
+    const initial = makeProjectPage({
+      work_record: {
+        linked_conversations: [convA],
+        available_conversations: [],
+      },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/ui/bootstrap') return Promise.resolve(Response.json({ csrf: 'tok' }));
+        if (url.endsWith('/work-record/conversations/unlink')) {
+          return Promise.resolve(
+            Response.json(
+              makeProjectPage({
+                message: 'Unlinked conversation “Delayed Flush Chat”.',
+                work_record: {
+                  linked_conversations: [],
+                  available_conversations: [convA],
+                },
+              }),
+            ),
+          );
+        }
+        return Promise.resolve(Response.json(initial));
+      }),
+    );
+
+    // Delay TanStack Query notifications past two animation frames (45ms) so any
+    // requestAnimationFrame-based focus fallback would inspect activeElement too early.
+    notifyManager.setScheduler((cb) => {
+      setTimeout(cb, 45);
+    });
+    try {
+      const client = new QueryClient({
+        defaultOptions: {
+          queries: { staleTime: Infinity, retry: false },
+          mutations: { retry: false },
+        },
+      });
+      client.setQueryData(pageKey('/projects/project_01'), initial);
+      const router = createMemoryRouter([{ path: '*', element: <ProjectDetailPage /> }], {
+        initialEntries: ['/projects/project_01'],
+      });
+      render(
+        <QueryClientProvider client={client}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>,
+      );
+
+      const unlinkBtn = screen.getByRole('button', {
+        name: 'Unlink from project (Delayed Flush Chat)',
+      });
+      unlinkBtn.focus();
+      expect(unlinkBtn).toHaveFocus();
+      fireEvent.click(unlinkBtn);
+
+      await waitFor(() =>
+        expect(screen.getByRole('status')).toHaveTextContent(
+          'Unlinked conversation “Delayed Flush Chat”.',
+        ),
+      );
+      await waitFor(() =>
+        expect(
+          screen.queryByRole('button', { name: 'Unlink from project (Delayed Flush Chat)' }),
+        ).not.toBeInTheDocument(),
+      );
+      await waitFor(() =>
+        expect(
+          screen.getByRole('heading', { name: 'Linked agent conversations', level: 3 }),
+        ).toHaveFocus(),
+      );
+    } finally {
+      notifyManager.setScheduler((cb) => {
+        setTimeout(cb, 0);
+      });
+    }
   });
 });

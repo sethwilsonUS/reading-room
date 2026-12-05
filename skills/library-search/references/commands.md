@@ -251,12 +251,16 @@ library work-record verify-quotation PROJECT_ID --selection SELECTION_ID --evide
 library work-record verify-quotation PROJECT_ID --passage PASSAGE_ID --segment SEGMENT_ID --evidence 'Checked component wording.' --json
 library work-record add-manual PROJECT_ID --date 2026-12-01 --tool 'Web assistant' --description 'Reviewed draft structure.' --json
 library work-record add-entry PROJECT_ID --type author_note --category author_work --summary 'Reviewed primary chapter notes.' --json
+library work-record import-conversation --file /path/to/transcript_full.jsonl --format auto --project PROJECT_ID --json
+library work-record link-conversation --conversation CONVERSATION_ID --project PROJECT_ID --project OTHER_PROJECT_ID [--resume] --json
+library work-record unlink-conversation --conversation CONVERSATION_ID --project PROJECT_ID --reason 'Optional reason' [--resume] --json
+library work-record list-conversations [PROJECT_ID] --json
 library work-record verify PROJECT_ID --json
 library work-record export PROJECT_ID --format html --output /tmp/work-record.html --json
 library work-record export PROJECT_ID --format markdown --json
 ```
 
-`verify` exits non-zero and reports exact issues if any entry was altered, removed, inserted, or reordered. Manual AI entries are labelled as attested by the author, not verified by the library. Exports place the process summary of the author's own work before AI assistance, followed by the complete timeline appendix.
+`verify` exits non-zero and reports exact issues if any entry was altered, removed, inserted, or reordered, or if a linked archived conversation transcript is missing or hash-mismatched. `import-conversation` archives full Antigravity transcripts (`transcript_full.jsonl`; compact logs carrying `truncated_fields` are rejected) and Codex session logs byte-for-byte under private `.library/work-records/_conversations/` without modifying the source file; one conversation can link to several projects, and `unlink-conversation` appends a chained unlink entry without deleting the archived copy. Manual AI entries are labelled as attested by the author, not verified by the library. Exports place the process summary of the author's own work before AI assistance, followed by full unexcerpted linked conversations (distinguishing author prompts from assistant responses and harness-injected context) and the complete timeline appendix.
 
 ## Usage history
 

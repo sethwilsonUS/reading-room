@@ -9,7 +9,17 @@ from fastapi.responses import Response
 
 from .projects import ProjectNotFoundError
 from .ui_models import UiAction, UiError, WorkRecordActivityResponse
-from .work_record import MAX_DESCRIPTION, MAX_TOOL, WorkRecordIntegrityError
+from .work_record import (
+    ConversationNotFoundError,
+    MAX_CONVERSATION_TITLE,
+    MAX_DESCRIPTION,
+    MAX_LINK_NOTE,
+    MAX_SOURCE_PATH,
+    MAX_TOOL,
+    PartialWorkRecordOperationError,
+    WorkRecordIntegrityError,
+    conversation_format_label,
+)
 from .work_records import MAX_NOTE
 
 _WORK_RECORD_POST_OPENAPI: dict[str, Any] = {
@@ -21,6 +31,142 @@ _WORK_RECORD_ACTIVITY_RESPONSES: dict[int | str, dict[str, Any]] = {
     403: {'model': UiError, 'description': 'CSRF or origin check failed'},
     404: {'model': UiError, 'description': 'Unknown project or target'},
     409: {'model': UiError, 'description': 'Tampered Project work record'},
+}
+_CONVERSATION_LIST_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'model': UiError, 'description': 'Invalid conversation archive or store state'},
+}
+_PROJECT_CONVERSATIONS_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'model': UiError, 'description': 'Invalid project identifier or archive state'},
+    404: {'model': UiError, 'description': 'Unknown project'},
+}
+_CONVERSATION_FORM_HTML_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {
+        'description': 'Invalid conversation path, identifier, or request body',
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+    },
+    403: {
+        'description': 'CSRF or origin check failed',
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+    },
+    404: {
+        'description': 'Unknown project or archived conversation',
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+    },
+    409: {
+        'description': 'Tampered Project work record or conversation archive',
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+    },
+    413: {
+        'description': 'Request body too large',
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+    },
+    415: {
+        'description': 'Unsupported request content type',
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+    },
+    500: {
+        'description': 'Uncertain commit or partial work-record durability failure',
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+    },
+}
+
+
+def _conversation_json_action_schema(
+    properties: dict[str, dict[str, Any]],
+    required: list[str],
+) -> dict[str, Any]:
+    required_set = set(required)
+    schema = deepcopy(UiAction.model_json_schema())
+    schema['required'] = ['fields']
+    fields_schema = schema['properties']['fields']
+    field_props: dict[str, Any] = {}
+    for field_name, field_schema in properties.items():
+        # Match form() decoding (value[-1] on list[str] inputs): require non-empty arrays for
+        # required fields without imposing stricter per-element constraints than the handler enforces.
+        array_schema: dict[str, Any] = {'type': 'array', 'items': {'type': 'string'}}
+        if field_name in required_set:
+            array_schema['minItems'] = 1
+        field_props[field_name] = {'anyOf': [dict(field_schema), array_schema]}
+    fields_schema['properties'] = field_props
+    fields_schema['required'] = list(required)
+    return schema
+
+
+def _conversation_form_openapi(
+    properties: dict[str, dict[str, Any]],
+    required: list[str],
+) -> dict[str, Any]:
+    form_properties: dict[str, dict[str, Any]] = {
+        'csrf': {'type': 'string', 'description': 'CSRF token matching the session cookie (required for form submissions)'},
+        **properties,
+    }
+    return {
+        'requestBody': {
+            'required': True,
+            'content': {
+                'application/x-www-form-urlencoded': {
+                    'schema': {
+                        'type': 'object',
+                        'properties': form_properties,
+                        'required': ['csrf', *required],
+                    },
+                },
+                'application/json': {
+                    'schema': _conversation_json_action_schema(properties, required),
+                },
+            },
+        },
+        'parameters': [
+            {
+                'in': 'header',
+                'name': 'X-CSRF-Token',
+                'required': False,
+                'description': 'CSRF token matching the session cookie (required for application/json submissions)',
+                'schema': {'type': 'string'},
+            },
+        ],
+    }
+
+
+_IMPORT_CONVERSATION_FIELDS: dict[str, dict[str, Any]] = {
+    'source_path': {'type': 'string', 'minLength': 1, 'maxLength': MAX_SOURCE_PATH},
+    'format': {'type': 'string', 'enum': ['auto', 'antigravity', 'codex'], 'default': 'auto'},
+    'title': {'type': 'string', 'maxLength': MAX_CONVERSATION_TITLE},
+    'note': {'type': 'string', 'maxLength': MAX_LINK_NOTE},
+}
+_LINK_CONVERSATION_FIELDS: dict[str, dict[str, Any]] = {
+    'conversation_id': {'type': 'string', 'minLength': 1, 'maxLength': 64},
+    'note': {'type': 'string', 'maxLength': MAX_LINK_NOTE},
+}
+_UNLINK_CONVERSATION_FIELDS: dict[str, dict[str, Any]] = {
+    'conversation_id': {'type': 'string', 'minLength': 1, 'maxLength': 64},
+    'reason': {'type': 'string', 'maxLength': MAX_LINK_NOTE},
+}
+_IMPORT_CONVERSATION_OPENAPI = _conversation_form_openapi(
+    _IMPORT_CONVERSATION_FIELDS,
+    required=['source_path'],
+)
+_LINK_CONVERSATION_OPENAPI = _conversation_form_openapi(
+    _LINK_CONVERSATION_FIELDS,
+    required=['conversation_id'],
+)
+_UNLINK_CONVERSATION_OPENAPI = _conversation_form_openapi(
+    _UNLINK_CONVERSATION_FIELDS,
+    required=['conversation_id'],
+)
+CONVERSATION_UI_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
+    'ui_import_work_record_conversation': _conversation_json_action_schema(
+        _IMPORT_CONVERSATION_FIELDS,
+        required=['source_path'],
+    ),
+    'ui_link_work_record_conversation': _conversation_json_action_schema(
+        _LINK_CONVERSATION_FIELDS,
+        required=['conversation_id'],
+    ),
+    'ui_unlink_work_record_conversation': _conversation_json_action_schema(
+        _UNLINK_CONVERSATION_FIELDS,
+        required=['conversation_id'],
+    ),
 }
 
 
@@ -60,10 +206,24 @@ def register_work_record_routes(app, library, page, form, call, identifier):
     async def run_mutation(method: str, *args: Any, **kwargs: Any) -> Any:
         try:
             return await call(method, *args, **kwargs)
-        except ProjectNotFoundError as exc:
+        except (ProjectNotFoundError, ConversationNotFoundError) as exc:
             raise HTTPException(404, str(exc)) from None
         except WorkRecordIntegrityError as exc:
             raise HTTPException(409, str(exc)) from None
+        except PartialWorkRecordOperationError as exc:
+            if exc.failed_status == 'committed_durability_uncertain':
+                detail = (
+                    'The conversation change may already be visible in this Project work record, '
+                    'but final disk durability could not be confirmed. Reload the page and check '
+                    'the current linked conversations before retrying.'
+                )
+            else:
+                detail = (
+                    'The conversation change did not finish cleanly and may already be visible or '
+                    'pending recovery in this Project work record. Reload the page and check the '
+                    'current linked conversations before retrying.'
+                )
+            raise HTTPException(500, detail) from None
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
 
@@ -107,6 +267,9 @@ def register_work_record_routes(app, library, page, form, call, identifier):
                     'project_id': cleaned_id,
                     'enabled': bool(project_item.get('work_record_enabled', True)),
                     'verification': {'valid': None, 'status': 'unavailable', 'issues': []},
+                    'linked_conversations': [],
+                    'available_conversations': [],
+                    'available_conversations_available': False,
                     'entries': [saved_entry] if saved_entry is not None else [],
                 }
                 refresh_errors.append('work record entries')
@@ -219,6 +382,96 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             status_code=409,
         )
 
+    @app.post(
+        '/projects/{project_id}/work-record/conversations/import',
+        responses=deepcopy(_CONVERSATION_FORM_HTML_RESPONSES),
+        openapi_extra=deepcopy(_IMPORT_CONVERSATION_OPENAPI),
+    )
+    async def import_work_record_conversation(request: Request, project_id: str):
+        data = await form(request)
+        raw_source_path = data.get('source_path', '')
+        if len(raw_source_path) > MAX_SOURCE_PATH:
+            raise HTTPException(400, f'Please keep this field to {MAX_SOURCE_PATH:,} characters or fewer.')
+        source_path = raw_source_path
+        fmt = clean(data.get('format', 'auto') or 'auto', 20)
+        title = clean(data.get('title', ''), MAX_CONVERSATION_TITLE)
+        note = clean(data.get('note', ''), MAX_LINK_NOTE)
+        cleaned_project_id = identifier(project_id)
+        result = await run_mutation(
+            'import_work_record_conversation',
+            source_path,
+            fmt=fmt,
+            title=title,
+            project_ids=[cleaned_project_id],
+            note=note,
+            producer='reading_room_ui',
+        )
+        conv = result['conversation']
+        fmt_label = conversation_format_label(str(conv.get('format') or ''))
+        verb = 'Linked archived' if result.get('already_imported') else 'Imported and linked'
+        saved_entry = result['entries'][0] if result.get('entries') else None
+        return await render_after_saved(
+            request,
+            cleaned_project_id,
+            message=f"{verb} {fmt_label} “{conv['title']}” ({conv['conversation_id']}).",
+            saved_entry=saved_entry,
+        )
+
+    @app.post(
+        '/projects/{project_id}/work-record/conversations/link',
+        responses=deepcopy(_CONVERSATION_FORM_HTML_RESPONSES),
+        openapi_extra=deepcopy(_LINK_CONVERSATION_OPENAPI),
+    )
+    async def link_work_record_conversation(request: Request, project_id: str):
+        data = await form(request)
+        conversation_id = clean(data.get('conversation_id', ''), 64)
+        note = clean(data.get('note', ''), MAX_LINK_NOTE)
+        cleaned_project_id = identifier(project_id)
+        result = await run_mutation(
+            'link_work_record_conversation',
+            conversation_id,
+            [cleaned_project_id],
+            note=note,
+            producer='reading_room_ui',
+        )
+        conv = result['conversation']
+        saved_entry = result['entries'][0] if result.get('entries') else None
+        return await render_after_saved(
+            request,
+            cleaned_project_id,
+            message=f"Linked conversation “{conv['title']}” ({conv['conversation_id']}) to this project.",
+            saved_entry=saved_entry,
+        )
+
+    @app.post(
+        '/projects/{project_id}/work-record/conversations/unlink',
+        responses=deepcopy(_CONVERSATION_FORM_HTML_RESPONSES),
+        openapi_extra=deepcopy(_UNLINK_CONVERSATION_OPENAPI),
+    )
+    async def unlink_work_record_conversation(request: Request, project_id: str):
+        data = await form(request)
+        conversation_id = clean(data.get('conversation_id', ''), 64)
+        reason = clean(data.get('reason', ''), MAX_LINK_NOTE)
+        cleaned_project_id = identifier(project_id)
+        result = await run_mutation(
+            'unlink_work_record_conversation',
+            conversation_id,
+            [cleaned_project_id],
+            reason=reason,
+            producer='reading_room_ui',
+        )
+        conv = result['conversation']
+        saved_entry = result['entries'][0] if result.get('entries') else None
+        return await render_after_saved(
+            request,
+            cleaned_project_id,
+            message=(
+                f"Unlinked conversation “{conv['title']}” ({conv['conversation_id']}) from this project. "
+                'The archived transcript copy remains intact.'
+            ),
+            saved_entry=saved_entry,
+        )
+
     @app.get('/projects/{project_id}/work-record/export')
     async def export_work_record(project_id: str, format: str = Query('html', max_length=20)):
         return await build_export_response(project_id, format)
@@ -228,12 +481,31 @@ def register_work_record_routes(app, library, page, form, call, identifier):
         data = await form(request)
         return await build_export_response(project_id, data.get('format', 'html'))
 
+    @app.get('/api/work-record/conversations', responses=deepcopy(_CONVERSATION_LIST_RESPONSES))
+    async def api_work_record_conversations() -> Any:
+        try:
+            return await call('list_work_record_conversations')
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
     @app.get('/api/projects/{project_id}/work-record')
     async def api_project_work_record(project_id: str) -> Any:
         try:
             return await call('project_work_record', identifier(project_id))
         except ProjectNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
+
+    @app.get(
+        '/api/projects/{project_id}/work-record/conversations',
+        responses=deepcopy(_PROJECT_CONVERSATIONS_RESPONSES),
+    )
+    async def api_project_work_record_conversations(project_id: str) -> Any:
+        try:
+            return await call('list_work_record_conversations', project_id=identifier(project_id))
+        except ProjectNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
 
     @app.get('/api/projects/{project_id}/work-record/verify')
     async def api_verify_work_record(project_id: str) -> Any:

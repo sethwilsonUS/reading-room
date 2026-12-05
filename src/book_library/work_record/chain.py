@@ -244,11 +244,14 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def parse_strict_json(raw: str) -> Any:
-    """Parse JSON strictly, rejecting NaN/Infinity constants and duplicate object keys."""
+    """Parse JSON strictly, rejecting NaN/Infinity constants, duplicate keys, and excessive nesting."""
     def reject_constant(token: str) -> Any:
         raise ValueError(f'Invalid JSON constant {token!r}.')
 
-    return json.loads(raw, parse_constant=reject_constant, object_pairs_hook=_reject_duplicate_keys)
+    try:
+        return json.loads(raw, parse_constant=reject_constant, object_pairs_hook=_reject_duplicate_keys)
+    except RecursionError:
+        raise ValueError('JSON exceeds maximum supported nesting depth.') from None
 
 
 def verify_chain(
