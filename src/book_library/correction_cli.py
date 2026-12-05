@@ -109,14 +109,24 @@ def run(lib, args):
             return checkpoint.apply_correction_show_bounds(show(lib, target))
         return show(lib, target)
     if args.action == 'preview':
-        if checkpoint is not None and checkpoint.effective_restrictions.get('forbid_citation_drafting'):
-            checkpoint._refuse_project_rule(
-                'correction preview',
-                'forbid_citation_drafting',
-                'Previewing citation drafts via `correction preview` is forbidden for this project.',
-            )
+        if checkpoint is not None:
+            if checkpoint.effective_restrictions.get('forbid_reading'):
+                checkpoint._refuse_project_rule(
+                    'correction preview',
+                    'forbid_reading',
+                    'Reading source metadata previews via `correction preview` is forbidden for this project.',
+                )
+            if checkpoint.effective_restrictions.get('forbid_citation_drafting'):
+                checkpoint._refuse_project_rule(
+                    'correction preview',
+                    'forbid_citation_drafting',
+                    'Previewing citation drafts via `correction preview` is forbidden for this project.',
+                )
         item = _require(args.item, 'Name the recommendation with --item.')
-        return lib.review_recommendation_preview(target, item, args.select)
+        preview_payload = lib.review_recommendation_preview(target, item, args.select)
+        if checkpoint is not None:
+            return checkpoint.apply_correction_preview_bounds(preview_payload, target)
+        return preview_payload
     if args.action in ('unset', 'decide', 'recommendation', 'apply', 'discard', 'rebase'):
         assert_author_only_cli(
             f'correction {args.action}',

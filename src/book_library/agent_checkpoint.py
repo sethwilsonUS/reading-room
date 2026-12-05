@@ -3501,19 +3501,45 @@ class AgentCheckpoint:
         )
         return result
 
+    @staticmethod
+    def _is_note_field_key(key: Any) -> bool:
+        if not isinstance(key, str):
+            return False
+        norm = key.strip().casefold()
+        return norm in ('notes', 'note') or norm.endswith('.notes') or norm.endswith('.note')
+
+    def _resolve_correction_target_work_id(
+        self,
+        target_id: str | None = None,
+        target: dict[str, Any] | None = None,
+    ) -> str | None:
+        if isinstance(target, dict):
+            if isinstance(target.get('work_id'), str) and target['work_id'].strip():
+                return target['work_id'].strip()
+            tid = target['id'].strip() if isinstance(target.get('id'), str) and target['id'].strip() else None
+            scope = target.get('scope')
+            if tid:
+                if scope == 'work':
+                    return tid
+                if scope == 'passage':
+                    return lookup_passage_work_id(self.lib, tid)
+                if scope == 'section':
+                    return lookup_section_work_id(self.lib, tid)
+        if isinstance(target_id, str) and target_id.strip():
+            clean_id = target_id.strip()
+            if self._work_exists_in_catalog(clean_id):
+                return clean_id
+            sec_wid = lookup_section_work_id(self.lib, clean_id)
+            if sec_wid:
+                return sec_wid
+            return lookup_passage_work_id(self.lib, clean_id)
+        return None
+
     def apply_correction_show_bounds(self, raw: dict[str, Any]) -> dict[str, Any]:
-        """Enforce single per-work char and block budgets across `correction show` source evidence."""
+        """Enforce single per-work char and block budgets across `correction show` prose and evidence."""
         result = copy.deepcopy(raw)
-        target = result.get('target') if isinstance(result.get('target'), dict) else {}
-        work_id: str | None = None
-        if isinstance(target.get('work_id'), str) and target['work_id'].strip():
-            work_id = target['work_id'].strip()
-        elif target.get('scope') == 'work' and isinstance(target.get('id'), str) and target['id'].strip():
-            work_id = target['id'].strip()
-        elif target.get('scope') == 'passage' and isinstance(target.get('id'), str) and target['id'].strip():
-            work_id = lookup_passage_work_id(self.lib, target['id'].strip())
-        elif target.get('scope') == 'section' and isinstance(target.get('id'), str) and target['id'].strip():
-            work_id = lookup_section_work_id(self.lib, target['id'].strip())
+        target = result.get('target') if isinstance(result.get('target'), dict) else None
+        work_id = self._resolve_correction_target_work_id(target=target)
         source_policy = self.resolve_source_policy(work_id or '')
         forbid_reading = bool(self.effective_restrictions.get('forbid_reading'))
         if not source_policy.excerpt_bounded and not forbid_reading:
@@ -3523,49 +3549,335 @@ class AgentCheckpoint:
             result['source_permission'] = source_policy.source_permission
             return result
 
-        remaining = 0 if forbid_reading else source_policy.max_excerpt_chars
         max_blocks = 0 if forbid_reading else source_policy.max_excerpt_blocks
+        zero_blocks = max_blocks is not None and max_blocks <= 0
+        remaining: int | None = 0 if (forbid_reading or zero_blocks) else source_policy.max_excerpt_chars
+        used_block_ids: set[str] = set()
         used_blocks = 0
+        any_evidence_block_dropped = False
+
+        def _clip_str(val: str) -> str:
+            nonlocal remaining
+            if remaining is None or not val:
+                return val
+            if remaining <= 0:
+                return ''
+            clipped, was_clipped = truncate_excerpt(val, remaining)
+            remaining = 0 if was_clipped else max(0, remaining - len(clipped))
+            return clipped
+
+        def _clip_str_list(container: dict[str, Any], key: str) -> None:
+            vals = container.get(key)
+            if not isinstance(vals, list) or remaining is None:
+                return
+            clipped_list: list[Any] = []
+            for item_val in vals:
+                if isinstance(item_val, str):
+                    if not item_val:
+                        clipped_list.append(item_val)
+                        continue
+                    clipped_val = _clip_str(item_val)
+                    if clipped_val:
+                        clipped_list.append(clipped_val)
+                else:
+                    clipped_list.append(item_val)
+            container[key] = clipped_list
+
+        def _clip_nested_dict_prose(obj: dict[str, Any]) -> None:
+            if remaining is None:
+                return
+            for text_key in ('evidence', 'notes'):
+                if isinstance(obj.get(text_key), str):
+                    obj[text_key] = _clip_str(obj[text_key])
+            loc = obj.get('locator')
+            if isinstance(loc, dict):
+                for loc_key in ('evidence', 'notes'):
+                    if isinstance(loc.get(loc_key), str):
+                        loc[loc_key] = _clip_str(loc[loc_key])
+
+        def _clip_evidence_value(container: dict[str, Any], key: str = 'evidence') -> None:
+            nonlocal used_blocks
+            ev_val = container.get(key)
+            if isinstance(ev_val, str):
+                container[key] = _clip_str(ev_val)
+                return
+            if not isinstance(ev_val, list):
+                return
+            for idx, elem in enumerate(ev_val):
+                if isinstance(elem, str):
+                    ev_val[idx] = _clip_str(elem)
+                elif isinstance(elem, dict):
+                    has_source_quote = any(
+                        isinstance(elem.get(qk), str) and bool(elem.get(qk))
+                        for qk in ('quote', 'text', 'excerpt')
+                    )
+                    if max_blocks is not None and has_source_quote:
+                        if remaining is not None and remaining <= 0:
+                            for qk in ('quote', 'text', 'excerpt'):
+                                if isinstance(elem.get(qk), str):
+                                    elem[qk] = ''
+                        else:
+                            src_id = elem.get('source_id')
+                            bkey = (
+                                src_id.strip()
+                                if isinstance(src_id, str) and src_id.strip()
+                                else f'__ref_{id(elem)}_{idx}'
+                            )
+                            if bkey not in used_block_ids:
+                                if used_blocks >= max_blocks:
+                                    for qk in ('quote', 'text', 'excerpt'):
+                                        if isinstance(elem.get(qk), str):
+                                            elem[qk] = ''
+                                else:
+                                    used_block_ids.add(bkey)
+                                    used_blocks += 1
+                    for prose_key in ('quote', 'summary', 'text', 'excerpt', 'evidence', 'notes'):
+                        if isinstance(elem.get(prose_key), str):
+                            elem[prose_key] = _clip_str(elem[prose_key])
+                    if isinstance(elem.get('locator'), dict):
+                        _clip_nested_dict_prose(elem['locator'])
+
+        def _bound_draft_change_dict(change: dict[str, Any], field_key: Any) -> None:
+            _clip_evidence_value(change, 'evidence')
+            if isinstance(change.get('notes'), str):
+                change['notes'] = _clip_str(change['notes'])
+            eff_key = field_key if field_key is not None else (change.get('field') or change.get('key'))
+            if self._is_note_field_key(eff_key):
+                for val_key in ('value', 'proposed', 'current', 'raw_value', 'display_value'):
+                    if isinstance(change.get(val_key), str):
+                        change[val_key] = _clip_str(change[val_key])
+            elif isinstance(change.get('value'), dict):
+                _clip_nested_dict_prose(change['value'])
+
+        def _bound_review_item_dict(item: dict[str, Any], _depth: int = 0) -> None:
+            if _depth > 4:
+                return
+            _clip_evidence_value(item, 'evidence')
+            _clip_evidence_value(item, 'saved_evidence')
+            if isinstance(item.get('notes'), str):
+                item['notes'] = _clip_str(item['notes'])
+            field_key = item.get('field') or item.get('key')
+            if self._is_note_field_key(field_key):
+                for val_key in ('value', 'queued_value', 'saved_value', 'proposed', 'current'):
+                    if isinstance(item.get(val_key), str):
+                        item[val_key] = _clip_str(item[val_key])
+            elif isinstance(item.get('value'), dict):
+                _clip_nested_dict_prose(item['value'])
+            _clip_str_list(item, 'reasons')
+            for dec_key in ('decision', 'previous_decision'):
+                dec = item.get(dec_key)
+                if isinstance(dec, dict):
+                    _clip_evidence_value(dec, 'saved_evidence')
+                    if self._is_note_field_key(field_key) and isinstance(dec.get('saved_value'), str):
+                        dec['saved_value'] = _clip_str(dec['saved_value'])
+                    if isinstance(dec.get('snapshot'), dict):
+                        _bound_review_item_dict(dec['snapshot'], _depth + 1)
+
         evidence_items = result.get('evidence')
         if isinstance(evidence_items, list):
-            for ev in evidence_items:
+            for idx, ev in enumerate(evidence_items):
                 if not isinstance(ev, dict):
                     continue
                 text = ev.get('text')
                 if not isinstance(text, str) or not text:
                     continue
-                if (max_blocks is not None and used_blocks >= max_blocks) or (remaining is not None and remaining <= 0):
+                ev_id = ev.get('id')
+                block_key = ev_id.strip() if isinstance(ev_id, str) and ev_id.strip() else f'__ev_{idx}'
+                is_new_block = block_key not in used_block_ids
+                if (max_blocks is not None and is_new_block and used_blocks >= max_blocks) or (
+                    remaining is not None and remaining <= 0
+                ):
                     ev['text'] = ''
                     ev['bounded'] = True
+                    any_evidence_block_dropped = True
                     continue
                 if remaining is not None:
-                    clipped, _ = truncate_excerpt(text, remaining)
+                    clipped, was_clipped = truncate_excerpt(text, remaining)
                     ev['text'] = clipped
-                    remaining = max(0, remaining - len(clipped))
-                used_blocks += 1
+                    remaining = 0 if was_clipped else max(0, remaining - len(clipped))
+                    if was_clipped:
+                        any_evidence_block_dropped = True
+                if is_new_block:
+                    used_block_ids.add(block_key)
+                    used_blocks += 1
                 ev['bounded'] = True
 
-        if remaining is not None:
-            for list_key in ('fields', 'items'):
-                entries = result.get(list_key)
-                if isinstance(entries, list):
-                    for entry in entries:
-                        if isinstance(entry, dict):
-                            _, used = _clip_text_fields_in_budget(entry, ('evidence',), remaining)
-                            remaining = max(0, remaining - used)
-            draft_changes = result.get('draft_changes')
-            if isinstance(draft_changes, dict):
-                for change in draft_changes.values():
-                    if isinstance(change, dict):
-                        _, used = _clip_text_fields_in_budget(change, ('evidence',), remaining)
-                        remaining = max(0, remaining - used)
+        if target is not None:
+            preview_val = target.get('preview')
+            if isinstance(preview_val, str) and preview_val:
+                preview_exceeds_block_cap = max_blocks is not None and (
+                    max_blocks <= 0
+                    or any_evidence_block_dropped
+                    or (
+                        max_blocks < 2
+                        and (
+                            not isinstance(evidence_items, list)
+                            or len(evidence_items) != 1
+                            or (
+                                is_strict_int(target.get('block_count'))
+                                and target['block_count'] > 1
+                            )
+                        )
+                    )
+                )
+                if forbid_reading or preview_exceeds_block_cap:
+                    target['preview'] = ''
+                else:
+                    target['preview'] = _clip_str(preview_val)
+            if isinstance(target.get('headings'), list):
+                if forbid_reading or (max_blocks is not None and (max_blocks <= 0 or any_evidence_block_dropped)):
+                    target['headings'] = []
+                else:
+                    if max_blocks is not None and len(target['headings']) > max_blocks:
+                        target['headings'] = target['headings'][:max_blocks]
+                    _clip_str_list(target, 'headings')
+            if isinstance(target.get('notes'), str):
+                target['notes'] = _clip_str(target['notes'])
+            for bib_key in ('bibliography', 'source_bibliography'):
+                if isinstance(target.get(bib_key), dict):
+                    _clip_nested_dict_prose(target[bib_key])
+
+        if isinstance(result.get('notes'), str):
+            result['notes'] = _clip_str(result['notes'])
+
+        fields_list = result.get('fields')
+        if isinstance(fields_list, list):
+            for entry in fields_list:
+                if not isinstance(entry, dict):
+                    continue
+                _clip_evidence_value(entry, 'evidence')
+                if isinstance(entry.get('notes'), str):
+                    entry['notes'] = _clip_str(entry['notes'])
+                field_key = entry.get('key') or entry.get('field')
+                if self._is_note_field_key(field_key):
+                    for val_key in ('value', 'raw_value', 'display_value', 'inherited_value', 'proposed', 'current'):
+                        if isinstance(entry.get(val_key), str):
+                            entry[val_key] = _clip_str(entry[val_key])
+                elif isinstance(entry.get('value'), dict):
+                    _clip_nested_dict_prose(entry['value'])
+
+        draft_changes = result.get('draft_changes')
+        if isinstance(draft_changes, dict):
+            for fk, change in list(draft_changes.items()):
+                if isinstance(change, dict):
+                    _bound_draft_change_dict(change, fk)
+                elif self._is_note_field_key(fk) and isinstance(change, str):
+                    draft_changes[fk] = _clip_str(change)
+        elif isinstance(draft_changes, list):
+            for change in draft_changes:
+                if isinstance(change, dict):
+                    _bound_draft_change_dict(change, None)
+
+        items_list = result.get('items')
+        if isinstance(items_list, list):
+            for item in items_list:
+                if isinstance(item, dict):
+                    _bound_review_item_dict(item)
+
+        recs_list = result.get('recommendations')
+        if isinstance(recs_list, list):
+            for rec in recs_list:
+                if not isinstance(rec, dict):
+                    continue
+                _clip_evidence_value(rec, 'evidence')
+                for rec_key in ('recommendation', 'reason', 'strength_reason', 'notes'):
+                    if isinstance(rec.get(rec_key), str):
+                        rec[rec_key] = _clip_str(rec[rec_key])
+                _clip_str_list(rec, 'reasons')
+                if isinstance(rec.get('items'), list):
+                    for sub_item in rec['items']:
+                        if isinstance(sub_item, dict):
+                            _bound_review_item_dict(sub_item)
+
+        for list_key in ('events', 'history', 'curation'):
+            entries = result.get(list_key)
+            if isinstance(entries, list):
+                for ev_entry in entries:
+                    if not isinstance(ev_entry, dict):
+                        continue
+                    if remaining is not None:
+                        used_ev = self._bound_curation_event_prose(ev_entry, remaining)
+                        remaining = max(0, remaining - used_ev)
+                    if self._is_note_field_key(ev_entry.get('field')) and isinstance(ev_entry.get('value'), str):
+                        ev_entry['value'] = _clip_str(ev_entry['value'])
 
         result['bounded'] = True
-        result['bound_reason'] = source_policy.bound_reason
-        result['bound_scope'] = source_policy.bound_scope
+        result['bound_reason'] = (
+            'Reading source excerpts is forbidden by Project AI policy.'
+            if forbid_reading
+            else source_policy.bound_reason
+        )
+        result['bound_scope'] = (
+            'project_policy'
+            if (forbid_reading and source_policy.bound_scope == 'none')
+            else source_policy.bound_scope
+        )
         result['source_permission'] = source_policy.source_permission
-        result['max_excerpt_chars'] = source_policy.max_excerpt_chars
-        result['max_excerpt_blocks'] = source_policy.max_excerpt_blocks
+        result['max_excerpt_chars'] = 0 if forbid_reading else source_policy.max_excerpt_chars
+        result['max_excerpt_blocks'] = 0 if forbid_reading else source_policy.max_excerpt_blocks
+        return result
+
+    def apply_correction_preview_bounds(self, raw: dict[str, Any], target_id: str) -> dict[str, Any]:
+        """Enforce single per-work char budget across `correction preview` note diffs and warnings."""
+        result = copy.deepcopy(raw)
+        work_id = self._resolve_correction_target_work_id(target_id=target_id)
+        source_policy = self.resolve_source_policy(work_id or '')
+        forbid_reading = bool(self.effective_restrictions.get('forbid_reading'))
+        if not source_policy.excerpt_bounded and not forbid_reading:
+            result['bounded'] = False
+            result['bound_reason'] = None
+            result['bound_scope'] = 'none'
+            result['source_permission'] = source_policy.source_permission
+            return result
+
+        max_blocks = 0 if forbid_reading else source_policy.max_excerpt_blocks
+        zero_blocks = max_blocks is not None and max_blocks <= 0
+        remaining: int | None = 0 if (forbid_reading or zero_blocks) else source_policy.max_excerpt_chars
+
+        if remaining is not None:
+            changes = result.get('changes')
+            if isinstance(changes, list):
+                for change in changes:
+                    if not isinstance(change, dict) or not self._is_note_field_key(change.get('field')):
+                        continue
+                    for ck in ('before', 'after'):
+                        val = change.get(ck)
+                        if isinstance(val, str) and val:
+                            if remaining <= 0:
+                                change[ck] = ''
+                            else:
+                                clipped, was_clipped = truncate_excerpt(val, remaining)
+                                change[ck] = clipped
+                                remaining = 0 if was_clipped else max(0, remaining - len(clipped))
+            citation = result.get('citation')
+            if isinstance(citation, dict) and isinstance(citation.get('warnings'), list):
+                bounded_warnings: list[Any] = []
+                for w in citation['warnings']:
+                    if isinstance(w, str) and w and w not in self._STATIC_CITATION_WARNINGS_EXACT:
+                        if remaining <= 0:
+                            continue
+                        clipped, was_clipped = truncate_excerpt(w, remaining)
+                        remaining = 0 if was_clipped else max(0, remaining - len(clipped))
+                        if clipped:
+                            bounded_warnings.append(clipped)
+                    else:
+                        bounded_warnings.append(w)
+                citation['warnings'] = bounded_warnings
+
+        result['bounded'] = True
+        result['bound_reason'] = (
+            'Reading source excerpts is forbidden by Project AI policy.'
+            if forbid_reading
+            else source_policy.bound_reason
+        )
+        result['bound_scope'] = (
+            'project_policy'
+            if (forbid_reading and source_policy.bound_scope == 'none')
+            else source_policy.bound_scope
+        )
+        result['source_permission'] = source_policy.source_permission
+        result['max_excerpt_chars'] = 0 if forbid_reading else source_policy.max_excerpt_chars
+        result['max_excerpt_blocks'] = 0 if forbid_reading else source_policy.max_excerpt_blocks
         return result
 
     def apply_selection_bounds(

@@ -4482,3 +4482,402 @@ def test_usage_distinct_block_union_historical_passage_fallback_and_lazy_selecti
     assert proj_show['id'] == open_proj['id']
     assert any(u['id'] == 'use_open_sel_persisted' for u in proj_show['usage_entries'])
     assert read_calls['n'] == 0
+
+
+def test_correction_show_and_preview_bound_saved_notes_drafts_items_recommendations_and_target_preview(
+    synth_library, monkeypatch, capsys
+):
+    """Saved notes, draft changes, review items, recommendations, target preview, and preview diffs share one budget."""
+    from book_library.agent_checkpoint import AgentCheckpoint
+    from book_library.work_record import Actor
+
+    lib = synth_library['lib']
+    root = synth_library['root']
+    local_wid = synth_library['local_work_id']
+    ext_wid = synth_library['ext_work_id']
+
+    long_saved_note = ('SAVED_NOTE_QUOTE ' + ('alpha beta gamma delta epsilon ' * 14)).strip()
+    long_saved_ev = ('SAVED_NOTE_EVIDENCE ' + ('zeta eta theta iota kappa ' * 10)).strip()
+    long_loc_ev = ('BIB_LOCATOR_EVIDENCE ' + ('lambda mu nu xi omicron ' * 10)).strip()
+    long_draft_note = ('DRAFT_NOTE_QUOTE ' + ('pi rho sigma tau upsilon ' * 14)).strip()
+    long_draft_ev = ('DRAFT_NOTE_EVIDENCE ' + ('phi chi psi omega alpha ' * 10)).strip()
+    long_sugg_note = ('SUGGESTED_NOTE_QUOTE ' + ('beta gamma delta epsilon zeta ' * 14)).strip()
+    long_rationale = ('ITEM_RATIONALE_PROSE ' + ('eta theta iota kappa lambda ' * 10)).strip()
+
+    # Save real editorial notes + bibliography locator evidence on the local_only work.
+    lib.annotate(
+        local_wid,
+        {
+            'field': 'notes',
+            'value': long_saved_note,
+            'evidence': long_saved_ev,
+            'status': 'confirmed',
+            'origin': 'user',
+        },
+    )
+    lib.annotate(
+        local_wid,
+        {
+            'field': 'bibliography',
+            'value': {'locator': {'type': 'page', 'value': '12', 'evidence': long_loc_ev}},
+            'evidence': 'Locator evidence check',
+            'status': 'confirmed',
+            'origin': 'user',
+        },
+    )
+
+    # Create a real pending review draft on `notes`, plus stored suggestions/findings that populate items & recommendations.
+    ctx = lib.review_context(local_wid)
+    assert ctx['evidence'], 'Expected source evidence blocks on local_only work'
+    body_blocks = [b for b in ctx['evidence'] if len(b.get('text') or '') >= 40]
+    assert len(body_blocks) >= 1, 'Expected at least one long body evidence block on local_only work'
+    first_block = body_blocks[0]
+    second_block = body_blocks[1] if len(body_blocks) > 1 else ctx['evidence'][0]
+    quote_from_block = first_block['text'][:180]
+    quote_from_second = second_block['text'][:180]
+    assert len(quote_from_block) >= 40
+
+    lib.save_review_draft(
+        local_wid,
+        {'notes': {'value': long_draft_note, 'evidence': long_draft_ev, 'verified': False}},
+        revision=ctx['revision'],
+        expected_version=0,
+    )
+    draft_path = lib.state / 'reviews' / f'{local_wid}.json'
+    draft_doc = json.loads(draft_path.read_text(encoding='utf-8'))
+    draft_doc['suggestions'] = [
+        {
+            'id': 'prop_notes_1',
+            'field': 'notes',
+            'value': long_sugg_note,
+            'rationale': long_rationale,
+            'strength': 'likely',
+            'stale': False,
+            'evidence': [
+                {'source_id': first_block['id'], 'quote': quote_from_block, 'read_url': first_block['read_url']},
+                {'source_id': second_block['id'], 'quote': quote_from_second, 'read_url': second_block['read_url']},
+            ],
+            'reported_facts': [],
+        }
+    ]
+    draft_path.write_text(json.dumps(draft_doc, ensure_ascii=False, indent=2), encoding='utf-8')
+
+    # 1. Human mode `correction show` remains completely unchanged and exposes full saved note, draft, preview, items, and recs.
+    human_show = _run_json(monkeypatch, capsys, root, ['correction', 'show', local_wid])
+    assert 'bounded' not in human_show
+    human_notes_field = next(f for f in human_show['fields'] if f['key'] == 'notes')
+    assert human_notes_field['value'] == long_saved_note
+    assert human_notes_field['evidence'] == long_saved_ev
+    assert human_show['draft_changes']['notes']['value'] == long_draft_note
+    assert human_show['draft_changes']['notes']['evidence'] == long_draft_ev
+    assert human_show['target']['preview']
+    assert human_show['target']['bibliography']['locator']['evidence'] == long_loc_ev
+    notes_items = [it for it in human_show['items'] if it['field'] == 'notes']
+    assert len(notes_items) == 1
+    assert notes_items[0]['value'] == long_sugg_note
+    assert any(ref.get('quote') == quote_from_block for ref in notes_items[0]['evidence'])
+    notes_recs = [r for r in human_show['recommendations'] if 'notes' in r.get('fields', [])]
+    assert len(notes_recs) == 1
+    assert long_draft_note in notes_recs[0]['recommendation'] or long_sugg_note in notes_recs[0]['recommendation']
+    rec_id = notes_recs[0]['id']
+
+    # Human `correction preview` exposes full before/after editorial note values.
+    human_prev = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['correction', 'preview', local_wid, '--item', rec_id],
+    )
+    assert 'bounded' not in human_prev
+    human_note_diff = next(c for c in human_prev['changes'] if c['field'] == 'notes')
+    assert human_note_diff['before'] == long_saved_note
+    assert human_note_diff['after'] == long_sugg_note
+
+    # 2a. Agent mode under tight cap (max_excerpt_chars=120, max_excerpt_blocks=2):
+    # `evidence` consumes all 120 chars across the heading + first body block, so EVERY saved note,
+    # draft note, item note/quote/reason, recommendation, target preview, and locator evidence is cleared.
+    cap = 120
+    tight_course = lib.create_course(
+        term='Spring 2027',
+        title='Tight Correction Bounds Course',
+        ai_policy_restrictions={'max_excerpt_chars': cap, 'max_excerpt_blocks': 2},
+    )
+    tight_proj = lib.create_project(title='Tight Correction Bounds Essay', course_id=tight_course['id'])
+    agent_env = {'LIBRARY_AGENT_NAME': 'Codex', 'LIBRARY_PROJECT': tight_proj['id']}
+
+    def _total_correction_show_prose(payload: dict) -> int:
+        total = 0
+        for ev in payload.get('evidence') or []:
+            if isinstance(ev, dict) and isinstance(ev.get('text'), str):
+                total += len(ev['text'])
+        tgt = payload.get('target') or {}
+        if isinstance(tgt.get('preview'), str):
+            total += len(tgt['preview'])
+        for h in tgt.get('headings') or []:
+            if isinstance(h, str):
+                total += len(h)
+        if isinstance(tgt.get('notes'), str):
+            total += len(tgt['notes'])
+        bib = tgt.get('bibliography') or {}
+        if isinstance(bib.get('evidence'), str):
+            total += len(bib['evidence'])
+        if isinstance(bib.get('notes'), str):
+            total += len(bib['notes'])
+        if isinstance(bib.get('locator'), dict) and isinstance(bib['locator'].get('evidence'), str):
+            total += len(bib['locator']['evidence'])
+        if isinstance(payload.get('notes'), str):
+            total += len(payload['notes'])
+        for f in payload.get('fields') or []:
+            if isinstance(f.get('evidence'), str):
+                total += len(f['evidence'])
+            if f.get('key') == 'notes' and isinstance(f.get('value'), str):
+                total += len(f['value'])
+        dc = payload.get('draft_changes')
+        if isinstance(dc, dict):
+            for fk, ch in dc.items():
+                if isinstance(ch, dict):
+                    if isinstance(ch.get('evidence'), str):
+                        total += len(ch['evidence'])
+                    if fk == 'notes':
+                        for k in ('value', 'proposed', 'current', 'notes'):
+                            if isinstance(ch.get(k), str):
+                                total += len(ch[k])
+        elif isinstance(dc, list):
+            for ch in dc:
+                if isinstance(ch, dict):
+                    if isinstance(ch.get('evidence'), str):
+                        total += len(ch['evidence'])
+                    if (ch.get('field') or ch.get('key')) == 'notes':
+                        for k in ('value', 'proposed', 'current', 'notes'):
+                            if isinstance(ch.get(k), str):
+                                total += len(ch[k])
+        for it in payload.get('items') or []:
+            if it.get('field') == 'notes' and isinstance(it.get('value'), str):
+                total += len(it['value'])
+            for r in it.get('reasons') or []:
+                if isinstance(r, str):
+                    total += len(r)
+            ev_val = it.get('evidence')
+            if isinstance(ev_val, str):
+                total += len(ev_val)
+            elif isinstance(ev_val, list):
+                for ref in ev_val:
+                    if isinstance(ref, str):
+                        total += len(ref)
+                    elif isinstance(ref, dict):
+                        for pk in ('quote', 'summary', 'text', 'excerpt', 'evidence', 'notes'):
+                            if isinstance(ref.get(pk), str):
+                                total += len(ref[pk])
+        for rec in payload.get('recommendations') or []:
+            for rk in ('recommendation', 'reason', 'strength_reason', 'notes'):
+                if isinstance(rec.get(rk), str):
+                    total += len(rec[rk])
+            for r in rec.get('reasons') or []:
+                if isinstance(r, str):
+                    total += len(r)
+        return total
+
+    agent_show = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['correction', 'show', local_wid],
+        env=agent_env,
+    )
+    assert agent_show['bounded'] is True
+    assert agent_show['max_excerpt_chars'] == cap
+    assert agent_show['max_excerpt_blocks'] == 2
+    assert sum(1 for ev in agent_show['evidence'] if ev.get('text')) == 2
+    ev_len = sum(len(ev.get('text') or '') for ev in agent_show['evidence'])
+    assert 0 < ev_len <= cap
+    assert _total_correction_show_prose(agent_show) == ev_len
+    assert _total_correction_show_prose(agent_show) <= cap
+    assert agent_show['target']['preview'] == ''
+    assert agent_show['target']['headings'] == []
+    assert agent_show['target']['bibliography']['locator']['evidence'] == ''
+    agent_notes_field = next(f for f in agent_show['fields'] if f['key'] == 'notes')
+    assert agent_notes_field['value'] == ''
+    assert agent_notes_field['evidence'] == ''
+    assert agent_notes_field['status'] == 'confirmed'
+    assert agent_notes_field['origin'] == 'user'
+    assert agent_show['draft_changes']['notes']['value'] == ''
+    assert agent_show['draft_changes']['notes']['evidence'] == ''
+    assert agent_show['draft_changes']['notes']['verified'] is False
+    agent_notes_item = next(it for it in agent_show['items'] if it['field'] == 'notes')
+    assert agent_notes_item['value'] == ''
+    assert agent_notes_item['reasons'] == []
+    assert all((ref.get('quote') or '') == '' for ref in agent_notes_item['evidence'])
+    agent_notes_rec = next(r for r in agent_show['recommendations'] if r['id'] == rec_id)
+    assert agent_notes_rec['recommendation'] == ''
+    assert agent_notes_rec['reason'] == ''
+    assert agent_notes_rec['strength_reason'] == ''
+    # Structural metadata stays intact.
+    assert agent_show['target']['id'] == local_wid
+    assert agent_show['target']['work_id'] == local_wid
+    assert agent_notes_rec['fields'] == ['notes']
+
+    # 2b. Single-block cap (max_excerpt_chars=120, max_excerpt_blocks=1):
+    # `evidence[0]` is a short heading (< 120 chars), yet `target['preview']` MUST STILL be cleared
+    # (cannot leak the 2nd body block!) and the remaining char budget is shared strictly <= 120.
+    one_blk_course = lib.create_course(
+        term='Spring 2027',
+        title='Single Block Correction Course',
+        ai_policy_restrictions={'max_excerpt_chars': cap, 'max_excerpt_blocks': 1},
+    )
+    one_blk_proj = lib.create_project(title='Single Block Correction Essay', course_id=one_blk_course['id'])
+    one_blk_show = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['correction', 'show', local_wid],
+        env={'LIBRARY_AGENT_NAME': 'Codex', 'LIBRARY_PROJECT': one_blk_proj['id']},
+    )
+    assert one_blk_show['bounded'] is True
+    assert sum(1 for ev in one_blk_show['evidence'] if ev.get('text')) == 1
+    assert one_blk_show['target']['preview'] == ''
+    assert one_blk_show['target']['headings'] == []
+    assert _total_correction_show_prose(one_blk_show) <= cap
+
+    # 3. Agent `correction preview` bounds `before`/`after` note values within the same cap and refuses under forbid_reading.
+    agent_prev = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['correction', 'preview', local_wid, '--item', rec_id],
+        env=agent_env,
+    )
+    assert agent_prev['bounded'] is True
+    agent_note_diff = next(c for c in agent_prev['changes'] if c['field'] == 'notes')
+    assert len(agent_note_diff['before']) + len(agent_note_diff['after']) <= cap
+    assert agent_note_diff['before'].endswith('…')
+    assert agent_note_diff['after'] == ''
+
+    no_read_course = lib.create_course(
+        term='Spring 2027',
+        title='No Read Preview Course',
+        ai_policy_restrictions={'forbid_reading': True},
+    )
+    no_read_proj = lib.create_project(title='No Read Preview Essay', course_id=no_read_course['id'])
+    err_prev_nr = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['correction', 'preview', local_wid, '--item', rec_id],
+        env={'LIBRARY_AGENT_NAME': 'Codex', 'LIBRARY_PROJECT': no_read_proj['id']},
+        expect_code=1,
+    )
+    assert err_prev_nr['code'] == 'policy_refused'
+    assert err_prev_nr['policy_refusal']['rule'] == 'forbid_reading'
+
+    # 4. Agent `correction set` on `notes` also returns a bounded refreshed `review` strictly within cap.
+    set_res = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        [
+            'correction',
+            'set',
+            local_wid,
+            '--field',
+            'notes',
+            '--value',
+            'UPDATED_DRAFT_NOTE ' + ('omega psi chi phi ' * 15),
+            '--evidence',
+            'UPDATED_DRAFT_EVIDENCE ' + ('upsilon tau sigma ' * 12),
+            '--verified',
+            'no',
+        ],
+        env=agent_env,
+    )
+    assert set_res['review']['bounded'] is True
+    assert _total_correction_show_prose(set_res['review']) <= cap
+
+    # 5. Partial-budget sharing when `evidence` is empty (tests partial clipping on `notes`, list-shaped `draft_changes`,
+    # top-level `notes`, and `events`), PLUS block-only cap on an ai_allowed work.
+    cp_tight = AgentCheckpoint(lib, actor=Actor.agent('Codex'), project=lib.project(tight_proj['id']))
+    partial_raw = {
+        'target': {
+            'id': local_wid,
+            'work_id': local_wid,
+            'scope': 'work',
+            'preview': '',
+            'headings': [],
+            'bibliography': {'locator': {'evidence': 'L' * 40}},
+        },
+        'notes': 'T' * 40,
+        'evidence': [],
+        'fields': [
+            {'key': 'notes', 'value': 'N' * 200, 'evidence': 'E' * 20, 'status': 'confirmed', 'origin': 'user'},
+        ],
+        'draft_changes': [
+            {'field': 'notes', 'value': 'D' * 200, 'proposed': 'P' * 200, 'current': 'C' * 200, 'evidence': 'X' * 50},
+        ],
+        'items': [
+            {'id': 'it_1', 'field': 'notes', 'value': 'I' * 200, 'reasons': ['R' * 100], 'evidence': [{'source_id': 'b1', 'quote': 'Q' * 100}]},
+        ],
+        'recommendations': [
+            {'id': 'rec_1', 'fields': ['notes'], 'recommendation': 'Use “' + ('M' * 200) + '”.', 'reason': 'Y' * 100, 'strength_reason': 'Z' * 100},
+        ],
+        'events': [
+            {'field': 'notes', 'value': 'V' * 100, 'evidence': 'W' * 100},
+        ],
+    }
+    bounded_partial = cp_tight.apply_correction_show_bounds(partial_raw)
+    assert bounded_partial['bounded'] is True
+    # 40 (locator.evidence) + 40 (top-level notes) + 20 (field evidence) + 20 (partial field notes value) == 120; rest exhausted.
+    assert len(bounded_partial['fields'][0]['value']) == 20
+    assert bounded_partial['fields'][0]['value'].endswith('…')
+    assert bounded_partial['draft_changes'][0]['value'] == ''
+    assert bounded_partial['draft_changes'][0]['proposed'] == ''
+    assert bounded_partial['draft_changes'][0]['current'] == ''
+    assert bounded_partial['draft_changes'][0]['evidence'] == ''
+    assert bounded_partial['items'][0]['value'] == ''
+    assert bounded_partial['items'][0]['reasons'] == []
+    assert bounded_partial['items'][0]['evidence'][0]['quote'] == ''
+    assert bounded_partial['recommendations'][0]['recommendation'] == ''
+    assert bounded_partial['events'][0]['value'] == ''
+    assert bounded_partial['events'][0]['evidence'] == ''
+    assert _total_correction_show_prose(bounded_partial) == cap
+
+    # Block-only policy cap (`max_excerpt_blocks=1`, `max_excerpt_chars=None`) on ai_allowed work blocks 2nd block
+    # across evidence, target.preview, target.headings, and items[*].evidence quotes.
+    block_only_course = lib.create_course(
+        term='Spring 2027',
+        title='Block Only Correction Course',
+        ai_policy_restrictions={'max_excerpt_blocks': 1},
+    )
+    block_only_proj = lib.create_project(title='Block Only Correction Essay', course_id=block_only_course['id'])
+    cp_block_only = AgentCheckpoint(lib, actor=Actor.agent('Codex'), project=lib.project(block_only_proj['id']))
+    block_only_raw = {
+        'target': {
+            'id': ext_wid,
+            'work_id': ext_wid,
+            'scope': 'work',
+            'block_count': 2,
+            'preview': 'First block text Second block text',
+            'headings': ['Heading 1', 'Heading 2'],
+        },
+        'evidence': [
+            {'id': 'blk_a', 'in_target': True, 'text': 'First block text'},
+            {'id': 'blk_b', 'in_target': True, 'text': 'Second block text'},
+        ],
+        'items': [
+            {
+                'id': 'it_blk',
+                'field': 'title',
+                'value': 'Title',
+                'evidence': [
+                    {'source_id': 'blk_a', 'quote': 'First block'},
+                    {'source_id': 'blk_b', 'quote': 'Second block'},
+                ],
+            }
+        ],
+    }
+    bounded_blk = cp_block_only.apply_correction_show_bounds(block_only_raw)
+    assert bounded_blk['bounded'] is True
+    assert bounded_blk['evidence'][0]['text'] == 'First block text'
+    assert bounded_blk['evidence'][1]['text'] == ''
+    assert bounded_blk['target']['preview'] == ''
+    assert bounded_blk['target']['headings'] == []
+    assert bounded_blk['items'][0]['evidence'][0]['quote'] == 'First block'
+    assert bounded_blk['items'][0]['evidence'][1]['quote'] == ''
