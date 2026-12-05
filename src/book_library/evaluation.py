@@ -136,24 +136,36 @@ def _reject_non_finite_json_constant(token: str) -> Any:
     raise ValueError(f'Non-finite JSON constant "{token}" is not allowed.')
 
 
+MAX_JSON_DEPTH = 128
+
+
 def _validate_parsed_json_utf8(root: Any) -> Any:
-    stack: list[Any] = [root]
+    """Reject lone UTF-16 surrogates or excessive nesting depth anywhere in parsed JSON."""
+    stack: list[tuple[Any, int]] = [(root, 0)]
     while stack:
-        node = stack.pop()
+        node, depth = stack.pop()
+        if depth > MAX_JSON_DEPTH:
+            raise ValueError('JSON nesting depth exceeds supported limit.')
         if isinstance(node, str):
             _ensure_utf8_text(node, 'JSON string')
         elif isinstance(node, list):
-            stack.extend(node)
+            next_depth = depth + 1
+            for item in node:
+                stack.append((item, next_depth))
         elif isinstance(node, dict):
+            next_depth = depth + 1
             for k, v in node.items():
                 if isinstance(k, str):
                     _ensure_utf8_text(k, 'JSON key')
-                stack.append(v)
+                stack.append((v, next_depth))
     return root
 
 
 def _loads_strict_json(raw_text: str) -> Any:
-    parsed = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
+    try:
+        parsed = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
+    except RecursionError:
+        raise ValueError('JSON nesting depth exceeds supported limit.') from None
     return _validate_parsed_json_utf8(parsed)
 
 
@@ -167,7 +179,9 @@ def _ensure_utf8_text(value: Any, label: str) -> str:
     return value
 
 
-def _ensure_finite_json_value(value: Any, label: str = 'value') -> Any:
+def _ensure_finite_json_value(value: Any, label: str = 'value', *, _depth: int = 0) -> Any:
+    if _depth > MAX_JSON_DEPTH:
+        raise ValueError(f'{label} nesting depth exceeds supported limit.')
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, int):
@@ -179,12 +193,12 @@ def _ensure_finite_json_value(value: Any, label: str = 'value') -> Any:
     if isinstance(value, str):
         return _ensure_utf8_text(value, label)
     if isinstance(value, (list, tuple)):
-        return [_ensure_finite_json_value(item, label) for item in value]
+        return [_ensure_finite_json_value(item, label, _depth=_depth + 1) for item in value]
     if isinstance(value, dict):
         cleaned: dict[str, Any] = {}
         for k, v in value.items():
             key = _ensure_utf8_text(k, f'{label} key')
-            cleaned[key] = _ensure_finite_json_value(v, f'{label}.{key}')
+            cleaned[key] = _ensure_finite_json_value(v, f'{label}.{key}', _depth=_depth + 1)
         return cleaned
     raise ValueError(f'{label} must be JSON-serializable.')
 
@@ -433,7 +447,7 @@ def _atomic_json_strict(path: Path, data: Any, *, label: str = 'Evaluation file'
     _ensure_ordinary_file(target, label)
     try:
         payload = (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8')
-    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+    except (TypeError, ValueError, UnicodeEncodeError, RecursionError) as exc:
         raise ValueError(f'{label} contains non-serializable, non-finite, or invalid UTF-8 data: {exc}') from None
     fd, name = tempfile.mkstemp(prefix='.' + target.name, dir=target.parent)
     replaced = False
@@ -2247,6 +2261,8 @@ def _run_combined_engine(lib, query: str, top_k: int, options: dict[str, Any]) -
     # scores status='ok' without an approved, ready full-library semantic index.
     approved_engine, _ = semantic_library._approved(lib)
     if result.get('holdings_gap') == 'No searchable words.' or not result.get('coverage'):
+        if semantic_library.is_external_semantic_engine(approved_engine):
+            semantic_library.local_only_work_ids(lib)
         root = semantic_library._root(lib)
         with semantic_library.semantic_reader(root, create=False):
             active = semantic_library._current(lib)

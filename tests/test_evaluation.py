@@ -1310,38 +1310,75 @@ def test_ancestor_symlink_walk_unreadable_dirs_fifo_locks_and_strict_passage_jso
     assert not (outside / 'sub').exists()
     assert not (outside / 'pre' / '.library').exists()
 
-    # 2a. Unreadable 0o000 evaluation/reports directories raise safe ValueError (never raw PermissionError with paths).
+    # 2a. PermissionError on evaluation/reports directories raises safe ValueError (root-safe, never leaks paths).
+    import errno as errno_mod
+
     ev.add_query(lib, 'copper birds beside the river', relevant_passage_ids=[p_water], status='approved', populate_candidates=False)
     rep = ev.evaluate_golden_set(lib, engines=['exact'], resamples=0, save=True)
     eval_dir = lib.state / 'evaluation'
     reports_dir = eval_dir / 'reports'
-    if os_mod.geteuid() != 0:
-        try:
-            reports_dir.chmod(0o000)
-            with pytest.raises(ValueError, match='not accessible') as rep_list_err:
-                ev.list_reports(lib)
-            assert str(tmp_path) not in str(rep_list_err.value)
-            with pytest.raises(ValueError, match='not accessible') as rep_load_err:
-                ev.load_report(lib, rep['report_id'])
-            assert str(tmp_path) not in str(rep_load_err.value)
-        finally:
-            reports_dir.chmod(0o700)
+    real_scandir = os_mod.scandir
+    real_open = os_mod.open
+    real_lstat = os_mod.lstat
 
+    def _is_under(candidate, blocked_root: Path) -> bool:
         try:
-            eval_dir.chmod(0o000)
-            for fn in (
-                lambda: ev.load_golden_set(lib),
-                lambda: ev.evaluation_status(lib),
-                lambda: ev.list_reports(lib),
-                lambda: ev.load_report(lib),
-                lambda: ev.load_pilot_baseline(lib),
-                lambda: ev.add_query(lib, 'blocked by 000 dir', populate_candidates=False),
-            ):
-                with pytest.raises(ValueError, match='not accessible') as err:
-                    fn()
-                assert str(tmp_path) not in str(err.value)
-        finally:
-            eval_dir.chmod(0o700)
+            p = Path(candidate)
+        except TypeError:
+            return False
+        return p == blocked_root or blocked_root in p.parents
+
+    reports_faults = 0
+
+    def deny_reports_scandir(path='.'):
+        nonlocal reports_faults
+        if _is_under(path, reports_dir):
+            reports_faults += 1
+            raise PermissionError(errno_mod.EACCES, 'Permission denied', str(path))
+        return real_scandir(path)
+
+    def deny_reports_open(path, *a, **kw):
+        nonlocal reports_faults
+        if _is_under(path, reports_dir):
+            reports_faults += 1
+            raise PermissionError(errno_mod.EACCES, 'Permission denied', str(path))
+        return real_open(path, *a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os_mod, 'scandir', deny_reports_scandir)
+        mp.setattr(os_mod, 'open', deny_reports_open)
+        with pytest.raises(ValueError, match='not accessible') as rep_list_err:
+            ev.list_reports(lib)
+        assert str(tmp_path) not in str(rep_list_err.value)
+        with pytest.raises(ValueError, match='not accessible') as rep_load_err:
+            ev.load_report(lib, rep['report_id'])
+        assert str(tmp_path) not in str(rep_load_err.value)
+    assert reports_faults >= 2
+
+    eval_faults = 0
+
+    def deny_eval_lstat(path, *a, **kw):
+        nonlocal eval_faults
+        if _is_under(path, eval_dir):
+            eval_faults += 1
+            raise PermissionError(errno_mod.EACCES, 'Permission denied', str(path))
+        return real_lstat(path, *a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os_mod, 'lstat', deny_eval_lstat)
+        for fn in (
+            lambda: ev.load_golden_set(lib),
+            lambda: ev.evaluation_status(lib),
+            lambda: ev.list_reports(lib),
+            lambda: ev.load_report(lib),
+            lambda: ev.load_pilot_baseline(lib),
+            lambda: ev.add_query(lib, 'blocked by denied dir', populate_candidates=False),
+        ):
+            before = eval_faults
+            with pytest.raises(ValueError, match='not accessible') as err:
+                fn()
+            assert eval_faults > before
+            assert str(tmp_path) not in str(err.value)
 
     # 2b. ENOTDIR path traversal through a regular file raises ValueError (never raw NotADirectoryError).
     reg_file = tmp_path / 'plain-file.txt'
@@ -1846,3 +1883,125 @@ def test_latest_report_preguard_golden_version_validation_and_strict_cli_flags(s
     for bad_args in bad_cli_cases:
         with pytest.raises(ValueError, match='Unsupported option|does not accept a positional target'):
             run_cmd(*bad_args)
+
+
+def test_deep_json_recursion_guard_and_local_only_permission_interoperability(synthetic_library, tmp_path, monkeypatch):
+    from book_library import ai_permissions
+
+    lib, passages = synthetic_library
+    p_water = passages['Water and memory']['id']
+    w_water = passages['Water and memory']['work_id']
+    p_julian = passages['Julian of Norwich']['id']
+
+    # 1. Excessively nested JSON raises ValueError (never uncaught RecursionError) on decode and metadata validation.
+    deep_json = ('[' * 200) + '0' + (']' * 200)
+    with pytest.raises(ValueError, match='nesting depth'):
+        ev._loads_strict_json(deep_json)
+
+    recursion_fault_hit = False
+
+    def raise_recursion(*_a, **_kw):
+        nonlocal recursion_fault_hit
+        recursion_fault_hit = True
+        raise RecursionError('maximum recursion depth exceeded')
+
+    with monkeypatch.context() as mp:
+        mp.setattr(json, 'loads', raise_recursion)
+        with pytest.raises(ValueError, match='nesting depth'):
+            ev._loads_strict_json('{}')
+    assert recursion_fault_hit is True
+
+    deep_source = tmp_path / 'deep.json'
+    deep_source.write_text(deep_json, encoding='utf-8')
+    with pytest.raises(ValueError, match='Invalid JSON'):
+        ev._read_external_query_source(deep_source)
+
+    nested_meta = 'leaf'
+    for _ in range(200):
+        nested_meta = {'nested': nested_meta}
+    with pytest.raises(ValueError, match='nesting depth'):
+        ev._ensure_finite_json_value(nested_meta, 'engine metadata')
+
+    # 2. Local-only AI permission excludes restricted works from external semantic evaluation
+    #    while keeping wholly-local exact evaluation intact and never spending paid requests.
+    ev.add_query(
+        lib,
+        'copper birds beside the river',
+        query_type='direct',
+        relevant_passage_ids=[p_water],
+        status='approved',
+        populate_candidates=False,
+    )
+    ev.add_query(
+        lib,
+        'hazelnut creation endures',
+        query_type='direct',
+        relevant_passage_ids=[p_julian],
+        status='approved',
+        populate_candidates=False,
+    )
+    ev.add_query(
+        lib,
+        '???',
+        query_type='no_support',
+        status='approved',
+        populate_candidates=False,
+    )
+
+    fake_openai(monkeypatch, lib.state)
+    approve(lib, 'openai')
+    sem.build_index(lib)
+    # Seed cached query vectors for both answerable queries before blocking outbound OpenAI calls.
+    sem.search(lib, 'copper birds beside the river', limit=5)
+    sem.search(lib, 'hazelnut creation endures', limit=5)
+    monkeypatch.setattr(provider, 'embed_openai', lambda *a, **kw: pytest.fail('Paid OpenAI called'))
+
+    ai_permissions.set_work_permission(
+        lib,
+        w_water,
+        ai_permissions.LOCAL_ONLY,
+        reason='Keep this synthetic source local-only during evaluation.',
+    )
+    rep_restricted = ev.evaluate_golden_set(
+        lib,
+        engines=['exact', 'semantic', 'combined'],
+        statuses=('approved',),
+        resamples=0,
+        save=False,
+    )
+    assert rep_restricted['paid_requests_made'] == 0
+    assert rep_restricted['engines']['exact']['overall']['evaluated_queries'] == 2
+    assert rep_restricted['engines']['exact']['overall']['hit_at']['1']['mean'] == pytest.approx(1.0)
+    sem_water_row = next(
+        r for r in rep_restricted['details']
+        if r['engine'] == 'semantic' and r['query_type'] == 'direct' and p_water not in r['top_passage_ids']
+        and r['first_relevant_rank'] is None
+    )
+    assert sem_water_row['status'] == 'ok'
+    assert p_water not in sem_water_row['top_passage_ids']
+    # Non-restricted work remains retrievable semantically.
+    assert any(
+        r['engine'] == 'semantic' and p_julian in r['top_passage_ids']
+        for r in rep_restricted['details']
+    )
+
+    # 3. Corrupt ai-permissions.json leaves wholly-local exact evaluation working cleanly while
+    #    external semantic and combined (including punctuation-only '???') fail closed.
+    perm_path = lib.state / 'ai-permissions.json'
+    perm_path.write_text('{corrupt json', encoding='utf-8')
+    rep_corrupt_perm = ev.evaluate_golden_set(
+        lib,
+        engines=['exact', 'semantic', 'combined'],
+        statuses=('approved',),
+        resamples=0,
+        save=False,
+    )
+    assert rep_corrupt_perm['paid_requests_made'] == 0
+    assert rep_corrupt_perm['engines']['exact']['overall']['evaluated_queries'] == 2
+    assert rep_corrupt_perm['engines']['exact']['overall']['errored_queries'] == 0
+    assert rep_corrupt_perm['engines']['semantic']['overall']['evaluated_queries'] == 0
+    assert rep_corrupt_perm['engines']['semantic']['overall']['errored_queries'] == 2
+    assert rep_corrupt_perm['engines']['combined']['overall']['evaluated_queries'] == 0
+    assert rep_corrupt_perm['engines']['combined']['overall']['errored_queries'] == 2
+    assert rep_corrupt_perm['engines']['combined']['no_support']['evaluated_queries'] == 0
+    assert rep_corrupt_perm['engines']['combined']['no_support']['errored_queries'] == 1
