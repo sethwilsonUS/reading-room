@@ -3916,6 +3916,142 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     deep_imp = surr_store.import_conversation(codex_deep_media_src, fmt='codex', title='Deep Media Safe')
     assert deep_imp['already_imported'] is False
 
+    # Shared-ID completed UserMessage and AgentMessage items must NOT be suppressed by ID when either
+    # side has an unkeyable deep field (both-deep, canonical-deep, or completed-deep), while ordinary
+    # shallow shared-ID mirrors remain suppressed; verify counts and both Markdown & HTML exports.
+    def _deep_img(caption: str) -> dict:
+        return {'type': 'input_image', 'image_url': 'chart.png', 'text': caption, 'extra': deep_nested}
+
+    codex_shared_id_deep_src = _write_jsonl(
+        tmp_path / 'codex_shared_id_deep_captions.jsonl',
+        [
+            {'timestamp': '2026-12-01T16:46:20Z', 'type': 'session_meta', 'payload': {'id': 'syn_deep_id_01'}},
+            # 1. Both-deep UserMessage with shared ID and distinct captions -> BOTH retained
+            {
+                'timestamp': '2026-12-01T16:46:21Z',
+                'type': 'response_item',
+                'payload': {'id': 'id_u_both', 'type': 'message', 'role': 'user', 'content': [_deep_img('User Both Canon')]},
+            },
+            {
+                'timestamp': '2026-12-01T16:46:22Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'id_u_both', 'type': 'UserMessage', 'content': [_deep_img('User Both Completed')]}},
+            },
+            # 2. Canonical-deep + completed-shallow UserMessage with shared ID -> BOTH retained
+            {
+                'timestamp': '2026-12-01T16:46:23Z',
+                'type': 'response_item',
+                'payload': {'id': 'id_u_cdeep', 'type': 'message', 'role': 'user', 'content': [_deep_img('User CDeep Canon')]},
+            },
+            {
+                'timestamp': '2026-12-01T16:46:24Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'id_u_cdeep', 'type': 'UserMessage', 'content': [{'type': 'input_text', 'text': 'User CDeep Completed'}]}},
+            },
+            # 3. Canonical-shallow + completed-deep UserMessage with shared ID -> BOTH retained
+            {
+                'timestamp': '2026-12-01T16:46:25Z',
+                'type': 'response_item',
+                'payload': {'id': 'id_u_kdeep', 'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'User KDeep Canon'}]},
+            },
+            {
+                'timestamp': '2026-12-01T16:46:26Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'id_u_kdeep', 'type': 'UserMessage', 'content': [_deep_img('User KDeep Completed')]}},
+            },
+            # 4. Both-deep AgentMessage with shared ID and distinct captions -> BOTH retained
+            {
+                'timestamp': '2026-12-01T16:46:27Z',
+                'type': 'response_item',
+                'payload': {'id': 'id_a_both', 'type': 'agent_message', 'content': [_deep_img('Agent Both Canon')]},
+            },
+            {
+                'timestamp': '2026-12-01T16:46:28Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'id_a_both', 'type': 'AgentMessage', 'content': [_deep_img('Agent Both Completed')]}},
+            },
+            # 5. Canonical-deep + completed-shallow AgentMessage with shared ID -> BOTH retained
+            {
+                'timestamp': '2026-12-01T16:46:29Z',
+                'type': 'response_item',
+                'payload': {'id': 'id_a_cdeep', 'type': 'message', 'role': 'assistant', 'content': [_deep_img('Agent CDeep Canon')]},
+            },
+            {
+                'timestamp': '2026-12-01T16:46:30Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'id_a_cdeep', 'type': 'AgentMessage', 'content': [{'type': 'output_text', 'text': 'Agent CDeep Completed'}]}},
+            },
+            # 6. Canonical-shallow + completed-deep AgentMessage with shared ID -> BOTH retained
+            {
+                'timestamp': '2026-12-01T16:46:31Z',
+                'type': 'response_item',
+                'payload': {'id': 'id_a_kdeep', 'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Agent KDeep Canon'}]},
+            },
+            {
+                'timestamp': '2026-12-01T16:46:32Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'id_a_kdeep', 'type': 'AgentMessage', 'content': [_deep_img('Agent KDeep Completed')]}},
+            },
+            # 7. Ordinary shallow shared-ID mirrors -> SUPPRESSED by ID
+            {
+                'timestamp': '2026-12-01T16:46:33Z',
+                'type': 'response_item',
+                'payload': {'id': 'id_u_shallow', 'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Shallow Shared User'}]},
+            },
+            {
+                'timestamp': '2026-12-01T16:46:34Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'id_u_shallow', 'type': 'UserMessage', 'content': [{'type': 'input_text', 'text': 'Shallow Shared User Mirror'}]}},
+            },
+            {
+                'timestamp': '2026-12-01T16:46:35Z',
+                'type': 'response_item',
+                'payload': {'id': 'id_a_shallow', 'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Shallow Shared Agent'}]},
+            },
+            {
+                'timestamp': '2026-12-01T16:46:36Z',
+                'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': {'id': 'id_a_shallow', 'type': 'AgentMessage', 'content': [{'type': 'output_text', 'text': 'Shallow Shared Agent Mirror'}]}},
+            },
+        ],
+    )
+    parsed_shared_id = detect_and_parse_transcript(codex_shared_id_deep_src.read_bytes(), fmt='codex')
+    expected_shared_captions = [
+        'User Both Canon',
+        'User Both Completed',
+        'User CDeep Canon',
+        'User CDeep Completed',
+        'User KDeep Canon',
+        'User KDeep Completed',
+        'Agent Both Canon',
+        'Agent Both Completed',
+        'Agent CDeep Canon',
+        'Agent CDeep Completed',
+        'Agent KDeep Canon',
+        'Agent KDeep Completed',
+        'Shallow Shared User',
+        'Shallow Shared Agent',
+    ]
+    assert [t.text for t in parsed_shared_id.turns] == expected_shared_captions
+    assert parsed_shared_id.user_prompt_count == 7
+    assert parsed_shared_id.assistant_response_count == 7
+    assert parsed_shared_id.telemetry_record_count == 3  # session_meta + 2 shallow shared-ID mirrors
+    shared_id_cid = surr_store.import_conversation(
+        codex_shared_id_deep_src, fmt='codex', title='Shared ID Deep Captions'
+    )['conversation']['conversation_id']
+    surr_store.link_conversation(shared_id_cid, ['proj_shared_id_deep'])
+    shared_md = surr_store.export_markdown('proj_shared_id_deep')
+    shared_html = surr_store.export_html('proj_shared_id_deep')
+    for exported_blocks, full_doc in (
+        (_md_turn_blocks(shared_md), shared_md),
+        (_html_turn_blocks(shared_html), shared_html),
+    ):
+        assert len(exported_blocks) == len(expected_shared_captions)
+        for block, caption in zip(exported_blocks, expected_shared_captions, strict=True):
+            assert caption in block
+        assert 'Shallow Shared User Mirror' not in full_doc
+        assert 'Shallow Shared Agent Mirror' not in full_doc
+
     codex_unrenderable_deep_src = _write_jsonl(
         tmp_path / 'codex_unrenderable_deep_json.jsonl',
         [
@@ -4137,12 +4273,16 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
             err_store.import_conversation(new_pub_src, title=f'New Pub Err {idx_err}')
         assert new_pub_exc.value.errno == err_code
         assert not (err_store.base_dir / store_mod.DIR_READY_FILENAME).exists()
+        assert (err_store.base_dir / store_mod.DIR_SETUP_PENDING_FILENAME).exists()
         monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
 
-        # Seed archive on disk, remove .dir-ready to simulate incomplete prior setup, and verify
-        # deduplicated retry propagates the exact ancestor error instead of reporting success.
+        # Complete setup (clears .dir-setup-pending), then simulate an interrupted setup with the
+        # archive already on disk (.dir-ready absent and .dir-setup-pending pointing at err_sandbox)
+        # and verify deduplicated retry propagates the exact ancestor error (EACCES/EPERM/EROFS).
         err_store.import_conversation(cx_src, title=f'Dedup Err Seed {idx_err}')
+        assert not (err_store.base_dir / store_mod.DIR_SETUP_PENDING_FILENAME).exists()
         (err_store.base_dir / store_mod.DIR_READY_FILENAME).unlink()
+        store_mod._write_setup_pending(err_store.base_dir, err_sandbox)
         monkeypatch.setattr(store_mod, '_fsync_dir', fail_setup_ancestor)
         with pytest.raises(OSError) as dedup_err_exc:
             err_store.import_conversation(cx_src, title=f'Dedup Err Retry {idx_err}')
@@ -4381,9 +4521,14 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
     assert restore_new_sandbox in renamed_syncs
 
-    # Corrupt, oversized-integer (>4300 digits), or excessively nested .dir-ready files are treated
-    # as stale and safely re-established without crashing setup.
-    for bad_marker in ('not-json\n', '[' * 2000 + ']' * 2000, '9' * 5000):
+    # Corrupt, oversized-integer (>4300 digits), lone-surrogate ancestor, or excessively nested
+    # .dir-ready files are treated as stale and safely re-established without crashing setup.
+    for bad_marker in (
+        'not-json\n',
+        '[' * 2000 + ']' * 2000,
+        '9' * 5000,
+        '{"schema_version": 1, "fingerprint": "x", "ancestors": [[1, 2, "\\ud800"]]}\n',
+    ):
         (renamed_store.base_dir / store_mod.DIR_READY_FILENAME).write_text(bad_marker, encoding='utf-8')
         corrupt_syncs: list[Path] = []
         monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (corrupt_syncs.append(p), real_fsync_dir(p))[1])
@@ -4419,7 +4564,9 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         assert nonutf8_store.append('proj_nonutf8', actor=Actor.user(), entry_type='author_note', summary='Raw bytes ok.').seq == 1
         assert nonutf8_store.recover('proj_nonutf8').valid is True
 
-    # Relative store paths still walk, sync, and fingerprint ancestors above the working directory.
+    # Relative store paths sync created dirs + immediate existing parent on initial setup, reuse
+    # .dir-ready before rename without syncing rel_cwd or rel_outer, sync rel_outer on rename, and
+    # reuse the refreshed marker afterward.
     rel_outer = tmp_path / 'rel-ancestor-sandbox'
     rel_cwd = rel_outer / 'cwd-origin'
     rel_cwd.mkdir(parents=True)
@@ -4431,18 +4578,191 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (rel_syncs.append(p), real_fsync_dir(p))[1])
         assert rel_store.append('proj_rel', actor=Actor.user(), entry_type='author_note', summary='Rel 1.').seq == 1
         monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
-        assert rel_outer in rel_syncs
+        assert rel_cwd in rel_syncs
+        assert rel_outer not in rel_syncs
 
+        # Pre-rename append reuses .dir-ready and does NOT sync rel_cwd or rel_outer.
+        rel_reuse_syncs: list[Path] = []
+        monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (rel_reuse_syncs.append(p), real_fsync_dir(p))[1])
+        assert rel_store.append('proj_rel', actor=Actor.user(), entry_type='author_note', summary='Rel 2 reuse.').seq == 2
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert rel_cwd not in rel_reuse_syncs
+        assert rel_outer not in rel_reuse_syncs
+
+        # Renaming cwd-origin -> cwd-renamed invalidates .dir-ready and syncs rel_outer (the LCA).
         rel_cwd_renamed = rel_outer / 'cwd-renamed'
         os.rename(rel_cwd, rel_cwd_renamed)
         monkeypatch.chdir(rel_cwd_renamed)
         rel_renamed_syncs: list[Path] = []
         monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (rel_renamed_syncs.append(p), real_fsync_dir(p))[1])
-        assert rel_store.append('proj_rel', actor=Actor.user(), entry_type='author_note', summary='Rel 2.').seq == 2
+        assert rel_store.append('proj_rel', actor=Actor.user(), entry_type='author_note', summary='Rel 3 moved.').seq == 3
         monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
         assert rel_outer in rel_renamed_syncs
+
+        # Post-rename append reuses the refreshed marker without syncing rel_outer or rel_cwd_renamed.
+        rel_post_reuse_syncs: list[Path] = []
+        monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (rel_post_reuse_syncs.append(p), real_fsync_dir(p))[1])
+        assert rel_store.append('proj_rel', actor=Actor.user(), entry_type='author_note', summary='Rel 4 reuse.').seq == 4
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert rel_outer not in rel_post_reuse_syncs
+        assert rel_cwd_renamed not in rel_post_reuse_syncs
     finally:
         monkeypatch.chdir(saved_cwd)
+
+    # Search-only (0111, execute without read) ancestors must NOT break fresh setup, marker reuse,
+    # relocation below the 0111 ancestor, or corrupt-marker recovery (on both absolute and relative
+    # paths), while relocation LCA sync errors still propagate strictly.
+    no_read_root = tmp_path / 'search-only-ancestor'
+    no_read_ws = no_read_root / 'workspace'
+    no_read_ws.mkdir(parents=True)
+    no_read_rel_outer = no_read_root / 'rel-outer'
+    no_read_rel_cwd = no_read_rel_outer / 'cwd-a'
+    no_read_rel_cwd.mkdir(parents=True)
+    no_read_st = os.lstat(no_read_root)
+    real_os_open = os.open
+    traverse_bit = getattr(os, 'O_SEARCH', getattr(os, 'O_PATH', 0))
+
+    def simulated_0111_os_open(path, flags, *args, **kwargs):
+        # Simulate search-only (0111) EACCES on no_read_root whenever opened without O_SEARCH/O_PATH,
+        # ensuring this check holds even when running as root in containers.
+        is_target = False
+        if isinstance(path, (str, bytes, os.PathLike)):
+            p_str = os.fsdecode(path)
+            if p_str == str(no_read_root) or p_str == no_read_root.name:
+                dir_fd = kwargs.get('dir_fd')
+                if dir_fd is None:
+                    is_target = p_str == str(no_read_root)
+                else:
+                    try:
+                        st = os.lstat(path, dir_fd=dir_fd)
+                        is_target = (st.st_dev, st.st_ino) == (no_read_st.st_dev, no_read_st.st_ino)
+                    except OSError:
+                        is_target = False
+        if is_target and (traverse_bit == 0 or not (flags & traverse_bit)):
+            raise PermissionError(errno.EACCES, 'Simulated 0111 ancestor read denied', os.fsdecode(path))
+        return real_os_open(path, flags, *args, **kwargs)
+
+    applied_real_0111 = False
+    if hasattr(os, 'geteuid') and os.geteuid() != 0:
+        os.chmod(no_read_root, 0o111)
+        applied_real_0111 = True
+    monkeypatch.setattr(os, 'open', simulated_0111_os_open)
+    try:
+        # 1. Absolute fresh setup under 0111 ancestor succeeds and never calls _fsync_dir on no_read_root.
+        nr_lib_a = no_read_ws / 'lib-a'
+        nr_store_a = WorkRecordStore(nr_lib_a / '.library' / 'work-records')
+        nr_setup_syncs: list[Path] = []
+        monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (nr_setup_syncs.append(p), real_fsync_dir(p))[1])
+        assert nr_store_a.append('proj_nr', actor=Actor.user(), entry_type='author_note', summary='NR abs 1.').seq == 1
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert no_read_ws in nr_setup_syncs
+        assert no_read_root not in nr_setup_syncs
+        assert (nr_store_a.base_dir / store_mod.DIR_READY_FILENAME).exists()
+        assert not (nr_store_a.base_dir / store_mod.DIR_SETUP_PENDING_FILENAME).exists()
+
+        # 2. Marker reuse under 0111 ancestor skips both no_read_ws and no_read_root.
+        nr_reuse_syncs: list[Path] = []
+        monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (nr_reuse_syncs.append(p), real_fsync_dir(p))[1])
+        assert nr_store_a.append('proj_nr', actor=Actor.user(), entry_type='author_note', summary='NR abs 2.').seq == 2
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert no_read_ws not in nr_reuse_syncs
+        assert no_read_root not in nr_reuse_syncs
+
+        # 3. Relocation (rename) below 0111 ancestor syncs no_read_ws (LCA) strictly, propagates LCA errors,
+        #    and never opens no_read_root.
+        nr_lib_b = no_read_ws / 'lib-b'
+        os.rename(nr_lib_a, nr_lib_b)
+        nr_store_b = WorkRecordStore(nr_lib_b / '.library' / 'work-records')
+        monkeypatch.setattr(
+            store_mod,
+            '_fsync_dir',
+            lambda p: (_ for _ in ()).throw(PermissionError(errno.EACCES, 'Simulated LCA failure'))
+            if p == no_read_ws
+            else real_fsync_dir(p),
+        )
+        with pytest.raises(PermissionError, match='Simulated LCA failure'):
+            nr_store_b.append('proj_nr', actor=Actor.user(), entry_type='author_note', summary='LCA error blocks.')
+        nr_move_syncs: list[Path] = []
+        monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (nr_move_syncs.append(p), real_fsync_dir(p))[1])
+        assert nr_store_b.append('proj_nr', actor=Actor.user(), entry_type='author_note', summary='NR abs moved.').seq == 3
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert no_read_ws in nr_move_syncs
+        assert no_read_root not in nr_move_syncs
+
+        # 4. Corrupt .dir-ready under 0111 ancestor propagates EACCES on base_dir.parent strictly,
+        #    while stopping cleanly on the higher 0111 ancestor (no_read_root) and rewriting .dir-ready.
+        (nr_store_b.base_dir / store_mod.DIR_READY_FILENAME).write_text('not-json\n', encoding='utf-8')
+        monkeypatch.setattr(
+            store_mod,
+            '_fsync_dir',
+            lambda p: (_ for _ in ()).throw(PermissionError(errno.EACCES, 'Simulated direct parent EACCES'))
+            if p == nr_store_b.base_dir.parent
+            else real_fsync_dir(p),
+        )
+        with pytest.raises(PermissionError, match='Simulated direct parent EACCES'):
+            nr_store_b.append('proj_nr', actor=Actor.user(), entry_type='author_note', summary='Parent EACCES blocks.')
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert nr_store_b.append('proj_nr', actor=Actor.user(), entry_type='author_note', summary='NR corrupt recovered.').seq == 4
+
+        # 4b. Leftover .dir-setup-pending (from a crash between writing .dir-ready and clearing pending)
+        #     must NOT override relocation LCA when a store is moved to a new parent; parent_b is synced
+        #     and the leftover .dir-setup-pending is removed.
+        leftover_parent_a = no_read_ws / 'leftover-parent-a'
+        leftover_parent_b = no_read_ws / 'leftover-parent-b'
+        leftover_parent_a.mkdir()
+        leftover_parent_b.mkdir()
+        leftover_sub_a = leftover_parent_a / 'sub'
+        leftover_sub_a.mkdir()
+        leftover_store_a = WorkRecordStore(leftover_sub_a / '.library' / 'work-records')
+        assert leftover_store_a.append('proj_lo', actor=Actor.user(), entry_type='author_note', summary='LO 1.').seq == 1
+        store_mod._write_setup_pending(leftover_store_a.base_dir, leftover_sub_a)
+        assert (leftover_store_a.base_dir / store_mod.DIR_SETUP_PENDING_FILENAME).exists()
+        leftover_sub_b = leftover_parent_b / 'sub'
+        os.rename(leftover_sub_a, leftover_sub_b)
+        leftover_store_b = WorkRecordStore(leftover_sub_b / '.library' / 'work-records')
+        lo_move_syncs: list[Path] = []
+        monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (lo_move_syncs.append(p), real_fsync_dir(p))[1])
+        assert leftover_store_b.append('proj_lo', actor=Actor.user(), entry_type='author_note', summary='LO 2 moved.').seq == 2
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert leftover_parent_b in lo_move_syncs
+        assert no_read_ws in lo_move_syncs
+        assert no_read_root not in lo_move_syncs
+        assert not (leftover_store_b.base_dir / store_mod.DIR_SETUP_PENDING_FILENAME).exists()
+
+        # 5. Relative store setup, reuse, and relocation under 0111 ancestor.
+        monkeypatch.chdir(no_read_rel_cwd)
+        nr_rel_store = WorkRecordStore(Path('rel-inner/work-records'))
+        nr_rel_syncs: list[Path] = []
+        monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (nr_rel_syncs.append(p), real_fsync_dir(p))[1])
+        assert nr_rel_store.append('proj_nr_rel', actor=Actor.user(), entry_type='author_note', summary='NR rel 1.').seq == 1
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert no_read_rel_cwd in nr_rel_syncs
+        assert no_read_root not in nr_rel_syncs
+
+        no_read_rel_cwd_b = no_read_rel_outer / 'cwd-b'
+        os.rename(no_read_rel_cwd, no_read_rel_cwd_b)
+        monkeypatch.chdir(no_read_rel_cwd_b)
+        nr_rel_move_syncs: list[Path] = []
+        monkeypatch.setattr(store_mod, '_fsync_dir', lambda p: (nr_rel_move_syncs.append(p), real_fsync_dir(p))[1])
+        assert nr_rel_store.append('proj_nr_rel', actor=Actor.user(), entry_type='author_note', summary='NR rel moved.').seq == 2
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert no_read_rel_outer in nr_rel_move_syncs
+        assert no_read_root not in nr_rel_move_syncs
+    finally:
+        monkeypatch.chdir(saved_cwd)
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        monkeypatch.setattr(os, 'open', real_os_open)
+        if applied_real_0111:
+            os.chmod(no_read_root, 0o755)
+
+    # Symlinked .dir-setup-pending marker fails closed as a non-ordinary file.
+    sym_pending_store = WorkRecordStore(tmp_path / 'sym-pending-marker-records')
+    sym_pending_store.base_dir.mkdir(parents=True)
+    dummy_pending_target = tmp_path / 'dummy-pending-target'
+    dummy_pending_target.write_text('{}\n', encoding='utf-8')
+    (sym_pending_store.base_dir / store_mod.DIR_SETUP_PENDING_FILENAME).symlink_to(dummy_pending_target)
+    with pytest.raises(ValueError, match='setup marker must be an ordinary file'):
+        sym_pending_store.append('proj_sym_pending', actor=Actor.user(), entry_type='author_note', summary='Blocked.')
 
     # Pre-upgrade stores (created before .dir-ready existed, recognized via ordinary commit-protocol files)
     # keep accepting routine append() and pending recover() without syncing unrelated ancestors, while

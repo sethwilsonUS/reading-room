@@ -77,8 +77,9 @@ HEAD_FILENAME = 'head.json'
 PENDING_FILENAME = 'pending.json'
 LOCK_FILENAME = '.lock'
 DIR_READY_FILENAME = '.dir-ready'
+DIR_SETUP_PENDING_FILENAME = '.dir-setup-pending'
 _COMMIT_EVIDENCE_FILENAMES = (HEAD_FILENAME, LOG_FILENAME, PENDING_FILENAME)
-_MAX_READY_MARKER_BYTES = 16 * 1024
+_MAX_READY_MARKER_BYTES = 64 * 1024
 _STAGING_PREFIX = '.importing-'
 MAX_CONVERSATION_META_BYTES = 1 * 1024 * 1024  # 1 MiB ceiling for immutable meta.json
 _T = TypeVar('_T')
@@ -136,21 +137,36 @@ def _open_ordinary_dir_fd(path: Path, label: str, *, allow_missing_tail: bool = 
     """Walk ``path`` component-by-component with ``O_NOFOLLOW | O_DIRECTORY`` and return the bound dir FD."""
     dir_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
     nofollow_flags = dir_flags | getattr(os, 'O_NOFOLLOW', 0)
+    traverse_mode = getattr(os, 'O_SEARCH', getattr(os, 'O_PATH', os.O_RDONLY))
+    traverse_flags = traverse_mode | getattr(os, 'O_DIRECTORY', 0)
+    traverse_nofollow = traverse_flags | getattr(os, 'O_NOFOLLOW', 0)
     parts = path.parts
     if path.is_absolute():
-        cur_fd = os.open(parts[0], dir_flags)
-        components = parts[1:]
+        components = [c for c in parts[1:] if c not in ('', '.')]
         at_root = True
+        try:
+            cur_fd = os.open(parts[0], dir_flags)
+        except OSError as exc:
+            if components and exc.errno == errno.EACCES and traverse_mode != os.O_RDONLY:
+                cur_fd = os.open(parts[0], traverse_flags)
+            else:
+                raise
     else:
-        cur_fd = os.open('.', dir_flags)
-        components = parts
+        components = [c for c in parts if c not in ('', '.')]
         at_root = False
+        try:
+            cur_fd = os.open('.', dir_flags)
+        except OSError as exc:
+            if components and exc.errno == errno.EACCES and traverse_mode != os.O_RDONLY:
+                cur_fd = os.open('.', traverse_flags)
+            else:
+                raise
     try:
+        last_idx = len(components) - 1
         for idx, comp in enumerate(components):
-            if comp in ('', '.'):
-                continue
             if comp == '..':
                 raise ValueError(f'{label} must be an ordinary directory.')
+            is_last = idx == last_idx
             try:
                 next_fd = os.open(comp, nofollow_flags, dir_fd=cur_fd)
             except FileNotFoundError:
@@ -159,7 +175,19 @@ def _open_ordinary_dir_fd(path: Path, label: str, *, allow_missing_tail: bool = 
                     return None
                 raise
             except OSError as exc:
-                if (
+                if not is_last and exc.errno == errno.EACCES and traverse_mode != os.O_RDONLY:
+                    try:
+                        next_fd = os.open(comp, traverse_nofollow, dir_fd=cur_fd)
+                    except FileNotFoundError:
+                        if allow_missing_tail:
+                            os.close(cur_fd)
+                            return None
+                        raise
+                    except OSError as trav_exc:
+                        if trav_exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                            raise ValueError(f'{label} must be an ordinary directory.') from None
+                        raise
+                elif (
                     exc.errno in (errno.ELOOP, errno.ENOTDIR)
                     and at_root
                     and idx == 0
@@ -171,9 +199,21 @@ def _open_ordinary_dir_fd(path: Path, label: str, *, allow_missing_tail: bool = 
                     except OSError:
                         link_target = ''
                     if link_target == f'private/{comp}':
-                        priv_fd = os.open('private', nofollow_flags, dir_fd=cur_fd)
                         try:
-                            next_fd = os.open(comp, nofollow_flags, dir_fd=priv_fd)
+                            priv_fd = os.open('private', nofollow_flags, dir_fd=cur_fd)
+                        except OSError as priv_exc:
+                            if priv_exc.errno == errno.EACCES and traverse_mode != os.O_RDONLY:
+                                priv_fd = os.open('private', traverse_nofollow, dir_fd=cur_fd)
+                            else:
+                                raise
+                        try:
+                            try:
+                                next_fd = os.open(comp, nofollow_flags, dir_fd=priv_fd)
+                            except OSError as alias_exc:
+                                if not is_last and alias_exc.errno == errno.EACCES and traverse_mode != os.O_RDONLY:
+                                    next_fd = os.open(comp, traverse_nofollow, dir_fd=priv_fd)
+                                else:
+                                    raise
                         finally:
                             os.close(priv_fd)
                     else:
@@ -339,8 +379,8 @@ def _same_mount_ancestors(base_dir: Path) -> list[Path]:
     return ancestors
 
 
-def _dir_fingerprint(paths: Sequence[Path]) -> str | None:
-    """Return a destination-bound SHA-256 fingerprint for ``paths``, or ``None`` if any is missing."""
+def _dir_entries(paths: Sequence[Path]) -> list[list[int | str]] | None:
+    """Return ``[[st_dev, st_ino, name_hex], ...]`` via ``os.lstat`` only, or ``None`` if any is missing."""
     entries: list[list[int | str]] = []
     for path in paths:
         abs_path = path.absolute()
@@ -348,33 +388,94 @@ def _dir_fingerprint(paths: Sequence[Path]) -> str | None:
         if st is None:
             return None
         entries.append([st.st_dev, st.st_ino, os.fsencode(abs_path.name).hex()])
-    return hashlib.sha256(canonical_json(entries).encode('utf-8')).hexdigest()
+    return entries
 
 
-def _ready_marker_state(
+def _fingerprint_entries(entries: Sequence[list[int | str]]) -> str:
+    """Return the SHA-256 fingerprint for validated ``_dir_entries`` records."""
+    return hashlib.sha256(canonical_json(list(entries)).encode('utf-8')).hexdigest()
+
+
+def _dir_fingerprint(paths: Sequence[Path]) -> str | None:
+    """Return a destination-bound SHA-256 fingerprint for ``paths``, or ``None`` if any is missing."""
+    entries = _dir_entries(paths)
+    if entries is None:
+        return None
+    return _fingerprint_entries(entries)
+
+
+def _dir_dev_ino(path: Path) -> tuple[int, int] | None:
+    """Return ``(st_dev, st_ino)`` for ``path``, or ``None`` if missing."""
+    st = _lstat_optional(path.absolute())
+    if st is None:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _pending_setup_boundary(base_dir: Path) -> tuple[list[Path], Path | None]:
+    """Return missing directories below ``first_existing`` before ``mkdir(parents=True)`` runs."""
+    cursor = base_dir.absolute()
+    missing_dirs: list[Path] = []
+    seen: set[Path] = set()
+    while cursor not in seen and _lstat_optional(cursor) is None:
+        seen.add(cursor)
+        missing_dirs.append(cursor)
+        if cursor == cursor.parent:
+            return missing_dirs, None
+        cursor = cursor.parent
+    if not missing_dirs or _lstat_optional(cursor) is None:
+        return [], None
+    return missing_dirs, cursor
+
+
+_HEX_DIGITS = frozenset('0123456789abcdef')
+
+
+def _validate_ancestor_entries(raw: Any, expected_fp: str) -> list[list[int | str]] | None:
+    """Return validated ``[[st_dev, st_ino, name_hex], ...]`` matching ``expected_fp``, or ``None``."""
+    if not isinstance(raw, list) or not raw:
+        return None
+    validated: list[list[int | str]] = []
+    for item in raw:
+        if (
+            not isinstance(item, list)
+            or len(item) != 3
+            or type(item[0]) is not int
+            or type(item[1]) is not int
+            or not isinstance(item[2], str)
+            or len(item[2]) % 2 != 0
+            or not all(ch in _HEX_DIGITS for ch in item[2])
+        ):
+            return None
+        validated.append([item[0], item[1], item[2]])
+    if _fingerprint_entries(validated) != expected_fp:
+        return None
+    return validated
+
+
+def _read_ordinary_marker_bytes(
     directory: Path,
-    expected_fingerprint: str | None,
+    filename: str,
     label: str = 'Work-record directory',
-) -> Literal['valid', 'stale', 'missing']:
-    """Inspect ``directory/.dir-ready`` and validate it against live destination entries."""
+) -> tuple[Literal['present', 'oversized', 'missing'], bytes | None]:
+    """Read an ordinary bounded setup marker file bound to ``directory`` without following symlinks."""
     dir_fd = _open_ordinary_dir_fd(directory, label, allow_missing_tail=True)
     if dir_fd is None:
-        return 'missing'
-    raw_bytes: bytes
+        return 'missing', None
     try:
         try:
-            st = os.lstat(DIR_READY_FILENAME, dir_fd=dir_fd)
+            st = os.lstat(filename, dir_fd=dir_fd)
         except FileNotFoundError:
-            return 'missing'
+            return 'missing', None
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             raise ValueError('Work-record setup marker must be an ordinary file.')
         if st.st_size > _MAX_READY_MARKER_BYTES:
-            return 'stale'
+            return 'oversized', None
         open_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
         try:
-            marker_fd = os.open(DIR_READY_FILENAME, open_flags, dir_fd=dir_fd)
+            marker_fd = os.open(filename, open_flags, dir_fd=dir_fd)
         except FileNotFoundError:
-            return 'missing'
+            return 'missing', None
         except OSError as exc:
             if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
                 raise ValueError('Work-record setup marker must be an ordinary file.') from None
@@ -384,7 +485,7 @@ def _ready_marker_state(
             if not stat.S_ISREG(opened_st.st_mode):
                 raise ValueError('Work-record setup marker must be an ordinary file.')
             if opened_st.st_size > _MAX_READY_MARKER_BYTES:
-                return 'stale'
+                return 'oversized', None
             with os.fdopen(marker_fd, 'rb') as stream:
                 marker_fd = -1
                 raw_bytes = stream.read(_MAX_READY_MARKER_BYTES + 1)
@@ -393,32 +494,55 @@ def _ready_marker_state(
                 os.close(marker_fd)
     finally:
         os.close(dir_fd)
+    if len(raw_bytes) > _MAX_READY_MARKER_BYTES:
+        return 'oversized', None
+    return 'present', raw_bytes
 
-    if len(raw_bytes) > _MAX_READY_MARKER_BYTES or expected_fingerprint is None:
-        return 'stale'
+
+def _read_ready_marker(
+    directory: Path,
+    expected_fingerprint: str | None,
+    label: str = 'Work-record directory',
+) -> tuple[Literal['valid', 'stale', 'missing'], list[list[int | str]] | None]:
+    """Inspect ``directory/.dir-ready``, returning state and any validated prior ancestor chain."""
+    status, raw_bytes = _read_ordinary_marker_bytes(directory, DIR_READY_FILENAME, label)
+    if status == 'missing':
+        return 'missing', None
+    if status == 'oversized' or raw_bytes is None:
+        return 'stale', None
     try:
         parsed = json.loads(raw_bytes.decode('utf-8'))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
-        return 'stale'
+        return 'stale', None
     if (
-        isinstance(parsed, dict)
-        and type(parsed.get('schema_version')) is int
-        and parsed.get('schema_version') == SCHEMA_VERSION
-        and isinstance(parsed.get('fingerprint'), str)
-        and parsed.get('fingerprint') == expected_fingerprint
+        not isinstance(parsed, dict)
+        or type(parsed.get('schema_version')) is not int
+        or parsed.get('schema_version') != SCHEMA_VERSION
+        or not isinstance(parsed.get('fingerprint'), str)
     ):
-        return 'valid'
-    return 'stale'
+        return 'stale', None
+    marker_fp = parsed['fingerprint']
+    prior_ancestors = _validate_ancestor_entries(parsed.get('ancestors'), marker_fp)
+    if expected_fingerprint is not None and marker_fp == expected_fingerprint:
+        return 'valid', prior_ancestors
+    return 'stale', prior_ancestors
 
 
-def _write_ready_marker(directory: Path, fingerprint: str) -> None:
-    """Atomically record that ``directory`` and its parent/ancestor entries are durably synced."""
-    marker_path = directory / DIR_READY_FILENAME
+def _ready_marker_state(
+    directory: Path,
+    expected_fingerprint: str | None,
+    label: str = 'Work-record directory',
+) -> Literal['valid', 'stale', 'missing']:
+    """Inspect ``directory/.dir-ready`` and validate it against live destination entries."""
+    return _read_ready_marker(directory, expected_fingerprint, label)[0]
+
+
+def _write_ordinary_marker_json(directory: Path, filename: str, payload_obj: dict[str, Any]) -> None:
+    """Atomically write an ordinary ``0o600`` JSON marker file inside ``directory``."""
+    marker_path = directory / filename
     _assert_ordinary_file(marker_path, 'Work-record setup marker')
-    payload = (
-        canonical_json({'schema_version': SCHEMA_VERSION, 'fingerprint': fingerprint}) + '\n'
-    ).encode('utf-8')
-    fd, temp_name = tempfile.mkstemp(prefix='.' + DIR_READY_FILENAME + '.', dir=directory)
+    payload = (canonical_json(payload_obj) + '\n').encode('utf-8')
+    fd, temp_name = tempfile.mkstemp(prefix='.' + filename + '.', dir=directory)
     temp_removed = False
     try:
         with os.fdopen(fd, 'wb') as stream:
@@ -438,6 +562,82 @@ def _write_ready_marker(directory: Path, fingerprint: str) -> None:
                 os.unlink(temp_name)
             except FileNotFoundError:
                 pass
+
+
+def _write_ready_marker(
+    directory: Path,
+    fingerprint: str,
+    *,
+    ancestors: Sequence[list[int | str]] | None = None,
+) -> None:
+    """Atomically record that ``directory`` and its parent/ancestor entries are durably synced."""
+    payload_obj: dict[str, Any] = {'schema_version': SCHEMA_VERSION, 'fingerprint': fingerprint}
+    if ancestors is not None:
+        payload_obj['ancestors'] = list(ancestors)
+    _write_ordinary_marker_json(directory, DIR_READY_FILENAME, payload_obj)
+
+
+def _read_setup_pending(directory: Path) -> tuple[int, int] | None:
+    """Read any pending fresh-setup sync-root ``(st_dev, st_ino)`` recorded in ``directory``."""
+    status, raw_bytes = _read_ordinary_marker_bytes(
+        directory, DIR_SETUP_PENDING_FILENAME, 'Work-record store directory'
+    )
+    if status != 'present' or raw_bytes is None:
+        return None
+    try:
+        parsed = json.loads(raw_bytes.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+        return None
+    if (
+        isinstance(parsed, dict)
+        and type(parsed.get('schema_version')) is int
+        and parsed.get('schema_version') == SCHEMA_VERSION
+    ):
+        sync_root = parsed.get('sync_root')
+        if (
+            isinstance(sync_root, list)
+            and len(sync_root) == 2
+            and type(sync_root[0]) is int
+            and type(sync_root[1]) is int
+        ):
+            return (sync_root[0], sync_root[1])
+    return None
+
+
+def _write_setup_pending(directory: Path, first_existing: Path) -> None:
+    """Persist the pre-existing parent boundary ``(st_dev, st_ino)`` across interrupted setup retries."""
+    dev_ino = _dir_dev_ino(first_existing)
+    if dev_ino is None:
+        return
+    _write_ordinary_marker_json(
+        directory,
+        DIR_SETUP_PENDING_FILENAME,
+        {'schema_version': SCHEMA_VERSION, 'sync_root': [dev_ino[0], dev_ino[1]]},
+    )
+
+
+def _clear_setup_pending(directory: Path) -> None:
+    """Remove ``.dir-setup-pending`` after ``.dir-ready`` is durable, syncing ``directory`` if removed."""
+    dir_fd = _open_ordinary_dir_fd(directory, 'Work-record store directory', allow_missing_tail=True)
+    if dir_fd is None:
+        return
+    removed = False
+    try:
+        try:
+            st = os.lstat(DIR_SETUP_PENDING_FILENAME, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError('Work-record setup marker must be an ordinary file.')
+        try:
+            os.unlink(DIR_SETUP_PENDING_FILENAME, dir_fd=dir_fd)
+            removed = True
+        except FileNotFoundError:
+            return
+    finally:
+        os.close(dir_fd)
+    if removed:
+        _fsync_dir(directory)
 
 
 def _has_record_commit_evidence_fd(dir_fd: int) -> bool:
@@ -653,28 +853,88 @@ class WorkRecordStore:
                 raise ValueError('Invalid record identifier path.')
         return record_dir
 
-    def _fsync_store_ancestors(self) -> str:
-        """Flush ``self.base_dir`` and every same-mount ancestor directory entry to stable storage."""
-        ancestors = _same_mount_ancestors(self.base_dir)
-        for directory in ancestors:
+    def _sync_store_boundary(
+        self,
+        ancestors: Sequence[Path],
+        entries: Sequence[list[int | str]],
+        *,
+        pending_root: tuple[int, int] | None,
+        prior_ancestors: Sequence[list[int | str]] | None,
+    ) -> None:
+        """Sync only the directory entries created or relocated, without failing on unrelated 0111 ancestors."""
+        # 1. Fresh or interrupted setup with known pre-existing parent boundary:
+        #    sync strictly up through pending_root; never open unrelated ancestors above it.
+        if pending_root is not None:
+            for idx, entry in enumerate(entries):
+                if (entry[0], entry[1]) == pending_root:
+                    for directory in ancestors[: idx + 1]:
+                        _fsync_dir(directory)
+                    return
+
+        # 2. Relocated or copied store with a verified prior ancestor chain:
+        #    find the lowest common ancestor immediately above the highest differing entry,
+        #    sync strictly up through that LCA, and never open unrelated ancestors above it.
+        if prior_ancestors is not None:
+            common_tail = 0
+            max_common = min(len(prior_ancestors), len(entries))
+            while common_tail < max_common and prior_ancestors[-1 - common_tail] == entries[-1 - common_tail]:
+                common_tail += 1
+            if 0 < common_tail < len(entries):
+                lca_idx = len(entries) - common_tail
+                for directory in ancestors[: lca_idx + 1]:
+                    _fsync_dir(directory)
+                return
+
+        # 3. Fallback (corrupt/unparseable .dir-ready, pre-existing empty base_dir without
+        #    .dir-setup-pending, or cross-mount restore with zero common ancestors):
+        #    sync base_dir and base_dir.parent strictly; sync higher same-mount ancestors upward,
+        #    stopping cleanly on search-only EACCES while propagating all other I/O or durability errors.
+        for directory in ancestors[:2]:
             _fsync_dir(directory)
-        fingerprint = _dir_fingerprint(ancestors)
-        assert fingerprint is not None
-        return fingerprint
+        for directory in ancestors[2:]:
+            try:
+                _fsync_dir(directory)
+            except OSError as exc:
+                if exc.errno == errno.EACCES:
+                    break
+                raise
 
     def _ensure_store_ready(self, *, allow_pre_upgrade: bool = True) -> None:
-        """Ensure ``self.base_dir`` and its same-mount ancestors are durably synced for this destination."""
+        """Ensure ``self.base_dir`` and any created or relocated ancestors are durably synced."""
         _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
-        expected_fp = _dir_fingerprint(_same_mount_ancestors(self.base_dir))
-        state = _ready_marker_state(self.base_dir, expected_fp, 'Work-record store directory')
+        current_ancestors = _same_mount_ancestors(self.base_dir)
+        current_entries = _dir_entries(current_ancestors)
+        expected_fp = _fingerprint_entries(current_entries) if current_entries is not None else None
+        state, prior_ancestors = _read_ready_marker(self.base_dir, expected_fp, 'Work-record store directory')
         if state == 'valid':
             return
         if allow_pre_upgrade and state == 'missing' and _has_pre_upgrade_committed_record(self.base_dir):
             return
+
+        missing_dirs, first_existing = _pending_setup_boundary(self.base_dir)
+        existing_pending_root: tuple[int, int] | None = None
+        if not missing_dirs:
+            existing_pending_root = _read_setup_pending(self.base_dir)
+
         self.base_dir.mkdir(parents=True, exist_ok=True)
         _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
-        fingerprint = self._fsync_store_ancestors()
-        _write_ready_marker(self.base_dir, fingerprint)
+        if missing_dirs and first_existing is not None:
+            _write_setup_pending(self.base_dir, first_existing)
+            existing_pending_root = _dir_dev_ino(first_existing)
+
+        ancestors = _same_mount_ancestors(self.base_dir)
+        entries = _dir_entries(ancestors)
+        assert entries is not None
+        fingerprint = _fingerprint_entries(entries)
+
+        self._sync_store_boundary(
+            ancestors,
+            entries,
+            pending_root=existing_pending_root if state == 'missing' else None,
+            prior_ancestors=prior_ancestors if state == 'stale' else None,
+        )
+        _write_ready_marker(self.base_dir, fingerprint, ancestors=entries)
+        _clear_setup_pending(self.base_dir)
 
     def _fsync_archive_dirs(self, conv_root: Path) -> None:
         """Flush archive root (and any incomplete or relocated store setup) to stable storage."""
