@@ -512,6 +512,8 @@ def _load_projects_store_strict(lib) -> dict[str, Any]:
         parsed = json.loads(text, parse_constant=_reject_json_constant)
     except json.JSONDecodeError as exc:
         raise ValueError(f'The private projects store contains invalid JSON: {exc.msg}.') from None
+    except RecursionError:
+        raise ValueError('The private projects store contains excessively nested JSON.') from None
     except ValueError as exc:
         raise ValueError(f'The private projects store contains invalid JSON: {exc}.') from None
     if not isinstance(parsed, dict):
@@ -716,6 +718,8 @@ def _read_bounded_json_file(path: Path, *, max_bytes: int, label: str, reject_sy
         parsed = json.loads(text, parse_constant=_reject_json_constant)
     except json.JSONDecodeError as exc:
         raise ValueError(f'{label} contains invalid JSON: {exc.msg}.') from None
+    except RecursionError:
+        raise ValueError(f'{label} contains excessively nested JSON.') from None
     except ValueError as exc:
         raise ValueError(f'{label} contains invalid JSON: {exc}.') from None
     _check_no_surrogates_recursive(parsed, label)
@@ -830,6 +834,10 @@ def _read_usage_events_strict(lib) -> tuple[list[dict[str, Any]], bytes | None]:
         except json.JSONDecodeError as exc:
             raise ValueError(
                 f'usage.jsonl line {lineno} contains invalid JSON ({exc.msg}); repair before migrating.'
+            ) from None
+        except RecursionError:
+            raise ValueError(
+                f'usage.jsonl line {lineno} contains excessively nested JSON; repair before migrating.'
             ) from None
         except ValueError as exc:
             raise ValueError(
@@ -1800,14 +1808,34 @@ def _summarize_mappings(mappings: list[dict[str, Any]]) -> dict[str, int]:
     }
 
 
+_MD_INLINE_SPECIAL_RE = re.compile(r'([\\`*_\[\]()<>#!|])')
+
+
+def _md_escape_inline(value: Any) -> str:
+    """Escape inline Markdown punctuation and collapse line breaks for single-line review output."""
+    text = str(value if value is not None else '')
+    collapsed = re.sub(r'[\r\n\u2028\u2029]+', ' ', text)
+    return _MD_INLINE_SPECIAL_RE.sub(r'\\\1', collapsed)
+
+
+def _md_inline_code(value: Any) -> str:
+    """Wrap arbitrary untrusted text in a Markdown inline code span that cannot be broken by backticks."""
+    text = re.sub(r'[\r\n\u2028\u2029]+', ' ', str(value if value is not None else ''))
+    runs = re.findall(r'`+', text)
+    fence = '`' * (max((len(r) for r in runs), default=0) + 1)
+    if text.startswith('`') or text.endswith('`') or (text.startswith(' ') and text.endswith(' ') and text.strip()):
+        return f'{fence} {text} {fence}'
+    return f'{fence}{text}{fence}'
+
+
 def _render_review_markdown(plan: dict[str, Any], plan_rel_path: str) -> str:
     snap = plan['source_snapshot']
     summary = plan['summary']
     lines = [
-        f"# Research-use label migration review (`{plan['migration_id']}`)",
+        f"# Research-use label migration review ({_md_inline_code(plan['migration_id'])})",
         '',
-        f"- Generated: `{plan['created_at']}`",
-        f"- Editable plan file: `{plan_rel_path}`",
+        f"- Generated: {_md_inline_code(plan['created_at'])}",
+        f"- Editable plan file: {_md_inline_code(plan_rel_path)}",
         '- Status: **Dry-run proposal only** — no Series, Projects, or research-use events were modified.',
         '',
         '## Summary',
@@ -1833,18 +1861,18 @@ def _render_review_markdown(plan: dict[str, Any], plan_rel_path: str) -> str:
     if needs_review:
         lines.extend(['## Entries flagged for review', ''])
         for entry in needs_review:
-            label_display = '(unlabeled)' if entry['unlabeled'] else f"`{entry['legacy_label']}`"
+            label_display = '(unlabeled)' if entry['unlabeled'] else _md_inline_code(entry['legacy_label'])
             if entry['action'] == 'unassigned':
-                dest = f"unassigned ({entry.get('reason') or 'no reason given'})"
+                dest = f"unassigned ({_md_escape_inline(entry.get('reason') or 'no reason given')})"
             else:
                 t = entry['target']
                 if t['parent_type'] == 'series':
-                    dest = f"Series *{t['series_title']}* -> Project *{t['project_title']}*"
+                    dest = f"Series *{_md_escape_inline(t['series_title'])}* -> Project *{_md_escape_inline(t['project_title'])}*"
                 elif t['parent_type'] == 'course':
-                    dest = f"Course `{t['course_id']}` -> Project *{t['project_title']}*"
+                    dest = f"Course {_md_inline_code(t['course_id'])} -> Project *{_md_escape_inline(t['project_title'])}*"
                 else:
-                    dest = f"Standalone Project *{t['project_title']}*"
-            note = f" — {entry['review_note']}" if entry.get('review_note') else ''
+                    dest = f"Standalone Project *{_md_escape_inline(t['project_title'])}*"
+            note = f" — {_md_escape_inline(entry['review_note'])}" if entry.get('review_note') else ''
             lines.append(f"- {label_display} ({entry['event_count']} events) -> {dest}{note}")
         lines.append('')
 
@@ -1869,13 +1897,13 @@ def _render_review_markdown(plan: dict[str, Any], plan_rel_path: str) -> str:
     if series_groups:
         lines.extend(['## Proposed Series and Projects', ''])
         for series_name in sorted(series_groups, key=str.casefold):
-            lines.append(f'### Series: {series_name}')
+            lines.append(f'### Series: {_md_escape_inline(series_name)}')
             lines.append('')
             for proj_name in sorted(series_groups[series_name], key=str.casefold):
                 group = series_groups[series_name][proj_name]
                 total = sum(item['event_count'] for item in group)
-                labels_joined = ', '.join(f"`{item['legacy_label']}` ({item['event_count']})" for item in group)
-                lines.append(f'- **{proj_name}** ({total} events): {labels_joined}')
+                labels_joined = ', '.join(f"{_md_inline_code(item['legacy_label'])} ({item['event_count']})" for item in group)
+                lines.append(f'- **{_md_escape_inline(proj_name)}** ({total} events): {labels_joined}')
             lines.append('')
 
     if standalone_groups:
@@ -1883,15 +1911,15 @@ def _render_review_markdown(plan: dict[str, Any], plan_rel_path: str) -> str:
         for proj_name in sorted(standalone_groups, key=str.casefold):
             group = standalone_groups[proj_name]
             total = sum(item['event_count'] for item in group)
-            labels_joined = ', '.join(f"`{item['legacy_label']}` ({item['event_count']})" for item in group)
-            lines.append(f'- **{proj_name}** ({total} events): {labels_joined}')
+            labels_joined = ', '.join(f"{_md_inline_code(item['legacy_label'])} ({item['event_count']})" for item in group)
+            lines.append(f'- **{_md_escape_inline(proj_name)}** ({total} events): {labels_joined}')
         lines.append('')
 
     if unassigned_entries:
         lines.extend(['## Explicitly unassigned', ''])
         for entry in unassigned_entries:
-            label_display = '(unlabeled)' if entry['unlabeled'] else f"`{entry['legacy_label']}`"
-            reason = entry.get('reason') or 'Explicitly left unassigned.'
+            label_display = '(unlabeled)' if entry['unlabeled'] else _md_inline_code(entry['legacy_label'])
+            reason = _md_escape_inline(entry.get('reason') or 'Explicitly left unassigned.')
             lines.append(f"- {label_display} ({entry['event_count']} events): {reason}")
         lines.append('')
 
@@ -2040,6 +2068,8 @@ def _parse_history_bytes(raw_bytes: bytes) -> list[dict[str, Any]]:
             item = json.loads(line, parse_constant=_reject_json_constant)
         except json.JSONDecodeError as exc:
             raise ValueError(f'Migration history line {lineno} contains invalid JSON ({exc.msg}).') from None
+        except RecursionError:
+            raise ValueError(f'Migration history line {lineno} contains excessively nested JSON.') from None
         except ValueError as exc:
             raise ValueError(f'Migration history line {lineno} contains invalid JSON ({exc}).') from None
         records.append(_validate_history_entry(item, label=f'Migration history line {lineno}'))
