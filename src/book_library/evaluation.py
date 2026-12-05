@@ -2603,9 +2603,24 @@ def _make_local_dense_runner(candidate_id: str) -> Callable[[Any, str, int, dict
         started = time.perf_counter()
         raw = le.search_local_candidate(lib, query, candidate_id=spec.id, limit=max(top_k, 10))
         elapsed_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
-        section_map = _passage_metadata(lib, [item['passage_id'] for item in raw[:top_k]])
+        deduped_raw: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for item in raw:
+            pid = item.get('passage_id')
+            if not isinstance(pid, str) or pid in seen_ids:
+                continue
+            seen_ids.add(pid)
+            deduped_raw.append(item)
+            if len(deduped_raw) >= top_k:
+                break
+        work_hints = {
+            item['passage_id']: item['work_id']
+            for item in deduped_raw
+            if isinstance(item.get('work_id'), str) and item['work_id']
+        }
+        section_map = _passage_metadata(lib, [item['passage_id'] for item in deduped_raw], work_hints=work_hints)
         hits: list[RetrievalHit] = []
-        for item in raw[:top_k]:
+        for item in deduped_raw:
             pid = item['passage_id']
             meta = section_map.get(pid, {})
             distance = item.get('distance')
@@ -2616,10 +2631,18 @@ def _make_local_dense_runner(candidate_id: str) -> Callable[[Any, str, int, dict
                 score=(-float(distance)) if _is_finite_number(distance) else None,
                 match_kind='semantic',
             ))
+        cov = le.local_candidate_coverage(lib, spec.id)
+        cov_warnings: list[str] = []
+        if cov.get('pending'):
+            cov_warnings.append(
+                f'Local embedding candidate "{spec.id}" has pending changes; '
+                f'coverage is {cov.get("coverage_books", 0)}/{cov.get("total_books", 0)} books.'
+            )
         return RetrievalResponse(
             hits=hits,
             direct_count=len(hits),
             latency_ms=elapsed_ms,
+            warnings=tuple(cov_warnings),
             metadata={
                 'semantic_engine': 'local_candidate',
                 'candidate_id': spec.id,
@@ -2629,6 +2652,9 @@ def _make_local_dense_runner(candidate_id: str) -> Callable[[Any, str, int, dict
                 'dimensions': spec.dimensions,
                 'max_seq_length': spec.max_seq_length,
                 'local_only': True,
+                'coverage_books': cov.get('coverage_books'),
+                'total_books': cov.get('total_books'),
+                'pending': bool(cov.get('pending')),
             },
         )
     return _runner
@@ -2644,6 +2670,11 @@ def _make_local_hybrid_runner(candidate_id: str, *, rerank: bool) -> Callable[[A
             raise ValueError(
                 f'Local embedding candidate "{spec.id}" is not built for this library. '
                 f'Run `library local-embed build {spec.id}` before running hybrid evaluation.'
+            )
+        if int(st.get('windows') or 0) <= 0:
+            raise ValueError(
+                f'Local embedding candidate "{spec.id}" has no indexed books; '
+                'hybrid evaluation requires active semantic coverage.'
             )
         limit = min(max(top_k, 12), 30)
         connections = min(max(top_k, 5), 10)
@@ -2673,34 +2704,16 @@ def _make_local_hybrid_runner(candidate_id: str, *, rerank: bool) -> Callable[[A
             if 'semantic search unavailable' in lower:
                 raise RuntimeError(warning)
         hybrid_info = result.get('hybrid') if isinstance(result.get('hybrid'), dict) else {}
-        ranked_entries = hybrid_info.get('ranked_ids') if isinstance(hybrid_info.get('ranked_ids'), list) else []
-        hits: list[RetrievalHit] = []
-        seen: set[str] = set()
-        for entry in ranked_entries:
-            if not isinstance(entry, dict):
-                continue
-            pid = str(entry.get('id') or '')
-            if not pid or pid in seen:
-                continue
-            seen.add(pid)
-            score_raw = entry.get('rerank_score') if (rerank and entry.get('rerank_score') is not None) else entry.get('rrf_score')
-            hits.append(RetrievalHit(
-                passage_id=pid,
-                work_id=entry.get('work_id'),
-                section_id=entry.get('section_id'),
-                score=float(score_raw) if _is_finite_number(score_raw) else None,
-                match_kind=str(entry.get('match_kind') or 'connection'),
-            ))
-            if len(hits) >= top_k:
-                break
+        if not hybrid_info.get('hybrid_fusion'):
+            raise ValueError('Hybrid evaluation requires active semantic fusion; exact-only fallback cannot be scored as hybrid.')
+        hits, direct_count = _hits_from_search_result(result, top_k)
         fusion_info = hybrid_info.get('fusion') if isinstance(hybrid_info.get('fusion'), dict) else {}
         rerank_info = hybrid_info.get('rerank') if isinstance(hybrid_info.get('rerank'), dict) else {}
+        cov = le.local_candidate_coverage(lib, spec.id)
         return RetrievalResponse(
             hits=hits,
-            direct_count=len(result.get('direct', [])),
+            direct_count=direct_count,
             latency_ms=elapsed_ms,
-            fusion_ms=float(fusion_info['latency_ms']) if _is_finite_number(fusion_info.get('latency_ms')) else None,
-            rerank_ms=float(rerank_info['latency_ms']) if _is_finite_number(rerank_info.get('latency_ms')) else None,
             warnings=tuple(warnings),
             metadata={
                 'semantic_engine': 'local_candidate',
@@ -2711,6 +2724,9 @@ def _make_local_hybrid_runner(candidate_id: str, *, rerank: bool) -> Callable[[A
                 'dimensions': spec.dimensions,
                 'max_seq_length': spec.max_seq_length,
                 'local_only': True,
+                'coverage_books': cov.get('coverage_books'),
+                'total_books': cov.get('total_books'),
+                'pending': bool(cov.get('pending')),
                 'fusion_method': fusion_info.get('method', 'rrf'),
                 'rrf_k': fusion_info.get('rrf_k'),
                 'rerank_enabled': bool(rerank),
@@ -2718,6 +2734,8 @@ def _make_local_hybrid_runner(candidate_id: str, *, rerank: bool) -> Callable[[A
                 'reranker_model': rerank_info.get('model'),
                 'rerank_top_n': rerank_info.get('top_n'),
             },
+            fusion_ms=float(fusion_info['latency_ms']) if _is_finite_number(fusion_info.get('latency_ms')) else None,
+            rerank_ms=float(rerank_info['latency_ms']) if _is_finite_number(rerank_info.get('latency_ms')) else None,
         )
     return _runner
 
@@ -2750,7 +2768,7 @@ def _local_candidate_engine_specs() -> dict[str, EngineSpec]:
             description=f'Exact + local {entry["model_id"]} ({cid}) Reciprocal Rank Fusion without reranking.',
             runner=_make_local_hybrid_runner(cid, rerank=False),
             local_only=True,
-            max_k=60,
+            max_k=30,
             metadata={**base_meta, 'configuration_role': 'local_hybrid'},
         )
         specs[f'local_hybrid_rerank:{cid}'] = EngineSpec(
@@ -2758,7 +2776,7 @@ def _local_candidate_engine_specs() -> dict[str, EngineSpec]:
             description=f'Local + fusion + rerank using {entry["model_id"]} ({cid}) strictly on-device.',
             runner=_make_local_hybrid_runner(cid, rerank=True),
             local_only=True,
-            max_k=60,
+            max_k=30,
             metadata={**base_meta, 'configuration_role': 'local_hybrid_rerank'},
         )
     return specs

@@ -57,8 +57,13 @@ def add_parser(subparsers):
 
 
 def run(lib, args) -> dict[str, Any]:
+    from .agent_checkpoint import assert_author_only_cli, resolve_agent_cli_checkpoint
+
     action = args.action
     if action == 'candidates':
+        checkpoint = resolve_agent_cli_checkpoint(lib, command_name='local-embed candidates')
+        if checkpoint is not None:
+            checkpoint.enforce_project_policy('local-embed candidates')
         if (
             args.candidate_id
             or args.confirm_download
@@ -76,6 +81,9 @@ def run(lib, args) -> dict[str, Any]:
             'candidates': le.list_candidates(lib, cache_dir=args.cache_dir),
         }
     if action == 'status':
+        checkpoint = resolve_agent_cli_checkpoint(lib, command_name='local-embed status')
+        if checkpoint is not None:
+            checkpoint.enforce_project_policy('local-embed status')
         if (
             args.confirm_download
             or args.force
@@ -93,6 +101,9 @@ def run(lib, args) -> dict[str, Any]:
             ],
         }
     if action == 'estimate':
+        checkpoint = resolve_agent_cli_checkpoint(lib, command_name='local-embed estimate')
+        if checkpoint is not None:
+            checkpoint.enforce_project_policy('local-embed estimate')
         if not args.candidate_id:
             raise ValueError('Provide a candidate ID from `library local-embed candidates`.')
         if (
@@ -109,6 +120,10 @@ def run(lib, args) -> dict[str, Any]:
             work_ids=args.work_id or None,
         )
     if action == 'download':
+        assert_author_only_cli(
+            'local-embed download',
+            action_label='downloading on-device embedding model weights from Hugging Face Hub',
+        )
         if not args.candidate_id:
             raise ValueError('Provide a candidate ID from `library local-embed candidates`.')
         if args.force or args.work_id or args.device is not None or args.batch_size is not None:
@@ -119,6 +134,10 @@ def run(lib, args) -> dict[str, Any]:
             cache_dir=args.cache_dir,
         )
     if action == 'build':
+        assert_author_only_cli(
+            'local-embed build',
+            action_label='building on-device local embedding candidate indexes',
+        )
         if not args.candidate_id:
             raise ValueError('Provide a candidate ID from `library local-embed candidates`.')
         if args.confirm_download:

@@ -1777,6 +1777,8 @@ class Library:
         settings=read_json(self.state/'config.json',{}).get('semantic',{})
         chosen=settings.get('engine') if settings.get('enabled') and settings.get('full_build_approved') else None
         if engine not in (None,'exact','local','openai'):raise ValueError('Unknown semantic engine.')
+        if local_candidate is not None and engine is not None:
+            raise ValueError('Do not combine local_candidate with an explicit semantic engine.')
         use_full=bool(chosen and engine in (None,chosen)) and local_candidate is None
         semantic_ranked_ids=[]
         semantic_active=False
@@ -1788,7 +1790,14 @@ class Library:
                     semcoverage=local_candidate_coverage(self,local_candidate)
                     semantic_results=search_local_candidate(self,query,candidate_id=local_candidate,limit=60)
                     if semcoverage.get('pending'):warnings.append(f'Local embedding candidate "{local_candidate}" has pending changes; exact search includes the current text index. Stale semantic candidates are excluded.')
-                    semantic_active=True
+                    if not semantic_results and int(semcoverage.get('coverage_books') or 0)<=0:
+                        semantic_active=False
+                        if _require_semantic:
+                            raise ValueError(f'Local embedding candidate "{local_candidate}" has no indexed books; hybrid evaluation requires active semantic coverage.')
+                        if use_hybrid_pipeline:
+                            warnings.append(f'Hybrid semantic fusion skipped because local embedding candidate "{local_candidate}" has no indexed books; exact search remains active.')
+                    else:
+                        semantic_active=True
                 elif use_full:
                     from .semantic_library import capture_search_meta, search as semantic_search
                     with capture_search_meta() as sem_meta:

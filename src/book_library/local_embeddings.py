@@ -67,7 +67,7 @@ _SHARD_FINAL_NAME_RE = re.compile(r'(locshard_[0-9a-f]{24})\.(usearch|windows\.s
 _SHA256_RE = re.compile(r'[0-9a-f]{64}', re.ASCII)
 _UNSUPPORTED_DIR_FSYNC_ERRNOS = frozenset(
     err
-    for name in ('EINVAL', 'EBADF', 'EROFS', 'EOPNOTSUPP', 'ENOTSUP')
+    for name in ('EINVAL', 'EOPNOTSUPP', 'ENOTSUP')
     if (err := getattr(errno, name, None)) is not None
 )
 _MAX_QUERY_LENGTH = 1500
@@ -193,22 +193,37 @@ def _is_strict_int(value: Any) -> bool:
     return type(value) is int
 
 
+def _safe_os_error_message(exc: BaseException) -> str:
+    """Format an error without leaking OS filesystem paths from OSError.filename."""
+    if isinstance(exc, OSError):
+        return exc.strerror or type(exc).__name__
+    return str(exc) or type(exc).__name__
+
+
+_MAX_JSON_DEPTH = 128
+
+
 def _assert_no_surrogates(value: Any, *, context: str = 'value') -> None:
-    """Reject unpaired UTF-16 surrogates recursively before UTF-8 hashing or serialization."""
-    if isinstance(value, str):
-        try:
-            value.encode('utf-8')
-        except UnicodeEncodeError:
-            raise ValueError(f'Invalid UTF-8 text (unpaired surrogate) in {context}.') from None
-        return
-    if isinstance(value, dict):
-        for k, v in value.items():
-            _assert_no_surrogates(k, context=context)
-            _assert_no_surrogates(v, context=context)
-        return
-    if isinstance(value, (list, tuple)):
-        for item in value:
-            _assert_no_surrogates(item, context=context)
+    """Reject unpaired UTF-16 surrogates or excessive nesting depth iteratively."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > _MAX_JSON_DEPTH:
+            raise ValueError(f'JSON nesting depth exceeds supported limit in {context}.')
+        if isinstance(current, str):
+            try:
+                current.encode('utf-8')
+            except UnicodeEncodeError:
+                raise ValueError(f'Invalid UTF-8 text (unpaired surrogate) in {context}.') from None
+        elif isinstance(current, dict):
+            next_depth = depth + 1
+            for k, v in current.items():
+                stack.append((k, next_depth))
+                stack.append((v, next_depth))
+        elif isinstance(current, (list, tuple)):
+            next_depth = depth + 1
+            for item in current:
+                stack.append((item, next_depth))
 
 
 def _reject_non_finite_json_constant(token: str) -> Any:
@@ -440,10 +455,13 @@ def _spec_from_raw(raw: dict[str, Any]) -> LocalCandidateSpec:
 
 
 def _load_builtin_registry() -> tuple[dict[str, Any], dict[str, LocalCandidateSpec]]:
-    raw = json.loads(
-        REGISTRY_PATH.read_text(encoding='utf-8'),
-        parse_constant=_reject_non_finite_json_constant,
-    )
+    try:
+        raw = json.loads(
+            REGISTRY_PATH.read_text(encoding='utf-8'),
+            parse_constant=_reject_non_finite_json_constant,
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError('Built-in local embedding candidate registry is unreadable or malformed.') from exc
     if not isinstance(raw, dict) or not isinstance(raw.get('candidates'), list) or not raw['candidates']:
         raise ValueError('Built-in local embedding candidate registry is malformed.')
     specs: dict[str, LocalCandidateSpec] = {}
@@ -1168,7 +1186,7 @@ def _read_json_strict_dict(path: Path) -> dict[str, Any] | None:
         with os.fdopen(fd, 'rb') as stream:
             raw_text = stream.read().decode('utf-8')
         parsed = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f'Local semantic metadata is unreadable ({path.name}).') from exc
     if not isinstance(parsed, dict):
         raise ValueError(f'Local semantic metadata must be a JSON object ({path.name}).')
@@ -1301,15 +1319,14 @@ def _begin_local_op(
     if kind == 'shard':
         op['scope'] = scope if scope is not None else ('all' if action == 'build' else 'final')
     folder = cand_root / 'operations'
-    if folder.is_symlink() or (folder.exists() and not _plain(folder, directory=True)):
-        raise ValueError('Local semantic operations require an ordinary directory.')
-    created_folder = not folder.exists()
-    if created_folder:
+    folder_exists = _require_ordinary_dir_or_missing(
+        folder, 'Local semantic operations require an ordinary directory.'
+    )
+    if not folder_exists:
         folder.mkdir(parents=True, exist_ok=True)
         _fsync_dir(cand_root)
     path = _local_op_path(cand_root, kind, identity)
-    if path.is_symlink() or (path.exists() and not _plain(path)):
-        raise ValueError('Local semantic operation journal must be an ordinary file.')
+    _require_ordinary_file_or_missing(path, 'Local semantic operation journal must be an ordinary file.')
     atomic_json(path, op)
     _fsync_dir(folder)
     return op
@@ -1317,10 +1334,13 @@ def _begin_local_op(
 
 def _finish_local_op(cand_root: Path, kind: str, identity: str) -> None:
     path = _local_op_path(cand_root, kind, identity)
-    if _plain(path):
+    if not _require_ordinary_dir_or_missing(
+        path.parent, 'Local semantic operations require an ordinary directory.'
+    ):
+        return
+    if _require_ordinary_file_or_missing(path, 'Local semantic operation journal must be an ordinary file.'):
         path.unlink(missing_ok=True)
-        if _plain(path.parent, directory=True):
-            _fsync_dir(path.parent)
+        _fsync_dir(path.parent)
 
 
 def _read_local_ops(cand_root: Path) -> tuple[dict[tuple[str, str], dict[str, Any]], list[str]]:
@@ -1400,10 +1420,10 @@ def _normalize_work_ids(work_ids: Sequence[str] | set[str] | frozenset[str] | No
 
 def _open_local_cache(cand_root: Path) -> sqlite3.Connection:
     folder = cand_root / 'cache'
-    if folder.is_symlink() or (folder.exists() and not _plain(folder, directory=True)):
-        raise ValueError('Local semantic cache directory must be an ordinary directory.')
-    created_folder = not folder.exists()
-    if created_folder:
+    folder_exists = _require_ordinary_dir_or_missing(
+        folder, 'Local semantic cache directory must be an ordinary directory.'
+    )
+    if not folder_exists:
         folder.mkdir(parents=True, exist_ok=True)
         _fsync_dir(cand_root)
         _fsync_dir(folder)
@@ -1413,10 +1433,13 @@ def _open_local_cache(cand_root: Path) -> sqlite3.Connection:
         folder / 'content.sqlite3-shm',
         folder / 'content.sqlite3-journal',
     )
-    for candidate_file in (db_path, *sidecars):
-        if candidate_file.is_symlink() or (candidate_file.exists() and not _plain(candidate_file)):
-            raise ValueError(f'Local semantic cache file must be an ordinary file: {candidate_file.name}')
-    created_db = not db_path.exists()
+    created_db = not _require_ordinary_file_or_missing(
+        db_path, f'Local semantic cache file must be an ordinary file: {db_path.name}'
+    )
+    for sidecar in sidecars:
+        _require_ordinary_file_or_missing(
+            sidecar, f'Local semantic cache file must be an ordinary file: {sidecar.name}'
+        )
     db_fd = _open_regular_nofollow(db_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         if created_db:
@@ -1515,7 +1538,10 @@ def _window_passage(
     })
     saved = cache.execute('SELECT segments FROM segmentation WHERE signature=?', (signature,)).fetchone()
     if saved:
-        return json.loads(saved[0], parse_constant=_reject_non_finite_json_constant)
+        try:
+            return json.loads(saved[0], parse_constant=_reject_non_finite_json_constant)
+        except (json.JSONDecodeError, RecursionError, TypeError) as exc:
+            raise ValueError('Local semantic segmentation cache entry is malformed.') from exc
 
     if has_custom_tok:
         count_fn = encoder.count_tokens
@@ -1607,7 +1633,10 @@ def _stream_work_passages(
         (work_id,),
     )
     for row in cursor:
-        data = json.loads(row['data'], parse_constant=_reject_non_finite_json_constant)
+        try:
+            data = json.loads(row['data'], parse_constant=_reject_non_finite_json_constant)
+        except (json.JSONDecodeError, RecursionError, TypeError) as exc:
+            raise ValueError('Exact index passage metadata is malformed.') from exc
         fids = [str(fid) for fid in data.get('file_ids') or []]
         if not fids:
             continue
@@ -1665,7 +1694,10 @@ def _collect_work_inputs(
             wid = str(row['work_id'])
             if wanted_works is not None and wid not in wanted_works:
                 continue
-            data = json.loads(row['data'], parse_constant=_reject_non_finite_json_constant)
+            try:
+                data = json.loads(row['data'], parse_constant=_reject_non_finite_json_constant)
+            except (json.JSONDecodeError, RecursionError, TypeError) as exc:
+                raise ValueError('Exact index passage metadata is malformed.') from exc
             fids = [str(fid) for fid in data.get('file_ids') or []]
             if not fids:
                 continue
@@ -1786,27 +1818,35 @@ def _verify_shard_integrity(
         or entry.get('meta_file') != f'shards/{shard_id}.json'
     ):
         return False, f'Local semantic shard "{work_id}" paths disagree with shard_id "{shard_id}"; rebuild "{spec.id}".'
-    if meta_path.is_symlink() or (meta_path.exists() and not _plain(meta_path)):
-        return False, f'Local semantic shard metadata must be an ordinary regular file: {meta_path.name}'
+    try:
+        _require_ordinary_file_or_missing(
+            meta_path, f'Local semantic shard metadata must be an ordinary regular file: {meta_path.name}'
+        )
+    except ValueError as exc:
+        return False, str(exc)
     if not (_plain(idx_path) and _plain(win_path)):
         return False, f'Local semantic shard files for work "{work_id}" are missing; rebuild "{spec.id}".'
     if _plain_file_size(idx_path) != index_bytes or _plain_file_size(win_path) != windows_bytes:
         return False, f'Local semantic shard "{work_id}" size disagrees with manifest; rebuild "{spec.id}".'
     for suffix in ('-wal', '-shm', '-journal'):
         sidecar = Path(str(win_path) + suffix)
-        if sidecar.is_symlink() or (sidecar.exists() and not _plain(sidecar)):
-            return False, f'Local semantic shard sidecar must be an ordinary file: {sidecar.name}'
+        try:
+            _require_ordinary_file_or_missing(
+                sidecar, f'Local semantic shard sidecar must be an ordinary file: {sidecar.name}'
+            )
+        except ValueError as exc:
+            return False, str(exc)
     try:
         actual_sha256 = _sha256_file(idx_path)
     except (OSError, ValueError) as exc:
-        return False, f'Local semantic shard "{work_id}" index is unreadable: {exc}'
+        return False, f'Local semantic shard "{work_id}" index is unreadable: {_safe_os_error_message(exc)}'
     if actual_sha256 != expected_sha256:
         return False, f'Local semantic shard "{work_id}" index checksum disagrees with manifest; rebuild "{spec.id}".'
     try:
         win_fd = _open_regular_nofollow(win_path, os.O_RDONLY)
         os.close(win_fd)
     except (OSError, ValueError) as exc:
-        return False, f'Local semantic shard "{work_id}" window database is unreadable: {exc}'
+        return False, f'Local semantic shard "{work_id}" window database is unreadable: {_safe_os_error_message(exc)}'
 
     from usearch.index import Index
 
@@ -1870,7 +1910,10 @@ def _can_reuse_shard(
         return False
     if active_ops and ('shard', shard_id) in active_ops:
         return False
-    if _local_op_path(cand_root, 'shard', shard_id).exists():
+    try:
+        if _lstat_or_none(_local_op_path(cand_root, 'shard', shard_id), context='Local semantic operation journal') is not None:
+            return False
+    except ValueError:
         return False
     if prev_entry.get('work_fingerprint') != expected_fingerprint:
         return False
@@ -1929,7 +1972,10 @@ def _is_noop_build(
 def _fresh_shard_id(shards_dir: Path, deterministic_id: str, *, force: bool) -> str:
     """Return an unused immutable shard ID; never collide with or overwrite an existing shard."""
     def _exists_any(sid: str) -> bool:
-        return any(p.exists() or p.is_symlink() for p in _shard_files_for_scope(shards_dir, sid, scope='all'))
+        return any(
+            _lstat_or_none(p, context='Local semantic shard file') is not None
+            for p in _shard_files_for_scope(shards_dir, sid, scope='all')
+        )
 
     if not force and not _exists_any(deterministic_id):
         return deterministic_id
@@ -2205,7 +2251,9 @@ def _write_work_shard(
 
     if len(windows) != len(vectors) or not windows:
         raise ValueError('Cannot write an empty or mismatched local semantic work shard.')
-    created_shards_dir = not shards_dir.exists()
+    created_shards_dir = not _require_ordinary_dir_or_missing(
+        shards_dir, 'Local semantic shards directory must be an ordinary directory.'
+    )
     if created_shards_dir:
         shards_dir.mkdir(parents=True, exist_ok=True)
         _fsync_dir(cand_root)
@@ -2214,17 +2262,27 @@ def _write_work_shard(
     meta_final = shards_dir / f'{shard_id}.json'
     idx_pending = shards_dir / f'{shard_id}.pending.usearch'
     win_pending = shards_dir / f'{shard_id}.pending.windows.sqlite3'
+    win_journal = Path(str(win_pending) + '-journal')
 
-    for path in (idx_final, win_final, meta_final, idx_pending, win_pending, Path(str(win_pending) + '-journal')):
-        if path.is_symlink() or (path.exists() and not _plain(path)):
-            raise ValueError(f'Local semantic shard path must be an ordinary regular file: {path.name}')
-    if idx_final.exists() or win_final.exists() or meta_final.exists():
+    final_exists = False
+    for path in (idx_final, win_final, meta_final):
+        if _require_ordinary_file_or_missing(
+            path, f'Local semantic shard path must be an ordinary regular file: {path.name}'
+        ):
+            final_exists = True
+    pending_paths = (idx_pending, win_pending, win_journal)
+    pending_present: list[Path] = []
+    for path in pending_paths:
+        if _require_ordinary_file_or_missing(
+            path, f'Local semantic shard path must be an ordinary regular file: {path.name}'
+        ):
+            pending_present.append(path)
+    if final_exists:
         raise ValueError(f'Local semantic shard "{shard_id}" already exists; shards are immutable.')
 
     _begin_local_op(cand_root, 'shard', shard_id, action='build', scope='all')
-    idx_pending.unlink(missing_ok=True)
-    win_pending.unlink(missing_ok=True)
-    Path(str(win_pending) + '-journal').unlink(missing_ok=True)
+    for path in pending_present:
+        path.unlink(missing_ok=True)
 
     try:
         index = Index(
@@ -2253,8 +2311,7 @@ def _write_work_shard(
             os.fchmod(win_fd, 0o600)
         finally:
             os.close(win_fd)
-        db = sqlite3.connect(win_pending)
-        try:
+        with open_sqlite(win_pending) as db:
             db.executescript(_SHARD_WINDOW_SCHEMA)
             db.executemany(
                 'INSERT INTO windows VALUES(?,?,?,?,?,?,?,?)',
@@ -2278,8 +2335,6 @@ def _write_work_shard(
             db.execute('INSERT INTO metadata VALUES(?,?)', ('config_hash', config_hash))
             db.execute('INSERT INTO metadata VALUES(?,?)', ('index_sha256', index_sha256))
             db.commit()
-        finally:
-            db.close()
         _ensure_private_file_mode(win_pending)
         _fsync_file(win_pending)
 
@@ -2309,9 +2364,17 @@ def _write_work_shard(
         _finish_local_op(cand_root, 'shard', shard_id)
         return entry
     except Exception:
-        idx_pending.unlink(missing_ok=True)
-        win_pending.unlink(missing_ok=True)
-        Path(str(win_pending) + '-journal').unlink(missing_ok=True)
+        try:
+            if _require_ordinary_dir_or_missing(
+                shards_dir, 'Local semantic shards directory must be an ordinary directory.'
+            ):
+                for path in pending_paths:
+                    if _require_ordinary_file_or_missing(
+                        path, f'Local semantic shard path must be an ordinary regular file: {path.name}'
+                    ):
+                        path.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
         raise
 
 
@@ -2623,17 +2686,23 @@ def build_local_candidate_index(
                     'Cached local vectors and shards are safe; rerun build to publish.'
                 )
             _validate_work_source_files(lib, used_files)
-            if gens_dir.is_symlink() or (gens_dir.exists() and not _plain(gens_dir, directory=True)):
-                raise ValueError('Local semantic generations directory must be an ordinary directory.')
-            if gen_dir.is_symlink() or (gen_dir.exists() and not _plain(gen_dir, directory=True)):
-                raise ValueError('Local semantic generation directory must be an ordinary directory.')
+            created_gens_dir = not _require_ordinary_dir_or_missing(
+                gens_dir, 'Local semantic generations directory must be an ordinary directory.'
+            )
+            if not created_gens_dir:
+                _require_ordinary_dir_or_missing(
+                    gen_dir, 'Local semantic generation directory must be an ordinary directory.'
+                )
             current_path = cand_root / 'current.json'
-            for target_file in (manifest_path, current_path):
-                if target_file.is_symlink() or (target_file.exists() and not _plain(target_file)):
-                    raise ValueError(f'Local semantic manifest path must be an ordinary regular file: {target_file.name}')
+            if not created_gens_dir and _lstat_or_none(gen_dir, context='Local semantic generation directory') is not None:
+                _require_ordinary_file_or_missing(
+                    manifest_path, f'Local semantic manifest path must be an ordinary regular file: {manifest_path.name}'
+                )
+            _require_ordinary_file_or_missing(
+                current_path, f'Local semantic manifest path must be an ordinary regular file: {current_path.name}'
+            )
             _ensure_readers_lock_file(cand_root)
             _begin_local_op(cand_root, 'generation', generation, action='build')
-            created_gens_dir = not gens_dir.exists()
             if created_gens_dir:
                 gens_dir.mkdir(parents=True, exist_ok=True)
                 _fsync_dir(cand_root)
@@ -2766,14 +2835,15 @@ def search_local_candidate(
                         )
                 matrix = resolved_encoder.encode_queries([query])
                 matrix = provider._validate_vectors(matrix, 1, spec.dimensions)
-                if q_root.is_symlink() or (q_root.exists() and not _plain(q_root, directory=True)):
-                    raise ValueError('Local semantic query cache directory must be an ordinary directory.')
-                if not q_root.exists():
+                if not _require_ordinary_dir_or_missing(
+                    q_root, 'Local semantic query cache directory must be an ordinary directory.'
+                ):
                     q_root.mkdir(parents=True, exist_ok=True)
                     _fsync_dir(cand_root)
                 with _candidate_writer(q_cache_dir):
-                    if q_path.is_symlink() or (q_path.exists() and not _plain(q_path)):
-                        raise ValueError('Local semantic query cache file must be an ordinary regular file.')
+                    _require_ordinary_file_or_missing(
+                        q_path, 'Local semantic query cache file must be an ordinary regular file.'
+                    )
                     provider._save_vectors(q_path, matrix)
                     _fsync_dir(q_cache_dir)
                 q_vec = matrix[0]
@@ -3019,7 +3089,7 @@ def local_candidate_coverage(lib, candidate_id: str) -> dict[str, Any]:
                             break
         except (ValueError, OSError) as exc:
             ready = False
-            corrupt_error = str(exc)
+            corrupt_error = _safe_os_error_message(exc)
         break
 
     pending = (not ready) or (active_gen is not None and (info or {}).get('exact_generation') != active_gen)
@@ -3149,7 +3219,10 @@ def local_candidates_storage_report(
     with _REGISTRY_LOCK:
         specs = list(_REGISTERED_CANDIDATES.values())
     items: list[dict[str, Any]] = []
-    total_bytes = _dir_logical_bytes(base) if base.exists() else 0
+    base_exists = _require_ordinary_dir_or_missing(
+        base, 'Local semantic candidates directory must be an ordinary directory.'
+    )
+    total_bytes = _dir_logical_bytes(base) if base_exists else 0
     for spec in specs:
         try:
             st = local_candidate_status(
@@ -3184,7 +3257,7 @@ def local_candidates_storage_report(
                 'revision': spec.revision,
                 'dimensions': spec.dimensions,
                 'state': 'error',
-                'error': str(exc),
+                'error': _safe_os_error_message(exc),
                 'scope': None,
                 'scoped_work_ids': None,
                 'coverage_books': 0,
@@ -3195,7 +3268,7 @@ def local_candidates_storage_report(
                 'cache_bytes': 0,
             })
     return {
-        'initialized': base.exists(),
+        'initialized': base_exists,
         'total_bytes': total_bytes,
         'candidates': items,
     }
@@ -3232,9 +3305,12 @@ def _plan_candidate_retention(cand_root: Path) -> dict[str, Any]:
     """Read-only ADR 0009 retention plan for one local candidate directory (keep current + previous)."""
     gens_dir = cand_root / 'generations'
     shards_dir = cand_root / 'shards'
-    for folder in (gens_dir, shards_dir):
-        if (folder.exists() or folder.is_symlink()) and not _plain(folder, directory=True):
-            raise ValueError('Local semantic retention requires ordinary state directories.')
+    gens_exists = _require_ordinary_dir_or_missing(
+        gens_dir, 'Local semantic retention requires ordinary state directories.'
+    )
+    shards_exists = _require_ordinary_dir_or_missing(
+        shards_dir, 'Local semantic retention requires ordinary state directories.'
+    )
     pointer_raw = _read_json_strict_dict(cand_root / 'current.json')
     if pointer_raw is None:
         current: dict[str, Any] | None = None
@@ -3249,7 +3325,7 @@ def _plan_candidate_retention(cand_root: Path) -> dict[str, Any]:
     journaled_cleanup_gens: set[str] = set()
     prev_pointer = current.get('previous_generation') if current is not None else None
 
-    if gens_dir.exists():
+    if gens_exists:
         with os.scandir(gens_dir) as entries:
             for entry in entries:
                 p = Path(entry.path)
@@ -3305,12 +3381,19 @@ def _plan_candidate_retention(cand_root: Path) -> dict[str, Any]:
     else:
         keep.update(k for k in records if k not in journaled_cleanup_gens)
 
-    # Include orphaned non-retained generation journals whose directories are already absent.
+    # Include orphaned non-retained generation journals ONLY when lstat confirms ENOENT (never Path.exists on Py3.14+).
     for (kind, identity) in operations:
         if kind == 'generation' and identity not in keep and identity not in records and identity not in journaled_cleanup_gens:
             gdir = gens_dir / identity
-            if not gdir.exists() and not gdir.is_symlink():
-                journaled_cleanup_gens.add(identity)
+            try:
+                if _lstat_or_none(gdir, context='Local semantic generation directory') is None:
+                    journaled_cleanup_gens.add(identity)
+                else:
+                    skipped.append(str(gdir))
+                    uncertain = True
+            except ValueError:
+                skipped.append(str(gdir))
+                uncertain = True
 
     retained_shards: set[str] = set()
     for gen_id in keep:
@@ -3352,15 +3435,23 @@ def _plan_candidate_retention(cand_root: Path) -> dict[str, Any]:
 
     remove_shard_files: list[Path] = []
     scheduled_file_set: set[Path] = set()
-    if not uncertain and shards_dir.exists():
+    if not uncertain and shards_exists:
         for sid, scope in sorted(shard_cleanup_scopes.items()):
             for sp in _shard_files_for_scope(shards_dir, sid, scope=scope):
-                if sp.is_symlink():
+                try:
+                    st_sp = _lstat_or_none(sp, context='Local semantic shard file')
+                except ValueError:
                     skipped.append(str(sp))
+                    uncertain = True
                     continue
-                if _plain(sp):
-                    remove_shard_files.append(sp)
-                    scheduled_file_set.add(sp)
+                if st_sp is None:
+                    continue
+                if stat.S_ISLNK(st_sp.st_mode) or not stat.S_ISREG(st_sp.st_mode):
+                    skipped.append(str(sp))
+                    uncertain = True
+                    continue
+                remove_shard_files.append(sp)
+                scheduled_file_set.add(sp)
         # Report every unowned / unjournaled / unknown file in shards_dir inside skipped_paths.
         with os.scandir(shards_dir) as entries:
             for entry in entries:
@@ -3374,8 +3465,28 @@ def _plan_candidate_retention(cand_root: Path) -> dict[str, Any]:
                 if m and m.group(1) in retained_shards:
                     continue
                 skipped.append(str(p))
+        if uncertain:
+            remove_gens = []
+            shard_cleanup_scopes = {}
+            completed_op_paths = []
+            remove_shard_files = []
 
-    gen_paths = [gens_dir / gid for gid in remove_gens if (gens_dir / gid).exists()]
+    gen_paths: list[Path] = []
+    for gid in remove_gens:
+        gdir = gens_dir / gid
+        try:
+            st_g = _lstat_or_none(gdir, context='Local semantic generation directory')
+        except ValueError:
+            skipped.append(str(gdir))
+            uncertain = True
+            remove_gens = []
+            shard_cleanup_scopes = {}
+            completed_op_paths = []
+            remove_shard_files = []
+            gen_paths = []
+            break
+        if st_g is not None:
+            gen_paths.append(gdir)
     scheduled_files: list[Path] = list(remove_shard_files)
     for gdir in gen_paths:
         if _plain(gdir, directory=True):
@@ -3401,7 +3512,9 @@ def _plan_candidate_retention(cand_root: Path) -> dict[str, Any]:
 def compact_local_candidates(lib, *, apply: bool = False) -> dict[str, Any]:
     """Inspect or safely compact obsolete local candidate generations and unreferenced shards."""
     base = _ensure_ordinary_hierarchy(lib)
-    if not base.exists():
+    if not _require_ordinary_dir_or_missing(
+        base, 'Local semantic candidates directory must be an ordinary directory.'
+    ):
         return {'applied': False, 'state': 'not_initialized', 'reclaimable_bytes': 0, 'candidates': {}}
     results: dict[str, Any] = {}
     total_reclaimable = 0
@@ -3423,8 +3536,10 @@ def compact_local_candidates(lib, *, apply: bool = False) -> dict[str, Any]:
         try:
             with _candidate_writer(cand_root):
                 lock_path = cand_root / 'readers.lock'
-                existed_rlock = lock_path.exists()
                 try:
+                    existed_rlock = _require_ordinary_file_or_missing(
+                        lock_path, 'Readers lock must be an ordinary file.'
+                    )
                     lock_fd = _open_regular_nofollow(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
                 except ValueError:
                     results[name] = {'applied': False, 'deferred': 'Readers lock must be an ordinary file.'}
@@ -3460,42 +3575,62 @@ def compact_local_candidates(lib, *, apply: bool = False) -> dict[str, Any]:
                         # removing obsolete generation manifests so a crash never leaves unowned shards.
                         for sid, scope in sorted(plan['shard_cleanup'].items()):
                             _begin_local_op(cand_root, 'shard', sid, action='delete', scope=scope)
-                        # Step 2: Journal and delete obsolete generation manifests (and interrupted temps).
+                        # Step 2: Journal and delete obsolete generation manifests (two-pass child verification).
                         for gid in plan['removed_generation_ids']:
                             _begin_local_op(cand_root, 'generation', gid, action='delete')
-                            gdir = gens_dir / gid
-                            if gdir.exists() or gdir.is_symlink():
-                                if not _plain(gdir, directory=True):
-                                    raise ValueError('Local semantic generation entry must be an ordinary directory.')
-                                for child in list(gdir.iterdir()):
-                                    if _plain(child) and _is_gen_artifact_name(child.name):
+                            gens_present = _require_ordinary_dir_or_missing(
+                                gens_dir, 'Local semantic generations directory must be an ordinary directory.'
+                            )
+                            if gens_present:
+                                gdir = gens_dir / gid
+                                if _require_ordinary_dir_or_missing(
+                                    gdir, 'Local semantic generation entry must be an ordinary directory.'
+                                ):
+                                    children = list(gdir.iterdir())
+                                    if not all(_plain(child) and _is_gen_artifact_name(child.name) for child in children):
+                                        raise ValueError(
+                                            'Local semantic generation directory contains unrecognized entries; nothing deleted.'
+                                        )
+                                    for child in children:
                                         child.unlink()
                                         removed.append(str(child))
-                                _fsync_dir(gdir)
-                                gdir.rmdir()
-                                removed.append(str(gdir))
-                            if _plain(gens_dir, directory=True):
+                                    _fsync_dir(gdir)
+                                    gdir.rmdir()
+                                    removed.append(str(gdir))
                                 _fsync_dir(gens_dir)
                             _finish_local_op(cand_root, 'generation', gid)
-                        # Step 3: Delete journaled obsolete shard files respecting scope, fsync, then clear journals.
+                        # Step 3: Verify parent dir + all files per shard before unlinking, fsync, then clear journal.
                         for sid, scope in sorted(plan['shard_cleanup'].items()):
-                            for sp in _shard_files_for_scope(shards_dir, sid, scope=scope):
-                                if _plain(sp):
+                            shards_present = _require_ordinary_dir_or_missing(
+                                shards_dir, 'Local semantic shards directory must be an ordinary directory.'
+                            )
+                            if shards_present:
+                                shard_targets: list[Path] = []
+                                for sp in _shard_files_for_scope(shards_dir, sid, scope=scope):
+                                    if _require_ordinary_file_or_missing(
+                                        sp, f'Local semantic shard file must be an ordinary file: {sp.name}'
+                                    ):
+                                        shard_targets.append(sp)
+                                for sp in shard_targets:
                                     sp.unlink()
                                     removed.append(str(sp))
-                            if _plain(shards_dir, directory=True):
                                 _fsync_dir(shards_dir)
                             _finish_local_op(cand_root, 'shard', sid)
                         # Step 4: Discard completed stale build journals for retained items (empty when uncertain).
-                        ops_changed = False
-                        for op_str in plan['completed_operation_paths']:
-                            op_p = Path(op_str)
-                            if _plain(op_p):
-                                op_p.unlink(missing_ok=True)
-                                ops_changed = True
                         ops_dir = cand_root / 'operations'
-                        if ops_changed and _plain(ops_dir, directory=True):
-                            _fsync_dir(ops_dir)
+                        if plan['completed_operation_paths'] and _require_ordinary_dir_or_missing(
+                            ops_dir, 'Local semantic operations require an ordinary directory.'
+                        ):
+                            ops_changed = False
+                            for op_str in plan['completed_operation_paths']:
+                                op_p = Path(op_str)
+                                if _require_ordinary_file_or_missing(
+                                    op_p, f'Local semantic operation journal must be an ordinary file: {op_p.name}'
+                                ):
+                                    op_p.unlink(missing_ok=True)
+                                    ops_changed = True
+                            if ops_changed:
+                                _fsync_dir(ops_dir)
                         results[name] = {**plan, 'applied': True, 'removed_paths': removed}
                         total_reclaimable += int(plan['reclaimable_bytes'])
                     finally:

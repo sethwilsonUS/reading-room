@@ -364,16 +364,13 @@ def run(args):
             if args.rerank_top_n is not None: hybrid_options['rerank_top_n']=args.rerank_top_n
             project_id,actor,checkpoint=_prepare_cli_context(lib,args)
             if checkpoint is not None:
-                if args.local_candidate is not None:
-                    checkpoint.enforce_project_policy('search', exact=False, with_context=bool(args.with_context))
-                    effective_engine,is_exact=None,False
-                else:
-                    effective_engine,is_exact=checkpoint.resolve_search_engine(
-                        exact_flag=bool(args.exact),
-                        semantic_flag=bool(args.semantic),
-                        engine_arg=args.engine,
-                        with_context=bool(args.with_context),
-                    )
+                effective_engine,is_exact=checkpoint.resolve_search_engine(
+                    exact_flag=bool(args.exact),
+                    semantic_flag=bool(args.semantic),
+                    engine_arg=args.engine,
+                    local_candidate_arg=args.local_candidate,
+                    with_context=bool(args.with_context),
+                )
                 options=dict(focus=args.focus,mode=args.mode,filters=filters,limit=args.limit,connections=args.connections,engine=effective_engine,**hybrid_options)
                 raw=lib.search(args.query,**options)
                 result=checkpoint.apply_search_bounds(

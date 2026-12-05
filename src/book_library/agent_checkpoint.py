@@ -901,9 +901,15 @@ class AgentCheckpoint:
         exact_flag: bool,
         semantic_flag: bool,
         engine_arg: str | None,
+        local_candidate_arg: str | None = None,
         with_context: bool = False,
-    ) -> tuple[str, bool]:
+    ) -> tuple[str | None, bool]:
         """Resolve agent search engine safely: default wholly local `--exact`, zero surprise paid calls."""
+        if local_candidate_arg is not None:
+            if exact_flag or semantic_flag or engine_arg is not None:
+                raise ValueError('Do not combine --local-candidate with --exact, --semantic, or --engine.')
+            self.enforce_project_policy('search', exact=False, with_context=with_context)
+            return None, False
         if exact_flag or (not semantic_flag and engine_arg is None):
             self.enforce_project_policy('search', exact=True, with_context=with_context)
             return 'exact', True

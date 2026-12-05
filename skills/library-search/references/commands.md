@@ -87,6 +87,7 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
     entries:** exporting `LIBRARY_PROJECT` and `LIBRARY_AGENT_NAME` also binds
     `status`, `books`, `browse`, `book`, `project show`, `work-record show`,
     `work-record list-conversations`, `usage list`, `hybrid status`,
+    `local-embed candidates|status|estimate`,
     `eval status`, read-only `eval baseline`, `eval report`,
     `correction show|preview|set|evidence` (`correction` also accepts
     `--project`), and author-only governance guards. These commands enforce
@@ -155,6 +156,7 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
   `mark-read`, `verify-quotation`, `add-manual`, `add-entry`,
   `import-conversation`, `link-conversation`, `unlink-conversation`, `export`),
   `ai-permission set`, `budget configure`, `semantic enable|disable`,
+  `local-embed download|build`,
   `hybrid enable|disable`, `review enable|disable`, `intake` mutations (`add`,
   `review`, `pause`, `resume`, `undo`), `sync` without `--exact`, `focus set`,
   `taxonomy set`, `usage import`, `eval extract|list|show|add|judge|review|run`,

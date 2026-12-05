@@ -1516,15 +1516,15 @@ def test_fsync_dir_errnos_private_file_modes_and_fifo_rejection(tmp_path, monkey
     target_dir.mkdir()
 
     # 1. _fsync_dir ignores unsupported-fsync errnos (including ENOTSUP & EOPNOTSUPP separately on macOS)
-    #    while NEVER swallowing EIO, ENOSPC, ELOOP, or ENOTDIR!
-    for ignorable_name in ('EINVAL', 'EBADF', 'EROFS', 'EOPNOTSUPP', 'ENOTSUP'):
+    #    while NEVER swallowing EBADF, EROFS, EIO, ENOSPC, ELOOP, or ENOTDIR!
+    for ignorable_name in ('EINVAL', 'EOPNOTSUPP', 'ENOTSUP'):
         err_no = getattr(errno, ignorable_name, None)
         if err_no is None:
             continue
         monkeypatch.setattr(os, 'fsync', lambda _fd, code=err_no: (_ for _ in ()).throw(OSError(code, ignorable_name)))
         le._fsync_dir(target_dir)
 
-    for fatal_code in (errno.EIO, errno.ENOSPC):
+    for fatal_code in (errno.EBADF, errno.EROFS, errno.EIO, errno.ENOSPC):
         monkeypatch.setattr(os, 'fsync', lambda _fd, code=fatal_code: (_ for _ in ()).throw(OSError(code, 'fatal')))
         with pytest.raises(OSError) as exc_info:
             le._fsync_dir(target_dir)
@@ -2054,3 +2054,269 @@ def test_unreadable_dir_no_permission_leak_tampered_shard_sizes_and_streaming_st
     with pytest.raises(ValueError, match='Non-finite JSON constant'):
         le._collect_work_inputs(lib, include_text=False)
     monkeypatch.setattr(lib, '_db', orig_db_fn)
+
+
+def test_reconciliation_agent_cli_eval_parity_two_pass_retention_deep_json_and_root_safe_errors(
+    tmp_path, monkeypatch, capsys
+):
+    from book_library import ai_permissions
+    from book_library.agent_checkpoint import PolicyRefusalError
+
+    _install_socket_guard(monkeypatch)
+    monkeypatch.delenv('LIBRARY_AGENT_NAME', raising=False)
+    monkeypatch.delenv('LIBRARY_PROJECT', raising=False)
+
+    root = tmp_path / 'reconcile-books'
+    long_text = (
+        'Copper birds gather beside the quiet river at dawn and sing over the stones. ' * 25
+    ).strip()
+    b1 = docx(root / 'B1' / 'B1.docx', [('Heading1', 'River'), long_text])
+    b2 = docx(root / 'B2' / 'B2.docx', [('Heading1', 'Lantern'), 'Silver lanterns light the narrow bridge at dusk.'])
+    lib = seed(root, [
+        {'title': 'River Study', 'author': 'A. Example', 'paths': [b1]},
+        {'title': 'Bridge Study', 'author': 'B. Example', 'paths': [b2]},
+    ])
+    spec = le.get_candidate('qwen3-embedding-0.6b')
+    enc = FakeLocalEncoder(spec)
+    le.build_local_candidate_index(lib, spec.id, encoder=enc)
+    cand_root = lib.state / 'semantic' / 'local-candidates' / spec.id
+
+    # 1. Library.search rejects conflicting engine + local_candidate in Python API too.
+    with pytest.raises(ValueError, match='Do not combine local_candidate'):
+        lib.search('copper birds', engine='exact', local_candidate=spec.id)
+
+    # 2. Eval parity: local_hybrid:* and local_hybrid_rerank:* enforce max_k=30 (matching exact/hybrid)
+    #    and use post-selection _hits_from_search_result + fail closed when hybrid_fusion is False.
+    engines_map = ev._local_candidate_engine_specs()
+    assert engines_map[f'local_hybrid:{spec.id}'].max_k == 30
+    assert engines_map[f'local_hybrid_rerank:{spec.id}'].max_k == 30
+
+    with le.use_local_encoder(spec.id, enc):
+        res_search = lib.search('copper birds', local_candidate=spec.id, hybrid=True, rerank=True, reranker='lexical')
+        expected_hits, expected_direct = ev._hits_from_search_result(res_search, 10)
+        p_id = expected_hits[0].passage_id
+        ev.add_query(
+            lib,
+            'copper birds',
+            query_type='direct',
+            relevant_passage_ids=[p_id],
+            status='approved',
+            populate_candidates=False,
+        )
+        with pytest.raises(ValueError, match='exceeds engine.*limit of 30'):
+            ev.evaluate_golden_set(
+                lib,
+                engines=[f'local_hybrid_rerank:{spec.id}'],
+                ks=(1, 31),
+                resamples=0,
+                save=False,
+            )
+        rep = ev.evaluate_golden_set(
+            lib,
+            engines=[f'local_hybrid_rerank:{spec.id}'],
+            ks=(1, 5),
+            resamples=0,
+            strict=True,
+            save=False,
+        )
+        eng_rep = rep['engines'][f'local_hybrid_rerank:{spec.id}']
+        assert eng_rep['metadata']['coverage_books'] == 2
+        assert eng_rep['metadata']['total_books'] == 2
+        assert rep['details'][0]['top_passage_ids'] == [h.passage_id for h in expected_hits[:5]]
+        assert rep['details'][0]['direct_count'] == expected_direct
+
+        # Hybrid fallback with hybrid_fusion=False MUST fail closed in local hybrid runner.
+        orig_search = lib.search
+        monkeypatch.setattr(
+            lib,
+            'search',
+            lambda *a, **kw: {'direct': [], 'connections': [], 'warnings': [], 'hybrid': {'enabled': True, 'hybrid_fusion': False}},
+        )
+        with pytest.raises(ValueError, match='active semantic fusion'):
+            engines_map[f'local_hybrid_rerank:{spec.id}'].runner(lib, 'copper birds', 5, {})
+        monkeypatch.setattr(lib, 'search', orig_search)
+
+    # 3. eval CLI _forbid_unsupported rejects --plan-comparison and --local-candidate on non-run actions.
+    with pytest.raises(ValueError, match='--plan-comparison'):
+        cli_run(parser().parse_args(['--root', str(lib.root), 'eval', 'status', '--plan-comparison']))
+    with pytest.raises(ValueError, match='--local-candidate'):
+        cli_run(parser().parse_args(['--root', str(lib.root), 'eval', 'baseline', '--local-candidate', spec.id]))
+
+    # 4. Agent CLI governance for local-embed and search --local-candidate.
+    works = lib.books()
+    river_wid = next(w['id'] for w in works if w['title'] == 'River Study')
+    ai_permissions.set_work_permission(
+        lib,
+        river_wid,
+        'local_only',
+        reason='Synthetic license restriction for excerpt bounding test.',
+        origin='user_choice',
+    )
+    course_open = lib.create_course(term='Spring 2027', title='Open Seminar')
+    proj_open = lib.create_project(title='Open Study', course_id=course_open['id'])
+    course_no_sem = lib.create_course(
+        term='Spring 2027',
+        title='Exact Only Seminar',
+        ai_policy_restrictions={'forbid_semantic_search': True},
+    )
+    proj_no_sem = lib.create_project(title='Exact Only Study', course_id=course_no_sem['id'])
+    course_local = lib.create_course(
+        term='Spring 2027',
+        title='Local Only Seminar',
+        ai_policy_restrictions={'require_local_only': True},
+    )
+    proj_local = lib.create_project(title='Local Only Study', course_id=course_local['id'])
+    course_ban = lib.create_course(
+        term='Spring 2027',
+        title='No AI Seminar',
+        ai_policy_restrictions={'forbid_all_ai': True},
+    )
+    proj_ban = lib.create_project(title='No AI Study', course_id=course_ban['id'])
+
+    monkeypatch.setenv('LIBRARY_AGENT_NAME', 'codex')
+    monkeypatch.setenv('LIBRARY_PROJECT', proj_open['id'])
+
+    # Mutating local-embed actions are strictly author-only in Agent CLI mode.
+    for mut_args in (
+        ['local-embed', 'download', spec.id, '--confirm-download'],
+        ['local-embed', 'build', spec.id],
+    ):
+        with pytest.raises(PolicyRefusalError) as refusal:
+            cli_run(parser().parse_args(['--root', str(lib.root), *mut_args]))
+        assert refusal.value.refusal['rule'] == 'author_only_governance'
+        assert refusal.value.refusal['override_allowed'] is False
+
+    # Read-only local-embed actions work when project policy allows AI.
+    cand_out = cli_run(parser().parse_args(['--root', str(lib.root), 'local-embed', 'candidates']))
+    assert len(cand_out['candidates']) >= 2
+    st_out = cli_run(parser().parse_args(['--root', str(lib.root), 'local-embed', 'status', spec.id]))
+    assert st_out['state'] == 'ready'
+    est_out = cli_run(parser().parse_args(['--root', str(lib.root), 'local-embed', 'estimate', spec.id]))
+    assert est_out['candidate_id'] == spec.id
+
+    # search --local-candidate works when permitted and STILL enforces local_only excerpt bounds!
+    with le.use_local_encoder(spec.id, enc):
+        agent_search = cli_run(
+            parser().parse_args(['--root', str(lib.root), 'search', 'copper birds', '--local-candidate', spec.id, '--hybrid'])
+        )
+        assert agent_search['bounded'] is True
+        assert agent_search['hybrid']['hybrid_fusion'] is True
+
+        # Refused under forbid_semantic_search and require_local_only!
+        monkeypatch.setenv('LIBRARY_PROJECT', proj_no_sem['id'])
+        with pytest.raises(PolicyRefusalError) as sem_refusal:
+            cli_run(parser().parse_args(['--root', str(lib.root), 'search', 'copper birds', '--local-candidate', spec.id]))
+        assert sem_refusal.value.refusal['rule'] == 'forbid_semantic_search'
+
+        monkeypatch.setenv('LIBRARY_PROJECT', proj_local['id'])
+        with pytest.raises(PolicyRefusalError) as loc_refusal:
+            cli_run(parser().parse_args(['--root', str(lib.root), 'search', 'copper birds', '--local-candidate', spec.id]))
+        assert loc_refusal.value.refusal['rule'] == 'require_local_only'
+
+    # Even read-only local-embed actions are refused under forbid_all_ai!
+    monkeypatch.setenv('LIBRARY_PROJECT', proj_ban['id'])
+    for ro_args in (
+        ['local-embed', 'candidates'],
+        ['local-embed', 'status', spec.id],
+        ['local-embed', 'estimate', spec.id],
+    ):
+        with pytest.raises(PolicyRefusalError) as ban_refusal:
+            cli_run(parser().parse_args(['--root', str(lib.root), *ro_args]))
+        assert ban_refusal.value.refusal['rule'] == 'forbid_all_ai'
+    monkeypatch.delenv('LIBRARY_AGENT_NAME', raising=False)
+    monkeypatch.delenv('LIBRARY_PROJECT', raising=False)
+
+    # 5. Deeply nested JSON raises ValueError (never RecursionError) on depth limit or RecursionError!
+    deep_file = tmp_path / 'deep.json'
+    deep_file.write_text('{"a":' * 200 + '1' + '}' * 200, encoding='utf-8')
+    with pytest.raises(ValueError, match='nesting depth'):
+        le._read_json_strict_dict(deep_file)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(json, 'loads', lambda *_a, **_kw: (_ for _ in ()).throw(RecursionError('too deep')))
+        small_file = tmp_path / 'small.json'
+        small_file.write_text('{}', encoding='utf-8')
+        with pytest.raises(ValueError, match='unreadable'):
+            le._read_json_strict_dict(small_file)
+
+    nested_ok: object = 'clean'
+    for _ in range(64):
+        nested_ok = [nested_ok]
+    le._assert_no_surrogates(nested_ok, context='deep-ok')
+    nested_bad: object = '\ud800'
+    for _ in range(64):
+        nested_bad = [nested_bad]
+    with pytest.raises(ValueError, match='unpaired surrogate'):
+        le._assert_no_surrogates(nested_bad, context='deep-bad')
+
+    # 6. Two-pass retention child check: if an unrecognized file appears in an obsolete generation dir
+    #    before unlinking begins, NEITHER generation.json NOR the deletion journal is removed!
+    le.build_local_candidate_index(lib, spec.id, encoder=enc, force=True)
+    le.build_local_candidate_index(lib, spec.id, encoder=enc, force=True)
+    le.build_local_candidate_index(lib, spec.id, encoder=enc, force=True)
+    plan_before = le._plan_candidate_retention(cand_root)
+    assert plan_before['removed_generation_ids']
+    obsolete_gid = plan_before['removed_generation_ids'][0]
+    obsolete_gdir = cand_root / 'generations' / obsolete_gid
+    stray_file = obsolete_gdir / 'user-notes.txt'
+    real_begin_op = le._begin_local_op
+
+    def inject_stray_on_gen_delete(root_p, kind, identity, **kwargs):
+        res = real_begin_op(root_p, kind, identity, **kwargs)
+        if kind == 'generation' and identity == obsolete_gid and kwargs.get('action') == 'delete':
+            stray_file.write_text('do not delete', encoding='utf-8')
+        return res
+
+    monkeypatch.setattr(le, '_begin_local_op', inject_stray_on_gen_delete)
+    comp_two_pass = le.compact_local_candidates(lib, apply=True)
+    monkeypatch.setattr(le, '_begin_local_op', real_begin_op)
+    assert comp_two_pass['candidates'][spec.id]['applied'] is False
+    assert 'deferred' in comp_two_pass['candidates'][spec.id]
+    # Both generation.json and the stray file and the deletion journal MUST remain intact!
+    assert (obsolete_gdir / 'generation.json').is_file()
+    assert stray_file.is_file()
+    assert le._local_op_path(cand_root, 'generation', obsolete_gid).is_file()
+    stray_file.unlink()
+
+    # 7. Root-safe monkeypatched PermissionError & EIO checks (run identically even as root in containers).
+    real_lstat = os.lstat
+    orphan_gid = le.uid('lsem')
+    orphan_gdir = cand_root / 'generations' / orphan_gid
+    le._begin_local_op(cand_root, 'generation', orphan_gid, action='delete')
+
+    def inject_eio_on_orphan(path, *a, **kw):
+        if Path(path) == orphan_gdir:
+            raise OSError(errno.EIO, 'Input/output error', str(path))
+        return real_lstat(path, *a, **kw)
+
+    monkeypatch.setattr(os, 'lstat', inject_eio_on_orphan)
+    plan_eio = le._plan_candidate_retention(cand_root)
+    assert plan_eio['uncertain'] is True
+    assert orphan_gid not in plan_eio['removed_generation_ids']
+    assert le._local_op_path(cand_root, 'generation', orphan_gid).is_file()
+    monkeypatch.setattr(os, 'lstat', real_lstat)
+    le._finish_local_op(cand_root, 'generation', orphan_gid)
+
+    # Root-safe PermissionError simulating chmod 0o000 on cand_root (lstat of children raises EACCES)
+    # does not leak raw PermissionError or OS filename!
+    def inject_eacces_inside_cand(path, *a, **kw):
+        p = Path(path)
+        if p.parent == cand_root:
+            raise PermissionError(errno.EACCES, 'Permission denied', str(path))
+        return real_lstat(path, *a, **kw)
+
+    monkeypatch.setattr(os, 'lstat', inject_eacces_inside_cand)
+    cov_perm = le.local_candidate_coverage(lib, spec.id)
+    assert cov_perm['state'] == 'error'
+    assert str(cand_root) not in str(cov_perm['error'])
+    st_perm = le.local_candidate_status(lib, spec.id, check_download=False)
+    assert st_perm['state'] == 'error'
+    assert str(cand_root) not in str(st_perm['error'])
+    with pytest.raises(ValueError) as search_perm:
+        le.search_local_candidate(lib, 'copper birds', candidate_id=spec.id, encoder=enc)
+    assert str(cand_root) not in str(search_perm.value)
+    with pytest.raises(ValueError) as est_perm:
+        le.estimate_local_candidate_disk(lib, spec.id)
+    assert str(cand_root) not in str(est_perm.value)
+    monkeypatch.setattr(os, 'lstat', real_lstat)
+    _ = capsys
