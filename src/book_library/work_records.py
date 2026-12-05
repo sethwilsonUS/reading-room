@@ -1660,6 +1660,8 @@ def _prepare_writable_work_record_locked(
     wr_store: WorkRecordStore,
 ) -> dict[str, Any]:
     """Verify project is active & enabled, flushing pending governance/activities first (caller holds writer)."""
+    from .usage_migration import recover_pending_migrations_if_needed_locked
+    recover_pending_migrations_if_needed_locked(lib)
     cleaned_id = _clean_id(project_id, 'project')
     store = load_store(lib)
     project = _require_project(store, cleaned_id)
@@ -1684,6 +1686,8 @@ def _preflight_project_activity_locked(
     return_disabled: bool = False,
 ) -> dict[str, Any] | None:
     """Validate project state, flush pending governance/activities, and verify chain integrity (caller holds writer)."""
+    from .usage_migration import recover_pending_migrations_if_needed_locked
+    recover_pending_migrations_if_needed_locked(lib)
     cleaned_id = _clean_id(project_id, 'project')
     store = load_store(lib)
     project = _require_project(store, cleaned_id)
@@ -1914,6 +1918,8 @@ def record_project_activity(
     wr_store = work_record_store(lib)
 
     def _execute_locked() -> dict[str, Any] | None:
+        from .usage_migration import recover_pending_migrations_if_needed_locked
+        recover_pending_migrations_if_needed_locked(lib)
         if _idempotent and cleaned_entry_id is not None:
             cleaned_pid = _clean_id(project_id, 'project')
             store = load_store(lib)

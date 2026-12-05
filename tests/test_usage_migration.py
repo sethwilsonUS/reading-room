@@ -3498,7 +3498,7 @@ def test_replay_verification_ancestry_rebuild_payload_status_ambiguity_unicode_s
     assert not (lib_cap.state / MIGRATIONS_DIRNAME / 'oversized.json').exists()
     assert not (lib_cap.state / MIGRATIONS_DIRNAME / 'oversized-review.md').exists()
 
-    # 10. Shell-quoted plan paths in review_instructions and Markdown Next steps, plus nested plan listing (#11).
+    # 10. Shell-quoted plan paths in review_instructions and Markdown Next steps, plus nested plan listing.
     lib_nest = Library(tmp_path / 'nested_and_quoted')
     _seed_events(lib_nest, [
         {'id': 'nq1', 'kind': 'used', 'project': 'notes-item', 'evidence': 'E1'},
@@ -3527,3 +3527,368 @@ def test_replay_verification_ancestry_rebuild_payload_status_ambiguity_unicode_s
     overflow_plan.write_text('{"schema_version": 1, "bad": 1e309}\n', encoding='utf-8')
     with pytest.raises(ValueError, match='non-finite'):
         lib_nest.validate_usage_migration('usage-migrations/overflow.json')
+
+
+def _write_synthetic_epub(path: Path) -> Path:
+    """Create a tiny synthetic one-chapter EPUB for writer-held activity tests."""
+    import zipfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, 'w') as archive:
+        archive.writestr('mimetype', 'application/epub+zip')
+        archive.writestr(
+            'META-INF/container.xml',
+            '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+            '</container>',
+        )
+        archive.writestr(
+            'OEBPS/content.opf',
+            '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+            '<dc:title>Synthetic Study Manual</dc:title><dc:creator>A. Synthetic</dc:creator>'
+            '</metadata><manifest>'
+            '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+            '<item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>'
+            '</manifest><spine><itemref idref="c1"/></spine></package>',
+        )
+        archive.writestr(
+            'OEBPS/nav.xhtml',
+            '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">'
+            '<body><nav epub:type="toc"><ol>'
+            '<li><a href="ch1.xhtml#ch1">Chapter One</a></li>'
+            '</ol></nav></body></html>',
+        )
+        archive.writestr(
+            'OEBPS/ch1.xhtml',
+            '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>'
+            '<h1 id="ch1">Chapter One</h1>'
+            '<p>Careful synthetic prose provides a stable block for selections and annotations.</p>'
+            '</body></html>',
+        )
+    return path
+
+
+def test_pending_migration_recovery_runs_before_writer_held_activity_paths(tmp_path, monkeypatch):
+    """Interrupted migration applies recover before writer-held annotation, selection, review, and work-record writes."""
+    from book_library import usage_migration as um
+    from book_library import work_records
+    from book_library.projects import ProjectNotFoundError
+    from book_library.storage import writer
+
+    real_atomic_bytes = um._atomic_bytes
+
+    def _setup_half_applied(name: str, *, save_review_draft: bool = False) -> dict:
+        root = tmp_path / name
+        epub_path = _write_synthetic_epub(root / 'synthetic_manual.epub')
+        lib = seed(
+            root,
+            [{'title': 'Synthetic Study Manual', 'author': 'A. Synthetic', 'paths': [epub_path]}],
+        )
+        work_id = lib.books()[0]['id']
+        unit_id = next(n['unit_id'] for n in lib.contents(work_id)['nodes'] if n.get('unit_id'))
+        unit_blocks = lib.read_unit(unit_id)['blocks']
+        body_block = next(b for b in unit_blocks if 'Careful synthetic prose' in b['text'])
+
+        course = lib.create_course(term='Fall 2029', title='Methods Seminar')
+        existing_proj = lib.create_project(title='Existing Seminar Essay', course_id=course['id'])
+        assert existing_proj['work_record_enabled'] is True
+
+        draft_ctx = None
+        draft_version = None
+        if save_review_draft:
+            draft = lib.review_draft(work_id)
+            draft_ctx = lib.review_context(work_id)
+            lib.save_review_draft(
+                work_id,
+                {
+                    'bibliography.publisher': {
+                        'value': 'Synthetic Academic Press',
+                        'evidence': 'Verified on synthetic title page.',
+                        'verified': True,
+                    },
+                },
+                revision=draft_ctx['revision'],
+                expected_version=draft['version'],
+            )
+            draft_version = draft['version'] + 1
+
+        _seed_events(lib, [
+            {'id': 'u_half_1', 'kind': 'used', 'project': 'half-applied-topic', 'evidence': 'Seeded legacy event'},
+        ])
+        prop = lib.propose_usage_migration()
+        plan_path = Path(prop['plan_path'])
+        plan_doc = json.loads(plan_path.read_text(encoding='utf-8'))
+        plan_doc['mappings'][0]['action'] = 'map'
+        plan_doc['mappings'][0]['target'] = {
+            'parent_type': 'course',
+            'course_id': course['id'],
+            'project_title': 'Half Applied Project',
+        }
+        plan_path.write_text(json.dumps(plan_doc, indent=2) + '\n', encoding='utf-8')
+
+        def hard_crash_on_usage(path, data):
+            if Path(path).name == USAGE_FILENAME:
+                raise KeyboardInterrupt('simulated hard crash before usage.jsonl replace')
+            return real_atomic_bytes(path, data)
+
+        monkeypatch.setattr(um, '_atomic_bytes', hard_crash_on_usage)
+        try:
+            with pytest.raises(KeyboardInterrupt, match='simulated hard crash'):
+                lib.apply_usage_migration(prop['plan_relative_path'], confirm=True)
+        finally:
+            monkeypatch.setattr(um, '_atomic_bytes', real_atomic_bytes)
+
+        backups_root = lib.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME
+        bak_dir = next(backups_root.iterdir())
+        manifest = json.loads((bak_dir / 'manifest.json').read_text(encoding='utf-8'))
+        assert manifest['status'] == 'applying'
+        pending_apply_path = lib.state / MIGRATIONS_DIRNAME / um.PENDING_APPLY_FILENAME
+        assert pending_apply_path.is_file()
+        mig_pid = manifest['pending_receipt']['created_project_ids'][0]
+        live_projects = json.loads((lib.state / PROJECTS_STORE_FILENAME).read_text(encoding='utf-8'))
+        assert mig_pid in live_projects['projects']
+        return {
+            'lib': lib,
+            'work_id': work_id,
+            'unit_id': unit_id,
+            'block_id': body_block['id'],
+            'existing_proj': existing_proj,
+            'mig_pid': mig_pid,
+            'bak_dir': bak_dir,
+            'pending_apply_path': pending_apply_path,
+            'draft_ctx': draft_ctx,
+            'draft_version': draft_version,
+        }
+
+    def _assert_recovered(env: dict) -> None:
+        assert not env['pending_apply_path'].exists()
+        manifest = json.loads((env['bak_dir'] / 'manifest.json').read_text(encoding='utf-8'))
+        assert manifest['status'] == 'failed_reverted'
+        live_projects = json.loads((env['lib'].state / PROJECTS_STORE_FILENAME).read_text(encoding='utf-8'))
+        assert env['mig_pid'] not in live_projects['projects']
+        assert env['existing_proj']['id'] in live_projects['projects']
+        entries = work_records.work_record_store(env['lib']).entries(env['mig_pid'])
+        assert [e.entry_type for e in entries] == ['work_record_enabled']
+
+    # 1. Library.annotate targeting the half-applied migration project recovers first and refuses cleanly.
+    env_ann = _setup_half_applied('half_annotate_mig')
+    with pytest.raises(ProjectNotFoundError):
+        env_ann['lib'].annotate(
+            env_ann['work_id'],
+            {'field': 'notes', 'value': 'Should not attach to reverted project.', 'evidence': 'Check'},
+            project_id=env_ann['mig_pid'],
+        )
+    _assert_recovered(env_ann)
+    assert not (env_ann['lib'].state / 'curation.jsonl').exists()
+
+    # 2. Library.annotate targeting a pre-existing project recovers first, then records normally.
+    env_ann_ok = _setup_half_applied('half_annotate_existing')
+    ann_res = env_ann_ok['lib'].annotate(
+        env_ann_ok['work_id'],
+        {'field': 'notes', 'value': 'Attached after pending migration recovery.', 'evidence': 'Check'},
+        project_id=env_ann_ok['existing_proj']['id'],
+    )
+    _assert_recovered(env_ann_ok)
+    assert ann_res['work_record_entry']['record_id'] == env_ann_ok['existing_proj']['id']
+
+    # 3. Library.recover_annotation_request triggers pending migration recovery inside its writer lock.
+    env_rec = _setup_half_applied('half_recover_ann')
+    assert env_rec['lib'].recover_annotation_request(env_rec['work_id'], 'req-nonexistent-001') is None
+    _assert_recovered(env_rec)
+
+    # 4. Library.create_selection recovers first and rejects the reverted migration project.
+    env_sel = _setup_half_applied('half_selection')
+    with pytest.raises(ProjectNotFoundError):
+        env_sel['lib'].create_selection(
+            env_sel['unit_id'],
+            [{'block_id': env_sel['block_id'], 'start': 0, 'end': 17}],
+            project_id=env_sel['mig_pid'],
+        )
+    _assert_recovered(env_sel)
+    assert not (env_sel['lib'].state / 'selections.jsonl').exists()
+
+    # 5. Library.apply_review recovers first and rejects the reverted migration project without mutating curation.
+    env_rev = _setup_half_applied('half_review', save_review_draft=True)
+    with pytest.raises(ProjectNotFoundError):
+        env_rev['lib'].apply_review(
+            env_rev['work_id'],
+            ['bibliography.publisher'],
+            revision=env_rev['draft_ctx']['revision'],
+            expected_version=env_rev['draft_version'],
+            request_id='req-half-review-001',
+            project_id=env_rev['mig_pid'],
+            producer='reading_room_ui',
+        )
+    _assert_recovered(env_rev)
+    assert not (env_rev['lib'].state / 'curation.jsonl').exists()
+
+    # 6. Defense-in-depth: direct _writer_held=True calls into work_records preflight & record recover first.
+    env_pre = _setup_half_applied('half_preflight_direct')
+    with writer(env_pre['lib'].state):
+        with pytest.raises(ProjectNotFoundError):
+            work_records.preflight_project_activity(
+                env_pre['lib'],
+                env_pre['mig_pid'],
+                _writer_held=True,
+            )
+    _assert_recovered(env_pre)
+
+    env_act = _setup_half_applied('half_record_direct')
+    with writer(env_act['lib'].state):
+        with pytest.raises(ProjectNotFoundError):
+            work_records.record_project_activity(
+                env_act['lib'],
+                env_act['mig_pid'],
+                actor={'kind': 'user', 'id': 'local_user', 'name': 'Author'},
+                entry_type='author_note',
+                summary='Should recover before touching half-applied project.',
+                entry_id='wre_direct_half_001',
+                _writer_held=True,
+                _idempotent=True,
+            )
+    _assert_recovered(env_act)
+
+
+def test_duplicate_active_titles_create_new_record_instead_of_arbitrary_reuse(tmp_path):
+    """When 2+ active Projects or Series share a title and the plan omits an explicit ID, apply creates one new record instead of picking arbitrarily by store order."""
+    from book_library.storage import jsonl
+
+    # 1. Duplicate active standalone Projects both titled "Field Notes".
+    lib_proj = Library(tmp_path / 'dup_projects')
+    p1 = lib_proj.create_project(title='Field Notes')
+    p2 = lib_proj.create_project(title='Field Notes')
+    _seed_events(lib_proj, [
+        {'id': 'dp1', 'kind': 'used', 'project': 'Field Notes', 'evidence': 'E1'},
+        {'id': 'dp2', 'kind': 'used', 'project': 'field_notes', 'evidence': 'E2'},
+    ])
+    prop_proj = lib_proj.propose_usage_migration()
+    plan_proj = json.loads(Path(prop_proj['plan_path']).read_text(encoding='utf-8'))
+    by_label = {m['legacy_label']: m for m in plan_proj['mappings']}
+    for lbl in ('Field Notes', 'field_notes'):
+        assert by_label[lbl]['target']['project_id'] is None
+        assert by_label[lbl]['confidence'] == 'needs_review'
+        assert p1['id'] in by_label[lbl]['review_note']
+        assert p2['id'] in by_label[lbl]['review_note']
+
+    applied_proj = lib_proj.apply_usage_migration(prop_proj['plan_relative_path'], confirm=True)
+    assert applied_proj['applied'] is True
+    proj_receipt = applied_proj['receipt']
+    assert len(proj_receipt['created_project_ids']) == 1
+    assert proj_receipt['reused_project_ids'] == []
+    new_pid = proj_receipt['created_project_ids'][0]
+    assert new_pid not in (p1['id'], p2['id'])
+    migrated_events = jsonl(lib_proj.state / USAGE_FILENAME)
+    assert {e['project_id'] for e in migrated_events} == {new_pid}
+
+    # 2. Duplicate active Series both titled "Shared Series".
+    lib_ser = Library(tmp_path / 'dup_series')
+    s1 = lib_ser.create_series(title='Shared Series')
+    s2 = lib_ser.create_series(title='Shared Series')
+    _seed_events(lib_ser, [
+        {'id': 'ds1', 'kind': 'used', 'project': 'shared_series:2026-04-01', 'evidence': 'E1'},
+        {'id': 'ds2', 'kind': 'used', 'project': 'shared_series:2026-04-02', 'evidence': 'E2'},
+    ])
+    prop_ser = lib_ser.propose_usage_migration()
+    plan_ser = json.loads(Path(prop_ser['plan_path']).read_text(encoding='utf-8'))
+    ser_by_label = {m['legacy_label']: m for m in plan_ser['mappings']}
+    for lbl in ('shared_series:2026-04-01', 'shared_series:2026-04-02'):
+        assert ser_by_label[lbl]['target']['series_id'] is None
+        assert ser_by_label[lbl]['confidence'] == 'needs_review'
+        assert s1['id'] in ser_by_label[lbl]['review_note']
+        assert s2['id'] in ser_by_label[lbl]['review_note']
+
+    applied_ser = lib_ser.apply_usage_migration(prop_ser['plan_relative_path'], confirm=True)
+    assert applied_ser['applied'] is True
+    ser_receipt = applied_ser['receipt']
+    assert len(ser_receipt['created_series_ids']) == 1
+    assert ser_receipt['reused_series_ids'] == []
+    new_sid = ser_receipt['created_series_ids'][0]
+    assert new_sid not in (s1['id'], s2['id'])
+    assert len(ser_receipt['created_project_ids']) == 2
+    store_after = json.loads((lib_ser.state / PROJECTS_STORE_FILENAME).read_text(encoding='utf-8'))
+    for pid in ser_receipt['created_project_ids']:
+        assert store_after['projects'][pid]['series_id'] == new_sid
+
+    # Validate that explicit series_id=s1 and unset series_id (new series) are distinct parent identities,
+    # while two unset series_id entries with conflicting project casing still fail validation.
+    lib_val = Library(tmp_path / 'dup_series_val')
+    vs1 = lib_val.create_series(title='Shared Series')
+    lib_val.create_series(title='Shared Series')
+    _seed_events(lib_val, [
+        {'id': 'dv1', 'kind': 'used', 'project': 'shared_series:session-a', 'evidence': 'E1'},
+        {'id': 'dv2', 'kind': 'used', 'project': 'shared_series:session-b', 'evidence': 'E2'},
+    ])
+    prop_val = lib_val.propose_usage_migration()
+    val_path = Path(prop_val['plan_path'])
+    val_doc = json.loads(val_path.read_text(encoding='utf-8'))
+    # Conflicting capitalization under the same newly created series is rejected.
+    val_doc['mappings'][0]['target'] = {'parent_type': 'series', 'series_title': 'Shared Series', 'project_title': 'Session Alpha'}
+    val_doc['mappings'][1]['target'] = {'parent_type': 'series', 'series_title': 'Shared Series', 'project_title': 'session alpha'}
+    val_path.write_text(json.dumps(val_doc, indent=2) + '\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='Conflicting capitalization for new project title'):
+        lib_val.validate_usage_migration(prop_val['plan_relative_path'])
+    # Explicit series_id=vs1 is a separate parent from the new series (series_id=None), so it validates cleanly.
+    val_doc['mappings'][0]['target'] = {'parent_type': 'series', 'series_id': vs1['id'], 'project_title': 'Session Alpha'}
+    val_path.write_text(json.dumps(val_doc, indent=2) + '\n', encoding='utf-8')
+    assert lib_val.validate_usage_migration(prop_val['plan_relative_path'])['valid'] is True
+
+    # 3. Duplicate active course-scoped Projects both titled "Reading Response".
+    lib_course = Library(tmp_path / 'dup_course_projects')
+    course = lib_course.create_course(term='Spring 2029', title='Textual Seminar')
+    cp1 = lib_course.create_project(title='Reading Response', course_id=course['id'])
+    cp2 = lib_course.create_project(title='Reading Response', course_id=course['id'])
+    _seed_events(lib_course, [
+        {'id': 'dc1', 'kind': 'used', 'project': 'resp-one', 'evidence': 'E1'},
+        {'id': 'dc2', 'kind': 'used', 'project': 'resp-two', 'evidence': 'E2'},
+    ])
+    prop_course = lib_course.propose_usage_migration()
+    course_plan_path = Path(prop_course['plan_path'])
+    course_plan = json.loads(course_plan_path.read_text(encoding='utf-8'))
+    for entry in course_plan['mappings']:
+        entry['action'] = 'map'
+        entry['target'] = {
+            'parent_type': 'course',
+            'course_id': course['id'],
+            'project_title': 'Reading Response',
+        }
+    course_plan_path.write_text(json.dumps(course_plan, indent=2) + '\n', encoding='utf-8')
+    applied_course = lib_course.apply_usage_migration(prop_course['plan_relative_path'], confirm=True)
+    course_receipt = applied_course['receipt']
+    assert len(course_receipt['created_project_ids']) == 1
+    assert course_receipt['reused_project_ids'] == []
+    new_cpid = course_receipt['created_project_ids'][0]
+    assert new_cpid not in (cp1['id'], cp2['id'])
+    assert {e['project_id'] for e in jsonl(lib_course.state / USAGE_FILENAME)} == {new_cpid}
+
+    # 4. Positive control: strictly one active Project and one active Series (even with archived duplicates) still reuse.
+    lib_uniq = Library(tmp_path / 'unique_active_reuse')
+    p_uniq = lib_uniq.create_project(title='Solo Notes')
+    p_arch = lib_uniq.create_project(title='Solo Notes')
+    lib_uniq.archive_project(p_arch['id'])
+    s_uniq = lib_uniq.create_series(title='Solo Series')
+    s_arch = lib_uniq.create_series(title='Solo Series')
+    lib_uniq.archive_series(s_arch['id'])
+    _seed_events(lib_uniq, [
+        {'id': 'uq1', 'kind': 'used', 'project': 'solo-proj-legacy', 'evidence': 'E1'},
+        {'id': 'uq2', 'kind': 'used', 'project': 'solo-ser-legacy', 'evidence': 'E2'},
+    ])
+    prop_uniq = lib_uniq.propose_usage_migration()
+    uniq_plan_path = Path(prop_uniq['plan_path'])
+    uniq_plan = json.loads(uniq_plan_path.read_text(encoding='utf-8'))
+    uniq_by_label = {m['legacy_label']: m for m in uniq_plan['mappings']}
+    uniq_by_label['solo-proj-legacy']['action'] = 'map'
+    uniq_by_label['solo-proj-legacy']['target'] = {'parent_type': 'standalone', 'project_title': 'Solo Notes'}
+    uniq_by_label['solo-ser-legacy']['action'] = 'map'
+    uniq_by_label['solo-ser-legacy']['target'] = {
+        'parent_type': 'series',
+        'series_title': 'Solo Series',
+        'project_title': 'Opening Talk',
+    }
+    uniq_plan_path.write_text(json.dumps(uniq_plan, indent=2) + '\n', encoding='utf-8')
+    applied_uniq = lib_uniq.apply_usage_migration(prop_uniq['plan_relative_path'], confirm=True)
+    uniq_receipt = applied_uniq['receipt']
+    assert uniq_receipt['reused_project_ids'] == [p_uniq['id']]
+    assert uniq_receipt['reused_series_ids'] == [s_uniq['id']]
+    assert uniq_receipt['created_series_ids'] == []
+    assert len(uniq_receipt['created_project_ids']) == 1
