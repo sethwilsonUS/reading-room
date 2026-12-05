@@ -362,6 +362,7 @@ _SUMMARY_DETAIL_KEYS: frozenset[str] = frozenset({
     'conversation_id',
     'query',
     'engine',
+    'local_candidate',
     'location',
     'passage_id',
     'work_id',
@@ -621,9 +622,16 @@ def _project_cli_activity_summary(
         if cli_command == 'search' and entry.entry_type in ('agent_search', 'author_action'):
             raw_query = str(details.get('query') or '')
             exact = details.get('exact') is True
+            raw_local_candidate = str(details.get('local_candidate') or '')
             raw_engine = str(details.get('engine') or '')
-            engine_label = 'exact' if exact else (raw_engine or 'default')
-            engine_key: str | None = None if (exact or not raw_engine) else 'engine'
+            if exact:
+                engine_parts: list[tuple[str | None, str, int | None]] = [(None, 'exact', None)]
+            elif raw_local_candidate:
+                engine_parts = [(None, 'local:', None), ('local_candidate', raw_local_candidate, 80)]
+            else:
+                engine_label = raw_engine or 'default'
+                engine_key: str | None = None if not raw_engine else 'engine'
+                engine_parts = [(engine_key, engine_label, 40)]
             extra_parts: list[tuple[str | None, str, int | None]] = []
             if details.get('hybrid') is True:
                 extra_parts.append((None, ', hybrid' if details.get('hybrid_fusion') is True else ', exact-only rank fusion', None))
@@ -643,7 +651,7 @@ def _project_cli_activity_summary(
                     summary_text,
                     [
                         (None, 'CLI search (', None),
-                        (engine_key, engine_label, 40),
+                        *engine_parts,
                         *extra_parts,
                         (None, ') for "', None),
                         ('query', raw_query, 160),

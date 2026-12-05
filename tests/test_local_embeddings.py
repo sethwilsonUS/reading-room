@@ -682,7 +682,7 @@ def test_three_configuration_plan_comparison_report_and_cli(tmp_path, monkeypatc
         assert ('hybrid_rerank', 'local_hybrid_rerank:qwen3-embedding-0.6b') in comp_pairs
         assert ('hybrid_rerank', 'local_hybrid_rerank:arctic-embed-l-v2') in comp_pairs
 
-        # Invariant 1: no private query text leaks into comparisons or formatted report text!
+        # No private query text leaks into comparisons or formatted report text.
         rendered = evaluation_cli.format_report_text(report)
         assert 'Plan configurations: OpenAI-only (semantic)' in rendered
         assert 'Qwen/Qwen3-Embedding-0.6B' in rendered
@@ -2022,7 +2022,7 @@ def test_unreadable_dir_no_permission_leak_tampered_shard_sizes_and_streaming_st
             'window_max_tokens': spec.window_max_tokens,
             'window_overlap_tokens': spec.window_overlap_tokens,
             'passage_prefix': spec.passage_prefix,
-            'tokenizer': le.openai_windowing.REVISION,
+            'tokenizer': le.OFFLINE_TOKENIZER_REVISION,
         })
         cache.execute('INSERT OR REPLACE INTO segmentation VALUES(?, ?)', (sig, '[{"char_start": NaN}]'))
         cache.commit()
@@ -2320,3 +2320,399 @@ def test_reconciliation_agent_cli_eval_parity_two_pass_retention_deep_json_and_r
     assert str(cand_root) not in str(est_perm.value)
     monkeypatch.setattr(os, 'lstat', real_lstat)
     _ = capsys
+
+
+def test_p1_download_patterns_cold_offline_tokenizer_sharded_streaming_cjk_estimate_and_paused_journal(
+    tmp_path, monkeypatch
+):
+    from book_library import exact_index
+
+    _install_socket_guard(monkeypatch)
+    spec = le.get_candidate('arctic-embed-l-v2')
+
+    # 1. Required file patterns exclude unused ONNX/bin exports consistently across download, offline check, and load.
+    hub_calls: list[dict] = []
+    cache_dir = tmp_path / 'custom-hf-cache'
+    snap_dir = cache_dir / 'snapshots' / spec.revision
+
+    fake_hub = ModuleType('huggingface_hub')
+
+    def fake_snapshot_download(**kwargs):
+        hub_calls.append(dict(kwargs))
+        if kwargs.get('local_files_only'):
+            if snap_dir.is_dir():
+                return str(snap_dir)
+            raise FileNotFoundError('missing')
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        return str(snap_dir)
+
+    fake_hub.snapshot_download = fake_snapshot_download  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, 'huggingface_hub', fake_hub)
+    monkeypatch.setattr(le, '_package_available', lambda _name: True)
+
+    dl = le.download_candidate_model(
+        spec.id,
+        confirm_download=True,
+        cache_dir=cache_dir,
+        free_space=lambda _p: 50_000_000_000,
+    )
+    assert dl['downloaded'] is True
+    assert le.is_candidate_downloaded(spec.id, cache_dir=cache_dir) is True
+    assert len(hub_calls) >= 2
+    for call in hub_calls:
+        assert call['cache_dir'] == str(cache_dir)
+        assert '*.safetensors' in call['allow_patterns']
+        assert 'onnx/*' in call['ignore_patterns']
+        assert '*.onnx' in call['ignore_patterns']
+        assert '*.onnx_data' in call['ignore_patterns']
+    assert hub_calls[0]['allow_patterns'] == hub_calls[1]['allow_patterns']
+    assert hub_calls[0]['ignore_patterns'] == hub_calls[1]['ignore_patterns']
+
+    # 2. Cold TIKTOKEN_CACHE_DIR + blocked sockets: both _window_passage fallback AND slow SentenceTransformer tokenizer stay strictly offline.
+    cold_tiktoken = tmp_path / 'empty-tiktoken-cache'
+    cold_tiktoken.mkdir()
+    monkeypatch.setenv('TIKTOKEN_CACHE_DIR', str(cold_tiktoken))
+    for bad_mode in ('raise', 'none'):
+        class _ColdSlowTokenizer:
+            def __call__(self, text, add_special_tokens=True, return_offsets_mapping=False, truncation=False, _m=bad_mode):
+                if return_offsets_mapping:
+                    if _m == 'raise':
+                        raise NotImplementedError('no fast offsets')
+                    return {'input_ids': [1, 2], 'offset_mapping': None}
+                return {'input_ids': list(range(max(1, len(text.split()))))}
+
+        st_enc = le.SentenceTransformersLocalEncoder(spec, cache_dir=cache_dir)
+        st_enc._model = type('_FakeModel', (), {'tokenizer': _ColdSlowTokenizer()})()
+        cold_offsets = st_enc.token_offsets('山川 river dawn')
+        assert cold_offsets and cold_offsets[0][0] == 0 and cold_offsets[-1][1] == len('山川 river dawn')
+
+    root = tmp_path / 'p1-books'
+    cjk_text = '山川河流与古典注疏的细致阅读。' * 4000  # 60,000 CJK chars!
+    b1 = docx(root / 'B1' / 'B1.docx', [('Heading1', 'CJK'), cjk_text])
+    b2 = docx(root / 'B2' / 'B2.docx', [('Heading1', 'River'), 'Copper birds gather beside the river at dawn.'])
+    b3 = docx(root / 'B3' / 'B3.docx', [('Heading1', 'Bridge'), 'Silver lanterns light the narrow stone bridge.'])
+    lib = seed(root, [
+        {'title': 'CJK Treatise', 'author': 'A. Example', 'paths': [b1]},
+        {'title': 'River Notes', 'author': 'B. Example', 'paths': [b2]},
+        {'title': 'Bridge Notes', 'author': 'C. Example', 'paths': [b3]},
+    ])
+    enc = FakeLocalEncoder(spec)
+    works = sorted(lib.books(), key=lambda w: w['title'])
+    cjk_wid = next(w['id'] for w in works if w['title'] == 'CJK Treatise')
+    river_wid = next(w['id'] for w in works if w['title'] == 'River Notes')
+
+    # 3. Direct sharded streaming: estimate/build on a single work NEVER calls ShardedConnection.execute()!
+    orig_sharded_execute = exact_index.ShardedConnection.execute
+
+    def forbid_sharded_full_execute(self, sql, params=()):
+        raise AssertionError(f'Local embeddings must stream work shards directly, not call ShardedConnection.execute: {sql}')
+
+    monkeypatch.setattr(exact_index.ShardedConnection, 'execute', forbid_sharded_full_execute)
+    est_cjk = le.estimate_local_candidate_disk(lib, spec.id, work_ids=[cjk_wid])
+    # 4. CJK window & peak disk estimate MUST NOT underestimate actual built windows or final storage!
+    built_cjk = le.build_local_candidate_index(lib, spec.id, encoder=enc, work_ids=[cjk_wid])
+    monkeypatch.setattr(exact_index.ShardedConnection, 'execute', orig_sharded_execute)
+
+    actual_cjk_windows = built_cjk['windows']
+    actual_cjk_storage = built_cjk['metrics']['total_storage_bytes']
+    assert actual_cjk_windows >= 50
+    assert est_cjk['estimated_windows'] >= actual_cjk_windows
+    assert est_cjk['estimated_peak_bytes'] >= actual_cjk_storage
+
+    # Live post-windowing disk check refuses before shard/cache commit if free space shrinks mid-build.
+    free_calls = {'n': 0}
+
+    def shrinking_free_space(_p):
+        free_calls['n'] += 1
+        # First two preflight checks pass; third check inside work loop after windowing triggers InsufficientDiskSpace!
+        if free_calls['n'] <= 2:
+            return 50_000_000_000
+        return le.DEFAULT_SAFETY_MARGIN_BYTES + 1024
+
+    with pytest.raises(le.InsufficientDiskSpace):
+        le.build_local_candidate_index(
+            lib,
+            spec.id,
+            encoder=enc,
+            work_ids=[river_wid],
+            force=True,
+            free_space=shrinking_free_space,
+        )
+
+    # 5. ADR 0009: pausing build after work 1 writes its shard MUST keep work 1's shard build journal
+    #    so compact_local_candidates(apply=True) cleanly reclaims the orphaned shard (never leaving it unowned)!
+    qwen_spec = le.get_candidate('qwen3-embedding-0.6b')
+    qwen_enc = FakeLocalEncoder(qwen_spec)
+    qwen_root = lib.state / 'semantic' / 'local-candidates' / qwen_spec.id
+    pause_state = {'checks': 0}
+
+    def pause_after_first_work():
+        pause_state['checks'] += 1
+        # Work 1 passes pre-work check + batch check; pause right as work 2 starts (after work 1's shard is written).
+        return pause_state['checks'] <= 2
+
+    with pytest.raises(RuntimeError, match='paused'):
+        le.build_local_candidate_index(
+            lib,
+            qwen_spec.id,
+            encoder=qwen_enc,
+            work_ids=[river_wid, next(w['id'] for w in works if w['title'] == 'Bridge Notes')],
+            should_continue=pause_after_first_work,
+        )
+    # Work 1's shard files AND its operations/shard-*.json journal exist while current.json does not!
+    assert not (qwen_root / 'current.json').exists()
+    # Finding 12 check: read-only status/coverage after interrupted first build MUST NOT create readers.lock!
+    assert not (qwen_root / 'readers.lock').exists()
+    cov_interrupted = le.local_candidate_coverage(lib, qwen_spec.id)
+    assert cov_interrupted['state'] == 'not_built'
+    assert not (qwen_root / 'readers.lock').exists()
+
+    orphan_shards_before = list((qwen_root / 'shards').glob('locshard_*.usearch'))
+    orphan_ops_before = list((qwen_root / 'operations').glob('shard-*.json'))
+    assert len(orphan_shards_before) == 1
+    assert len(orphan_ops_before) == 1
+
+    comp_reclaim = le.compact_local_candidates(lib, apply=True)
+    assert comp_reclaim['candidates'][qwen_spec.id]['applied'] is True
+    assert list((qwen_root / 'shards').glob('locshard_*')) == []
+    assert list((qwen_root / 'operations').glob('shard-*.json')) == []
+
+
+def test_p2_integrity_cache_stale_exclusion_subset_unavailability_cache_dir_hub_env_ancestors_ro_lock_and_work_record(
+    tmp_path, monkeypatch
+):
+    _install_socket_guard(monkeypatch)
+    monkeypatch.delenv('LIBRARY_AGENT_NAME', raising=False)
+    monkeypatch.delenv('LIBRARY_PROJECT', raising=False)
+    le.clear_shard_verification_cache()
+
+    # 10 & 11. Ancestor symlink check rejects link/leaf even when leaf exists; Hub env precedence honored!
+    real_base = tmp_path / 'real-cache-base'
+    (real_base / 'leaf').mkdir(parents=True)
+    link_parent = tmp_path / 'link-parent'
+    link_parent.symlink_to(real_base, target_is_directory=True)
+    with pytest.raises(ValueError, match='ordinary directory'):
+        le._validate_cache_dir(link_parent / 'leaf')
+
+    monkeypatch.delenv('HF_HUB_CACHE', raising=False)
+    monkeypatch.delenv('HUGGINGFACE_HUB_CACHE', raising=False)
+    monkeypatch.delenv('HF_HOME', raising=False)
+    monkeypatch.delenv('XDG_CACHE_HOME', raising=False)
+    xdg_dir = tmp_path / 'xdg-cache'
+    xdg_dir.mkdir()
+    monkeypatch.setenv('XDG_CACHE_HOME', str(xdg_dir))
+    assert le._default_hf_cache_dir() == xdg_dir / 'huggingface' / 'hub'
+    hf_home = tmp_path / 'hf-home'
+    hf_home.mkdir()
+    monkeypatch.setenv('HF_HOME', str(hf_home))
+    assert le._default_hf_cache_dir() == hf_home / 'hub'
+    legacy_hub = tmp_path / 'legacy-hub'
+    legacy_hub.mkdir()
+    monkeypatch.setenv('HUGGINGFACE_HUB_CACHE', str(legacy_hub))
+    assert le._default_hf_cache_dir() == legacy_hub
+    probed_paths: list[Path] = []
+    hub_calls: list[dict] = []
+    spec = le.get_candidate('qwen3-embedding-0.6b')
+    snap_legacy = legacy_hub / 'snapshots' / spec.revision
+    fake_hub = ModuleType('huggingface_hub')
+
+    def spy_snapshot_download(**kwargs):
+        hub_calls.append(dict(kwargs))
+        if kwargs.get('local_files_only'):
+            if snap_legacy.is_dir():
+                return str(snap_legacy)
+            raise FileNotFoundError('missing')
+        snap_legacy.mkdir(parents=True, exist_ok=True)
+        return str(snap_legacy)
+
+    fake_hub.snapshot_download = spy_snapshot_download  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, 'huggingface_hub', fake_hub)
+    monkeypatch.setattr(le, '_package_available', lambda _name: True)
+
+    def spy_free(path):
+        probed_paths.append(Path(path))
+        return 50_000_000_000
+
+    le.download_candidate_model(spec.id, confirm_download=True, free_space=spy_free)
+    assert probed_paths[-1] == legacy_hub
+    assert hub_calls[-1]['cache_dir'] == str(legacy_hub)
+
+    # Seed 2-book synthetic library for Findings 6, 7, 8, 9, 12, 13, 14!
+    root = tmp_path / 'p2-books'
+    b1 = docx(root / 'B1' / 'B1.docx', [('Heading1', 'River'), 'Copper birds gather beside the river at dawn.'])
+    b2 = docx(root / 'B2' / 'B2.docx', [('Heading1', 'Bridge'), 'Silver lanterns glow over the stone bridge at dusk.'])
+    lib = seed(root, [
+        {'title': 'River Chronicle', 'author': 'A. Example', 'paths': [b1]},
+        {'title': 'Bridge Chronicle', 'author': 'B. Example', 'paths': [b2]},
+    ])
+    enc = FakeLocalEncoder(spec)
+    custom_cache = tmp_path / 'persisted-cache'
+    custom_cache.mkdir()
+    built = le.build_local_candidate_index(lib, spec.id, encoder=enc, cache_dir=custom_cache)
+    cand_root = lib.state / 'semantic' / 'local-candidates' / spec.id
+    assert built['model_cache_dir'] == str(custom_cache)
+    wid1 = next(w['id'] for w in lib.books() if w['title'] == 'River Chronicle')
+    wid2 = next(w['id'] for w in lib.books() if w['title'] == 'Bridge Chronicle')
+
+    # 6. Verified shard integrity stamp cache: repeated coverage + search only SHA-256 hashes each shard ONCE!
+    le.clear_shard_verification_cache()
+    hash_calls = {'n': 0}
+    real_sha256 = le._sha256_file
+
+    def counting_sha256(path):
+        hash_calls['n'] += 1
+        return real_sha256(path)
+
+    monkeypatch.setattr(le, '_sha256_file', counting_sha256)
+    assert le.local_candidate_coverage(lib, spec.id)['state'] == 'ready'
+    assert hash_calls['n'] == 2
+    assert le.local_candidate_coverage(lib, spec.id)['state'] == 'ready'
+    assert le.search_local_candidate(lib, 'copper birds', candidate_id=spec.id, encoder=enc)
+    assert le.search_local_candidate(lib, 'silver lanterns', candidate_id=spec.id, encoder=enc)
+    assert hash_calls['n'] == 2  # Zero redundant full-file re-hashes!
+    # Touching mtime invalidates stamp cache and triggers re-verification!
+    idx1 = cand_root / built['works'][wid1]['index_file']
+    os.utime(idx1, (1_700_000_000, 1_700_000_000))
+    assert le.local_candidate_coverage(lib, spec.id)['state'] == 'ready'
+    assert hash_calls['n'] == 3
+    monkeypatch.setattr(le, '_sha256_file', real_sha256)
+
+    # 9. Persisted & explicit --cache-dir propagation through search and eval CLI!
+    seen_cache_dirs: list[Path | None] = []
+    orig_resolve_enc = le.resolve_encoder
+
+    def spy_resolve_enc(cid, *, encoder=None, device=None, cache_dir=None):
+        seen_cache_dirs.append(cache_dir)
+        return orig_resolve_enc(cid, encoder=enc, device=device, cache_dir=cache_dir)
+
+    monkeypatch.setattr(le, 'resolve_encoder', spy_resolve_enc)
+    # First uncached query without explicit --cache-dir inherits persisted model_cache_dir from current.json!
+    cli_run(parser().parse_args(['--root', str(lib.root), 'search', 'persisted cache query', '--local-candidate', spec.id]))
+    assert seen_cache_dirs[-1] == custom_cache
+    # Explicit --cache-dir overrides persisted model_cache_dir on search and eval run!
+    explicit_cache = tmp_path / 'explicit-cache'
+    explicit_cache.mkdir()
+    cli_run(parser().parse_args([
+        '--root', str(lib.root), 'search', 'explicit cache query',
+        '--local-candidate', spec.id, '--cache-dir', str(explicit_cache),
+    ]))
+    assert seen_cache_dirs[-1] == explicit_cache
+    with pytest.raises(ValueError, match='--local-candidate'):
+        cli_run(parser().parse_args(['--root', str(lib.root), 'search', 'bad cache flag', '--cache-dir', str(explicit_cache)]))
+    with pytest.raises(ValueError, match='--cache-dir'):
+        cli_run(parser().parse_args(['--root', str(lib.root), 'eval', 'status', '--cache-dir', str(explicit_cache)]))
+
+    p_river = lib.search('copper birds', engine='exact')['direct'][0]['id']
+    ev.add_query(lib, 'eval explicit cache query', query_type='direct', relevant_passage_ids=[p_river], status='approved', populate_candidates=False)
+    cli_run(parser().parse_args([
+        '--root', str(lib.root), 'eval', 'run',
+        '--engine', f'local_hybrid_rerank:{spec.id}',
+        '--cache-dir', str(explicit_cache),
+        '--resamples', '0', '--no-save', '--json',
+    ]))
+    assert seen_cache_dirs[-1] == explicit_cache
+    monkeypatch.setattr(le, 'resolve_encoder', orig_resolve_enc)
+
+    # 12. Read-only readers.lock (O_RDONLY) succeeds even on a read-only cand_root + read-only readers.lock!
+    if os.geteuid() != 0:
+        rlock = cand_root / 'readers.lock'
+        os.chmod(rlock, 0o400)
+        os.chmod(cand_root, 0o500)
+        try:
+            with le._candidate_reader(cand_root, create=False) as locked:
+                assert locked is True
+            assert le.local_candidate_coverage(lib, spec.id)['state'] == 'ready'
+        finally:
+            os.chmod(cand_root, 0o700)
+            os.chmod(rlock, 0o600)
+
+    # 14. Work record persists local_candidate in details + summary AND supports surgical export redaction!
+    course = lib.create_course(term='Spring 2027', title='Local Search Seminar')
+    proj = lib.create_project(title='Local Candidate Project', course_id=course['id'])
+    lib.set_project_work_record(proj['id'], enabled=True)
+    with le.use_local_encoder(spec.id, enc):
+        cli_run(parser().parse_args([
+            '--root', str(lib.root), 'search', 'SecretLocalQuery99',
+            '--local-candidate', spec.id, '--hybrid', '--project', proj['id'],
+        ]))
+        cli_run(parser().parse_args([
+            '--root', str(lib.root), 'search', 'plain exact query',
+            '--exact', '--project', proj['id'],
+        ]))
+    wr_entries = lib.project_work_record(proj['id'])['entries']
+    lc_entry = next(e for e in wr_entries if e['details'].get('query') == 'SecretLocalQuery99')
+    ex_entry = next(e for e in wr_entries if e['details'].get('query') == 'plain exact query')
+    assert lc_entry['details']['local_candidate'] == spec.id
+    assert f'local:{spec.id}' in lc_entry['summary']
+    assert 'local_candidate' not in ex_entry['details']
+
+    # Surgical export redaction of details.query AND details.local_candidate hides only targeted tokens!
+    q_val = lc_entry['details']['query']
+    lib.redact_work_record_entry(
+        proj['id'],
+        entry_id=lc_entry['entry_id'],
+        field='details.query',
+        start=0,
+        end=len(q_val),
+        reason='Hide private local search query',
+        export_scope='redacted',
+    )
+    lib.redact_work_record_entry(
+        proj['id'],
+        entry_id=lc_entry['entry_id'],
+        field='details.local_candidate',
+        start=0,
+        end=len(spec.id),
+        reason='Hide model identifier',
+        export_scope='redacted',
+    )
+    exp_html = lib.export_work_record(proj['id'], fmt='html', export_scope='redacted')['content']
+    exp_md = lib.export_work_record(proj['id'], fmt='markdown', export_scope='redacted')['content']
+    for rendered in (exp_html, exp_md):
+        assert 'SecretLocalQuery99' not in rendered
+        assert spec.id not in rendered
+        assert 'CLI search (local:' in rendered  # Surgical redaction preserved surrounding template!
+
+    # 7. Retitling Book 1 + sync(semantic=False) excludes stale Book 1 hits while keeping unchanged Book 2 searchable!
+    lib.annotate(wid1, {'field': 'title', 'value': 'River Chronicle Revised', 'evidence': 'Title update', 'origin': 'user', 'status': 'confirmed'})
+    lib.sync(semantic=False)
+    assert le.local_candidate_coverage(lib, spec.id)['state'] == 'pending_update'
+    hits_after_retitle = le.search_local_candidate(lib, 'copper birds and silver lanterns', candidate_id=spec.id, encoder=enc)
+    assert hits_after_retitle
+    assert all(h['work_id'] == wid2 for h in hits_after_retitle)
+    assert all(h['work_id'] != wid1 for h in hits_after_retitle)
+
+    # 8 & 13. Subset built ONLY on wid1: once wid1 becomes stale/retitled, local hybrid search MUST NOT
+    #         claim hybrid_fusion=True on remaining books and eval MUST fail closed; also subset warning
+    #         reports actual provider status (never assuming OpenAI covers the whole library when disabled!).
+    le.build_local_candidate_index(lib, spec.id, encoder=enc, work_ids=[wid1])
+    with le.use_local_encoder(spec.id, enc):
+        rep_subset = ev.evaluate_golden_set(
+            lib,
+            engines=['semantic', f'local_hybrid_rerank:{spec.id}'],
+            ks=(1, 5),
+            resamples=0,
+            strict=False,
+            save=False,
+        )
+        subset_warns = ' '.join(rep_subset['warnings'])
+        assert 'while OpenAI covers the whole library' not in subset_warns
+        assert 'did not complete evaluation' in subset_warns
+
+    # Now retitle wid1 again so the ONLY book in the built subset is stale!
+    lib.annotate(wid1, {'field': 'title', 'value': 'River Chronicle Third', 'evidence': 'Title update 2', 'origin': 'user', 'status': 'confirmed'})
+    lib.sync(semantic=False)
+    with le.use_local_encoder(spec.id, enc):
+        res_stale_subset = lib.search('silver lanterns', local_candidate=spec.id, hybrid=True, rerank=True, reranker='lexical')
+        assert res_stale_subset['direct']  # Exact search still finds Book 2!
+        assert res_stale_subset['hybrid']['hybrid_fusion'] is False
+        assert any('no usable up-to-date indexed works' in w for w in res_stale_subset['warnings'])
+        with pytest.raises(ValueError, match='no usable up-to-date indexed works'):
+            ev.evaluate_golden_set(
+                lib,
+                engines=[f'local_hybrid_rerank:{spec.id}'],
+                ks=(1, 5),
+                resamples=0,
+                strict=True,
+                save=False,
+            )

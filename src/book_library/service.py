@@ -1601,16 +1601,20 @@ class Library:
         data=json.loads(row['data']); text=row['text']
         return {'id':row['id'],'work_id':row['work_id'],'section_id':row['section_id'],'title':w['title'],'edition':w.get('metadata',{}).get('edition'),'attribution':row['attribution'],'attribution_scope':data.get('attribution_scope','section'),'location':data['location'][:2000],'text':text[:700]+('…' if len(text)>700 else ''),'reason':'Exact text match','limitations':data.get('limitations',[]),'source_paths':data['source_paths'],'heading':row['heading'][:500]+('…' if len(row['heading'])>500 else ''),'score':0,'text_type':data.get('text_type','unknown'),'text_types':data.get('text_types',[data.get('text_type','unknown')]),'text_type_status':data.get('text_type_status','unknown'),'segments':data.get('segments',[]),**({'notes':data['notes']} if 'notes' in data else {}),**({'ocr':data['ocr']} if 'ocr' in data else {})}
 
-    def search(self,query,focus=None,mode=None,filters=None,limit=12,connections=5,engine=None,*,hybrid=None,rerank=None,reranker=None,reranker_model=None,rrf_k=None,rerank_top_n=None,_require_semantic=False,local_candidate=None):
+    def search(self,query,focus=None,mode=None,filters=None,limit=12,connections=5,engine=None,*,hybrid=None,rerank=None,reranker=None,reranker_model=None,rrf_k=None,rerank_top_n=None,_require_semantic=False,local_candidate=None,local_candidate_cache_dir=None):
         if mode is not None and mode not in ('focused','balanced','exploratory'): raise ValueError('Unknown search mode.')
         if not query.strip() or len(query)>1500: raise ValueError('Enter a query of 1–1500 characters.')
         if hybrid is not None and type(hybrid) is not bool: raise ValueError('Hybrid fusion option must be true or false.')
         if rerank is not None and type(rerank) is not bool: raise ValueError('Local rerank option must be true or false.')
+        if local_candidate_cache_dir is not None and local_candidate is None:
+            raise ValueError('Do not pass local_candidate_cache_dir without local_candidate.')
         if local_candidate is not None:
             if engine is not None:
                 raise ValueError('Do not combine local_candidate with an explicit --exact or --engine option.')
-            from .local_embeddings import get_candidate
+            from .local_embeddings import _validate_cache_dir, get_candidate
             get_candidate(local_candidate)
+            if local_candidate_cache_dir is not None:
+                _validate_cache_dir(local_candidate_cache_dir)
         filters=filters or {}
         if any(k not in ('subject','form','book','author','scripture','text_type') for k in filters): raise ValueError('Unknown filter.')
         if filters.get('text_type'):
@@ -1785,17 +1789,31 @@ class Library:
         if local_candidate is not None or use_full or engine in ('local','openai'):
             try:
                 if local_candidate is not None:
-                    from .local_embeddings import local_candidate_coverage, search_local_candidate
+                    from .local_embeddings import capture_local_search_meta, local_candidate_coverage, search_local_candidate
                     semcoverage={'candidate_id':local_candidate,'state':'error','local_only':True}
                     semcoverage=local_candidate_coverage(self,local_candidate)
-                    semantic_results=search_local_candidate(self,query,candidate_id=local_candidate,limit=60)
+                    with capture_local_search_meta() as local_meta:
+                        semantic_results=search_local_candidate(
+                            self,
+                            query,
+                            candidate_id=local_candidate,
+                            limit=60,
+                            cache_dir=local_candidate_cache_dir,
+                            work_ids=sorted(eligibility) if eligibility else None,
+                        ) if eligibility else []
                     if semcoverage.get('pending'):warnings.append(f'Local embedding candidate "{local_candidate}" has pending changes; exact search includes the current text index. Stale semantic candidates are excluded.')
-                    if not semantic_results and int(semcoverage.get('coverage_books') or 0)<=0:
+                    local_skipped=bool(
+                        not eligibility
+                        or local_meta.get('skipped')
+                        or (not local_meta.get('executed') and not semantic_results)
+                        or int(local_meta.get('usable_works') or 0)<=0
+                    )
+                    if local_skipped:
                         semantic_active=False
                         if _require_semantic:
-                            raise ValueError(f'Local embedding candidate "{local_candidate}" has no indexed books; hybrid evaluation requires active semantic coverage.')
+                            raise ValueError(f'Local embedding candidate "{local_candidate}" has no usable up-to-date indexed works; hybrid evaluation requires active semantic coverage.')
                         if use_hybrid_pipeline:
-                            warnings.append(f'Hybrid semantic fusion skipped because local embedding candidate "{local_candidate}" has no indexed books; exact search remains active.')
+                            warnings.append(f'Hybrid semantic fusion skipped because local embedding candidate "{local_candidate}" has no usable up-to-date indexed works; exact search remains active.')
                     else:
                         semantic_active=True
                 elif use_full:

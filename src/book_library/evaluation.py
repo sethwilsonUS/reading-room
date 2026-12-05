@@ -2601,7 +2601,13 @@ def _make_local_dense_runner(candidate_id: str) -> Callable[[Any, str, int, dict
 
         spec = le.get_candidate(candidate_id)
         started = time.perf_counter()
-        raw = le.search_local_candidate(lib, query, candidate_id=spec.id, limit=max(top_k, 10))
+        raw = le.search_local_candidate(
+            lib,
+            query,
+            candidate_id=spec.id,
+            limit=max(top_k, 10),
+            cache_dir=options.get('cache_dir'),
+        )
         elapsed_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
         deduped_raw: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
@@ -2686,6 +2692,8 @@ def _make_local_hybrid_runner(candidate_id: str, *, rerank: bool) -> Callable[[A
             'rerank': rerank,
             '_require_semantic': True,
         }
+        if options.get('cache_dir') is not None:
+            search_kwargs['local_candidate_cache_dir'] = options['cache_dir']
         if options.get('rrf_k') is not None:
             search_kwargs['rrf_k'] = options['rrf_k']
         if rerank:
@@ -3267,9 +3275,11 @@ def evaluate_golden_set(
     reranker_model: str | None = None,
     rrf_k: int | None = None,
     rerank_top_n: int | None = None,
+    cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run retrieval evaluation across registered engines and save the report privately."""
     from . import hybrid as hybrid_mod
+    from . import local_embeddings as le
     from . import rerank as rerank_mod
 
     if not ks or any(not _is_real_int(k) or k <= 0 or k > 200 for k in ks):
@@ -3290,6 +3300,7 @@ def evaluate_golden_set(
     validated_rrf_k = hybrid_mod.validate_rrf_k(rrf_k) if rrf_k is not None else None
     validated_rerank_top_n = hybrid_mod.validate_rerank_top_n(rerank_top_n) if rerank_top_n is not None else None
     validated_reranker_model = rerank_mod._validate_model_name(reranker_model) if reranker_model is not None else None
+    validated_cache_dir = le._validate_cache_dir(cache_dir) if cache_dir is not None else None
     validated_reranker_label: str | None = None
     effective_reranker_opt = reranker
     if reranker is not None or validated_reranker_model is not None:
@@ -3342,6 +3353,8 @@ def evaluate_golden_set(
         runner_options['rrf_k'] = validated_rrf_k
     if validated_rerank_top_n is not None:
         runner_options['rerank_top_n'] = validated_rerank_top_n
+    if validated_cache_dir is not None:
+        runner_options['cache_dir'] = validated_cache_dir
 
     engine_reports: dict[str, Any] = {}
     answerable_by_engine: dict[str, dict[str, dict[str, Any]]] = {}
@@ -3697,14 +3710,56 @@ def evaluate_golden_set(
     openai_only_ok = _engine_succeeded('semantic', require_openai=True)
     openai_hr_ok = _engine_succeeded('hybrid_rerank', require_openai=True)
 
-    # Warn if ANY partial --work-id local subset engine is compared alongside whole-library OpenAI.
-    if 'semantic' in engine_reports or 'hybrid_rerank' in engine_reports:
-        for eng_name in all_local_engines:
-            idx_m = engine_reports[eng_name].get('index_metrics') or {}
-            if idx_m.get('scoped_work_ids') is not None:
+    # Warn honestly whenever any partial --work-id local subset engine is evaluated, describing
+    # the observed comparison engine and its actual indexed/eligible coverage (never assuming OpenAI
+    # covers the whole library when disabled, pending, historical local, or excluding local-only works).
+    comparison_provider_notes: list[str] = []
+    for prov_name in ('semantic', 'hybrid_rerank'):
+        if prov_name not in engine_reports:
+            continue
+        prov_rep = engine_reports[prov_name]
+        prov_meta = prov_rep.get('metadata') if isinstance(prov_rep.get('metadata'), dict) else {}
+        prov_idx = prov_rep.get('index_metrics') if isinstance(prov_rep.get('index_metrics'), dict) else {}
+        prov_engine = prov_meta.get('semantic_engine') or prov_idx.get('engine')
+        prov_cov = prov_meta.get('coverage_books') if _is_real_int(prov_meta.get('coverage_books')) else prov_idx.get('coverage_books')
+        prov_tot = prov_meta.get('total_books') if _is_real_int(prov_meta.get('total_books')) else prov_idx.get('total_books')
+        prov_local_only = prov_meta.get('local_only_skipped_books')
+        prov_pending = bool(prov_meta.get('pending'))
+        if _engine_succeeded(prov_name) and _is_real_int(prov_cov) and _is_real_int(prov_tot):
+            eng_label = str(prov_engine) if prov_engine else 'configured semantic'
+            qualifiers: list[str] = []
+            if _is_real_int(prov_local_only) and prov_local_only > 0:
+                qualifiers.append(f'{prov_local_only} local-only excluded')
+            if prov_pending:
+                qualifiers.append('pending update')
+            q_str = f' ({", ".join(qualifiers)})' if qualifiers else ''
+            comparison_provider_notes.append(f'"{prov_name}" ({eng_label}) covers {prov_cov}/{prov_tot} books{q_str}')
+        elif _engine_succeeded(prov_name):
+            eng_label = str(prov_engine) if prov_engine else 'configured semantic'
+            comparison_provider_notes.append(f'"{prov_name}" ({eng_label}) evaluated with unreported book coverage')
+        else:
+            comparison_provider_notes.append(f'"{prov_name}" did not complete evaluation')
+
+    for eng_name in all_local_engines:
+        idx_m = engine_reports[eng_name].get('index_metrics') or {}
+        if idx_m.get('scoped_work_ids') is not None:
+            subset_count = len(idx_m['scoped_work_ids'])
+            cov_total = idx_m.get('total_books')
+            scope_desc = (
+                f'{subset_count} of {cov_total} library books'
+                if _is_real_int(cov_total) and cov_total > 0
+                else f'{subset_count} selected works'
+            )
+            if comparison_provider_notes:
+                prov_summary = '; '.join(comparison_provider_notes)
                 warnings.append(
-                    f'Engine "{eng_name}" covers only a work subset ({len(idx_m["scoped_work_ids"])} selected works) '
-                    'while OpenAI covers the whole library; rebuild without --work-id for a full-library comparison.'
+                    f'Engine "{eng_name}" covers only a work subset ({scope_desc}), whereas {prov_summary}; '
+                    'rebuild without --work-id for a full-library comparison.'
+                )
+            else:
+                warnings.append(
+                    f'Engine "{eng_name}" covers only a work subset ({scope_desc}); '
+                    'rebuild without --work-id for a full-library comparison.'
                 )
 
     plan_configurations = {
@@ -3804,6 +3859,7 @@ def compare_plan_configurations(
     reranker_model: str | None = None,
     rrf_k: int | None = None,
     rerank_top_n: int | None = None,
+    cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run the three-configuration plan comparison (OpenAI-only, OpenAI + fusion + rerank, Local + fusion + rerank).
 
@@ -3871,6 +3927,7 @@ def compare_plan_configurations(
         reranker_model=reranker_model,
         rrf_k=rrf_k,
         rerank_top_n=rerank_top_n,
+        cache_dir=cache_dir,
     )
 
 

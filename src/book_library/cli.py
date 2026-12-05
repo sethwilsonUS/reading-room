@@ -37,6 +37,7 @@ def parser():
     intake.add_argument('--ai-permission-origin',choices=['institutional_license','publisher_terms','user_choice','intake_default'],default=None,help='Origin recorded with the source AI processing permission')
     intake.add_argument('--confirm-less-restrictive',action='store_true',help='Explicitly confirm changing a local-only default or source to external-allowed')
     search=sub.add_parser('search'); search.add_argument('query'); search.add_argument('--focus'); search.add_argument('--mode',choices=['focused','balanced','exploratory'],default=None); search.add_argument('--filter',action='append',default=[]); search.add_argument('--limit',type=int,default=12); search.add_argument('--connections',type=int,default=5); engine=search.add_mutually_exclusive_group(); engine.add_argument('--engine',choices=['local','openai']); engine.add_argument('--exact',action='store_true',help='Wholly local exact-text search'); engine.add_argument('--semantic',action='store_true',help='Explicitly opt into authorized semantic search in agent mode'); engine.add_argument('--local-candidate',default=None,help='Search using a built on-device local embedding candidate (never sends text off-device)')
+    search.add_argument('--cache-dir',type=Path,default=None,help='With --local-candidate: optional local Hugging Face cache directory for downloaded weights')
     search.add_argument('--hybrid',action=argparse.BooleanOptionalAction,default=None,help='Feature-flagged exact + semantic rank fusion (default: off unless enabled in library config)')
     search.add_argument('--rerank',action=argparse.BooleanOptionalAction,default=None,help='Feature-flagged on-device local reranking of top candidates (default: off)')
     search.add_argument('--reranker',default=None,help='Local reranker backend (default: lexical; optional: fastembed, cross-encoder)')
@@ -355,7 +356,10 @@ def run(args):
                 if '=' not in f: raise ValueError('Filter syntax: subject=value, form=value, book=value, author=value, scripture=value, text_type=value')
                 k,v=f.split('=',1);filters[k]=v
             hybrid_options={}
+            if args.cache_dir is not None and args.local_candidate is None:
+                raise ValueError('`search --cache-dir` applies only together with `--local-candidate`.')
             if args.local_candidate is not None: hybrid_options['local_candidate']=args.local_candidate
+            if args.cache_dir is not None: hybrid_options['local_candidate_cache_dir']=args.cache_dir
             if args.hybrid is not None: hybrid_options['hybrid']=args.hybrid
             if args.rerank is not None: hybrid_options['rerank']=args.rerank
             if args.reranker is not None: hybrid_options['reranker']=args.reranker

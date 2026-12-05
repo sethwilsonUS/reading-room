@@ -42,6 +42,7 @@ def add_parser(subparsers):
     command.add_argument('--engine', action='append', default=[], help='run: registered engine name to evaluate (repeatable; default exact)')
     command.add_argument('--plan-comparison', action='store_true', help='run: compare all three planned configurations (OpenAI-only, OpenAI + fusion + rerank, Local + fusion + rerank)')
     command.add_argument('--local-candidate', action='append', default=[], help='run (with --plan-comparison): local embedding candidate ID to evaluate (repeatable)')
+    command.add_argument('--cache-dir', type=Path, default=None, help='run: optional local Hugging Face cache directory for local embedding candidate weights')
     command.add_argument('--k', default=None, help='run/baseline: comma-separated top-k cutoffs (default 1,3,5,10)')
     command.add_argument('--reranker', default=None, help='run: local reranker backend for hybrid_rerank (default: lexical; optional: fastembed, cross-encoder)')
     command.add_argument('--reranker-model', default=None, help='run: override local reranker model identifier')
@@ -81,6 +82,7 @@ _FLAG_NAMES: dict[str, str] = {
     'engine': '--engine',
     'plan_comparison': '--plan-comparison',
     'local_candidate': '--local-candidate',
+    'cache_dir': '--cache-dir',
     'k': '--k',
     'reranker': '--reranker',
     'reranker_model': '--reranker-model',
@@ -717,6 +719,7 @@ def run(lib, args) -> Any:
                 'engine',
                 'plan_comparison',
                 'local_candidate',
+                'cache_dir',
                 'status',
                 'query_type',
                 'k',
@@ -761,6 +764,7 @@ def run(lib, args) -> Any:
                 reranker_model=args.reranker_model,
                 rrf_k=args.rrf_k,
                 rerank_top_n=args.rerank_top_n,
+                cache_dir=args.cache_dir,
             )
         else:
             if args.local_candidate:
@@ -781,6 +785,7 @@ def run(lib, args) -> Any:
                 reranker_model=args.reranker_model,
                 rrf_k=args.rrf_k,
                 rerank_top_n=args.rerank_top_n,
+                cache_dir=args.cache_dir,
             )
         if not args.json:
             print(format_report_text(report), file=sys.stdout)

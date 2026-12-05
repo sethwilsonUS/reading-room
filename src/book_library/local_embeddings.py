@@ -19,7 +19,9 @@ Design guarantees:
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import contextlib
+from contextvars import ContextVar
 from dataclasses import dataclass
 import errno
 import fcntl
@@ -43,7 +45,6 @@ import uuid
 
 import numpy as np
 
-from . import openai_windowing
 from . import semantic as provider
 from .disk_guard import (
     DEFAULT_SAFETY_MARGIN_BYTES,
@@ -57,6 +58,39 @@ REGISTRY_PATH = Path(__file__).resolve().parent / 'local_embedding_candidates.js
 LOCAL_GENERATION_FORMAT = 'sharded_v1'
 LOCAL_SCHEMA_VERSION = 1
 LOCAL_CACHE_VERSION = 1
+OFFLINE_TOKENIZER_REVISION = 'offline_unicode_v1'
+
+DEFAULT_ALLOW_PATTERNS: tuple[str, ...] = (
+    '*.json',
+    '*.safetensors',
+    '*.txt',
+    '*.model',
+    'tokenizer*',
+    'sentencepiece*',
+    '1_Pooling/*',
+    '2_Normalize/*',
+)
+DEFAULT_IGNORE_PATTERNS: tuple[str, ...] = (
+    'onnx/*',
+    '*.onnx',
+    '*.onnx_data',
+    'openvino/*',
+    'coreml/*',
+    '*.bin',
+    '*.pt',
+    '*.h5',
+    '*.msgpack',
+    '*.ot',
+)
+_OFFLINE_TOKEN_RE = re.compile(
+    r'[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]'
+    r'|[A-Za-z0-9\u00c0-\u024f\u0370-\u03ff\u0400-\u04ff\u0590-\u05ff\u1f00-\u1fff]{1,8}'
+    r'|[^\s]'
+)
+_LOCAL_SEARCH_META: ContextVar[dict[str, Any] | None] = ContextVar('_LOCAL_SEARCH_META', default=None)
+_SHARD_VERIFY_LOCK = threading.Lock()
+_VERIFIED_SHARD_CACHE: OrderedDict[tuple[Any, ...], bool] = OrderedDict()
+_MAX_VERIFIED_SHARD_CACHE = 4096
 
 _CANDIDATE_ID_RE = re.compile(r'[a-z0-9][a-z0-9._-]{0,63}', re.ASCII)
 _MODEL_SEGMENT_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}', re.ASCII)
@@ -123,6 +157,8 @@ class LocalCandidateSpec:
     weight_dtype: str
     weight_bytes: int
     estimated_model_memory_bytes: int
+    allow_patterns: tuple[str, ...] = DEFAULT_ALLOW_PATTERNS
+    ignore_patterns: tuple[str, ...] = DEFAULT_IGNORE_PATTERNS
     query_prefix: str = ''
     passage_prefix: str = ''
     normalization: str = 'unit-l2'
@@ -155,6 +191,8 @@ class LocalCandidateSpec:
             'weight_dtype': self.weight_dtype,
             'weight_bytes': self.weight_bytes,
             'estimated_model_memory_bytes': self.estimated_model_memory_bytes,
+            'allow_patterns': list(self.allow_patterns),
+            'ignore_patterns': list(self.ignore_patterns),
             'query_prefix': self.query_prefix,
             'passage_prefix': self.passage_prefix,
             'normalization': self.normalization,
@@ -336,19 +374,59 @@ def _require_ordinary_file_or_missing(path: Path, message: str) -> bool:
     return True
 
 
+def _is_macos_system_root_alias(path: Path) -> bool:
+    """Allow only macOS built-in /var, /tmp, /etc -> private/* root aliases."""
+    if sys.platform != 'darwin':
+        return False
+    if path not in (Path('/var'), Path('/tmp'), Path('/etc')):
+        return False
+    try:
+        return os.readlink(path) == f'private{path}'
+    except OSError:
+        return False
+
+
 def _check_ordinary_cache_path(target: Path) -> Path:
-    """Validate that `target` (or its deepest existing ancestor) is an ordinary directory."""
-    cur = target
-    while True:
-        st = _lstat_or_none(cur, context='Model cache directory')
-        if st is not None:
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    """Validate that `target` and EVERY existing ancestor up to root are ordinary directories.
+
+    Returns the deepest existing ordinary directory (suitable for free-space probing).
+    """
+    expanded = target.expanduser()
+    abs_target = expanded if expanded.is_absolute() else (Path.cwd() / expanded)
+    anchor = Path(abs_target.anchor)
+    if not anchor.parts:
+        raise ValueError('Model cache directory must be an ordinary directory, not a file or symbolic link.')
+    cur = anchor
+    st_root = _lstat_or_none(cur, context='Model cache directory')
+    if st_root is None or stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
+        raise ValueError('Model cache directory must be an ordinary directory, not a file or symbolic link.')
+    deepest_existing = cur
+    missing_parent = False
+    for part in abs_target.parts[1:]:
+        if part in ('', '.'):
+            continue
+        if part == '..':
+            if missing_parent:
                 raise ValueError('Model cache directory must be an ordinary directory, not a file or symbolic link.')
-            return cur
-        parent = cur.parent
-        if parent == cur:
+            cur = cur.parent
+            deepest_existing = cur
+            continue
+        cur = cur / part
+        if missing_parent:
+            continue
+        st = _lstat_or_none(cur, context='Model cache directory')
+        if st is None:
+            missing_parent = True
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            if _is_macos_system_root_alias(cur):
+                deepest_existing = cur
+                continue
             raise ValueError('Model cache directory must be an ordinary directory, not a file or symbolic link.')
-        cur = parent
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError('Model cache directory must be an ordinary directory, not a file or symbolic link.')
+        deepest_existing = cur
+    return deepest_existing
 
 
 def _validate_cache_dir(cache_dir: str | Path | None) -> Path | None:
@@ -402,6 +480,14 @@ def _validate_spec(spec: LocalCandidateSpec) -> LocalCandidateSpec:
     for dim in spec.mrl_dimensions:
         if not _is_strict_int(dim) or not 1 <= dim <= spec.dimensions:
             raise ValueError('Local embedding MRL dimensions must be integers in [1, dimensions].')
+    if not isinstance(spec.allow_patterns, (tuple, list)) or not spec.allow_patterns:
+        raise ValueError('Local embedding candidate allow_patterns must be a non-empty sequence of file patterns.')
+    for pat in spec.allow_patterns:
+        _validate_text(pat, 'candidate spec allow_pattern', allow_newlines=False, require_nonempty=True)
+    if not isinstance(spec.ignore_patterns, (tuple, list)):
+        raise ValueError('Local embedding candidate ignore_patterns must be a sequence of file patterns.')
+    for pat in spec.ignore_patterns:
+        _validate_text(pat, 'candidate spec ignore_pattern', allow_newlines=False, require_nonempty=True)
     if spec.optional_extra is not None:
         _validate_text(spec.optional_extra, 'candidate spec optional_extra', allow_newlines=False, require_nonempty=True)
     for field_name in (
@@ -420,6 +506,20 @@ def _spec_from_raw(raw: dict[str, Any]) -> LocalCandidateSpec:
     mrl_raw = raw.get('mrl_dimensions') or [raw.get('dimensions')]
     if not isinstance(mrl_raw, list):
         raise ValueError('Candidate mrl_dimensions must be a list of integers.')
+    raw_allow = raw.get('allow_patterns')
+    if raw_allow is None:
+        allow_patterns = DEFAULT_ALLOW_PATTERNS
+    elif isinstance(raw_allow, list):
+        allow_patterns = tuple(raw_allow)
+    else:
+        raise ValueError('Candidate allow_patterns must be a list of file patterns.')
+    raw_ignore = raw.get('ignore_patterns')
+    if raw_ignore is None:
+        ignore_patterns = DEFAULT_IGNORE_PATTERNS
+    elif isinstance(raw_ignore, list):
+        ignore_patterns = tuple(raw_ignore)
+    else:
+        raise ValueError('Candidate ignore_patterns must be a list of file patterns.')
     spec = LocalCandidateSpec(
         id=raw.get('id', ''),
         model_id=raw.get('model_id', ''),
@@ -438,6 +538,8 @@ def _spec_from_raw(raw: dict[str, Any]) -> LocalCandidateSpec:
         weight_dtype=str(raw.get('weight_dtype') or ''),
         weight_bytes=raw.get('weight_bytes', 0),
         estimated_model_memory_bytes=raw.get('estimated_model_memory_bytes', 0),
+        allow_patterns=allow_patterns,
+        ignore_patterns=ignore_patterns,
         query_prefix=raw.get('query_prefix', ''),
         passage_prefix=raw.get('passage_prefix', ''),
         normalization=str(raw.get('normalization') or 'unit-l2'),
@@ -615,22 +717,90 @@ def dependencies_available(spec: LocalCandidateSpec) -> bool:
     return True
 
 
+def clear_shard_verification_cache() -> None:
+    """Clear the process-local verified shard integrity stamp cache (useful in tests)."""
+    with _SHARD_VERIFY_LOCK:
+        _VERIFIED_SHARD_CACHE.clear()
+
+
+@contextlib.contextmanager
+def capture_local_search_meta() -> Iterator[dict[str, Any]]:
+    """Capture execution metadata from `search_local_candidate` inside the current context."""
+    meta: dict[str, Any] = {
+        'executed': False,
+        'skipped': False,
+        'skip_reason': None,
+        'usable_works': 0,
+        'stale_excluded_works': 0,
+    }
+    token = _LOCAL_SEARCH_META.set(meta)
+    try:
+        yield meta
+    finally:
+        _LOCAL_SEARCH_META.reset(token)
+
+
+def _offline_token_offsets(text: str) -> list[tuple[int, int]]:
+    """Pure-Python, strictly offline Unicode token offsets (zero network or external cache)."""
+    if not text:
+        return []
+    return [(m.start(), m.end()) for m in _OFFLINE_TOKEN_RE.finditer(text)]
+
+
+def _offline_count_tokens(text: str) -> int:
+    """Pure-Python, strictly offline Unicode token counter."""
+    return len(_offline_token_offsets(text))
+
+
+def _default_hf_cache_dir() -> Path:
+    """Resolve the default Hugging Face Hub cache directory matching huggingface_hub precedence."""
+    env_hub = os.environ.get('HF_HUB_CACHE') or os.environ.get('HUGGINGFACE_HUB_CACHE')
+    if env_hub:
+        return Path(env_hub).expanduser()
+    env_home = os.environ.get('HF_HOME')
+    if env_home:
+        return Path(env_home).expanduser() / 'hub'
+    xdg_cache = os.environ.get('XDG_CACHE_HOME')
+    if xdg_cache:
+        return Path(xdg_cache).expanduser() / 'huggingface' / 'hub'
+    return Path.home() / '.cache' / 'huggingface' / 'hub'
+
+
+def _resolve_hf_cache_dir(cache_dir: str | Path | None = None) -> tuple[Path, Path]:
+    """Validate and resolve the target HF Hub cache directory and its deepest existing directory."""
+    validated_cache = _validate_cache_dir(cache_dir)
+    target = validated_cache if validated_cache is not None else _default_hf_cache_dir()
+    probe = _check_ordinary_cache_path(target)
+    return target, probe
+
+
+def _snapshot_download_kwargs(
+    spec: LocalCandidateSpec,
+    *,
+    local_files_only: bool,
+    target_cache: Path,
+) -> dict[str, Any]:
+    """Consistent snapshot_download arguments across download, offline check, and model load."""
+    return {
+        'repo_id': spec.model_id,
+        'revision': spec.revision,
+        'local_files_only': local_files_only,
+        'cache_dir': str(target_cache),
+        'allow_patterns': list(spec.allow_patterns),
+        'ignore_patterns': list(spec.ignore_patterns),
+    }
+
+
 def _resolve_cached_snapshot(spec: LocalCandidateSpec, *, cache_dir: str | Path | None = None) -> Path | None:
     """Check strictly offline whether the pinned revision snapshot already exists locally."""
-    validated_cache = _validate_cache_dir(cache_dir)
+    target_cache, _ = _resolve_hf_cache_dir(cache_dir)
     if not _package_available('huggingface_hub'):
         return None
     try:
         from huggingface_hub import snapshot_download
     except ImportError:
         return None
-    kwargs: dict[str, Any] = {
-        'repo_id': spec.model_id,
-        'revision': spec.revision,
-        'local_files_only': True,
-    }
-    if validated_cache is not None:
-        kwargs['cache_dir'] = str(validated_cache)
+    kwargs = _snapshot_download_kwargs(spec, local_files_only=True, target_cache=target_cache)
     try:
         resolved = snapshot_download(**kwargs)
     except Exception:
@@ -643,16 +813,6 @@ def is_candidate_downloaded(candidate_id: str, *, cache_dir: str | Path | None =
     """Strictly offline check whether the pinned snapshot for candidate_id is already cached."""
     spec = get_candidate(candidate_id)
     return _resolve_cached_snapshot(spec, cache_dir=cache_dir) is not None
-
-
-def _default_hf_cache_dir() -> Path:
-    env_hub = os.environ.get('HF_HUB_CACHE')
-    if env_hub:
-        return Path(env_hub).expanduser()
-    env_home = os.environ.get('HF_HOME')
-    if env_home:
-        return Path(env_home).expanduser() / 'hub'
-    return Path.home() / '.cache' / 'huggingface' / 'hub'
 
 
 def download_candidate_model(
@@ -680,10 +840,8 @@ def download_candidate_model(
             '(Python <3.15). Install with `pip install -e ".[local-embeddings]"`.'
         )
     margin = _validate_margin(margin_bytes)
-    validated_cache = _validate_cache_dir(cache_dir)
-    target_cache = validated_cache if validated_cache is not None else _default_hf_cache_dir()
-    probe = _check_ordinary_cache_path(target_cache)
-    # Check free space before contacting Hugging Face Hub.
+    target_cache, probe = _resolve_hf_cache_dir(cache_dir)
+    # Check free space on the actual Hub cache volume BEFORE contacting Hugging Face Hub.
     estimated_peak = int(math.ceil(spec.weight_bytes * _DOWNLOAD_PEAK_MULTIPLIER))
     raw_free = free_space(probe) if free_space is not None else int(shutil.disk_usage(probe).free)
     if type(raw_free) is not int or raw_free < 0:
@@ -721,13 +879,7 @@ def download_candidate_model(
 
     from huggingface_hub import snapshot_download
 
-    kwargs: dict[str, Any] = {
-        'repo_id': spec.model_id,
-        'revision': spec.revision,
-        'local_files_only': False,
-    }
-    if cache_dir is not None:
-        kwargs['cache_dir'] = str(target_cache)
+    kwargs = _snapshot_download_kwargs(spec, local_files_only=False, target_cache=target_cache)
     started = time.perf_counter()
     snapshot_path = Path(snapshot_download(**kwargs))
     elapsed = round(time.perf_counter() - started, 3)
@@ -739,6 +891,9 @@ def download_candidate_model(
         'dimensions': spec.dimensions,
         'max_seq_length': spec.max_seq_length,
         'weight_bytes': spec.weight_bytes,
+        'allow_patterns': list(spec.allow_patterns),
+        'ignore_patterns': list(spec.ignore_patterns),
+        'cache_dir': str(target_cache),
         'snapshot_path': str(snapshot_path),
         'downloaded': True,
         'seconds': elapsed,
@@ -826,13 +981,8 @@ class SentenceTransformersLocalEncoder:
                 'Install with `pip install -e ".[local-embeddings]"`.'
             ) from None
 
-        dl_kwargs: dict[str, Any] = {
-            'repo_id': self.model_id,
-            'revision': self.revision,
-            'local_files_only': True,
-        }
-        if self._cache_dir is not None:
-            dl_kwargs['cache_dir'] = self._cache_dir
+        target_cache, _ = _resolve_hf_cache_dir(self._cache_dir)
+        dl_kwargs = _snapshot_download_kwargs(self.spec, local_files_only=True, target_cache=target_cache)
         try:
             snapshot_dir = snapshot_download(**dl_kwargs)
         except Exception:
@@ -874,10 +1024,10 @@ class SentenceTransformersLocalEncoder:
         try:
             encoded = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True, truncation=False)
         except NotImplementedError:
-            return openai_windowing.source_offsets(openai_windowing.encoding(), text)
+            return _offline_token_offsets(text)
         offsets = encoded.get('offset_mapping')
         if offsets is None:
-            return openai_windowing.source_offsets(openai_windowing.encoding(), text)
+            return _offline_token_offsets(text)
         return [(int(a), int(b)) for a, b in offsets if int(b) > int(a)]
 
     def _check_limit(self, formatted: Sequence[str]) -> None:
@@ -1198,10 +1348,11 @@ def _read_json_strict_dict(path: Path) -> dict[str, Any] | None:
 def _candidate_reader(cand_root: Path, *, create: bool = False):
     """Shared reader lock preventing compaction from removing shards while queries run.
 
-    Yields `True` when `LOCK_SH` is held on `readers.lock`, or `False` when `cand_root`
-    does not exist and `create=False` (keeping unbuilt candidate lookups strictly zero-write).
-    Callers MUST NOT read `current.json` or shards when `False` is yielded; if `cand_root`
-    appeared concurrently, callers must re-enter `_candidate_reader` to acquire `LOCK_SH`.
+    When `create=False` (default for read-only inspection and search), NEVER creates
+    `cand_root` or `readers.lock`, and opens `readers.lock` strictly read-only (`O_RDONLY`)
+    so read-only volumes and interrupted first builds incur zero filesystem writes.
+    Yields `True` when a readable state exists (with `LOCK_SH` held whenever `readers.lock`
+    is present), or `False` when no published candidate state exists yet.
     """
     exists = _require_ordinary_dir_or_missing(
         cand_root, 'Local semantic candidate directory must be an ordinary directory.'
@@ -1215,15 +1366,30 @@ def _candidate_reader(cand_root: Path, *, create: bool = False):
     existed_lock = _require_ordinary_file_or_missing(
         lock_path, 'Local semantic path must be an ordinary regular file: readers.lock'
     )
-    try:
-        fd = _open_regular_nofollow(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-    except FileNotFoundError:
-        if not create and not _require_ordinary_dir_or_missing(
-            cand_root, 'Local semantic candidate directory must be an ordinary directory.'
-        ):
+    if not create:
+        if not existed_lock:
+            # Never create readers.lock during read-only inspection or search.
+            # Publication always creates readers.lock before current.json; if current.json
+            # is absent (e.g. interrupted first build), treat as unbuilt with zero writes.
+            if _lstat_or_none(cand_root / 'current.json', context='Local semantic pointer') is None:
+                yield False
+                return
+            yield True
+            return
+        try:
+            fd = _open_regular_nofollow(lock_path, os.O_RDONLY)
+        except FileNotFoundError:
             yield False
             return
-        raise
+        with os.fdopen(fd, 'rb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            try:
+                yield True
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+        return
+
+    fd = _open_regular_nofollow(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     if not existed_lock:
         try:
             os.fchmod(fd, 0o600)
@@ -1526,7 +1692,7 @@ def _window_passage(
 ) -> list[dict[str, Any]]:
     """Split one passage into non-truncating windows with exact Unicode source offsets."""
     has_custom_tok = callable(getattr(encoder, 'count_tokens', None)) and callable(getattr(encoder, 'token_offsets', None))
-    tok_id = f'{spec.model_id}@{spec.revision}' if has_custom_tok else openai_windowing.REVISION
+    tok_id = f'{spec.model_id}@{spec.revision}' if has_custom_tok else OFFLINE_TOKENIZER_REVISION
     signature = provider.canonical_hash({
         'title': title,
         'heading': heading,
@@ -1547,9 +1713,8 @@ def _window_passage(
         count_fn = encoder.count_tokens
         offsets_fn = encoder.token_offsets
     else:
-        tik = openai_windowing.encoding()
-        count_fn = lambda s: len(openai_windowing.encode(tik, s))
-        offsets_fn = lambda s: openai_windowing.source_offsets(tik, s)
+        count_fn = _offline_count_tokens
+        offsets_fn = _offline_token_offsets
 
     header = f'{title} · {heading}' if heading else title
     max_header_tokens = min(96, max(24, spec.window_max_tokens // 4))
@@ -1619,19 +1784,44 @@ def _compute_work_fingerprint(
     return hasher.hexdigest()
 
 
+def _estimate_passage_windows(
+    text: str,
+    window_max_tokens: int,
+    window_overlap_tokens: int = 0,
+) -> int:
+    """Conservative language-agnostic window bound covering ASCII, European, and CJK/multilingual text."""
+    utf8_bytes = len(text.encode('utf-8'))
+    ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+    non_ascii_bytes = utf8_bytes - ascii_chars
+    # ASCII averages ~3+ bytes/token; multibyte UTF-8 (e.g. CJK/BPE) can reach up to 1 token/byte.
+    est_tokens = (ascii_chars / 3.0) + float(non_ascii_bytes)
+    header_allowance = min(96, max(24, window_max_tokens // 4)) + 12
+    stride = max(16, window_max_tokens - header_allowance - window_overlap_tokens)
+    return max(1, int(math.ceil(est_tokens / stride)))
+
+
 def _stream_work_passages(
     db,
     work_id: str,
     files_cat: dict[str, Any],
 ) -> Iterator[dict[str, Any]]:
-    """Stream eligible passages for one work without materializing the full corpus."""
-    cursor = db.execute(
-        'SELECT id, section_id, heading, text, data '
-        'FROM passages '
-        'WHERE work_id = ? AND boilerplate = 0 AND length(trim(text)) > 0 '
-        'ORDER BY ordinal',
-        (work_id,),
-    )
+    """Stream eligible passages for one work directly from its shard without materializing the corpus."""
+    if getattr(db, 'is_sharded', False):
+        target_db = db.shard_for_work(work_id)
+        cursor = target_db.execute(
+            'SELECT id, section_id, heading, text, data '
+            'FROM passages '
+            'WHERE boilerplate = 0 AND length(trim(text)) > 0 '
+            'ORDER BY ordinal'
+        )
+    else:
+        cursor = db.execute(
+            'SELECT id, section_id, heading, text, data '
+            'FROM passages '
+            'WHERE work_id = ? AND boilerplate = 0 AND length(trim(text)) > 0 '
+            'ORDER BY ordinal',
+            (work_id,),
+        )
     for row in cursor:
         try:
             data = json.loads(row['data'], parse_constant=_reject_non_finite_json_constant)
@@ -1661,8 +1851,9 @@ def _collect_work_inputs(
     work_ids: Sequence[str] | None = None,
     include_text: bool = True,
     window_max_tokens: int | None = None,
+    window_overlap_tokens: int = 0,
 ) -> tuple[str, dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Stream eligible per-work metadata/passages and source bindings strictly read-only from the exact index."""
+    """Stream eligible per-work metadata/passages and source bindings directly from requested exact shards."""
     active = lib._active()
     exact_gen = active.get('generation')
     if not isinstance(exact_gen, str) or not exact_gen:
@@ -1679,18 +1870,11 @@ def _collect_work_inputs(
             raise ValueError(f'Unknown work ID for local semantic indexing: {", ".join(sorted(unknown))}.')
         wanted_works = set(normalized_work_ids)
 
-    chars_per_window = max(256, int(window_max_tokens * 3.2)) if window_max_tokens is not None else None
     works_passages: dict[str, dict[str, Any]] = {}
     used_files: dict[str, dict[str, Any]] = {}
 
-    with lib._db() as db:
-        cursor = db.execute(
-            'SELECT p.id, p.work_id, p.section_id, p.heading, p.text, p.data, w.title '
-            'FROM passages p JOIN works w ON w.id = p.work_id '
-            'WHERE p.boilerplate = 0 AND length(trim(p.text)) > 0 '
-            'ORDER BY p.work_id, p.ordinal'
-        )
-        for row in cursor:
+    def _consume_rows(rows_iter, *, exact_shard_id: str | None = None) -> None:
+        for row in rows_iter:
             wid = str(row['work_id'])
             if wanted_works is not None and wid not in wanted_works:
                 continue
@@ -1717,9 +1901,11 @@ def _collect_work_inputs(
                     'passage_count': 0,
                     '_passage_hasher': hashlib.sha256(),
                 }
+                if exact_shard_id is not None:
+                    bucket['exact_shard_id'] = exact_shard_id
                 if include_text:
                     bucket['passages'] = []
-                if chars_per_window is not None:
+                if window_max_tokens is not None:
                     bucket['estimated_windows'] = 0
                 works_passages[wid] = bucket
             pid = str(row['id'])
@@ -1731,8 +1917,10 @@ def _collect_work_inputs(
             )
             bucket['text_bytes'] += len(text_str.encode('utf-8'))
             bucket['passage_count'] += 1
-            if chars_per_window is not None:
-                bucket['estimated_windows'] += max(1, int(math.ceil(len(text_str) / chars_per_window)))
+            if window_max_tokens is not None:
+                bucket['estimated_windows'] += _estimate_passage_windows(
+                    text_str, window_max_tokens, window_overlap_tokens
+                )
             if include_text:
                 bucket['passages'].append({
                     'id': pid,
@@ -1745,6 +1933,32 @@ def _collect_work_inputs(
                 sha = str(files_cat[fid].get('sha256') or '')
                 bucket['file_hashes'][fid] = sha
                 used_files[fid] = {'sha256': sha}
+
+    with lib._db() as db:
+        if getattr(db, 'is_sharded', False):
+            target_order = (
+                [w for w in db.work_order if w in wanted_works]
+                if wanted_works is not None
+                else list(db.work_order)
+            )
+            manifest_works = getattr(db, 'manifest', {}).get('works', {})
+            for wid, shard_db in db.iter_work_shards(target_order):
+                esid = manifest_works.get(wid, {}).get('shard_id')
+                cursor = shard_db.execute(
+                    'SELECT p.id, p.work_id, p.section_id, p.heading, p.text, p.data, w.title '
+                    'FROM passages p JOIN works w ON w.id = p.work_id '
+                    'WHERE p.boilerplate = 0 AND length(trim(p.text)) > 0 '
+                    'ORDER BY p.ordinal'
+                )
+                _consume_rows(cursor, exact_shard_id=str(esid) if isinstance(esid, str) and esid else None)
+        else:
+            cursor = db.execute(
+                'SELECT p.id, p.work_id, p.section_id, p.heading, p.text, p.data, w.title '
+                'FROM passages p JOIN works w ON w.id = p.work_id '
+                'WHERE p.boilerplate = 0 AND length(trim(p.text)) > 0 '
+                'ORDER BY p.work_id, p.ordinal'
+            )
+            _consume_rows(cursor)
 
     for wid, bucket in works_passages.items():
         passages_sha256 = bucket.pop('_passage_hasher').hexdigest()
@@ -1822,20 +2036,50 @@ def _verify_shard_integrity(
         _require_ordinary_file_or_missing(
             meta_path, f'Local semantic shard metadata must be an ordinary regular file: {meta_path.name}'
         )
+        idx_st = _lstat_or_none(idx_path, context=f'Local semantic shard "{work_id}" index')
+        win_st = _lstat_or_none(win_path, context=f'Local semantic shard "{work_id}" window database')
     except ValueError as exc:
         return False, str(exc)
-    if not (_plain(idx_path) and _plain(win_path)):
+    if (
+        idx_st is None or win_st is None
+        or stat.S_ISLNK(idx_st.st_mode) or not stat.S_ISREG(idx_st.st_mode)
+        or stat.S_ISLNK(win_st.st_mode) or not stat.S_ISREG(win_st.st_mode)
+    ):
         return False, f'Local semantic shard files for work "{work_id}" are missing; rebuild "{spec.id}".'
-    if _plain_file_size(idx_path) != index_bytes or _plain_file_size(win_path) != windows_bytes:
+    if int(idx_st.st_size) != index_bytes or int(win_st.st_size) != windows_bytes:
         return False, f'Local semantic shard "{work_id}" size disagrees with manifest; rebuild "{spec.id}".'
+    sidecar_stamps: list[tuple[str, tuple[int, int, int, int, int] | None]] = []
     for suffix in ('-wal', '-shm', '-journal'):
         sidecar = Path(str(win_path) + suffix)
         try:
-            _require_ordinary_file_or_missing(
-                sidecar, f'Local semantic shard sidecar must be an ordinary file: {sidecar.name}'
-            )
+            st_sc = _lstat_or_none(sidecar, context=f'Local semantic shard sidecar ({sidecar.name})')
         except ValueError as exc:
             return False, str(exc)
+        if st_sc is not None:
+            if stat.S_ISLNK(st_sc.st_mode) or not stat.S_ISREG(st_sc.st_mode):
+                return False, f'Local semantic shard sidecar must be an ordinary file: {sidecar.name}'
+            sidecar_stamps.append(
+                (suffix, (st_sc.st_dev, st_sc.st_ino, st_sc.st_size, st_sc.st_mtime_ns, st_sc.st_ctime_ns))
+            )
+        else:
+            sidecar_stamps.append((suffix, None))
+    stamp_key = (
+        str(cand_root),
+        shard_id,
+        work_id,
+        spec.id,
+        config_hash,
+        spec.dimensions,
+        window_count,
+        expected_sha256,
+        (idx_st.st_dev, idx_st.st_ino, idx_st.st_size, idx_st.st_mtime_ns, idx_st.st_ctime_ns),
+        (win_st.st_dev, win_st.st_ino, win_st.st_size, win_st.st_mtime_ns, win_st.st_ctime_ns),
+        tuple(sidecar_stamps),
+    )
+    with _SHARD_VERIFY_LOCK:
+        if stamp_key in _VERIFIED_SHARD_CACHE:
+            _VERIFIED_SHARD_CACHE.move_to_end(stamp_key)
+            return True, None
     try:
         actual_sha256 = _sha256_file(idx_path)
     except (OSError, ValueError) as exc:
@@ -1890,6 +2134,11 @@ def _verify_shard_integrity(
                 return False, f'Local semantic shard "{work_id}" window rows disagree with manifest; rebuild "{spec.id}".'
     except (sqlite3.Error, RuntimeError, OSError, ValueError):
         return False, f'Local semantic shard "{work_id}" window database is corrupt; rebuild "{spec.id}".'
+    with _SHARD_VERIFY_LOCK:
+        _VERIFIED_SHARD_CACHE[stamp_key] = True
+        _VERIFIED_SHARD_CACHE.move_to_end(stamp_key)
+        while len(_VERIFIED_SHARD_CACHE) > _MAX_VERIFIED_SHARD_CACHE:
+            _VERIFIED_SHARD_CACHE.popitem(last=False)
     return True, None
 
 
@@ -1986,15 +2235,16 @@ def _fresh_shard_id(shards_dir: Path, deterministic_id: str, *, force: bool) -> 
     raise RuntimeError('Unable to allocate a unique local semantic shard identifier.')
 
 
-def _estimate_work_windows(bucket: dict[str, Any], window_max_tokens: int) -> int:
+def _estimate_work_windows(
+    bucket: dict[str, Any],
+    window_max_tokens: int,
+    window_overlap_tokens: int = 0,
+) -> int:
     if 'estimated_windows' in bucket:
         return int(bucket['estimated_windows'])
-    # Conservative ~3.2 chars/token average; guarantees at least 1 window per passage.
-    chars_per_window = max(256, int(window_max_tokens * 3.2))
     total = 0
     for p in bucket['passages']:
-        chars = len(p['text'])
-        total += max(1, int(math.ceil(chars / chars_per_window)))
+        total += _estimate_passage_windows(p['text'], window_max_tokens, window_overlap_tokens)
     return total
 
 
@@ -2006,6 +2256,7 @@ def estimate_local_candidate_disk(
     work_ids: Sequence[str] | None = None,
     margin_bytes: int | None = None,
     free_space=None,
+    _collected: tuple[str, dict[str, dict[str, Any]], dict[str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Strictly read-only peak disk estimate for building one local candidate index.
 
@@ -2017,12 +2268,16 @@ def estimate_local_candidate_disk(
     margin = _validate_margin(margin_bytes)
     scope_work_ids = _normalize_work_ids(work_ids)
     cand_root = _ensure_ordinary_hierarchy(lib, spec.id)
-    exact_gen, works_passages, used_files = _collect_work_inputs(
-        lib,
-        work_ids=scope_work_ids,
-        include_text=False,
-        window_max_tokens=spec.window_max_tokens,
-    )
+    if _collected is not None:
+        exact_gen, works_passages, used_files = _collected
+    else:
+        exact_gen, works_passages, used_files = _collect_work_inputs(
+            lib,
+            work_ids=scope_work_ids,
+            include_text=False,
+            window_max_tokens=spec.window_max_tokens,
+            window_overlap_tokens=spec.window_overlap_tokens,
+        )
     config = candidate_config(spec)
     config_hash = provider.canonical_hash(config)
 
@@ -2118,7 +2373,7 @@ def estimate_local_candidate_disk(
             estimated_total_windows += prev_entry['window_count']
             continue
         rebuilt_works += 1
-        est_w = _estimate_work_windows(bucket, spec.window_max_tokens)
+        est_w = _estimate_work_windows(bucket, spec.window_max_tokens, spec.window_overlap_tokens)
         estimated_rebuilt_windows += est_w
         estimated_total_windows += est_w
         est_idx = int(math.ceil(est_w * per_win_index_bytes)) + _MIN_SHARD_OVERHEAD_BYTES
@@ -2193,6 +2448,7 @@ def check_local_candidate_space(
     margin_bytes: int | None = None,
     free_space=None,
     post_lock: bool = False,
+    _collected: tuple[str, dict[str, dict[str, Any]], dict[str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Verify projected local build peak fits inside free space minus safety margin."""
     est = estimate_local_candidate_disk(
@@ -2202,6 +2458,7 @@ def check_local_candidate_space(
         work_ids=work_ids,
         margin_bytes=margin_bytes,
         free_space=free_space,
+        _collected=_collected,
     )
     if not est['fits']:
         reassurance = (
@@ -2245,6 +2502,11 @@ def _write_work_shard(
     config_hash: str,
     windows: list[dict[str, Any]],
     vectors: list[np.ndarray],
+    *,
+    work_title: str | None = None,
+    file_hashes: dict[str, str] | None = None,
+    exact_shard_id: str | None = None,
+    finish_op: bool = True,
 ) -> dict[str, Any]:
     """Write one immutable per-work USearch + compact SQLite window shard atomically."""
     from usearch.index import Index
@@ -2359,9 +2621,16 @@ def _write_work_shard(
             'index_sha256': index_sha256,
             'built_at': now(),
         }
+        if work_title is not None:
+            entry['work_title'] = work_title
+        if file_hashes is not None:
+            entry['file_hashes'] = dict(file_hashes)
+        if exact_shard_id is not None:
+            entry['exact_shard_id'] = exact_shard_id
         atomic_json(meta_final, entry)
         _fsync_dir(shards_dir)
-        _finish_local_op(cand_root, 'shard', shard_id)
+        if finish_op:
+            _finish_local_op(cand_root, 'shard', shard_id)
         return entry
     except Exception:
         try:
@@ -2448,8 +2717,15 @@ def build_local_candidate_index(
     shard_build_seconds = 0.0
 
     with _candidate_writer(cand_root):
-        # Re-check disk space inside the writer lock against TOCTOU races.
-        check_local_candidate_space(
+        exact_gen, works_passages, used_files = _collect_work_inputs(
+            lib,
+            work_ids=scope_work_ids,
+            include_text=False,
+            window_max_tokens=spec.window_max_tokens,
+            window_overlap_tokens=spec.window_overlap_tokens,
+        )
+        # Re-check disk space inside the writer lock against TOCTOU races without rescanning exact shards.
+        preflight = check_local_candidate_space(
             lib,
             spec.id,
             force=force,
@@ -2457,12 +2733,7 @@ def build_local_candidate_index(
             margin_bytes=margin_bytes,
             free_space=free_space,
             post_lock=True,
-        )
-        exact_gen, works_passages, used_files = _collect_work_inputs(
-            lib,
-            work_ids=scope_work_ids,
-            include_text=False,
-            window_max_tokens=spec.window_max_tokens,
+            _collected=(exact_gen, works_passages, used_files),
         )
         _validate_work_source_files(lib, used_files)
         files_cat = lib._catalog().get('files', {})
@@ -2478,8 +2749,11 @@ def build_local_candidate_index(
                 'inspect before rebuilding.'
             )
 
-        # Fast no-op return if generation, config, scope, and every shard already match.
-        if _is_noop_build(
+        # Fast no-op return if generation, config, scope, cache binding, and every shard already match.
+        prev_cache_dir = prev.get('model_cache_dir') if isinstance(prev, dict) else None
+        requested_cache_str = str(validated_cache) if validated_cache is not None else None
+        cache_dir_unchanged = (requested_cache_str is None) or (prev_cache_dir == requested_cache_str)
+        if cache_dir_unchanged and _is_noop_build(
             cand_root,
             prev,
             exact_gen=exact_gen,
@@ -2502,12 +2776,16 @@ def build_local_candidate_index(
             raise
 
         new_works: dict[str, dict[str, Any]] = {}
+        built_shard_ids: list[str] = []
         reused_works = 0
         rebuilt_works = 0
         embedded_windows = 0
         cached_windows = 0
         written_bytes = 0
         shared_bytes = 0
+        effective_margin = _validate_margin(margin_bytes)
+        base_vec_bytes = spec.dimensions * 4
+        per_win_index_floor = (base_vec_bytes + 256) * 1.25
 
         try:
             with measure_memory() as mem, lib._db() as exact_db:
@@ -2525,7 +2803,12 @@ def build_local_candidate_index(
                         active_ops=active_ops,
                     ):
                         reused_works += 1
-                        new_works[wid] = dict(prev_entry)
+                        reused_entry = dict(prev_entry)
+                        reused_entry['work_title'] = bucket['title']
+                        reused_entry['file_hashes'] = dict(bucket['file_hashes'])
+                        if 'exact_shard_id' in bucket:
+                            reused_entry['exact_shard_id'] = bucket['exact_shard_id']
+                        new_works[wid] = reused_entry
                         shared_bytes += int(prev_entry['index_bytes']) + int(prev_entry['windows_bytes'])
                         continue
 
@@ -2580,6 +2863,31 @@ def build_local_candidate_index(
                         seen_missing.add(th)
                         unique_pending.append((th, w['text']))
 
+                    # Live free-space check against actual post-windowing counts before writing cache/shard bytes.
+                    actual_w_count = len(work_windows)
+                    work_est_idx = int(math.ceil(actual_w_count * per_win_index_floor)) + _MIN_SHARD_OVERHEAD_BYTES
+                    work_est_win = int(math.ceil(actual_w_count * 320 + 24 * 1024))
+                    work_est_cache = int(math.ceil(len(unique_pending) * (base_vec_bytes + 180) * 1.20))
+                    work_needed = int(math.ceil((work_est_idx + work_est_win + work_est_cache + 16384) * _SHARD_PEAK_MULTIPLIER))
+                    live_free = free_space_bytes(lib, target=cand_root, free_space=free_space)
+                    live_avail = max(0, live_free - effective_margin)
+                    if work_needed > live_avail:
+                        shortfall = max(0, work_needed + effective_margin - live_free)
+                        raise InsufficientDiskSpace(
+                            f'Not enough free disk space to write local shard for work "{wid}" ({spec.id}). '
+                            f'Actual windows require approximately {format_bytes(work_needed)} with '
+                            f'{format_bytes(live_avail)} available after safety margin. '
+                            f'Free at least {format_bytes(shortfall)} and try again.',
+                            build=f'local_semantic:{spec.id}',
+                            free_bytes=live_free,
+                            safety_margin_bytes=effective_margin,
+                            available_for_build_bytes=live_avail,
+                            estimated_peak_bytes=work_needed,
+                            shortfall_bytes=shortfall,
+                            details={'work_id': wid, 'actual_windows': actual_w_count, 'estimated_peak_bytes': work_needed},
+                            reassurance='Cached local vectors and previously published generations remain intact.',
+                        )
+
                     for offset in range(0, len(unique_pending), batch_size):
                         if should_continue is not None and not should_continue():
                             raise RuntimeError('Local semantic indexing paused; cached local vectors are retained.')
@@ -2590,6 +2898,7 @@ def build_local_candidate_index(
                     embedding_seconds += time.perf_counter() - t1
 
                     # Assemble ordered vector matrix and write immutable per-work shard atomically.
+                    # Retain the shard build journal until current.json durably owns this shard (ADR 0009).
                     t2 = time.perf_counter()
                     ordered_vecs: list[np.ndarray] = []
                     for w in work_windows:
@@ -2607,7 +2916,12 @@ def build_local_candidate_index(
                         config_hash,
                         work_windows,
                         ordered_vecs,
+                        work_title=bucket['title'],
+                        file_hashes=bucket['file_hashes'],
+                        exact_shard_id=bucket.get('exact_shard_id'),
+                        finish_op=False,
                     )
+                    built_shard_ids.append(shard_id)
                     shard_build_seconds += time.perf_counter() - t2
                     new_works[wid] = shard_entry
                     rebuilt_works += 1
@@ -2659,6 +2973,9 @@ def build_local_candidate_index(
             'built_at': now(),
             'local_only': True,
             'paid_requests_made': 0,
+            **({'model_cache_dir': str(validated_cache)} if validated_cache is not None else (
+                {'model_cache_dir': str(prev_cache_dir)} if isinstance(prev_cache_dir, str) and prev_cache_dir.strip() else {}
+            )),
             'metrics': {
                 'indexing_seconds': round(total_seconds, 4),
                 'windowing_seconds': round(windowing_seconds, 4),
@@ -2727,8 +3044,175 @@ def build_local_candidate_index(
             except OSError:
                 # Generation is already durably published; compaction Step 4 reclaims stale build journals.
                 pass
+            for sid in built_shard_ids:
+                try:
+                    _finish_local_op(cand_root, 'shard', sid)
+                except OSError:
+                    pass
 
         return {**info, 'changed': True}
+
+
+def _single_work_live_fingerprint(lib, work_id: str, catalog: dict[str, Any]) -> str | None:
+    """Compute the live exact-index fingerprint for ONE work without scanning other works."""
+    files_cat = catalog.get('files', {})
+    works_cat = catalog.get('works', {})
+    w_rec = works_cat.get(work_id)
+    if not isinstance(w_rec, dict):
+        return None
+    hasher = hashlib.sha256()
+    file_hashes: dict[str, str] = {}
+    found_any = False
+    with lib._db() as db:
+        if getattr(db, 'is_sharded', False):
+            if work_id not in getattr(db, 'manifest', {}).get('works', {}):
+                return None
+            target_db = db.shard_for_work(work_id)
+            title_row = target_db.execute('SELECT title FROM works WHERE id = ?', (work_id,)).fetchone()
+            title = str(title_row['title'] or '') if title_row is not None else str(w_rec.get('title') or '')
+            cursor = target_db.execute(
+                'SELECT id, section_id, heading, text, data '
+                'FROM passages '
+                'WHERE boilerplate = 0 AND length(trim(text)) > 0 '
+                'ORDER BY ordinal'
+            )
+        else:
+            title_row = db.execute('SELECT title FROM works WHERE id = ?', (work_id,)).fetchone()
+            if title_row is None:
+                return None
+            title = str(title_row['title'] or '')
+            cursor = db.execute(
+                'SELECT id, section_id, heading, text, data '
+                'FROM passages '
+                'WHERE work_id = ? AND boilerplate = 0 AND length(trim(text)) > 0 '
+                'ORDER BY ordinal',
+                (work_id,),
+            )
+        for row in cursor:
+            try:
+                data = json.loads(row['data'], parse_constant=_reject_non_finite_json_constant)
+            except (json.JSONDecodeError, RecursionError, TypeError):
+                return None
+            fids = [str(fid) for fid in data.get('file_ids') or []]
+            if not fids:
+                continue
+            if any(
+                not files_cat.get(fid, {}).get('available')
+                or files_cat.get(fid, {}).get('state') != 'ready'
+                for fid in fids
+            ):
+                continue
+            found_any = True
+            hasher.update(
+                f'\0p:{row["id"]}:{row["section_id"]}:{row["heading"] or ""}\0{row["text"]}'.encode('utf-8')
+            )
+            for fid in fids:
+                file_hashes[fid] = str(files_cat[fid].get('sha256') or '')
+    if not found_any:
+        return None
+    return _compute_work_fingerprint(work_id, title, file_hashes, hasher.hexdigest())
+
+
+def _filter_fresh_search_works(
+    lib,
+    info: dict[str, Any],
+    target_wids: list[str],
+) -> list[str]:
+    """Return the subset of `target_wids` whose source files and exact index state are still fresh."""
+    if not target_wids or not hasattr(lib, '_catalog') or not hasattr(lib, '_active'):
+        return list(target_wids)
+    catalog = lib._catalog()
+    works_cat = catalog.get('works', {}) if isinstance(catalog, dict) else {}
+    files_cat = catalog.get('files', {}) if isinstance(catalog, dict) else {}
+    active = lib._active()
+    cur_exact_gen = active.get('generation') if isinstance(active, dict) else None
+    gen_changed = (cur_exact_gen != info.get('exact_generation'))
+    works_map = info['works']
+    manifest_files = info.get('files') if isinstance(info.get('files'), dict) else {}
+
+    exact_manifest_works: dict[str, Any] | None = None
+    if gen_changed and isinstance(active, dict):
+        from . import exact_index
+
+        if exact_index.is_sharded_active(active):
+            try:
+                em = exact_index.load_active_manifest(lib, active)
+                if isinstance(em, dict) and isinstance(em.get('works'), dict):
+                    exact_manifest_works = em['works']
+            except (OSError, ValueError):
+                exact_manifest_works = None
+
+    # Pre-group ready/available catalog files by work_id to detect newly added split files.
+    ready_files_by_work: dict[str, set[str]] = {}
+    for fid, frec in files_cat.items():
+        if isinstance(frec, dict) and frec.get('available') and frec.get('state') == 'ready':
+            fwid = frec.get('work_id')
+            if isinstance(fwid, str) and fwid:
+                ready_files_by_work.setdefault(fwid, set()).add(fid)
+
+    fresh: list[str] = []
+    for wid in target_wids:
+        entry = works_map[wid]
+        w_rec = works_cat.get(wid)
+        if not isinstance(w_rec, dict):
+            continue
+        if isinstance(entry.get('work_title'), str) and str(w_rec.get('title') or '') != entry['work_title']:
+            continue
+        entry_files = entry.get('file_hashes')
+        if not isinstance(entry_files, dict):
+            # Legacy manifest fallback: derive this work's bound files from info['files'].
+            entry_files = {
+                fid: str(fbind.get('sha256') or '')
+                for fid, fbind in manifest_files.items()
+                if isinstance(fbind, dict) and files_cat.get(fid, {}).get('work_id') == wid
+            }
+        files_ok = True
+        for fid, expected_sha in entry_files.items():
+            f_rec = files_cat.get(fid)
+            if (
+                not isinstance(f_rec, dict)
+                or not f_rec.get('available')
+                or f_rec.get('state') != 'ready'
+                or str(f_rec.get('sha256') or '') != str(expected_sha)
+            ):
+                files_ok = False
+                break
+            try:
+                st = Path(f_rec['path']).stat()
+            except OSError:
+                files_ok = False
+                break
+            if (st.st_size, st.st_mtime_ns) != (f_rec.get('size'), f_rec.get('mtime_ns')):
+                files_ok = False
+                break
+        if not files_ok:
+            continue
+        if entry_files and not ready_files_by_work.get(wid, set()).issubset(set(entry_files)):
+            continue
+        if not gen_changed:
+            fresh.append(wid)
+            continue
+        # pending_update: O(1) exact shard check when sharded, else single-work live fingerprint.
+        if exact_manifest_works is not None:
+            cur_exact = exact_manifest_works.get(wid)
+            if not isinstance(cur_exact, dict) or not cur_exact.get('available'):
+                continue
+            recorded_esid = entry.get('exact_shard_id')
+            if (
+                isinstance(recorded_esid, str)
+                and recorded_esid
+                and cur_exact.get('shard_id') == recorded_esid
+                and (
+                    not isinstance(entry.get('work_title'), str)
+                    or str(cur_exact.get('title') or '') == entry['work_title']
+                )
+            ):
+                fresh.append(wid)
+                continue
+        live_fp = _single_work_live_fingerprint(lib, wid, catalog)
+        if live_fp is not None and live_fp == entry.get('work_fingerprint'):
+            fresh.append(wid)
+    return fresh
 
 
 # ---------------------------------------------------------------------------
@@ -2779,13 +3263,22 @@ def search_local_candidate(
             total_windows = info['windows']
             works_map = info['works']
             if total_windows == 0:
+                meta_out = _LOCAL_SEARCH_META.get()
+                if meta_out is not None:
+                    meta_out.update({
+                        'executed': False,
+                        'skipped': True,
+                        'skip_reason': 'no_indexed_windows',
+                        'usable_works': 0,
+                        'stale_excluded_works': 0,
+                    })
                 return []
 
             config_hash = provider.canonical_hash(config)
             filter_works = set(normalized_filter) if normalized_filter is not None else None
             target_wids = [wid for wid in sorted(works_map) if filter_works is None or wid in filter_works]
 
-            # Preflight shard integrity (checksum, USearch view, SQLite metadata & rows)
+            # Preflight shard integrity (stamp-cached SHA-256, USearch view, SQLite metadata & rows)
             # BEFORE encoding or caching the query vector.
             for wid in target_wids:
                 ok, reason = _verify_shard_integrity(
@@ -2797,6 +3290,25 @@ def search_local_candidate(
                 )
                 if not ok:
                     raise ValueError(reason or f'Local semantic shard "{wid}" failed integrity verification; rebuild "{spec.id}".')
+
+            # Exclude unavailable, changed, or retitled works when querying a pending_update index.
+            fresh_target_wids = _filter_fresh_search_works(lib, info, target_wids)
+            stale_excluded = len(target_wids) - len(fresh_target_wids)
+            meta_out = _LOCAL_SEARCH_META.get()
+            if not fresh_target_wids:
+                if meta_out is not None:
+                    meta_out.update({
+                        'executed': False,
+                        'skipped': True,
+                        'skip_reason': 'all_indexed_works_stale_or_unavailable',
+                        'usable_works': 0,
+                        'stale_excluded_works': stale_excluded,
+                    })
+                return []
+
+            effective_cache = validated_cache
+            if effective_cache is None and isinstance(info.get('model_cache_dir'), str) and info['model_cache_dir'].strip():
+                effective_cache = _validate_cache_dir(info['model_cache_dir'])
 
             q_root = cand_root / 'queries'
             _require_ordinary_dir_or_missing(q_root, 'Local semantic query cache directory must be an ordinary directory.')
@@ -2824,7 +3336,7 @@ def search_local_candidate(
                     spec.id,
                     encoder=encoder,
                     device=validated_device,
-                    cache_dir=validated_cache,
+                    cache_dir=effective_cache,
                 )
                 if callable(getattr(resolved_encoder, 'count_tokens', None)):
                     token_count = resolved_encoder.count_tokens(spec.query_prefix + query)
@@ -2854,7 +3366,7 @@ def search_local_candidate(
             per_shard_k = max(25, limit * 2)
             candidates: list[tuple[float, str, str, str, int, int]] = []
 
-            for wid in target_wids:
+            for wid in fresh_target_wids:
                 entry = works_map[wid]
                 w_count = entry['window_count']
                 idx_path = _safe_rel_path(cand_root, entry['index_file'])
@@ -2933,6 +3445,14 @@ def search_local_candidate(
                 })
                 if len(results) >= limit:
                     break
+            if meta_out is not None:
+                meta_out.update({
+                    'executed': True,
+                    'skipped': False,
+                    'skip_reason': None,
+                    'usable_works': len(fresh_target_wids),
+                    'stale_excluded_works': stale_excluded,
+                })
             return results
 
     raise ValueError(
@@ -3000,6 +3520,8 @@ def _validate_generation_manifest(
     metrics = meta.get('metrics')
     if not isinstance(metrics, dict):
         raise ValueError('Local semantic generation manifest metrics must be a JSON object.')
+    if meta.get('model_cache_dir') is not None:
+        _validate_text(meta['model_cache_dir'], 'local semantic generation model_cache_dir', allow_newlines=False, require_nonempty=True)
     scoped = meta.get('scoped_work_ids')
     if scoped is not None:
         if not isinstance(scoped, list):
@@ -3168,7 +3690,15 @@ def local_candidate_status(
         metrics['total_storage_bytes'] = storage_bytes
         metrics['cache_size_bytes'] = cache_bytes
 
-    downloaded = (_resolve_cached_snapshot(spec, cache_dir=cache_dir) is not None) if check_download else None
+    effective_status_cache = cache_dir
+    if effective_status_cache is None and check_download and _plain(cand_root / 'current.json'):
+        try:
+            raw_cur = _read_json_strict_dict(cand_root / 'current.json')
+            if isinstance(raw_cur, dict) and isinstance(raw_cur.get('model_cache_dir'), str) and raw_cur['model_cache_dir'].strip():
+                effective_status_cache = raw_cur['model_cache_dir']
+        except ValueError:
+            pass
+    downloaded = (_resolve_cached_snapshot(spec, cache_dir=effective_status_cache) is not None) if check_download else None
     return {
         **cov,
         'dependency_available': dependencies_available(spec),
