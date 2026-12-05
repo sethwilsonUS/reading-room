@@ -5,7 +5,7 @@ This is a source-installed macOS technical preview, maintained as a personal pro
 ## Supported scope
 
 - Python 3.12–3.15 and Node.js 22.22.2+ within 22.x, 24.15.0+ within 24.x, or 26.0.0+ for source setup/builds; 24.x is recommended. Normal use runs the Python server.
-- Local EPUB, DOCX (including supported split Word exports), and text-layer PDF sources.
+- Local EPUB, DOCX (including supported split Word exports), and PDF sources (text-layer PDFs on all supported platforms, plus strictly on-device macOS Vision OCR for image-only PDF scans on macOS).
 - Exact-text retrieval and optional OpenAI `text-embedding-3-large` semantic retrieval.
 - Optional evidence-backed metadata review, with provisional corrections and manual verification.
 - Native macOS window (`library app` / Reading Room.app), browser UI, and zero-dependency Agent CLI with bundled skills for Antigravity (Gemini), Codex, and Claude Code.
@@ -23,7 +23,7 @@ The targeted Safari keyboard pass covered search, contextual reading, whole-unit
 
 ## Source fidelity and citations
 
-The reader presents structured extracted text, not a full facsimile or general-purpose ebook or PDF reader. Word headers/footers, complex layout, PDF tables, marginalia, footnotes, image text, and unsupported package parts may require consulting the original. PDF intake covers text-layer PDFs only: image-only PDF scans are detected and reported as needing OCR, while on-device OCR is not yet implemented in this release. There is no DRM removal, PDF decryption, or automatic interpretation of illustrations in this release.
+The reader presents structured extracted text, not a full facsimile or general-purpose ebook or PDF reader. Word headers/footers, complex layout, PDF tables, marginalia, footnotes, image text inside EPUB/DOCX, and unsupported package parts may require consulting the original. On-device OCR for image-only PDF scans runs exclusively on macOS through Apple's built-in Vision framework (requiring macOS Command Line Tools or Xcode; never a cloud service), with explicit limits of 200 image-only pages per PDF, 20 seconds per page, and 300 seconds total per PDF pass. Non-macOS platforms report on-device OCR as unavailable (`status: "unavailable"`, `limits_hit: ["platform_unavailable"]`) without falling back to cloud OCR. Handwritten notes, heavily skewed or faded pages, dense multi-column apparatus, and scripts outside macOS Vision's supported models (such as polytonic Greek or Biblical Hebrew) may yield low-confidence text or unrecognized regions; low-confidence blocks (< 75% confidence) are flagged in reading views and citation drafts, and all OCR wording should be checked against the original PDF before quoting. There is no DRM removal, PDF decryption, or automatic interpretation of illustrations in this release.
 
 PDF page labels (`/PageLabels`) and detected printed folios are stored as unverified page evidence pending verification, separate from 1-based PDF page indices. Citations never present a raw PDF page index as a printed page, and PDF page evidence requires verification against the copy you consulted before submission.
 

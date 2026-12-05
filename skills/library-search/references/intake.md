@@ -1,6 +1,6 @@
 # Source-neutral library intake
 
-Use this workflow when the user asks to add EPUB, Word, or text-layer PDF material, whether obtained
+Use this workflow when the user asks to add EPUB, Word, or PDF material (text-layer or scanned), whether obtained
 through Bookshare or supplied as local files. Intake uses independently approved
 semantic settings and the saved automatic-review default for future imports.
 New libraries have both off. A request to acquire a book does not itself grant
@@ -18,7 +18,7 @@ preserving every source part and its actual reading order. Stage outside the
 library. Source-specific skills own acquisition, access, and package inspection;
 the library owns registration and subsequent review.
 
-The current formats are EPUB, DOCX, and text-layer PDF. Image-only PDF scans are detected as needing OCR rather than indexed as readable text; do not call image-only scans or unsupported formats indexed or reviewed. New PDF intakes require `--ai-permission` (`local-only` or `external-allowed`) unless acquisition context identifies a licensed library source (which defaults to `local-only`). Keep distinct books in separate folders. Several EPUBs or PDFs, mixed formats, or source parts in multiple folders require an explicit list of
+The current formats are EPUB, DOCX, and PDF (text-layer PDFs everywhere, plus strictly on-device macOS Vision OCR for image-only scans on macOS). When on-device OCR is unavailable or leaves pages unrecognized, image-only scans are reported explicitly as needing OCR (with timing, low-confidence counts, and limits in `ocr_coverage` / `ocr_report`); do not call unrecognized scans or unsupported formats indexed or reviewed. New PDF intakes require `--ai-permission` (`local-only` or `external-allowed`) unless acquisition context identifies a licensed library source (which defaults to `local-only`). Keep distinct books in separate folders. Several EPUBs or PDFs, mixed formats, or source parts in multiple folders require an explicit list of
 the ordered files belonging to one book; unselected adjacent books are rejected
 to prevent accidental merging.
 

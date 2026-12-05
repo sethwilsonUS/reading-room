@@ -65,7 +65,7 @@ The demo uses a temporary, read-only library with paid features disabled, even i
 
 ## Add your first book
 
-Use a local EPUB, DOCX, or text-layer PDF you are authorized to use. Bookshare users can follow the [Bookshare skill workflow](codex.md#bookshare-workflow); manual downloads work too.
+Use a local EPUB, DOCX, or PDF (text-layer or scanned on macOS) you are authorized to use. Bookshare users can follow the [Bookshare skill workflow](codex.md#bookshare-workflow); manual downloads work too.
 
 1. Keep the downloaded original. Place a byte-identical working copy in its own folder inside your chosen books directory.
 2. Open the Reading Room: double-click **Reading Room.app**, or run `./bin/library app` (or `./bin/library serve` for a browser tab) in one terminal. Keep it open while the book is prepared.
@@ -75,7 +75,7 @@ Use a local EPUB, DOCX, or text-layer PDF you are authorized to use. Bookshare u
    ./bin/library intake --path "$HOME/Documents/Reading Room/Example Book" --local-only --json
    ```
 
-   For a non-licensed text-layer PDF, supply an explicit durable AI processing permission such as `--ai-permission local-only` (or `--ai-permission external-allowed`):
+   For a non-licensed PDF, supply an explicit durable AI processing permission such as `--ai-permission local-only` (or `--ai-permission external-allowed`):
 
    ```sh
    ./bin/library intake --path "$HOME/Documents/Reading Room/Example Book" --ai-permission local-only --local-only --json

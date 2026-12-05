@@ -4,7 +4,14 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { pageKey } from '../api';
-import { BookPage, CitationPage, SelectionPage, UnitPage, citationMarkup } from './ReadingPages';
+import {
+  BookPage,
+  CitationPage,
+  PassagePage,
+  SelectionPage,
+  UnitPage,
+  citationMarkup,
+} from './ReadingPages';
 
 function view(
   path: string,
@@ -471,5 +478,71 @@ describe('reading page behavior carried forward from server-rendered markup', ()
     } finally {
       fetchMock.mockRestore();
     }
+  });
+
+  it('displays a prominent low-confidence OCR warning on citations of affected passages', () => {
+    const citation = {
+      full_note: 'Jane Doe, Scanned Monograph, 41, PDF.',
+      short_note: 'Doe, Scanned Monograph, 41.',
+      bibliography: 'Doe, Jane. Scanned Monograph.',
+      needs_review: true,
+      review_fields: ['locator', 'ocr.low_confidence'],
+      warnings: ['This cited passage contains low-confidence OCR text (lowest confidence 44%).'],
+      ocr: { has_ocr: true, low_confidence: true, min_confidence: 0.44 },
+    };
+    view(
+      '/cite/p-ocr',
+      'citation',
+      {
+        passage: { id: 'p-ocr', work_id: 'w1', title: 'Scanned Monograph' },
+        citation,
+        locator: { type: 'page', value: '41', verified: false },
+      },
+      <CitationPage />,
+    );
+    const warningHeading = screen.getByRole('heading', {
+      name: 'Low-confidence OCR in cited passage',
+    });
+    expect(warningHeading).toBeVisible();
+    const warningAside = warningHeading.closest('aside');
+    expect(warningAside).not.toBeNull();
+    expect(within(warningAside!).getByText(/lowest confidence 44%/i)).toBeVisible();
+    expect(screen.getAllByText(/lowest confidence 44%/i).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText(/ocr\.low_confidence/)).toBeVisible();
+  });
+
+  it('announces combined text and printed folio low-confidence OCR in surrounding passage context', () => {
+    view(
+      '/passage/p-ocr-ctx',
+      'passage',
+      {
+        reading: {
+          passage: {
+            id: 'p-ocr-ctx',
+            work_id: 'w1',
+            title: 'Scanned Monograph',
+            attribution: 'J. Writer',
+            location: 'Scan.pdf · PDF page 2',
+            limitations: [],
+          },
+          work,
+          blocks: [{ id: 'b1', text: 'Clear matched paragraph.', selected: true }],
+          ocr: {
+            has_ocr: true,
+            low_confidence: true,
+            low_confidence_text: true,
+            low_confidence_folio: true,
+            min_confidence: 0.48,
+          },
+        },
+        context: 1,
+      },
+      <PassagePage />,
+    );
+    expect(
+      screen.getByText(
+        /Surrounding context includes low-confidence OCR text and a low-confidence printed page folio/i,
+      ),
+    ).toBeVisible();
   });
 });

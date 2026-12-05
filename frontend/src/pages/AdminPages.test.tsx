@@ -13,7 +13,7 @@ import {
   TaxonomyTermPage,
 } from './AdminPages';
 import { BookRow } from './AdminShared';
-import { IntakeDetailPage } from './IntakePages';
+import { IntakeDetailPage, IntakeListPage } from './IntakePages';
 
 function renderPage(
   element: ReactNode,
@@ -1284,4 +1284,347 @@ it('intake AI permission panel preserves query params and renders a single clear
     .getAllByRole('alert')
     .filter((el) => (el.textContent ?? '').trim().length > 0);
   expect(remainingAlerts).toHaveLength(0);
+});
+
+it('intake detail reports on-device OCR timing, low-confidence counts, and limits honestly', () => {
+  const page = {
+    page: 'intake_detail',
+    title: 'Book intake',
+    nav: 'intake',
+    data: {
+      job: {
+        id: 'intake-ocr-1',
+        display_title: 'Scanned Orchard Study',
+        version: 1,
+        status_label: 'Needs your attention',
+        text_label: 'Some text is available',
+        semantic_label: 'Skipped (local-only source)',
+        review_label: 'Skipped (local-only source)',
+        ocr_coverage: {
+          files_with_ocr: 1,
+          files_needing_ocr: 1,
+          pages_recognized: 3,
+          pages_needing_ocr: 2,
+          low_confidence_pages: 1,
+          low_confidence_blocks: 2,
+          ocr_blocks: 7,
+          ocr_duration_ms: 1420,
+          ocr_duration_seconds: 1.42,
+          cached_files: 0,
+          engines: ['macos_vision'],
+          local_only: true,
+          limits: {
+            max_pages: 200,
+            page_timeout_s: 20,
+            total_timeout_s: 300,
+            low_confidence_threshold: 0.75,
+          },
+          limits_hit: ['max_pages'],
+        },
+        ocr_report: [
+          {
+            path: '/synthetic/ScannedOrchard.pdf',
+            status: 'partial',
+            pages_recognized_by_ocr: 3,
+            pages_needing_ocr: 2,
+            ocr_duration_seconds: 1.42,
+            recognition_level_used: 'accurate',
+            low_confidence_block_count: 2,
+            message: 'Recognized 3 scanned page(s) on-device; 2 page(s) exceeded limit.',
+          },
+        ],
+      },
+      ai_permission: {
+        permission: 'local_only',
+        permission_label: 'Local only',
+        is_local_only: true,
+        origin: 'institutional_license',
+        origin_label: 'Institutional or library license',
+        reason: 'SMU Libraries interlibrary scan.',
+        recorded: true,
+        version: 1,
+      },
+      counts: { reviewed: 0, total: 1, skipped_local_only: 1 },
+      change_page: { total: 0, offset: 0, items: [] },
+      target_page: { total: 1, offset: 0, items: [] },
+      can_undo: false,
+      can_pause: false,
+      can_request_review: false,
+      can_resume: true,
+      work: '',
+      work_targets: [],
+      skipped: [],
+      duplicate_links: [],
+      discrepancies: [],
+      view: 'all',
+      refresh_url: '/intake/intake-ocr-1',
+      refresh_failed: false,
+      message: '',
+      error: '',
+      permission_message: '',
+      permission_error: '',
+    },
+  } as UiPage;
+  renderPage(<IntakeDetailPage />, page, '/intake/intake-ocr-1');
+  expect(
+    screen.getByRole('heading', { name: 'On-device PDF text recognition (OCR)' }),
+  ).toBeVisible();
+  expect(screen.getByText(/macOS Vision \(on-device, never cloud\)/)).toBeVisible();
+  expect(screen.getByText(/3 recognized · 2 still needing OCR/)).toBeVisible();
+  expect(screen.getByText(/1\.42s \(1420 ms\)/)).toBeVisible();
+  expect(screen.getByText(/2 flagged blocks across 1 page \(< 75% confidence\)/)).toBeVisible();
+  expect(screen.getByText(/Limits reached: Max pages\./)).toBeVisible();
+});
+
+it('shows unavailable engine label when macOS Vision lacks CLT and surfaces folio-only low confidence on intake list', () => {
+  const unavailableDetail = {
+    page: 'intake_detail',
+    title: 'Intake',
+    nav: 'intake',
+    data: {
+      job: {
+        id: 'intake-ocr-unavail',
+        display_title: 'Unrecognized Scan',
+        status: 'needs_attention',
+        status_label: 'Needs your attention',
+        reason: 'macOS Command Line Tools missing.',
+        readiness: {
+          text: 'needs_ocr',
+          semantic: 'unavailable',
+          metadata_review: 'unavailable',
+        },
+        ocr_coverage: {
+          pages_recognized: 0,
+          pages_needing_ocr: 3,
+          low_confidence_pages: 0,
+          low_confidence_blocks: 0,
+          ocr_duration_ms: 0,
+          ocr_duration_seconds: 0,
+          cached_files: 0,
+          engines: ['macos_vision'],
+          local_only: true,
+          limits: { max_pages: 200, page_timeout_s: 20, total_timeout_s: 300 },
+          limits_hit: ['platform_unavailable'],
+        },
+        ocr_report: [],
+      },
+      ai_permission: {
+        permission: 'local_only',
+        permission_label: 'Local only',
+        is_local_only: true,
+        origin: 'user_choice',
+        origin_label: 'Your choice',
+        reason: 'Synthetic fixture.',
+        recorded: true,
+        version: 1,
+      },
+      counts: { reviewed: 0, total: 1 },
+      change_page: { total: 0, offset: 0, items: [] },
+      target_page: { total: 1, offset: 0, items: [] },
+      can_undo: false,
+      can_pause: false,
+      can_request_review: false,
+      can_resume: true,
+      work: '',
+      work_targets: [],
+      skipped: [],
+      duplicate_links: [],
+      discrepancies: [],
+      view: 'all',
+      refresh_url: '/intake/intake-ocr-unavail',
+      refresh_failed: false,
+      message: '',
+      error: '',
+      permission_message: '',
+      permission_error: '',
+    },
+  } as UiPage;
+  const { unmount } = renderPage(
+    <IntakeDetailPage />,
+    unavailableDetail,
+    '/intake/intake-ocr-unavail',
+  );
+  expect(screen.getByText(/Unavailable on this platform \(no cloud fallback\)/)).toBeVisible();
+  expect(screen.queryByText(/macOS Vision \(on-device, never cloud\)/)).toBeNull();
+  unmount();
+
+  const folioListPage = {
+    page: 'intake_list',
+    title: 'Intake',
+    nav: 'intake',
+    data: {
+      listing: {
+        total: 1,
+        offset: 0,
+        limit: 50,
+        has_more: false,
+        items: [
+          {
+            id: 'intake-folio-1',
+            url: '/intake/intake-folio-1',
+            display_title: 'Folio Scan',
+            status: 'complete',
+            status_label: 'Ready',
+            reason: '',
+            readiness: {
+              text: 'ready',
+              semantic: 'not_requested',
+              metadata_review: 'not_requested',
+            },
+            ocr_coverage: {
+              pages_recognized: 2,
+              pages_needing_ocr: 0,
+              low_confidence_blocks: 0,
+              low_confidence_pages: 1,
+              ocr_duration_seconds: 0.45,
+            },
+            counts: { reviewed: 0, total: 1 },
+          },
+        ],
+      },
+      next_url: null,
+      previous_url: null,
+    },
+  } as UiPage;
+  renderPage(<IntakeListPage />, folioListPage, '/intake');
+  expect(screen.getByText(/low-confidence printed folio on 1 page flagged/)).toBeVisible();
+});
+
+it('displays combined low-confidence text blocks and printed folios across detail panel, per-file details, and intake list', () => {
+  const combinedDetail = {
+    page: 'intake_detail',
+    title: 'Intake',
+    nav: 'intake',
+    data: {
+      job: {
+        id: 'intake-ocr-combo',
+        display_title: 'Combined Confidence Scan',
+        status: 'complete',
+        status_label: 'Ready',
+        reason: '',
+        readiness: {
+          text: 'ready',
+          semantic: 'skipped_local_only',
+          metadata_review: 'skipped_local_only',
+        },
+        ocr_coverage: {
+          pages_recognized: 2,
+          pages_needing_ocr: 0,
+          low_confidence_pages: 2,
+          low_confidence_folio_pages: 1,
+          low_confidence_blocks: 1,
+          ocr_duration_ms: 820,
+          ocr_duration_seconds: 0.82,
+          cached_files: 0,
+          engines: ['macos_vision'],
+          local_only: true,
+          limits: {
+            max_pages: 200,
+            page_timeout_s: 20,
+            total_timeout_s: 300,
+            low_confidence_threshold: 0.75,
+          },
+          limits_hit: [],
+        },
+        ocr_report: [
+          {
+            path: '/synthetic/CombinedScan.pdf',
+            status: 'ocr',
+            pages_recognized_by_ocr: 2,
+            pages_needing_ocr: 0,
+            ocr_duration_seconds: 0.82,
+            recognition_level_used: 'accurate',
+            low_confidence_block_count: 1,
+            low_confidence_folio_page_count: 1,
+            message:
+              'Recognized 2 scanned pages on-device in 0.82s (1 low-confidence block and 1 low-confidence printed folio flagged).',
+          },
+        ],
+      },
+      ai_permission: {
+        permission: 'local_only',
+        permission_label: 'Local only',
+        is_local_only: true,
+        origin: 'user_choice',
+        origin_label: 'Your choice',
+        reason: 'Synthetic fixture.',
+        recorded: true,
+        version: 1,
+      },
+      counts: { reviewed: 0, total: 1, skipped_local_only: 1 },
+      change_page: { total: 0, offset: 0, items: [] },
+      target_page: { total: 1, offset: 0, items: [] },
+      can_undo: false,
+      can_pause: false,
+      can_request_review: false,
+      can_resume: false,
+      work: '',
+      work_targets: [],
+      skipped: [],
+      duplicate_links: [],
+      discrepancies: [],
+      view: 'all',
+      refresh_url: '/intake/intake-ocr-combo',
+      refresh_failed: false,
+      message: '',
+      error: '',
+      permission_message: '',
+      permission_error: '',
+    },
+  } as UiPage;
+  const { unmount } = renderPage(<IntakeDetailPage />, combinedDetail, '/intake/intake-ocr-combo');
+  expect(
+    screen.getByText(
+      /1 flagged block and 1 low-confidence printed folio across 2 pages \(< 75% confidence\)/,
+    ),
+  ).toBeVisible();
+  fireEvent.click(screen.getByText(/Per-file OCR details \(1\)/));
+  expect(
+    screen.getByText(/1 low-confidence block · 1 low-confidence printed folio\./),
+  ).toBeVisible();
+  unmount();
+
+  const combinedList = {
+    page: 'intake_list',
+    title: 'Intake',
+    nav: 'intake',
+    data: {
+      listing: {
+        total: 1,
+        offset: 0,
+        limit: 50,
+        has_more: false,
+        items: [
+          {
+            id: 'intake-ocr-combo',
+            url: '/intake/intake-ocr-combo',
+            display_title: 'Combined Confidence Scan',
+            status: 'complete',
+            status_label: 'Ready',
+            reason: '',
+            readiness: {
+              text: 'ready',
+              semantic: 'skipped_local_only',
+              metadata_review: 'skipped_local_only',
+            },
+            ocr_coverage: {
+              pages_recognized: 2,
+              pages_needing_ocr: 0,
+              low_confidence_blocks: 1,
+              low_confidence_folio_pages: 1,
+              low_confidence_pages: 2,
+              ocr_duration_seconds: 0.82,
+            },
+            counts: { reviewed: 0, total: 1, skipped_local_only: 1 },
+          },
+        ],
+      },
+      next_url: null,
+      previous_url: null,
+    },
+  } as UiPage;
+  renderPage(<IntakeListPage />, combinedList, '/intake');
+  expect(
+    screen.getByText(/1 low-confidence block and 1 low-confidence printed folio flagged/),
+  ).toBeVisible();
 });

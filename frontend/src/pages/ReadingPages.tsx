@@ -873,6 +873,18 @@ function PassageContent({ data }: { data: DataRecord }) {
         <p>Text type: {humanize(passage.text_type)}</p>
       )}
       <Limitations value={passage.limitations} />
+      {record(reading.ocr).low_confidence === true &&
+        record(passage.ocr).low_confidence !== true && (
+          <p className="notice ocr-reading-notice">
+            {record(reading.ocr).low_confidence_text === false &&
+            record(reading.ocr).low_confidence_folio === true
+              ? 'Surrounding context includes a low-confidence OCR printed page folio; verify flagged pages against the original scanned PDF.'
+              : record(reading.ocr).low_confidence_text === true &&
+                  record(reading.ocr).low_confidence_folio === true
+                ? 'Surrounding context includes low-confidence OCR text and a low-confidence printed page folio; verify flagged blocks and pages against the original scanned PDF.'
+                : 'Surrounding context includes low-confidence OCR text; verify flagged blocks against the original scanned PDF.'}
+          </p>
+        )}
       {reading.truncated === true && (
         <p className="notice">
           This context view reached its length limit. Continue the matched passage below, or follow
@@ -1666,6 +1678,26 @@ function CitationContent({ data }: { data: DataRecord }) {
           The required details have recorded verification. Check that the locator identifies the
           exact words you are citing.
         </p>
+      )}
+      {record(citation.ocr).low_confidence === true && (
+        <aside className="notice ocr-citation-warning" aria-labelledby="citation-ocr-warning">
+          <h2 id="citation-ocr-warning">Low-confidence OCR in cited passage</h2>
+          <p>
+            {record(citation.ocr).low_confidence_text === false &&
+            record(citation.ocr).low_confidence_folio === true
+              ? 'A detected printed page folio for this cited passage was recognized with low confidence'
+              : record(citation.ocr).low_confidence_text === true &&
+                  record(citation.ocr).low_confidence_folio === true
+                ? 'This cited passage includes low-confidence OCR text and a low-confidence printed page folio'
+                : 'This cited passage includes text recognized with low confidence'}
+            {typeof record(citation.ocr).min_confidence === 'number' &&
+            Number.isFinite(record(citation.ocr).min_confidence)
+              ? ` (lowest confidence ${Math.round(number(record(citation.ocr).min_confidence) * 100)}%)`
+              : ''}
+            . Verify the exact wording and printed page against the original scanned PDF before
+            quoting or submitting.
+          </p>
+        </aside>
       )}
       {passageScope && components.length ? (
         <>

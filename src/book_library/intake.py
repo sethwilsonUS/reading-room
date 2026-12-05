@@ -888,6 +888,7 @@ def authorize_review(lib, intake_id, expected_version=None):
                 target['status'] = 'queued'
                 target['continuation_pending'] = False
                 target.pop('reason', None)
+                target.pop('skipped_reason_code', None)
         job['readiness']['metadata_review'] = 'pending'
         if job['status'] == 'complete' or (
             job['status'] == 'needs_attention'
@@ -1058,6 +1059,16 @@ def _targets(lib, job, *, locked_work_ids=None, unlockable_wids=None):
                 targets.append({'id': section['id'], 'work_id': work_id, 'scope': 'section', 'title': section['title'],
                                 'ordinal': section['ordinal'], 'status': 'queued', 'attempts': 0,
                                 'review_url': '/review/' + section['id']})
+    ready = [f for f in files if f.get('available') and f.get('state') == 'ready']
+    needs_ocr = [f for f in files if f.get('available') and f.get('state') == 'needs_ocr']
+    partial_ocr = [f for f in ready if (f.get('pdf_text_layer') or {}).get('status') == 'partial']
+    ocr_unresolved = needs_ocr + partial_ocr
+    ocr_involved = [
+        f for f in files
+        if f in ocr_unresolved
+        or isinstance((f.get('pdf_text_layer') or {}).get('ocr'), dict)
+        or int((f.get('pdf_text_layer') or {}).get('pages_recognized_by_ocr', 0)) > 0
+    ]
     if job.pop('preserve_targets_on_index', False):
         previous = {target['id']: target for target in job['targets']}
         targets = [copy.deepcopy(previous.get(target['id'], target)) for target in targets]
@@ -1122,18 +1133,17 @@ def _targets(lib, job, *, locked_work_ids=None, unlockable_wids=None):
                 work_id,
                 type(exc).__name__,
             )
-    ready = [f for f in files if f.get('available') and f.get('state') == 'ready']
-    needs_ocr = [f for f in files if f.get('available') and f.get('state') == 'needs_ocr']
-    partial_ocr = [f for f in ready if (f.get('pdf_text_layer') or {}).get('status') == 'partial']
-    ocr_files = needs_ocr + partial_ocr
     if ready:
         # Requeue zero-attempt targets that were skipped solely because text was previously unavailable.
         targets = [
-            {**{k: v for k, v in target.items() if k != 'reason'}, 'status': 'queued'}
+            {**{k: v for k, v in target.items() if k not in ('reason', 'skipped_reason_code')}, 'status': 'queued'}
             if (
                 target.get('status') == 'skipped'
                 and target.get('attempts', 0) == 0
-                and target.get('reason') in _TEXT_UNAVAILABLE_SKIP_REASONS
+                and (
+                    target.get('skipped_reason_code') == 'needs_ocr'
+                    or target.get('reason') in _TEXT_UNAVAILABLE_SKIP_REASONS
+                )
             )
             else target
             for target in targets
@@ -1159,14 +1169,14 @@ def _targets(lib, job, *, locked_work_ids=None, unlockable_wids=None):
         or job.get('readiness', {}).get('metadata_review') == 'not_requested'
     ):
         targets = [
-            {**{k: v for k, v in target.items() if k != 'reason'}, 'status': 'not_requested'}
+            {**{k: v for k, v in target.items() if k not in ('reason', 'skipped_reason_code')}, 'status': 'not_requested'}
             if target.get('status') in ('queued', 'skipped_local_only') else target
             for target in targets
         ]
     if needs_ocr and not ready:
         job['readiness']['text'] = 'needs_ocr'
         targets = [
-            {**target, 'status': 'skipped', 'reason': _SKIP_REASON_NEEDS_OCR}
+            {**target, 'status': 'skipped', 'skipped_reason_code': 'needs_ocr', 'reason': _SKIP_REASON_NEEDS_OCR}
             if target.get('status') == 'queued' else target
             for target in targets
         ]
@@ -1182,23 +1192,110 @@ def _targets(lib, job, *, locked_work_ids=None, unlockable_wids=None):
             for target in targets
         ]
     job['targets'] = targets
-    if ocr_files:
+    if ocr_unresolved:
         job['needs_ocr'] = True
-        job['ocr_report'] = [
-            {
-                'path': f['path'],
-                'status': (f.get('pdf_text_layer') or {}).get('status', 'missing_needs_ocr'),
-                'page_count': (f.get('pdf_text_layer') or {}).get('page_count', 0),
-                'pages_with_text': (f.get('pdf_text_layer') or {}).get('pages_with_text', 0),
-                'pages_needing_ocr': (f.get('pdf_text_layer') or {}).get('pages_needing_ocr', 0),
-                'image_only_pages': list((f.get('pdf_text_layer') or {}).get('image_only_pages', []))[:50],
-                'message': f.get('error') or 'Some PDF pages lack a text layer and require OCR.',
-            }
-            for f in ocr_files
-        ]
     else:
         job.pop('needs_ocr', None)
+    if ocr_involved:
+        reports = []
+        for f in ocr_involved:
+            pdf_info = f.get('pdf_text_layer') or {}
+            ocr = pdf_info.get('ocr') if isinstance(pdf_info.get('ocr'), dict) else {}
+            pages_rec = int(pdf_info.get('pages_recognized_by_ocr', ocr.get('pages_recognized', 0)))
+            pages_need = int(pdf_info.get('pages_needing_ocr', 0))
+            duration_ms = int(ocr.get('duration_ms', 0))
+            low_blocks = int(ocr.get('low_confidence_block_count', 0))
+            low_pages = int(ocr.get('low_confidence_page_count', 0))
+            low_folio_pages = int(ocr.get('low_confidence_folio_page_count', 0))
+            if f.get('error'):
+                message = f['error']
+            elif pages_need > 0 and ocr.get('status') == 'unavailable':
+                message = ocr.get('unavailable_reason') or 'Some PDF pages lack a text layer and on-device OCR is unavailable on this platform.'
+            elif pages_need > 0 and ocr.get('skipped_limit_pages'):
+                message = f"Recognized {pages_rec} scanned page(s) on-device; {len(ocr['skipped_limit_pages'])} page(s) exceeded the per-PDF OCR page limit."
+            elif pages_need > 0 and ocr.get('timed_out_pages'):
+                message = f"Recognized {pages_rec} scanned page(s) on-device; {len(ocr['timed_out_pages'])} page(s) timed out."
+            elif pages_need > 0:
+                message = 'Some PDF pages lack recognized text and still require OCR.'
+            else:
+                if low_blocks > 0 and low_folio_pages > 0:
+                    flag_note = (
+                        f" ({low_blocks} low-confidence {'block' if low_blocks == 1 else 'blocks'} and "
+                        f"{low_folio_pages} low-confidence printed {'folio' if low_folio_pages == 1 else 'folios'} flagged)."
+                    )
+                elif low_blocks > 0:
+                    flag_note = f" ({low_blocks} low-confidence {'block' if low_blocks == 1 else 'blocks'} flagged)."
+                elif low_pages > 0:
+                    flag_note = (
+                        f" (low-confidence printed {'folio' if low_pages == 1 else 'folios'} on "
+                        f"{low_pages} {'page' if low_pages == 1 else 'pages'} flagged)."
+                    )
+                else:
+                    flag_note = '.'
+                message = (
+                    f"Recognized {pages_rec} scanned {'page' if pages_rec == 1 else 'pages'} on-device "
+                    f"in {duration_ms / 1000.0:.2f}s{flag_note}"
+                )
+            reports.append({
+                'path': f['path'],
+                'status': pdf_info.get('status', 'missing_needs_ocr'),
+                'page_count': int(pdf_info.get('page_count', 0)),
+                'pages_with_text': int(pdf_info.get('pages_with_text', 0)),
+                'pages_with_native_text': int(pdf_info.get('pages_with_native_text', 0)),
+                'pages_recognized_by_ocr': pages_rec,
+                'pages_needing_ocr': pages_need,
+                'image_only_pages': list(pdf_info.get('image_only_pages', []))[:50],
+                'ocr_pages': list(pdf_info.get('ocr_pages', []))[:50],
+                'ocr_status': ocr.get('status'),
+                'engine': ocr.get('engine'),
+                'local_only': bool(ocr.get('local_only', True)),
+                'recognition_level_requested': ocr.get('recognition_level_requested'),
+                'recognition_level_used': ocr.get('recognition_level_used'),
+                'fallback_reason': ocr.get('fallback_reason'),
+                'cached': bool(ocr.get('cached', False)),
+                'ocr_duration_ms': duration_ms,
+                'ocr_duration_seconds': round(duration_ms / 1000.0, 3),
+                'low_confidence_threshold': ocr.get('low_confidence_threshold'),
+                'low_confidence_page_count': low_pages,
+                'low_confidence_pages': list(ocr.get('low_confidence_pages', []))[:50],
+                'low_confidence_folio_page_count': low_folio_pages,
+                'low_confidence_block_count': low_blocks,
+                'ocr_block_count': int(ocr.get('ocr_block_count', 0)),
+                'mean_confidence': ocr.get('mean_confidence'),
+                'min_confidence': ocr.get('min_confidence'),
+                'failed_pages': list(ocr.get('failed_pages', []))[:50],
+                'timed_out_pages': list(ocr.get('timed_out_pages', []))[:50],
+                'skipped_limit_pages': list(ocr.get('skipped_limit_pages', []))[:50],
+                'limits': copy.deepcopy(ocr.get('limits', {})),
+                'limits_hit': list(ocr.get('limits_hit', [])),
+                'unavailable_reason': ocr.get('unavailable_reason'),
+                'message': message,
+            })
+        total_ms = sum(r['ocr_duration_ms'] for r in reports)
+        all_limits_hit = list(dict.fromkeys(hit for r in reports for hit in r['limits_hit']))
+        sample_limits = next((r['limits'] for r in reports if r['limits']), {})
+        job['ocr_report'] = reports
+        job['ocr_coverage'] = {
+            'files_with_ocr': sum(r['pages_recognized_by_ocr'] > 0 for r in reports),
+            'files_needing_ocr': sum(r['pages_needing_ocr'] > 0 for r in reports),
+            'pages_with_native_text': sum(r['pages_with_native_text'] for r in reports),
+            'pages_recognized': sum(r['pages_recognized_by_ocr'] for r in reports),
+            'pages_needing_ocr': sum(r['pages_needing_ocr'] for r in reports),
+            'low_confidence_pages': sum(r['low_confidence_page_count'] for r in reports),
+            'low_confidence_folio_pages': sum(r['low_confidence_folio_page_count'] for r in reports),
+            'low_confidence_blocks': sum(r['low_confidence_block_count'] for r in reports),
+            'ocr_blocks': sum(r['ocr_block_count'] for r in reports),
+            'ocr_duration_ms': total_ms,
+            'ocr_duration_seconds': round(total_ms / 1000.0, 3),
+            'cached_files': sum(bool(r['cached']) for r in reports),
+            'engines': sorted({r['engine'] for r in reports if r.get('engine')}),
+            'local_only': True,
+            'limits': copy.deepcopy(sample_limits),
+            'limits_hit': all_limits_hit,
+        }
+    else:
         job.pop('ocr_report', None)
+        job.pop('ocr_coverage', None)
     job['extraction_errors'] = [{'path': f['path'], 'error': f.get('error', 'Source text is unavailable.')} for f in files if f not in ready]
     return []
 
@@ -1349,14 +1446,33 @@ def _index(lib, intake_id):
                             job['readiness']['semantic'] = 'unavailable'
                         if job['readiness'].get('metadata_review') == 'pending':
                             job['readiness']['metadata_review'] = 'unavailable'
+                        ocr_cov = job.get('ocr_coverage') or {}
+                        hits = ocr_cov.get('limits_hit') or []
+                        if 'platform_unavailable' in hits:
+                            needs_ocr_reason = (
+                                'No readable text layer was found in this PDF. Image-only scans require on-device '
+                                'macOS Vision OCR, which is unavailable on this platform.'
+                            )
+                        elif 'timeout' in hits:
+                            needs_ocr_reason = (
+                                'No readable text layer was found in this PDF, and on-device OCR timed out '
+                                'before recognizing readable text.'
+                            )
+                        elif any(r.get('ocr_status') == 'no_text_recognized' for r in job.get('ocr_report', [])):
+                            needs_ocr_reason = (
+                                'No readable text layer was found in this PDF, and on-device OCR recognized '
+                                'no readable text on the scanned pages.'
+                            )
+                        else:
+                            needs_ocr_reason = (
+                                'No readable text layer was found in this PDF. Image-only scans require OCR '
+                                'before their text can be read or searched.'
+                            )
                         job.update(
                             status='needs_attention',
                             stage='complete',
                             reason_code='needs_ocr',
-                            reason=(
-                                'No readable text layer was found in this PDF. Image-only scans require OCR '
-                                'before their text can be read or searched.'
-                            ),
+                            reason=needs_ocr_reason,
                             active_operation=None,
                             finished_at=now(),
                         )
@@ -1377,6 +1493,27 @@ def _index(lib, intake_id):
                             finished_at=now(),
                         )
                     else:
+                        perm = _safe_job_permission(lib, job)
+                        if job['readiness'].get('semantic') == 'unavailable':
+                            job['readiness']['semantic'] = (
+                                'skipped_local_only'
+                                if perm['is_local_only'] and is_external_semantic_engine(_semantic_engine_from_config(lib.state))
+                                else (
+                                    'pending'
+                                    if _semantic_authorized(job) and not job.get('semantic_disarmed_by_permission_change')
+                                    else 'not_requested'
+                                )
+                            )
+                        if job['readiness'].get('metadata_review') == 'unavailable':
+                            job['readiness']['metadata_review'] = (
+                                'skipped_local_only'
+                                if perm['is_local_only']
+                                else (
+                                    'pending'
+                                    if _review_authorized(job) and not job.get('review_disarmed_by_permission_change')
+                                    else 'not_requested'
+                                )
+                            )
                         job.update(stage='semantic', active_operation=None)
                     _save(lib, job)
                     break
@@ -2022,14 +2159,53 @@ def run_next(lib):
                 job = _load(lib, job['id'])
                 perm = _safe_job_permission(lib, job)
                 if job.get('needs_ocr') and job.get('readiness', {}).get('text') == 'partial':
+                    ocr_cov = job.get('ocr_coverage') or {}
+                    ocr_reports = job.get('ocr_report') or []
+                    hits = ocr_cov.get('limits_hit') or []
+                    has_native = (
+                        int(ocr_cov.get('pages_with_native_text') or 0) > 0
+                        or any(
+                            int(r.get('pages_with_native_text') or 0) > 0
+                            for r in ocr_reports
+                            if isinstance(r, dict)
+                        )
+                    )
+                    has_ocr = int(ocr_cov.get('pages_recognized') or 0) > 0
+                    if 'platform_unavailable' in hits:
+                        partial_reason = (
+                            'Readable text-layer pages were indexed, but one or more image-only PDF pages '
+                            'require OCR and macOS Vision OCR is unavailable on this platform.'
+                            if has_native
+                            else (
+                                'Readable pages were indexed, but one or more image-only PDF pages '
+                                'require OCR and macOS Vision OCR is unavailable on this platform.'
+                            )
+                        )
+                    elif 'max_pages' in hits or 'timeout' in hits:
+                        partial_reason = (
+                            'Readable pages were indexed, but on-device OCR reached its page or timeout limit '
+                            'before covering every image-only page.'
+                        )
+                    elif has_ocr and not has_native:
+                        partial_reason = (
+                            'Recognized scanned pages were indexed, but one or more image-only PDF pages '
+                            'yielded no readable text from on-device OCR and still require attention.'
+                        )
+                    elif has_ocr and has_native:
+                        partial_reason = (
+                            'Readable text-layer and OCR-recognized pages were indexed, but one or more PDF pages '
+                            'still lack recognized text and require OCR.'
+                        )
+                    else:
+                        partial_reason = (
+                            'Readable text-layer pages were indexed, but one or more PDF pages '
+                            'appear to be image-only scans and require OCR.'
+                        )
                     job.update(
                         status='needs_attention',
                         stage='complete',
                         reason_code='partial_ocr',
-                        reason=(
-                            'Readable text-layer pages were indexed, but one or more PDF pages '
-                            'appear to be image-only scans and require OCR.'
-                        ),
+                        reason=partial_reason,
                         active_operation=None,
                         finished_at=now(),
                     )
