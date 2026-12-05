@@ -633,21 +633,13 @@ def detect_transcript_format(records: list[tuple[int, dict[str, Any]]]) -> Liter
     )
 
 
-def _is_valid_utf8(value: str) -> bool:
-    try:
-        value.encode('utf-8')
-        return True
-    except UnicodeEncodeError:
-        return False
-
-
 def _sanitize_utf8_text(value: str) -> str:
-    """Return ordinary UTF-8 unchanged; reversibly escape lone UTF-16 surrogates for UTF-8 export."""
+    """Return ordinary UTF-8 unchanged; mark and escape lone UTF-16 surrogates distinctly for UTF-8 export."""
     try:
         value.encode('utf-8')
         return value
     except UnicodeEncodeError:
-        return _escape_surrogate_text(value)
+        return f'[non-UTF-8 escaped: {_escape_surrogate_text(value)}]'
 
 
 def _escape_surrogate_text(raw: str) -> str:
@@ -658,31 +650,32 @@ def _escape_surrogate_text(raw: str) -> str:
     )
 
 
-def _sanitize_json_for_export(value: Any, *, _depth: int = 0) -> Any:
-    """Recursively repair lone UTF-16 surrogates inside parsed JSON payloads without losing distinct keys."""
+def dumps_export_json(value: Any, *, indent: int | None = 2) -> str:
+    """Serialize structured JSON for UTF-8 exports while keeping lone surrogates distinct from literal escapes."""
+    raw = json.dumps(value, ensure_ascii=False, indent=indent, sort_keys=True)
+    try:
+        raw.encode('utf-8')
+        return raw
+    except UnicodeEncodeError:
+        # json.dumps has already escaped literal backslashes as '\\', so replacing only lone
+        # UTF-16 surrogates with '\uXXXX' preserves exact JSON distinctness between a lone
+        # surrogate ("\ud800") and a literal escape string ("\\ud800") while keeping valid UTF-8.
+        return ''.join(
+            f'\\u{ord(ch):04x}' if 0xD800 <= ord(ch) <= 0xDFFF else ch
+            for ch in raw
+        )
+
+
+def _validate_export_json_depth(value: Any, *, _depth: int = 0) -> Any:
+    """Validate nesting depth on structured JSON payloads while preserving raw strings until serialization."""
     if _depth > _MAX_NORMALIZE_DEPTH:
         raise RecursionError('Maximum JSON nesting depth exceeded.')
-    if isinstance(value, str):
-        return _sanitize_utf8_text(value)
     if isinstance(value, list):
-        return [_sanitize_json_for_export(item, _depth=_depth + 1) for item in value]
-    if isinstance(value, dict):
-        str_items = [(str(k), v) for k, v in value.items()]
-        reserved_valid = {k for k, _ in str_items if _is_valid_utf8(k)}
-        result: dict[str, Any] = {}
-        for raw_key, raw_val in str_items:
-            sanitized_val = _sanitize_json_for_export(raw_val, _depth=_depth + 1)
-            if _is_valid_utf8(raw_key):
-                result[raw_key] = sanitized_val
-            else:
-                escaped = _escape_surrogate_text(raw_key)
-                candidate = escaped
-                suffix = 2
-                while candidate in result or candidate in reserved_valid:
-                    candidate = f'{escaped} [surrogate key #{suffix}]'
-                    suffix += 1
-                result[candidate] = sanitized_val
-        return result
+        for item in value:
+            _validate_export_json_depth(item, _depth=_depth + 1)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _validate_export_json_depth(item, _depth=_depth + 1)
     return value
 
 
@@ -713,7 +706,7 @@ def _extract_content_part(item: Any, *, _depth: int = 0) -> str:
     if isinstance(item, str):
         return _sanitize_utf8_text(item)
     if not isinstance(item, dict):
-        return _sanitize_utf8_text(json.dumps(_sanitize_json_for_export(item, _depth=_depth + 1), ensure_ascii=False, sort_keys=True))
+        return dumps_export_json(_validate_export_json_depth(item, _depth=_depth + 1), indent=None)
     itype = _sanitize_utf8_text(str(item.get('type') or ''))
     if isinstance(item.get('text'), str):
         return _sanitize_utf8_text(item['text'])
@@ -728,7 +721,7 @@ def _extract_content_part(item: Any, *, _depth: int = 0) -> str:
         mime = item.get('mime_type') or ''
         detail = _sanitize_utf8_text(' '.join(p for p in (str(mime), str(uri)) if p).strip())
         return f'[Attached media: {detail}]' if detail else '[Attached media]'
-    return _sanitize_utf8_text(json.dumps(_sanitize_json_for_export(item, _depth=_depth + 1), ensure_ascii=False, sort_keys=True))
+    return dumps_export_json(_validate_export_json_depth(item, _depth=_depth + 1), indent=None)
 
 
 def _normalize_tool_calls(raw: Any) -> tuple[dict[str, Any], ...]:
@@ -741,12 +734,12 @@ def _normalize_tool_calls(raw: Any) -> tuple[dict[str, Any], ...]:
             args = item.get('args', item.get('arguments', item.get('input')))
             entry: dict[str, Any] = {'name': name}
             if args is not None:
-                entry['args'] = _sanitize_json_for_export(args)
+                entry['args'] = _validate_export_json_depth(args)
             if item.get('call_id'):
                 entry['call_id'] = _sanitize_utf8_text(str(item['call_id']))
             calls.append(entry)
         else:
-            calls.append({'name': 'tool', 'args': _sanitize_json_for_export(item)})
+            calls.append({'name': 'tool', 'args': _validate_export_json_depth(item)})
     return tuple(calls)
 
 
@@ -850,7 +843,7 @@ def _parse_antigravity_records(records: list[tuple[int, dict[str, Any]]]) -> Par
                 speaker_role = 'system'
                 speaker_label = f'Transcript record ({rec_type})'
                 if not body_text and not thinking and not tool_calls:
-                    body_text = json.dumps(_sanitize_json_for_export(obj), ensure_ascii=False, sort_keys=True)
+                    body_text = dumps_export_json(_validate_export_json_depth(obj), indent=None)
                 system_count += 1
         except RecursionError:
             raise ValueError(
@@ -910,7 +903,7 @@ def _format_codex_item_completed_tool(item: dict[str, Any]) -> tuple[str, str, t
         raw_result = item.get('result') if item.get('result') is not None else item.get('error')
         result_text = _stringify_content(raw_result)
         calls = (
-            ({'name': f'{server}/{tool}' if server else tool, 'args': _sanitize_json_for_export(args)},)
+            ({'name': f'{server}/{tool}' if server else tool, 'args': _validate_export_json_depth(args)},)
             if args is not None
             else ()
         )
@@ -918,7 +911,7 @@ def _format_codex_item_completed_tool(item: dict[str, Any]) -> tuple[str, str, t
     if itype == 'FileChange':
         changes = item.get('changes')
         text = (
-            json.dumps(_sanitize_json_for_export(changes), ensure_ascii=False, indent=2, sort_keys=True)
+            dumps_export_json(_validate_export_json_depth(changes), indent=2)
             if changes is not None
             else ''
         )
@@ -931,7 +924,7 @@ def _format_codex_item_completed_tool(item: dict[str, Any]) -> tuple[str, str, t
             for p in (
                 f'Query: {query}' if query else '',
                 (
-                    json.dumps(_sanitize_json_for_export(results), ensure_ascii=False, indent=2, sort_keys=True)
+                    dumps_export_json(_validate_export_json_depth(results), indent=2)
                     if results
                     else ''
                 ),
@@ -939,7 +932,7 @@ def _format_codex_item_completed_tool(item: dict[str, Any]) -> tuple[str, str, t
             if p
         ]
         return 'Tool: Web search', '\n\n'.join(parts), ()
-    return f'Tool: {itype}', json.dumps(_sanitize_json_for_export(item), ensure_ascii=False, indent=2, sort_keys=True), ()
+    return f'Tool: {itype}', dumps_export_json(_validate_export_json_depth(item), indent=2), ()
 
 
 def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedConversation:
@@ -1143,7 +1136,7 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                     if payload.get('call_id'):
                         call_entry['call_id'] = _sanitize_utf8_text(str(payload['call_id']))
                     if raw_args is not None:
-                        call_entry['args'] = _sanitize_json_for_export(raw_args)
+                        call_entry['args'] = _validate_export_json_depth(raw_args)
                     turns.append(
                         ConversationTurn(
                             index=len(turns) + 1,
@@ -1208,7 +1201,7 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                             speaker_label='Tool: Web search',
                             timestamp=timestamp,
                             record_type='response_item.web_search_call',
-                            text=json.dumps(_sanitize_json_for_export(payload), ensure_ascii=False, indent=2, sort_keys=True),
+                            text=dumps_export_json(_validate_export_json_depth(payload), indent=2),
                         )
                     )
                     tool_count += 1
@@ -1355,16 +1348,7 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                             item.get('text') or item.get('content') or item.get('plan') or item.get('steps')
                         )
                         if not plan_text:
-                            plan_text = json.dumps(
-                                _sanitize_json_for_export(item),
-                                ensure_ascii=False,
-                                indent=2,
-                                sort_keys=True,
-                            )
-                        if item_completed_msg_mirrors[('assistant', plan_text)] > 0:
-                            item_completed_msg_mirrors[('assistant', plan_text)] -= 1
-                            telemetry_count += 1
-                            continue
+                            plan_text = dumps_export_json(_validate_export_json_depth(item), indent=2)
                         turns.append(
                             ConversationTurn(
                                 index=len(turns) + 1,
@@ -1421,7 +1405,7 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                     speaker_label=f'Transcript record ({rec_type or "unknown"})',
                     timestamp=timestamp,
                     record_type=rec_type or 'unknown',
-                    text=json.dumps(_sanitize_json_for_export(obj), ensure_ascii=False, sort_keys=True),
+                    text=dumps_export_json(_validate_export_json_depth(obj), indent=None),
                 )
             )
             system_count += 1

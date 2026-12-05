@@ -3475,13 +3475,23 @@ def test_bounded_archive_reads_retry_sync_metadata_discovery_resumable_partial_a
         assert 'csrf' in form_schema['required']
         assert required_field in form_schema['required']
         json_schema = body['content']['application/json']['schema']
+        assert json_schema['additionalProperties'] is False
         assert 'fields' in json_schema['required']
-        assert required_field in json_schema['properties']['fields']['required']
-        field_prop = json_schema['properties']['fields']['properties'][required_field]
-        assert any(branch.get('type') == 'string' for branch in field_prop['anyOf'])
-        assert any(branch.get('type') == 'array' for branch in field_prop['anyOf'])
+        fields_obj = json_schema['properties']['fields']
+        assert fields_obj['maxProperties'] == 200
+        assert 'additionalProperties' in fields_obj
+        extra_branches = fields_obj['additionalProperties']['anyOf']
+        assert any(b.get('type') == 'string' for b in extra_branches)
+        assert any(b.get('type') == 'array' and b.get('items', {}).get('type') == 'string' for b in extra_branches)
+        assert required_field in fields_obj['required']
+        field_prop = fields_obj['properties'][required_field]
+        str_branch = next(branch for branch in field_prop['anyOf'] if branch.get('type') == 'string')
+        arr_branch = next(branch for branch in field_prop['anyOf'] if branch.get('type') == 'array')
+        assert str_branch['minLength'] == 1
+        assert arr_branch['minItems'] == 1
+        assert arr_branch['items']['minLength'] == 1
         responses = op['responses']
-        for code in ('400', '403', '404', '409', '413', '415'):
+        for code in ('400', '403', '404', '409', '413', '415', '500'):
             assert code in responses, (route_path, code)
             assert 'text/html' in responses[code]['content'], (route_path, code)
         assert '422' not in responses, route_path
@@ -3489,9 +3499,16 @@ def test_bounded_archive_reads_retry_sync_metadata_discovery_resumable_partial_a
         ui_path = '/api/ui' + route_path
         ui_op = schema['paths'][ui_path]['post']
         ui_json_schema = ui_op['requestBody']['content']['application/json']['schema']
-        assert required_field in ui_json_schema['properties']['fields']['required']
+        assert ui_json_schema['additionalProperties'] is False
+        ui_fields_obj = ui_json_schema['properties']['fields']
+        assert ui_fields_obj['maxProperties'] == 200
+        assert required_field in ui_fields_obj['required']
+        ui_arr_branch = next(
+            b for b in ui_fields_obj['properties'][required_field]['anyOf'] if b.get('type') == 'array'
+        )
+        assert ui_arr_branch['minItems'] == 1
         ui_responses = ui_op['responses']
-        for code in ('400', '403', '404', '409', '413', '415'):
+        for code in ('400', '403', '404', '409', '413', '415', '500'):
             assert code in ui_responses, (ui_path, code)
             assert 'application/json' in ui_responses[code]['content'], (ui_path, code)
         assert '422' not in ui_responses, ui_path
@@ -3500,7 +3517,7 @@ def test_bounded_archive_reads_retry_sync_metadata_discovery_resumable_partial_a
 def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_locks_and_single_observation(
     tmp_path, monkeypatch
 ):
-    """Verify Codex Plan retention, reversible surrogate values, honest summary counts, parent-dir sync retry, deep meta.json corruption, case-variant lock guard, partial status accuracy, list-route 400s, single-observation snapshots, CLI import --resume, and inspect single-read reuse."""
+    """Verify Codex Plan retention, distinct surrogate exports, honest summary & mirror wording, trailing-space paths, parent-dir sync retries, deep meta.json corruption, global case-safe lock ordering, Phase 1/2 partial status accuracy, web uncertain-commit 500s, list-route 400s, archive-ID resume, single-observation snapshots, and inspect single-read reuse."""
     import errno
     from book_library.work_record import PartialWorkRecordOperationError
     from book_library.work_record import store as store_mod
@@ -3517,26 +3534,59 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         work_record_store,
     )
 
-    # 1. Distinct tool argument values ('?', '\ufffd', '\ud800', '\ud801') stay distinct in exports while ordinary UTF-8 stays unchanged.
-    surr_vals_line = (
-        '{"step_index":0,"type":"TOOL_CALL","source":"AGENT","created_at":"2026-12-01T10:00:00Z",'
-        '"tool_calls":[{"name":"check","arguments":{"q":"?","rep":"\\ufffd","s0":"\\ud800","s1":"\\ud801","plain":"hello"}}]}\n'
+    # 1. Distinct tool argument & plain-text values ('?', '\ufffd', literal '\\ud800', lone '\ud800', '\ud801',
+    #    ordinary UTF-8) remain distinct in BOTH Markdown and HTML exports while ordinary UTF-8 stays unchanged.
+    surr_vals_src = tmp_path / 'surrogate_distinct_exports.jsonl'
+    surr_vals_bytes = (
+        '{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-01T10:00:00Z",'
+        '"content":"Literal \\\\ud800 text."}\n'
+        '{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-01T10:00:01Z",'
+        '"content":"Surrogate \\ud800 text."}\n'
+        '{"step_index":2,"type":"TOOL_CALL","source":"AGENT","created_at":"2026-12-01T10:00:02Z",'
+        '"tool_calls":[{"name":"check","arguments":{"q":"?","rep":"\\ufffd","lit":"\\\\ud800","s0":"\\ud800","s1":"\\ud801","plain":"hello"}}]}\n'
     ).encode('utf-8')
-    parsed_vals = detect_and_parse_transcript(surr_vals_line, fmt='antigravity')
-    args_vals = parsed_vals.turns[0].tool_calls[0]['args']
+    surr_vals_src.write_bytes(surr_vals_bytes)
+    parsed_vals = detect_and_parse_transcript(surr_vals_bytes, fmt='antigravity')
+    assert parsed_vals.turns[0].text == 'Literal \\ud800 text.'
+    assert parsed_vals.turns[1].text != 'Surrogate \\ud800 text.'
+    assert '[non-UTF-8 escaped:' in parsed_vals.turns[1].text
+    args_vals = parsed_vals.turns[2].tool_calls[0]['args']
     assert args_vals['q'] == '?'
     assert args_vals['rep'] == '\ufffd'
+    assert args_vals['lit'] == '\\ud800'
     assert args_vals['plain'] == 'hello'
-    assert args_vals['s0'] != args_vals['q']
-    assert args_vals['s0'] != args_vals['rep']
-    assert args_vals['s0'] != args_vals['s1']
-    assert '\\ud800' in args_vals['s0']
-    assert '\\ud801' in args_vals['s1']
+    assert args_vals['s0'] == '\ud800'
+    assert args_vals['s1'] == '\ud801'
+    surr_store = WorkRecordStore(tmp_path / 'surr-export-records')
+    surr_cid = surr_store.import_conversation(surr_vals_src, fmt='antigravity', title='Surrogate Export Check')['conversation']['conversation_id']
+    surr_store.link_conversation(surr_cid, ['proj_surr_exp'])
+    surr_md = surr_store.export_markdown('proj_surr_exp')
+    surr_html = surr_store.export_html('proj_surr_exp')
+    surr_md.encode('utf-8')
+    surr_html.encode('utf-8')
+    # Markdown tool JSON keeps literal "\\ud800" (double backslash in JSON) distinct from lone "\ud800" (single backslash).
+    assert '"lit": "\\\\ud800"' in surr_md
+    assert '"s0": "\\ud800"' in surr_md
+    assert '"s1": "\\ud801"' in surr_md
+    assert '"q": "?"' in surr_md
+    assert '"plain": "hello"' in surr_md
+    assert 'Literal \\ud800 text.' in surr_md
+    assert '[non-UTF-8 escaped: Surrogate \\ud800 text.]' in surr_md
+    # HTML tool JSON escapes quotes to &quot; and likewise renders literal vs lone surrogate distinctly.
+    assert '&quot;lit&quot;: &quot;\\\\ud800&quot;' in surr_html
+    assert '&quot;s0&quot;: &quot;\\ud800&quot;' in surr_html
+    assert '&quot;s1&quot;: &quot;\\ud801&quot;' in surr_html
+    assert '&quot;q&quot;: &quot;?&quot;' in surr_html
+    assert '&quot;plain&quot;: &quot;hello&quot;' in surr_html
+    assert 'Literal \\ud800 text.' in surr_html
+    assert '[non-UTF-8 escaped: Surrogate \\ud800 text.]' in surr_html
 
-    # 2. Completed Codex Plan with unique text is retained in counts + both exports, while known telemetry stays excluded;
-    #    and export transcript summary separates verified author prompts from uncertain-origin user-role messages.
+    # 2. Completed Codex Plan is NEVER suppressed merely because an assistant message shares identical text
+    #    (while confirmed AgentMessage mirrors stay suppressed), summary labels include suppressed mirrors
+    #    (not solely "runtime telemetry"), and Markdown preserves trailing whitespace in source_path everywhere.
+    shared_plan_text = '1. Compare tide charts.\n2. Cross-check equinox notes.'
     codex_plan_src = _write_jsonl(
-        tmp_path / 'codex_plan_and_uncertain.jsonl',
+        tmp_path / 'codex_plan_and_uncertain.jsonl ',
         [
             {'timestamp': '2026-12-01T17:00:00Z', 'type': 'session_meta', 'payload': {'id': 'syn_plan_01'}},
             {'timestamp': '2026-12-01T17:00:01Z', 'type': 'turn_context', 'payload': {'model': 'gpt-plan'}},
@@ -3560,14 +3610,32 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
             },
             {
                 'timestamp': '2026-12-01T17:00:04Z',
-                'type': 'event_msg',
+                'type': 'response_item',
                 'payload': {
-                    'type': 'item_completed',
-                    'item': {'id': 'plan_1', 'type': 'Plan', 'text': '1. Compare tide charts.\n2. Cross-check equinox notes.'},
+                    'id': 'msg_1',
+                    'type': 'message',
+                    'role': 'assistant',
+                    'content': [{'type': 'output_text', 'text': shared_plan_text}],
                 },
             },
             {
                 'timestamp': '2026-12-01T17:00:05Z',
+                'type': 'event_msg',
+                'payload': {
+                    'type': 'item_completed',
+                    'item': {'id': 'plan_1', 'type': 'Plan', 'text': shared_plan_text},
+                },
+            },
+            {
+                'timestamp': '2026-12-01T17:00:06Z',
+                'type': 'event_msg',
+                'payload': {
+                    'type': 'item_completed',
+                    'item': {'id': 'mirror_msg', 'type': 'AgentMessage', 'content': [{'type': 'output_text', 'text': shared_plan_text}]},
+                },
+            },
+            {
+                'timestamp': '2026-12-01T17:00:07Z',
                 'type': 'event_msg',
                 'payload': {
                     'type': 'item_completed',
@@ -3578,44 +3646,78 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     )
     pstore = WorkRecordStore(tmp_path / 'plan-records')
     pimp = pstore.import_conversation(codex_plan_src, fmt='codex', title='Plan & Summary Honesty')
-    assert pimp['conversation']['assistant_response_count'] == 1
-    assert pimp['conversation']['telemetry_record_count'] == 3  # session_meta + turn_context + Reasoning telemetry
+    assert pimp['conversation']['assistant_response_count'] == 2  # canonical assistant msg + completed Plan
+    # session_meta + turn_context + suppressed AgentMessage mirror + Reasoning telemetry
+    assert pimp['conversation']['telemetry_record_count'] == 4
     pstore.link_conversation(pimp['conversation']['conversation_id'], ['proj_plan'])
     plan_md = pstore.export_markdown('proj_plan')
     plan_html = pstore.export_html('proj_plan')
     for doc in (plan_md, plan_html):
         assert 'Compare tide charts.' in doc
         assert 'Cross-check equinox notes.' in doc
+        assert 'Assistant response (gpt-plan)' in doc
         assert 'Assistant plan (gpt-plan)' in doc
         assert '1 author prompts, 1 uncertain-origin user-role messages' in doc
         assert '2 author prompts' not in doc
+        assert '4 runtime metadata/telemetry or deduplicated mirror records preserved in archived copy' in doc
+        assert 'runtime telemetry records preserved in archived copy' not in doc
+    # Exact trailing space in source_path preserved across Section 2, Section 3, and Section 4 of Markdown and HTML.
+    expected_md_path = f'- **Original source path:** `{str(codex_plan_src)}`'
+    assert plan_md.count(expected_md_path) == 3
+    assert plan_html.count(f'<code>{str(codex_plan_src)}</code>') == 3
 
-    # 3. Parent-directory sync retry: if first import creates _conversations and _fsync_dir(base_dir) fails,
-    #    the retry re-syncs base_dir before publishing the archive.
+    # 3. Parent-directory sync retry: if first import creates sandbox/records/_conversations and
+    #    _fsync_dir(sandbox) [base_dir.parent] fails, retry re-syncs base_dir.parent, base_dir, and conv_root
+    #    on BOTH new-publication retries and deduplicated retries!
     ag_src = _synthetic_antigravity_transcript(tmp_path / 'r2_ag.jsonl')
     cx_src = _synthetic_codex_session(tmp_path / 'r2_cx.jsonl')
-    parent_sync_store = WorkRecordStore(tmp_path / 'parent-sync-records')
+    sandbox_dir = tmp_path / 'parent-sync-sandbox'
+    sandbox_dir.mkdir()
+    parent_sync_store = WorkRecordStore(sandbox_dir / 'records')
     real_fsync_dir = store_mod._fsync_dir
-    parent_sync_failed = False
+    sandbox_sync_failed = False
+    dedup_sandbox_failed = False
     retry_synced_dirs: list[Path] = []
 
-    def fail_first_base_dir_sync(path: Path):
-        nonlocal parent_sync_failed
-        if path == parent_sync_store.base_dir and not parent_sync_failed and (path / CONVERSATIONS_DIRNAME).exists():
-            parent_sync_failed = True
-            raise OSError(errno.EIO, 'Simulated store base_dir fsync failure after mkdir')
+    def fail_first_sandbox_sync(path: Path):
+        nonlocal sandbox_sync_failed
+        if path == sandbox_dir and not sandbox_sync_failed and (parent_sync_store.base_dir / CONVERSATIONS_DIRNAME).exists():
+            sandbox_sync_failed = True
+            raise OSError(errno.EIO, 'Simulated base_dir.parent fsync failure after mkdir')
         retry_synced_dirs.append(path)
         return real_fsync_dir(path)
 
-    monkeypatch.setattr(store_mod, '_fsync_dir', fail_first_base_dir_sync)
-    with pytest.raises(OSError, match='Simulated store base_dir fsync failure'):
+    monkeypatch.setattr(store_mod, '_fsync_dir', fail_first_sandbox_sync)
+    with pytest.raises(OSError, match='Simulated base_dir.parent fsync failure'):
         parent_sync_store.import_conversation(ag_src, title='Parent Sync Retry')
-    assert parent_sync_failed is True
+    assert sandbox_sync_failed is True
     assert (parent_sync_store.base_dir / CONVERSATIONS_DIRNAME).exists()
     retry_synced_dirs.clear()
     parent_res = parent_sync_store.import_conversation(ag_src, title='Parent Sync Retry')
     assert parent_res['already_imported'] is False
+    assert sandbox_dir in retry_synced_dirs
     assert parent_sync_store.base_dir in retry_synced_dirs
+    assert (parent_sync_store.base_dir / CONVERSATIONS_DIRNAME) in retry_synced_dirs
+
+    # Deduplicated retry after post-rename base_dir.parent fsync failure also re-syncs base_dir.parent!
+    def fail_post_rename_sandbox_sync(path: Path):
+        nonlocal dedup_sandbox_failed
+        if path == sandbox_dir and not dedup_sandbox_failed:
+            dedup_sandbox_failed = True
+            raise OSError(errno.EIO, 'Simulated post-rename base_dir.parent fsync failure')
+        retry_synced_dirs.append(path)
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(store_mod, '_fsync_dir', fail_post_rename_sandbox_sync)
+    with pytest.raises(OSError, match='Simulated post-rename base_dir.parent fsync failure'):
+        parent_sync_store.import_conversation(cx_src, title='Dedup Parent Sync Retry')
+    assert dedup_sandbox_failed is True
+    retry_synced_dirs.clear()
+    dedup_res = parent_sync_store.import_conversation(cx_src, title='Dedup Parent Sync Retry')
+    assert dedup_res['already_imported'] is True
+    assert sandbox_dir in retry_synced_dirs
+    assert parent_sync_store.base_dir in retry_synced_dirs
+    assert (parent_sync_store.base_dir / CONVERSATIONS_DIRNAME) in retry_synced_dirs
     monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
 
     # 4. Excessively nested meta.json (< 1 MiB) reports conversation_archive_corrupt instead of crashing with RecursionError.
@@ -3638,7 +3740,8 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     assert by_id_full[nest_bad]['integrity_valid'] is False
     assert nest_store.verify('proj_nest').valid is False
 
-    # 5. Case-variant record IDs reject cleanly on case-insensitive volumes without hanging, while distinct targets succeed.
+    # 5. Case-variant record IDs reject cleanly on case-insensitive volumes without hanging,
+    #    AND concurrent link/unlink calls acquire locks in one case-insensitive-safe global order!
     case_store = WorkRecordStore(tmp_path / 'case-records')
     case_cid = case_store.import_conversation(ag_src, title='Case Guard Chat')['conversation']['conversation_id']
     monkeypatch.setattr(store_mod, '_is_case_insensitive_volume', lambda _path: True)
@@ -3646,21 +3749,81 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         case_store.link_conversation(case_cid, ['Paper', 'paper'])
     assert not (case_store.base_dir / 'Paper').exists()
     monkeypatch.undo()
-    # Positive control: distinct IDs link normally.
-    ok_distinct = case_store.link_conversation(case_cid, ['paper_alpha', 'paper_beta'])
-    assert ok_distinct['linked_record_ids'] == ['paper_alpha', 'paper_beta']
+    # Verify global lock order matches physical directories across mixed-case spellings for BOTH link and unlink.
+    real_write_lock = WorkRecordStore._write_lock
+    acquired_order: list[str] = []
 
-    # 6. Partial multi-record error reports committed_durability_uncertain & pending_cleanup_uncertain accurately.
+    def record_lock_order(self, target_dir: Path, label: str = 'Work-record directory', *, held_lock_inodes=None):
+        acquired_order.append(target_dir.name)
+        return real_write_lock(self, target_dir, label=label, held_lock_inodes=held_lock_inodes)
+
+    case_store2 = WorkRecordStore(tmp_path / 'case-records-2')
+    case_cid2 = case_store2.import_conversation(cx_src, title='Case Guard Chat 2')['conversation']['conversation_id']
+    monkeypatch.setattr(WorkRecordStore, '_write_lock', record_lock_order)
+    case_store.link_conversation(case_cid, ['Beta', 'alpha'])
+    assert [name.casefold() for name in acquired_order] == ['alpha', 'beta']
+    acquired_order.clear()
+    case_store2.link_conversation(case_cid2, ['Alpha', 'beta'])
+    assert [name.casefold() for name in acquired_order] == ['alpha', 'beta']
+    acquired_order.clear()
+    case_store.unlink_conversation(case_cid, ['Beta', 'alpha'])
+    assert [name.casefold() for name in acquired_order] == ['alpha', 'beta']
+    acquired_order.clear()
+    case_store2.unlink_conversation(case_cid2, ['Alpha', 'beta'])
+    assert [name.casefold() for name in acquired_order] == ['alpha', 'beta']
+    monkeypatch.setattr(WorkRecordStore, '_write_lock', real_write_lock)
+
+    # 6. Partial multi-record error reports committed_durability_uncertain, pending_cleanup_uncertain (both Phase 1
+    #    staging rollback failure AND Phase 2 commit failure), and web routes handle PartialWorkRecordOperationError
+    #    with HTTP 500 reload-before-retry guidance instead of generic 500 or false 200 success.
     pstat_store = WorkRecordStore(tmp_path / 'pstat-records')
     pstat_cid = pstat_store.import_conversation(ag_src, title='Partial Status Accuracy')['conversation']['conversation_id']
+    # 6a. Phase 1 staging rollback failure reports target A as pending_cleanup_uncertain.
+    rb_dir_a = pstat_store.base_dir / 'proj_rb_a'
+    rb_dir_b = pstat_store.base_dir / 'proj_rb_b'
+    real_atomic_write = store_mod._atomic_write_json
+
+    def fail_stage_b(path: Path, payload: dict, *, on_replaced=None):
+        if path.parent == rb_dir_b and path.name == PENDING_FILENAME:
+            raise OSError(errno.EIO, 'Simulated Phase 1 staging failure on B')
+        return real_atomic_write(path, payload, on_replaced=on_replaced)
+
+    def fail_rollback_a_sync(path: Path):
+        if path == rb_dir_a and not (rb_dir_a / PENDING_FILENAME).exists():
+            raise OSError(errno.EIO, 'Simulated Phase 1 rollback sync failure on A')
+        return real_fsync_dir(path)
+
+    # First verify clean rollback still raises the original OSError unchanged.
+    monkeypatch.setattr(store_mod, '_atomic_write_json', fail_stage_b)
+    with pytest.raises(OSError, match='Simulated Phase 1 staging failure on B') as clean_rb_exc:
+        pstat_store.link_conversation(pstat_cid, ['proj_rb_a', 'proj_rb_b', 'proj_rb_c'])
+    assert not isinstance(clean_rb_exc.value, PartialWorkRecordOperationError)
+    assert not (rb_dir_a / PENDING_FILENAME).exists()
+
+    # Now fail rollback confirmation on A: must raise PartialWorkRecordOperationError naming A pending_cleanup_uncertain!
+    monkeypatch.setattr(store_mod, '_fsync_dir', fail_rollback_a_sync)
+    with pytest.raises(PartialWorkRecordOperationError) as rb_exc:
+        pstat_store.link_conversation(pstat_cid, ['proj_rb_a', 'proj_rb_b', 'proj_rb_c'])
+    monkeypatch.setattr(store_mod, '_atomic_write_json', real_atomic_write)
+    monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+    assert rb_exc.value.committed_record_ids == []
+    assert rb_exc.value.failed_record_id == 'proj_rb_b'
+    assert rb_exc.value.failed_status == 'failed_staging'
+    assert rb_exc.value.uncertain_record_ids == ['proj_rb_a']
+    assert rb_exc.value.unstarted_record_ids == ['proj_rb_c']
+    assert rb_exc.value.target_statuses == {
+        'proj_rb_a': 'pending_cleanup_uncertain',
+        'proj_rb_b': 'failed_staging',
+        'proj_rb_c': 'unstarted',
+    }
+
+    # 6b. Phase 2 final dir sync failure + remaining target cleanup failure.
     dir_b = pstat_store.base_dir / 'proj_pstat_b'
     dir_c = pstat_store.base_dir / 'proj_pstat_c'
     fail_post_unlink = False
 
     def fail_b_final_sync_and_c_cleanup(path: Path):
         nonlocal fail_post_unlink
-        # Trigger on proj_pstat_b's final post-unlink _fsync_dir (head exists and pending is already removed),
-        # AND fail proj_pstat_c's cleanup _fsync_dir too!
         if (
             path == dir_b
             and not fail_post_unlink
@@ -3680,6 +3843,7 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
 
     assert pstat_exc.value.committed_record_ids == ['proj_pstat_a']
     assert pstat_exc.value.failed_record_id == 'proj_pstat_b'
+    assert pstat_exc.value.failed_status == 'committed_durability_uncertain'
     assert pstat_exc.value.unstarted_record_ids == []
     assert pstat_exc.value.uncertain_record_ids == ['proj_pstat_c']
     assert pstat_exc.value.target_statuses == {
@@ -3695,13 +3859,16 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     assert resumed_pstat['linked_record_ids'] == ['proj_pstat_c']
     assert resumed_pstat['already_linked_record_ids'] == ['proj_pstat_a', 'proj_pstat_b']
 
-    # 7. CLI import-conversation --resume completes a partial import, rejects missing --project, and rejects --resume on show.
+    # 7. Partial multi-project import recovery binds strictly to the original archived conversation_id
+    #    via link-conversation --conversation <id> --resume (NOT by re-reading a mutable transcript file
+    #    via import-conversation --resume!).
     imp_cli_root = tmp_path / 'cli-import-resume-books'
-    imp_cli_lib = Library(imp_cli_root)
     imp_course = _run_cli(imp_cli_root, 'course', 'create', '--term', 'Spring 2027', '--title', 'Import Resume Seminar')
     ip1 = _run_cli(imp_cli_root, 'project', 'create', '--title', 'Import Proj 1', '--course', imp_course['id'])
     ip2 = _run_cli(imp_cli_root, 'project', 'create', '--title', 'Import Proj 2', '--course', imp_course['id'])
     ip_ids = sorted([ip1['id'], ip2['id']])
+    growing_src = tmp_path / 'growing_transcript.jsonl'
+    growing_src.write_bytes(ag_src.read_bytes())
 
     real_open_ordinary = store_mod._open_ordinary_file
 
@@ -3711,48 +3878,141 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
         return real_open_ordinary(path, flags, label, mode=mode)
 
     monkeypatch.setattr(store_mod, '_open_ordinary_file', fail_second_import_link)
-    with pytest.raises(PartialWorkRecordOperationError):
+    with pytest.raises(PartialWorkRecordOperationError) as imp_part_exc:
         _run_cli(
             imp_cli_root,
             'work-record',
             'import-conversation',
             '--file',
-            str(ag_src),
+            str(growing_src),
             '--project',
             ip_ids[0],
             '--project',
             ip_ids[1],
         )
     monkeypatch.setattr(store_mod, '_open_ordinary_file', real_open_ordinary)
+    orig_cid = imp_part_exc.value.conversation_id
+    assert orig_cid in str(imp_part_exc.value)
+    assert f'link-conversation --conversation {orig_cid}' in str(imp_part_exc.value)
+    assert f'--project {ip_ids[0]}' in str(imp_part_exc.value)
+    assert f'--project {ip_ids[1]}' in str(imp_part_exc.value)
 
-    resumed_imp = _run_cli(
+    # Mutate the source transcript on disk before recovery (snapshot V2!).
+    with growing_src.open('a', encoding='utf-8') as f:
+        f.write(
+            '{"step_index":99,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",'
+            '"created_at":"2026-12-01T18:00:00Z","content":"Later follow-up turn in V2."}\n'
+        )
+    # import-conversation --resume is explicitly rejected so mutable files cannot silently switch snapshots!
+    with pytest.raises(ValueError, match='link-conversation --conversation'):
+        _run_cli(
+            imp_cli_root,
+            'work-record',
+            'import-conversation',
+            '--file',
+            str(growing_src),
+            '--project',
+            ip_ids[0],
+            '--project',
+            ip_ids[1],
+            '--resume',
+        )
+    with pytest.raises(ValueError, match='--resume'):
+        _run_cli(imp_cli_root, 'work-record', 'show', ip_ids[0], '--resume')
+
+    # Resuming via link-conversation --conversation <orig_cid> --resume finishes V1 on ip_ids[1] without duplicating ip_ids[0] or linking V2!
+    resumed_link = _run_cli(
         imp_cli_root,
         'work-record',
-        'import-conversation',
-        '--file',
-        str(ag_src),
+        'link-conversation',
+        '--conversation',
+        orig_cid,
         '--project',
         ip_ids[0],
         '--project',
         ip_ids[1],
         '--resume',
     )
-    assert resumed_imp['already_imported'] is True
-    assert resumed_imp['linked_project_ids'] == [ip_ids[1]]
-    assert resumed_imp['already_linked_project_ids'] == [ip_ids[0]]
+    assert resumed_link['linked_project_ids'] == [ip_ids[1]]
+    assert resumed_link['already_linked_project_ids'] == [ip_ids[0]]
+    imp_lib_check = Library(imp_cli_root)
+    for pid in ip_ids:
+        rec_snap = get_project_work_record(imp_lib_check, pid)
+        assert [c['conversation_id'] for c in rec_snap['linked_conversations']] == [orig_cid]
 
-    with pytest.raises(ValueError, match='--resume'):
-        _run_cli(imp_cli_root, 'work-record', 'import-conversation', '--file', str(ag_src), '--resume')
-    with pytest.raises(ValueError, match='--resume'):
-        _run_cli(imp_cli_root, 'work-record', 'show', ip_ids[0], '--resume')
+    # Ordinary import-conversation (no --resume) still archives updated V2 cleanly as a separate snapshot!
+    v2_imp = _run_cli(imp_cli_root, 'work-record', 'import-conversation', '--file', str(growing_src))
+    assert v2_imp['already_imported'] is False
+    assert v2_imp['conversation']['conversation_id'] != orig_cid
 
-    # 8. Both conversation list GET routes return HTTP 400 JSON UiError on invalid archive state while preserving 404 for unknown projects.
+    # 8. Both conversation list GET routes return HTTP 400 JSON UiError on invalid archive state while preserving 404
+    #    for unknown projects; AND single-project web link/unlink catches PartialWorkRecordOperationError with HTTP 500
+    #    warning the user to reload and check current linked conversations before retrying.
     bad_list_root = tmp_path / 'bad-list-api-books'
     bad_list_lib = Library(bad_list_root)
     bl_course = _run_cli(bad_list_root, 'course', 'create', '--term', 'Spring 2027', '--title', 'List Error Seminar')
     bl_proj = _run_cli(bad_list_root, 'project', 'create', '--title', 'List Error Proj', '--course', bl_course['id'])
     bl_store = work_record_store(bad_list_lib)
-    bl_store.base_dir.mkdir(parents=True, exist_ok=True)
+    bl_cid = import_work_record_conversation(bad_list_lib, ag_src, title='Uncertain Web Commit')['conversation']['conversation_id']
+    bl_rec_dir = bl_store.base_dir / bl_proj['id']
+    uncertain_triggered = False
+
+    def fail_web_final_sync(path: Path):
+        nonlocal uncertain_triggered
+        if (
+            path == bl_rec_dir
+            and not uncertain_triggered
+            and (bl_rec_dir / store_mod.HEAD_FILENAME).exists()
+            and not (bl_rec_dir / PENDING_FILENAME).exists()
+        ):
+            uncertain_triggered = True
+            raise OSError(errno.EIO, 'Simulated web final dir sync failure')
+        return real_fsync_dir(path)
+
+    with TestClient(create_app(bad_list_lib), base_url='http://localhost') as client:
+        tok = client.get('/api/ui/bootstrap').json()['csrf']
+        monkeypatch.setattr(store_mod, '_fsync_dir', fail_web_final_sync)
+        r_uncertain = client.post(
+            f'/api/ui/projects/{bl_proj["id"]}/work-record/conversations/link',
+            headers={'Origin': 'http://localhost', 'X-CSRF-Token': tok},
+            json={'fields': {'conversation_id': bl_cid}},
+        )
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert uncertain_triggered is True
+        assert r_uncertain.status_code == 500
+        err_msg = r_uncertain.json()['error']
+        assert 'may already be visible' in err_msg
+        assert 'Reload the page' in err_msg
+        # Also verify unprefixed HTML route returns HTTP 500 text/html with reload-before-retry guidance on unlink!
+        uncertain_unlink_triggered = False
+
+        def fail_web_unlink_final_sync(path: Path):
+            nonlocal uncertain_unlink_triggered
+            if (
+                path == bl_rec_dir
+                and not uncertain_unlink_triggered
+                and (bl_rec_dir / store_mod.HEAD_FILENAME).exists()
+                and not (bl_rec_dir / PENDING_FILENAME).exists()
+            ):
+                uncertain_unlink_triggered = True
+                raise OSError(errno.EIO, 'Simulated unprefixed web final dir sync failure')
+            return real_fsync_dir(path)
+
+        monkeypatch.setattr(store_mod, '_fsync_dir', fail_web_unlink_final_sync)
+        r_uncertain_html = client.post(
+            f'/projects/{bl_proj["id"]}/work-record/conversations/unlink',
+            headers={'Origin': 'http://localhost'},
+            data={'csrf': tok, 'conversation_id': bl_cid},
+        )
+        monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+        assert uncertain_unlink_triggered is True
+        assert r_uncertain_html.status_code == 500
+        assert 'text/html' in r_uncertain_html.headers['content-type']
+        assert 'may already be visible' in r_uncertain_html.text
+        assert 'Reload the page' in r_uncertain_html.text
+
+    # Replace _conversations with a regular file to verify GET list routes return HTTP 400.
+    shutil.rmtree(bl_store.base_dir / CONVERSATIONS_DIRNAME)
     (bl_store.base_dir / CONVERSATIONS_DIRNAME).write_text('not a directory\n', encoding='utf-8')
     with TestClient(create_app(bad_list_lib), base_url='http://localhost') as client:
         r_all = client.get('/api/work-record/conversations')
@@ -3791,8 +4051,11 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     snap_obs = get_project_work_record(obs_lib, obs_proj['id'])
     monkeypatch.setattr(WorkRecordStore, 'inspect', real_inspect)
     assert linked_midflight is True
-    # Because the snapshot used ONE observation of obs_proj (before the concurrent link), obs_proj
-    # does NOT appear in linked_projects on any row in available_conversations!
+    # Because the snapshot used ONE observation of obs_proj (before the concurrent link), linked_conversations
+    # is empty, available_conversations contains exactly {obs_c1, obs_c2}, and obs_proj does NOT appear in
+    # linked_projects on any row in available_conversations!
+    assert snap_obs['linked_conversations'] == []
+    assert {row['conversation_id'] for row in snap_obs['available_conversations']} == {obs_c1, obs_c2}
     for row in snap_obs['available_conversations']:
         assert all(p['project_id'] != obs_proj['id'] for p in row.get('linked_projects', []))
 

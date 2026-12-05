@@ -105,6 +105,7 @@ class PartialWorkRecordOperationError(OSError):
         self.conversation_id = conversation_id
         self.committed_record_ids = list(committed_record_ids)
         self.failed_record_id = failed_record_id
+        self.failed_status = failed_status
         self.unstarted_record_ids = list(unstarted_record_ids)
         self.uncertain_record_ids = list(uncertain_record_ids)
         self.target_statuses: dict[str, str] = (
@@ -367,6 +368,18 @@ def _normalize_record_ids(record_ids: Sequence[str]) -> list[str]:
     return unique
 
 
+def _record_lock_sort_key(record_id: str) -> tuple[str, str]:
+    """Return a global lock order key that matches case-variant aliases on case-insensitive volumes."""
+    return (record_id.casefold(), record_id)
+
+
+def _resume_cli_hint(action_label: str, conv_id: str, target_ids: Sequence[str]) -> str:
+    project_flags = ' '.join(f'--project {rid}' for rid in target_ids)
+    if project_flags:
+        return f'CLI: {action_label}-conversation --conversation {conv_id} {project_flags} --resume'
+    return f'CLI: {action_label}-conversation --conversation {conv_id} --resume'
+
+
 def _is_case_insensitive_volume(path: Path) -> bool:
     """Detect read-only whether the filesystem hosting ``path`` folds case on the same mount."""
     cursor = path
@@ -402,6 +415,14 @@ class WorkRecordStore:
             if resolved_child.parent != resolved_base:
                 raise ValueError('Invalid record identifier path.')
         return record_dir
+
+    def _fsync_archive_dirs(self, conv_root: Path) -> None:
+        """Flush archive root, store directory, and store parent entries to stable storage."""
+        _fsync_dir(conv_root)
+        _fsync_dir(self.base_dir)
+        store_parent = self.base_dir.parent
+        if store_parent != self.base_dir:
+            _fsync_dir(store_parent)
 
     def _conversations_root(self) -> Path:
         _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
@@ -1532,10 +1553,9 @@ class WorkRecordStore:
                     raise ValueError(
                         f'Conversation archive identifier collision for {conv_id!r} with a different SHA-256 digest.'
                     )
-                # Ensure both the archive root and its parent entry in base_dir are durable on disk
+                # Ensure the archive root, store directory, and store parent entry are durable on disk
                 # even if an earlier import failed after mkdir or os.rename.
-                _fsync_dir(self.base_dir)
-                _fsync_dir(conv_root)
+                self._fsync_archive_dirs(conv_root)
                 return {
                     'conversation': existing_meta.to_dict(),
                     'already_imported': True,
@@ -1573,8 +1593,7 @@ class WorkRecordStore:
                     os.fsync(meta_stream.fileno())
                 _fsync_dir(staging_dir)
                 os.rename(staging_dir, conv_dir)
-                _fsync_dir(conv_root)
-                _fsync_dir(self.base_dir)
+                self._fsync_archive_dirs(conv_root)
             finally:
                 if _lstat_optional(staging_dir) is not None:
                     shutil.rmtree(staging_dir, ignore_errors=True)
@@ -1728,6 +1747,7 @@ class WorkRecordStore:
         details: dict[str, Any],
         producer: str,
         timestamp: str,
+        all_target_ids: Sequence[str] | None = None,
     ) -> list[WorkRecordEntry]:
         """Two-phase multi-record append under held sorted exclusive write locks.
 
@@ -1785,21 +1805,67 @@ class WorkRecordStore:
         # Phase 1: stage pending.json across all targets before committing any log line.
         # Track every target whose pending.json was actually replaced (including if _fsync_dir
         # fails right after os.replace) so rollback cleans up only files created by this call.
+        hint_targets = list(all_target_ids) if all_target_ids is not None else list(target_ids)
         staged: list[tuple[str, Path]] = []
+        failed_stage_rid: str | None = None
         try:
             for rid, record_dir, _, _, pending_payload, _ in prepared:
+                failed_stage_rid = rid
                 _atomic_write_json(
                     record_dir / PENDING_FILENAME,
                     pending_payload,
                     on_replaced=lambda _rid=rid, _dir=record_dir: staged.append((_rid, _dir)),
                 )
-        except Exception:
-            for _, staged_dir in reversed(staged):
+        except Exception as exc:
+            cleanup_uncertain_rids: list[str] = []
+            for staged_rid, staged_dir in reversed(staged):
                 try:
                     (staged_dir / PENDING_FILENAME).unlink(missing_ok=True)
                     _fsync_dir(staged_dir)
                 except OSError:
-                    pass
+                    cleanup_uncertain_rids.append(staged_rid)
+            if cleanup_uncertain_rids:
+                cleanup_uncertain_rids.reverse()
+                assert failed_stage_rid is not None
+                detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+                conv_id = str(details.get('conversation_id') or '')
+                uncertain_set = set(cleanup_uncertain_rids)
+                clean_unstarted_rids = [
+                    r for r, *_ in prepared if r != failed_stage_rid and r not in uncertain_set
+                ]
+                failed_status = (
+                    'pending_cleanup_uncertain'
+                    if failed_stage_rid in uncertain_set
+                    else 'failed_staging'
+                )
+                target_statuses: dict[str, str] = {
+                    **{r: 'unstarted' for r in clean_unstarted_rids},
+                    **{r: 'pending_cleanup_uncertain' for r in cleanup_uncertain_rids},
+                }
+                if failed_stage_rid not in uncertain_set:
+                    target_statuses[failed_stage_rid] = failed_status
+                parts = [
+                    f'Partial multi-record conversation {action_label} ({conv_id}): '
+                    f'staging failed on {failed_stage_rid!r} ({detail});',
+                    f'rollback could not confirm pending cleanup on {cleanup_uncertain_rids};',
+                ]
+                if clean_unstarted_rids:
+                    parts.append(f'unstarted targets {clean_unstarted_rids} were cleared;')
+                parts.append(
+                    f'recover target state or retry with resume=True '
+                    f'({_resume_cli_hint(action_label, conv_id, hint_targets)}).'
+                )
+                raise PartialWorkRecordOperationError(
+                    ' '.join(parts),
+                    action=action_label,
+                    conversation_id=conv_id,
+                    committed_record_ids=[],
+                    failed_record_id=failed_stage_rid,
+                    unstarted_record_ids=clean_unstarted_rids,
+                    uncertain_record_ids=cleanup_uncertain_rids,
+                    failed_status=failed_status,
+                    target_statuses=target_statuses,
+                ) from exc
             raise
 
         # Phase 2: commit log -> head -> unlink(pending) -> fsync(record_dir) per target.
@@ -1809,6 +1875,7 @@ class WorkRecordStore:
             log_path = record_dir / LOG_FILENAME
             head_path = record_dir / HEAD_FILENAME
             pending_path = record_dir / PENDING_FILENAME
+            log_written = False
             head_committed = False
             pending_unlinked = False
             try:
@@ -1821,6 +1888,7 @@ class WorkRecordStore:
                 with os.fdopen(log_fd, 'ab') as log_stream:
                     if os.fstat(log_stream.fileno()).st_size == 0:
                         _fsync_dir(record_dir)
+                    log_written = True
                     log_stream.write(serialized_line)
                     log_stream.flush()
                     os.fsync(log_stream.fileno())
@@ -1843,7 +1911,7 @@ class WorkRecordStore:
                         clean_unstarted_rids.append(u_rid)
                     except OSError:
                         cleanup_uncertain_rids.append(u_rid)
-                if committed_rids or head_committed or cleanup_uncertain_rids:
+                if committed_rids or log_written or head_committed or cleanup_uncertain_rids:
                     detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
                     conv_id = str(details.get('conversation_id') or '')
                     if head_committed and pending_unlinked:
@@ -1867,7 +1935,7 @@ class WorkRecordStore:
                         )
                     parts.append(
                         f'refresh target state after recovery or retry with resume=True '
-                        f'(CLI: {action_label}-conversation --conversation {conv_id} --resume).'
+                        f'({_resume_cli_hint(action_label, conv_id, hint_targets)}).'
                     )
                     raise PartialWorkRecordOperationError(
                         ' '.join(parts),
@@ -1928,8 +1996,8 @@ class WorkRecordStore:
 
         held_lock_inodes: set[tuple[int, int]] = set()
         with contextlib.ExitStack() as stack:
-            # Lock in canonical sorted order so concurrent multi-project links cannot deadlock.
-            for rid in sorted(target_ids):
+            # Lock in canonical case-insensitive-safe global order so concurrent multi-project links cannot deadlock.
+            for rid in sorted(target_ids, key=_record_lock_sort_key):
                 stack.enter_context(self._write_lock(record_dirs[rid], held_lock_inodes=held_lock_inodes))
 
             # Re-verify archived copy and preflight EVERY target record under exclusive locks.
@@ -1988,6 +2056,7 @@ class WorkRecordStore:
                     details=details,
                     producer=cleaned_producer,
                     timestamp=event_timestamp,
+                    all_target_ids=target_ids,
                 )
 
         target_statuses = {
@@ -2059,7 +2128,7 @@ class WorkRecordStore:
 
         held_lock_inodes: set[tuple[int, int]] = set()
         with contextlib.ExitStack() as stack:
-            for rid in sorted(lock_candidates):
+            for rid in sorted(lock_candidates, key=_record_lock_sort_key):
                 stack.enter_context(self._write_lock(record_dirs[rid], held_lock_inodes=held_lock_inodes))
 
             conv = self.get_conversation(cleaned_cid)
@@ -2110,6 +2179,7 @@ class WorkRecordStore:
                     details=details,
                     producer=cleaned_producer,
                     timestamp=event_timestamp,
+                    all_target_ids=target_ids,
                 )
 
         target_statuses = {

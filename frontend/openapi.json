@@ -2960,6 +2960,16 @@
                 }
               }
             }
+          },
+          "500": {
+            "description": "Uncertain commit or partial work-record durability failure",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "requestBody": {
@@ -2975,6 +2985,7 @@
                   },
                   "source_path": {
                     "type": "string",
+                    "minLength": 1,
                     "maxLength": 2000
                   },
                   "format": {
@@ -3003,24 +3014,41 @@
             },
             "application/json": {
               "schema": {
-                "type": "object",
-                "title": "UiAction",
+                "additionalProperties": false,
                 "properties": {
                   "fields": {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      ]
+                    },
+                    "maxProperties": 200,
+                    "title": "Fields",
                     "type": "object",
                     "properties": {
                       "source_path": {
                         "anyOf": [
                           {
                             "type": "string",
+                            "minLength": 1,
                             "maxLength": 2000
                           },
                           {
                             "type": "array",
                             "items": {
                               "type": "string",
+                              "minLength": 1,
                               "maxLength": 2000
-                            }
+                            },
+                            "minItems": 1
                           }
                         ]
                       },
@@ -3085,6 +3113,8 @@
                     ]
                   }
                 },
+                "title": "UiAction",
+                "type": "object",
                 "required": [
                   "fields"
                 ]
@@ -3186,6 +3216,16 @@
                 }
               }
             }
+          },
+          "500": {
+            "description": "Uncertain commit or partial work-record durability failure",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "requestBody": {
@@ -3201,6 +3241,7 @@
                   },
                   "conversation_id": {
                     "type": "string",
+                    "minLength": 1,
                     "maxLength": 64
                   },
                   "note": {
@@ -3216,24 +3257,41 @@
             },
             "application/json": {
               "schema": {
-                "type": "object",
-                "title": "UiAction",
+                "additionalProperties": false,
                 "properties": {
                   "fields": {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      ]
+                    },
+                    "maxProperties": 200,
+                    "title": "Fields",
                     "type": "object",
                     "properties": {
                       "conversation_id": {
                         "anyOf": [
                           {
                             "type": "string",
+                            "minLength": 1,
                             "maxLength": 64
                           },
                           {
                             "type": "array",
                             "items": {
                               "type": "string",
+                              "minLength": 1,
                               "maxLength": 64
-                            }
+                            },
+                            "minItems": 1
                           }
                         ]
                       },
@@ -3258,6 +3316,8 @@
                     ]
                   }
                 },
+                "title": "UiAction",
+                "type": "object",
                 "required": [
                   "fields"
                 ]
@@ -3359,6 +3419,16 @@
                 }
               }
             }
+          },
+          "500": {
+            "description": "Uncertain commit or partial work-record durability failure",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "requestBody": {
@@ -3374,6 +3444,7 @@
                   },
                   "conversation_id": {
                     "type": "string",
+                    "minLength": 1,
                     "maxLength": 64
                   },
                   "reason": {
@@ -3389,24 +3460,41 @@
             },
             "application/json": {
               "schema": {
-                "type": "object",
-                "title": "UiAction",
+                "additionalProperties": false,
                 "properties": {
                   "fields": {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      ]
+                    },
+                    "maxProperties": 200,
+                    "title": "Fields",
                     "type": "object",
                     "properties": {
                       "conversation_id": {
                         "anyOf": [
                           {
                             "type": "string",
+                            "minLength": 1,
                             "maxLength": 64
                           },
                           {
                             "type": "array",
                             "items": {
                               "type": "string",
+                              "minLength": 1,
                               "maxLength": 64
-                            }
+                            },
+                            "minItems": 1
                           }
                         ]
                       },
@@ -3431,6 +3519,8 @@
                     ]
                   }
                 },
+                "title": "UiAction",
+                "type": "object",
                 "required": [
                   "fields"
                 ]
@@ -32617,6 +32707,16 @@
                 }
               }
             }
+          },
+          "500": {
+            "description": "Uncertain commit or partial work-record durability failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
           }
         },
         "requestBody": {
@@ -32624,24 +32724,41 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object",
-                "title": "UiAction",
+                "additionalProperties": false,
                 "properties": {
                   "fields": {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      ]
+                    },
+                    "maxProperties": 200,
+                    "title": "Fields",
                     "type": "object",
                     "properties": {
                       "source_path": {
                         "anyOf": [
                           {
                             "type": "string",
+                            "minLength": 1,
                             "maxLength": 2000
                           },
                           {
                             "type": "array",
                             "items": {
                               "type": "string",
+                              "minLength": 1,
                               "maxLength": 2000
-                            }
+                            },
+                            "minItems": 1
                           }
                         ]
                       },
@@ -32706,6 +32823,8 @@
                     ]
                   }
                 },
+                "title": "UiAction",
+                "type": "object",
                 "required": [
                   "fields"
                 ]
@@ -33055,6 +33174,16 @@
                 }
               }
             }
+          },
+          "500": {
+            "description": "Uncertain commit or partial work-record durability failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
           }
         },
         "requestBody": {
@@ -33062,24 +33191,41 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object",
-                "title": "UiAction",
+                "additionalProperties": false,
                 "properties": {
                   "fields": {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      ]
+                    },
+                    "maxProperties": 200,
+                    "title": "Fields",
                     "type": "object",
                     "properties": {
                       "conversation_id": {
                         "anyOf": [
                           {
                             "type": "string",
+                            "minLength": 1,
                             "maxLength": 64
                           },
                           {
                             "type": "array",
                             "items": {
                               "type": "string",
+                              "minLength": 1,
                               "maxLength": 64
-                            }
+                            },
+                            "minItems": 1
                           }
                         ]
                       },
@@ -33104,6 +33250,8 @@
                     ]
                   }
                 },
+                "title": "UiAction",
+                "type": "object",
                 "required": [
                   "fields"
                 ]
@@ -33453,6 +33601,16 @@
                 }
               }
             }
+          },
+          "500": {
+            "description": "Uncertain commit or partial work-record durability failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
           }
         },
         "requestBody": {
@@ -33460,24 +33618,41 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object",
-                "title": "UiAction",
+                "additionalProperties": false,
                 "properties": {
                   "fields": {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      ]
+                    },
+                    "maxProperties": 200,
+                    "title": "Fields",
                     "type": "object",
                     "properties": {
                       "conversation_id": {
                         "anyOf": [
                           {
                             "type": "string",
+                            "minLength": 1,
                             "maxLength": 64
                           },
                           {
                             "type": "array",
                             "items": {
                               "type": "string",
+                              "minLength": 1,
                               "maxLength": 64
-                            }
+                            },
+                            "minItems": 1
                           }
                         ]
                       },
@@ -33502,6 +33677,8 @@
                     ]
                   }
                 },
+                "title": "UiAction",
+                "type": "object",
                 "required": [
                   "fields"
                 ]

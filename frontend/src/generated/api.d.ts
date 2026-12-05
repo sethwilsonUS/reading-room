@@ -6218,11 +6218,14 @@ export interface operations {
                     note?: string;
                 };
                 "application/json": {
+                    /** Fields */
                     fields: {
                         source_path: string | string[];
                         format?: ("auto" | "antigravity" | "codex") | ("auto" | "antigravity" | "codex")[];
                         title?: string | string[];
                         note?: string | string[];
+                    } & {
+                        [key: string]: string | string[];
                     };
                 };
             };
@@ -6284,6 +6287,15 @@ export interface operations {
             };
             /** @description Unsupported request content type */
             415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": string;
+                };
+            };
+            /** @description Uncertain commit or partial work-record durability failure */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -6314,9 +6326,12 @@ export interface operations {
                     note?: string;
                 };
                 "application/json": {
+                    /** Fields */
                     fields: {
                         conversation_id: string | string[];
                         note?: string | string[];
+                    } & {
+                        [key: string]: string | string[];
                     };
                 };
             };
@@ -6378,6 +6393,15 @@ export interface operations {
             };
             /** @description Unsupported request content type */
             415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": string;
+                };
+            };
+            /** @description Uncertain commit or partial work-record durability failure */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -6408,9 +6432,12 @@ export interface operations {
                     reason?: string;
                 };
                 "application/json": {
+                    /** Fields */
                     fields: {
                         conversation_id: string | string[];
                         reason?: string | string[];
+                    } & {
+                        [key: string]: string | string[];
                     };
                 };
             };
@@ -6472,6 +6499,15 @@ export interface operations {
             };
             /** @description Unsupported request content type */
             415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": string;
+                };
+            };
+            /** @description Uncertain commit or partial work-record durability failure */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12718,11 +12754,14 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
+                    /** Fields */
                     fields: {
                         source_path: string | string[];
                         format?: ("auto" | "antigravity" | "codex") | ("auto" | "antigravity" | "codex")[];
                         title?: string | string[];
                         note?: string | string[];
+                    } & {
+                        [key: string]: string | string[];
                     };
                 };
             };
@@ -12784,6 +12823,15 @@ export interface operations {
             };
             /** @description Unsupported request content type */
             415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Uncertain commit or partial work-record durability failure */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12807,9 +12855,12 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
+                    /** Fields */
                     fields: {
                         conversation_id: string | string[];
                         note?: string | string[];
+                    } & {
+                        [key: string]: string | string[];
                     };
                 };
             };
@@ -12871,6 +12922,15 @@ export interface operations {
             };
             /** @description Unsupported request content type */
             415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Uncertain commit or partial work-record durability failure */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12894,9 +12954,12 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
+                    /** Fields */
                     fields: {
                         conversation_id: string | string[];
                         reason?: string | string[];
+                    } & {
+                        [key: string]: string | string[];
                     };
                 };
             };
@@ -12958,6 +13021,15 @@ export interface operations {
             };
             /** @description Unsupported request content type */
             415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Uncertain commit or partial work-record durability failure */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

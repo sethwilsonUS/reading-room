@@ -996,10 +996,11 @@ describe('Project work record UI controls', () => {
     let resolveImport!: (resp: Response) => void;
     let resolveUnlink!: (resp: Response) => void;
     let resolveRelink!: (resp: Response) => void;
+    const unlinkPayloads: Array<Record<string, unknown>> = [];
 
     vi.stubGlobal(
       'fetch',
-      vi.fn((input: RequestInfo | URL) => {
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         if (url === '/api/ui/bootstrap') return Promise.resolve(Response.json({ csrf: 'tok' }));
         if (url.endsWith('/work-record/conversations/import')) {
@@ -1008,6 +1009,9 @@ describe('Project work record UI controls', () => {
           });
         }
         if (url.endsWith('/work-record/conversations/unlink')) {
+          if (typeof init?.body === 'string') {
+            unlinkPayloads.push(JSON.parse(init.body) as Record<string, unknown>);
+          }
           return new Promise<Response>((resolve) => {
             resolveUnlink = resolve;
           });
@@ -1081,6 +1085,14 @@ describe('Project work record UI controls', () => {
       screen.getByRole('button', { name: 'Unlink from project (Existing Lantern Chat)' }),
     );
     await waitFor(() => expect(resolveUnlink).toBeTypeOf('function'));
+    expect(unlinkPayloads).toEqual([
+      {
+        fields: {
+          conversation_id: convA.conversation_id,
+          reason: 'Initial reason.',
+        },
+      },
+    ]);
 
     // While unlinking convA, only convA's button says Unlinking…; the second linked conversation's
     // unlink button keeps "Unlink from project" while staying aria-disabled.

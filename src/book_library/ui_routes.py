@@ -228,6 +228,10 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             if name in CONVERSATION_UI_JSON_SCHEMAS:
                 responses[413] = {"model": UiError, "description": "Request body too large"}
                 responses[415] = {"model": UiError, "description": "Unsupported request content type"}
+                responses[500] = {
+                    "model": UiError,
+                    "description": "Uncertain commit or partial work-record durability failure",
+                }
             schema_router.add_api_route(
                 path, endpoint, methods=methods,
                 response_model=response_model,

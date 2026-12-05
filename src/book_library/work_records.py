@@ -3251,7 +3251,6 @@ def import_work_record_conversation(
     producer: str = 'reading_room',
     imported_at: str | None = None,
     timestamp: str | None = None,
-    resume: bool = False,
 ) -> dict[str, Any]:
     """Import a whole Antigravity or Codex conversation and optionally link it to one or more projects."""
     cleaned_producer = validate_producer(producer)
@@ -3264,8 +3263,6 @@ def import_work_record_conversation(
     if timestamp is not None:
         validate_timestamp(timestamp, 'Entry timestamp')
     requested_ids = _normalize_project_ids(project_ids, required=False)
-    if resume and not requested_ids:
-        raise ValueError('resume=True requires one or more project IDs on import.')
     wr_store = work_record_store(lib)
 
     if not requested_ids:
@@ -3310,7 +3307,6 @@ def import_work_record_conversation(
             producer=cleaned_producer,
             note=cleaned_note,
             timestamp=timestamp,
-            resume=resume,
         )
         return {
             'conversation': imported['conversation'],

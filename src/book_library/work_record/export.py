@@ -20,8 +20,10 @@ from .conversations import (
     LinkedConversationExport,
     ParsedConversation,
     UNCERTAIN_USER_HARNESS_LABEL,
+    _sanitize_utf8_text,
     conversation_format_label,
     derive_conversation_links,
+    dumps_export_json,
 )
 from .models import (
     ExportContext,
@@ -274,14 +276,14 @@ def _transcript_records_summary(parsed: ParsedConversation) -> str:
         f'{parsed.record_count} total JSONL records '
         f'({user_summary}, {parsed.assistant_response_count} assistant responses, '
         f'{parsed.tool_event_count} tool events, {parsed.system_event_count} system events, '
-        f'{parsed.telemetry_record_count} runtime telemetry records preserved in archived copy)'
+        f'{parsed.telemetry_record_count} runtime metadata/telemetry or deduplicated mirror records preserved in archived copy)'
     )
 
 
 def _format_tool_call_args(args: Any) -> str:
     if isinstance(args, str):
-        return args
-    return json.dumps(args, ensure_ascii=False, indent=2, sort_keys=True)
+        return _sanitize_utf8_text(args)
+    return dumps_export_json(args, indent=2)
 
 
 def _md_inline(value: str) -> str:
@@ -315,6 +317,35 @@ def _md_code_span(value: str) -> str:
         ticks += '`'
     pad = ' ' if cleaned.startswith('`') or cleaned.endswith('`') else ''
     return f'{ticks}{pad}{cleaned}{pad}{ticks}'
+
+
+def _md_literal_code_span(value: str) -> str:
+    """Format a single-line string as a CommonMark code span preserving leading, trailing, and internal whitespace."""
+    longest_run = max((len(match.group(0)) for match in re.finditer(r'`+', value)), default=0)
+    ticks = '`' * (longest_run + 1)
+    needs_pad = (
+        value.startswith('`')
+        or value.endswith('`')
+        or (len(value) >= 2 and value.startswith(' ') and value.endswith(' ') and bool(value.strip(' ')))
+    )
+    pad = ' ' if needs_pad else ''
+    return f'{ticks}{pad}{value}{pad}{ticks}'
+
+
+def _append_md_source_path(
+    out: list[str],
+    label: str,
+    value: str,
+    *,
+    fallback: str = 'Not recorded',
+) -> None:
+    """Append a Markdown metadata line preserving exact leading, trailing, and internal whitespace."""
+    if not value or not value.strip():
+        out.append(f'- **{label}:** {fallback}')
+    elif '\n' in value or '\r' in value:
+        out.extend([f'- **{label}:**', '', _md_verbatim_block(value)])
+    else:
+        out.append(f'- **{label}:** {_md_literal_code_span(value)}')
 
 
 def _md_verbatim_block(value: str, *, info: str = 'text') -> str:
@@ -500,8 +531,10 @@ def render_markdown(
                 f'- **Producer:** {_md_code_span(entry.producer)}',
                 f'- **Summary:** {_md_inline(entry.summary)}',
             ])
-            for _, label, val in _detail_pairs(entry):
-                if '\n' in val:
+            for key, label, val in _detail_pairs(entry):
+                if key == 'source_path':
+                    _append_md_source_path(out, label, val)
+                elif '\n' in val:
                     out.append(f'- **{label}:**')
                     out.append('')
                     out.append(_md_verbatim_block(val))
@@ -537,7 +570,9 @@ def render_markdown(
                 '',
                 f'- **Conversation ID:** {_md_code_span(conv.conversation_id)}',
                 f'- **Transcript format:** {_md_inline(fmt_label)}',
-                f'- **Original source path:** {_md_code_span(conv.source_path) if conv.source_path else "Not recorded"}',
+            ])
+            _append_md_source_path(out, 'Original source path', conv.source_path)
+            out.extend([
                 f'- **Content SHA-256:** {_md_code_span(conv.content_sha256) if conv.content_sha256 else "Not recorded"}',
                 f'- **Byte size:** {conv.byte_size:,} bytes',
                 f'- **Imported (UTC):** {_md_inline(conv.imported_at) if conv.imported_at else "Not recorded"}',
@@ -604,7 +639,7 @@ def render_markdown(
                         out.append('')
                 else:
                     out.extend([
-                        'No conversational turns were present in this transcript (all lines were runtime metadata/telemetry preserved in the archived file).',
+                        'No conversational turns were present in this transcript (all lines were runtime metadata/telemetry or deduplicated mirror records preserved in the archived file).',
                         '',
                     ])
             else:
@@ -642,8 +677,10 @@ def render_markdown(
                 f'- **Summary:** {_md_inline(entry.summary)}',
             ])
             is_conv_entry = entry.entry_type in ('conversation_linked', 'conversation_unlinked')
-            for _, label, val in _detail_pairs(entry):
-                if '\n' in val:
+            for key, label, val in _detail_pairs(entry):
+                if key == 'source_path' and is_conv_entry:
+                    _append_md_source_path(out, label, val)
+                elif '\n' in val:
                     out.append(f'- **{label}:**')
                     out.append('')
                     out.append(_md_verbatim_block(val) if is_conv_entry else _md_blockquote(val))
@@ -954,6 +991,7 @@ article.transcript-turn--system {
 code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 0.9em;
+  white-space: pre-wrap;
   word-break: break-all;
 }
 footer {
@@ -1139,7 +1177,7 @@ def _render_html_entry(
         if key in time_detail_keys and isinstance(raw_val, str) and raw_val.strip():
             pairs.append((label, _html_time(raw_val.strip())))
         elif key in code_detail_keys and isinstance(raw_val, str) and raw_val.strip():
-            pairs.append((label, _html_code(raw_val.strip())))
+            pairs.append((label, _html_code(raw_val if key == 'source_path' else raw_val.strip())))
         else:
             pairs.append((label, val))
 
@@ -1313,7 +1351,7 @@ def _render_html_conversation(
         else:
             transcript_html = (
                 '<p class="muted">No conversational turns were present in this transcript '
-                '(all lines were runtime metadata/telemetry preserved in the archived file).</p>'
+                '(all lines were runtime metadata/telemetry or deduplicated mirror records preserved in the archived file).</p>'
             )
 
     badge_html = ''.join(f'<span class="badge">{_esc(b)}</span>' for b in badges)

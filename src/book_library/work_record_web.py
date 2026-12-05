@@ -16,6 +16,7 @@ from .work_record import (
     MAX_LINK_NOTE,
     MAX_SOURCE_PATH,
     MAX_TOOL,
+    PartialWorkRecordOperationError,
     WorkRecordIntegrityError,
     conversation_format_label,
 )
@@ -63,6 +64,10 @@ _CONVERSATION_FORM_HTML_RESPONSES: dict[int | str, dict[str, Any]] = {
         'description': 'Unsupported request content type',
         'content': {'text/html': {'schema': {'type': 'string'}}},
     },
+    500: {
+        'description': 'Uncertain commit or partial work-record durability failure',
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+    },
 }
 
 
@@ -70,21 +75,19 @@ def _conversation_json_action_schema(
     properties: dict[str, dict[str, Any]],
     required: list[str],
 ) -> dict[str, Any]:
-    return {
-        'type': 'object',
-        'title': 'UiAction',
-        'properties': {
-            'fields': {
-                'type': 'object',
-                'properties': {
-                    field_name: {'anyOf': [dict(field_schema), {'type': 'array', 'items': dict(field_schema)}]}
-                    for field_name, field_schema in properties.items()
-                },
-                'required': list(required),
-            },
-        },
-        'required': ['fields'],
-    }
+    required_set = set(required)
+    schema = deepcopy(UiAction.model_json_schema())
+    schema['required'] = ['fields']
+    fields_schema = schema['properties']['fields']
+    field_props: dict[str, Any] = {}
+    for field_name, field_schema in properties.items():
+        array_schema: dict[str, Any] = {'type': 'array', 'items': dict(field_schema)}
+        if field_name in required_set:
+            array_schema['minItems'] = 1
+        field_props[field_name] = {'anyOf': [dict(field_schema), array_schema]}
+    fields_schema['properties'] = field_props
+    fields_schema['required'] = list(required)
+    return schema
 
 
 def _conversation_form_openapi(
@@ -124,17 +127,17 @@ def _conversation_form_openapi(
 
 
 _IMPORT_CONVERSATION_FIELDS: dict[str, dict[str, Any]] = {
-    'source_path': {'type': 'string', 'maxLength': MAX_SOURCE_PATH},
+    'source_path': {'type': 'string', 'minLength': 1, 'maxLength': MAX_SOURCE_PATH},
     'format': {'type': 'string', 'enum': ['auto', 'antigravity', 'codex'], 'default': 'auto'},
     'title': {'type': 'string', 'maxLength': MAX_CONVERSATION_TITLE},
     'note': {'type': 'string', 'maxLength': MAX_LINK_NOTE},
 }
 _LINK_CONVERSATION_FIELDS: dict[str, dict[str, Any]] = {
-    'conversation_id': {'type': 'string', 'maxLength': 64},
+    'conversation_id': {'type': 'string', 'minLength': 1, 'maxLength': 64},
     'note': {'type': 'string', 'maxLength': MAX_LINK_NOTE},
 }
 _UNLINK_CONVERSATION_FIELDS: dict[str, dict[str, Any]] = {
-    'conversation_id': {'type': 'string', 'maxLength': 64},
+    'conversation_id': {'type': 'string', 'minLength': 1, 'maxLength': 64},
     'reason': {'type': 'string', 'maxLength': MAX_LINK_NOTE},
 }
 _IMPORT_CONVERSATION_OPENAPI = _conversation_form_openapi(
@@ -205,6 +208,20 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             raise HTTPException(404, str(exc)) from None
         except WorkRecordIntegrityError as exc:
             raise HTTPException(409, str(exc)) from None
+        except PartialWorkRecordOperationError as exc:
+            if exc.failed_status == 'committed_durability_uncertain':
+                detail = (
+                    'The conversation change may already be visible in this Project work record, '
+                    'but final disk durability could not be confirmed. Reload the page and check '
+                    'the current linked conversations before retrying.'
+                )
+            else:
+                detail = (
+                    'The conversation change did not finish cleanly and may already be visible or '
+                    'pending recovery in this Project work record. Reload the page and check the '
+                    'current linked conversations before retrying.'
+                )
+            raise HTTPException(500, detail) from None
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
 

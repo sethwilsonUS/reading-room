@@ -657,25 +657,45 @@ test('import Antigravity and Codex conversations whole, link across projects, un
     expect(mdConvIdx).toBeGreaterThanOrEqual(0);
     expect(mdAuthorIdx).toBeLessThan(mdAiIdx);
     expect(mdAiIdx).toBeLessThan(mdConvIdx);
-    // Extract ONLY the Linked agent conversations section (up to the next top-level ## heading or EOF)
-    // and verify every complete prompt, response, and turn heading from BOTH fixtures lives inside it.
+    // Extract ONLY the Linked agent conversations section (up to the next top-level ## heading or EOF),
+    // then slice EACH fixture under its own ### Conversation heading and verify speaker attribution per turn.
     const nextSectionOffset = mdText.indexOf('\n## ', mdConvIdx + 1);
     const mdConvSection =
       nextSectionOffset >= 0 ? mdText.slice(mdConvIdx, nextSectionOffset) : mdText.slice(mdConvIdx);
-    expect(mdConvSection).toContain(
+    const extractConversationBlock = (title: string): string => {
+      const headingPattern = new RegExp(`### Conversation \\d+: ${title} \\([^)]+\\)`);
+      const match = headingPattern.exec(mdConvSection);
+      expect(match, `Missing Markdown conversation heading for ${title}`).not.toBeNull();
+      const start = match!.index;
+      const nextConv = mdConvSection.indexOf('\n### Conversation ', start + 1);
+      return nextConv >= 0 ? mdConvSection.slice(start, nextConv) : mdConvSection.slice(start);
+    };
+    const assertTurnAttribution = (
+      block: string,
+      expectedPrompt: string,
+      expectedResponse: string,
+    ) => {
+      const turn1Idx = block.indexOf('#### Turn 1 — Author prompt');
+      const turn2Idx = block.indexOf('#### Turn 2 — Assistant response');
+      expect(turn1Idx).toBeGreaterThanOrEqual(0);
+      expect(turn2Idx).toBeGreaterThan(turn1Idx);
+      const turn1Block = block.slice(turn1Idx, turn2Idx);
+      const turn2Block = block.slice(turn2Idx);
+      expect(turn1Block).toContain(expectedPrompt);
+      expect(turn1Block).not.toContain(expectedResponse);
+      expect(turn2Block).toContain(expectedResponse);
+      expect(turn2Block).not.toContain(expectedPrompt);
+    };
+    assertTurnAttribution(
+      extractConversationBlock('Lantern Optics Chat'),
       'Outline the two coastal lantern optic designs from our synthetic maritime notebook. <script>window.convXss = true;</script>',
-    );
-    expect(mdConvSection).toContain(
       'The brass reflector directed beam energy laterally while the stepped lens reduced dispersion in winter fog.',
     );
-    expect(mdConvSection).toContain(
+    assertTurnAttribution(
+      extractConversationBlock('Tide Motifs Session'),
       'List three recurring motifs from the synthetic tide-table anthology.',
-    );
-    expect(mdConvSection).toContain(
       'Three recurring motifs appear: lunar periodicity, brass tide gauges, and seasonal equinox tables.',
     );
-    expect(mdConvSection).toContain('#### Turn 1 — Author prompt');
-    expect(mdConvSection).toContain('#### Turn 2 — Assistant response');
 
     await page.getByLabel('Export readable timeline', { exact: true }).selectOption('html');
     const [htmlDownload] = await Promise.all([
