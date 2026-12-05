@@ -1954,6 +1954,7 @@ def extract_pdf(
             # unchanged native blocks keep durable IDs when OCR later fills an earlier page.
             native_ordinal = 0
             native_emitted_any = False
+            ocr_filled_gap = False
 
             for page_idx, page in enumerate(pages):
                 pdf_page = page.pdf_page
@@ -2127,12 +2128,14 @@ def extract_pdf(
                             page_evidence_pending=bool(printed_evidence),
                             **unreadable_extra,
                         )
+                        ocr_filled_gap = False
                     continue
 
                 if page_has_ocr_body:
                     # Reserve the single unreadable-page slot this scanned page occupied pre-OCR.
                     native_ordinal += 1
                     native_emitted_any = True
+                    ocr_filled_gap = True
                     if output.blocks:
                         break_locator: dict[str, Any] = {"pdf_page": pdf_page, "break_type": "pdf_page"}
                         if printed_evidence is not None:
@@ -2181,6 +2184,9 @@ def extract_pdf(
                             pb_extra["stable_anchor_key"] = cur_native
                     else:
                         pb_extra["stable_anchor_key"] = f"native:p{pdf_page}:pagebreak"
+                    if ocr_filled_gap:
+                        pb_extra["ocr_to_native_boundary"] = True
+                        ocr_filled_gap = False
                     output.emit(
                         "pagebreak",
                         "",

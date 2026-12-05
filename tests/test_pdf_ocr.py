@@ -3136,3 +3136,342 @@ def test_malformed_cache_status_write_cap_and_pure_scan_partial_intake_message(t
     assert status["reason_code"] == "partial_ocr"
     assert "text-layer" not in status["reason"].lower()
     assert "scanned pages" in status["reason"].lower()
+
+
+def test_offline_partial_checkpoint_reuse_retries_remaining_pages_when_vision_returns(tmp_path, monkeypatch):
+    """Offline rebuild reusing a partial OCR checkpoint remains retryable when a live recognizer returns."""
+    _block_all_network(monkeypatch)
+    root = tmp_path / "books"
+    scan_pdf = make_synthetic_scanned_pdf(
+        root / "Offline Resume Scan" / "OfflineResume.pdf",
+        pages=[{"blank_image": True}, {"blank_image": True}],
+    )
+
+    # 1. Initial intake on macOS recognizes page 1 and times out on page 2 -> writes .partial.json.gz.
+    timeout_backend = FakeLocalOcrBackend(
+        {1: [OcrObservation("PageOneCachedToken101 recognized early.", 0.94, 0.12, 0.80, 0.60, 0.016)]},
+        timed_out_pages={2},
+    )
+    lib_mac1 = Library(root, ocr_backend=timeout_backend)
+    job = lib_mac1.intake(
+        scan_pdf.parent,
+        context={"provider": "local", "metadata": {"title": "Offline Resume Scan"}},
+        ai_permission="local-only",
+        local_only=True,
+    )
+    _drain_intake(lib_mac1)
+    assert lib_mac1.intake_status(job["id"])["reason_code"] == "partial_ocr"
+
+    # 2. Rebuild offline (without extraction cache) using UnavailableOcrBackend -> reuses partial checkpoint.
+    for ext_file in (root / ".library" / "extractions").glob("*.json.gz"):
+        ext_file.unlink()
+    lib_offline = Library(root, ocr_backend=UnavailableOcrBackend("Unavailable on Linux."))
+    lib_offline.sync(semantic=False, rebuild=True)
+    frec = next(iter(lib_offline._catalog()["files"].values()))
+    assert frec["pdf_text_layer"]["needs_ocr"] is True
+    assert frec["pdf_text_layer"]["ocr"]["status"] == "partial"
+    assert frec["pdf_text_layer"]["ocr"]["failed_pages"] == []
+    assert frec["pdf_text_layer"]["ocr"]["timed_out_pages"] == []
+    assert "platform_unavailable" in frec["pdf_text_layer"]["ocr"]["limits_hit"]
+    assert disk_guard.exact_build_needed(lib_offline) is False
+
+    # 3. Once a live recognizer returns, disk_guard, sync(), and intake resume all recognize it as retryable.
+    healthy_backend = FakeLocalOcrBackend(
+        {2: [OcrObservation("PageTwoRecoveredToken202 after offline reuse.", 0.95, 0.12, 0.80, 0.60, 0.016)]}
+    )
+    lib_mac2 = Library(root, ocr_backend=healthy_backend)
+    assert disk_guard.exact_build_needed(lib_mac2) is True
+    _, pending, stale_fids, _, _ = disk_guard._scan_sources(lib_mac2, lib_mac2._catalog())
+    assert pending == scan_pdf.stat().st_size
+    assert len(stale_fids) == 1
+
+    lib_mac2.resume_intake(job["id"])
+    _drain_intake(lib_mac2)
+    done = lib_mac2.intake_status(job["id"])
+    assert done["status"] == "complete"
+    assert done["readiness"]["text"] == "ready"
+    assert done["ocr_coverage"]["pages_recognized"] == 2
+    assert done["ocr_coverage"]["pages_needing_ocr"] == 0
+    assert len(healthy_backend.calls) == 1
+    assert healthy_backend.calls[0][1] == [2]
+    assert len(lib_mac2.search("PageOneCachedToken101", engine="exact")["direct"]) == 1
+    assert len(lib_mac2.search("PageTwoRecoveredToken202", engine="exact")["direct"]) == 1
+    assert disk_guard.exact_build_needed(lib_mac2) is False
+
+
+def test_unheaded_native_page_after_scanned_gap_preserves_section_unit_correction_and_selection(tmp_path, monkeypatch):
+    """Unheaded native blocks after a scanned gap retain section_id, unit_id, edits, and selections after OCR."""
+    _block_all_network(monkeypatch)
+    root = tmp_path / "books"
+    mixed_pdf = make_synthetic_scanned_pdf(
+        root / "Unheaded Continuation" / "UnheadedGap.pdf",
+        pages=[
+            {"blank_image": True},
+            {
+                "text_lines": [
+                    (72, 700, "Unheaded native paragraph continuing directly after a scanned opening page.", 11),
+                    (72, 680, "Second unheaded native paragraph remaining in the same durable reading unit.", 11),
+                ]
+            },
+        ],
+        page_labels=[(0, {"/S": "/D", "/St": 1})],
+    )
+
+    # 1. Sync before OCR: Page 1 is unreadable; Page 2 creates a continuation section/unit.
+    lib_before = Library(root, ocr_backend=UnavailableOcrBackend("Unavailable on Linux."))
+    lib_before.sync(semantic=False)
+    hits_before = lib_before.search("continuing directly after a scanned opening page", engine="exact")["direct"]
+    assert len(hits_before) == 1
+    pid_before = hits_before[0]["id"]
+    wid = hits_before[0]["work_id"]
+    read_before = lib_before.read(pid_before, context=0)
+    sec_id_before = read_before["section"]["id"]
+    block_id_before = next(b["id"] for b in read_before["blocks"] if "continuing directly" in b["text"])
+    cont_node_before = next(n for n in lib_before.contents(wid)["nodes"] if n["id"] == sec_id_before)
+    unit_id_before = cont_node_before["unit_id"]
+    assert unit_id_before is not None
+
+    # Record section title + attribution corrections AND a saved selection on that unit.
+    lib_before.annotate(
+        sec_id_before,
+        {"field": "title", "value": "Verified Native Section", "status": "confirmed", "origin": "user", "evidence": "Check."},
+    )
+    lib_before.annotate(
+        sec_id_before,
+        {"field": "attribution", "value": "Clara Mercer", "status": "confirmed", "origin": "user", "evidence": "Check."},
+    )
+    sel = create_selection(
+        lib_before,
+        unit_id_before,
+        [{"block_id": block_id_before, "start": 0, "end": 40}],
+    )
+    assert sel["available"] is True
+
+    # 2. OCR later fills Page 1 (with an OCR heading + paragraph).
+    ocr_backend = FakeLocalOcrBackend(
+        {
+            1: [
+                OcrObservation("Opening Scanned Chapter", 0.95, 0.12, 0.86, 0.55, 0.030),
+                OcrObservation("Recognized opening prose from page one scan.", 0.94, 0.12, 0.78, 0.65, 0.016),
+            ]
+        }
+    )
+    lib_after = Library(root, ocr_backend=ocr_backend)
+    lib_after.sync(semantic=False)
+
+    # Unheaded Page 2 native blocks MUST retain identical section_id, unit_id, block_id, passage_id, edits, and selection.
+    hits_after = lib_after.search("continuing directly after a scanned opening page", engine="exact")["direct"]
+    assert len(hits_after) == 1
+    assert hits_after[0]["id"] == pid_before
+    read_after = lib_after.read(pid_before, context=0)
+    assert read_after["section"]["id"] == sec_id_before
+    assert read_after["section"]["title"] == "Verified Native Section"
+    assert read_after["section"]["attribution"] == "Clara Mercer"
+    block_id_after = next(b["id"] for b in read_after["blocks"] if "continuing directly" in b["text"])
+    assert block_id_after == block_id_before
+    cont_node_after = next(n for n in lib_after.contents(wid)["nodes"] if n["id"] == sec_id_before)
+    assert cont_node_after["unit_id"] == unit_id_before
+    assert cont_node_after["title"] == "Verified Native Section"
+
+    from book_library.unit_citations import selection as load_selection
+
+    sel_after = load_selection(lib_after, sel["id"])
+    assert sel_after["available"] is True
+    assert sel_after["quotation"] == sel["quotation"]
+
+    # Idempotent across a subsequent full rebuild.
+    lib_after.sync(semantic=False, rebuild=True)
+    sel_rebuilt = load_selection(lib_after, sel["id"])
+    assert sel_rebuilt["available"] is True
+    assert lib_after.read(pid_before, context=0)["section"]["id"] == sec_id_before
+
+    # Fresh macOS import (no prior gap index) does NOT split unheaded native page 2 out of page 1's OCR section.
+    fresh_root = tmp_path / "fresh-books"
+    make_synthetic_scanned_pdf(
+        fresh_root / "Fresh Mixed" / "FreshMixed.pdf",
+        pages=[
+            {"blank_image": True},
+            {"text_lines": [(72, 700, "Fresh unheaded native continuation under chapter one.", 11)]},
+        ],
+    )
+    lib_fresh = Library(fresh_root, ocr_backend=ocr_backend)
+    lib_fresh.sync(semantic=False)
+    fresh_wid = next(iter(lib_fresh._catalog()["works"]))
+    fresh_titles = [n["title"] for n in lib_fresh.contents(fresh_wid)["nodes"]]
+    assert "Opening Scanned Chapter" in fresh_titles
+    assert not any("Continuation" in t for t in fresh_titles)
+
+    # Fresh import with an unheaded page-2 paragraph matching a later heading-only divider on page 3
+    # must NOT hijack the page-3 heading's section_id or curation edits across sync(rebuild=True).
+    hijack_root = tmp_path / "hijack-books"
+    make_synthetic_scanned_pdf(
+        hijack_root / "Part Divider" / "PartDivider.pdf",
+        pages=[
+            {"blank_image": True},
+            {
+                "text_lines": [
+                    (72, 620, "Section Overview", 11),
+                    (72, 585, "Unheaded native prose on page two beneath a scanned cover.", 11),
+                ]
+            },
+            {
+                "text_lines": [
+                    (72, 640, "Section Overview", 22),
+                    (72, 600, "Chapter One", 16),
+                    (72, 560, "Body text under the real page three heading.", 11),
+                ]
+            },
+        ],
+    )
+    cover_backend = FakeLocalOcrBackend(
+        {1: [OcrObservation("Scanned frontispiece inscription.", 0.94, 0.12, 0.80, 0.60, 0.016)]}
+    )
+    lib_hijack = Library(hijack_root, ocr_backend=cover_backend)
+    lib_hijack.sync(semantic=False)
+    h_wid = next(iter(lib_hijack._catalog()["works"]))
+    part_node_before = next(n for n in lib_hijack.contents(h_wid)["nodes"] if n["title"] == "Section Overview")
+    part_sid = part_node_before["id"]
+    # Verify the page-3 heading-only divider actually recorded the exact same empty-following signature
+    # as page 2's unheaded "Section Overview" paragraph, proving the collision is genuinely exercised.
+    from book_library.storage import read_json, stable
+
+    h_fid = next(iter(lib_hijack._catalog()["files"]))
+    reg_rec = read_json(lib_hijack.state / "section-identities.json")["records"][part_sid]
+    assert stable("section_signature", h_fid, "Section Overview", "") in reg_rec["signatures"]
+    lib_hijack.annotate(
+        part_sid,
+        {
+            "field": "title",
+            "value": "Section Overview: Verified Heading",
+            "status": "confirmed",
+            "origin": "user",
+            "evidence": "Verified page three heading.",
+        },
+    )
+    lib_hijack.sync(semantic=False, rebuild=True)
+    nodes_after_rebuild = lib_hijack.contents(h_wid)["nodes"]
+    part_node_after = next(n for n in nodes_after_rebuild if n["id"] == part_sid)
+    assert part_node_after["title"] == "Section Overview: Verified Heading"
+    assert not any("Continuation" in n["title"] for n in nodes_after_rebuild)
+    # Page 2's unheaded paragraph remains inside Front matter (NOT owning part_sid).
+    p2_hit = lib_hijack.search("Unheaded native prose on page two", engine="exact")["direct"][0]
+    p2_read = lib_hijack.read(p2_hit["id"], context=0)
+    assert p2_read["section"]["id"] != part_sid
+    assert p2_read["section"]["title"] == "Front matter"
+
+
+def test_mixed_passage_ocr_warning_preserved_under_forbid_reading_and_zero_budget(tmp_path, monkeypatch):
+    """Mixed-passage low-confidence OCR warning matches _STATIC_CITATION_WARNINGS_EXACT and survives zero budget."""
+    _block_all_network(monkeypatch)
+    root = tmp_path / "books"
+    scan_pdf = make_synthetic_scanned_pdf(
+        root / "SMU Segmented Scan" / "SegmentedScan.pdf",
+        pages=[{"blank_image": True}],
+        page_labels=[(0, {"/S": "/D", "/St": 10})],
+    )
+    backend = FakeLocalOcrBackend(
+        {
+            1: [
+                OcrObservation("First block of archival quotation with clear type.", 0.95, 0.12, 0.80, 0.65, 0.016),
+                OcrObservation("Second block with faded marginal commentary.", 0.52, 0.12, 0.72, 0.65, 0.016),
+            ]
+        }
+    )
+    lib = Library(root, ocr_backend=backend)
+    job = lib.intake(
+        scan_pdf.parent,
+        context={"provider": "smu_libraries", "metadata": {"title": "Segmented Scan"}},
+    )
+    _drain_intake(lib)
+    work_id = lib.intake_status(job["id"])["work_ids"][0]
+    hit = lib.search("faded marginal commentary", engine="exact")["direct"][0]
+    pid = hit["id"]
+    raw_read = lib.read(pid, context=0)
+    block_ids = [b["id"] for b in raw_read["blocks"] if b["text"].strip()]
+    assert len(block_ids) == 2
+
+    # Annotate two distinct segments so cite_passage returns a mixed component citation with OCR warning.
+    lib.annotate(
+        pid,
+        {
+            "field": "segments",
+            "value": [
+                {
+                    "first_block_id": block_ids[0],
+                    "last_block_id": block_ids[0],
+                    "text_type": "commentary",
+                    "attribution": "Author One",
+                    "bibliography": {},
+                    "notes": "Private curated note one.",
+                },
+                {
+                    "first_block_id": block_ids[1],
+                    "last_block_id": block_ids[1],
+                    "text_type": "commentary",
+                    "attribution": "Author Two",
+                    "bibliography": {},
+                    "notes": "Private curated note two.",
+                },
+            ],
+            "status": "confirmed",
+            "origin": "user",
+            "evidence": "Synthetic multi-contributor split.",
+        },
+    )
+    raw_cite = lib.cite(pid, _include_warning_provenance=True)
+    expected_mixed_warning = (
+        "One or more components in this passage contain low-confidence OCR text; "
+        "verify exact wording against the original scanned PDF."
+    )
+    assert expected_mixed_warning in raw_cite["warnings"]
+
+    from book_library.agent_checkpoint import AgentCheckpoint
+    from book_library.work_records import Actor
+
+    assert AgentCheckpoint._is_static_citation_warning(expected_mixed_warning)
+    cp = AgentCheckpoint(lib, actor=Actor.agent("TestAgent"), project=None)
+    policy = cp.resolve_source_policy(work_id)
+    bounded_cite = cp.apply_cite_bounds(raw_cite, policy, max_chars_override=0, max_blocks_override=0)
+    assert expected_mixed_warning in bounded_cite["warnings"]
+
+    cp.effective_restrictions["forbid_reading"] = True
+    preview_out = cp.apply_correction_preview_bounds(
+        {"changes": [], "citation": {"warnings": [expected_mixed_warning, "Arbitrary user note prose."]}},
+        target_id=pid,
+    )
+    assert preview_out["citation"]["warnings"] == [expected_mixed_warning]
+
+
+def test_mixed_native_and_ocr_partial_intake_emits_mixed_explanation(tmp_path, monkeypatch):
+    """A mixed native + OCR + unrecognized-scan PDF emits the mixed text-layer-and-OCR partial_ocr explanation."""
+    _block_all_network(monkeypatch)
+    root = tmp_path / "books"
+    mixed_partial_pdf = make_synthetic_scanned_pdf(
+        root / "Mixed Partial Scan" / "MixedPartial.pdf",
+        pages=[
+            {"text_lines": [(72, 700, "Native page one text layer.", 11)]},
+            {"blank_image": True},
+            {"blank_image": True},
+        ],
+    )
+    backend = FakeLocalOcrBackend(
+        {
+            2: [OcrObservation("Page two recognized via OCR.", 0.94, 0.12, 0.80, 0.60, 0.016)],
+            3: [],
+        }
+    )
+    lib = Library(root, ocr_backend=backend)
+    job = lib.intake(
+        mixed_partial_pdf.parent,
+        context={"provider": "local", "metadata": {"title": "Mixed Partial Scan"}},
+        ai_permission="local-only",
+        local_only=True,
+    )
+    _drain_intake(lib)
+    status = lib.intake_status(job["id"])
+    assert status["status"] == "needs_attention"
+    assert status["reason_code"] == "partial_ocr"
+    assert status["ocr_coverage"]["pages_with_native_text"] == 1
+    assert status["ocr_coverage"]["pages_recognized"] == 1
+    assert status["ocr_coverage"]["pages_needing_ocr"] == 1
+    assert "text-layer and ocr-recognized pages were indexed" in status["reason"].lower()

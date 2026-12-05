@@ -123,10 +123,14 @@ def _pdf_ocr_retryable(source, pdf_info, ocr_available):
     ocr_meta = pdf_info.get('ocr')
     if not isinstance(ocr_meta, dict):
         return True
+    limits_hit = ocr_meta.get('limits_hit')
+    has_platform_unavailable = isinstance(limits_hit, list) and 'platform_unavailable' in limits_hit
     return bool(
         ocr_meta.get('status') in (None, 'unavailable', 'failed')
         or ocr_meta.get('timed_out_pages')
         or ocr_meta.get('failed_pages')
+        or has_platform_unavailable
+        or bool(ocr_meta.get('unavailable_reason'))
     )
 
 
@@ -1074,23 +1078,55 @@ class Library:
                             following=candidate['text'];break
                     native,signature=self._section_evidence(f,b,following)
                     heading_evidence[b['ordinal']]=(following,native or signature);evidence_counts[native or signature]+=1
+            ocr_to_native_seam=False
             for b in source_blocks:
                 # Break passage and attribution continuity across unreadable/image-only PDF pages.
-                if b.get('kind')=='pagebreak' and (
-                    b.get('unreadable_page') or (b.get('locator') or {}).get('break_type')=='pdf_unreadable_page'
-                ):
-                    flush()
-                    continuity_gap=True
+                if b.get('kind')=='pagebreak':
+                    if b.get('unreadable_page') or (b.get('locator') or {}).get('break_type')=='pdf_unreadable_page':
+                        flush()
+                        continuity_gap=True
+                        ocr_to_native_seam=False
+                    elif b.get('ocr_to_native_boundary'):
+                        flush()
+                        ocr_to_native_seam=True
                 # Heading boundaries are logical; a Word-part boundary is not.
                 if b['kind']=='heading' and b['text'].strip() and not b.get('is_boilerplate'):
                     following,key=heading_evidence[b['ordinal']]
                     flush(); begin(b['text'].strip(),f,b,following,evidence_counts[key]>1)
                     continuity_gap=False
+                    ocr_to_native_seam=False
                 elif continuity_gap and b['text'].strip() and not b.get('is_boilerplate'):
                     flush();begin('Continuation after unavailable source part',f,b)
                     section['continuity_warning']='An unavailable or unreadable source part interrupts the section boundary; contributor continuity requires verification.'
                     db.execute('UPDATE sections SET data=? WHERE id=?',(compact(section),section['id']))
                     continuity_gap=False
+                    ocr_to_native_seam=False
+                elif ocr_to_native_seam and b['text'].strip() and not b.get('is_boilerplate'):
+                    # Preserve an existing durable continuation section/unit anchor created before
+                    # an earlier scanned gap was filled via OCR, without splitting fresh imports or
+                    # hijacking any non-continuation heading that shares the same signature.
+                    seam_native,seam_sig=self._section_evidence(f,b,'')
+                    blk_page=(b.get('locator') or {}).get('pdf_page')
+                    existing_sid=None
+                    for key in (seam_native,seam_sig):
+                        if key:
+                            seam_choices=self._section_lookup.get((workid,key),[])
+                            if len(seam_choices)==1 and seam_choices[0] not in self._section_seen:
+                                cand_sid=seam_choices[0]
+                                cand_rec=self._section_registry['records'].get(cand_sid,{})
+                                cand_title=cand_rec.get('title')
+                                cand_file=cand_rec.get('file_id')
+                                cand_page=(cand_rec.get('source_locator') or {}).get('pdf_page')
+                                if (
+                                    cand_title in ('Continuation after unavailable source part','Continuation after recognized scan')
+                                    and cand_file in (None,f['id'])
+                                    and (cand_page is None or blk_page is None or cand_page==blk_page)
+                                ):
+                                    existing_sid=cand_sid
+                                break
+                    if existing_sid is not None:
+                        flush(); begin('Continuation after recognized scan',f,b)
+                    ocr_to_native_seam=False
                 normal_section=section
                 note=credits['notes'].get(block_key(f['id'],b['ordinal']))
                 if note:

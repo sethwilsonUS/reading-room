@@ -1457,7 +1457,7 @@ class AgentCheckpoint:
             'This saved excerpt retains its original source extent after the book structure was updated.',
             'Reading-unit boundaries require review; open this source excerpt for bounded context.',
             'Text in this cited passage was recognized on-device via OCR; verify exact wording against the original scanned PDF before quoting.',
-            'One or more components contain low-confidence OCR text; verify exact wording against the original scanned PDF.',
+            'One or more components in this passage contain low-confidence OCR text; verify exact wording against the original scanned PDF.',
             'A printed page folio on one or more components came from low-confidence OCR; verify the printed page against the original scanned PDF.',
             'One or more selected components contain low-confidence OCR text; verify exact wording against the original scanned PDF.',
             'A printed page folio on one or more selected components came from low-confidence OCR; verify the printed page against the original scanned PDF.',

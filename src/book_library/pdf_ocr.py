@@ -1872,8 +1872,14 @@ def run_pdf_ocr(
             partial_pages, partial_meta = partial_hit
             recognized_pages = sorted(p for p, res in partial_pages.items() if res.observations)
             empty_ocr_pages = sorted(p for p, res in partial_pages.items() if not res.observations)
-            limits_hit = ["platform_unavailable"]
-            warnings = [unavailable_reason or "On-device PDF OCR is unavailable."]
+            remaining_unavail = [p for p in target_pages if p not in partial_pages]
+            limits_hit: list[str] = []
+            warnings: list[str] = []
+            unavail_msg: str | None = None
+            if remaining_unavail:
+                limits_hit.append("platform_unavailable")
+                unavail_msg = unavailable_reason or "On-device PDF OCR is unavailable."
+                warnings.append(unavail_msg)
             if skipped_limit_pages:
                 limits_hit.append("max_pages")
                 warnings.append(
@@ -1881,8 +1887,13 @@ def run_pdf_ocr(
                     f"{len(skipped_limit_pages)} remaining image-only "
                     f"{'page was' if len(skipped_limit_pages) == 1 else 'pages were'} not OCRed."
                 )
+            if recognized_pages:
+                incomplete = bool(remaining_unavail or empty_ocr_pages or skipped_limit_pages)
+                partial_status = "partial" if incomplete else "completed"
+            else:
+                partial_status = "unavailable" if remaining_unavail else "no_text_recognized"
             return OcrDocumentResult(
-                status="partial" if recognized_pages else "unavailable",
+                status=partial_status,
                 engine=cache_engine,
                 local_only=True,
                 pages=partial_pages,
@@ -1907,7 +1918,7 @@ def run_pdf_ocr(
                 ),
                 limits_hit=limits_hit,
                 warnings=warnings,
-                unavailable_reason=unavailable_reason or "On-device PDF OCR is unavailable.",
+                unavailable_reason=unavail_msg,
                 cached=True,
                 helper_sha256=partial_meta["helper_sha256"],
                 languages=partial_meta["languages"],

@@ -1278,6 +1278,7 @@ def _targets(lib, job, *, locked_work_ids=None, unlockable_wids=None):
         job['ocr_coverage'] = {
             'files_with_ocr': sum(r['pages_recognized_by_ocr'] > 0 for r in reports),
             'files_needing_ocr': sum(r['pages_needing_ocr'] > 0 for r in reports),
+            'pages_with_native_text': sum(r['pages_with_native_text'] for r in reports),
             'pages_recognized': sum(r['pages_recognized_by_ocr'] for r in reports),
             'pages_needing_ocr': sum(r['pages_needing_ocr'] for r in reports),
             'low_confidence_pages': sum(r['low_confidence_page_count'] for r in reports),
@@ -2159,12 +2160,17 @@ def run_next(lib):
                 perm = _safe_job_permission(lib, job)
                 if job.get('needs_ocr') and job.get('readiness', {}).get('text') == 'partial':
                     ocr_cov = job.get('ocr_coverage') or {}
+                    ocr_reports = job.get('ocr_report') or []
                     hits = ocr_cov.get('limits_hit') or []
-                    has_native = any(
-                        int((f.get('pdf_text_layer') or {}).get('pages_with_native_text', 0)) > 0
-                        for f in job.get('files', [])
+                    has_native = (
+                        int(ocr_cov.get('pages_with_native_text') or 0) > 0
+                        or any(
+                            int(r.get('pages_with_native_text') or 0) > 0
+                            for r in ocr_reports
+                            if isinstance(r, dict)
+                        )
                     )
-                    has_ocr = int(ocr_cov.get('pages_recognized', 0)) > 0
+                    has_ocr = int(ocr_cov.get('pages_recognized') or 0) > 0
                     if 'platform_unavailable' in hits:
                         partial_reason = (
                             'Readable text-layer pages were indexed, but one or more image-only PDF pages '
