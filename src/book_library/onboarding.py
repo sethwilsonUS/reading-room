@@ -60,6 +60,16 @@ def doctor(lib, *, explicit_root=False):
 
     check('python', supported_python(sys.version_info), f'{platform.python_version()}; supported source setup uses Python {python_range()}')
     check('platform', sys.platform == 'darwin', f'{platform.system()} {platform.release()} ({platform.machine()}); macOS is the supported preview platform', required=False)
+    from .pdf_ocr import ocr_availability
+    ocr_info = ocr_availability()
+    check(
+        'macos_vision_ocr',
+        ocr_info['available'],
+        'On-device macOS Vision OCR helper is available (local only, no cloud fallback).'
+        if ocr_info['available']
+        else str(ocr_info.get('reason') or 'On-device macOS Vision OCR is unavailable on this platform.'),
+        required=False,
+    )
     check('library_root', lib.root.is_dir(), str(lib.root) if lib.root.is_dir() else 'Directory missing. Run library init or restore the configured directory.')
     ancestor = lib.state
     while not ancestor.exists() and ancestor != ancestor.parent:

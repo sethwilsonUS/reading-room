@@ -45,6 +45,122 @@ function Readiness({ job }: { job: JsonObject }) {
   );
 }
 
+function OcrCoveragePanel({ job }: { job: JsonObject }) {
+  const coverage = object(job.ocr_coverage);
+  const reports = records(job.ocr_report);
+  const hasCoverage = Object.keys(coverage).length > 0;
+  if (!hasCoverage && !reports.length) return null;
+  const limits = object(coverage.limits);
+  const limitsHit = hasCoverage
+    ? strings(coverage.limits_hit)
+    : Array.from(new Set(reports.flatMap((r) => strings(r.limits_hit))));
+  const engines = hasCoverage
+    ? strings(coverage.engines)
+    : Array.from(new Set(reports.map((r) => text(r.engine)).filter(Boolean)));
+  const pagesRecognized = hasCoverage
+    ? number(coverage.pages_recognized)
+    : reports.reduce((sum, r) => sum + number(r.pages_recognized_by_ocr), 0);
+  const pagesNeedingOcr = hasCoverage
+    ? number(coverage.pages_needing_ocr)
+    : reports.reduce((sum, r) => sum + number(r.pages_needing_ocr), 0);
+  const engineLabel =
+    (limitsHit.includes('platform_unavailable') && pagesRecognized === 0) ||
+    engines.includes('unavailable')
+      ? 'Unavailable on this platform (no cloud fallback)'
+      : engines.includes('macos_vision')
+        ? 'macOS Vision (on-device, never cloud)'
+        : engines.length
+          ? `${engines.join(', ')} (on-device)`
+          : 'On-device macOS Vision (pending)';
+  const lowConfidenceBlocks = hasCoverage
+    ? number(coverage.low_confidence_blocks)
+    : reports.reduce((sum, r) => sum + number(r.low_confidence_block_count), 0);
+  const lowConfidencePages = hasCoverage
+    ? number(coverage.low_confidence_pages)
+    : reports.reduce((sum, r) => sum + number(r.low_confidence_page_count), 0);
+  const lowConfidenceFolioPages =
+    hasCoverage && coverage.low_confidence_folio_pages !== undefined
+      ? number(coverage.low_confidence_folio_pages)
+      : reports.reduce((sum, r) => sum + number(r.low_confidence_folio_page_count), 0);
+  const durationSeconds = hasCoverage
+    ? number(coverage.ocr_duration_seconds)
+    : reports.reduce((sum, r) => sum + number(r.ocr_duration_seconds), 0);
+  const rawDurationMs = hasCoverage
+    ? number(coverage.ocr_duration_ms)
+    : reports.reduce((sum, r) => sum + number(r.ocr_duration_ms), 0);
+  const durationMs =
+    rawDurationMs === 0 && durationSeconds > 0 ? Math.round(durationSeconds * 1000) : rawDurationMs;
+  const threshold =
+    typeof limits.low_confidence_threshold === 'number' &&
+    Number.isFinite(limits.low_confidence_threshold)
+      ? Math.round(limits.low_confidence_threshold * 100)
+      : 75;
+  const maxPages = number(limits.max_pages, 200);
+  const pageTimeout = number(limits.page_timeout_s, 20);
+  const totalTimeout = number(limits.total_timeout_s, 300);
+  const lowConfidenceText =
+    lowConfidenceBlocks > 0 && lowConfidenceFolioPages > 0
+      ? `${lowConfidenceBlocks} flagged ${lowConfidenceBlocks === 1 ? 'block' : 'blocks'} and ${lowConfidenceFolioPages} low-confidence printed ${lowConfidenceFolioPages === 1 ? 'folio' : 'folios'} across ${lowConfidencePages} ${lowConfidencePages === 1 ? 'page' : 'pages'} (< ${threshold}% confidence)`
+      : lowConfidenceBlocks === 0 && lowConfidencePages > 0
+        ? `0 flagged text blocks (low-confidence printed ${lowConfidencePages === 1 ? 'folio' : 'folios'} on ${lowConfidencePages} ${lowConfidencePages === 1 ? 'page' : 'pages'}; < ${threshold}% confidence)`
+        : `${lowConfidenceBlocks} flagged ${lowConfidenceBlocks === 1 ? 'block' : 'blocks'} across ${lowConfidencePages} ${lowConfidencePages === 1 ? 'page' : 'pages'} (< ${threshold}% confidence)`;
+  return (
+    <section className="ocr-coverage-panel" aria-labelledby="ocr-coverage-heading">
+      <h2 id="ocr-coverage-heading">On-device PDF text recognition (OCR)</h2>
+      <DefinitionList
+        data={{
+          engine: engineLabel,
+          pages: `${pagesRecognized} recognized · ${pagesNeedingOcr} still needing OCR`,
+          timing: `${durationSeconds.toFixed(2)}s (${durationMs} ms)${number(coverage.cached_files) > 0 ? ' · reused from local cache' : ''}`,
+          low_confidence: lowConfidenceText,
+          limits: `Up to ${maxPages} image-only pages per PDF · ${pageTimeout}s/page, ${totalTimeout}s total timeout · macOS Vision only, never cloud`,
+        }}
+        labels={[
+          ['engine', 'Recognition engine'],
+          ['pages', 'Scanned pages'],
+          ['timing', 'Processing time'],
+          ['low_confidence', 'Low-confidence regions'],
+          ['limits', 'Limits'],
+        ]}
+      />
+      {limitsHit.length > 0 && (
+        <p className="notice">
+          Limits reached: {limitsHit.map((item) => humanize(item)).join(', ')}.
+        </p>
+      )}
+      {reports.length > 0 && (
+        <details>
+          <summary>Per-file OCR details ({reports.length})</summary>
+          <ul>
+            {reports.map((item, i) => (
+              <li key={text(item.path, String(i))}>
+                <p>
+                  <strong>{text(item.path)}</strong>
+                </p>
+                <p>{text(item.message)}</p>
+                <p className="hint">
+                  Status: {humanize(text(item.status))} · {number(item.pages_recognized_by_ocr)} OCR{' '}
+                  {number(item.pages_recognized_by_ocr) === 1 ? 'page' : 'pages'} ·{' '}
+                  {number(item.ocr_duration_seconds).toFixed(2)}s
+                  {text(item.recognition_level_used) &&
+                    ` · Vision ${text(item.recognition_level_used)} mode`}
+                  {text(item.fallback_reason) &&
+                    ` (fallback: ${humanize(text(item.fallback_reason))})`}
+                  {number(item.low_confidence_block_count) > 0 &&
+                    ` · ${number(item.low_confidence_block_count)} low-confidence ${number(item.low_confidence_block_count) === 1 ? 'block' : 'blocks'}`}
+                  {number(item.low_confidence_folio_page_count) > 0 &&
+                    ` · ${number(item.low_confidence_folio_page_count)} low-confidence printed ${number(item.low_confidence_folio_page_count) === 1 ? 'folio' : 'folios'}`}
+                  .
+                </p>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </section>
+  );
+}
+
 function QueuePause({ job }: { job: JsonObject }) {
   const paused = object(job.paid_blocked_by);
   return paused.id ? (
@@ -96,6 +212,7 @@ export function IntakeListPage() {
           <ul className="intake-list">
             {records(listing.items).map((job) => {
               const counts = object(job.counts);
+              const ocrCoverage = object(job.ocr_coverage);
               return (
                 <li key={text(job.id)}>
                   <article>
@@ -108,6 +225,26 @@ export function IntakeListPage() {
                     </p>
                     <QueuePause job={job} />
                     <Readiness job={job} />
+                    {Boolean(
+                      number(ocrCoverage.pages_recognized) || number(ocrCoverage.pages_needing_ocr),
+                    ) && (
+                      <p className="hint">
+                        On-device OCR: {number(ocrCoverage.pages_recognized)} scanned{' '}
+                        {number(ocrCoverage.pages_recognized) === 1 ? 'page' : 'pages'} recognized
+                        in {number(ocrCoverage.ocr_duration_seconds).toFixed(2)}s
+                        {number(ocrCoverage.low_confidence_blocks) > 0 &&
+                        number(ocrCoverage.low_confidence_folio_pages) > 0
+                          ? ` · ${number(ocrCoverage.low_confidence_blocks)} low-confidence ${number(ocrCoverage.low_confidence_blocks) === 1 ? 'block' : 'blocks'} and ${number(ocrCoverage.low_confidence_folio_pages)} low-confidence printed ${number(ocrCoverage.low_confidence_folio_pages) === 1 ? 'folio' : 'folios'} flagged`
+                          : number(ocrCoverage.low_confidence_blocks) > 0
+                            ? ` · ${number(ocrCoverage.low_confidence_blocks)} low-confidence ${number(ocrCoverage.low_confidence_blocks) === 1 ? 'block' : 'blocks'} flagged`
+                            : number(ocrCoverage.low_confidence_pages) > 0
+                              ? ` · low-confidence printed ${number(ocrCoverage.low_confidence_pages) === 1 ? 'folio' : 'folios'} on ${number(ocrCoverage.low_confidence_pages)} ${number(ocrCoverage.low_confidence_pages) === 1 ? 'page' : 'pages'} flagged`
+                              : ''}
+                        {number(ocrCoverage.pages_needing_ocr) > 0 &&
+                          ` · ${number(ocrCoverage.pages_needing_ocr)} still need OCR`}
+                        .
+                      </p>
+                    )}
                     {Object.keys(counts).length > 0 && (
                       <p className="hint">
                         {number(counts.reviewed)} of {number(counts.total)} review targets processed
@@ -143,8 +280,8 @@ export function IntakeListPage() {
         <>
           <p className="notice">No books are in intake yet.</p>
           <p>
-            Ask Codex to add an EPUB, Word, or text-layer PDF book, or use the Bookshare download
-            skill. Your existing books are not automatically queued.
+            Ask Codex to add an EPUB, Word, or PDF book (text-layer or scanned), or use the
+            Bookshare download skill. Your existing books are not automatically queued.
           </p>
         </>
       )}
@@ -314,6 +451,7 @@ export function IntakeDetailPage() {
           resume, even after a new month begins. Refreshing this page does not start another review.
         </p>
       </section>
+      <OcrCoveragePanel job={job} />
       <AiPermissionPanel
         entityId={text(job.id)}
         actionPath={`${base}/ai-permission`}

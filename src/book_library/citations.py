@@ -229,6 +229,83 @@ PDF_PAGE_EVIDENCE_ORIGINS = frozenset({
 })
 
 
+_UNSET = object()
+
+
+def _ocr_citation_assessment(block_rows, review, warnings, *, precomputed=_UNSET):
+    """Record OCR provenance and flag low-confidence spans across all cited blocks."""
+    if precomputed is _UNSET:
+        from .pdf_ocr import summarize_blocks_ocr
+
+        blocks = (
+            block_records.decode_block_row(raw) if (hasattr(raw, 'keys') and 'data' in raw.keys()) else raw
+            for raw in block_rows
+        )
+        info = summarize_blocks_ocr(blocks)
+    else:
+        info = precomputed
+    if not info:
+        return None
+    if info['low_confidence']:
+        review.append('ocr.low_confidence')
+        if info.get('low_confidence_text', bool(info.get('low_confidence_block_count'))):
+            min_c = info.get('min_text_confidence', info.get('min_confidence'))
+            suffix = (
+                f' (lowest confidence {int(round(min_c * 100))}%)'
+                if isinstance(min_c, (int, float)) and not isinstance(min_c, bool)
+                else ''
+            )
+            warnings.append(
+                f'This cited passage contains low-confidence OCR text{suffix} from a scanned PDF; '
+                'verify the exact wording against the original scan before quoting or submitting.'
+            )
+        if info.get('low_confidence_folio'):
+            fc = info.get('min_folio_confidence')
+            fsuffix = (
+                f' (confidence {int(round(fc * 100))}%)'
+                if isinstance(fc, (int, float)) and not isinstance(fc, bool)
+                else ''
+            )
+            warnings.append(
+                f'A printed page folio on an affected page came from low-confidence OCR{fsuffix}; '
+                'verify the printed page number against the original scanned PDF.'
+            )
+    else:
+        warnings.append(
+            'Text in this cited passage was recognized on-device via OCR; '
+            'verify exact wording against the original scanned PDF before quoting.'
+        )
+    return info
+
+
+def _merge_component_ocr(components):
+    infos = [c.get('ocr') for c in components if isinstance(c.get('ocr'), dict) and c['ocr'].get('has_ocr')]
+    if not infos:
+        return None
+    confs = [float(i['min_confidence']) for i in infos if isinstance(i.get('min_confidence'), (int, float)) and not isinstance(i.get('min_confidence'), bool)]
+    text_confs = [float(i['min_text_confidence']) for i in infos if isinstance(i.get('min_text_confidence'), (int, float)) and not isinstance(i.get('min_text_confidence'), bool)]
+    folio_confs = [float(i['min_folio_confidence']) for i in infos if isinstance(i.get('min_folio_confidence'), (int, float)) and not isinstance(i.get('min_folio_confidence'), bool)]
+    low_pages = list(dict.fromkeys(p for i in infos for p in i.get('low_confidence_pages', [])))
+    low_ids = list(dict.fromkeys(bid for i in infos for bid in i.get('low_confidence_block_ids', [])))
+    low_text = any(bool(i.get('low_confidence_text', bool(i.get('low_confidence_block_count')))) for i in infos)
+    low_folio = any(bool(i.get('low_confidence_folio')) for i in infos)
+    return {
+        'has_ocr': True,
+        'ocr_block_count': sum(int(i.get('ocr_block_count', 0)) for i in infos),
+        'low_confidence': bool(low_text or low_folio or any(bool(i.get('low_confidence')) for i in infos)),
+        'low_confidence_text': low_text,
+        'low_confidence_block_count': sum(int(i.get('low_confidence_block_count', 0)) for i in infos),
+        'low_confidence_block_ids': low_ids[:20],
+        'low_confidence_pages': low_pages[:20],
+        'low_confidence_folio': low_folio,
+        'min_confidence': round(min(confs), 3) if confs else None,
+        'min_text_confidence': round(min(text_confs), 3) if text_confs else None,
+        'min_folio_confidence': round(min(folio_confs), 3) if folio_confs else None,
+        'engines': sorted({e for i in infos for e in i.get('engines', [])}),
+        'recognition_levels': sorted({lv for i in infos for lv in i.get('recognition_levels', [])}),
+    }
+
+
 def _locator(lib, row, block_rows, section, override, warnings):
     if override is not None:
         validate_locator(override)
@@ -451,7 +528,8 @@ def _render(data, mode='plain'):
 
 
 def _cite_scripture(lib, passage_id, row, block_rows, section, work, cat,
-                    event, bibliography, warnings, locator, target_id):
+                    event, bibliography, warnings, locator, target_id,
+                    *, ocr_info_override=_UNSET):
     """Cite Bible text by reference and version, never by a commentary author."""
     missing = []; review = []; provenance = {}
     for field in ('type', 'scripture_scope', 'bible_translation'):
@@ -485,6 +563,7 @@ def _cite_scripture(lib, passage_id, row, block_rows, section, work, cat,
     if len(block_rows) > 2000:
         review.append('locator.coverage')
         warnings.append('The passage exceeds the source-block inspection limit; verify complete reference coverage.')
+    ocr_info = _ocr_citation_assessment(block_rows, review, warnings, precomputed=ocr_info_override)
     meta = work.get('metadata', {})
     files = [cat['files'][fid] for fid in json.loads(row['data'])['file_ids']]
     data = {'type': 'scripture', 'title': work.get('title'),
@@ -514,7 +593,8 @@ def _cite_scripture(lib, passage_id, row, block_rows, section, work, cat,
                       'acquisition': _url(meta.get('source_url')), 'style_guidance': RULE_URLS + [
                           'https://guides.lib.monash.edu/chicago-18-a-notes/ancient-and-sacred-sources',
                           'https://libguides.princeton.edu/religion/citingsacredtexts']},
-            'schema': SCHEMA}
+            'schema': SCHEMA,
+            **({'ocr': ocr_info} if ocr_info else {})}
 
 
 def cite_passage(lib, passage_id, locator=None, segment_id=None, *, _include_warning_provenance=False):
@@ -564,19 +644,32 @@ def cite_passage(lib, passage_id, locator=None, segment_id=None, *, _include_war
     if len(components) == 1:
         return components[0]
     result = copy.deepcopy(components[0])
+    mixed_ocr = _merge_component_ocr(components)
+    mixed_review = ['choose_component']
+    mixed_warnings = ['This passage contains separately credited material. Choose the Scripture, commentary, or other component you actually used; there is no single citation for all of it.']
+    if mixed_ocr and mixed_ocr['low_confidence']:
+        mixed_review.append('ocr.low_confidence')
+        if mixed_ocr.get('low_confidence_text', True):
+            mixed_warnings.append('One or more components in this passage contain low-confidence OCR text; verify exact wording against the original scanned PDF.')
+        if mixed_ocr.get('low_confidence_folio'):
+            mixed_warnings.append('A printed page folio on one or more components came from low-confidence OCR; verify the printed page against the original scanned PDF.')
     result.update(full_note='', short_note='', bibliography='',
                   html={'full_note':'','short_note':'','bibliography':''},
                   markdown={'full_note':'','short_note':'','bibliography':''},
                   ready=False, needs_review=True, metadata_scope='passage',
                   metadata={'type':'mixed','authors':[],'editors':[],'translators':[]},
                   attribution='Multiple source components; choose the text you are citing',
-                  missing_fields=[], review_fields=['choose_component'],
+                  missing_fields=[], review_fields=mixed_review,
                   component_citations=components,
-                  warnings=['This passage contains separately credited material. Choose the Scripture, commentary, or other component you actually used; there is no single citation for all of it.'],
+                  warnings=mixed_warnings,
                   locator={'type':None,'value':None,'display':'','verified':False},
                   bibliography_required=False)
     if _include_warning_provenance:
         result['_segment_warning_notes'] = []
+    if mixed_ocr:
+        result['ocr'] = mixed_ocr
+    else:
+        result.pop('ocr', None)
     result.pop('segment_id', None); result.pop('text_type', None)
     result['source_identity'].pop('segment_id', None)
     result['source_identity'].pop('source_block_ids', None)
@@ -611,12 +704,22 @@ def _cite_passage(lib, passage_id, locator=None, _segment=None):
     reading = lib.read(passage_id, context=0, max_chars=500)
     cat = lib._catalog(); effective, edits = lib._effective(cat)
     passage = reading['passage']; work = effective[passage['work_id']]
+    ocr_precomputed = _UNSET
     with lib._db() as db:
         row = db.execute('SELECT * FROM passages WHERE id=?', (passage_id,)).fetchone()
         section_row = db.execute('SELECT data FROM sections WHERE id=?', (row['section_id'],)).fetchone()
         block_rows = [] if _segment else block_records.blocks_in_range(
             db, row['work_id'], row['first_ordinal'], row['last_ordinal'], limit=2001
         )
+        if _segment is None and len(block_rows) > 2000:
+            # Inspect OCR provenance across the entire passage (not truncated at 2,000 blocks)
+            # in a single streaming pass so long OCR spans never hide low-confidence flags.
+            from .pdf_ocr import summarize_blocks_ocr
+            ocr_precomputed = summarize_blocks_ocr(
+                block_records.iter_blocks_in_range(
+                    db, row['work_id'], row['first_ordinal'], row['last_ordinal']
+                )
+            )
     section = json.loads(section_row['data']); warnings = list(passage.get('limitations', []))[:20]
     work_event, wb = _annotation(edits, work['id']); section_event, sb = _annotation(edits, section['id'], section.get('source_bibliography'))
     passage_bibliography=edits.get((passage_id,'bibliography'))
@@ -651,7 +754,8 @@ def _cite_passage(lib, passage_id, locator=None, _segment=None):
             section['attribution'] = scripture['attribution']
             warnings = credit_limitations(warnings, scripture)
         return _cite_scripture(lib, passage_id, row, block_rows, section, work, cat,
-                               section_event, sb, warnings, locator, contribution_target_id)
+                               section_event, sb, warnings, locator, contribution_target_id,
+                               ocr_info_override=ocr_precomputed)
     meta = work.get('metadata', {}); provenance = {}; missing = []; review = []
     def field(name, fallback=None, required=False):
         value = wb[name] if name in wb else fallback
@@ -708,6 +812,7 @@ def _cite_passage(lib, passage_id, locator=None, _segment=None):
     if len(block_rows) > 2000:
         warnings.append('The passage spans more than 2,000 source blocks; locator coverage is incomplete. Supply a verified pinpoint locator.')
         review.append('locator.coverage')
+    ocr_info = _ocr_citation_assessment(block_rows, review, warnings, precomputed=ocr_precomputed)
     if not resolved_locator['value']:
         missing.append('locator')
     elif not resolved_locator.get('verified'):
@@ -760,4 +865,5 @@ def _cite_passage(lib, passage_id, locator=None, _segment=None):
                       'local_citation': local_base_url(lib) + '/cite/' + passage_id,
                       'source_files': [f['path'] for f in files[:20]], 'canonical': canonical_url,
                       'acquisition': _url(meta.get('source_url')), 'style_guidance': RULE_URLS},
-            'schema': SCHEMA}
+            'schema': SCHEMA,
+            **({'ocr': ocr_info} if ocr_info else {})}

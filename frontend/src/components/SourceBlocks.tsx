@@ -234,11 +234,20 @@ function SourceBlock({
   const unitId = encode(unit?.id);
   const isTableActive = Boolean(activeSentence && activeSentence.blockId === blockKey);
   const canReadFromBlock = Boolean(onReadFromBlock && readTriggerLabel);
+  const ocr = record(block.ocr);
+  const lowConfidenceOcr = ocr.low_confidence === true;
+  const rawMinConf =
+    typeof ocr.min_confidence === 'number' && Number.isFinite(ocr.min_confidence)
+      ? ocr.min_confidence
+      : typeof ocr.confidence === 'number' && Number.isFinite(ocr.confidence)
+        ? ocr.confidence
+        : null;
+  const minConfidencePct = rawMinConf !== null ? Math.round(rawMinConf * 100) : null;
 
   return (
     <div
       id={text(block.id) || undefined}
-      className={`passage-block${unit ? ' unit-block' : ''}${block.selected ? ' selected-passage' : ''}${isActiveBlock ? ' read-aloud-active-block' : ''}`}
+      className={`passage-block${unit ? ' unit-block' : ''}${block.selected ? ' selected-passage' : ''}${isActiveBlock ? ' read-aloud-active-block' : ''}${lowConfidenceOcr ? ' ocr-low-confidence-block' : ''}`}
       tabIndex={unit ? -1 : undefined}
       data-source-block={unit ? text(block.id) : undefined}
       data-source-start={unit ? number(block.source_char_start) : undefined}
@@ -259,6 +268,15 @@ function SourceBlock({
       )}
       {showLocation && <p className="block-location">{text(block.location)}</p>}
       {showAttribution && <p className="attribution">{text(block.attribution)}</p>}
+      {lowConfidenceOcr && (
+        <p className="ocr-confidence-warning">
+          <span className="ocr-badge ocr-badge-warning">Low-confidence OCR</span>{' '}
+          <span className="ocr-confidence-detail">
+            {minConfidencePct !== null ? `Lowest confidence ${minConfidencePct}%. ` : ''}
+            Verify wording against the original scanned PDF.
+          </span>
+        </p>
+      )}
       {!unit && kind === 'note' && <p className="passage-marker">Source note</p>}
       {canReadFromBlock && (
         <div className="block-read-bar">

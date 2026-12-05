@@ -701,21 +701,35 @@ class _Epub:
                                            "tables": True, "image_text": False})
 
 
-def extract_file(path: Path) -> dict:
-    """Extract all supported text blocks; never mutate a source or read image bytes.
+def extract_file(
+    path: Path,
+    *,
+    ocr_backend=None,
+    ocr_cache_dir: Path | None = None,
+    pdf_sha256: str | None = None,
+) -> dict:
+    """Extract all supported text blocks; never mutate a source.
 
     Paragraph/element ordinals and ``locator.pdf_page`` are navigation locators,
     not printed pages. ``locator.page`` is present only for an explicitly
     labelled EPUB page marker; PDF printed page labels and detected folios live
     under ``locator.printed_page_evidence`` as unverified page evidence.
-    Package metadata is unverified bibliographic evidence. Fatal structural or
-    unsafe-package errors raise ``ExtractionError``; source coverage gaps appear
-    in ``warnings``. No external resources are fetched.
+    Image-only PDF pages are recognized strictly on-device via macOS Vision when
+    available (never via a cloud service); derived OCR artifacts are cached in
+    private ``ocr_cache_dir`` when supplied. Package metadata is unverified
+    bibliographic evidence. Fatal structural or unsafe-package errors raise
+    ``ExtractionError``; source coverage gaps appear in ``warnings``. No
+    external resources are fetched.
     """
     file_path = Path(path)
     if file_path.suffix.lower() == ".pdf":
         from .pdf_extract import extract_pdf
-        return extract_pdf(file_path)
+        return extract_pdf(
+            file_path,
+            ocr_backend=ocr_backend,
+            ocr_cache_dir=ocr_cache_dir,
+            pdf_sha256=pdf_sha256,
+        )
     try:
         package = _Package(file_path)
         try:

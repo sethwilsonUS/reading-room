@@ -156,7 +156,7 @@ local agent host:
    Project AI policy forbids it. A snippet, generated profile, or similarity score
    is not evidence.
 
-For newly acquired or explicitly selected existing EPUB, Word, or text-layer PDF books, follow
+For newly acquired or explicitly selected existing EPUB, Word, or PDF books (text-layer or scanned on macOS), follow
 [source-neutral intake](references/intake.md). It owns registration, automatic
 provisional enrichment, progress, and resumption. Ordinary research and sync do
 not authorize a new intake or an existing-library backfill.

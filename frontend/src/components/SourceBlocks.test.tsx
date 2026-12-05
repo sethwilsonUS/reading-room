@@ -210,4 +210,54 @@ describe('source text and durable coordinates', () => {
     expect(tableRegion).toHaveClass('read-aloud-sentence-table');
     expect(tableRegion).toHaveAttribute('data-read-aloud-active', 'true');
   });
+
+  it('flags low-confidence OCR blocks outside selectable text without breaking offsets', () => {
+    const { container } = render(
+      <MemoryRouter>
+        <article>
+          <SourceBlocks
+            unit={{ id: 'u-ocr' }}
+            blocks={[
+              {
+                id: 'b-high',
+                kind: 'paragraph',
+                text: 'Clear scanned prose.',
+                text_source: 'ocr',
+                ocr: { low_confidence: false, min_confidence: 0.96, confidence: 0.96 },
+              },
+              {
+                id: 'b-low',
+                kind: 'paragraph',
+                text: 'Faded archival wording.',
+                text_source: 'ocr',
+                ocr: { low_confidence: true, min_confidence: 0.42, confidence: 0.51 },
+              },
+            ]}
+          />
+        </article>
+      </MemoryRouter>,
+    );
+    expect(container.querySelector('#b-high')?.classList.contains('ocr-low-confidence-block')).toBe(
+      false,
+    );
+    expect(container.querySelector('#b-low')?.classList.contains('ocr-low-confidence-block')).toBe(
+      true,
+    );
+    expect(screen.getAllByText('Low-confidence OCR')).toHaveLength(1);
+    expect(screen.getByText(/Lowest confidence 42%/)).toBeVisible();
+
+    const root = container.querySelector('article')!;
+    const textNode = root.querySelector('#b-low [data-source-text]')!.firstChild!;
+    const validRange = document.createRange();
+    validRange.setStart(textNode, 0);
+    validRange.setEnd(textNode, 5);
+    expect(sourceRanges(validRange, root)).toEqual([{ block_id: 'b-low', start: 0, end: 5 }]);
+
+    const badRange = document.createRange();
+    badRange.setStart(root.querySelector('#b-low .ocr-badge')!.firstChild!, 0);
+    badRange.setEnd(textNode, 5);
+    expect(() => sourceRanges(badRange, root)).toThrow(
+      'Begin and end the highlight within the source text.',
+    );
+  });
 });
