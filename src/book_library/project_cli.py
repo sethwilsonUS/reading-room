@@ -25,7 +25,7 @@ def _read_reading_list_file(path: Path) -> list[dict[str, Any]]:
     raw = _read_text_file(path, maximum=MAX_READING_LIST_FILE_BYTES, label='Reading list file')
     try:
         data = json.loads(raw, parse_constant=reject_json_constant)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise ValueError('Reading list file must contain valid JSON.') from None
     if not isinstance(data, list):
         raise ValueError('Reading list file must contain a JSON list of reading entries.')
@@ -59,7 +59,7 @@ def _resolve_ai_restrictions(args) -> dict[str, Any] | None:
         return None
     try:
         parsed = json.loads(raw_str, parse_constant=reject_json_constant)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise ValueError('AI policy restrictions must be valid JSON.') from None
     if not isinstance(parsed, dict):
         raise ValueError('AI policy restrictions must be a JSON object.')

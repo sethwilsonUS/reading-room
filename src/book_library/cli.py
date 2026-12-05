@@ -94,6 +94,16 @@ def browse(lib,args):
     return lib.browse_books(args.query,facet=filters or None,sort=args.sort,limit=args.limit,offset=args.offset)
 
 
+def _parse_cli_json(raw: str, label: str):
+    from .ai_policy import PolicyConfigurationError, reject_json_constant
+    try:
+        return json.loads(raw, parse_constant=reject_json_constant)
+    except PolicyConfigurationError:
+        raise
+    except (ValueError, RecursionError):
+        raise ValueError(f'{label} must contain valid JSON.') from None
+
+
 def _resolve_cli_agent_actor(args):
     from .work_record import Actor
     explicit = getattr(args, 'agent_name', None)
@@ -365,10 +375,9 @@ def run(args):
             return result
         case 'cite-unit':
             from .agent_checkpoint import lookup_unit_work_id
-            from .ai_policy import reject_json_constant
             from .work_records import CLI_PRODUCER, record_cli_project_activity
             project_id,actor,checkpoint=_prepare_cli_context(lib,args)
-            locator_payload=json.loads(args.locator,parse_constant=reject_json_constant) if args.locator else None
+            locator_payload=_parse_cli_json(args.locator,'--locator') if args.locator else None
             if checkpoint is not None:
                 checkpoint.enforce_project_policy('cite-unit')
                 work_id=lookup_unit_work_id(lib,args.unit_id)
@@ -398,7 +407,7 @@ def run(args):
             return lib.cite_unit(args.unit_id,locator=locator_payload)
         case 'create-selection':
             from .agent_checkpoint import lookup_unit_work_id
-            from .ai_policy import read_strict_text, reject_json_constant
+            from .ai_policy import read_strict_text
             from .work_records import CLI_PRODUCER
             project_id,actor,checkpoint=_prepare_cli_context(lib,args)
             if checkpoint is not None:
@@ -409,7 +418,7 @@ def run(args):
                     raise ValueError('Selection ranges file must be an existing readable file.')
             else:
                 raw_ranges_text=args.ranges or '[]'
-            ranges_payload=json.loads(raw_ranges_text,parse_constant=reject_json_constant)
+            ranges_payload=_parse_cli_json(raw_ranges_text,'Selection ranges')
             if checkpoint is not None:
                 work_id=lookup_unit_work_id(lib,args.unit_id)
                 source_policy=checkpoint.resolve_source_policy(work_id) if work_id is not None else None
@@ -448,10 +457,9 @@ def run(args):
             return result
         case 'cite-selection':
             from .agent_checkpoint import lookup_selection_work_id
-            from .ai_policy import reject_json_constant
             from .work_records import CLI_PRODUCER, record_cli_project_activity
             project_id,actor,checkpoint=_prepare_cli_context(lib,args)
-            locator_payload=json.loads(args.locator,parse_constant=reject_json_constant) if args.locator else None
+            locator_payload=_parse_cli_json(args.locator,'--locator') if args.locator else None
             if checkpoint is not None:
                 checkpoint.enforce_project_policy('cite-selection')
                 work_id=lookup_selection_work_id(lib,args.selection_id)
@@ -481,10 +489,9 @@ def run(args):
             return lib.cite_selection(args.selection_id,locator=locator_payload)
         case 'cite':
             from .agent_checkpoint import lookup_passage_work_id
-            from .ai_policy import reject_json_constant
             from .work_records import CLI_PRODUCER, record_cli_project_activity
             project_id,actor,checkpoint=_prepare_cli_context(lib,args)
-            locator_payload=json.loads(args.locator,parse_constant=reject_json_constant) if args.locator else None
+            locator_payload=_parse_cli_json(args.locator,'--locator') if args.locator else None
             if checkpoint is not None:
                 checkpoint.enforce_project_policy('cite')
                 work_id=lookup_passage_work_id(lib,args.passage_id)
@@ -548,7 +555,6 @@ def run(args):
             return lib.save_focus(args.id,data)
         case 'annotate':
             from .agent_checkpoint import assert_author_only_cli
-            from .ai_policy import reject_json_constant
             from .work_records import CLI_PRODUCER
             project_id,actor,checkpoint=_prepare_cli_context(lib,args)
             if checkpoint is not None:
@@ -567,7 +573,7 @@ def run(args):
                 checkpoint.enforce_project_policy('annotate')
             return lib.annotate(
                 args.target,
-                {'field':args.field,'value':json.loads(args.value,parse_constant=reject_json_constant),'evidence':args.evidence,'origin':args.origin,'status':args.status},
+                {'field':args.field,'value':_parse_cli_json(args.value,'--value'),'evidence':args.evidence,'origin':args.origin,'status':args.status},
                 project_id=project_id,
                 actor=actor if checkpoint is not None else None,
                 producer=CLI_PRODUCER,
@@ -575,9 +581,8 @@ def run(args):
         case 'usage':
             if args.action=='record':
                 from .agent_checkpoint import resolve_usage_work_id
-                from .ai_policy import reject_json_constant
                 from .work_records import CLI_PRODUCER
-                event=json.loads(args.event or '{}',parse_constant=reject_json_constant)
+                event=_parse_cli_json(args.event or '{}','Usage --event')
                 if not isinstance(event,dict): raise ValueError('Usage --event must be a JSON object.')
                 project_id,actor,checkpoint=_prepare_cli_context(
                     lib,

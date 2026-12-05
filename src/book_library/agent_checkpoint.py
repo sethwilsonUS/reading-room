@@ -329,7 +329,7 @@ def lookup_selection_work_id(lib, selection_id: str) -> str | None:
             continue
         try:
             item = json.loads(line, parse_constant=reject_json_constant)
-        except ValueError:
+        except (ValueError, RecursionError):
             raise PolicyStateError('Saved selections log contains invalid JSON.') from None
         if not isinstance(item, dict):
             raise PolicyStateError('Saved selections log contains a non-object entry.')

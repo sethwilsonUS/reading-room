@@ -1737,6 +1737,11 @@ def record_project_entry(
             f"Entry type {cleaned_type!r} cannot be added manually via add-entry; "
             'use import-conversation, link-conversation, or unlink-conversation instead.'
         )
+    if cleaned_type in ('policy_override_recorded', 'policy_override_revoked'):
+        raise ValueError(
+            f"Entry type {cleaned_type!r} cannot be added manually via add-entry; "
+            'use project override-add or override-revoke instead.'
+        )
     recorded = record_project_activity(
         lib,
         project_id,

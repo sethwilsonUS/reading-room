@@ -2545,3 +2545,68 @@ def test_override_record_and_revoke_crash_recovery_prevents_split_brain(
     wr_rev_after = lib.project_work_record(pid)
     assert len([e for e in wr_rev_after['entries'] if e['entry_type'] == 'policy_override_revoked']) == 1
     assert lib.verify_work_record(pid)['valid'] is True
+
+
+def test_conversation_cli_guards_reserved_override_entries_and_deep_json_nesting(
+    synth_library, monkeypatch, capsys
+):
+    from book_library.work_record.models import Actor
+
+    root = synth_library['root']
+    lib = synth_library['lib']
+    banned_course = lib.create_course(
+        term='Spring 2027',
+        title='No AI Conversations Course',
+        ai_policy_restrictions={'forbid_all_ai': True},
+    )
+    banned_proj = lib.create_project(title='No AI Conversations Essay', course_id=banned_course['id'])
+    pid = banned_proj['id']
+    agent_env = {'LIBRARY_AGENT_NAME': 'Codex'}
+
+    # 1. Conversation import/link/unlink are author-only (zero file-read oracle on missing --file).
+    missing_transcript = str(root / 'missing-transcript-canary.jsonl')
+    for argv in (
+        ['work-record', 'import-conversation', '--file', missing_transcript, '--project', pid],
+        ['work-record', 'link-conversation', '--conversation', 'conv_1', '--project', pid],
+        ['work-record', 'unlink-conversation', '--conversation', 'conv_1', '--project', pid],
+    ):
+        err = _run_json(monkeypatch, capsys, root, argv, env=agent_env, expect_code=1)
+        assert err['code'] == 'policy_refused', f'Expected refusal for {argv}: {err}'
+        assert err['policy_refusal']['rule'] == 'author_only_governance'
+
+    # 2. list-conversations enforces forbid_all_ai in agent mode (both explicit project and LIBRARY_PROJECT).
+    for argv, env_override in (
+        (['work-record', 'list-conversations', pid], agent_env),
+        (['work-record', 'list-conversations'], {'LIBRARY_AGENT_NAME': 'Codex', 'LIBRARY_PROJECT': pid}),
+    ):
+        err_list = _run_json(monkeypatch, capsys, root, argv, env=env_override, expect_code=1)
+        assert err_list['code'] == 'policy_refused'
+        assert err_list['policy_refusal']['rule'] == 'forbid_all_ai'
+
+    # 3. Generic record_work_entry rejects reserved policy override entry types.
+    for reserved in ('policy_override_recorded', 'policy_override_revoked'):
+        with pytest.raises(ValueError, match='override-add or override-revoke'):
+            lib.record_work_entry(
+                pid,
+                actor=Actor.user(),
+                entry_type=reserved,
+                category='author_work',
+                attestation='user_attested',
+                summary='Attempted direct override entry.',
+            )
+
+    # 4. Excessively nested JSON (RecursionError from json.loads) returns clean exit code 1 JSON errors.
+    def raise_recursion(*_args, **_kwargs):
+        raise RecursionError('maximum recursion depth exceeded')
+
+    for argv in (
+        ['usage', 'record', '--event', '{"kind": "inspected"}'],
+        ['cite', synth_library['ext_passage_id'], '--locator', '{"type": "page"}'],
+        ['project', 'update', pid, '--ai-restrictions', '{}'],
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(json, 'loads', raise_recursion)
+            code, _, err_text = _run_cli(monkeypatch, capsys, root, [*argv, '--json'])
+        assert code == 1
+        err_deep = json.loads(err_text)
+        assert 'valid JSON' in err_deep['error']

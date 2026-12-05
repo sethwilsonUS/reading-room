@@ -11,7 +11,7 @@ import tempfile
 from typing import Any
 
 from .agent_checkpoint import assert_author_only_cli, resolve_agent_cli_checkpoint
-from .ai_policy import read_strict_text, reject_json_constant
+from .ai_policy import read_strict_text
 from .work_record import ACTOR_KINDS, Actor, CATEGORIES
 
 MAX_TEXT_FILE_BYTES = 200_000
@@ -204,6 +204,10 @@ def run(lib, args) -> dict[str, Any]:
             )
 
     if action == 'import-conversation':
+        assert_author_only_cli(
+            'work-record import-conversation',
+            action_label='importing or linking agent conversations',
+        )
         if args.conversation_file is None:
             raise ValueError('Provide --file with the path to an Antigravity transcript or Codex session log.')
         fmt = args.format_arg or 'auto'
@@ -220,6 +224,10 @@ def run(lib, args) -> dict[str, Any]:
         )
 
     if action == 'link-conversation':
+        assert_author_only_cli(
+            'work-record link-conversation',
+            action_label='linking archived conversations to projects',
+        )
         if not args.conversation_id:
             raise ValueError('Provide --conversation with an archived conversation ID.')
         target_projects = _collect_project_ids(args)
@@ -235,6 +243,10 @@ def run(lib, args) -> dict[str, Any]:
         )
 
     if action == 'unlink-conversation':
+        assert_author_only_cli(
+            'work-record unlink-conversation',
+            action_label='unlinking archived conversations from projects',
+        )
         if not args.conversation_id:
             raise ValueError('Provide --conversation with an archived conversation ID.')
         target_projects = _collect_project_ids(args)
@@ -253,8 +265,16 @@ def run(lib, args) -> dict[str, Any]:
         target_projects = _collect_project_ids(args)
         if len(target_projects) > 1:
             raise ValueError('Provide at most one project ID when listing project conversations.')
+        target_project = target_projects[0] if target_projects else None
+        checkpoint = resolve_agent_cli_checkpoint(
+            lib,
+            project_id=target_project,
+            command_name='work-record list-conversations',
+        )
+        if checkpoint is not None:
+            checkpoint.enforce_project_policy('work-record list-conversations')
         return lib.list_work_record_conversations(
-            project_id=target_projects[0] if target_projects else None,
+            project_id=target_project,
         )
 
     if not project_id:
@@ -303,7 +323,7 @@ def run(lib, args) -> dict[str, Any]:
         if args.locator is not None:
             try:
                 parsed_locator = json.loads(args.locator, parse_constant=_reject_json_constant)
-            except ValueError:
+            except (ValueError, RecursionError):
                 raise ValueError('--locator must be a valid JSON object.') from None
             if not isinstance(parsed_locator, dict):
                 raise ValueError('--locator must be a valid JSON object.')
@@ -357,7 +377,7 @@ def run(lib, args) -> dict[str, Any]:
             raw_details = _read_text_file(args.details_file, label='Details file')
             try:
                 parsed_details = json.loads(raw_details, parse_constant=_reject_json_constant)
-            except ValueError:
+            except (ValueError, RecursionError):
                 raise ValueError('Details file must contain valid JSON.') from None
             if not isinstance(parsed_details, dict):
                 raise ValueError('Details file must contain a JSON object.')
@@ -365,7 +385,7 @@ def run(lib, args) -> dict[str, Any]:
         elif args.details is not None:
             try:
                 parsed_details = json.loads(args.details, parse_constant=_reject_json_constant)
-            except ValueError:
+            except (ValueError, RecursionError):
                 raise ValueError('--details must be a valid JSON object.') from None
             if not isinstance(parsed_details, dict):
                 raise ValueError('--details must be a valid JSON object.')

@@ -1,6 +1,5 @@
 {
   "files": [
-    ".coderabbit.yaml",
     ".gitignore",
     ".env.example",
     ".release-files.json",
