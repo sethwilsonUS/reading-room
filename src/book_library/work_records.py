@@ -1654,6 +1654,11 @@ def record_project_activity(
             f"Entry type {cleaned_entry_type!r} cannot be recorded via generic activity recording; "
             'use import-conversation, link-conversation, or unlink-conversation instead.'
         )
+    if cleaned_entry_type in ('policy_override_recorded', 'policy_override_revoked'):
+        raise ValueError(
+            f"Entry type {cleaned_entry_type!r} cannot be recorded via generic activity recording; "
+            'use project override-add or override-revoke instead.'
+        )
     cleaned_producer = validate_producer(producer)
     cleaned_summary = validate_line(summary, 'Entry summary', maximum=MAX_SUMMARY, required=True)
     cleaned_attestation = validate_attestation(attestation)

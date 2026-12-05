@@ -37,6 +37,7 @@ MAX_LOCAL_ONLY_MAX_BLOCKS = 10
 
 MAX_OVERRIDE_REASON = 2_000
 MAX_OVERRIDES_PER_PROJECT = 100
+MAX_JSON_DEPTH = 128
 
 BOOLEAN_RESTRICTION_KEYS: tuple[str, ...] = (
     'forbid_all_ai',
@@ -99,19 +100,30 @@ def _ensure_valid_utf8(value: Any, label: str) -> Any:
     return value
 
 
-def _reject_lone_surrogates(value: Any, label: str) -> None:
-    stack: list[Any] = [value]
+def _reject_lone_surrogates(value: Any, label: str, *, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """Iteratively reject unpaired UTF-16 surrogates and excessive JSON nesting depth."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
     while stack:
-        current = stack.pop()
+        current, depth = stack.pop()
+        if depth > max_depth:
+            raise PolicyConfigurationError(f'{label} exceeds maximum JSON nesting depth ({max_depth}).')
         if isinstance(current, str):
             if _contains_lone_surrogate(current):
                 raise PolicyConfigurationError(f'{label} contains invalid UTF-16 surrogate characters.')
         elif isinstance(current, dict):
+            next_depth = depth + 1
             for key, item in current.items():
-                stack.append(key)
-                stack.append(item)
+                stack.append((key, next_depth))
+                stack.append((item, next_depth))
         elif isinstance(current, list):
-            stack.extend(current)
+            next_depth = depth + 1
+            for item in current:
+                stack.append((item, next_depth))
+
+
+def validate_json_depth(value: Any, label: str, *, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """Validate that a parsed JSON value has safe nesting depth and valid UTF-8 strings."""
+    _reject_lone_surrogates(value, label, max_depth=max_depth)
 
 
 _IGNORED_FSYNC_DIR_ERRNOS = frozenset(

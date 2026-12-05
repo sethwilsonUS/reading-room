@@ -204,7 +204,7 @@ def validate_entry_semantics(
             raise ValueError(f"A {entry_type} entry must belong to category 'ai_assistance'.")
         if attestation != 'system_recorded':
             raise ValueError(f"A {entry_type} entry must carry attestation 'system_recorded'.")
-    if entry_type in ('policy_override_recorded', 'policy_override_revoked'):
+    if strict_author_types and entry_type in ('policy_override_recorded', 'policy_override_revoked'):
         if actor.kind != 'user':
             raise ValueError('Project AI policy override entries must be attributed to a user actor, not an agent.')
         if category != 'author_work':

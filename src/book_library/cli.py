@@ -95,13 +95,15 @@ def browse(lib,args):
 
 
 def _parse_cli_json(raw: str, label: str):
-    from .ai_policy import PolicyConfigurationError, reject_json_constant
+    from .ai_policy import PolicyConfigurationError, reject_json_constant, validate_json_depth
     try:
-        return json.loads(raw, parse_constant=reject_json_constant)
+        parsed = json.loads(raw, parse_constant=reject_json_constant)
     except PolicyConfigurationError:
         raise
     except (ValueError, RecursionError):
         raise ValueError(f'{label} must contain valid JSON.') from None
+    validate_json_depth(parsed, label)
+    return parsed
 
 
 def _resolve_cli_agent_actor(args):
@@ -157,6 +159,23 @@ def _prepare_cli_context(lib, args, *, event_project_id=None, has_event_project_
         has_event_project_id=has_event_project_id,
     )
     agent_actor = _resolve_cli_agent_actor(args)
+    if agent_actor is not None:
+        env_project = os.environ.get('LIBRARY_PROJECT')
+        if env_project is not None and env_project != '':
+            if not env_project.strip():
+                raise ValueError('LIBRARY_PROJECT must be a valid project ID.')
+            if project_id != env_project:
+                active_env_project = preflight_project_activity(
+                    lib,
+                    env_project,
+                    actor=agent_actor,
+                    producer=CLI_PRODUCER,
+                    require_enabled=False,
+                    return_disabled=True,
+                )
+                active_cp = AgentCheckpoint(lib, actor=agent_actor, project=active_env_project, producer=CLI_PRODUCER)
+                if active_cp.effective_restrictions.get('forbid_all_ai'):
+                    active_cp._refuse_project_rule(getattr(args, 'command', 'agent'), 'forbid_all_ai')
     actor = agent_actor if agent_actor is not None else (Actor.user() if project_id is not None else None)
     project = None
     if project_id is not None:
@@ -221,7 +240,13 @@ def run(args):
             if args.action=='pause': return lib.pause_intake(args.intake_id,expected_version=args.version)
             if args.action=='resume': return lib.resume_intake(args.intake_id,expected_version=args.version)
             return lib.undo_intake(args.intake_id,event_id=args.event,expected_version=args.version)
-        case 'status': return lib.status()
+        case 'status':
+            from .agent_checkpoint import resolve_agent_cli_checkpoint
+            checkpoint=resolve_agent_cli_checkpoint(lib,command_name='status')
+            if checkpoint is not None:
+                checkpoint.enforce_project_policy('status')
+                return checkpoint.apply_status_bounds(lib.status())
+            return lib.status()
         case 'storage':
             from .storage_maintenance import storage
             return storage(lib,compact=args.action=='compact')
@@ -592,6 +617,9 @@ def run(args):
                 )
                 if checkpoint is not None:
                     checkpoint.enforce_project_policy('usage_record')
+                    pre_wid=resolve_usage_work_id(lib,event)
+                    if pre_wid is not None:
+                        checkpoint.resolve_source_policy(pre_wid)
                 if project_id is not None:
                     event['project_id']=project_id
                 if event.get('target_scope') in ('unit','selection'):
@@ -604,7 +632,12 @@ def run(args):
                 return raw_result
             if args.action=='import':
                 from .agent_checkpoint import assert_author_only_cli
-                assert_author_only_cli('usage import',action_label='importing bulk research-use events')
+                agent_actor=_resolve_cli_agent_actor(args)
+                assert_author_only_cli(
+                    'usage import',
+                    action_label='importing bulk research-use events',
+                    agent_name=agent_actor.name if agent_actor is not None else None,
+                )
                 from .usage_import import import_usage
                 return import_usage(lib,args.path)
             agent_actor=_resolve_cli_agent_actor(args)

@@ -11,7 +11,7 @@ import tempfile
 from typing import Any
 
 from .agent_checkpoint import assert_author_only_cli, resolve_agent_cli_checkpoint
-from .ai_policy import read_strict_text
+from .ai_policy import read_strict_text, validate_json_depth
 from .work_record import ACTOR_KINDS, Actor, CATEGORIES
 
 MAX_TEXT_FILE_BYTES = 200_000
@@ -323,6 +323,7 @@ def run(lib, args) -> dict[str, Any]:
         if args.locator is not None:
             try:
                 parsed_locator = json.loads(args.locator, parse_constant=_reject_json_constant)
+                validate_json_depth(parsed_locator, '--locator')
             except (ValueError, RecursionError):
                 raise ValueError('--locator must be a valid JSON object.') from None
             if not isinstance(parsed_locator, dict):
@@ -377,6 +378,7 @@ def run(lib, args) -> dict[str, Any]:
             raw_details = _read_text_file(args.details_file, label='Details file')
             try:
                 parsed_details = json.loads(raw_details, parse_constant=_reject_json_constant)
+                validate_json_depth(parsed_details, 'Details file')
             except (ValueError, RecursionError):
                 raise ValueError('Details file must contain valid JSON.') from None
             if not isinstance(parsed_details, dict):
@@ -385,6 +387,7 @@ def run(lib, args) -> dict[str, Any]:
         elif args.details is not None:
             try:
                 parsed_details = json.loads(args.details, parse_constant=_reject_json_constant)
+                validate_json_depth(parsed_details, '--details')
             except (ValueError, RecursionError):
                 raise ValueError('--details must be a valid JSON object.') from None
             if not isinstance(parsed_details, dict):

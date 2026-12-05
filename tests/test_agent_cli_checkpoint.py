@@ -2610,3 +2610,651 @@ def test_conversation_cli_guards_reserved_override_entries_and_deep_json_nesting
         assert code == 1
         err_deep = json.loads(err_text)
         assert 'valid JSON' in err_deep['error']
+
+
+def test_agent_cli_flag_usage_import_and_env_forbid_all_ai_override_guard(
+    synth_library, monkeypatch, capsys
+):
+    root = synth_library['root']
+    lib = synth_library['lib']
+
+    # 1. `usage import --agent-name` refuses author-only governance even without LIBRARY_AGENT_NAME env,
+    # before attempting to open the input file (no FileNotFoundError oracle).
+    missing_import = str(root / 'nonexistent-bulk-usage.jsonl')
+    err_imp = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['usage', 'import', missing_import, '--agent-name', 'Codex'],
+        expect_code=1,
+    )
+    assert err_imp['code'] == 'policy_refused'
+    assert err_imp['policy_refusal']['rule'] == 'author_only_governance'
+
+    # 2. When LIBRARY_PROJECT has forbid_all_ai, passing --project <other_project> still refuses
+    # across project-scoped CLI commands.
+    banned_course = lib.create_course(
+        term='Spring 2027',
+        title='Strict No-AI Course',
+        ai_policy_restrictions={'forbid_all_ai': True},
+    )
+    banned_proj = lib.create_project(title='Strict No-AI Essay', course_id=banned_course['id'])
+    open_course = lib.create_course(term='Spring 2027', title='Open Seminar')
+    open_proj = lib.create_project(title='Open Seminar Essay', course_id=open_course['id'])
+
+    cross_env = {'LIBRARY_AGENT_NAME': 'Codex', 'LIBRARY_PROJECT': banned_proj['id']}
+    for argv in (
+        ['search', 'lantern', '--project', open_proj['id']],
+        ['read', synth_library['ext_passage_id'], '--project', open_proj['id']],
+        ['contents', synth_library['ext_work_id'], '--project', open_proj['id']],
+        ['read-unit', synth_library['ext_unit_id'], '--project', open_proj['id']],
+        ['cite', synth_library['ext_passage_id'], '--project', open_proj['id']],
+        [
+            'usage',
+            'record',
+            '--project',
+            open_proj['id'],
+            '--event',
+            json.dumps({'kind': 'inspected', 'work_id': synth_library['ext_work_id'], 'evidence': 'Checked.'}),
+        ],
+    ):
+        err_cross = _run_json(monkeypatch, capsys, root, argv, env=cross_env, expect_code=1)
+        assert err_cross['code'] == 'policy_refused', f'Expected forbid_all_ai refusal for {argv}: {err_cross}'
+        assert err_cross['policy_refusal']['rule'] == 'forbid_all_ai'
+
+    # Non-forbid_all_ai env project does NOT block an explicit --project override for a different project.
+    no_read_course = lib.create_course(
+        term='Spring 2027',
+        title='No Read Course',
+        ai_policy_restrictions={'forbid_reading': True},
+    )
+    no_read_proj = lib.create_project(title='No Read Essay', course_id=no_read_course['id'])
+    allowed_read = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['read', synth_library['ext_passage_id'], '--project', open_proj['id']],
+        env={'LIBRARY_AGENT_NAME': 'Codex', 'LIBRARY_PROJECT': no_read_proj['id']},
+    )
+    assert allowed_read['passage']['id'] == synth_library['ext_passage_id']
+
+
+def test_agent_status_scrubs_structure_prose_and_enforces_forbid_all_ai(
+    synth_library, monkeypatch, capsys
+):
+    from book_library import exact_index
+    from book_library.storage import open_sqlite
+
+    root = synth_library['root']
+    lib = synth_library['lib']
+    local_wid = synth_library['local_work_id']
+    ext_wid = synth_library['ext_work_id']
+    local_canary = 'STATUS_LOCAL_STRUCTURE_PROSE_CANARY_991'
+    ext_canary = 'STATUS_EXTERNAL_STRUCTURE_PROSE_VISIBLE_992'
+
+    # Inject realistic structure reports with boundary_samples & contents_evidence on both works
+    # and mark both as needs_review so they appear in BOTH structure.reports and structure.review_books.
+    with lib._db() as db:
+        if getattr(db, 'is_sharded', False):
+            db_targets = [(db.shard_path(local_wid), local_wid, local_canary), (db.shard_path(ext_wid), ext_wid, ext_canary)]
+        else:
+            mono_path = exact_index.generations_root(lib) / lib._active()['database']
+            db_targets = [(mono_path, local_wid, local_canary), (mono_path, ext_wid, ext_canary)]
+    for db_path, wid, canary in db_targets:
+        with open_sqlite(db_path) as db:
+            row = db.execute('SELECT data FROM works WHERE id=?', (wid,)).fetchone()
+            assert row is not None
+            data = json.loads(row[0])
+            data['structure'] = {
+                'state': 'needs_review',
+                'boundary_samples': [{'heading': 'Chapter 1', 'excerpt': canary, 'text': canary}],
+                'contents_evidence': [{'label': 'TOC', 'excerpt': canary}],
+            }
+            db.execute('UPDATE works SET data=? WHERE id=?', (json.dumps(data, ensure_ascii=False), wid))
+
+    # Human CLI keeps full structure diagnostics.
+    human_status = _run_json(monkeypatch, capsys, root, ['status'])
+    assert local_canary in json.dumps(human_status['structure']['reports'])
+    assert local_canary in json.dumps(human_status['structure']['review_books'])
+    assert ext_canary in json.dumps(human_status['structure']['reports'])
+
+    # Agent CLI scrubs structure prose on local_only works in BOTH reports and review_books,
+    # while leaving external_allowed works intact.
+    agent_status = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['status'],
+        env={'LIBRARY_AGENT_NAME': 'Codex'},
+    )
+    assert local_canary not in json.dumps(agent_status['structure']['reports'])
+    assert local_canary not in json.dumps(agent_status['structure']['review_books'])
+    assert ext_canary in json.dumps(agent_status['structure']['reports'])
+    assert ext_canary in json.dumps(agent_status['structure']['review_books'])
+
+    # Agent status refuses when LIBRARY_PROJECT sets forbid_all_ai.
+    banned_course = lib.create_course(
+        term='Spring 2027',
+        title='Status Ban Course',
+        ai_policy_restrictions={'forbid_all_ai': True},
+    )
+    banned_proj = lib.create_project(title='Status Ban Essay', course_id=banned_course['id'])
+    err_status = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['status'],
+        env={'LIBRARY_AGENT_NAME': 'Codex', 'LIBRARY_PROJECT': banned_proj['id']},
+        expect_code=1,
+    )
+    assert err_status['code'] == 'policy_refused'
+    assert err_status['policy_refusal']['rule'] == 'forbid_all_ai'
+
+
+def test_agent_curation_evidence_bounded_across_book_contents_read_unit_and_cite(
+    synth_library, monkeypatch, capsys
+):
+    from book_library.agent_checkpoint import AgentCheckpoint
+
+    root = synth_library['root']
+    lib = synth_library['lib']
+    lib.configure_agent_policy(local_only_max_excerpt_chars=180, local_only_max_blocks=2)
+
+    local_wid = synth_library['local_work_id']
+    local_pid = synth_library['local_passage_id']
+    local_uid = synth_library['local_unit_id']
+
+    long_ev = ('Curated work evidence excerpt about brass harbor lenses. ' * 16) + 'CURATED_EV_TAIL_CANARY'
+    long_notes = ('Curated work note quoting archival harbor notebooks. ' * 16) + 'CURATED_NOTES_TAIL_CANARY'
+    long_bib_ev = ('Bibliography provenance quotation from title verso. ' * 16) + 'BIB_PROV_TAIL_CANARY'
+    long_loc_ev = ('Verified page locator quotation from footer marker. ' * 16) + 'LOC_EV_TAIL_CANARY'
+    assert len(long_ev) > 700
+    assert len(long_notes) > 700
+
+    # Human records long curation evidence on the local_only work and passage.
+    lib.annotate(
+        local_wid,
+        {
+            'field': 'title',
+            'value': 'Harbor Lantern Manual',
+            'evidence': long_ev,
+            'origin': 'user',
+            'status': 'confirmed',
+        },
+    )
+    lib.annotate(
+        local_wid,
+        {
+            'field': 'notes',
+            'value': long_notes,
+            'evidence': long_ev,
+            'origin': 'user',
+            'status': 'confirmed',
+        },
+    )
+    lib.annotate(
+        local_wid,
+        {
+            'field': 'bibliography',
+            'value': {
+                'type': 'book',
+                'title': 'Harbor Lantern Manual',
+                'authors': [{'family': 'Vance', 'given': 'Clara'}],
+                'publisher': 'Coastal Press',
+                'year': '2024',
+            },
+            'evidence': long_bib_ev,
+            'origin': 'user',
+            'status': 'confirmed',
+        },
+    )
+
+    agent_env = {'LIBRARY_AGENT_NAME': 'Codex'}
+
+    # 1. book, books, browse, contents, read, and read-unit all bound work notes & classification evidence.
+    book_out = _run_json(monkeypatch, capsys, root, ['book', local_wid], env=agent_env)
+    books_out = _run_json(monkeypatch, capsys, root, ['books'], env=agent_env)
+    browse_out = _run_json(monkeypatch, capsys, root, ['browse'], env=agent_env)
+    contents_out = _run_json(monkeypatch, capsys, root, ['contents', local_wid], env=agent_env)
+    read_out = _run_json(monkeypatch, capsys, root, ['read', local_pid], env=agent_env)
+    read_unit_out = _run_json(monkeypatch, capsys, root, ['read-unit', local_uid], env=agent_env)
+
+    for label, payload in (
+        ('book', book_out),
+        ('books', books_out),
+        ('browse', browse_out),
+        ('contents', contents_out),
+        ('read', read_out),
+        ('read-unit', read_unit_out),
+    ):
+        dumped = json.dumps(payload)
+        assert 'CURATED_EV_TAIL_CANARY' not in dumped, f'Leaked curation evidence in {label}'
+        assert 'CURATED_NOTES_TAIL_CANARY' not in dumped, f'Leaked curation notes in {label}'
+        assert 'BIB_PROV_TAIL_CANARY' not in dumped, f'Leaked bibliography evidence in {label}'
+
+    # read-unit shares ONE 180-char ceiling across returned blocks AND embedded work metadata prose.
+    unit_block_chars = sum(len(str(b.get('text') or '')) for b in read_unit_out['blocks'])
+    unit_work = read_unit_out.get('work') or {}
+    unit_meta_chars = len(str(unit_work.get('notes') or ''))
+    for cls_ev in unit_work.get('classifications') or []:
+        if isinstance(cls_ev, dict):
+            unit_meta_chars += len(str(cls_ev.get('evidence') or ''))
+            if cls_ev.get('field') == 'notes' and isinstance(cls_ev.get('value'), str):
+                unit_meta_chars += len(cls_ev['value'])
+    assert unit_block_chars + unit_meta_chars <= 180
+
+    # 2. cite and cite-unit bound provenance[*].evidence AND locator.evidence (including metadata/source_identity copies)
+    # while preserving non-prose provenance fields (annotation_id, origin, status).
+    locator_arg = json.dumps({
+        'type': 'page',
+        'value': '14',
+        'verified': True,
+        'evidence': long_loc_ev,
+    })
+    cite_out = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['cite', local_pid, '--locator', locator_arg],
+        env=agent_env,
+    )
+    cite_unit_out = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['cite-unit', local_uid, '--locator', locator_arg],
+        env=agent_env,
+    )
+    for label, cited in (('cite', cite_out), ('cite-unit', cite_unit_out)):
+        assert cited['bounded'] is True
+        assert AgentCheckpoint._cite_body_chars(cited) <= 180, f'{label} exceeded shared 180-char cite budget'
+        dumped = json.dumps(cited)
+        assert 'BIB_PROV_TAIL_CANARY' not in dumped, f'{label} leaked provenance evidence'
+        assert 'LOC_EV_TAIL_CANARY' not in dumped, f'{label} leaked locator evidence'
+        title_prov = cited['provenance']['title']
+        assert title_prov['origin'] == 'user'
+        assert title_prov['status'] == 'confirmed'
+        assert title_prov.get('annotation_id')
+
+
+def test_agent_multi_block_selection_clipped_under_block_only_cap(
+    synth_library, monkeypatch, capsys
+):
+    root = synth_library['root']
+    lib = synth_library['lib']
+
+    # Course restricts max_excerpt_blocks=1 with NO max_excerpt_chars cap.
+    course = lib.create_course(
+        term='Spring 2027',
+        title='Single Block Seminar',
+        ai_policy_restrictions={'max_excerpt_blocks': 1},
+    )
+    proj = lib.create_project(title='Single Block Essay', course_id=course['id'], work_record_enabled=True)
+    pid = proj['id']
+
+    ext_uid = synth_library['ext_unit_id']
+    ext_unit = lib.read_unit(ext_uid)
+    blocks = [
+        b
+        for b in ext_unit['blocks']
+        if not b.get('is_boilerplate') and b.get('kind') != 'pagebreak' and str(b.get('text') or '').strip()
+    ]
+    assert len(blocks) >= 3
+    block0_marker = blocks[0]['text'][:30]
+    block1_marker = blocks[1]['text'][:30]
+    block2_marker = blocks[2]['text'][:30]
+    assert block1_marker not in blocks[0]['text']
+    assert block2_marker not in blocks[0]['text']
+
+    # Author creates a 3-block saved selection and records selection usage on the project.
+    ranges = [{'block_id': b['id'], 'start': 0, 'end': len(b['text'])} for b in blocks[:3]]
+    saved_sel = lib.create_selection(ext_uid, ranges, project_id=pid)
+    sel_id = saved_sel['id']
+    assert block0_marker in saved_sel['quotation']
+    assert block1_marker in saved_sel['quotation']
+    assert block2_marker in saved_sel['quotation']
+
+    lib.record_target_usage(
+        'selection',
+        sel_id,
+        {'kind': 'selected', 'project_id': pid, 'evidence': 'Author recorded 3-block selection.'},
+    )
+
+    agent_env = {'LIBRARY_AGENT_NAME': 'Codex', 'LIBRARY_PROJECT': pid}
+
+    # 1. selection CLI clips source_ranges to 1 block and omits blocks 2 & 3.
+    sel_out = _run_json(monkeypatch, capsys, root, ['selection', sel_id], env=agent_env)
+    assert sel_out['bounded'] is True
+    assert len(sel_out['source_ranges']) == 1
+    assert block0_marker in sel_out['quotation']
+    assert block1_marker not in sel_out['quotation']
+    assert block2_marker not in sel_out['quotation']
+
+    # 2. cite-selection clips source_ranges and omits blocks 2 & 3 from quotation & excerpt.
+    cite_sel_out = _run_json(monkeypatch, capsys, root, ['cite-selection', sel_id], env=agent_env)
+    assert cite_sel_out['bounded'] is True
+    assert len(cite_sel_out['source_ranges']) == 1
+    assert len(cite_sel_out['source_identity']['source_ranges']) == 1
+    assert block0_marker in cite_sel_out['quotation']
+    assert block1_marker not in json.dumps(cite_sel_out)
+    assert block2_marker not in json.dumps(cite_sel_out)
+
+    # 3. selection-targeted usage record clips both top-level and work_record_entry quotation.
+    usage_rec = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        [
+            'usage',
+            'record',
+            '--event',
+            json.dumps({'kind': 'inspected', 'target_scope': 'selection', 'target_id': sel_id, 'evidence': 'Checked.'}),
+        ],
+        env=agent_env,
+    )
+    assert usage_rec['bounded'] is True
+    assert usage_rec.get('work_record_entry') is not None
+    assert block0_marker in usage_rec['quotation']
+    assert block1_marker not in json.dumps(usage_rec)
+    assert block2_marker not in json.dumps(usage_rec)
+
+    # 4. usage list & work-record show omit blocks 2 & 3 on the pre-existing 3-block selection entries.
+    usage_list = _run_json(monkeypatch, capsys, root, ['usage', 'list', '--project', pid], env=agent_env)
+    assert block1_marker not in json.dumps(usage_list)
+    assert block2_marker not in json.dumps(usage_list)
+
+    wr_show = _run_json(monkeypatch, capsys, root, ['work-record', 'show', pid], env=agent_env)
+    assert wr_show['entries']
+    assert wr_show['bounded'] is True
+    assert block1_marker not in json.dumps(wr_show)
+    assert block2_marker not in json.dumps(wr_show)
+
+
+def test_usage_record_fails_closed_before_mutation_and_legacy_missing_work_bounds_safely(
+    synth_library, monkeypatch, capsys
+):
+    root = synth_library['root']
+    lib = synth_library['lib']
+    lib.configure_agent_policy(local_only_max_excerpt_chars=160)
+
+    proj = lib.create_project(title='Missing Work Resilience', work_record_enabled=True)
+    pid = proj['id']
+    usage_path = lib.state / 'usage.jsonl'
+    usage_before = usage_path.read_text(encoding='utf-8') if usage_path.exists() else ''
+    wr_count_before = len(lib.project_work_record(pid)['entries'])
+
+    # 1. Agent usage record referencing a work_id absent from catalog.json fails closed BEFORE any write.
+    err = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        [
+            'usage',
+            'record',
+            '--project',
+            pid,
+            '--agent-name',
+            'Codex',
+            '--event',
+            json.dumps({'kind': 'used', 'work_id': 'work_missing_999', 'evidence': 'Must not persist.'}),
+        ],
+        expect_code=1,
+    )
+    assert err['code'] == 'policy_state_error'
+    usage_after = usage_path.read_text(encoding='utf-8') if usage_path.exists() else ''
+    assert usage_after == usage_before
+    assert len(lib.project_work_record(pid)['entries']) == wr_count_before
+
+    # 2. A pre-existing legacy usage row referencing a deleted/missing work does not break
+    # agent usage list or work-record show; instead it bounds fail-closed to local_only_max_excerpt_chars.
+    long_legacy_ev = ('Legacy deleted-book research note before re-index. ' * 15) + 'LEGACY_MISSING_TAIL'
+    long_legacy_quote = ('Legacy deleted-book quotation text from prior edition. ' * 15) + 'LEGACY_QUOTE_TAIL'
+    assert len(long_legacy_ev) > 600
+    lib.record_usage({
+        'id': 'use_legacy_missing_1',
+        'kind': 'used',
+        'work_id': 'work_deleted_legacy_42',
+        'project_id': pid,
+        'evidence': long_legacy_ev,
+        'quotation': long_legacy_quote,
+    })
+
+    agent_env = {'LIBRARY_AGENT_NAME': 'Codex'}
+    listed = _run_json(monkeypatch, capsys, root, ['usage', 'list', '--project', pid], env=agent_env)
+    assert len(listed) == 1
+    assert listed[0]['bounded'] is True
+    assert len(listed[0]['evidence']) + len(listed[0]['quotation']) <= 160
+    assert 'LEGACY_MISSING_TAIL' not in json.dumps(listed)
+    assert 'LEGACY_QUOTE_TAIL' not in json.dumps(listed)
+
+    wr_show = _run_json(monkeypatch, capsys, root, ['work-record', 'show', pid], env=agent_env)
+    assert wr_show['bounded'] is True
+    assert 'LEGACY_MISSING_TAIL' not in json.dumps(wr_show)
+    assert 'LEGACY_QUOTE_TAIL' not in json.dumps(wr_show)
+
+
+def test_search_with_context_recomputes_ranges_strips_read_url_and_enforces_cumulative_block_cap(
+    synth_library, monkeypatch, capsys
+):
+    from book_library.agent_checkpoint import AgentCheckpoint
+
+    root = synth_library['root']
+    lib = synth_library['lib']
+    local_wid = synth_library['local_work_id']
+
+    # 1. Late match inside a long local_only passage: search --with-context replaces the snippet with
+    # the bounded opening excerpt, recomputes excerpt_start/excerpt_end/source_ranges to match that
+    # opening excerpt, and strips ?anchor=...&match=...#... from read_url.
+    # ('storm shutters' is in paragraph 2 of local_passages[0], well past the 160-char head window.)
+    lib.configure_agent_policy(local_only_max_excerpt_chars=160, local_only_max_blocks=1)
+    late_search = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['search', 'storm shutters', '--with-context', '--filter', f'book={local_wid}'],
+        env={'LIBRARY_AGENT_NAME': 'Codex'},
+    )
+    assert late_search['direct']
+    hit0 = late_search['direct'][0]
+    assert hit0['work_id'] == local_wid
+    assert hit0['bounded'] is True
+    assert 'storm shutters' not in hit0['text']
+    assert 'storm shutters' not in hit0['context']['passage']
+    assert hit0['text'] == hit0['context']['passage']
+    expected_end = len(hit0['text'][:-1] if hit0['text'].endswith('…') else hit0['text'])
+    assert hit0['excerpt_start'] == 0
+    assert hit0['excerpt_end'] == expected_end
+    assert '?' not in hit0['read_url']
+    assert '#' not in hit0['read_url']
+    assert hit0['source_ranges']
+    assert len(hit0['source_ranges']) == 1
+    assert hit0['source_ranges'][0]['start'] == 0
+    assert hit0['source_ranges'][0]['end'] == expected_end
+
+    # 2. Cumulative per-work block cap across 2 hits from the SAME work (both chapters of local_work_id
+    # match 'lantern'): even with a generous char cap (4000 chars), max_blocks=1 exhausts blocks on hit 1
+    # so hit 2 returns empty text, empty context.passage, empty source_ranges, stripped read_url, and
+    # zero citation prose (both with --with-context and plain search).
+    lib.configure_agent_policy(local_only_max_excerpt_chars=4000, local_only_max_blocks=1)
+    multi_ctx = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['search', 'lantern', '--with-context', '--filter', f'book={local_wid}'],
+        env={'LIBRARY_AGENT_NAME': 'Codex'},
+    )
+    local_hits = [h for h in multi_ctx['direct'] if h['work_id'] == local_wid]
+    assert len(local_hits) >= 2
+    assert local_hits[0]['context']['passage']
+    assert local_hits[1]['text'] == ''
+    assert local_hits[1]['context']['passage'] == ''
+    assert local_hits[1]['source_ranges'] == []
+    assert '?' not in local_hits[1]['read_url']
+    assert '#' not in local_hits[1]['read_url']
+    assert AgentCheckpoint._cite_body_chars(local_hits[1]['citation']) == 0
+
+    multi_plain = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['search', 'lantern', '--filter', f'book={local_wid}'],
+        env={'LIBRARY_AGENT_NAME': 'Codex'},
+    )
+    plain_hits = [h for h in multi_plain['direct'] if h['work_id'] == local_wid]
+    assert len(plain_hits) >= 2
+    assert plain_hits[0]['text']
+    assert plain_hits[1]['text'] == ''
+    assert plain_hits[1]['source_ranges'] == []
+    assert '?' not in plain_hits[1]['read_url']
+
+
+def test_shared_budget_across_top_level_and_attached_work_record_entry(
+    synth_library, monkeypatch, capsys
+):
+    root = synth_library['root']
+    lib = synth_library['lib']
+    lib.configure_agent_policy(local_only_max_excerpt_chars=120, local_only_max_blocks=1)
+
+    proj = lib.create_project(title='Shared Echo Budget Essay', work_record_enabled=True)
+    pid = proj['id']
+    agent_env = {'LIBRARY_AGENT_NAME': 'Codex', 'LIBRARY_PROJECT': pid}
+    wr_prose_fields = ('quotation', 'evidence', 'note', 'evidence_preview', 'description', 'excerpt', 'text')
+
+    # 1. Agent usage record shares ONE 120-char budget across top-level prose AND attached work_record_entry.
+    long_q = 'Harbor brass lantern signal carefully logged by the lighthouse keeper during winter watch. ' * 4
+    usage_res = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        [
+            'usage',
+            'record',
+            '--event',
+            json.dumps({
+                'kind': 'used',
+                'work_id': synth_library['local_work_id'],
+                'quotation': long_q,
+                'evidence': 'Additional evidence prose.',
+            }),
+        ],
+        env=agent_env,
+    )
+    assert usage_res['bounded'] is True
+    assert usage_res.get('work_record_entry') is not None
+    top_chars = sum(len(str(usage_res.get(f) or '')) for f in ('quotation', 'evidence', 'notes'))
+    wr_details = (usage_res.get('work_record_entry') or {}).get('details') or {}
+    echo_chars = sum(len(str(wr_details.get(f) or '')) for f in wr_prose_fields)
+    assert top_chars + echo_chars <= 120
+
+    # 2. Agent create-selection also shares ONE 120-char budget across quotation AND work_record_entry.
+    lib.configure_agent_policy(local_only_max_excerpt_chars=120, local_only_max_blocks=2)
+    local_uid = synth_library['local_unit_id']
+    sel_blocks = [
+        b
+        for b in lib.read_unit(local_uid)['blocks']
+        if not b.get('is_boilerplate') and b.get('kind') != 'pagebreak' and str(b.get('text') or '').strip()
+    ]
+    assert len(sel_blocks) >= 2
+    b0, b1 = sel_blocks[0], sel_blocks[1]
+    b1_take = max(1, min(80, 110 - len(b0['text']), len(b1['text'])))
+    sel_res = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        [
+            'create-selection',
+            local_uid,
+            '--ranges',
+            json.dumps([
+                {'block_id': b0['id'], 'start': 0, 'end': len(b0['text'])},
+                {'block_id': b1['id'], 'start': 0, 'end': b1_take},
+            ]),
+        ],
+        env=agent_env,
+    )
+    assert sel_res['bounded'] is True
+    assert sel_res.get('work_record_entry') is not None
+    sel_top = len(str(sel_res.get('quotation') or ''))
+    sel_wr_details = (sel_res.get('work_record_entry') or {}).get('details') or {}
+    sel_echo = sum(len(str(sel_wr_details.get(f) or '')) for f in wr_prose_fields)
+    assert sel_top + sel_echo <= 120
+
+
+def test_history_passage_lookup_schema_v1_validation_reserved_activity_and_real_deep_json(
+    synth_library, monkeypatch, capsys, tmp_path: Path
+):
+    from book_library import projects as projects_mod
+    from book_library import work_records as work_records_mod
+    from book_library.agent_checkpoint import lookup_passage_work_id
+    from book_library.storage import open_sqlite
+    from book_library.work_record.models import Actor, validate_entry_semantics
+
+    root = synth_library['root']
+    lib = synth_library['lib']
+    proj = lib.create_project(title='Core Safety Invariants', work_record_enabled=True)
+    pid = proj['id']
+
+    # 1. lookup_passage_work_id reads passage-history.sqlite3 without Row-indexing TypeError.
+    history_path = lib.state / 'passage-history.sqlite3'
+    with open_sqlite(history_path) as history:
+        history.execute('CREATE TABLE IF NOT EXISTS extents(id TEXT PRIMARY KEY, work_id TEXT, data TEXT)')
+        history.execute(
+            'INSERT OR REPLACE INTO extents(id, work_id, data) VALUES(?, ?, ?)',
+            ('passage_hist_only_01', synth_library['local_work_id'], '{}'),
+        )
+    assert lookup_passage_work_id(lib, 'passage_hist_only_01') == synth_library['local_work_id']
+
+    # 2. validate_entry_semantics allows historical strict_author_types=False while enforcing strict=True.
+    validate_entry_semantics(
+        actor=Actor.user(),
+        entry_type='policy_override_recorded',
+        category='author_work',
+        attestation='system_recorded',
+        strict_author_types=False,
+    )
+    with pytest.raises(ValueError, match='user_attested'):
+        validate_entry_semantics(
+            actor=Actor.user(),
+            entry_type='policy_override_recorded',
+            category='author_work',
+            attestation='system_recorded',
+            strict_author_types=True,
+        )
+
+    # 3. Direct work_records.record_project_activity also rejects reserved override entry types.
+    before_len = len(lib.project_work_record(pid)['entries'])
+    for reserved in ('policy_override_recorded', 'policy_override_revoked'):
+        with pytest.raises(ValueError, match='override-add or override-revoke'):
+            work_records_mod.record_project_activity(
+                lib,
+                pid,
+                actor=Actor.user(),
+                entry_type=reserved,
+                category='author_work',
+                attestation='user_attested',
+                summary='Direct activity bypass attempt.',
+            )
+    assert len(lib.project_work_record(pid)['entries']) == before_len
+
+    # 4. Real (unmocked) depth-1500 nested JSON fails cleanly without RecursionError across
+    # projects.json loading and all CLI JSON parsers.
+    deep_root = tmp_path / 'deep-json-lib'
+    deep_root.mkdir()
+    deep_lib = Library(deep_root)
+    deep_lib.state.mkdir(parents=True, exist_ok=True)
+    deep_array = '[' * 1500 + ']' * 1500
+    deep_obj = '{"a":' * 1500 + '1' + '}' * 1500
+    (deep_lib.state / 'projects.json').write_text('{"projects":' + deep_array + '}', encoding='utf-8')
+    with pytest.raises(PolicyConfigurationError, match='nesting depth'):
+        projects_mod.load_store(deep_lib)
+
+    for argv in (
+        ['usage', 'record', '--event', deep_obj],
+        ['cite', synth_library['ext_passage_id'], '--locator', deep_obj],
+        ['project', 'update', pid, '--ai-restrictions', deep_obj],
+        ['work-record', 'add-entry', pid, '--type', 'note_added', '--category', 'author_work', '--summary', 'x', '--details', deep_obj],
+    ):
+        code, _, err_text = _run_cli(monkeypatch, capsys, root, [*argv, '--json'])
+        assert code == 1, f'Expected clean exit code 1 for real deep JSON on {argv}'
+        parsed_err = json.loads(err_text)
+        assert parsed_err.get('error')

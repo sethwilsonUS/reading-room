@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .agent_checkpoint import assert_author_only_cli, resolve_agent_cli_checkpoint
-from .ai_policy import ALL_RESTRICTION_KEYS, read_strict_text, reject_json_constant
+from .ai_policy import ALL_RESTRICTION_KEYS, read_strict_text, reject_json_constant, validate_json_depth
 from .projects import REQUIREMENT_LEVELS
 
 MAX_POLICY_FILE_BYTES = 200_000
@@ -25,6 +25,7 @@ def _read_reading_list_file(path: Path) -> list[dict[str, Any]]:
     raw = _read_text_file(path, maximum=MAX_READING_LIST_FILE_BYTES, label='Reading list file')
     try:
         data = json.loads(raw, parse_constant=reject_json_constant)
+        validate_json_depth(data, 'Reading list file')
     except (ValueError, RecursionError):
         raise ValueError('Reading list file must contain valid JSON.') from None
     if not isinstance(data, list):
@@ -59,6 +60,7 @@ def _resolve_ai_restrictions(args) -> dict[str, Any] | None:
         return None
     try:
         parsed = json.loads(raw_str, parse_constant=reject_json_constant)
+        validate_json_depth(parsed, 'AI policy restrictions')
     except (ValueError, RecursionError):
         raise ValueError('AI policy restrictions must be valid JSON.') from None
     if not isinstance(parsed, dict):
