@@ -229,7 +229,10 @@ library course archive COURSE_ID --json
 library series create --title 'Weekly Study' --json
 library series rename SERIES_ID --title 'Sunday Study' --json
 library series archive SERIES_ID --json
+library course create --term 'Spring 2027' --title 'Moral Theology' --retain-until 2027-06-30 --json
+library course update COURSE_ID --clear-retain-until --json
 library project create --title 'Midterm Essay' --course COURSE_ID --json
+library project update PROJECT_ID --retain-until 2027-07-15 --json
 library project list --course COURSE_ID --json
 library project rename PROJECT_ID --title 'Final Ethics Essay' --json
 library project archive PROJECT_ID --json
@@ -237,7 +240,7 @@ library project archive PROJECT_ID --json
 
 ## Project work records
 
-Project work records live under private `.library/work-records/` state, are on by default for Course projects, and can be enabled for any Project or Series (`--work-record` / `--no-work-record` on `series` and `project`, or `work-record enable|disable|default`). Entries are append-only, SHA-256 hash-chained, and never deleted automatically. Projects without the record enabled record nothing and create no work-record files.
+Project work records live under private `.library/work-records/` state, are on by default for Course projects, and can be enabled for any Project or Series (`--work-record` / `--no-work-record` on `series` and `project`, or `work-record enable|disable|default`). Entries are append-only, SHA-256 hash-chained, and never deleted automatically. Projects without the record enabled record nothing and create no work-record files. Courses and Projects accept an optional `--retain-until YYYY-MM-DD` retention end date (clearable with `--clear-retain-until`).
 
 Reading is never inferred from passive `read`, `read-unit`, `cite`, or page views. Use explicit `work-record mark-read` scoped strictly to one `--unit` or `--passage` (never a whole book). Passing `--project PROJECT_ID` to `create-selection`, `annotate`, `correction apply`, `usage record`, or a verified `cite` / `cite-unit` / `cite-selection --locator '{"verified":true,...}'` routes through the same shared recording function and records an author-attributed entry when the project's work record is enabled.
 
@@ -255,12 +258,16 @@ library work-record import-conversation --file /path/to/transcript_full.jsonl --
 library work-record link-conversation --conversation CONVERSATION_ID --project PROJECT_ID --project OTHER_PROJECT_ID [--resume] --json
 library work-record unlink-conversation --conversation CONVERSATION_ID --project PROJECT_ID --reason 'Optional reason' [--resume] --json
 library work-record list-conversations [PROJECT_ID] --json
+library work-record redact PROJECT_ID --entry ENTRY_ID --field details.description --start 0 --end 14 --reason 'Optional reason' --export-scope all --json
+library work-record redact PROJECT_ID --conversation CONVERSATION_ID --turn 1 --field text --start 20 --end 32 --reason 'Optional reason' --export-scope instructor-share --json
+library work-record unredact PROJECT_ID --redaction REDACTION_ID --reason 'Optional reason' --json
 library work-record verify PROJECT_ID --json
-library work-record export PROJECT_ID --format html --output /tmp/work-record.html --json
+library work-record export PROJECT_ID --format html --export-scope instructor-share --output /tmp/work-record.html --json
 library work-record export PROJECT_ID --format markdown --json
+library work-record delete PROJECT_ID --confirm-delete PROJECT_ID --acknowledge-retention-risk --json
 ```
 
-`verify` exits non-zero and reports exact issues if any entry was altered, removed, inserted, or reordered, or if a linked archived conversation transcript is missing or hash-mismatched. `import-conversation` archives full Antigravity transcripts (`transcript_full.jsonl`; compact logs carrying `truncated_fields` are rejected) and Codex session logs byte-for-byte under private `.library/work-records/_conversations/` without modifying the source file; one conversation can link to several projects, and `unlink-conversation` appends a chained unlink entry without deleting the archived copy. Manual AI entries are labelled as attested by the author, not verified by the library. Exports place the process summary of the author's own work before AI assistance, followed by full unexcerpted linked conversations (distinguishing author prompts from assistant responses and harness-injected context) and the complete timeline appendix.
+`verify` exits non-zero and reports exact issues if any entry was altered, removed, inserted, or reordered, or if a linked archived conversation transcript is missing or hash-mismatched. `import-conversation` archives full Antigravity transcripts (`transcript_full.jsonl`; compact logs carrying `truncated_fields` are rejected) and Codex session logs byte-for-byte under private `.library/work-records/_conversations/` without modifying the source file; one conversation can link to several projects, and `unlink-conversation` appends a chained unlink entry without deleting the archived copy. `redact` appends a hash-chained visible export redaction referencing a validated span (entry `summary` or `details.<key>`, or conversation turn `text`, `thinking`, or `tool_call.<index>.args`) without altering original bytes; `unredact` appends a chained `redaction_removed` entry. `delete` requires explicit confirmation (`--confirm-delete PROJECT_ID`, or interactive typed confirmation on a TTY) and `--acknowledge-retention-risk` for Course projects inside a configured retention window or with no retention date set; it deletes only that project's chain files while keeping the Project and shared archived conversations intact. Manual AI entries are labelled as attested by the author, not verified by the library. Exports place the process summary of the author's own work before AI assistance, followed by full unexcerpted linked conversations (distinguishing author prompts from assistant responses and harness-injected context) and the complete timeline appendix.
 
 ## Usage history
 

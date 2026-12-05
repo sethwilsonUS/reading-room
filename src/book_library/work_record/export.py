@@ -13,24 +13,35 @@ from collections import Counter
 from html import escape
 import json
 import re
-from typing import Any
+from typing import Any, Sequence
 
 from .conversations import (
     ConversationTurn,
     LinkedConversationExport,
     ParsedConversation,
     UNCERTAIN_USER_HARNESS_LABEL,
-    _sanitize_utf8_text,
     conversation_format_label,
     derive_conversation_links,
-    dumps_export_json,
 )
 from .models import (
     ExportContext,
+    GLOBAL_EXPORT_SCOPE,
+    MAX_SUMMARY,
     VerificationResult,
     WorkRecordEntry,
     entry_type_label,
+    is_strict_int,
     utc_now,
+)
+from .redactions import (
+    ActiveRedaction,
+    RedactedSegment,
+    apply_redactions_to_segments,
+    apply_redactions_to_text,
+    derive_redactions,
+    format_tool_call_args,
+    normalize_redactable_text,
+    redactions_for_export,
 )
 
 _FILENAME_SLUG_RE = re.compile(r'[^a-z0-9]+')
@@ -71,6 +82,10 @@ def summarize_entries(entries: list[WorkRecordEntry]) -> dict[str, Any]:
         if e.entry_type not in ('manual_ai_entry', 'conversation_linked', 'conversation_unlinked')
     ]
     conversation_links = derive_conversation_links(entries)
+    redaction_state = derive_redactions(entries)
+    redaction_events = [
+        e for e in record_events if e.entry_type in ('redaction', 'redaction_removed')
+    ]
 
     author_type_counts = Counter(e.entry_type for e in author_entries)
     ai_type_counts = Counter(e.entry_type for e in ai_entries)
@@ -93,6 +108,8 @@ def summarize_entries(entries: list[WorkRecordEntry]) -> dict[str, Any]:
         'agent_action_count': len(agent_entries),
         'conversation_link_event_count': len(conversation_events),
         'linked_conversation_count': len(conversation_links['linked']),
+        'active_redaction_count': len(redaction_state['active']),
+        'redaction_event_count': len(redaction_events),
         'record_event_count': len(record_events),
         'author_type_counts': dict(sorted(author_type_counts.items())),
         'ai_type_counts': dict(sorted(ai_type_counts.items())),
@@ -139,7 +156,31 @@ def _detail_str(details: dict[str, Any], key: str, fallback: str = '') -> str:
     return fallback
 
 
-_INTERNAL_DETAIL_KEYS: frozenset[str] = frozenset({'request_fingerprint'})
+_INTERNAL_DETAIL_KEYS: frozenset[str] = frozenset({'request_fingerprint', 'span_sha256'})
+
+ARCHIVE_ONLY_ISSUE_CODES: frozenset[str] = frozenset({
+    'conversation_archive_corrupt',
+    'missing_conversation_archive',
+    'conversation_hash_mismatch',
+    'conversation_size_mismatch',
+    'conversation_meta_mismatch',
+})
+
+_TAMPERED_ENTRY_WITHHELD_NOTICE = (
+    'Entry content withheld because work-record hash-chain verification failed and active redactions cannot be verified.'
+)
+_TAMPERED_TRANSCRIPT_WITHHELD_NOTICE = (
+    'Transcript content withheld because work-record hash-chain verification failed and active redactions cannot be verified.'
+)
+
+
+def is_entry_chain_tampered(verification: VerificationResult) -> bool:
+    """Return True when the entry hash chain itself (not merely a conversation archive) failed verification."""
+    if verification.valid:
+        return False
+    if not verification.issues:
+        return True
+    return any(issue.code not in ARCHIVE_ONLY_ISSUE_CODES for issue in verification.issues)
 
 
 def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str, str]]:
@@ -203,6 +244,19 @@ def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str, str]]:
         'source': 'Setting source',
         'reason': 'Reason',
         'retained': 'Existing entries retained',
+        'redaction_id': 'Redaction ID',
+        'target_kind': 'Redaction target',
+        'entry_id': 'Target entry ID',
+        'target_seq': 'Target entry sequence',
+        'turn_index': 'Conversation turn',
+        'turn_line_number': 'Transcript line',
+        'field': 'Target field',
+        'start': 'Character start',
+        'end': 'Character end',
+        'span_length': 'Redacted span length',
+        'span_sha256': 'Redacted span SHA-256',
+        'export_scope': 'Export scope',
+        'original_entry_retained': 'Prior redaction entry retained',
     }
     is_conv_entry = entry.entry_type in ('conversation_linked', 'conversation_unlinked')
     ordered_keys = [
@@ -281,9 +335,1337 @@ def _transcript_records_summary(parsed: ParsedConversation) -> str:
 
 
 def _format_tool_call_args(args: Any) -> str:
-    if isinstance(args, str):
-        return _sanitize_utf8_text(args)
-    return dumps_export_json(args, indent=2)
+    return format_tool_call_args(args)
+
+
+_TAMPERED_ARCHIVE_WITHHELD_NOTICE = (
+    'Archive integrity verification also failed for this linked conversation; '
+    'details are withheld while chain verification is failing.'
+)
+_CONV_ID_INLINE_RE = re.compile(r'\bconv_[0-9a-f]{24}\b')
+_SUMMARY_DETAIL_KEYS: frozenset[str] = frozenset({
+    'work_title',
+    'unit_title',
+    'section_title',
+    'target_title',
+    'confirmed_title',
+    'updated_title',
+    'locator',
+    'printed_page',
+    'usage_kind',
+    'field',
+    'status',
+    'tool',
+    'event_date',
+    'description',
+    'title',
+    'conversation_id',
+    'query',
+    'engine',
+    'location',
+    'passage_id',
+    'work_id',
+    'unit_id',
+    'selection_id',
+    'target_scope',
+    'target_id',
+    'usage_event_id',
+    'kind',
+    'cli_command',
+    'override_id',
+    'rule',
+    'reason',
+    'revoked_reason',
+})
+
+
+def _collect_known_conversation_ids(
+    entries: Sequence[WorkRecordEntry],
+    conversations: Sequence[LinkedConversationExport],
+) -> set[str]:
+    known: set[str] = {
+        conv.conversation_id for conv in conversations if isinstance(conv.conversation_id, str) and conv.conversation_id
+    }
+    for entry in entries:
+        cid = entry.details.get('conversation_id')
+        if isinstance(cid, str) and cid.strip():
+            known.add(cid.strip())
+    return known
+
+
+def _scrub_tampered_diagnostic_message(message: str, known_conv_ids: set[str]) -> str:
+    cleaned = _CONV_ID_INLINE_RE.sub('[conversation ID withheld]', message)
+    for cid in sorted(known_conv_ids, key=len, reverse=True):
+        if cid and cid in cleaned:
+            cleaned = cleaned.replace(cid, '[conversation ID withheld]')
+    return cleaned
+
+
+def _build_redaction_indexes(
+    active: Sequence[ActiveRedaction],
+) -> tuple[
+    dict[tuple[str, str], list[ActiveRedaction]],
+    dict[tuple[str, int, str], list[ActiveRedaction]],
+    frozenset[str],
+]:
+    by_entry: dict[tuple[str, str], list[ActiveRedaction]] = {}
+    by_turn: dict[tuple[str, int, str], list[ActiveRedaction]] = {}
+    detail_redacted_ids: set[str] = set()
+    for item in active:
+        if item.target_kind == 'entry' and item.entry_id:
+            by_entry.setdefault((item.entry_id, item.field), []).append(item)
+            if item.field.startswith('details.'):
+                detail_redacted_ids.add(item.entry_id)
+        elif item.target_kind == 'conversation_turn' and item.conversation_id and item.turn_index is not None:
+            by_turn.setdefault((item.conversation_id, item.turn_index, item.field), []).append(item)
+    return by_entry, by_turn, frozenset(detail_redacted_ids)
+
+
+def _segments_to_text(segments: Sequence[RedactedSegment]) -> str:
+    return ''.join(seg.text for seg in segments)
+
+
+def _project_redaction(item: ActiveRedaction, new_start: int, new_end: int) -> ActiveRedaction:
+    return ActiveRedaction(
+        redaction_id=item.redaction_id,
+        seq=item.seq,
+        timestamp=item.timestamp,
+        actor_kind=item.actor_kind,
+        actor_id=item.actor_id,
+        actor_name=item.actor_name,
+        target_kind=item.target_kind,
+        field=item.field,
+        start=new_start,
+        end=new_end,
+        span_length=new_end - new_start,
+        span_sha256=item.span_sha256,
+        reason=item.reason,
+        export_scope=item.export_scope,
+        entry_id=item.entry_id,
+        target_seq=item.target_seq,
+        conversation_id=item.conversation_id,
+        turn_index=item.turn_index,
+    )
+
+
+def _project_linear_redactions(
+    redactions: Sequence[ActiveRedaction],
+    *,
+    offset: int,
+    field_len: int,
+    summary_len: int,
+) -> list[ActiveRedaction]:
+    projected: list[ActiveRedaction] = []
+    for item in redactions:
+        if item.start >= field_len or item.end <= 0:
+            continue
+        start = max(offset + max(item.start, 0), 0)
+        end = min(offset + min(item.end, field_len), summary_len)
+        if offset + min(item.end, field_len) > summary_len and start < summary_len:
+            end = summary_len
+        if start < end:
+            projected.append(_project_redaction(item, start, end))
+    return projected
+
+
+def _clip_summary_expected(value: str) -> str:
+    if len(value) <= MAX_SUMMARY:
+        return value
+    return value[: MAX_SUMMARY - 1].rstrip() + '…'
+
+
+def _clip_collapsed_preview(value: str, maximum: int) -> str:
+    """Replicate whitespace-collapsing preview clipping used by CLI and governance summaries."""
+    compact = ' '.join(normalize_redactable_text(value).split())
+    if len(compact) <= maximum:
+        return compact
+    return compact[: max(1, maximum - 1)].rstrip() + '…'
+
+
+def _project_collapsed_preview_redactions(
+    raw_text: str,
+    redactions: Sequence[ActiveRedaction],
+    *,
+    preview_len: int,
+    clipped: bool,
+    offset: int,
+    summary_len: int,
+    summary_clipped: bool = False,
+) -> list[ActiveRedaction]:
+    """Project detail redactions through full-text whitespace-collapsing and preview clipping."""
+    if not redactions or preview_len <= 0 or offset >= summary_len:
+        return []
+    normalized = normalize_redactable_text(raw_text)
+    if not normalized:
+        return []
+    collapsed_ranges: list[tuple[int, int]] = []
+    collapsed_pos = 0
+    seen_token = False
+    pending_space = False
+    for ch in normalized:
+        if ch.isspace():
+            if seen_token:
+                pending_space = True
+                collapsed_ranges.append((collapsed_pos, collapsed_pos + 1))
+            else:
+                collapsed_ranges.append((0, 0))
+        else:
+            if pending_space:
+                collapsed_pos += 1
+                pending_space = False
+            collapsed_ranges.append((collapsed_pos, collapsed_pos + 1))
+            collapsed_pos += 1
+            seen_token = True
+    collapsed_len = collapsed_pos
+    idx = len(normalized) - 1
+    while idx >= 0 and normalized[idx].isspace():
+        collapsed_ranges[idx] = (collapsed_len, collapsed_len)
+        idx -= 1
+
+    visible_body_len = (preview_len - 1) if clipped else preview_len
+    summary_body_len = (summary_len - 1) if summary_clipped else summary_len
+    slot_end = min(offset + preview_len, summary_len)
+    projected: list[ActiveRedaction] = []
+    for item in redactions:
+        rs = max(item.start, 0)
+        re_ = min(item.end, len(normalized))
+        if rs >= re_:
+            continue
+        non_empty = [collapsed_ranges[i] for i in range(rs, re_) if collapsed_ranges[i][0] < collapsed_ranges[i][1]]
+        if not non_empty:
+            continue
+        c_start = min(r[0] for r in non_empty)
+        c_end = max(r[1] for r in non_empty)
+        if c_start >= visible_body_len:
+            continue
+        s_start = max(offset + c_start, 0)
+        if s_start >= summary_body_len:
+            continue
+        if c_end > visible_body_len:
+            s_end = slot_end
+        else:
+            s_end = min(offset + c_end, summary_len)
+        if offset + c_end > summary_body_len and s_start < summary_len:
+            s_end = max(s_end, summary_len)
+        if s_start < s_end:
+            projected.append(_project_redaction(item, s_start, s_end))
+    return projected
+
+
+def _project_collapsed_template_parts(
+    summary_text: str,
+    specs: Sequence[tuple[str | tuple[str, ...] | None, str, int | None]],
+    *,
+    summary_limit: int,
+    entry_id: str,
+    entry_map: dict[tuple[str, str], list[ActiveRedaction]],
+) -> list[ActiveRedaction] | None:
+    """Match a template whose dynamic detail parts are whitespace-collapsed and optionally preview-clipped."""
+    rendered_parts: list[tuple[str | tuple[str, ...] | None, str, str, bool]] = []
+    for key_spec, raw_val, preview_limit in specs:
+        if key_spec is None:
+            rendered_parts.append((None, raw_val, raw_val, False))
+        elif preview_limit is not None:
+            compact = ' '.join(normalize_redactable_text(raw_val).split())
+            piece = _clip_collapsed_preview(raw_val, preview_limit)
+            rendered_parts.append((key_spec, raw_val, piece, len(compact) > preview_limit))
+        else:
+            compact = ' '.join(normalize_redactable_text(raw_val).split())
+            rendered_parts.append((key_spec, raw_val, compact, False))
+
+    full_joined = ''.join(piece for _, _, piece, _ in rendered_parts)
+    if len(full_joined) <= summary_limit:
+        expected = full_joined
+        summary_clipped = False
+    else:
+        expected = full_joined[: max(1, summary_limit - 1)].rstrip() + '…'
+        summary_clipped = True
+    if summary_text != expected:
+        return None
+
+    summary_len = len(summary_text)
+    projected: list[ActiveRedaction] = []
+    offset = 0
+    for key_spec, raw_val, piece, part_clipped in rendered_parts:
+        if offset >= summary_len:
+            break
+        if key_spec is not None:
+            keys = (key_spec,) if isinstance(key_spec, str) else key_spec
+            for key in keys:
+                reds = entry_map.get((entry_id, f'details.{key}'), [])
+                if reds:
+                    projected.extend(
+                        _project_collapsed_preview_redactions(
+                            raw_val,
+                            reds,
+                            preview_len=len(piece),
+                            clipped=part_clipped,
+                            offset=offset,
+                            summary_len=summary_len,
+                            summary_clipped=summary_clipped,
+                        )
+                    )
+        offset += len(piece)
+    return projected
+
+
+def _project_cli_activity_summary(
+    summary_text: str,
+    entry: WorkRecordEntry,
+    entry_map: dict[tuple[str, str], list[ActiveRedaction]],
+) -> list[ActiveRedaction] | None:
+    """Project detail redactions onto CLI-recorded activity, override, and refusal summaries."""
+    details = entry.details
+    cli_command = details.get('cli_command')
+    if isinstance(cli_command, str) and cli_command:
+        if cli_command == 'search' and entry.entry_type in ('agent_search', 'author_action'):
+            raw_query = str(details.get('query') or '')
+            exact = details.get('exact') is True
+            raw_engine = str(details.get('engine') or '')
+            engine_label = 'exact' if exact else (raw_engine or 'default')
+            engine_key: str | None = None if (exact or not raw_engine) else 'engine'
+            ctx_suffix = ', with context' if details.get('with_context') is True else ''
+            direct_count = details.get('direct_count')
+            connections_count = details.get('connections_count')
+            if is_strict_int(direct_count) and is_strict_int(connections_count):
+                matched = _project_collapsed_template_parts(
+                    summary_text,
+                    [
+                        (None, 'CLI search (', None),
+                        (engine_key, engine_label, 40),
+                        (None, f'{ctx_suffix}) for "', None),
+                        ('query', raw_query, 160),
+                        (None, f'" ({direct_count} direct, {connections_count} connections).', None),
+                    ],
+                    summary_limit=900,
+                    entry_id=entry.entry_id,
+                    entry_map=entry_map,
+                )
+                if matched is not None:
+                    return matched
+            # Fail closed on custom/unmappable CLI search summaries when details.query is redacted.
+            query_reds = entry_map.get((entry.entry_id, 'details.query'), [])
+            if query_reds:
+                return [_project_redaction(item, 0, len(summary_text)) for item in query_reds]
+            return None
+
+        if cli_command == 'read' and entry.entry_type in ('agent_read', 'author_action'):
+            passage_id = str(details.get('passage_id') or '')
+            work_id = str(details.get('work_id') or '')
+            raw_title = str(details.get('title') or '')
+            raw_location = str(details.get('location') or '')
+            offset_val = details.get('offset')
+            if is_strict_int(offset_val):
+                title_key = 'title' if raw_title else 'work_id'
+                title_raw = raw_title or work_id
+                base_specs: list[tuple[str | tuple[str, ...] | None, str, int | None]] = [
+                    (None, 'CLI read passage ', None),
+                    ('passage_id', passage_id, 160),
+                    (None, ' from "', None),
+                    (title_key, title_raw, 160),
+                ]
+                if raw_location:
+                    matched = _project_collapsed_template_parts(
+                        summary_text,
+                        [
+                            *base_specs,
+                            (None, '" (', None),
+                            ('location', raw_location, 160),
+                            (None, f', offset {offset_val}).', None),
+                        ],
+                        summary_limit=900,
+                        entry_id=entry.entry_id,
+                        entry_map=entry_map,
+                    )
+                    if matched is not None:
+                        return matched
+                else:
+                    matched = _project_collapsed_template_parts(
+                        summary_text,
+                        [*base_specs, (None, f'" (offset {offset_val}).', None)],
+                        summary_limit=900,
+                        entry_id=entry.entry_id,
+                        entry_map=entry_map,
+                    )
+                    if matched is not None:
+                        return matched
+                    # Passage heading fallback when details.location is empty: project verified prefix before heading.
+                    prefix_specs: list[tuple[str | tuple[str, ...] | None, str, int | None]] = [
+                        *base_specs,
+                        (None, '" (', None),
+                    ]
+                    prefix_str = (
+                        f'CLI read passage {_clip_collapsed_preview(passage_id, 160)} '
+                        f'from "{_clip_collapsed_preview(title_raw, 160)}" ('
+                    )
+                    suffix_str = f', offset {offset_val}).'
+                    if summary_text.startswith(prefix_str) and summary_text.endswith(suffix_str):
+                        return _project_collapsed_template_parts(
+                            prefix_str,
+                            prefix_specs,
+                            summary_limit=900,
+                            entry_id=entry.entry_id,
+                            entry_map=entry_map,
+                        )
+            return None
+
+        if cli_command == 'contents' and entry.entry_type in ('agent_read', 'author_action'):
+            work_id = str(details.get('work_id') or '')
+            raw_title = str(details.get('title') or '')
+            offset_val = details.get('offset')
+            total_nodes = details.get('total_nodes')
+            if is_strict_int(offset_val) and is_strict_int(total_nodes):
+                title_key = 'title' if raw_title else 'work_id'
+                title_raw = raw_title or work_id
+                return _project_collapsed_template_parts(
+                    summary_text,
+                    [
+                        (None, 'CLI listed contents of "', None),
+                        (title_key, title_raw, 160),
+                        (None, '" (', None),
+                        ('work_id', work_id, 160),
+                        (None, f'; offset {offset_val}, {total_nodes} outline nodes).', None),
+                    ],
+                    summary_limit=900,
+                    entry_id=entry.entry_id,
+                    entry_map=entry_map,
+                )
+            return None
+
+        if cli_command == 'read-unit' and entry.entry_type in ('agent_read', 'author_action'):
+            unit_id = str(details.get('unit_id') or '')
+            work_id = str(details.get('work_id') or '')
+            raw_unit_title = str(details.get('unit_title') or '')
+            raw_work_title = str(details.get('work_title') or '')
+            cursor_val = details.get('cursor')
+            block_count = details.get('block_count')
+            if is_strict_int(cursor_val) and is_strict_int(block_count):
+                u_key = 'unit_title' if raw_unit_title else 'unit_id'
+                u_raw = raw_unit_title or unit_id
+                w_key = 'work_title' if raw_work_title else 'work_id'
+                w_raw = raw_work_title or work_id
+                return _project_collapsed_template_parts(
+                    summary_text,
+                    [
+                        (None, 'CLI read unit "', None),
+                        (u_key, u_raw, 160),
+                        (None, '" in "', None),
+                        (w_key, w_raw, 160),
+                        (None, '" (', None),
+                        ('unit_id', unit_id, 160),
+                        (None, f'; cursor {cursor_val}, {block_count} blocks).', None),
+                    ],
+                    summary_limit=900,
+                    entry_id=entry.entry_id,
+                    entry_map=entry_map,
+                )
+            return None
+
+        if cli_command in ('cite', 'cite-unit', 'cite-selection') and entry.entry_type in (
+            'agent_citation',
+            'author_action',
+        ):
+            target_scope = str(details.get('target_scope') or '')
+            target_id = str(details.get('target_id') or '')
+            warning_count = details.get('warning_count')
+            if is_strict_int(warning_count):
+                ready_str = 'yes' if details.get('ready') is True else 'no'
+                return _project_collapsed_template_parts(
+                    summary_text,
+                    [
+                        (None, 'CLI drafted citation for ', None),
+                        ('target_scope', target_scope, 40),
+                        (None, ' ', None),
+                        ('target_id', target_id, 160),
+                        (None, f' (ready: {ready_str}, warnings: {warning_count}).', None),
+                    ],
+                    summary_limit=900,
+                    entry_id=entry.entry_id,
+                    entry_map=entry_map,
+                )
+            return None
+
+        if cli_command in ('create-selection', 'selection') and entry.entry_type in (
+            'agent_selection',
+            'agent_read',
+            'author_action',
+        ):
+            sel_id = str(details.get('selection_id') or '')
+            unit_id = str(details.get('unit_id') or '')
+            verb = 'created selection' if cli_command == 'create-selection' else 'inspected selection'
+            return _project_collapsed_template_parts(
+                summary_text,
+                [
+                    (None, f'CLI {verb} ', None),
+                    ('selection_id', sel_id, 160),
+                    (None, ' in unit ', None),
+                    ('unit_id', unit_id, 160),
+                    (None, '.', None),
+                ],
+                summary_limit=900,
+                entry_id=entry.entry_id,
+                entry_map=entry_map,
+            )
+
+        if cli_command == 'usage_record' and entry.entry_type in ('agent_action', 'author_action'):
+            event_id = str(details.get('usage_event_id') or '')
+            kind = str(details.get('kind') or '')
+            target_scope = str(details.get('target_scope') or '')
+            raw_target_id = str(details.get('target_id') or '')
+            raw_work_id = str(details.get('work_id') or '')
+            target_id = raw_target_id or raw_work_id
+            if target_id:
+                tid_key: str | tuple[str, ...] = (
+                    ('target_id', 'work_id')
+                    if raw_target_id and raw_target_id == raw_work_id
+                    else ('target_id' if raw_target_id else 'work_id')
+                )
+                return _project_collapsed_template_parts(
+                    summary_text,
+                    [
+                        (None, 'CLI recorded research use (', None),
+                        ('kind', kind, 60),
+                        (None, ') for ', None),
+                        ('target_scope', target_scope, 40),
+                        (None, ' ', None),
+                        (tid_key, target_id, 160),
+                        (None, ' (event ', None),
+                        ('usage_event_id', event_id, 160),
+                        (None, ').', None),
+                    ],
+                    summary_limit=900,
+                    entry_id=entry.entry_id,
+                    entry_map=entry_map,
+                )
+            return _project_collapsed_template_parts(
+                summary_text,
+                [
+                    (None, 'CLI recorded research use (', None),
+                    ('kind', kind, 60),
+                    (None, ') (', None),
+                    ('target_scope', target_scope, 40),
+                    (None, ') (event ', None),
+                    ('usage_event_id', event_id, 160),
+                    (None, ').', None),
+                ],
+                summary_limit=900,
+                entry_id=entry.entry_id,
+                entry_map=entry_map,
+            )
+
+        if entry.entry_type == 'agent_policy_refusal':
+            rule = str(details.get('rule') or '')
+            cmd_norm = ' '.join(normalize_redactable_text(cli_command).split())
+            rule_norm = ' '.join(normalize_redactable_text(rule).split())
+            if cmd_norm and rule_norm:
+                policy_source = str(details.get('policy_source') or '')
+                source_phrase = {
+                    'course': 'parent Course AI policy',
+                    'project': 'Project AI policy',
+                    'course_and_project': 'parent Course and Project AI policy',
+                }.get(policy_source, 'source AI processing permission')
+                full_rule_prefix = (
+                    f"Refused {cmd_norm} under {rule_norm}: "
+                    f"Refused agent command '{cmd_norm}' because the {source_phrase} enforces '{rule_norm}': "
+                )
+                full_rule_specs: list[tuple[str | tuple[str, ...] | None, str, int | None]] = [
+                    (None, 'Refused ', None),
+                    ('cli_command', cli_command, None),
+                    (None, ' under ', None),
+                    ('rule', rule, None),
+                    (None, ": Refused agent command '", None),
+                    ('cli_command', cli_command, None),
+                    (None, f"' because the {source_phrase} enforces '", None),
+                    ('rule', rule, None),
+                    (None, "': ", None),
+                ]
+                default_tail_specs: list[tuple[str | tuple[str, ...] | None, str, int | None]] = [
+                    *full_rule_specs,
+                    (None, 'Rule ', None),
+                    ('rule', rule, None),
+                    (None, ' forbids this action.', None),
+                ]
+                matched_default = _project_collapsed_template_parts(
+                    summary_text,
+                    default_tail_specs,
+                    summary_limit=900,
+                    entry_id=entry.entry_id,
+                    entry_map=entry_map,
+                )
+                if matched_default is not None:
+                    return matched_default
+                if summary_text.startswith(full_rule_prefix):
+                    return _project_collapsed_template_parts(
+                        full_rule_prefix,
+                        full_rule_specs,
+                        summary_limit=900,
+                        entry_id=entry.entry_id,
+                        entry_map=entry_map,
+                    )
+                short_prefix = f'Refused {cmd_norm} under {rule_norm}: '
+                if summary_text.startswith(short_prefix):
+                    return _project_collapsed_template_parts(
+                        short_prefix,
+                        [
+                            (None, 'Refused ', None),
+                            ('cli_command', cli_command, None),
+                            (None, ' under ', None),
+                            ('rule', rule, None),
+                            (None, ': ', None),
+                        ],
+                        summary_limit=900,
+                        entry_id=entry.entry_id,
+                        entry_map=entry_map,
+                    )
+            return None
+
+    if entry.entry_type == 'policy_override_recorded':
+        rule = str(details.get('rule') or '')
+        reason = str(details.get('reason') or '')
+        if rule and reason:
+            return _project_collapsed_template_parts(
+                summary_text,
+                [
+                    (None, 'Recorded Project AI policy override for ', None),
+                    ('rule', rule, None),
+                    (None, ': ', None),
+                    ('reason', reason, None),
+                ],
+                summary_limit=800,
+                entry_id=entry.entry_id,
+                entry_map=entry_map,
+            )
+        return None
+
+    if entry.entry_type == 'policy_override_revoked':
+        override_id = str(details.get('override_id') or '')
+        rule = str(details.get('rule') or '')
+        revoked_reason = str(details.get('revoked_reason') or '')
+        if override_id and rule:
+            if revoked_reason:
+                return _project_collapsed_template_parts(
+                    summary_text,
+                    [
+                        (None, 'Revoked Project AI policy override ', None),
+                        ('override_id', override_id, None),
+                        (None, ' (', None),
+                        ('rule', rule, None),
+                        (None, '): ', None),
+                        ('revoked_reason', revoked_reason, None),
+                    ],
+                    summary_limit=800,
+                    entry_id=entry.entry_id,
+                    entry_map=entry_map,
+                )
+            return _project_collapsed_template_parts(
+                summary_text,
+                [
+                    (None, 'Revoked Project AI policy override ', None),
+                    ('override_id', override_id, None),
+                    (None, ' (', None),
+                    ('rule', rule, None),
+                    (None, ').', None),
+                ],
+                summary_limit=800,
+                entry_id=entry.entry_id,
+                entry_map=entry_map,
+            )
+        return None
+
+    return None
+
+
+def _locator_suffix_parts(details: dict[str, Any]) -> list[tuple[str | tuple[str, ...] | None, str]]:
+    printed_page = normalize_redactable_text(str(details.get('printed_page') or ''))
+    locator = normalize_redactable_text(str(details.get('locator') or ''))
+    if printed_page:
+        keys: str | tuple[str, ...] = (
+            ('printed_page', 'locator') if locator == printed_page else 'printed_page'
+        )
+        return [(None, ' (p. '), (keys, printed_page), (None, ')')]
+    if locator:
+        return [(None, ' ('), ('locator', locator), (None, ')')]
+    return []
+
+
+def _project_parts_into_prefix(
+    parts: Sequence[tuple[str | tuple[str, ...] | None, str]],
+    *,
+    entry_id: str,
+    entry_map: dict[tuple[str, str], list[ActiveRedaction]],
+    summary_len: int,
+) -> list[ActiveRedaction]:
+    projected: list[ActiveRedaction] = []
+    offset = 0
+    for key_spec, piece in parts:
+        if offset >= summary_len:
+            break
+        if key_spec is not None:
+            keys = (key_spec,) if isinstance(key_spec, str) else key_spec
+            for key in keys:
+                reds = entry_map.get((entry_id, f'details.{key}'), [])
+                if reds:
+                    projected.extend(
+                        _project_linear_redactions(
+                            reds,
+                            offset=offset,
+                            field_len=len(piece),
+                            summary_len=summary_len,
+                        )
+                    )
+        offset += len(piece)
+    return projected
+
+
+def _project_template_parts(
+    summary_text: str,
+    parts: Sequence[tuple[str | tuple[str, ...] | None, str]],
+    entry_id: str,
+    entry_map: dict[tuple[str, str], list[ActiveRedaction]],
+) -> list[ActiveRedaction] | None:
+    expected = _clip_summary_expected(''.join(piece for _, piece in parts))
+    if summary_text != expected:
+        return None
+    return _project_parts_into_prefix(
+        parts,
+        entry_id=entry_id,
+        entry_map=entry_map,
+        summary_len=len(summary_text),
+    )
+
+
+def _project_for_target_template(
+    summary_text: str,
+    prefix_parts: Sequence[tuple[str | tuple[str, ...] | None, str]],
+    *,
+    target_scope: str,
+    work_title: str,
+    target_title_detail: str,
+    entry_id: str,
+    entry_map: dict[tuple[str, str], list[ActiveRedaction]],
+) -> list[ActiveRedaction] | None:
+    """Match ``<prefix> for <target_scope> “<target_title>” (<work_title>).`` (including MAX_SUMMARY clipping)."""
+    # First try exact match when target_title == work_title (or stored target_title detail).
+    exact_candidates: list[tuple[str, str]] = []
+    if target_title_detail:
+        exact_candidates.append(('target_title', target_title_detail))
+    if work_title:
+        exact_candidates.append(('work_title', work_title))
+    for t_key, t_val in exact_candidates:
+        parts = [
+            *prefix_parts,
+            ('target_scope', target_scope),
+            (None, ' “'),
+            (t_key, t_val),
+            (None, '” ('),
+            ('work_title', work_title),
+            (None, ').'),
+        ]
+        matched = _project_template_parts(summary_text, parts, entry_id, entry_map)
+        if matched is not None:
+            return matched
+
+    # Fallback for section/unit annotations & guided reviews where target_title is not stored separately.
+    lead_parts: list[tuple[str | tuple[str, ...] | None, str]] = [
+        *prefix_parts,
+        ('target_scope', target_scope),
+        (None, ' “'),
+    ]
+    prefix_str = ''.join(piece for _, piece in lead_parts)
+    suffix_str = f'” ({work_title}).'
+    summary_len = len(summary_text)
+    is_clipped = summary_len >= MAX_SUMMARY - 1 and summary_text.endswith('…')
+
+    # Case A: clipped inside prefix_parts or target_scope before target_title even starts
+    # (note: _clip_line / _clip_summary_expected strip trailing whitespace before '…', so len can be < MAX_SUMMARY).
+    if (
+        is_clipped
+        and len(prefix_str) >= MAX_SUMMARY - 1
+        and (prefix_str[: MAX_SUMMARY - 1].rstrip() + '…') == summary_text
+    ):
+        return _project_parts_into_prefix(
+            lead_parts,
+            entry_id=entry_id,
+            entry_map=entry_map,
+            summary_len=summary_len,
+        )
+
+    if not summary_text.startswith(prefix_str):
+        return None
+
+    # Case B1: unclipped summary ending cleanly with ” (<work_title>).
+    if (
+        not is_clipped
+        and summary_text.endswith(suffix_str)
+        and summary_len > len(prefix_str) + len(suffix_str)
+    ):
+        mid_title = summary_text[len(prefix_str) : summary_len - len(suffix_str)]
+        mid_key: str | None = (
+            'target_title'
+            if target_title_detail and mid_title == target_title_detail
+            else ('work_title' if work_title and mid_title == work_title else None)
+        )
+        parts = [
+            *lead_parts,
+            (mid_key, mid_title),
+            (None, '” ('),
+            ('work_title', work_title),
+            (None, ').'),
+        ]
+        return _project_template_parts(summary_text, parts, entry_id, entry_map)
+
+    # Case B2: clipped summary — always project matched prefix_parts & target_scope,
+    # project an unambiguous clipped trailing ” (<work_title>… span, and fail closed on ambiguous/unmappable tails.
+    if is_clipped:
+        projected = _project_parts_into_prefix(
+            lead_parts,
+            entry_id=entry_id,
+            entry_map=entry_map,
+            summary_len=summary_len,
+        )
+        tail = summary_text[len(prefix_str) : -1]
+        work_title_mapped = False
+        if tail.count('” (') == 1:
+            marker = tail.index('” (')
+            mid_title = tail[:marker]
+            reconstructed = f'{prefix_str}{mid_title}” ({work_title}).'
+            has_target_red = bool(entry_map.get((entry_id, 'details.target_title')))
+            if _clip_summary_expected(reconstructed) == summary_text and (
+                not has_target_red or (target_title_detail and mid_title == target_title_detail)
+            ):
+                work_title_mapped = True
+                mid_key_c: str | None = (
+                    'target_title'
+                    if target_title_detail and mid_title == target_title_detail
+                    else ('work_title' if work_title and mid_title == work_title else None)
+                )
+                tail_parts: list[tuple[str | tuple[str, ...] | None, str]] = [
+                    *lead_parts,
+                    (mid_key_c, mid_title),
+                    (None, '” ('),
+                    ('work_title', work_title),
+                    (None, ').'),
+                ]
+                return _project_parts_into_prefix(
+                    tail_parts,
+                    entry_id=entry_id,
+                    entry_map=entry_map,
+                    summary_len=summary_len,
+                )
+        if not work_title_mapped:
+            unmapped_tail_reds = [
+                *entry_map.get((entry_id, 'details.target_title'), []),
+                *entry_map.get((entry_id, 'details.work_title'), []),
+            ]
+            if unmapped_tail_reds and len(prefix_str) < summary_len:
+                for item in unmapped_tail_reds:
+                    projected.append(_project_redaction(item, len(prefix_str), summary_len))
+        return projected
+    return None
+
+
+def _project_collapsed_line_redactions(
+    raw_text: str,
+    redactions: Sequence[ActiveRedaction],
+    *,
+    summary_offset: int,
+    summary_len: int,
+) -> list[ActiveRedaction]:
+    """Project redactions from the first non-empty line through whitespace-collapsing into summary coordinates."""
+    if not redactions:
+        return []
+    normalized = normalize_redactable_text(raw_text)
+    pos = 0
+    line_start = 0
+    line_end = 0
+    found = False
+    for body in normalized.split('\n'):
+        if body.strip():
+            line_start = pos
+            line_end = pos + len(body)
+            found = True
+            break
+        pos += len(body) + 1
+    if not found:
+        return []
+
+    line_text = normalized[line_start:line_end]
+    # Build exact [start, end) range in collapsed string `' '.join(line_text.split())` for each char index.
+    collapsed_ranges: list[tuple[int, int]] = []
+    collapsed_pos = 0
+    seen_token = False
+    pending_space = False
+    for ch in line_text:
+        if ch.isspace():
+            if seen_token:
+                pending_space = True
+                collapsed_ranges.append((collapsed_pos, collapsed_pos + 1))
+            else:
+                collapsed_ranges.append((0, 0))
+        else:
+            if pending_space:
+                collapsed_pos += 1
+                pending_space = False
+            collapsed_ranges.append((collapsed_pos, collapsed_pos + 1))
+            collapsed_pos += 1
+            seen_token = True
+    collapsed_len = collapsed_pos
+    # Trailing whitespace after the last token maps cleanly to (collapsed_len, collapsed_len).
+    idx = len(line_text) - 1
+    while idx >= 0 and line_text[idx].isspace():
+        collapsed_ranges[idx] = (collapsed_len, collapsed_len)
+        idx -= 1
+
+    projected: list[ActiveRedaction] = []
+    for item in redactions:
+        if item.end <= line_start or item.start >= line_end:
+            continue
+        rs = max(item.start - line_start, 0)
+        re_ = min(item.end - line_start, len(line_text))
+        if rs >= re_:
+            continue
+        non_empty = [collapsed_ranges[i] for i in range(rs, re_) if collapsed_ranges[i][0] < collapsed_ranges[i][1]]
+        if not non_empty:
+            continue
+        c_start = min(r[0] for r in non_empty)
+        c_end = max(r[1] for r in non_empty)
+        s_start = max(summary_offset + c_start, 0)
+        s_end = min(summary_offset + c_end, summary_len)
+        # If truncation clipped inside the redacted span, extend across the trailing ellipsis too.
+        if summary_offset + c_end > summary_len and s_start < summary_len:
+            s_end = summary_len
+        if s_start < s_end:
+            projected.append(_project_redaction(item, s_start, s_end))
+    return projected
+
+
+def _entry_detail_segments(
+    entry: WorkRecordEntry,
+    key: str,
+    fallback_text: str,
+    entry_map: dict[tuple[str, str], list[ActiveRedaction]],
+) -> list[RedactedSegment]:
+    raw_val = entry.details.get(key)
+    redactions = entry_map.get((entry.entry_id, f'details.{key}'), [])
+    if isinstance(raw_val, str):
+        segments, _ = apply_redactions_to_segments(raw_val, redactions)
+        return segments
+    return [RedactedSegment(kind='text', text=fallback_text)] if fallback_text else []
+
+
+def _entry_summary_segments(
+    entry: WorkRecordEntry,
+    entry_map: dict[tuple[str, str], list[ActiveRedaction]],
+    detail_redacted_ids: frozenset[str] | None = None,
+) -> list[RedactedSegment]:
+    """Apply direct ``summary`` redactions together with projected redactions from auto-derived details."""
+    summary_text = normalize_redactable_text(entry.summary)
+    if not summary_text:
+        return []
+    combined: list[ActiveRedaction] = list(entry_map.get((entry.entry_id, 'summary'), []))
+    summary_len = len(summary_text)
+    has_detail_redaction = (
+        entry.entry_id in detail_redacted_ids
+        if detail_redacted_ids is not None
+        else any(eid == entry.entry_id and fld.startswith('details.') for eid, fld in entry_map)
+    )
+
+    if entry.entry_type == 'manual_ai_entry' and (
+        (entry.entry_id, 'details.description') in entry_map
+        or (entry.entry_id, 'details.tool') in entry_map
+        or (entry.entry_id, 'details.event_date') in entry_map
+    ):
+        raw_tool = normalize_redactable_text(str(entry.details.get('tool') or ''))
+        raw_date = normalize_redactable_text(str(entry.details.get('event_date') or ''))
+        raw_desc = str(entry.details.get('description') or '')
+        first_line = ' '.join(
+            next((line for line in normalize_redactable_text(raw_desc).split('\n') if line.strip()), '').split()
+        )
+        expected = f'{raw_tool} ({raw_date}): {first_line}'
+        if len(expected) > MAX_SUMMARY:
+            expected = expected[: MAX_SUMMARY - 1].rstrip() + '…'
+        if summary_text == expected:
+            combined.extend(
+                _project_linear_redactions(
+                    entry_map.get((entry.entry_id, 'details.tool'), []),
+                    offset=0,
+                    field_len=len(raw_tool),
+                    summary_len=summary_len,
+                )
+            )
+            date_offset = len(raw_tool) + 2
+            combined.extend(
+                _project_linear_redactions(
+                    entry_map.get((entry.entry_id, 'details.event_date'), []),
+                    offset=date_offset,
+                    field_len=len(raw_date),
+                    summary_len=summary_len,
+                )
+            )
+            desc_offset = date_offset + len(raw_date) + 3
+            combined.extend(
+                _project_collapsed_line_redactions(
+                    raw_desc,
+                    entry_map.get((entry.entry_id, 'details.description'), []),
+                    summary_offset=desc_offset,
+                    summary_len=summary_len,
+                )
+            )
+
+    if entry.entry_type in ('conversation_linked', 'conversation_unlinked') and (
+        (entry.entry_id, 'details.title') in entry_map
+        or (entry.entry_id, 'details.conversation_id') in entry_map
+    ):
+        fmt_label = conversation_format_label(str(entry.details.get('format') or ''))
+        raw_title = normalize_redactable_text(str(entry.details.get('title') or ''))
+        raw_cid = normalize_redactable_text(str(entry.details.get('conversation_id') or ''))
+        if entry.entry_type == 'conversation_linked':
+            prefix = f'Linked {fmt_label}: '
+            expected = f'{prefix}{raw_title} ({raw_cid})'
+        else:
+            prefix = f'Unlinked {fmt_label}: '
+            expected = f'{prefix}{raw_title} ({raw_cid}). Archived transcript copy remains intact.'
+        if len(expected) > MAX_SUMMARY:
+            expected = expected[: MAX_SUMMARY - 1].rstrip() + '…'
+        if summary_text == expected:
+            title_offset = len(prefix)
+            combined.extend(
+                _project_linear_redactions(
+                    entry_map.get((entry.entry_id, 'details.title'), []),
+                    offset=title_offset,
+                    field_len=len(raw_title),
+                    summary_len=summary_len,
+                )
+            )
+            cid_offset = title_offset + len(raw_title) + 2
+            combined.extend(
+                _project_linear_redactions(
+                    entry_map.get((entry.entry_id, 'details.conversation_id'), []),
+                    offset=cid_offset,
+                    field_len=len(raw_cid),
+                    summary_len=summary_len,
+                )
+            )
+
+    # Library-generated Reading Room, CLI, agent, and policy-override activity summaries
+    # (template-anchored to avoid false-positive boilerplate hits).
+    if has_detail_redaction and entry.entry_type in (
+        'reading_marked',
+        'quotation_verified',
+        'agent_quotation',
+        'selection_created',
+        'agent_selection',
+        'citation_verified',
+        'agent_citation',
+        'author_note',
+        'author_action',
+        'agent_search',
+        'agent_read',
+        'agent_action',
+        'agent_policy_refusal',
+        'policy_override_recorded',
+        'policy_override_revoked',
+    ):
+        details = entry.details
+        matched_proj: list[ActiveRedaction] | None = _project_cli_activity_summary(
+            summary_text,
+            entry,
+            entry_map,
+        )
+        is_cli_or_override = (
+            entry.entry_type in (
+                'author_action',
+                'agent_search',
+                'agent_read',
+                'agent_policy_refusal',
+                'policy_override_recorded',
+                'policy_override_revoked',
+            )
+            or (isinstance(details.get('cli_command'), str) and bool(details.get('cli_command')))
+        )
+        if matched_proj is None and not is_cli_or_override:
+            work_title = normalize_redactable_text(str(details.get('work_title') or ''))
+            unit_title = normalize_redactable_text(str(details.get('unit_title') or ''))
+            section_title = normalize_redactable_text(str(details.get('section_title') or ''))
+            target_title_detail = normalize_redactable_text(str(details.get('target_title') or ''))
+            scope = normalize_redactable_text(str(details.get('scope') or ''))
+            loc_parts = _locator_suffix_parts(details)
+            section_parts: list[tuple[str | None, str]] = (
+                [(None, ' — '), ('section_title', section_title)] if section_title else []
+            )
+            if entry.entry_type == 'reading_marked':
+                if scope == 'unit':
+                    matched_proj = _project_template_parts(
+                        summary_text,
+                        [
+                            (None, 'Marked reading unit as read: “'),
+                            ('unit_title', unit_title),
+                            (None, '” in '),
+                            ('work_title', work_title),
+                            *loc_parts,
+                            (None, '.'),
+                        ],
+                        entry.entry_id,
+                        entry_map,
+                    )
+                elif scope == 'passage':
+                    matched_proj = _project_template_parts(
+                        summary_text,
+                        [
+                            (None, 'Marked passage as read: '),
+                            ('work_title', work_title),
+                            *section_parts,
+                            *loc_parts,
+                            (None, '.'),
+                        ],
+                        entry.entry_id,
+                        entry_map,
+                    )
+            elif entry.entry_type in ('quotation_verified', 'agent_quotation'):
+                if scope == 'selection':
+                    first_key = 'unit_title' if unit_title else 'work_title'
+                    first_val = unit_title or work_title
+                    matched_proj = _project_template_parts(
+                        summary_text,
+                        [
+                            (None, 'Verified quotation and citation for selection in “'),
+                            (first_key, first_val),
+                            (None, '” ('),
+                            ('work_title', work_title),
+                            (None, ')'),
+                            *loc_parts,
+                            (None, '.'),
+                        ],
+                        entry.entry_id,
+                        entry_map,
+                    )
+                elif scope == 'unit':
+                    matched_proj = _project_template_parts(
+                        summary_text,
+                        [
+                            (None, 'Verified citation for reading unit “'),
+                            ('unit_title', unit_title),
+                            (None, '” in '),
+                            ('work_title', work_title),
+                            *loc_parts,
+                            (None, '.'),
+                        ],
+                        entry.entry_id,
+                        entry_map,
+                    )
+                elif scope == 'passage':
+                    matched_proj = _project_template_parts(
+                        summary_text,
+                        [
+                            (None, 'Verified quotation and citation for passage in '),
+                            ('work_title', work_title),
+                            *section_parts,
+                            *loc_parts,
+                            (None, '.'),
+                        ],
+                        entry.entry_id,
+                        entry_map,
+                    )
+            elif entry.entry_type in ('selection_created', 'agent_selection'):
+                matched_proj = _project_template_parts(
+                    summary_text,
+                    [
+                        (None, 'Created exact source selection in “'),
+                        ('unit_title', unit_title),
+                        (None, '” ('),
+                        ('work_title', work_title),
+                        (None, ')'),
+                        *loc_parts,
+                        (None, '.'),
+                    ],
+                    entry.entry_id,
+                    entry_map,
+                )
+            else:
+                # Usage notes (`author_note` / `agent_action`)
+                usage_kind = normalize_redactable_text(str(details.get('usage_kind') or ''))
+                if usage_kind:
+                    scope_label = {
+                        'selection': 'selection',
+                        'unit': 'reading unit',
+                        'passage': 'passage',
+                        'section': 'section',
+                    }.get(scope, 'source')
+                    target_parts: list[tuple[str | None, str]] = (
+                        [
+                            (None, '“'),
+                            ('unit_title', unit_title),
+                            (None, '” ('),
+                            ('work_title', work_title),
+                            (None, ')'),
+                        ]
+                        if unit_title and unit_title != work_title
+                        else [(None, '“'), ('work_title', work_title), (None, '”')]
+                    )
+                    matched_proj = _project_template_parts(
+                        summary_text,
+                        [
+                            (None, f'Recorded {scope_label} research note ('),
+                            ('usage_kind', usage_kind),
+                            (None, ') for '),
+                            *target_parts,
+                            (None, '.'),
+                        ],
+                        entry.entry_id,
+                        entry_map,
+                    )
+
+                # Annotation and guided-review apply templates
+                if matched_proj is None and details.get('target_scope'):
+                    target_scope = normalize_redactable_text(str(details.get('target_scope') or ''))
+                    confirmed_title = normalize_redactable_text(str(details.get('confirmed_title') or ''))
+                    updated_title = normalize_redactable_text(str(details.get('updated_title') or ''))
+                    title_key = 'confirmed_title' if confirmed_title else ('updated_title' if updated_title else None)
+                    submitted_title = confirmed_title or updated_title
+                    ann_field = normalize_redactable_text(str(details.get('field') or ''))
+                    ann_status = normalize_redactable_text(str(details.get('status') or ''))
+                    candidate_prefixes: list[list[tuple[str | None, str]]] = []
+                    if ann_field:
+                        title_as_parts: list[tuple[str | None, str]] = (
+                            [(None, ' as “'), (title_key, submitted_title), (None, '”')] if title_key else []
+                        )
+                        if ann_field == 'notes':
+                            candidate_prefixes.append([(None, 'Saved note on ')])
+                        candidate_prefixes.append([
+                            (None, 'Verified '),
+                            ('field', ann_field),
+                            (None, ' citation details'),
+                            *title_as_parts,
+                            (None, ' for '),
+                        ])
+                        candidate_prefixes.append([
+                            (None, 'Verified '),
+                            ('field', ann_field),
+                            (None, ' citation details for '),
+                        ])
+                        if ann_status:
+                            candidate_prefixes.append([
+                                (None, 'Recorded '),
+                                ('field', ann_field),
+                                (None, ' annotation ('),
+                                ('status', ann_status),
+                                (None, ')'),
+                                *title_as_parts,
+                                (None, ' for '),
+                            ])
+                            candidate_prefixes.append([
+                                (None, 'Recorded '),
+                                ('field', ann_field),
+                                (None, ' annotation ('),
+                                ('status', ann_status),
+                                (None, ') for '),
+                            ])
+                    if isinstance(details.get('fields'), list):
+                        raw_vf = details.get('verified_fields')
+                        raw_pf = details.get('provisional_fields')
+                        all_fields = [str(f) for f in details['fields'] if isinstance(f, str)]
+                        verified_fields = (
+                            [str(f) for f in raw_vf if isinstance(f, str)]
+                            if isinstance(raw_vf, list)
+                            else []
+                        )
+                        provisional_fields = (
+                            [str(f) for f in raw_pf if isinstance(f, str)]
+                            if isinstance(raw_pf, list)
+                            else []
+                        )
+                        title_paren_parts: list[tuple[str | None, str]] = (
+                            [(None, ' (title “'), (title_key, submitted_title), (None, '”)')]
+                            if title_key
+                            else []
+                        )
+                        field_list_all = ', '.join(all_fields) or 'metadata'
+                        if ann_status:
+                            candidate_prefixes.append([
+                                (None, f'Recorded {field_list_all} ('),
+                                ('status', ann_status),
+                                (None, ')'),
+                                *title_paren_parts,
+                                (None, ' for '),
+                            ])
+                            candidate_prefixes.append([
+                                (None, f'Recorded {field_list_all} ('),
+                                ('status', ann_status),
+                                (None, ') for '),
+                            ])
+                        if verified_fields and provisional_fields:
+                            ver_str = ', '.join(verified_fields)
+                            prov_str = ', '.join(provisional_fields)
+                            candidate_prefixes.append([
+                                (None, f'Verified {ver_str} and saved provisional {prov_str}'),
+                                *title_paren_parts,
+                                (None, ' for '),
+                            ])
+                            candidate_prefixes.append([
+                                (None, f'Verified {ver_str} and saved provisional {prov_str} for '),
+                            ])
+                        verb = 'Verified' if verified_fields else 'Saved'
+                        field_list_v = ', '.join(verified_fields or all_fields) or 'metadata'
+                        candidate_prefixes.append([
+                            (None, f'{verb} {field_list_v}'),
+                            *title_paren_parts,
+                            (None, ' for '),
+                        ])
+                        candidate_prefixes.append([(None, f'{verb} {field_list_v} for ')])
+
+                    for prefix_parts in candidate_prefixes:
+                        matched_proj = _project_for_target_template(
+                            summary_text,
+                            prefix_parts,
+                            target_scope=target_scope,
+                            work_title=work_title,
+                            target_title_detail=target_title_detail,
+                            entry_id=entry.entry_id,
+                            entry_map=entry_map,
+                        )
+                        if matched_proj is not None:
+                            break
+        clip_min_len = (
+            799
+            if entry.entry_type in ('policy_override_recorded', 'policy_override_revoked')
+            else (
+                899
+                if (
+                    entry.entry_type == 'agent_policy_refusal'
+                    or (isinstance(details.get('cli_command'), str) and bool(details.get('cli_command')))
+                )
+                else MAX_SUMMARY - 1
+            )
+        )
+        if matched_proj:
+            combined.extend(matched_proj)
+        elif matched_proj is None and summary_len >= clip_min_len and summary_text.endswith('…'):
+            # Fail closed on clipped summaries when a summary-contributing detail redaction
+            # cannot be mapped safely to exact offsets.
+            fallback_reds: list[ActiveRedaction] = []
+            for key in _SUMMARY_DETAIL_KEYS:
+                fallback_reds.extend(entry_map.get((entry.entry_id, f'details.{key}'), []))
+            for item in fallback_reds:
+                combined.append(_project_redaction(item, 0, summary_len))
+
+    segments, _ = apply_redactions_to_segments(summary_text, combined)
+    return segments
+
+
+def _export_scope_label(scope: str) -> str:
+    if scope == GLOBAL_EXPORT_SCOPE:
+        return 'All exports (global redactions)'
+    return f'{scope} (global + scope-specific redactions)'
+
+
+def _redaction_target_summary(item: ActiveRedaction) -> str:
+    if item.target_kind == 'entry':
+        seq_part = f'Entry #{item.target_seq} ({item.entry_id})' if item.target_seq else f'Entry {item.entry_id}'
+        return f'{seq_part}, field {item.field}, characters {item.start}–{item.end}'
+    return (
+        f'Conversation {item.conversation_id}, turn {item.turn_index}, '
+        f'field {item.field}, characters {item.start}–{item.end}'
+    )
 
 
 def _md_inline(value: str) -> str:
@@ -369,9 +1751,30 @@ def render_markdown(
     *,
     context: ExportContext | None = None,
     linked_conversations: list[LinkedConversationExport] | None = None,
+    export_scope: str | None = None,
 ) -> str:
     """Render a readable, structured Markdown timeline with the author's work first."""
     ctx = context or ExportContext(project_id=verification.record_id)
+    conversations = list(linked_conversations or [])
+    withhold_content = is_entry_chain_tampered(verification)
+    raw_scope = export_scope if export_scope is not None else ctx.export_scope
+    rendered_conv_ids = (
+        set()
+        if withhold_content
+        else {conv.conversation_id for conv in conversations if conv.parsed is not None}
+    )
+    if withhold_content:
+        resolved_scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else GLOBAL_EXPORT_SCOPE
+        matching_redactions: list[ActiveRedaction] = []
+    else:
+        resolved_scope, matching_redactions = redactions_for_export(
+            entries,
+            export_scope=raw_scope,
+            linked_conversation_ids=rendered_conv_ids,
+        )
+    entry_redactions, turn_redactions, detail_redacted_ids = _build_redaction_indexes(matching_redactions)
+    known_conv_ids = _collect_known_conversation_ids(entries, conversations) if withhold_content else set()
+
     title = ctx.project_title.strip() or ctx.project_id
     generated_at = ctx.generated_at or utc_now()
     stats = summarize_entries(entries)
@@ -386,7 +1789,15 @@ def render_markdown(
         for e in ai_entries
         if e.entry_type not in ('manual_ai_entry', 'conversation_linked', 'conversation_unlinked')
     ]
-    conversations = list(linked_conversations or [])
+    redacted_manual_tools = (
+        []
+        if withhold_content
+        else sorted({
+            _segments_to_text(_entry_detail_segments(e, 'tool', str(e.details.get('tool') or ''), entry_redactions)).strip()
+            for e in manual_ai_entries
+            if isinstance(e.details.get('tool'), str) and str(e.details.get('tool')).strip()
+        })
+    )
 
     out: list[str] = [
         f'# Project work record: {_md_inline(title)}',
@@ -399,17 +1810,51 @@ def render_markdown(
         f'- **Integrity status:** {_verification_label(verification)}',
         f'- **Recorded entries:** {stats["total_entries"]}',
         f'- **Currently linked conversations:** {len(conversations)}',
+    ])
+    if resolved_scope != GLOBAL_EXPORT_SCOPE or matching_redactions:
+        out.append(f'- **Export scope:** {_md_inline(_export_scope_label(resolved_scope))}')
+    if matching_redactions:
+        unit = 'redaction' if len(matching_redactions) == 1 else 'redactions'
+        out.append(
+            f'- **Visible export redactions:** {len(matching_redactions)} active {unit} applied in this export '
+            '(originals remain intact in the private hash chain)'
+        )
+    out.extend([
         f'- **Head SHA-256 hash:** {_md_code_span(verification.head_hash)}',
         f'- **Exported (UTC):** {_md_inline(generated_at)}',
         '',
     ])
 
     if not verification.valid:
+        if withhold_content:
+            out.extend([
+                '> **Integrity warning:** Hash-chain verification failed for this project work record. '
+                'Entry content and linked conversation transcripts are withheld from this export because '
+                'chain integrity failed and active redactions cannot be verified.',
+                '',
+            ])
+        else:
+            out.extend([
+                '> **Integrity warning:** Hash-chain verification failed for this project work record. '
+                'The entries or archived transcripts below may have been altered, removed, inserted, or reordered.',
+                '',
+            ])
+
+    if matching_redactions:
         out.extend([
-            '> **Integrity warning:** Hash-chain verification failed for this project work record. '
-            'The entries or archived transcripts below may have been altered, removed, inserted, or reordered.',
+            '> **Visible export redactions applied:** One or more spans in this export are replaced with visible '
+            'labelled markers. Redactions are recorded as hash-chained entries and do not edit or remove the '
+            'original bytes in the private work record or archived transcripts.',
             '',
         ])
+        for item in matching_redactions:
+            reason_suffix = f' — Reason: {_md_inline(item.reason)}' if item.reason else ''
+            out.append(
+                f'- **Entry #{item.seq}** ({_md_inline(item.timestamp)}, {_md_inline(item.actor_name)}, '
+                f'scope {_md_code_span(item.export_scope)}): '
+                f'{_md_inline(_redaction_target_summary(item))}{reason_suffix}'
+            )
+        out.append('')
 
     if ctx.ai_policy.strip():
         out.extend([
@@ -440,20 +1885,33 @@ def render_markdown(
 
     if author_entries:
         for entry in author_entries:
+            if withhold_content:
+                out.extend([
+                    f'### Entry {entry.seq}: {_md_inline(entry_type_label(entry.entry_type))} ({entry.timestamp})',
+                    '',
+                    f'- **Producer:** {_md_code_span(entry.producer)}',
+                    f'- **Content:** {_TAMPERED_ENTRY_WITHHELD_NOTICE}',
+                    '',
+                ])
+                continue
+            rendered_summary = _segments_to_text(
+                _entry_summary_segments(entry, entry_redactions, detail_redacted_ids)
+            )
             out.extend([
                 f'### Entry {entry.seq}: {_md_inline(entry_type_label(entry.entry_type))} ({entry.timestamp})',
                 '',
                 f'- **Actor:** {_md_inline(_actor_display(entry))}',
                 f'- **Producer:** {_md_code_span(entry.producer)}',
-                f'- **Summary:** {_md_inline(entry.summary)}',
+                f'- **Summary:** {_md_inline(rendered_summary)}',
             ])
-            for _, label, val in _detail_pairs(entry):
-                if '\n' in val:
+            for key, label, val in _detail_pairs(entry):
+                rendered_val = _segments_to_text(_entry_detail_segments(entry, key, val, entry_redactions))
+                if '\n' in rendered_val:
                     out.append(f'- **{label}:**')
                     out.append('')
-                    out.append(_md_blockquote(val))
+                    out.append(_md_blockquote(rendered_val))
                 else:
-                    out.append(f'- **{label}:** {_md_inline(val)}')
+                    out.append(f'- **{label}:** {_md_inline(rendered_val)}')
             out.append('')
     else:
         out.extend([
@@ -475,8 +1933,8 @@ def render_markdown(
     ])
     if stats['conversation_link_event_count']:
         out.append(f'- **Conversation link / unlink events:** {stats["conversation_link_event_count"]}')
-    if stats['manual_tools']:
-        out.append(f'- **Manual AI tools noted:** {", ".join(_md_inline(t) for t in stats["manual_tools"])}')
+    if redacted_manual_tools:
+        out.append(f'- **Manual AI tools noted:** {", ".join(_md_inline(t) for t in redacted_manual_tools)}')
     if stats['named_agents']:
         out.append(f'- **Named agents recorded:** {", ".join(_md_inline(a) for a in stats["named_agents"])}')
     out.append('')
@@ -484,9 +1942,27 @@ def render_markdown(
     if manual_ai_entries:
         out.extend(['### Manual AI entries (attested by author)', ''])
         for entry in manual_ai_entries:
-            tool = _detail_str(entry.details, 'tool')
-            event_date = _detail_str(entry.details, 'event_date')
-            description = _detail_str(entry.details, 'description', entry.summary)
+            if withhold_content:
+                out.extend([
+                    f'#### Entry {entry.seq}: Manual AI entry ({_md_inline(entry.timestamp[:10])})',
+                    '',
+                    f'- **Recorded (UTC):** {_md_inline(entry.timestamp)}',
+                    f'- **Content:** {_TAMPERED_ENTRY_WITHHELD_NOTICE}',
+                    '',
+                ])
+                continue
+            tool = _segments_to_text(_entry_detail_segments(entry, 'tool', _detail_str(entry.details, 'tool'), entry_redactions))
+            event_date = _segments_to_text(
+                _entry_detail_segments(entry, 'event_date', _detail_str(entry.details, 'event_date'), entry_redactions)
+            )
+            if isinstance(entry.details.get('description'), str) and entry.details['description'].strip():
+                description = _segments_to_text(
+                    _entry_detail_segments(entry, 'description', entry.details['description'], entry_redactions)
+                )
+            else:
+                description = _segments_to_text(
+                    _entry_summary_segments(entry, entry_redactions, detail_redacted_ids)
+                )
             out.extend([
                 f'#### Entry {entry.seq}: {_md_inline(tool or "Manual AI entry")} ({_md_inline(event_date or entry.timestamp[:10])})',
                 '',
@@ -504,42 +1980,68 @@ def render_markdown(
     if agent_entries:
         out.extend(['### Recorded agent actions', ''])
         for entry in agent_entries:
+            if withhold_content:
+                out.extend([
+                    f'#### Entry {entry.seq}: {_md_inline(entry_type_label(entry.entry_type))} ({entry.timestamp})',
+                    '',
+                    f'- **Producer:** {_md_code_span(entry.producer)}',
+                    f'- **Content:** {_TAMPERED_ENTRY_WITHHELD_NOTICE}',
+                    '',
+                ])
+                continue
+            rendered_summary = _segments_to_text(
+                _entry_summary_segments(entry, entry_redactions, detail_redacted_ids)
+            )
             out.extend([
                 f'#### Entry {entry.seq}: {_md_inline(entry_type_label(entry.entry_type))} — {_md_inline(entry.actor.name)} ({entry.timestamp})',
                 '',
                 f'- **Actor:** {_md_inline(_actor_display(entry))}',
                 f'- **Producer:** {_md_code_span(entry.producer)}',
                 f'- **Attestation:** {ATTESTATION_LABELS[entry.attestation]}',
-                f'- **Summary:** {_md_inline(entry.summary)}',
+                f'- **Summary:** {_md_inline(rendered_summary)}',
             ])
-            for _, label, val in _detail_pairs(entry):
-                if '\n' in val:
+            for key, label, val in _detail_pairs(entry):
+                rendered_val = _segments_to_text(_entry_detail_segments(entry, key, val, entry_redactions))
+                if '\n' in rendered_val:
                     out.append(f'- **{label}:**')
                     out.append('')
-                    out.append(_md_blockquote(val))
+                    out.append(_md_blockquote(rendered_val))
                 else:
-                    out.append(f'- **{label}:** {_md_inline(val)}')
+                    out.append(f'- **{label}:** {_md_inline(rendered_val)}')
             out.append('')
 
     if conversation_events:
         out.extend(['### Conversation link and unlink records', ''])
         for entry in conversation_events:
+            if withhold_content:
+                out.extend([
+                    f'#### Entry {entry.seq}: {_md_inline(entry_type_label(entry.entry_type))} ({entry.timestamp})',
+                    '',
+                    f'- **Producer:** {_md_code_span(entry.producer)}',
+                    f'- **Content:** {_TAMPERED_ENTRY_WITHHELD_NOTICE}',
+                    '',
+                ])
+                continue
+            rendered_summary = _segments_to_text(
+                _entry_summary_segments(entry, entry_redactions, detail_redacted_ids)
+            )
             out.extend([
                 f'#### Entry {entry.seq}: {_md_inline(entry_type_label(entry.entry_type))} ({entry.timestamp})',
                 '',
                 f'- **Actor:** {_md_inline(_actor_display(entry))}',
                 f'- **Producer:** {_md_code_span(entry.producer)}',
-                f'- **Summary:** {_md_inline(entry.summary)}',
+                f'- **Summary:** {_md_inline(rendered_summary)}',
             ])
             for key, label, val in _detail_pairs(entry):
+                rendered_val = _segments_to_text(_entry_detail_segments(entry, key, val, entry_redactions))
                 if key == 'source_path':
-                    _append_md_source_path(out, label, val)
-                elif '\n' in val:
+                    _append_md_source_path(out, label, rendered_val)
+                elif '\n' in rendered_val:
                     out.append(f'- **{label}:**')
                     out.append('')
-                    out.append(_md_verbatim_block(val))
+                    out.append(_md_verbatim_block(rendered_val))
                 else:
-                    out.append(f'- **{label}:** {_md_inline(val)}')
+                    out.append(f'- **{label}:** {_md_inline(rendered_val)}')
             out.append('')
 
     if not ai_entries:
@@ -548,7 +2050,7 @@ def render_markdown(
             '',
         ])
 
-    # Section 3: Linked agent conversations IN FULL (unexcerpted).
+    # Section 3: Linked agent conversations IN FULL (unexcerpted; visible redactions applied for export).
     out.extend([
         '## Linked agent conversations (full transcripts)',
         '',
@@ -560,30 +2062,85 @@ def render_markdown(
     if conversations:
         for idx, conv in enumerate(conversations, start=1):
             fmt_label = conversation_format_label(conv.format)
+            if withhold_content:
+                out.extend([
+                    f'### Conversation {idx} ({_md_inline(fmt_label)})',
+                    '',
+                    f'- **Transcript format:** {_md_inline(fmt_label)}',
+                    f'- **Content:** {_TAMPERED_TRANSCRIPT_WITHHELD_NOTICE}',
+                    '',
+                ])
+                if conv.integrity_error:
+                    out.extend([
+                        f'> **Archive integrity warning:** {_TAMPERED_ARCHIVE_WITHHELD_NOTICE}',
+                        '',
+                    ])
+                continue
             linked_entry_meta = (
                 f'#{conv.linked_seq} ({_md_inline(conv.linked_at)}, {_md_inline(conv.linked_by)})'
                 if conv.linked_at.strip()
                 else f'#{conv.linked_seq} ({_md_inline(conv.linked_by)})'
             )
+            conv_title = conv.title
+            conv_cid_display = conv.conversation_id
+            conv_source_path = conv.source_path
+            conv_sha256 = conv.content_sha256
+            conv_imported_at = conv.imported_at
+            conv_session_id = conv.source_session_id
+            conv_note = conv.link_note
+            if conv.linked_entry_id:
+                conv_title, _ = apply_redactions_to_text(
+                    conv.title,
+                    entry_redactions.get((conv.linked_entry_id, 'details.title'), []),
+                )
+                conv_cid_display, _ = apply_redactions_to_text(
+                    conv.conversation_id,
+                    entry_redactions.get((conv.linked_entry_id, 'details.conversation_id'), []),
+                )
+                if conv.source_path:
+                    conv_source_path, _ = apply_redactions_to_text(
+                        conv.source_path,
+                        entry_redactions.get((conv.linked_entry_id, 'details.source_path'), []),
+                    )
+                if conv.content_sha256:
+                    conv_sha256, _ = apply_redactions_to_text(
+                        conv.content_sha256,
+                        entry_redactions.get((conv.linked_entry_id, 'details.content_sha256'), []),
+                    )
+                if conv.imported_at:
+                    conv_imported_at, _ = apply_redactions_to_text(
+                        conv.imported_at,
+                        entry_redactions.get((conv.linked_entry_id, 'details.imported_at'), []),
+                    )
+                if conv.source_session_id:
+                    conv_session_id, _ = apply_redactions_to_text(
+                        conv.source_session_id,
+                        entry_redactions.get((conv.linked_entry_id, 'details.source_session_id'), []),
+                    )
+                if conv.link_note:
+                    conv_note, _ = apply_redactions_to_text(
+                        conv.link_note,
+                        entry_redactions.get((conv.linked_entry_id, 'details.note'), []),
+                    )
             out.extend([
-                f'### Conversation {idx}: {_md_inline(conv.title)} ({_md_inline(fmt_label)})',
+                f'### Conversation {idx}: {_md_inline(conv_title)} ({_md_inline(fmt_label)})',
                 '',
-                f'- **Conversation ID:** {_md_code_span(conv.conversation_id)}',
+                f'- **Conversation ID:** {_md_code_span(conv_cid_display)}',
                 f'- **Transcript format:** {_md_inline(fmt_label)}',
             ])
-            _append_md_source_path(out, 'Original source path', conv.source_path)
+            _append_md_source_path(out, 'Original source path', conv_source_path)
             out.extend([
-                f'- **Content SHA-256:** {_md_code_span(conv.content_sha256) if conv.content_sha256 else "Not recorded"}',
+                f'- **Content SHA-256:** {_md_code_span(conv_sha256) if conv_sha256 else "Not recorded"}',
                 f'- **Byte size:** {conv.byte_size:,} bytes',
-                f'- **Imported (UTC):** {_md_inline(conv.imported_at) if conv.imported_at else "Not recorded"}',
+                f'- **Imported (UTC):** {_md_inline(conv_imported_at) if conv_imported_at else "Not recorded"}',
                 f'- **Linked in entry:** {linked_entry_meta}',
             ])
-            if conv.source_session_id:
-                out.append(f'- **Source session ID:** {_md_code_span(conv.source_session_id)}')
-            if conv.link_note:
+            if conv_session_id:
+                out.append(f'- **Source session ID:** {_md_code_span(conv_session_id)}')
+            if conv_note:
                 out.append('- **Link note:**')
                 out.append('')
-                out.append(_md_verbatim_block(conv.link_note))
+                out.append(_md_verbatim_block(conv_note))
             if conv.integrity_error:
                 out.extend([
                     '',
@@ -615,24 +2172,40 @@ def render_markdown(
                                 '(original bytes preserved in archive).'
                             )
                         if turn.text:
-                            out.extend(['', _md_verbatim_block(turn.text)])
+                            redacted_text, _ = apply_redactions_to_text(
+                                turn.text,
+                                turn_redactions.get((conv.conversation_id, turn.index, 'text'), []),
+                            )
+                            out.extend(['', _md_verbatim_block(redacted_text)])
                         if turn.thinking:
+                            redacted_thinking, _ = apply_redactions_to_text(
+                                turn.thinking,
+                                turn_redactions.get((conv.conversation_id, turn.index, 'thinking'), []),
+                            )
                             out.extend([
                                 '',
                                 '**Model reasoning / thinking:**',
                                 '',
-                                _md_verbatim_block(turn.thinking),
+                                _md_verbatim_block(redacted_thinking),
                             ])
                         if turn.tool_calls:
                             out.extend(['', '**Tool calls:**', ''])
-                            for call in turn.tool_calls:
+                            for call_idx, call in enumerate(turn.tool_calls):
                                 call_name = str(call.get('name') or 'tool')
                                 call_id = str(call.get('call_id') or '')
                                 id_part = f' ({_md_code_span(call_id)})' if call_id else ''
                                 out.append(f'- {_md_code_span(call_name)}{id_part}')
                                 if 'args' in call and call['args'] is not None:
+                                    raw_args = _format_tool_call_args(call['args'])
+                                    redacted_args, _ = apply_redactions_to_text(
+                                        raw_args,
+                                        turn_redactions.get(
+                                            (conv.conversation_id, turn.index, f'tool_call.{call_idx}.args'),
+                                            [],
+                                        ),
+                                    )
                                     out.append('')
-                                    out.append(_md_verbatim_block(_format_tool_call_args(call['args'])))
+                                    out.append(_md_verbatim_block(redacted_args))
                         if turn.media:
                             out.extend(['', '**Attached media references:**', ''])
                             for item in turn.media:
@@ -669,6 +2242,24 @@ def render_markdown(
     ])
     if entries:
         for entry in entries:
+            if withhold_content:
+                out.extend([
+                    f'### Entry {entry.seq}: {_md_inline(entry_type_label(entry.entry_type))}',
+                    '',
+                    f'- **Sequence:** #{entry.seq}',
+                    f'- **Entry ID:** {_md_code_span(entry.entry_id)}',
+                    f'- **Recorded (UTC):** {_md_inline(entry.timestamp)}',
+                    f'- **Section:** {CATEGORY_LABELS[entry.category]}',
+                    f'- **Producer:** {_md_code_span(entry.producer)}',
+                    f'- **Content:** {_TAMPERED_ENTRY_WITHHELD_NOTICE}',
+                    f'- **Previous hash:** {_md_code_span(entry.prev_hash)}',
+                    f'- **Content hash:** {_md_code_span(entry.content_hash)}',
+                    '',
+                ])
+                continue
+            rendered_summary = _segments_to_text(
+                _entry_summary_segments(entry, entry_redactions, detail_redacted_ids)
+            )
             out.extend([
                 f'### Entry {entry.seq}: {_md_inline(entry_type_label(entry.entry_type))} — {_md_inline(_actor_display(entry))}',
                 '',
@@ -679,18 +2270,19 @@ def render_markdown(
                 f'- **Actor:** {_md_inline(_actor_display(entry))}',
                 f'- **Attestation:** {ATTESTATION_LABELS[entry.attestation]}',
                 f'- **Producer:** {_md_code_span(entry.producer)}',
-                f'- **Summary:** {_md_inline(entry.summary)}',
+                f'- **Summary:** {_md_inline(rendered_summary)}',
             ])
             is_conv_entry = entry.entry_type in ('conversation_linked', 'conversation_unlinked')
             for key, label, val in _detail_pairs(entry):
+                rendered_val = _segments_to_text(_entry_detail_segments(entry, key, val, entry_redactions))
                 if key == 'source_path' and is_conv_entry:
-                    _append_md_source_path(out, label, val)
-                elif '\n' in val:
+                    _append_md_source_path(out, label, rendered_val)
+                elif '\n' in rendered_val:
                     out.append(f'- **{label}:**')
                     out.append('')
-                    out.append(_md_verbatim_block(val) if is_conv_entry else _md_blockquote(val))
+                    out.append(_md_verbatim_block(rendered_val) if is_conv_entry else _md_blockquote(rendered_val))
                 else:
-                    out.append(f'- **{label}:** {_md_inline(val)}')
+                    out.append(f'- **{label}:** {_md_inline(rendered_val)}')
             out.extend([
                 f'- **Previous hash:** {_md_code_span(entry.prev_hash)}',
                 f'- **Content hash:** {_md_code_span(entry.content_hash)}',
@@ -717,7 +2309,12 @@ def render_markdown(
         out.extend(['### Detected integrity issues', ''])
         for issue in verification.issues:
             loc = f' (line {issue.line})' if issue.line is not None else ''
-            out.append(f'- {_md_code_span(issue.code)}{loc}: {_md_inline(issue.message)}')
+            msg = (
+                _scrub_tampered_diagnostic_message(issue.message, known_conv_ids)
+                if withhold_content
+                else issue.message
+            )
+            out.append(f'- {_md_code_span(issue.code)}{loc}: {_md_inline(msg)}')
         out.append('')
 
     return '\n'.join(out)
@@ -752,6 +2349,9 @@ _HTML_STYLES = """\
   --system-border: #595954;
   --system-badge-bg: #e6e6e1;
   --system-badge-ink: #1b1a18;
+  --redact-bg: #f6e7c8;
+  --redact-border: #8a4b08;
+  --redact-ink: #4a2400;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -782,6 +2382,9 @@ _HTML_STYLES = """\
     --system-border: #a5a8ad;
     --system-badge-bg: #323438;
     --system-badge-ink: #f3f1eb;
+    --redact-bg: #3b2a0e;
+    --redact-border: #f0b860;
+    --redact-ink: #ffe7bf;
   }
 }
 * { box-sizing: border-box; }
@@ -854,6 +2457,32 @@ h4 { font-size: 1.02rem; line-height: 1.35; margin: 0.75rem 0 0.35rem; }
   background: var(--surface);
   border: 1px solid var(--line);
   border-left: 4px solid var(--accent);
+}
+.redaction-notice {
+  margin: 1rem 0;
+  padding: 0.9rem 1rem;
+  background: var(--redact-bg);
+  color: var(--redact-ink);
+  border: 1px solid var(--redact-border);
+  border-left: 4px solid var(--redact-border);
+}
+.redaction-notice h2 {
+  font-size: 1.08rem;
+  margin: 0 0 0.4rem;
+}
+.redaction-notice ul {
+  margin: 0.5rem 0 0;
+  padding-left: 1.25rem;
+}
+.redaction-marker {
+  display: inline;
+  padding: 0.04rem 0.3rem;
+  border: 1px solid var(--redact-border);
+  border-radius: 3px;
+  background: var(--redact-bg);
+  color: var(--redact-ink);
+  font-weight: 600;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 .multiline { white-space: pre-wrap; margin: 0.25rem 0 0; }
 dl.meta-list {
@@ -1021,12 +2650,19 @@ footer {
 @media (forced-colors: active) {
   .badge,
   .speaker-badge,
+  .redaction-marker,
+  .redaction-notice,
   article.entry-card,
   article.conversation-card,
   article.transcript-turn,
   .alert-banner,
   .policy-box {
     border: 1px solid CanvasText;
+  }
+  .redaction-marker,
+  .redaction-notice {
+    background: Canvas;
+    color: CanvasText;
   }
   article.transcript-turn--user {
     border-left: 6px solid Highlight;
@@ -1062,6 +2698,9 @@ footer {
     --system-border: #555555;
     --system-badge-bg: #f2f2f2;
     --system-badge-ink: #000000;
+    --redact-bg: #f2f2f2;
+    --redact-border: #000000;
+    --redact-ink: #000000;
   }
   .skip-link, nav { display: none !important; }
   body { background: #ffffff; color: #000000; }
@@ -1076,10 +2715,20 @@ footer {
     margin-left: 0;
     margin-right: 0;
   }
-  article.entry-card, .policy-box, .alert-banner {
+  article.entry-card, .policy-box, .alert-banner, .redaction-notice {
     background: #ffffff;
+    color: #000000;
     border: 1px solid #666666;
     break-inside: avoid;
+  }
+  .redaction-notice {
+    border: 1px solid #000000;
+    border-left: 4px solid #000000;
+  }
+  .redaction-marker {
+    background: #f2f2f2;
+    color: #000000;
+    border: 1px solid #000000;
   }
   article.conversation-card {
     background: #ffffff;
@@ -1121,6 +2770,44 @@ def _html_code(value: str) -> _TrustedHtml:
     return _TrustedHtml(f'<code>{_esc(value)}</code>')
 
 
+def _html_segments(segments: Sequence[RedactedSegment]) -> _TrustedHtml:
+    """Render plain-text and visible-redaction segments with complete HTML escaping."""
+    parts: list[str] = []
+    for seg in segments:
+        if seg.kind == 'redaction':
+            ids_attr = ','.join(seg.redaction_ids)
+            parts.append(
+                f'<span class="redaction-marker" data-redaction-ids="{_esc(ids_attr)}">{_esc(seg.text)}</span>'
+            )
+        else:
+            parts.append(_esc(seg.text))
+    return _TrustedHtml(''.join(parts))
+
+
+def _html_value_from_segments(segments: Sequence[RedactedSegment]) -> _TrustedHtml:
+    rendered = _html_segments(segments)
+    if any('\n' in seg.text for seg in segments if seg.kind == 'text'):
+        return _TrustedHtml(f'<p class="multiline">{rendered.html}</p>')
+    return rendered
+
+
+def _html_code_segments(segments: Sequence[RedactedSegment]) -> _TrustedHtml:
+    parts: list[str] = []
+    for seg in segments:
+        if seg.kind == 'redaction':
+            ids_attr = ','.join(seg.redaction_ids)
+            parts.append(
+                f'<span class="redaction-marker" data-redaction-ids="{_esc(ids_attr)}">{_esc(seg.text)}</span>'
+            )
+        elif seg.text:
+            parts.append(f'<code>{_esc(seg.text)}</code>')
+    return _TrustedHtml(''.join(parts))
+
+
+def _has_redaction_segment(segments: Sequence[RedactedSegment]) -> bool:
+    return any(seg.kind == 'redaction' for seg in segments)
+
+
 def _html_dl(pairs: list[tuple[str, str | _TrustedHtml]]) -> str:
     rows: list[str] = ['<dl class="meta-list">']
     for label, value in pairs:
@@ -1141,21 +2828,59 @@ def _render_html_entry(
     heading_level: int,
     anchor_id: str | None = None,
     include_hashes: bool = False,
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]] | None = None,
+    detail_redacted_ids: frozenset[str] | None = None,
+    withhold_content: bool = False,
 ) -> str:
+    entry_map = entry_redactions or {}
     tag = f'h{heading_level}'
     heading_id = f'{anchor_id}-heading' if anchor_id else ''
     heading_attr = f' id="{_esc(heading_id)}"' if heading_id else ''
     article_attr = f' aria-labelledby="{_esc(heading_id)}"' if heading_id else ''
     li_attr = f' id="{_esc(anchor_id)}"' if anchor_id else ''
 
+    if withhold_content:
+        heading_html = _esc(f'Entry {entry.seq}: {entry_type_label(entry.entry_type)}')
+        badges = [CATEGORY_LABELS[entry.category]]
+        pairs: list[tuple[str, str | _TrustedHtml]] = [
+            ('Sequence', f'#{entry.seq}'),
+            ('Recorded (UTC)', _html_time(entry.timestamp)),
+            ('Producer', _html_code(entry.producer)),
+            ('Content', _TAMPERED_ENTRY_WITHHELD_NOTICE),
+        ]
+        if include_hashes:
+            pairs.append(('Entry ID', _html_code(entry.entry_id)))
+            pairs.append(('Previous hash', _html_code(entry.prev_hash)))
+            pairs.append(('Content hash', _html_code(entry.content_hash)))
+        badge_html = ''.join(f'<span class="badge">{_esc(b)}</span>' for b in badges)
+        return (
+            f'<li{li_attr}><article class="entry-card"{article_attr}>'
+            f'<{tag}{heading_attr}>{heading_html}</{tag}>'
+            f'<div class="badge-row">{badge_html}</div>'
+            f'{_html_dl(pairs)}'
+            '</article></li>'
+        )
+
     if entry.entry_type == 'manual_ai_entry':
-        tool = _detail_str(entry.details, 'tool', 'Manual AI entry')
-        event_date = _detail_str(entry.details, 'event_date')
-        heading_text = f'Entry {entry.seq}: {tool}' + (f' ({event_date})' if event_date else '')
+        raw_tool = _detail_str(entry.details, 'tool', 'Manual AI entry')
+        raw_date = _detail_str(entry.details, 'event_date')
+        tool_segs = _entry_detail_segments(entry, 'tool', raw_tool, entry_map)
+        date_segs = _entry_detail_segments(entry, 'event_date', raw_date, entry_map) if raw_date else []
+        heading_parts: list[RedactedSegment] = [
+            RedactedSegment(kind='text', text=f'Entry {entry.seq}: '),
+            *(tool_segs or [RedactedSegment(kind='text', text='Manual AI entry')]),
+        ]
+        if date_segs:
+            heading_parts.extend([
+                RedactedSegment(kind='text', text=' ('),
+                *date_segs,
+                RedactedSegment(kind='text', text=')'),
+            ])
+        heading_html = _html_segments(heading_parts).html
     elif entry.actor.kind == 'agent':
-        heading_text = f'Entry {entry.seq}: {entry_type_label(entry.entry_type)} — {entry.actor.name}'
+        heading_html = _esc(f'Entry {entry.seq}: {entry_type_label(entry.entry_type)} — {entry.actor.name}')
     else:
-        heading_text = f'Entry {entry.seq}: {entry_type_label(entry.entry_type)} — {_actor_display(entry)}'
+        heading_html = _esc(f'Entry {entry.seq}: {entry_type_label(entry.entry_type)} — {_actor_display(entry)}')
 
     badges = [
         CATEGORY_LABELS[entry.category],
@@ -1166,20 +2891,38 @@ def _render_html_entry(
     elif entry.attestation == 'user_attested':
         badges.append('Attested by author')
 
+    summary_segs = _entry_summary_segments(entry, entry_map, detail_redacted_ids)
     pairs: list[tuple[str, str | _TrustedHtml]] = [
         ('Sequence', f'#{entry.seq}'),
         ('Recorded (UTC)', _html_time(entry.timestamp)),
         ('Actor', _actor_display(entry)),
         ('Attestation', ATTESTATION_LABELS[entry.attestation]),
         ('Producer', _html_code(entry.producer)),
-        ('Summary', entry.summary),
+        ('Summary', _html_value_from_segments(summary_segs)),
     ]
 
-    code_detail_keys = {'conversation_id', 'content_sha256', 'source_path', 'archive_relpath', 'source_session_id'}
+    code_detail_keys = {
+        'conversation_id',
+        'content_sha256',
+        'source_path',
+        'archive_relpath',
+        'source_session_id',
+        'redaction_id',
+        'entry_id',
+        'span_sha256',
+        'field',
+        'export_scope',
+    }
     time_detail_keys = {'event_date', 'imported_at'}
     for key, label, val in _detail_pairs(entry):
         raw_val = entry.details.get(key)
-        if key in time_detail_keys and isinstance(raw_val, str) and raw_val.strip():
+        detail_segs = _entry_detail_segments(entry, key, val, entry_map)
+        if _has_redaction_segment(detail_segs):
+            if key in code_detail_keys:
+                pairs.append((label, _html_code_segments(detail_segs)))
+            else:
+                pairs.append((label, _html_value_from_segments(detail_segs)))
+        elif key in time_detail_keys and isinstance(raw_val, str) and raw_val.strip():
             pairs.append((label, _html_time(raw_val.strip())))
         elif key in code_detail_keys and isinstance(raw_val, str) and raw_val.strip():
             pairs.append((label, _html_code(raw_val if key == 'source_path' else raw_val.strip())))
@@ -1194,7 +2937,7 @@ def _render_html_entry(
     badge_html = ''.join(f'<span class="badge">{_esc(b)}</span>' for b in badges)
     return (
         f'<li{li_attr}><article class="entry-card"{article_attr}>'
-        f'<{tag}{heading_attr}>{_esc(heading_text)}</{tag}>'
+        f'<{tag}{heading_attr}>{heading_html}</{tag}>'
         f'<div class="badge-row">{badge_html}</div>'
         f'{_html_dl(pairs)}'
         '</article></li>'
@@ -1204,9 +2947,12 @@ def _render_html_entry(
 def _render_html_turn(
     turn: ConversationTurn,
     *,
+    conversation_id: str,
     conv_index: int,
     author_label: str,
+    turn_redactions: dict[tuple[str, int, str], list[ActiveRedaction]] | None = None,
 ) -> str:
+    turn_map = turn_redactions or {}
     turn_id = f'conv-{conv_index}-turn-{turn.index}'
     heading_id = f'{turn_id}-heading'
     role = turn.speaker_role if turn.speaker_role in ('user', 'assistant', 'tool', 'system') else 'system'
@@ -1223,25 +2969,35 @@ def _render_html_turn(
 
     body_parts: list[str] = []
     if turn.text:
-        normalized_text = turn.text.replace('\r\n', '\n').replace('\r', '\n')
-        body_parts.append(f'<div class="turn-text">{_esc(normalized_text)}</div>')
+        text_segs, _ = apply_redactions_to_segments(
+            turn.text,
+            turn_map.get((conversation_id, turn.index, 'text'), []),
+        )
+        body_parts.append(f'<div class="turn-text">{_html_segments(text_segs).html}</div>')
     if turn.thinking:
-        normalized_thinking = turn.thinking.replace('\r\n', '\n').replace('\r', '\n')
+        thinking_segs, _ = apply_redactions_to_segments(
+            turn.thinking,
+            turn_map.get((conversation_id, turn.index, 'thinking'), []),
+        )
         body_parts.append(
             '<div class="turn-subblock">'
             '<p class="turn-sublabel"><strong>Model reasoning / thinking</strong></p>'
-            f'<div class="turn-text">{_esc(normalized_thinking)}</div>'
+            f'<div class="turn-text">{_html_segments(thinking_segs).html}</div>'
             '</div>'
         )
     if turn.tool_calls:
         call_items: list[str] = []
-        for call in turn.tool_calls:
+        for call_idx, call in enumerate(turn.tool_calls):
             call_name = str(call.get('name') or 'tool')
             call_id = str(call.get('call_id') or '')
             id_html = f' (<code>{_esc(call_id)}</code>)' if call_id else ''
             args_html = ''
             if 'args' in call and call['args'] is not None:
-                args_html = f'<pre class="turn-tool-args">{_esc(_format_tool_call_args(call["args"]))}</pre>'
+                args_segs, _ = apply_redactions_to_segments(
+                    _format_tool_call_args(call['args']),
+                    turn_map.get((conversation_id, turn.index, f'tool_call.{call_idx}.args'), []),
+                )
+                args_html = f'<pre class="turn-tool-args">{_html_segments(args_segs).html}</pre>'
             call_items.append(f'<li><code>{_esc(call_name)}</code>{id_html}{args_html}</li>')
         body_parts.append(
             '<div class="turn-subblock">'
@@ -1290,11 +3046,52 @@ def _render_html_conversation(
     *,
     index: int,
     author_label: str,
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]] | None = None,
+    turn_redactions: dict[tuple[str, int, str], list[ActiveRedaction]] | None = None,
+    withhold_content: bool = False,
 ) -> str:
+    entry_map = entry_redactions or {}
     conv_anchor = f'linked-conversation-{index}'
     heading_id = f'{conv_anchor}-heading'
     fmt_label = conversation_format_label(conv.format)
-    heading_text = f'Conversation {index}: {conv.title} ({fmt_label})'
+
+    if withhold_content:
+        heading_html = _esc(f'Conversation {index} ({fmt_label})')
+        badges = [fmt_label]
+        if conv.integrity_error:
+            badges.append('Archive integrity warning')
+        pairs: list[tuple[str, str | _TrustedHtml]] = [
+            ('Transcript format', fmt_label),
+            ('Content', _TAMPERED_TRANSCRIPT_WITHHELD_NOTICE),
+        ]
+        transcript_html = ''
+        if conv.integrity_error:
+            transcript_html = (
+                '<div class="alert-banner" role="alert">'
+                f'<strong>Archive integrity warning:</strong> {_esc(_TAMPERED_ARCHIVE_WITHHELD_NOTICE)}'
+                '</div>'
+            )
+        badge_html = ''.join(f'<span class="badge">{_esc(b)}</span>' for b in badges)
+        return (
+            f'<li id="{_esc(conv_anchor)}">'
+            f'<article class="conversation-card" aria-labelledby="{_esc(heading_id)}">'
+            f'<h3 id="{_esc(heading_id)}">{heading_html}</h3>'
+            f'<div class="badge-row">{badge_html}</div>'
+            f'{_html_dl(pairs)}'
+            f'{transcript_html}'
+            '</article></li>'
+        )
+
+    title_segs, _ = apply_redactions_to_segments(
+        conv.title,
+        entry_map.get((conv.linked_entry_id, 'details.title'), []) if conv.linked_entry_id else [],
+    )
+    title_plain = _segments_to_text(title_segs) or conv.title
+    heading_html = _html_segments([
+        RedactedSegment(kind='text', text=f'Conversation {index}: '),
+        *(title_segs or [RedactedSegment(kind='text', text=conv.title)]),
+        RedactedSegment(kind='text', text=f' ({fmt_label})'),
+    ]).html
 
     badges = [fmt_label]
     if conv.integrity_error:
@@ -1323,19 +3120,41 @@ def _render_html_conversation(
     else:
         linked_display = f'#{conv.linked_seq} ({conv.linked_by})'
 
+    def _conv_code_value(raw_val: str, detail_key: str, *, empty_label: str = 'Not recorded') -> str | _TrustedHtml:
+        if not raw_val.strip():
+            return empty_label
+        reds = entry_map.get((conv.linked_entry_id, f'details.{detail_key}'), []) if conv.linked_entry_id else []
+        segs, _ = apply_redactions_to_segments(raw_val, reds)
+        if _has_redaction_segment(segs):
+            return _html_code_segments(segs)
+        return _html_code(raw_val)
+
+    def _conv_time_value(raw_val: str, detail_key: str) -> str | _TrustedHtml:
+        if not raw_val.strip():
+            return 'Not recorded'
+        reds = entry_map.get((conv.linked_entry_id, f'details.{detail_key}'), []) if conv.linked_entry_id else []
+        segs, _ = apply_redactions_to_segments(raw_val, reds)
+        if _has_redaction_segment(segs):
+            return _html_value_from_segments(segs)
+        return _html_time(raw_val.strip())
+
     pairs: list[tuple[str, str | _TrustedHtml]] = [
-        ('Conversation ID', _html_code(conv.conversation_id)),
+        ('Conversation ID', _conv_code_value(conv.conversation_id, 'conversation_id', empty_label='')),
         ('Transcript format', fmt_label),
-        ('Original source path', _html_code(conv.source_path) if conv.source_path.strip() else 'Not recorded'),
-        ('Content SHA-256', _html_code(conv.content_sha256) if conv.content_sha256.strip() else 'Not recorded'),
+        ('Original source path', _conv_code_value(conv.source_path, 'source_path')),
+        ('Content SHA-256', _conv_code_value(conv.content_sha256, 'content_sha256')),
         ('Byte size', f'{conv.byte_size:,} bytes'),
-        ('Imported (UTC)', _html_time(conv.imported_at.strip()) if conv.imported_at.strip() else 'Not recorded'),
+        ('Imported (UTC)', _conv_time_value(conv.imported_at, 'imported_at')),
         ('Linked in entry', linked_display),
     ]
     if conv.source_session_id:
-        pairs.append(('Source session ID', _html_code(conv.source_session_id)))
+        pairs.append(('Source session ID', _conv_code_value(conv.source_session_id, 'source_session_id')))
     if conv.link_note:
-        pairs.append(('Link note', conv.link_note))
+        note_segs, _ = apply_redactions_to_segments(
+            conv.link_note,
+            entry_map.get((conv.linked_entry_id, 'details.note'), []) if conv.linked_entry_id else [],
+        )
+        pairs.append(('Link note', _html_value_from_segments(note_segs)))
 
     transcript_html = ''
     if conv.integrity_error:
@@ -1351,11 +3170,17 @@ def _render_html_conversation(
         pairs.append(('Transcript records', _transcript_records_summary(parsed)))
         if parsed.turns:
             turns_html = '\n'.join(
-                _render_html_turn(turn, conv_index=index, author_label=author_label)
+                _render_html_turn(
+                    turn,
+                    conversation_id=conv.conversation_id,
+                    conv_index=index,
+                    author_label=author_label,
+                    turn_redactions=turn_redactions,
+                )
                 for turn in parsed.turns
             )
             transcript_html = (
-                f'<ol class="transcript-turns" aria-label="Full transcript for {_esc(conv.title)}">'
+                f'<ol class="transcript-turns" aria-label="Full transcript for {_esc(title_plain)}">'
                 f'{turns_html}</ol>'
             )
         else:
@@ -1368,7 +3193,7 @@ def _render_html_conversation(
     return (
         f'<li id="{_esc(conv_anchor)}">'
         f'<article class="conversation-card" aria-labelledby="{_esc(heading_id)}">'
-        f'<h3 id="{_esc(heading_id)}">{_esc(heading_text)}</h3>'
+        f'<h3 id="{_esc(heading_id)}">{heading_html}</h3>'
         f'<div class="badge-row">{badge_html}</div>'
         f'{_html_dl(pairs)}'
         f'{transcript_html}'
@@ -1382,9 +3207,30 @@ def render_html(
     *,
     context: ExportContext | None = None,
     linked_conversations: list[LinkedConversationExport] | None = None,
+    export_scope: str | None = None,
 ) -> str:
     """Render a standalone, self-contained, screen-reader-friendly semantic HTML timeline."""
     ctx = context or ExportContext(project_id=verification.record_id)
+    conversations = list(linked_conversations or [])
+    withhold_content = is_entry_chain_tampered(verification)
+    raw_scope = export_scope if export_scope is not None else ctx.export_scope
+    rendered_conv_ids = (
+        set()
+        if withhold_content
+        else {conv.conversation_id for conv in conversations if conv.parsed is not None}
+    )
+    if withhold_content:
+        resolved_scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else GLOBAL_EXPORT_SCOPE
+        matching_redactions: list[ActiveRedaction] = []
+    else:
+        resolved_scope, matching_redactions = redactions_for_export(
+            entries,
+            export_scope=raw_scope,
+            linked_conversation_ids=rendered_conv_ids,
+        )
+    entry_redactions, turn_redactions, detail_redacted_ids = _build_redaction_indexes(matching_redactions)
+    known_conv_ids = _collect_known_conversation_ids(entries, conversations) if withhold_content else set()
+
     title = ctx.project_title.strip() or ctx.project_id
     generated_at = ctx.generated_at or utc_now()
     stats = summarize_entries(entries)
@@ -1399,7 +3245,15 @@ def render_html(
         for e in ai_entries
         if e.entry_type not in ('manual_ai_entry', 'conversation_linked', 'conversation_unlinked')
     ]
-    conversations = list(linked_conversations or [])
+    redacted_manual_tools = (
+        []
+        if withhold_content
+        else sorted({
+            _segments_to_text(_entry_detail_segments(e, 'tool', str(e.details.get('tool') or ''), entry_redactions)).strip()
+            for e in manual_ai_entries
+            if isinstance(e.details.get('tool'), str) and str(e.details.get('tool')).strip()
+        })
+    )
 
     header_pairs: list[tuple[str, str | _TrustedHtml]] = [
         ('Project ID', _html_code(ctx.project_id)),
@@ -1410,18 +3264,60 @@ def render_html(
         ('Integrity status', _verification_label(verification)),
         ('Recorded entries', str(stats['total_entries'])),
         ('Currently linked conversations', str(len(conversations))),
+    ])
+    if resolved_scope != GLOBAL_EXPORT_SCOPE or matching_redactions:
+        header_pairs.append(('Export scope', _export_scope_label(resolved_scope)))
+    if matching_redactions:
+        unit = 'redaction' if len(matching_redactions) == 1 else 'redactions'
+        header_pairs.append((
+            'Visible export redactions',
+            f'{len(matching_redactions)} active {unit} applied in this export '
+            '(originals remain intact in the private hash chain)',
+        ))
+    header_pairs.extend([
         ('Head SHA-256 hash', _html_code(verification.head_hash)),
         ('Exported (UTC)', _html_time(generated_at)),
     ])
 
     alert_html = ''
     if not verification.valid:
-        alert_html = (
-            '<div class="alert-banner" role="alert">'
-            '<strong>Integrity warning:</strong> Hash-chain verification failed for this project work record. '
-            'The entries or archived transcripts below may have been altered, removed, inserted, or reordered. '
-            'Review the Integrity and verification section for exact details.'
-            '</div>'
+        if withhold_content:
+            alert_html = (
+                '<div class="alert-banner" role="alert">'
+                '<strong>Integrity warning:</strong> Hash-chain verification failed for this project work record. '
+                'Entry content and linked conversation transcripts are withheld from this export because '
+                'chain integrity failed and active redactions cannot be verified. '
+                'Review the Integrity and verification section for exact details.'
+                '</div>'
+            )
+        else:
+            alert_html = (
+                '<div class="alert-banner" role="alert">'
+                '<strong>Integrity warning:</strong> Hash-chain verification failed for this project work record. '
+                'The entries or archived transcripts below may have been altered, removed, inserted, or reordered. '
+                'Review the Integrity and verification section for exact details.'
+                '</div>'
+            )
+
+    redaction_notice_html = ''
+    if matching_redactions:
+        redaction_lis = ''.join(
+            '<li>'
+            f'<strong>Entry #{item.seq}</strong> '
+            f'({_html_time(item.timestamp).html}, {_esc(item.actor_name)}, '
+            f'scope {_html_code(item.export_scope).html}): '
+            f'{_esc(_redaction_target_summary(item))}'
+            + (f' — Reason: {_esc(item.reason)}' if item.reason else '')
+            + '</li>'
+            for item in matching_redactions
+        )
+        redaction_notice_html = (
+            '<aside class="redaction-notice" aria-labelledby="redaction-notice-heading">'
+            '<h2 id="redaction-notice-heading">Visible export redactions applied</h2>'
+            '<p>Spans replaced below are visibly marked for this export. Each redaction is recorded as a '
+            'hash-chained entry; original bytes remain intact in the private work record and archived transcripts.</p>'
+            f'<ul>{redaction_lis}</ul>'
+            '</aside>'
         )
 
     policy_html = ''
@@ -1451,7 +3347,14 @@ def render_html(
 
     if author_entries:
         author_items_html = '<ol class="entry-list">' + '\n'.join(
-            _render_html_entry(e, heading_level=3, anchor_id=f'author-entry-{idx}')
+            _render_html_entry(
+                e,
+                heading_level=3,
+                anchor_id=f'author-entry-{idx}',
+                entry_redactions=entry_redactions,
+                detail_redacted_ids=detail_redacted_ids,
+                withhold_content=withhold_content,
+            )
             for idx, e in enumerate(author_entries, start=1)
         ) + '</ol>'
     else:
@@ -1466,15 +3369,22 @@ def render_html(
     ]
     if stats['conversation_link_event_count']:
         ai_meta.append(('Conversation link / unlink events', str(stats['conversation_link_event_count'])))
-    if stats['manual_tools']:
-        ai_meta.append(('Manual AI tools noted', ', '.join(stats['manual_tools'])))
+    if redacted_manual_tools:
+        ai_meta.append(('Manual AI tools noted', ', '.join(redacted_manual_tools)))
     if stats['named_agents']:
         ai_meta.append(('Named agents recorded', ', '.join(stats['named_agents'])))
 
     ai_body_parts: list[str] = []
     if manual_ai_entries:
         manual_items = '\n'.join(
-            _render_html_entry(e, heading_level=4, anchor_id=f'manual-ai-entry-{idx}')
+            _render_html_entry(
+                e,
+                heading_level=4,
+                anchor_id=f'manual-ai-entry-{idx}',
+                entry_redactions=entry_redactions,
+                detail_redacted_ids=detail_redacted_ids,
+                withhold_content=withhold_content,
+            )
             for idx, e in enumerate(manual_ai_entries, start=1)
         )
         ai_body_parts.append(
@@ -1485,7 +3395,14 @@ def render_html(
         )
     if agent_entries:
         agent_items = '\n'.join(
-            _render_html_entry(e, heading_level=4, anchor_id=f'agent-entry-{idx}')
+            _render_html_entry(
+                e,
+                heading_level=4,
+                anchor_id=f'agent-entry-{idx}',
+                entry_redactions=entry_redactions,
+                detail_redacted_ids=detail_redacted_ids,
+                withhold_content=withhold_content,
+            )
             for idx, e in enumerate(agent_entries, start=1)
         )
         ai_body_parts.append(
@@ -1496,7 +3413,14 @@ def render_html(
         )
     if conversation_events:
         conv_event_items = '\n'.join(
-            _render_html_entry(e, heading_level=4, anchor_id=f'conversation-event-{idx}')
+            _render_html_entry(
+                e,
+                heading_level=4,
+                anchor_id=f'conversation-event-{idx}',
+                entry_redactions=entry_redactions,
+                detail_redacted_ids=detail_redacted_ids,
+                withhold_content=withhold_content,
+            )
             for idx, e in enumerate(conversation_events, start=1)
         )
         ai_body_parts.append(
@@ -1511,7 +3435,14 @@ def render_html(
     # Section 3: Linked agent conversations IN FULL (THIRD).
     if conversations:
         conversations_html = '<ol class="conversation-list">' + '\n'.join(
-            _render_html_conversation(conv, index=idx, author_label=ctx.author_label)
+            _render_html_conversation(
+                conv,
+                index=idx,
+                author_label=ctx.author_label,
+                entry_redactions=entry_redactions,
+                turn_redactions=turn_redactions,
+                withhold_content=withhold_content,
+            )
             for idx, conv in enumerate(conversations, start=1)
         ) + '</ol>'
     elif conversation_events:
@@ -1525,7 +3456,15 @@ def render_html(
     # Section 4: Complete evidence timeline (FOURTH).
     if entries:
         timeline_html = '<ol class="entry-list">' + '\n'.join(
-            _render_html_entry(e, heading_level=3, anchor_id=f'entry-{idx}', include_hashes=True)
+            _render_html_entry(
+                e,
+                heading_level=3,
+                anchor_id=f'entry-{idx}',
+                include_hashes=True,
+                entry_redactions=entry_redactions,
+                detail_redacted_ids=detail_redacted_ids,
+                withhold_content=withhold_content,
+            )
             for idx, e in enumerate(entries, start=1)
         ) + '</ol>'
     else:
@@ -1547,7 +3486,13 @@ def render_html(
         issue_lis = ''.join(
             f'<li><code>{_esc(issue.code)}</code>'
             + (f' (line {issue.line})' if issue.line is not None else '')
-            + f': {_esc(issue.message)}</li>'
+            + ': '
+            + _esc(
+                _scrub_tampered_diagnostic_message(issue.message, known_conv_ids)
+                if withhold_content
+                else issue.message
+            )
+            + '</li>'
             for issue in verification.issues
         )
         issues_html = (
@@ -1573,6 +3518,7 @@ def render_html(
 <h1>Project work record: {_esc(title)}</h1>
 {_html_dl(header_pairs)}
 {alert_html}
+{redaction_notice_html}
 {policy_html}
 </header>
 <nav aria-label="Work record sections">

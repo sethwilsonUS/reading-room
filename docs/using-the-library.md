@@ -134,9 +134,12 @@ A **Project work record** is a private, append-only, SHA-256 hash-chained log st
 - **Selections, verifications, and notes in a Project context:** When you create a source selection, verify a quotation or citation locator, save verified citation/bibliography details, or record a research note linked to an enabled Project, the library appends a library-recorded entry under **Author's work** attributed to the author.
 - A **Manual AI entry** records AI use on a platform that left no importable trace (date, tool, and description). It is explicitly labelled as attested by the author, not verified by the library.
 - **Linked agent conversations** import whole Antigravity full transcripts (`transcript_full.jsonl`; compact `transcript.jsonl` logs carrying `truncated_fields` are rejected so conversations are never silently excerpted) or Codex session logs (`*.jsonl`) byte-for-byte into private `.library/work-records/_conversations/` storage with source path, SHA-256 hash, byte size, and UTC import time. One archived conversation can link to several projects; unlinking appends a hash-chained unlink entry without deleting the archived copy. Exports include every currently linked conversation in full with author prompts visually and structurally distinguished from assistant responses and harness-injected context.
+- **Visible export redactions** append a hash-chained `redaction` entry referencing an exact character span on an existing entry (`summary` or `details.<key>`) or linked conversation turn (`text`, `thinking`, or `tool_call.<index>.args`), with an optional reason and export scope (`all` or a named export label such as `instructor-share`). Original bytes stay intact in the hash chain and archived transcripts, `verify` still passes, and exports replace only the redacted span with a visible screen-reader-readable marker (such as `[Redacted by Author: reason]`). Removing a redaction appends a chained `redaction_removed` entry without altering earlier entries.
+- **Retention and explicit deletion:** Project work records are never deleted automatically, and index rebuilds, storage compaction, backups, pausing, and archiving never prune them. You can set an optional `retain_until` date (`YYYY-MM-DD`) on a Course (inherited by its projects) or on an individual Project to track the end of a term and appeal window. Deleting a work record always requires explicit confirmation (typing the project ID in the UI dialog or passing `--confirm-delete PROJECT_ID` in the CLI); for Course projects inside a configured retention window—or when no retention end date is set yet—confirmation names the specific academic-record risk and requires explicit acknowledgment. Deleting a project's work record removes only that project's chain files while keeping the Project itself and any shared archived conversations intact.
 - Pausing a Project work record stops new recording while keeping all existing entries and archived conversations intact, verifiable, and exportable.
 
 ```sh
+./bin/library course update COURSE_ID --retain-until 2027-06-30 --json
 ./bin/library work-record show PROJECT_ID --json
 ./bin/library work-record enable PROJECT_ID --json
 ./bin/library work-record mark-read PROJECT_ID --unit UNIT_ID --note 'Read closely for seminar.' --json
@@ -147,12 +150,16 @@ A **Project work record** is a private, append-only, SHA-256 hash-chained log st
 ./bin/library work-record link-conversation --conversation CONVERSATION_ID --project PROJECT_ID --project OTHER_PROJECT_ID --json
 ./bin/library work-record unlink-conversation --conversation CONVERSATION_ID --project PROJECT_ID --reason 'Moved to other essay' --json
 ./bin/library work-record list-conversations PROJECT_ID --json
+./bin/library work-record redact PROJECT_ID --entry ENTRY_ID --field details.description --start 0 --end 14 --reason 'Personal detail' --export-scope all --json
+./bin/library work-record redact PROJECT_ID --conversation CONVERSATION_ID --turn 1 --field text --start 20 --end 32 --reason 'Private callback' --export-scope instructor-share --json
+./bin/library work-record unredact PROJECT_ID --redaction REDACTION_ID --reason 'Safe to share' --json
 ./bin/library work-record verify PROJECT_ID --json
-./bin/library work-record export PROJECT_ID --format html --output work-record.html --json
+./bin/library work-record export PROJECT_ID --format html --export-scope instructor-share --output work-record.html --json
 ./bin/library work-record export PROJECT_ID --format markdown --output work-record.md --json
+./bin/library work-record delete PROJECT_ID --confirm-delete PROJECT_ID --acknowledge-retention-risk --json
 ```
 
-You can also pass `--project PROJECT_ID` on `create-selection`, `annotate`, `correction apply`, `usage record`, and verified `cite` / `cite-unit` / `cite-selection` commands to record those author actions when the project's work record is enabled. You can manage the same controls—selecting an active project while reading or citing, toggling recording, importing and linking or unlinking agent conversations, adding Manual AI entries, verifying the hash chain, and exporting HTML or Markdown timelines—in the browser interface. Work records and archived transcripts remain in private `.library` state, survive rebuilds and storage compaction, and are included when you back up your books directory and `.library`.
+You can also pass `--project PROJECT_ID` on `create-selection`, `annotate`, `correction apply`, `usage record`, and verified `cite` / `cite-unit` / `cite-selection` commands to record those author actions when the project's work record is enabled. You can manage the same controls—selecting an active project while reading or citing, toggling recording, importing and linking or unlinking agent conversations, adding Manual AI entries, recording or removing visible export redactions, verifying the hash chain, exporting HTML or Markdown timelines (with an optional export scope), and explicitly deleting a work record with a confirmation dialog—in the browser interface under **Courses & projects**. Work records and archived transcripts remain in private `.library` state, survive rebuilds and storage compaction, and are included when you back up your books directory and `.library`.
 
 ## Record research use deliberately
 

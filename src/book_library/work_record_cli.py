@@ -12,7 +12,8 @@ from typing import Any
 
 from .agent_checkpoint import assert_author_only_cli, resolve_agent_cli_checkpoint
 from .ai_policy import read_strict_text, validate_json_depth
-from .work_record import ACTOR_KINDS, Actor, CATEGORIES
+from .work_record import ACTOR_KINDS, Actor, CATEGORIES, GLOBAL_EXPORT_SCOPE
+from .work_records import evaluate_work_record_retention
 
 MAX_TEXT_FILE_BYTES = 200_000
 _DARWIN_RENAME_EXCL = 0x00000004
@@ -111,7 +112,7 @@ def _write_export_file(path: Path, content: str) -> int:
 def add_parsers(subparsers):
     wr = subparsers.add_parser(
         'work-record',
-        help='Inspect, enable, record into, import/link conversations for, verify, or export a Project work record',
+        help='Inspect, enable, record into, import/link conversations, redact, verify, export, or explicitly delete a Project work record',
     )
     wr.add_argument(
         'action',
@@ -128,8 +129,11 @@ def add_parsers(subparsers):
             'link-conversation',
             'unlink-conversation',
             'list-conversations',
+            'redact',
+            'unredact',
             'verify',
             'export',
+            'delete',
         ],
         help='Work-record action to run',
     )
@@ -142,10 +146,17 @@ def add_parsers(subparsers):
     wr.add_argument('--locator', default=None, help='Optional JSON verified locator object (verify-quotation)')
     wr.add_argument('--project', dest='projects', action='append', default=[], help='Project ID to link/unlink (repeatable for multi-project linking)')
     wr.add_argument('--file', dest='conversation_file', type=Path, default=None, help='Path to full Antigravity transcript_full.jsonl or Codex session JSONL file (import-conversation)')
-    wr.add_argument('--conversation', dest='conversation_id', default=None, help='Archived conversation ID (link-conversation / unlink-conversation)')
+    wr.add_argument('--conversation', dest='conversation_id', default=None, help='Archived conversation ID (link-conversation / unlink-conversation / redact)')
+    wr.add_argument('--entry', dest='entry_id', default=None, help='Target work-record entry ID (redact)')
+    wr.add_argument('--turn', dest='turn_index', type=int, default=None, help='1-based conversation turn index (redact)')
+    wr.add_argument('--field', default=None, help='Target field to redact (summary, details.<key>, text, thinking, or tool_call.<n>.args)')
+    wr.add_argument('--start', type=int, default=None, help='Inclusive character start offset of redacted span (redact)')
+    wr.add_argument('--end', type=int, default=None, help='Exclusive character end offset of redacted span (redact)')
+    wr.add_argument('--redaction', dest='redaction_id', default=None, help='Active redaction ID to remove (unredact)')
+    wr.add_argument('--export-scope', dest='export_scope', default=None, help="Export scope label ('all' or a named export profile for redact / export)")
     wr.add_argument('--title', default='', help='Optional conversation title (import-conversation)')
     wr.add_argument('--note', default='', help='Optional note (mark-read / verify-quotation / conversation link entries)')
-    wr.add_argument('--reason', default='', help='Optional reason recorded on conversation unlink entries')
+    wr.add_argument('--reason', default='', help='Optional reason recorded on conversation unlink or redaction entries')
     wr.add_argument('--resume', action='store_true', help='Recover pending records and skip targets already linked/unlinked (link-conversation / unlink-conversation)')
     wr.add_argument('--date', dest='event_date', default=None, help='Date of AI use in YYYY-MM-DD format (add-manual)')
     wr.add_argument('--tool', default=None, help='AI tool or platform name (add-manual)')
@@ -154,14 +165,16 @@ def add_parsers(subparsers):
     wr.add_argument('--type', dest='entry_type', default=None, help='Entry type identifier (add-entry)')
     wr.add_argument('--summary', default=None, help='Concise entry summary (add-entry)')
     wr.add_argument('--category', choices=list(CATEGORIES), default=None, help='Entry section category (add-entry)')
-    wr.add_argument('--actor-kind', choices=list(ACTOR_KINDS), default='user', help='Actor attribution kind (add-entry / conversation links)')
+    wr.add_argument('--actor-kind', choices=list(ACTOR_KINDS), default='user', help='Actor attribution kind (add-entry / conversation links / redactions)')
     wr.add_argument('--actor-name', default=None, help='Actor display name; required when --actor-kind agent')
-    wr.add_argument('--actor-id', default=None, help='Optional stable actor identifier (add-entry / conversation links)')
+    wr.add_argument('--actor-id', default=None, help='Optional stable actor identifier (add-entry / conversation links / redactions)')
     wr.add_argument('--producer', default='reading_room_cli', help='Producer identifier')
     wr.add_argument('--details', default=None, help='Optional JSON object of structured entry details (add-entry)')
     wr.add_argument('--details-file', type=Path, default=None, help='Optional JSON file of structured entry details (add-entry)')
     wr.add_argument('--format', dest='format_arg', default=None, help='Export format (html|markdown|md) or transcript format (auto|antigravity|codex)')
     wr.add_argument('--output', type=Path, default=None, help='Write exported HTML or Markdown to this file path (export)')
+    wr.add_argument('--confirm-delete', dest='confirm_delete', default=None, help='Explicit project ID confirmation required for non-interactive deletion (delete)')
+    wr.add_argument('--acknowledge-retention-risk', dest='acknowledge_retention_risk', action='store_true', help='Explicitly acknowledge Course or retention-window risk when deleting a work record (delete)')
     return wr
 
 
@@ -276,6 +289,13 @@ def run(lib, args) -> dict[str, Any]:
         return lib.list_work_record_conversations(
             project_id=target_project,
         )
+
+    if action == 'redact':
+        assert_author_only_cli('work-record redact', action_label='redacting Project work-record spans')
+    elif action == 'unredact':
+        assert_author_only_cli('work-record unredact', action_label='removing Project work-record redactions')
+    elif action == 'delete':
+        assert_author_only_cli('work-record delete', action_label='permanently deleting a Project work record')
 
     if not project_id:
         raise ValueError(f'Provide a project_id for work-record {action}.')
@@ -403,16 +423,126 @@ def run(lib, args) -> dict[str, Any]:
             producer=args.producer,
         )
 
+    if action == 'redact':
+        if bool(args.entry_id) == bool(args.conversation_id):
+            raise ValueError('Provide either --entry or --conversation when recording a redaction, not both.')
+        if args.start is None or args.end is None:
+            raise ValueError('Provide both --start and --end character offsets when recording a redaction.')
+        scope = args.export_scope if args.export_scope is not None else GLOBAL_EXPORT_SCOPE
+        actor = _resolve_actor(args)
+        if args.entry_id:
+            if args.turn_index is not None:
+                raise ValueError('--turn applies only when redacting a conversation, not an entry.')
+            if not args.field:
+                raise ValueError("Provide --field (for example, 'summary' or 'details.description') when redacting an entry.")
+            return lib.redact_work_record_entry(
+                project_id,
+                entry_id=args.entry_id,
+                field=args.field,
+                start=args.start,
+                end=args.end,
+                reason=args.reason or '',
+                export_scope=scope,
+                actor=actor,
+                producer=args.producer,
+            )
+        if args.turn_index is None:
+            raise ValueError('Provide --turn (1-based turn number) when redacting an archived conversation.')
+        return lib.redact_work_record_conversation_turn(
+            project_id,
+            conversation_id=args.conversation_id,
+            turn_index=args.turn_index,
+            start=args.start,
+            end=args.end,
+            field=args.field or 'text',
+            reason=args.reason or '',
+            export_scope=scope,
+            actor=actor,
+            producer=args.producer,
+        )
+
+    if action == 'unredact':
+        if not args.redaction_id:
+            raise ValueError('Provide --redaction with an active redaction ID to remove.')
+        return lib.remove_work_record_redaction(
+            project_id,
+            args.redaction_id,
+            reason=args.reason or '',
+            actor=_resolve_actor(args),
+            producer=args.producer,
+        )
+
+    if action == 'delete':
+        if args.confirm_delete is not None:
+            return lib.delete_work_record(
+                project_id,
+                confirm=True,
+                confirm_project_id=args.confirm_delete,
+                acknowledge_retention_risk=bool(args.acknowledge_retention_risk),
+            )
+        if not sys.stdin.isatty():
+            project_item = lib.project(project_id)
+            retention = evaluate_work_record_retention(project_item)
+            if retention.get('warn_on_delete'):
+                raise ValueError(
+                    f"{retention.get('warning_message', 'This work record is within a retention warning window.')} "
+                    f'Pass --confirm-delete {project_item["id"]} --acknowledge-retention-risk to delete it.'
+                )
+            raise ValueError(
+                'Deleting a Project work record requires explicit confirmation. '
+                f'Pass --confirm-delete {project_item["id"]} (or run interactively in a terminal).'
+            )
+        wr_info = lib.project_work_record(project_id)
+        retention = wr_info.get('retention', {})
+        warn_on_delete = bool(retention.get('warn_on_delete'))
+        if not wr_info.get('has_record_files'):
+            raise ValueError(f'Work record {wr_info["project_id"]!r} has no stored files to delete.')
+        count = wr_info.get('verification', {}).get('entry_count', 0)
+        print(
+            f'About to permanently delete the Project work record for "{wr_info["project_title"]}" '
+            f'({wr_info["project_id"]}, {count} recorded entries). '
+            'The Project itself and any shared archived conversations remain intact.',
+            file=sys.stderr,
+        )
+        if warn_on_delete:
+            print(f'WARNING — {retention.get("warning_title", "Retention warning")}:', file=sys.stderr)
+            print(retention.get('warning_message', ''), file=sys.stderr)
+        try:
+            typed_id = input(
+                f'Type the exact project ID ({wr_info["project_id"]}) to confirm permanent deletion: '
+            ).strip()
+        except (EOFError, KeyboardInterrupt):
+            raise ValueError('Deletion cancelled; work record was not deleted.') from None
+        if typed_id != wr_info['project_id']:
+            raise ValueError('Confirmation did not match the project ID; work record was not deleted.')
+        ack_risk = bool(args.acknowledge_retention_risk)
+        if warn_on_delete and not ack_risk:
+            try:
+                typed_ack = input('Type ACKNOWLEDGE to delete despite the retention warning: ').strip()
+            except (EOFError, KeyboardInterrupt):
+                raise ValueError('Deletion cancelled; work record was not deleted.') from None
+            if typed_ack != 'ACKNOWLEDGE':
+                raise ValueError('Retention warning was not acknowledged; work record was not deleted.')
+            ack_risk = True
+        return lib.delete_work_record(
+            project_id,
+            confirm=True,
+            confirm_project_id=typed_id,
+            acknowledge_retention_risk=ack_risk,
+        )
+
     if action == 'export':
         assert_author_only_cli('work-record export', action_label='exporting a Project work record')
         export_fmt = args.format_arg or 'html'
-        exported = lib.export_work_record(project_id, fmt=export_fmt)
+        exported = lib.export_work_record(project_id, fmt=export_fmt, export_scope=args.export_scope)
         if args.output is not None:
             written_bytes = _write_export_file(args.output, exported['content'])
             return {
                 'project_id': exported['project_id'],
                 'project_title': exported['project_title'],
                 'format': exported['format'],
+                'export_scope': exported['export_scope'],
+                'active_redaction_count': exported['active_redaction_count'],
                 'filename': exported['filename'],
                 'output_path': str(args.output),
                 'bytes_written': written_bytes,

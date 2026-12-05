@@ -572,6 +572,7 @@ class LinkedConversationExport:
     source_session_id: str = ''
     parsed: ParsedConversation | None = None
     integrity_error: str = ''
+    linked_entry_id: str = ''
 
 
 def _decode_jsonl_records(raw_bytes: bytes) -> list[tuple[int, dict[str, Any]]]:
@@ -1998,6 +1999,7 @@ def derive_conversation_links(entries: list[Any]) -> dict[str, Any]:
                 ),
                 'linked_at': str(getattr(entry, 'timestamp', '')),
                 'linked_seq': getattr(entry, 'seq', 0),
+                'linked_entry_id': str(getattr(entry, 'entry_id', '')),
                 'linked_by': actor_display,
                 'note': _detail_string(details, 'note'),
             }

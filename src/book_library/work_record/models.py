@@ -50,6 +50,7 @@ ENTRY_TYPES: dict[str, str] = {
     'work_record_enabled': 'Project work record enabled',
     'work_record_disabled': 'Project work record paused',
     'redaction': 'Visible export redaction',
+    'redaction_removed': 'Visible export redaction removed',
     'submission_seal': 'Submission seal',
     'record_event': 'Record event',
 }
@@ -116,13 +117,28 @@ MAX_DESCRIPTION = 16_000
 MAX_DETAILS_BYTES = 64_000
 MAX_DETAIL_DEPTH = 8
 MAX_DETAIL_KEY = 120
+MAX_REDACTION_REASON = 1_000
+MAX_EXPORT_SCOPE = 80
+GLOBAL_EXPORT_SCOPE = 'all'
+REDACTION_TARGET_KINDS: tuple[str, ...] = ('entry', 'conversation_turn')
 
 _ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$')
 _PRODUCER_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}$')
 _ENTRY_TYPE_RE = re.compile(r'^[a-z][a-z0-9_.-]{1,80}$')
 _HEX64_RE = re.compile(r'^[a-f0-9]{64}$')
-_ISO_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+_ISO_DATE_RE = re.compile(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
 _SLUG_RE = re.compile(r'[^a-z0-9]+')
+_EXPORT_SCOPE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$')
+_TOOL_CALL_ARGS_FIELD_RE = re.compile(r'^tool_call\.(0|[1-9][0-9]*)\.args$')
+_CONV_ID_RE = re.compile(r'^conv_[a-f0-9]{24}$')
+RECORD_EVENT_ENTRY_TYPES: frozenset[str] = frozenset({
+    'work_record_enabled',
+    'work_record_disabled',
+    'redaction',
+    'redaction_removed',
+    'submission_seal',
+    'record_event',
+})
 
 
 class WorkRecordIntegrityError(RuntimeError):
@@ -171,15 +187,100 @@ def validate_attestation(value: Any) -> Literal['system_recorded', 'user_atteste
     return value  # type: ignore[return-value]
 
 
+def validate_hex64(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not _HEX64_RE.fullmatch(value):
+        raise ValueError(f'{label} must be a 64-character lowercase hexadecimal SHA-256 digest.')
+    return value
+
+
+def _assert_utf8_encodable(value: str, label: str) -> None:
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        raise ValueError(f'{label} cannot contain unpaired Unicode surrogate characters.') from None
+
+
+def validate_export_scope(value: Any, *, allow_empty: bool = True) -> str:
+    """Validate an export scope identifier ('all' for global redactions, or a named export label)."""
+    if value is None:
+        if allow_empty:
+            return GLOBAL_EXPORT_SCOPE
+        raise ValueError('Export scope is required.')
+    if not isinstance(value, str):
+        raise ValueError('Export scope must be text.')
+    _assert_utf8_encodable(value, 'Export scope')
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError('Export scope cannot contain control characters or line breaks.')
+    cleaned = value.strip()
+    if not cleaned:
+        if allow_empty:
+            return GLOBAL_EXPORT_SCOPE
+        raise ValueError('Export scope is required.')
+    if cleaned.lower() == GLOBAL_EXPORT_SCOPE:
+        return GLOBAL_EXPORT_SCOPE
+    if len(cleaned) > MAX_EXPORT_SCOPE or not _EXPORT_SCOPE_RE.fullmatch(cleaned):
+        raise ValueError(
+            "Export scope must be 'all' or an identifier using letters, digits, '_', '.', ':', or '-' (max 80 chars)."
+        )
+    return cleaned
+
+
+_STRUCTURED_REDACTION_KEYS: frozenset[str] = frozenset({
+    'target_kind',
+    'entry_id',
+    'conversation_id',
+    'turn_index',
+    'field',
+    'start',
+    'end',
+    'span_length',
+    'span_sha256',
+    'export_scope',
+})
+
+
+def validate_entry_field_name(field: Any) -> str:
+    """Validate a target text field path on a work-record entry ('summary' or 'details.<key>')."""
+    if not isinstance(field, str):
+        raise ValueError("Entry redaction field must be 'summary' or 'details.<field>'.")
+    _assert_utf8_encodable(field, 'Entry redaction field')
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in field):
+        raise ValueError('Entry redaction field cannot contain control characters or line breaks.')
+    if field.startswith('details.'):
+        key = field[len('details.'):]
+        if not key or not key.strip() or len(key) > MAX_DETAIL_KEY:
+            raise ValueError("Entry redaction field must be 'summary' or 'details.<field>'.")
+        return field
+    if field.strip() == 'summary':
+        return 'summary'
+    raise ValueError("Entry redaction field must be 'summary' or 'details.<field>'.")
+
+
+def validate_turn_field_name(field: Any) -> str:
+    """Validate a target text field on an archived conversation turn."""
+    if not isinstance(field, str):
+        raise ValueError("Conversation turn field must be 'text', 'thinking', or 'tool_call.<index>.args'.")
+    _assert_utf8_encodable(field, 'Conversation turn field')
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in field):
+        raise ValueError('Conversation turn field cannot contain control characters or line breaks.')
+    cleaned = field.strip()
+    if cleaned in ('text', 'thinking'):
+        return cleaned
+    if _TOOL_CALL_ARGS_FIELD_RE.fullmatch(cleaned):
+        return cleaned
+    raise ValueError("Conversation turn field must be 'text', 'thinking', or 'tool_call.<index>.args'.")
+
+
 def validate_entry_semantics(
     *,
     actor: Actor,
     category: str,
     entry_type: str,
     attestation: str,
+    details: dict[str, Any] | None = None,
     strict_author_types: bool = True,
 ) -> None:
-    """Enforce domain attribution invariants.
+    """Enforce domain attribution and governance invariants across builders and parsers.
 
     ``strict_author_types=True`` rejects agent actors for author-only entry types
     when constructing or recording new entries. Deserializing historical schema-v1
@@ -211,19 +312,50 @@ def validate_entry_semantics(
             raise ValueError("Project AI policy override entries must belong to category 'author_work'.")
         if attestation != 'user_attested':
             raise ValueError("Project AI policy override entries must carry attestation 'user_attested'.")
-
-
-def validate_hex64(value: Any, label: str) -> str:
-    if not isinstance(value, str) or not _HEX64_RE.fullmatch(value):
-        raise ValueError(f'{label} must be a 64-character lowercase hexadecimal SHA-256 digest.')
-    return value
-
-
-def _assert_utf8_encodable(value: str, label: str) -> None:
-    try:
-        value.encode('utf-8')
-    except UnicodeEncodeError:
-        raise ValueError(f'{label} cannot contain unpaired Unicode surrogate characters.') from None
+    if entry_type == 'redaction':
+        payload = details if isinstance(details, dict) else {}
+        if not strict_author_types and not (set(payload.keys()) & _STRUCTURED_REDACTION_KEYS):
+            return
+        if category != 'record_event':
+            raise ValueError("A redaction entry must belong to category 'record_event'.")
+        target_kind = payload.get('target_kind')
+        if target_kind not in REDACTION_TARGET_KINDS:
+            raise ValueError("A redaction entry must specify details.target_kind as 'entry' or 'conversation_turn'.")
+        raw_start = payload.get('start')
+        raw_end = payload.get('end')
+        if not is_strict_int(raw_start) or not is_strict_int(raw_end) or raw_start < 0 or raw_end <= raw_start:
+            raise ValueError('A redaction entry must specify integer details.start and details.end with 0 <= start < end.')
+        if target_kind == 'entry':
+            validate_identifier(payload.get('entry_id'), 'entry')
+            validate_entry_field_name(payload.get('field'))
+            if 'target_seq' in payload and payload['target_seq'] is not None:
+                if not is_strict_int(payload['target_seq']) or payload['target_seq'] < 1:
+                    raise ValueError('Redaction details.target_seq must be a positive integer.')
+        else:
+            raw_cid = payload.get('conversation_id')
+            if not isinstance(raw_cid, str) or not _CONV_ID_RE.fullmatch(raw_cid):
+                raise ValueError('A conversation_turn redaction entry requires a valid details.conversation_id.')
+            raw_turn = payload.get('turn_index')
+            if not is_strict_int(raw_turn) or raw_turn < 1:
+                raise ValueError('A conversation_turn redaction entry requires a positive integer details.turn_index.')
+            validate_turn_field_name(payload.get('field'))
+        if 'span_length' in payload:
+            if not is_strict_int(payload['span_length']) or payload['span_length'] != raw_end - raw_start:
+                raise ValueError('Redaction details.span_length must match end - start.')
+        validate_hex64(payload.get('span_sha256'), 'Redacted span SHA-256')
+        if 'export_scope' in payload:
+            validate_export_scope(payload['export_scope'], allow_empty=False)
+        if 'reason' in payload:
+            validate_line(payload['reason'], 'Redaction reason', maximum=MAX_REDACTION_REASON, required=False)
+    elif entry_type == 'redaction_removed':
+        if category != 'record_event':
+            raise ValueError("A redaction_removed entry must belong to category 'record_event'.")
+        payload = details if isinstance(details, dict) else {}
+        validate_identifier(payload.get('redaction_id'), 'redaction')
+        if 'export_scope' in payload:
+            validate_export_scope(payload['export_scope'], allow_empty=False)
+        if 'reason' in payload:
+            validate_line(payload['reason'], 'Redaction removal reason', maximum=MAX_REDACTION_REASON, required=False)
 
 
 def validate_line(value: Any, label: str, *, maximum: int, required: bool = False) -> str:
@@ -396,6 +528,7 @@ class WorkRecordEntry:
             category=self.category,
             entry_type=self.entry_type,
             attestation=self.attestation,
+            details=self.details,
             strict_author_types=False,
         )
 
@@ -427,19 +560,32 @@ class WorkRecordEntry:
             raise ValueError('Unsupported work-record schema version.')
         if not is_strict_int(raw['seq']) or raw['seq'] < 1:
             raise ValueError('Entry sequence number must be a positive integer.')
+        actor = Actor.from_dict(raw['actor'])
+        category = validate_category(raw['category'])
+        entry_type = validate_entry_type(raw['entry_type'])
+        attestation = validate_attestation(raw['attestation'])
+        details = validate_details(raw['details'])
+        validate_entry_semantics(
+            actor=actor,
+            category=category,
+            entry_type=entry_type,
+            attestation=attestation,
+            details=details,
+            strict_author_types=False,
+        )
         return cls(
             schema_version=raw['schema_version'],
             record_id=validate_identifier(raw['record_id'], 'record'),
             seq=raw['seq'],
             entry_id=validate_identifier(raw['entry_id'], 'entry'),
             timestamp=validate_timestamp(raw['timestamp'], 'Entry timestamp'),
-            actor=Actor.from_dict(raw['actor']),
+            actor=actor,
             producer=validate_producer(raw['producer']),
-            category=validate_category(raw['category']),
-            entry_type=validate_entry_type(raw['entry_type']),
-            attestation=validate_attestation(raw['attestation']),
+            category=category,
+            entry_type=entry_type,
+            attestation=attestation,
             summary=validate_line(raw['summary'], 'Entry summary', maximum=MAX_SUMMARY, required=True),
-            details=validate_details(raw['details']),
+            details=details,
             prev_hash=validate_hex64(raw['prev_hash'], 'Previous hash'),
             content_hash=validate_hex64(raw['content_hash'], 'Content hash'),
         )
@@ -497,6 +643,7 @@ class ExportContext:
     ai_policy: str = ''
     author_label: str = 'Author'
     generated_at: str | None = None
+    export_scope: str = GLOBAL_EXPORT_SCOPE
 
 
 def entry_type_label(entry_type: str) -> str:

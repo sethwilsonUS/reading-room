@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 import copy
+import datetime as dt
 import errno
 import json
 import os
@@ -45,6 +46,7 @@ from .storage import jsonl, stable, uid, writer
 from .work_record import (
     Actor,
     ExportContext,
+    GLOBAL_EXPORT_SCOPE,
     MAX_SUMMARY,
     WorkRecordIntegrityError,
     WorkRecordStore,
@@ -133,8 +135,125 @@ _ALLOWED_TARGET_UPDATE_KEYS = frozenset({
     'course_id',
     'series_id',
     'work_record_enabled',
+    'retain_until',
     'updated_at',
 })
+
+
+def _committed_work_record_generation(raw_project: dict[str, Any] | None) -> int:
+    if not isinstance(raw_project, dict):
+        return 0
+    raw_gen = raw_project.get('work_record_generation', 0)
+    if isinstance(raw_gen, bool) or not isinstance(raw_gen, int) or raw_gen < 0:
+        return 0
+    return raw_gen
+
+
+def _project_work_record_generation(raw_project: dict[str, Any] | None) -> int:
+    gen = _committed_work_record_generation(raw_project)
+    if isinstance(raw_project, dict):
+        pending_del = raw_project.get('work_record_pending_delete')
+        if isinstance(pending_del, dict):
+            raw_target = pending_del.get('target_generation')
+            if not isinstance(raw_target, bool) and isinstance(raw_target, int) and raw_target > gen:
+                return raw_target
+    return gen
+
+
+def project_work_record_generation_locked(lib, project_id: str | None) -> int:
+    """Return the monotonic work-record deletion generation for ``project_id`` (caller holds writer)."""
+    if not _has_project_id(project_id):
+        return 0
+    try:
+        cleaned = _clean_id(project_id, 'project')
+    except ValueError:
+        return 0
+    store = load_store(lib)
+    return _project_work_record_generation(store.get('projects', {}).get(cleaned))
+
+
+def is_decision_generation_superseded_locked(
+    lib,
+    decision: dict[str, Any] | None,
+    *,
+    fallback_project_id: str | None = None,
+) -> bool:
+    """Return True if a project's work-record generation has advanced past ``decision`` (or project is missing)."""
+    if isinstance(decision, dict):
+        if decision.get('authorized') is not True:
+            return False
+        raw_pid = decision.get('project_id')
+        decision_gen = _decision_generation(decision)
+    else:
+        raw_pid = fallback_project_id
+        decision_gen = 0
+    if not isinstance(raw_pid, str) or not raw_pid.strip():
+        return False
+    try:
+        cleaned_pid = _clean_id(raw_pid, 'project')
+    except ValueError:
+        return False
+    store = load_store(lib)
+    raw_project = store.get('projects', {}).get(cleaned_pid)
+    if raw_project is None:
+        return True
+    return _project_work_record_generation(raw_project) > decision_gen
+
+
+def _overlay_pending_target_updates(raw_project: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of ``raw_project`` with any allowed pending governance ``target_updates`` applied."""
+    effective = copy.deepcopy(raw_project)
+    pending = effective.get('work_record_pending_event')
+    if isinstance(pending, dict):
+        target_updates = pending.get('target_updates')
+        if isinstance(target_updates, dict):
+            for key, value in target_updates.items():
+                if key in _ALLOWED_TARGET_UPDATE_KEYS:
+                    effective[key] = value
+    return effective
+
+
+def _flush_pending_delete_locked(
+    lib,
+    projects_store: dict[str, Any],
+    project: dict[str, Any],
+    wr_store: WorkRecordStore,
+) -> dict[str, Any] | None:
+    """Complete any staged work-record deletion intent persisted on ``project`` (caller holds writer)."""
+    pending_del = project.get('work_record_pending_delete')
+    if not isinstance(pending_del, dict):
+        return None
+    project_id = project['id']
+    raw_expected = pending_del.get('expected_chain')
+    expected_chain = raw_expected if isinstance(raw_expected, dict) else None
+    deleted = wr_store.delete_record(
+        project_id,
+        confirm=True,
+        allow_missing=True,
+        expected_chain=expected_chain,
+    )
+    # Clear pending dual-log activities BEFORE clearing work_record_pending_delete so a crash
+    # between the two calls can never leave stale selection/activity markers after deletion commits.
+    _write_pending_activities_locked(lib, project_id, [], sync_if_missing=True)
+    pending_ev = project.get('work_record_pending_event')
+    if isinstance(pending_ev, dict):
+        target_updates = pending_ev.get('target_updates')
+        if isinstance(target_updates, dict):
+            for key, value in target_updates.items():
+                if key in _ALLOWED_TARGET_UPDATE_KEYS:
+                    project[key] = value
+    project['work_record_pending_event'] = None
+    committed_gen = _committed_work_record_generation(project)
+    raw_target = pending_del.get('target_generation')
+    next_gen = (
+        raw_target
+        if not isinstance(raw_target, bool) and isinstance(raw_target, int) and raw_target > committed_gen
+        else committed_gen + 1
+    )
+    project['work_record_generation'] = next_gen
+    project['work_record_pending_delete'] = None
+    _save_store(lib, projects_store)
+    return deleted
 
 
 def _flush_pending_governance_locked(
@@ -143,7 +262,10 @@ def _flush_pending_governance_locked(
     project: dict[str, Any],
     wr_store: WorkRecordStore,
 ) -> None:
-    """Complete any unfinished governance or override event persisted on ``project`` (caller holds writer)."""
+    """Complete any unfinished deletion, toggle governance, or override event persisted on ``project`` (caller holds writer)."""
+    if project.get('work_record_pending_delete'):
+        _flush_pending_delete_locked(lib, projects_store, project, wr_store)
+        return
     pending = project.get('work_record_pending_event')
     if not pending:
         return
@@ -350,27 +472,36 @@ def build_work_record_decision(
     entry_id: str | None,
     actor: Actor | dict[str, Any] | None,
     producer: str,
+    work_record_generation: int = 0,
 ) -> dict[str, Any]:
     """Build the durable recording-decision snapshot persisted alongside a primary log row."""
     cleaned_project_id = _clean_id(project_id, 'project') if _has_project_id(project_id) else None
     resolved_actor = _resolve_actor_for_activity(actor)
     cleaned_producer = validate_producer(producer)
     cleaned_entry_id = validate_identifier(entry_id, 'work-record entry') if entry_id is not None else None
+    if isinstance(work_record_generation, bool) or not isinstance(work_record_generation, int) or work_record_generation < 0:
+        raise ValueError('Work-record generation must be a non-negative integer.')
     return {
         'project_id': cleaned_project_id,
         'authorized': bool(authorized),
         'entry_id': cleaned_entry_id,
         'actor': resolved_actor.to_dict(),
         'producer': cleaned_producer,
+        'work_record_generation': work_record_generation,
     }
 
 
 def _validate_pending_activity_item(raw: Any, *, expected_project_id: str | None = None) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError('Pending work-record activity item must be a JSON object.')
-    expected_keys = {'pending_id', 'kind', 'project_id', 'entry_id', 'primary_key', 'payload'}
-    if set(raw) != expected_keys:
+    required_keys = {'pending_id', 'kind', 'project_id', 'entry_id', 'primary_key', 'payload'}
+    optional_keys = {'work_record_generation'}
+    raw_keys = set(raw)
+    if not required_keys.issubset(raw_keys) or not raw_keys.issubset(required_keys | optional_keys):
         raise ValueError('Pending work-record activity item has invalid keys.')
+    raw_item_gen = raw.get('work_record_generation')
+    if raw_item_gen is not None and (isinstance(raw_item_gen, bool) or not isinstance(raw_item_gen, int) or raw_item_gen < 0):
+        raise ValueError('Pending work-record activity work_record_generation must be a non-negative integer.')
     pending_id = validate_identifier(raw['pending_id'], 'pending activity')
     kind = raw['kind']
     if not isinstance(kind, str) or kind not in _PENDING_ACTIVITY_KINDS:
@@ -425,6 +556,7 @@ def _validate_pending_activity_item(raw: Any, *, expected_project_id: str | None
         'project_id': project_id,
         'entry_id': entry_id,
         'primary_key': dict(pk),
+        'work_record_generation': raw_item_gen,
         'payload': {
             'actor': resolved_actor.to_dict(),
             'entry_type': cleaned_entry_type,
@@ -505,7 +637,13 @@ def _read_pending_activities_locked(lib, project_id: str) -> list[dict[str, Any]
     ]
 
 
-def _write_pending_activities_locked(lib, project_id: str, items: list[dict[str, Any]]) -> None:
+def _write_pending_activities_locked(
+    lib,
+    project_id: str,
+    items: list[dict[str, Any]],
+    *,
+    sync_if_missing: bool = False,
+) -> None:
     """Atomically write or remove durable pending dual-log activities for ONE project (caller holds writer)."""
     cleaned_project_id = validate_identifier(project_id, 'project')
     label = 'Pending work-record activity file'
@@ -518,6 +656,8 @@ def _write_pending_activities_locked(lib, project_id: str, items: list[dict[str,
         try:
             st = os.lstat(path)
         except FileNotFoundError:
+            if sync_if_missing:
+                _fsync_dir_safe(wr_dir, 'Work-record store directory')
             return
         except OSError as exc:
             _raise_sanitized_io_error(exc, label, is_dir=False)
@@ -526,6 +666,8 @@ def _write_pending_activities_locked(lib, project_id: str, items: list[dict[str,
         try:
             os.unlink(path)
         except FileNotFoundError:
+            if sync_if_missing:
+                _fsync_dir_safe(wr_dir, 'Work-record store directory')
             return
         except OSError as exc:
             _raise_sanitized_io_error(exc, label, is_dir=False)
@@ -603,6 +745,7 @@ def stage_pending_activity_locked(
             'project_id': cleaned_project_id,
             'entry_id': entry_id,
             'primary_key': dict(primary_key),
+            'work_record_generation': project_work_record_generation_locked(lib, cleaned_project_id),
             'payload': {
                 'actor': actor_dict,
                 'entry_type': prepared['entry_type'],
@@ -631,10 +774,24 @@ def clear_pending_activity_locked(lib, project_id: str, pending_id: str) -> None
         _write_pending_activities_locked(lib, cleaned_project_id, remaining)
 
 
-def _decision_authorizes_pending_item(event: dict[str, Any], item: dict[str, Any]) -> bool:
+def _decision_generation(decision: dict[str, Any]) -> int:
+    raw_gen = decision.get('work_record_generation', 0)
+    if isinstance(raw_gen, bool) or not isinstance(raw_gen, int) or raw_gen < 0:
+        return 0
+    return raw_gen
+
+
+def _decision_authorizes_pending_item(
+    event: dict[str, Any],
+    item: dict[str, Any],
+    *,
+    current_generation: int = 0,
+) -> bool:
     decision = event.get('work_record_decision')
     if not isinstance(decision, dict):
-        return True  # Legacy row without a saved decision.
+        return current_generation == 0  # Legacy row without a saved decision predates any deletion.
+    if current_generation > _decision_generation(decision):
+        return False
     return (
         decision.get('authorized') is True
         and decision.get('project_id') == item['project_id']
@@ -642,29 +799,43 @@ def _decision_authorizes_pending_item(event: dict[str, Any], item: dict[str, Any
     )
 
 
-def _is_primary_committed(lib, item: dict[str, Any]) -> bool:
+def _item_generation(item: dict[str, Any]) -> int | None:
+    raw_gen = item.get('work_record_generation')
+    if raw_gen is None:
+        return None
+    if isinstance(raw_gen, bool) or not isinstance(raw_gen, int) or raw_gen < 0:
+        return 0
+    return raw_gen
+
+
+def _is_primary_committed(lib, item: dict[str, Any], *, current_generation: int = 0) -> bool:
+    item_gen = _item_generation(item)
+    if item_gen is not None and current_generation > item_gen:
+        return False
     kind = item['kind']
     pk = item['primary_key']
     if kind == 'review_apply':
         return any(
             event.get('review_request_id') == pk['request_id']
             and event.get('target_id') == pk['target_id']
-            and _decision_authorizes_pending_item(event, item)
+            and _decision_authorizes_pending_item(event, item, current_generation=current_generation)
             for event in lib._curation()
         )
     if kind == 'annotation':
         return any(
             event.get('id') == pk['annotation_id']
-            and _decision_authorizes_pending_item(event, item)
+            and _decision_authorizes_pending_item(event, item, current_generation=current_generation)
             for event in lib._curation()
         )
     if kind == 'usage':
         return any(
             event.get('id') == pk['usage_id']
-            and _decision_authorizes_pending_item(event, item)
+            and _decision_authorizes_pending_item(event, item, current_generation=current_generation)
             for event in jsonl(lib.state / 'usage.jsonl')
         )
     if kind == 'selection':
+        if item_gen is None and current_generation > 0:
+            return False
         return any(
             event.get('id') == pk['selection_id']
             and event.get('selection_operation_id') == pk['operation_id']
@@ -677,12 +848,25 @@ def _complete_pending_activity_locked(
     lib,
     item: dict[str, Any],
     wr_store: WorkRecordStore,
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     """Append an already-committed pending activity idempotently under ``writer(lib.state)``."""
     project_id = item['project_id']
     projects_store = load_store(lib)
     project = projects_store.get('projects', {}).get(project_id)
-    if project is not None and project.get('work_record_pending_event'):
+    if project is None:
+        return None
+    if project.get('work_record_pending_delete'):
+        _flush_pending_delete_locked(lib, projects_store, project, wr_store)
+        return None
+    item_gen = _item_generation(item)
+    current_gen = _project_work_record_generation(project)
+    if item_gen is not None and current_gen > item_gen:
+        return None
+    if item_gen is None and current_gen > 0 and not _is_primary_committed(
+        lib, item, current_generation=current_gen
+    ):
+        return None
+    if project.get('work_record_pending_event'):
         _flush_pending_governance_locked(lib, projects_store, project, wr_store)
     wr_store.recover(project_id)
     existing = next((entry for entry in wr_store.entries(project_id) if entry.entry_id == item['entry_id']), None)
@@ -717,10 +901,13 @@ def _flush_pending_activities_locked(
         return []
     completed: list[dict[str, Any]] = []
     remaining = list(items)
+    current_generation = project_work_record_generation_locked(lib, cleaned_project_id)
     for item in items:
-        if _is_primary_committed(lib, item):
+        if _is_primary_committed(lib, item, current_generation=current_generation):
             ensure_primary_log_durable_locked(lib, item['kind'])
-            completed.append(_complete_pending_activity_locked(lib, item, wr_store))
+            entry_dict = _complete_pending_activity_locked(lib, item, wr_store)
+            if entry_dict is not None:
+                completed.append(entry_dict)
         remaining = [entry for entry in remaining if entry['pending_id'] != item['pending_id']]
         _write_pending_activities_locked(lib, cleaned_project_id, remaining)
     return completed
@@ -738,13 +925,21 @@ def _recover_committed_decision_entry_locked(
 
     Returns ``(work_record_entry, pending_project_id, pending_id_to_clear)``.
     Never creates an entry when the original decision did not authorize one, even if
-    project settings changed or a project was supplied on retry.
+    project settings changed or a project was supplied on retry, and never resurrects
+    an entry whose work-record generation has been explicitly deleted.
     """
     if decision.get('authorized') is not True:
         return None, None, None
 
-    ensure_primary_log_durable_locked(lib, kind)
     orig_project_id = validate_identifier(decision.get('project_id'), 'project')
+    projects_store = load_store(lib)
+    raw_project = projects_store.get('projects', {}).get(orig_project_id)
+    if raw_project is None:
+        return None, None, None
+    if _project_work_record_generation(raw_project) > _decision_generation(decision):
+        return None, None, None
+
+    ensure_primary_log_durable_locked(lib, kind)
     orig_entry_id = validate_identifier(decision.get('entry_id'), 'work-record entry')
     orig_actor = Actor.from_dict(decision.get('actor'))
     orig_producer = validate_producer(decision.get('producer'))
@@ -756,9 +951,7 @@ def _recover_committed_decision_entry_locked(
         work_entry = _complete_pending_activity_locked(lib, match, wr_store)
         return work_entry, orig_project_id, match['pending_id']
 
-    projects_store = load_store(lib)
-    raw_project = projects_store.get('projects', {}).get(orig_project_id)
-    if raw_project is not None and raw_project.get('work_record_pending_event'):
+    if raw_project.get('work_record_pending_delete') or raw_project.get('work_record_pending_event'):
         _flush_pending_governance_locked(lib, projects_store, raw_project, wr_store)
 
     wr_store.recover(orig_project_id)
@@ -880,13 +1073,18 @@ def recover_pending_annotation_activity_locked(
         (event for event in lib._curation() if event.get('id') == match['primary_key']['annotation_id']),
         None,
     )
-    if existing_rec is None or not _decision_authorizes_pending_item(existing_rec, match):
+    current_generation = project_work_record_generation_locked(lib, cleaned_project_id)
+    if existing_rec is None or not _decision_authorizes_pending_item(
+        existing_rec, match, current_generation=current_generation
+    ):
         clear_pending_activity_locked(lib, cleaned_project_id, match['pending_id'])
         return None
     ensure_primary_log_durable_locked(lib, 'annotation')
     wr_store = work_record_store(lib)
     work_entry = _complete_pending_activity_locked(lib, match, wr_store)
     clear_pending_activity_locked(lib, cleaned_project_id, match['pending_id'])
+    if work_entry is None:
+        return None
     return existing_rec, work_entry
 
 
@@ -930,6 +1128,9 @@ def recover_usage_retry_activity_locked(
         None,
     )
     if match is None:
+        return None
+    if project_work_record_generation_locked(lib, cleaned_project_id) > 0:
+        clear_pending_activity_locked(lib, cleaned_project_id, match['pending_id'])
         return None
     ensure_primary_log_durable_locked(lib, 'usage')
     wr_store = work_record_store(lib)
@@ -1035,6 +1236,9 @@ def recover_pending_review_apply_activity_locked(
     )
     if match is None:
         return None, None, None
+    if project_work_record_generation_locked(lib, cleaned_project_id) > 0:
+        clear_pending_activity_locked(lib, cleaned_project_id, match['pending_id'])
+        return None, None, None
     ensure_primary_log_durable_locked(lib, 'review_apply')
     wr_store = work_record_store(lib)
     work_entry = _complete_pending_activity_locked(lib, match, wr_store)
@@ -1074,7 +1278,7 @@ def recover_project_work_record(lib, project_id: str) -> dict[str, Any]:
     with writer(lib.state):
         store = load_store(lib)
         project = _require_project(store, cleaned_id)
-        if project.get('work_record_pending_event'):
+        if project.get('work_record_pending_delete') or project.get('work_record_pending_event'):
             _flush_pending_governance_locked(lib, store, project, wr_store)
         recovered_entries = _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
         verification = wr_store.recover(cleaned_id)
@@ -1124,6 +1328,7 @@ def create_project_with_work_record(
     ai_policy: str = '',
     ai_policy_restrictions: dict[str, Any] | None = None,
     work_record_enabled: bool | None = None,
+    retain_until: str | None = None,
     producer: str = 'reading_room',
 ) -> dict[str, Any]:
     """Atomically create a Project and initialize its work record before committing projects.json."""
@@ -1140,6 +1345,7 @@ def create_project_with_work_record(
             ai_policy=ai_policy,
             ai_policy_restrictions=ai_policy_restrictions,
             work_record_enabled=work_record_enabled,
+            retain_until=retain_until,
         )
         if decorated['work_record_enabled']:
             wr_store.append(
@@ -1170,6 +1376,7 @@ def _toggle_and_update_project_locked(
     course_id: Any = _UNSET,
     series_id: Any = _UNSET,
     enabled: Any = _UNSET,
+    retain_until: Any = _UNSET,
     producer: str = 'reading_room',
     include_work_record: bool = False,
 ) -> dict[str, Any]:
@@ -1185,7 +1392,7 @@ def _toggle_and_update_project_locked(
         project = _require_project(store, cleaned_id)
 
         # 1. Recover any previously interrupted governance transition or committed activity before evaluating the new update.
-        if project.get('work_record_pending_event'):
+        if project.get('work_record_pending_delete') or project.get('work_record_pending_event'):
             _flush_pending_governance_locked(lib, store, project, wr_store)
         _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
 
@@ -1204,6 +1411,7 @@ def _toggle_and_update_project_locked(
             course_id=course_id,
             series_id=series_id,
             work_record_enabled=enabled,
+            retain_until=retain_until,
         )
         effective_after = bool(after_decorated['work_record_enabled'])
 
@@ -1243,6 +1451,8 @@ def _toggle_and_update_project_locked(
             target_updates['series_id'] = candidate_project['series_id']
         if enabled is not _UNSET:
             target_updates['work_record_enabled'] = candidate_project['work_record_enabled']
+        if retain_until is not _UNSET:
+            target_updates['retain_until'] = candidate_project['retain_until']
 
         new_event: dict[str, Any] | None = None
         if effective_after and (not effective_before or verification.entry_count == 0):
@@ -1348,6 +1558,13 @@ def _with_optional_work_record_snapshot(
     except (OSError, ValueError):
         available = []
         available_ok = False
+    retention_project = decorated
+    if isinstance(projects_store, dict):
+        raw_projects_map = projects_store.get('projects')
+        if isinstance(raw_projects_map, dict):
+            raw_proj = raw_projects_map.get(decorated['id'])
+            if isinstance(raw_proj, dict) and raw_proj.get('work_record_pending_event'):
+                retention_project = _decorate_project(projects_store, _overlay_pending_target_updates(raw_proj))
     return {
         'project': decorated,
         'work_record': {
@@ -1358,6 +1575,7 @@ def _with_optional_work_record_snapshot(
             'override': decorated.get('work_record_override'),
             'source': decorated.get('work_record_source', 'default'),
             'archived': bool(decorated.get('archived')),
+            'retention': evaluate_work_record_retention(retention_project),
             'available_conversations': available,
             'available_conversations_available': available_ok,
         },
@@ -1392,6 +1610,7 @@ def update_project_with_work_record(
     course_id: Any = _UNSET,
     series_id: Any = _UNSET,
     work_record_enabled: Any = _UNSET,
+    retain_until: Any = _UNSET,
     producer: str = 'reading_room',
 ) -> dict[str, Any]:
     """Update Project metadata together with any governed work-record transition atomically."""
@@ -1405,6 +1624,7 @@ def update_project_with_work_record(
         course_id=course_id,
         series_id=series_id,
         enabled=work_record_enabled,
+        retain_until=retain_until,
         producer=producer,
     )
 
@@ -1436,7 +1656,7 @@ def _prepare_writable_work_record_locked(
     project = _require_project(store, cleaned_id)
     if project.get('archived'):
         raise ValueError('Cannot add work-record entries to an archived project. Restore the project first.')
-    if project.get('work_record_pending_event'):
+    if project.get('work_record_pending_delete') or project.get('work_record_pending_event'):
         _flush_pending_governance_locked(lib, store, project, wr_store)
     _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
     decorated = _decorate_project(store, project)
@@ -1460,7 +1680,7 @@ def _preflight_project_activity_locked(
     project = _require_project(store, cleaned_id)
     if project.get('archived'):
         raise ValueError('Cannot add work-record entries to an archived project. Restore the project first.')
-    if project.get('work_record_pending_event'):
+    if project.get('work_record_pending_delete') or project.get('work_record_pending_event'):
         _flush_pending_governance_locked(lib, store, project, wr_store)
     if flush_pending:
         _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
@@ -1659,6 +1879,11 @@ def record_project_activity(
             f"Entry type {cleaned_entry_type!r} cannot be recorded via generic activity recording; "
             'use project override-add or override-revoke instead.'
         )
+    if cleaned_entry_type in ('redaction', 'redaction_removed'):
+        raise ValueError(
+            f"Entry type {cleaned_entry_type!r} cannot be recorded via generic activity recording; "
+            'use redact or unredact instead.'
+        )
     cleaned_producer = validate_producer(producer)
     cleaned_summary = validate_line(summary, 'Entry summary', maximum=MAX_SUMMARY, required=True)
     cleaned_attestation = validate_attestation(attestation)
@@ -1684,7 +1909,9 @@ def record_project_activity(
             cleaned_pid = _clean_id(project_id, 'project')
             store = load_store(lib)
             raw_project = _require_project(store, cleaned_pid)
-            if not raw_project.get('archived') and raw_project.get('work_record_pending_event'):
+            if raw_project.get('work_record_pending_delete'):
+                _flush_pending_delete_locked(lib, store, raw_project, wr_store)
+            elif not raw_project.get('archived') and raw_project.get('work_record_pending_event'):
                 _flush_pending_governance_locked(lib, store, raw_project, wr_store)
             if not raw_project.get('archived') and _flush_pending:
                 _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_pid)
@@ -1746,6 +1973,11 @@ def record_project_entry(
         raise ValueError(
             f"Entry type {cleaned_type!r} cannot be added manually via add-entry; "
             'use project override-add or override-revoke instead.'
+        )
+    if cleaned_type in ('redaction', 'redaction_removed'):
+        raise ValueError(
+            f"Entry type {cleaned_type!r} cannot be added manually via add-entry; "
+            'use redact or unredact instead.'
         )
     recorded = record_project_activity(
         lib,
@@ -2059,7 +2291,9 @@ def record_quotation_verification(
         with writer(lib.state):
             store = load_store(lib)
             raw_project = _require_project(store, cleaned_project_id)
-            if not raw_project.get('archived') and raw_project.get('work_record_pending_event'):
+            if raw_project.get('work_record_pending_delete'):
+                _flush_pending_delete_locked(lib, store, raw_project, wr_store)
+            elif not raw_project.get('archived') and raw_project.get('work_record_pending_event'):
                 _flush_pending_governance_locked(lib, store, raw_project, wr_store)
             decorated = _decorate_project(store, raw_project)
             existing_entry = _find_committed_entry_locked(wr_store, decorated['id'], entry_id)
@@ -3508,7 +3742,7 @@ def _prepare_writable_work_records_locked(
         projects.append(project)
     decorated_projects: list[dict[str, Any]] = []
     for project in projects:
-        if project.get('work_record_pending_event'):
+        if project.get('work_record_pending_delete') or project.get('work_record_pending_event'):
             _flush_pending_governance_locked(lib, store, project, wr_store)
         _flush_pending_activities_locked(lib, wr_store, project_id=project['id'])
         decorated = _decorate_project(store, project)
@@ -3714,14 +3948,302 @@ def list_work_record_conversations(lib, *, project_id: str | None = None) -> dic
     }
 
 
-def get_project_work_record(lib, project_id: str) -> dict[str, Any]:
-    """Read-only snapshot of a project's work record, verification state, and summary."""
+def evaluate_work_record_retention(
+    project: dict[str, Any],
+    *,
+    today: dt.date | None = None,
+) -> dict[str, Any]:
+    """Evaluate generic, user-configured retention window status without inventing term dates.
+
+    Work records are never deleted automatically. Course projects warn before
+    deletion both when inside a configured ``retain_until`` window and honestly
+    when no retention end date has been configured yet.
+    """
+    if today is not None and (not isinstance(today, dt.date) or isinstance(today, dt.datetime)):
+        raise ValueError('Evaluation date must be a calendar date.')
+    current_date = today if today is not None else dt.date.today()
+    is_course_project = project.get('parent_type') == 'course'
+    retain_until = project.get('effective_retain_until')
+    retain_source = str(project.get('retain_until_source') or 'unset')
+    own_retain_until = project.get('retain_until')
+    course_retain_until = project.get('course_retain_until')
+
+    if isinstance(retain_until, str) and retain_until.strip():
+        from .projects import _clean_optional_date
+
+        cleaned_date = _clean_optional_date(retain_until, 'Retention date')
+        assert cleaned_date is not None
+        retain_date = dt.date.fromisoformat(cleaned_date)
+        if current_date <= retain_date:
+            if is_course_project:
+                warning_title = 'Course project inside configured retention window'
+                warning_message = (
+                    f'This Course project has a retention window set through {cleaned_date}. '
+                    'Deleting a course work record during the term or appeal window permanently removes '
+                    'timestamped evidence of your process and AI assistance, which could put course credit '
+                    'or an academic-integrity review at risk if you are asked to produce records.'
+                )
+            else:
+                warning_title = 'Project inside configured retention window'
+                warning_message = (
+                    f'This project has a retention window set through {cleaned_date}. '
+                    'Deleting its work record permanently removes the hash-chained timeline before that date.'
+                )
+            return {
+                'is_course_project': is_course_project,
+                'retain_until': cleaned_date,
+                'retain_until_source': retain_source,
+                'project_retain_until': own_retain_until,
+                'course_retain_until': course_retain_until,
+                'evaluated_date': current_date.isoformat(),
+                'window_state': 'active',
+                'warn_on_delete': True,
+                'warning_title': warning_title,
+                'warning_message': warning_message,
+                'status_summary': (
+                    f'Retain at least through {cleaned_date} '
+                    '(inside configured retention window; never deleted automatically).'
+                ),
+                'auto_delete': False,
+            }
+        return {
+            'is_course_project': is_course_project,
+            'retain_until': cleaned_date,
+            'retain_until_source': retain_source,
+            'project_retain_until': own_retain_until,
+            'course_retain_until': course_retain_until,
+            'evaluated_date': current_date.isoformat(),
+            'window_state': 'elapsed',
+            'warn_on_delete': False,
+            'warning_title': '',
+            'warning_message': '',
+            'status_summary': (
+                f'Configured retention window ended on {cleaned_date}. '
+                'Work records are never deleted automatically; deletion remains an explicit user action.'
+            ),
+            'auto_delete': False,
+        }
+
+    if is_course_project:
+        return {
+            'is_course_project': True,
+            'retain_until': None,
+            'retain_until_source': 'unset',
+            'project_retain_until': own_retain_until,
+            'course_retain_until': course_retain_until,
+            'evaluated_date': current_date.isoformat(),
+            'window_state': 'unset',
+            'warn_on_delete': True,
+            'warning_title': 'Course project — retention end date not set',
+            'warning_message': (
+                'This is a Course project and no retention end date is set on the Course or Project yet. '
+                'Because the term or appeal window may still be open, deleting this work record permanently '
+                'removes timestamped evidence of your process and AI assistance, which could put course credit '
+                'or an academic-integrity review at risk. Set a retention date on the Course or Project to '
+                'track when that window ends.'
+            ),
+            'status_summary': (
+                'No retention end date set on this Course or Project. Work records are never deleted '
+                'automatically; set a retention date to track the end of the term and appeal window.'
+            ),
+            'auto_delete': False,
+        }
+
+    return {
+        'is_course_project': False,
+        'retain_until': None,
+        'retain_until_source': 'unset',
+        'project_retain_until': own_retain_until,
+        'course_retain_until': course_retain_until,
+        'evaluated_date': current_date.isoformat(),
+        'window_state': 'unset',
+        'warn_on_delete': False,
+        'warning_title': '',
+        'warning_message': '',
+        'status_summary': 'No retention date set. Work records are never deleted automatically.',
+        'auto_delete': False,
+    }
+
+
+def redact_project_entry(
+    lib,
+    project_id: str,
+    *,
+    entry_id: str,
+    field: str,
+    start: int,
+    end: int,
+    reason: str = '',
+    export_scope: str = GLOBAL_EXPORT_SCOPE,
+    actor: Actor | dict[str, Any] | None = None,
+    producer: str = 'reading_room',
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    """Append a hash-chained visible redaction targeting an exact span on an existing entry."""
+    wr_store = work_record_store(lib)
+    with writer(lib.state):
+        project = _prepare_writable_work_record_locked(lib, project_id, wr_store)
+        entry = wr_store.redact_entry(
+            project['id'],
+            entry_id=entry_id,
+            field=field,
+            start=start,
+            end=end,
+            reason=reason,
+            export_scope=export_scope,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+    return entry.to_dict()
+
+
+def redact_project_conversation_turn(
+    lib,
+    project_id: str,
+    *,
+    conversation_id: str,
+    turn_index: int,
+    start: int,
+    end: int,
+    field: str = 'text',
+    reason: str = '',
+    export_scope: str = GLOBAL_EXPORT_SCOPE,
+    actor: Actor | dict[str, Any] | None = None,
+    producer: str = 'reading_room',
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    """Append a hash-chained visible redaction targeting an exact span on a linked conversation turn."""
+    wr_store = work_record_store(lib)
+    with writer(lib.state):
+        project = _prepare_writable_work_record_locked(lib, project_id, wr_store)
+        entry = wr_store.redact_conversation_turn(
+            project['id'],
+            conversation_id=conversation_id,
+            turn_index=turn_index,
+            start=start,
+            end=end,
+            field=field,
+            reason=reason,
+            export_scope=export_scope,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+    return entry.to_dict()
+
+
+def remove_project_redaction(
+    lib,
+    project_id: str,
+    redaction_id: str,
+    *,
+    reason: str = '',
+    actor: Actor | dict[str, Any] | None = None,
+    producer: str = 'reading_room',
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    """Append a hash-chained redaction-removal entry without altering the original redaction entry."""
+    wr_store = work_record_store(lib)
+    with writer(lib.state):
+        project = _prepare_writable_work_record_locked(lib, project_id, wr_store)
+        entry = wr_store.remove_redaction(
+            project['id'],
+            redaction_id,
+            reason=reason,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+    return entry.to_dict()
+
+
+def get_project_conversation_turns(lib, project_id: str, conversation_id: str) -> dict[str, Any]:
+    """Return verified normalized turns of a conversation linked to this project."""
     project = get_project(lib, project_id)
+    result = work_record_store(lib).get_conversation_turns(project['id'], conversation_id)
+    return {
+        **result,
+        'project_id': project['id'],
+        'project_title': project['title'],
+    }
+
+
+def delete_project_work_record(
+    lib,
+    project_id: str,
+    *,
+    confirm: bool = False,
+    confirm_project_id: str | None = None,
+    acknowledge_retention_risk: bool = False,
+    today: dt.date | None = None,
+) -> dict[str, Any]:
+    """Explicitly and permanently delete a project's work-record chain files after confirmation.
+
+    Never runs automatically, never deletes the Project itself or shared archived
+    conversations, and requires explicit acknowledgment whenever a Course project
+    or configured retention window carries deletion risk.
+    """
+    cleaned_id = _clean_id(project_id, 'project')
+    wr_store = work_record_store(lib)
+    with writer(lib.state):
+        store = load_store(lib)
+        raw_project = _require_project(store, cleaned_id)
+        has_pending_delete = isinstance(raw_project.get('work_record_pending_delete'), dict)
+        effective_raw = _overlay_pending_target_updates(raw_project)
+        project = _decorate_project(store, effective_raw)
+        retention = evaluate_work_record_retention(project, today=today)
+        if confirm is not True:
+            raise ValueError('Explicit confirmation is required before deleting a Project work record.')
+        if not isinstance(confirm_project_id, str) or confirm_project_id.strip() != project['id']:
+            raise ValueError(
+                f'Type the exact project ID ({project["id"]}) to confirm deleting this Project work record.'
+            )
+        if retention['warn_on_delete'] and acknowledge_retention_risk is not True:
+            raise ValueError(
+                f"{retention['warning_message']} Explicitly acknowledge this retention warning to delete the record."
+            )
+        # Validate chain-directory preconditions before mutating projects.json so stray-file
+        # or symlink errors never leave a staged deletion intent behind.
+        chain_identity = wr_store.preflight_delete_record(project['id'], allow_missing=has_pending_delete)
+        if not has_pending_delete:
+            pending_delete_payload: dict[str, Any] = {
+                'target_generation': _committed_work_record_generation(raw_project) + 1,
+            }
+            if chain_identity is not None:
+                pending_delete_payload['expected_chain'] = chain_identity
+            raw_project['work_record_pending_delete'] = pending_delete_payload
+            _save_store(lib, store)
+        deleted = _flush_pending_delete_locked(lib, store, raw_project, wr_store)
+        assert deleted is not None
+    return {
+        **deleted,
+        'project_id': project['id'],
+        'project_title': project['title'],
+        'retention': retention,
+    }
+
+
+def get_project_work_record(lib, project_id: str, *, today: dt.date | None = None) -> dict[str, Any]:
+    """Read-only snapshot of a project's work record, verification state, redactions, and retention."""
+    cleaned_id = _clean_id(project_id, 'project')
+    projects_store = load_store(lib)
+    raw_project = _require_project(projects_store, cleaned_id)
+    project = _decorate_project(projects_store, raw_project)
+    retention_project = (
+        _decorate_project(projects_store, _overlay_pending_target_updates(raw_project))
+        if raw_project.get('work_record_pending_event')
+        else project
+    )
     store = work_record_store(lib)
     inspected = store.inspect(project['id'])
     chain_valid = _chain_valid_from_verification(inspected.get('verification'))
     linked_ids = {item['conversation_id'] for item in inspected.get('linked_conversations', [])}
-    titles = _project_titles_map(lib)
+    titles = {
+        str(pid): str(item.get('title') or pid)
+        for pid, item in (projects_store.get('projects') or {}).items()
+        if isinstance(item, dict)
+    }
     try:
         all_conversations = _enrich_conversation_projects(
             store.list_conversations(
@@ -3747,6 +4269,7 @@ def get_project_work_record(lib, project_id: str) -> dict[str, Any]:
         'override': project.get('work_record_override'),
         'source': project.get('work_record_source', 'default'),
         'archived': bool(project.get('archived')),
+        'retention': evaluate_work_record_retention(retention_project, today=today),
         'available_conversations': available,
         'available_conversations_available': available_ok,
     }
@@ -3764,13 +4287,20 @@ def verify_project_work_record(lib, project_id: str) -> dict[str, Any]:
     }
 
 
-def export_project_work_record(lib, project_id: str, *, fmt: str = 'html') -> dict[str, Any]:
+def export_project_work_record(
+    lib,
+    project_id: str,
+    *,
+    fmt: str = 'html',
+    export_scope: str | None = None,
+) -> dict[str, Any]:
     """Export a project's work record as screen-reader-friendly HTML or Markdown."""
     project = get_project(lib, project_id)
     exported = work_record_store(lib).export(
         project['id'],
         fmt=fmt,
         context=build_export_context(project),
+        export_scope=export_scope,
     )
     return {
         **exported,

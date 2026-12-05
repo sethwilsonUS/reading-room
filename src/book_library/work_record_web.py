@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import re
 from typing import Any
 
 from fastapi import HTTPException, Query, Request
@@ -11,9 +12,12 @@ from .projects import ProjectNotFoundError
 from .ui_models import UiAction, UiError, WorkRecordActivityResponse
 from .work_record import (
     ConversationNotFoundError,
+    GLOBAL_EXPORT_SCOPE,
     MAX_CONVERSATION_TITLE,
     MAX_DESCRIPTION,
+    MAX_EXPORT_SCOPE,
     MAX_LINK_NOTE,
+    MAX_REDACTION_REASON,
     MAX_SOURCE_PATH,
     MAX_TOOL,
     PartialWorkRecordOperationError,
@@ -38,6 +42,37 @@ _CONVERSATION_LIST_RESPONSES: dict[int | str, dict[str, Any]] = {
 _PROJECT_CONVERSATIONS_RESPONSES: dict[int | str, dict[str, Any]] = {
     400: {'model': UiError, 'description': 'Invalid project identifier or archive state'},
     404: {'model': UiError, 'description': 'Unknown project'},
+}
+_CONVERSATION_TURNS_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'model': UiError, 'description': 'Invalid project/conversation identifier or unlinked conversation'},
+    404: {'model': UiError, 'description': 'Unknown project or archived conversation'},
+    409: {'model': UiError, 'description': 'Tampered Project work record or conversation archive'},
+}
+_REDACTION_FORM_HTML_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {
+        'description': 'Invalid redaction target, offsets, scope, or deletion confirmation',
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+    },
+    403: {
+        'description': 'CSRF or origin check failed',
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+    },
+    404: {
+        'description': 'Unknown project or archived conversation',
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+    },
+    409: {
+        'description': 'Tampered Project work record or conversation archive',
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+    },
+    413: {
+        'description': 'Request body too large',
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+    },
+    415: {
+        'description': 'Unsupported request content type',
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+    },
 }
 _CONVERSATION_FORM_HTML_RESPONSES: dict[int | str, dict[str, Any]] = {
     400: {
@@ -154,6 +189,38 @@ _UNLINK_CONVERSATION_OPENAPI = _conversation_form_openapi(
     _UNLINK_CONVERSATION_FIELDS,
     required=['conversation_id'],
 )
+_ADD_REDACTION_FIELDS: dict[str, dict[str, Any]] = {
+    'target_kind': {'type': 'string', 'enum': ['entry', 'conversation_turn'], 'default': 'entry'},
+    'entry_id': {'type': 'string', 'maxLength': 160},
+    'conversation_id': {'type': 'string', 'maxLength': 64},
+    'turn_index': {'type': 'string', 'maxLength': 12},
+    'field': {'type': 'string', 'maxLength': 160},
+    'start': {'type': 'string', 'minLength': 1, 'maxLength': 12},
+    'end': {'type': 'string', 'minLength': 1, 'maxLength': 12},
+    'export_scope': {'type': 'string', 'maxLength': MAX_EXPORT_SCOPE},
+    'reason': {'type': 'string', 'maxLength': MAX_REDACTION_REASON},
+}
+_REMOVE_REDACTION_FIELDS: dict[str, dict[str, Any]] = {
+    'redaction_id': {'type': 'string', 'minLength': 1, 'maxLength': 160},
+    'reason': {'type': 'string', 'maxLength': MAX_REDACTION_REASON},
+}
+_DELETE_WORK_RECORD_FIELDS: dict[str, dict[str, Any]] = {
+    'confirm': {'type': 'string', 'minLength': 1, 'maxLength': 16},
+    'confirm_project_id': {'type': 'string', 'minLength': 1, 'maxLength': 160},
+    'acknowledge_retention_risk': {'type': 'string', 'maxLength': 16},
+}
+_ADD_REDACTION_OPENAPI = _conversation_form_openapi(
+    _ADD_REDACTION_FIELDS,
+    required=['start', 'end'],
+)
+_REMOVE_REDACTION_OPENAPI = _conversation_form_openapi(
+    _REMOVE_REDACTION_FIELDS,
+    required=['redaction_id'],
+)
+_DELETE_WORK_RECORD_OPENAPI = _conversation_form_openapi(
+    _DELETE_WORK_RECORD_FIELDS,
+    required=['confirm', 'confirm_project_id'],
+)
 CONVERSATION_UI_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
     'ui_import_work_record_conversation': _conversation_json_action_schema(
         _IMPORT_CONVERSATION_FIELDS,
@@ -168,6 +235,32 @@ CONVERSATION_UI_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
         required=['conversation_id'],
     ),
 }
+REDACTION_UI_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
+    'ui_add_work_record_redaction': _conversation_json_action_schema(
+        _ADD_REDACTION_FIELDS,
+        required=['start', 'end'],
+    ),
+    'ui_remove_work_record_redaction': _conversation_json_action_schema(
+        _REMOVE_REDACTION_FIELDS,
+        required=['redaction_id'],
+    ),
+    'ui_delete_work_record': _conversation_json_action_schema(
+        _DELETE_WORK_RECORD_FIELDS,
+        required=['confirm', 'confirm_project_id'],
+    ),
+}
+
+_NONNEG_INT_RE = re.compile(r'^(0|[1-9][0-9]{0,8})$')
+
+
+def _parse_nonneg_int(raw: str, label: str, *, minimum: int = 0) -> int:
+    cleaned = raw.strip()
+    if not _NONNEG_INT_RE.fullmatch(cleaned):
+        raise HTTPException(400, f'{label} must be a whole number.')
+    value = int(cleaned)
+    if value < minimum:
+        raise HTTPException(400, f'{label} must be at least {minimum}.')
+    return value
 
 
 def register_work_record_routes(app, library, page, form, call, identifier):
@@ -227,8 +320,14 @@ def register_work_record_routes(app, library, page, form, call, identifier):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
 
-    async def build_export_response(project_id: str, fmt: str) -> Response:
-        exported = await run_mutation('export_work_record', identifier(project_id), fmt=fmt)
+    async def build_export_response(project_id: str, fmt: str, export_scope: str = '') -> Response:
+        cleaned_scope = clean(export_scope, MAX_EXPORT_SCOPE) if export_scope else ''
+        exported = await run_mutation(
+            'export_work_record',
+            identifier(project_id),
+            fmt=fmt,
+            export_scope=cleaned_scope or None,
+        )
         return Response(
             exported['content'],
             media_type=exported['media_type'],
@@ -267,9 +366,14 @@ def register_work_record_routes(app, library, page, form, call, identifier):
                     'project_id': cleaned_id,
                     'enabled': bool(project_item.get('work_record_enabled', True)),
                     'verification': {'valid': None, 'status': 'unavailable', 'issues': []},
+                    'has_record_files': False,
+                    'retention': {},
                     'linked_conversations': [],
                     'available_conversations': [],
                     'available_conversations_available': False,
+                    'redactions': [],
+                    'redaction_history': [],
+                    'export_scopes': [],
                     'entries': [saved_entry] if saved_entry is not None else [],
                 }
                 refresh_errors.append('work record entries')
@@ -472,14 +576,137 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             saved_entry=saved_entry,
         )
 
+    @app.post(
+        '/projects/{project_id}/work-record/redactions',
+        responses=deepcopy(_REDACTION_FORM_HTML_RESPONSES),
+        openapi_extra=deepcopy(_ADD_REDACTION_OPENAPI),
+    )
+    async def add_work_record_redaction(request: Request, project_id: str):
+        data = await form(request)
+        target_kind = clean(data.get('target_kind', 'entry') or 'entry', 40)
+        start = _parse_nonneg_int(data.get('start', ''), 'Start character offset', minimum=0)
+        end = _parse_nonneg_int(data.get('end', ''), 'End character offset', minimum=1)
+        reason = clean(data.get('reason', ''), MAX_REDACTION_REASON)
+        export_scope = clean(data.get('export_scope', '') or GLOBAL_EXPORT_SCOPE, MAX_EXPORT_SCOPE)
+
+        if target_kind == 'entry':
+            entry_id = clean(data.get('entry_id', ''), 160)
+            raw_field = data.get('field', '')
+            if len(raw_field) > 160:
+                raise HTTPException(400, 'Please keep this field to 160 characters or fewer.')
+            field = raw_field if raw_field.startswith('details.') else raw_field.strip()
+            entry = await run_mutation(
+                'redact_work_record_entry',
+                identifier(project_id),
+                entry_id=entry_id,
+                field=field,
+                start=start,
+                end=end,
+                reason=reason,
+                export_scope=export_scope,
+                producer='reading_room_ui',
+            )
+        elif target_kind == 'conversation_turn':
+            conversation_id = clean(data.get('conversation_id', ''), 64)
+            turn_index = _parse_nonneg_int(data.get('turn_index', ''), 'Conversation turn number', minimum=1)
+            field = clean(data.get('field', 'text') or 'text', 64)
+            entry = await run_mutation(
+                'redact_work_record_conversation_turn',
+                identifier(project_id),
+                conversation_id=conversation_id,
+                turn_index=turn_index,
+                start=start,
+                end=end,
+                field=field,
+                reason=reason,
+                export_scope=export_scope,
+                producer='reading_room_ui',
+            )
+        else:
+            raise HTTPException(400, "Choose either 'entry' or 'conversation_turn' as the redaction target.")
+
+        recorded_scope = entry.get('details', {}).get('export_scope', export_scope)
+        scope_label = 'all exports' if recorded_scope == GLOBAL_EXPORT_SCOPE else f'export scope “{recorded_scope}”'
+        return await render_after_saved(
+            request,
+            identifier(project_id),
+            message=(
+                f"Recorded visible export redaction (Entry #{entry['seq']}) for {scope_label}. "
+                'Original bytes remain intact in the private hash chain.'
+            ),
+            saved_entry=entry,
+        )
+
+    @app.post(
+        '/projects/{project_id}/work-record/redactions/remove',
+        responses=deepcopy(_REDACTION_FORM_HTML_RESPONSES),
+        openapi_extra=deepcopy(_REMOVE_REDACTION_OPENAPI),
+    )
+    async def remove_work_record_redaction(request: Request, project_id: str):
+        data = await form(request)
+        redaction_id = clean(data.get('redaction_id', ''), 160)
+        reason = clean(data.get('reason', ''), MAX_REDACTION_REASON)
+        removed_entry = await run_mutation(
+            'remove_work_record_redaction',
+            identifier(project_id),
+            redaction_id,
+            reason=reason,
+            producer='reading_room_ui',
+        )
+        return await render_after_saved(
+            request,
+            identifier(project_id),
+            message=(
+                f'Removed export redaction {redaction_id}. '
+                'The prior redaction entry remains in the hash chain.'
+            ),
+            saved_entry=removed_entry,
+        )
+
+    @app.post(
+        '/projects/{project_id}/work-record/delete',
+        responses=deepcopy(_REDACTION_FORM_HTML_RESPONSES),
+        openapi_extra=deepcopy(_DELETE_WORK_RECORD_OPENAPI),
+    )
+    async def delete_work_record(request: Request, project_id: str):
+        data = await form(request)
+        confirm = data.get('confirm', '').strip().lower() == 'true'
+        confirm_project_id = clean(data.get('confirm_project_id', ''), 160)
+        acknowledge_retention_risk = data.get('acknowledge_retention_risk', '').strip().lower() == 'true'
+        deleted = await run_mutation(
+            'delete_work_record',
+            identifier(project_id),
+            confirm=confirm,
+            confirm_project_id=confirm_project_id,
+            acknowledge_retention_risk=acknowledge_retention_risk,
+        )
+        count = deleted.get('deleted_entry_count', 0)
+        unit = 'entry' if count == 1 else 'entries'
+        return await render_after_saved(
+            request,
+            identifier(project_id),
+            message=(
+                f"Deleted Project work record for “{deleted['project_title']}” ({count} {unit} removed). "
+                'The Project itself and any archived conversations remain intact in private storage.'
+            ),
+        )
+
     @app.get('/projects/{project_id}/work-record/export')
-    async def export_work_record(project_id: str, format: str = Query('html', max_length=20)):
-        return await build_export_response(project_id, format)
+    async def export_work_record(
+        project_id: str,
+        format: str = Query('html', max_length=20),
+        export_scope: str = Query('', max_length=MAX_EXPORT_SCOPE),
+    ):
+        return await build_export_response(project_id, format, export_scope=export_scope)
 
     @app.post('/projects/{project_id}/work-record/export')
     async def download_work_record(request: Request, project_id: str):
         data = await form(request)
-        return await build_export_response(project_id, data.get('format', 'html'))
+        return await build_export_response(
+            project_id,
+            data.get('format', 'html'),
+            export_scope=data.get('export_scope', ''),
+        )
 
     @app.get('/api/work-record/conversations', responses=deepcopy(_CONVERSATION_LIST_RESPONSES))
     async def api_work_record_conversations() -> Any:
@@ -504,6 +731,24 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             return await call('list_work_record_conversations', project_id=identifier(project_id))
         except ProjectNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.get(
+        '/api/projects/{project_id}/work-record/conversations/{conversation_id}/turns',
+        responses=deepcopy(_CONVERSATION_TURNS_RESPONSES),
+    )
+    async def api_project_work_record_conversation_turns(project_id: str, conversation_id: str) -> Any:
+        try:
+            return await call(
+                'work_record_conversation_turns',
+                identifier(project_id),
+                identifier(conversation_id),
+            )
+        except (ProjectNotFoundError, ConversationNotFoundError) as exc:
+            raise HTTPException(404, str(exc)) from None
+        except WorkRecordIntegrityError as exc:
+            raise HTTPException(409, str(exc)) from None
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
 

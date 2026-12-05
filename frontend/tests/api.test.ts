@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { apiGet, queryClient } from '../src/api';
+import { apiDownload, apiGet, queryClient } from '../src/api';
 afterEach(() => vi.unstubAllGlobals());
 it('follows local read-only redirect envelopes without posting', async () => {
   const fetcher = vi
@@ -37,4 +37,27 @@ it('never schedules retries, polling, reconnect or focus refresh; localhost work
     retry: false,
     networkMode: 'always',
   });
+});
+it('aborts apiDownload before triggering link.click when shouldProceed returns false', async () => {
+  const createObjectURL = vi.fn(() => 'blob:stale');
+  const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  vi.stubGlobal('URL', { ...URL, createObjectURL });
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/ui/bootstrap') {
+        return Response.json({ csrf: 'csrf-token' });
+      }
+      return new Response('exported', {
+        status: 200,
+        headers: { 'Content-Disposition': 'attachment; filename="work-record.html"' },
+      });
+    }),
+  );
+  await expect(
+    apiDownload('/projects/p1/work-record/export', { format: 'html' }, undefined, () => false),
+  ).rejects.toMatchObject({ name: 'AbortError' });
+  expect(createObjectURL).not.toHaveBeenCalled();
+  expect(clickSpy).not.toHaveBeenCalled();
+  clickSpy.mockRestore();
 });

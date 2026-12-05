@@ -1150,6 +1150,11 @@ class Library:
                 entry_id=entry_id,
                 actor=decision_actor,
                 producer=producer,
+                work_record_generation=(
+                    work_records.project_work_record_generation_locked(self,project['id'])
+                    if project is not None
+                    else 0
+                ),
             )
             append_jsonl(self.state/'curation.jsonl',rec)
             result={**{k:v for k,v in rec.items() if k not in self._INTERNAL_CURATION_KEYS},'index_refresh_required':True}
@@ -1786,7 +1791,7 @@ class Library:
         from .projects import get_course
         return get_course(self, course_id)
 
-    def create_course(self, *, term, title, ai_policy='', ai_policy_restrictions=None, reading_list=None):
+    def create_course(self, *, term, title, ai_policy='', ai_policy_restrictions=None, reading_list=None, retain_until=None):
         from .projects import create_course
         return create_course(
             self,
@@ -1795,6 +1800,7 @@ class Library:
             ai_policy=ai_policy,
             ai_policy_restrictions=ai_policy_restrictions,
             reading_list=reading_list,
+            retain_until=retain_until,
         )
 
     def update_course(self, course_id, **kwargs):
@@ -1861,7 +1867,19 @@ class Library:
         from .projects import get_project
         return get_project(self, project_id)
 
-    def create_project(self, *, title, course_id=None, series_id=None, description='', ai_policy='', ai_policy_restrictions=None, work_record_enabled=None, producer='reading_room'):
+    def create_project(
+        self,
+        *,
+        title,
+        course_id=None,
+        series_id=None,
+        description='',
+        ai_policy='',
+        ai_policy_restrictions=None,
+        work_record_enabled=None,
+        retain_until=None,
+        producer='reading_room',
+    ):
         from .work_records import create_project_with_work_record
         return create_project_with_work_record(
             self,
@@ -1872,6 +1890,7 @@ class Library:
             ai_policy=ai_policy,
             ai_policy_restrictions=ai_policy_restrictions,
             work_record_enabled=work_record_enabled,
+            retain_until=retain_until,
             producer=producer,
         )
 
@@ -1958,9 +1977,9 @@ class Library:
         from .work_records import work_record_store
         return work_record_store(self)
 
-    def project_work_record(self, project_id):
+    def project_work_record(self, project_id, *, today=None):
         from .work_records import get_project_work_record
-        return get_project_work_record(self, project_id)
+        return get_project_work_record(self, project_id, today=today)
 
     def set_project_work_record(self, project_id, *, enabled, producer='reading_room'):
         from .work_records import set_project_work_record
@@ -2049,9 +2068,113 @@ class Library:
         from .work_records import recover_project_work_record
         return recover_project_work_record(self, project_id)
 
-    def export_work_record(self, project_id, *, fmt='html'):
+    def export_work_record(self, project_id, *, fmt='html', export_scope=None):
         from .work_records import export_project_work_record
-        return export_project_work_record(self, project_id, fmt=fmt)
+        return export_project_work_record(self, project_id, fmt=fmt, export_scope=export_scope)
+
+    def redact_work_record_entry(
+        self,
+        project_id,
+        *,
+        entry_id,
+        field,
+        start,
+        end,
+        reason='',
+        export_scope='all',
+        actor=None,
+        producer='reading_room',
+        timestamp=None,
+    ):
+        from .work_records import redact_project_entry
+        return redact_project_entry(
+            self,
+            project_id,
+            entry_id=entry_id,
+            field=field,
+            start=start,
+            end=end,
+            reason=reason,
+            export_scope=export_scope,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+
+    def redact_work_record_conversation_turn(
+        self,
+        project_id,
+        *,
+        conversation_id,
+        turn_index,
+        start,
+        end,
+        field='text',
+        reason='',
+        export_scope='all',
+        actor=None,
+        producer='reading_room',
+        timestamp=None,
+    ):
+        from .work_records import redact_project_conversation_turn
+        return redact_project_conversation_turn(
+            self,
+            project_id,
+            conversation_id=conversation_id,
+            turn_index=turn_index,
+            start=start,
+            end=end,
+            field=field,
+            reason=reason,
+            export_scope=export_scope,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+
+    def remove_work_record_redaction(
+        self,
+        project_id,
+        redaction_id,
+        *,
+        reason='',
+        actor=None,
+        producer='reading_room',
+        timestamp=None,
+    ):
+        from .work_records import remove_project_redaction
+        return remove_project_redaction(
+            self,
+            project_id,
+            redaction_id,
+            reason=reason,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+
+    def work_record_conversation_turns(self, project_id, conversation_id):
+        from .work_records import get_project_conversation_turns
+        return get_project_conversation_turns(self, project_id, conversation_id)
+
+    def delete_work_record(
+        self,
+        project_id,
+        *,
+        confirm=False,
+        confirm_project_id=None,
+        acknowledge_retention_risk=False,
+        today=None,
+    ):
+        from .work_records import delete_project_work_record
+        return delete_project_work_record(
+            self,
+            project_id,
+            confirm=confirm,
+            confirm_project_id=confirm_project_id,
+            acknowledge_retention_risk=acknowledge_retention_risk,
+            today=today,
+        )
 
     def import_work_record_conversation(
         self,
@@ -2261,6 +2384,11 @@ class Library:
                 entry_id=entry_id,
                 actor=actor,
                 producer=producer,
+                work_record_generation=(
+                    work_records.project_work_record_generation_locked(self, project['id'])
+                    if project is not None
+                    else 0
+                ),
             )
             append_jsonl(self.state / 'usage.jsonl', rec)
             enriched = enrich_usage_event(store, rec)

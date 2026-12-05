@@ -489,7 +489,7 @@ describe('Project work record UI controls', () => {
     );
     expect(screen.getByRole('alert')).toHaveTextContent('could not refresh research history');
     expect(screen.getByText('Refresh needed')).toBeInTheDocument();
-    expect(screen.getAllByText('Unavailable (refresh needed)')).toHaveLength(4);
+    expect(screen.getAllByText('Unavailable (refresh needed)')).toHaveLength(7);
     expect(
       screen.getByText(/Showing the most recently saved entry\. Reload the page/i),
     ).toBeInTheDocument();
@@ -1637,5 +1637,1003 @@ describe('Project work record UI controls', () => {
         setTimeout(cb, 0);
       });
     }
+  });
+
+  it('adds and removes visible export redactions, uses aria-disabled, scopes exports, and transfers focus', async () => {
+    const manualEntry = {
+      seq: 2,
+      entry_id: 'wre_manual_1',
+      timestamp: '2026-12-01T11:00:00+00:00',
+      actor: { kind: 'user', id: 'author', name: 'Author' },
+      producer: 'reading_room_ui',
+      category: 'ai_assistance',
+      entry_type: 'manual_ai_entry',
+      attestation: 'user_attested',
+      summary: 'DraftHelper (2026-12-01): Checked outline near PrivateTag77 in section 1.',
+      details: {
+        event_date: '2026-12-01',
+        tool: 'DraftHelper',
+        description: 'Checked outline near PrivateTag77 in section 1.',
+        verified_by_library: false,
+      },
+      prev_hash: 'a'.repeat(64),
+      content_hash: 'b'.repeat(64),
+    };
+    const initial = makeProjectPage({
+      work_record: {
+        entries: [
+          ...(makeProjectPage().data.work_record as { entries: unknown[] }).entries,
+          manualEntry,
+        ],
+        redactions: [],
+        export_scopes: [],
+        has_record_files: true,
+      },
+    });
+    const redactionItem = {
+      redaction_id: 'wre_red_1',
+      seq: 3,
+      timestamp: '2026-12-01T11:05:00+00:00',
+      actor: { kind: 'user', id: 'author', name: 'Author' },
+      target_kind: 'entry',
+      entry_id: 'wre_manual_1',
+      target_seq: 2,
+      field: 'details.description',
+      start: 21,
+      end: 33,
+      span_length: 12,
+      span_sha256: 'c'.repeat(64),
+      reason: 'Unrelated tag',
+      export_scope: 'instructor-share',
+      active: true,
+    };
+
+    const createObjectURL = vi.fn(() => 'blob:test-export');
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('URL', { ...URL, createObjectURL, revokeObjectURL });
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    const { requests } = renderWithMockFetch(
+      <ProjectDetailPage />,
+      initial,
+      '/projects/project_01',
+      (url, fields) => {
+        if (url.endsWith('/work-record/redactions')) {
+          return Response.json(
+            makeProjectPage({
+              message:
+                'Recorded visible export redaction (Entry #3) for export scope “instructor-share”. Original bytes remain intact in the private hash chain.',
+              work_record: {
+                entries: [
+                  ...(initial.data.work_record as { entries: unknown[] }).entries,
+                  {
+                    seq: 3,
+                    entry_id: 'wre_red_1',
+                    timestamp: '2026-12-01T11:05:00+00:00',
+                    actor: { kind: 'user', id: 'author', name: 'Author' },
+                    producer: 'reading_room_ui',
+                    category: 'record_event',
+                    entry_type: 'redaction',
+                    attestation: 'user_attested',
+                    summary: 'Redacted span [21:33] of entry #2.',
+                    details: {
+                      target_kind: 'entry',
+                      entry_id: 'wre_manual_1',
+                      field: 'details.description',
+                      start: 21,
+                      end: 33,
+                      span_sha256: 'c'.repeat(64),
+                      export_scope: String(fields.export_scope),
+                      reason: String(fields.reason),
+                    },
+                    prev_hash: 'b'.repeat(64),
+                    content_hash: 'd'.repeat(64),
+                  },
+                ],
+                redactions: [redactionItem],
+                export_scopes: ['instructor-share'],
+                has_record_files: true,
+              },
+            }),
+          );
+        }
+        if (url.endsWith('/work-record/export')) {
+          return new Response('<!DOCTYPE html><html></html>', {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/html; charset=utf-8',
+              'Content-Disposition': 'attachment; filename="work-record-ethics-midterm.html"',
+            },
+          });
+        }
+        if (url.endsWith('/work-record/redactions/remove')) {
+          return Response.json(
+            makeProjectPage({
+              message:
+                'Removed export redaction wre_red_1. The prior redaction entry remains in the hash chain.',
+              work_record: {
+                entries: (initial.data.work_record as { entries: unknown[] }).entries,
+                redactions: [],
+                export_scopes: [],
+                has_record_files: true,
+              },
+            }),
+          );
+        }
+        return Response.json(initial);
+      },
+    );
+
+    // Select the Manual AI entry and use the Locate span helper to populate exact offsets.
+    fireEvent.change(screen.getByLabelText('Entry to redact'), {
+      target: { value: 'wre_manual_1' },
+    });
+    fireEvent.change(
+      screen.getByLabelText('Find exact text in preview to fill character offsets'),
+      { target: { value: 'PrivateTag77' } },
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Locate span' }));
+    expect(screen.getByLabelText('Start character (inclusive)')).toHaveValue(21);
+    expect(screen.getByLabelText('End character (exclusive)')).toHaveValue(33);
+
+    fireEvent.change(screen.getByLabelText('Export scope'), {
+      target: { value: 'instructor-share' },
+    });
+    fireEvent.change(screen.getByLabelText(/Redaction reason/i), {
+      target: { value: 'Unrelated tag' },
+    });
+
+    const addBtn = screen.getByRole('button', { name: 'Record export redaction' });
+    expect(addBtn).not.toBeDisabled();
+    fireEvent.click(addBtn);
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Recorded visible export redaction'),
+    );
+
+    // Export scope selector now lists instructor-share and submits it with export download.
+    fireEvent.change(screen.getByLabelText('Export redaction scope'), {
+      target: { value: 'instructor-share' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Export work record' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Exported Project work record as HTML (scope: instructor-share).',
+      ),
+    );
+    expect(clickSpy).toHaveBeenCalled();
+
+    // Remove the active redaction: its card unmounts and focus transfers to the redactions heading.
+    const removeBtn = screen.getByRole('button', { name: 'Remove redaction (wre_red_1)' });
+    removeBtn.focus();
+    fireEvent.click(removeBtn);
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Removed export redaction wre_red_1'),
+    );
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole('heading', { name: 'Visible export redactions', level: 3 }),
+      ),
+    );
+    expect(requests.map((r) => r.path)).toEqual([
+      '/api/ui/projects/project_01/work-record/redactions',
+      '/api/ui/projects/project_01/work-record/export',
+      '/api/ui/projects/project_01/work-record/redactions/remove',
+    ]);
+    expect(requests[1]?.fields).toMatchObject({
+      format: 'html',
+      export_scope: 'instructor-share',
+    });
+  });
+
+  it('aborts in-flight conversation turns fetch on unmount and re-announces identical status messages', async () => {
+    const convA = {
+      conversation_id: 'conv_' + 'a'.repeat(24),
+      format: 'antigravity',
+      title: 'Lantern Chat',
+      content_sha256: 'a'.repeat(64),
+      byte_size: 512,
+      source_path: '/synthetic/ag.jsonl',
+      imported_at: '2026-12-01T14:00:00+00:00',
+      linked_at: '2026-12-01T14:01:00+00:00',
+      linked_seq: 2,
+      user_prompt_count: 1,
+      assistant_response_count: 1,
+      integrity_valid: true,
+      integrity_error: '',
+      note: '',
+    };
+    const initial = makeProjectPage({
+      work_record: {
+        linked_conversations: [convA],
+        redactions: [],
+        export_scopes: [],
+        has_record_files: true,
+      },
+    });
+
+    let turnsSignal: AbortSignal | undefined;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/ui/bootstrap') return Response.json({ csrf: 'test-token' });
+        if (url.includes('/turns')) {
+          turnsSignal = init?.signal ?? undefined;
+          return new Promise<Response>(() => {
+            /* keep pending until aborted on unmount */
+          });
+        }
+        if (init?.method === 'POST' && url.endsWith('/verify')) {
+          return Response.json(
+            makeProjectPage({
+              message: 'Project work record verified intact (1 entry).',
+              work_record: { linked_conversations: [convA], has_record_files: true },
+            }),
+          );
+        }
+        return Response.json(initial);
+      }),
+    );
+
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { staleTime: Infinity, retry: false },
+        mutations: { retry: false },
+      },
+    });
+    client.setQueryData(pageKey('/projects/project_01'), initial);
+    const router = createMemoryRouter([{ path: '*', element: <ProjectDetailPage /> }], {
+      initialEntries: ['/projects/project_01'],
+    });
+    const view = render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    // Click Verify chain twice with identical message: status clears before restoring!
+    const verifyBtn = screen.getByRole('button', { name: 'Verify chain' });
+    fireEvent.click(verifyBtn);
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Project work record verified intact (1 entry).',
+      ),
+    );
+    fireEvent.click(verifyBtn);
+    // Synchronously cleared when starting the second identical action, then restored!
+    expect(screen.getByRole('status')).toHaveTextContent('');
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Project work record verified intact (1 entry).',
+      ),
+    );
+
+    // Switching redaction target to linked conversation starts a turns fetch with an AbortSignal.
+    fireEvent.change(screen.getByLabelText('Redaction target type'), {
+      target: { value: 'conversation_turn' },
+    });
+    await waitFor(() => expect(turnsSignal).toBeDefined());
+    expect(turnsSignal?.aborted).toBe(false);
+
+    // Unmounting aborts the in-flight turns request cleanly!
+    view.unmount();
+    expect(turnsSignal?.aborted).toBe(true);
+  });
+
+  it('requires explicit confirmation and course retention-window acknowledgment before deleting, with dialog focus management', async () => {
+    const initial = makeProjectPage({
+      work_record: {
+        has_record_files: true,
+        retention: {
+          is_course_project: true,
+          retain_until: '2099-12-31',
+          retain_until_source: 'course',
+          window_state: 'active',
+          warn_on_delete: true,
+          warning_title: 'Course project inside configured retention window',
+          warning_message:
+            'This Course project has a retention window set through 2099-12-31. Deleting a course work record during the term or appeal window permanently removes timestamped evidence, which could put course credit or an academic-integrity review at risk.',
+          status_summary:
+            'Retain at least through 2099-12-31 (inside configured retention window; never deleted automatically).',
+          auto_delete: false,
+        },
+      },
+    });
+
+    const { requests } = renderWithMockFetch(
+      <ProjectDetailPage />,
+      initial,
+      '/projects/project_01',
+      (url) => {
+        if (url.endsWith('/work-record/delete')) {
+          return Response.json(
+            makeProjectPage({
+              message:
+                'Deleted Project work record for “Ethics Midterm” (1 entry removed). The Project itself and any archived conversations remain intact in private storage.',
+              work_record: {
+                has_record_files: false,
+                verification: {
+                  record_id: 'project_01',
+                  valid: true,
+                  status: 'empty',
+                  entry_count: 0,
+                  head_seq: 0,
+                  head_hash: '0'.repeat(64),
+                  issues: [],
+                },
+                summary: {
+                  total_entries: 0,
+                  author_work_count: 0,
+                  ai_assistance_count: 0,
+                  manual_ai_count: 0,
+                  agent_action_count: 0,
+                  record_event_count: 0,
+                },
+                entries: [],
+                redactions: [],
+                retention: (initial.data.work_record as { retention: unknown }).retention,
+              },
+            }),
+          );
+        }
+        return Response.json(initial);
+      },
+    );
+
+    // Open confirm dialog: trigger uses aria-disabled (not disabled), dialog focuses confirm input.
+    const triggerBtn = screen.getByRole('button', { name: 'Delete work record…' });
+    expect(triggerBtn).not.toBeDisabled();
+    triggerBtn.focus();
+    fireEvent.click(triggerBtn);
+
+    const dialog = screen.getByRole('alertdialog');
+    expect(dialog).toHaveTextContent('Course project inside configured retention window');
+    expect(dialog).toHaveTextContent('course credit');
+    const confirmInput = screen.getByLabelText(/Type the exact project ID/i);
+    await waitFor(() => expect(document.activeElement).toBe(confirmInput));
+
+    // Pressing Escape closes the dialog and restores focus to the trigger button.
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    await waitFor(() => expect(document.activeElement).toBe(triggerBtn));
+
+    // Re-open, verify permanently mounted in-dialog alert region, and submit with wrong ID -> refused locally!
+    fireEvent.click(triggerBtn);
+    const activeDialog = screen.getByRole('alertdialog');
+    const dialogAlert = within(activeDialog).getByRole('alert');
+    expect(dialogAlert).toHaveAttribute('id', 'delete-dialog-error');
+    expect(dialogAlert).toHaveAttribute('aria-atomic', 'true');
+    expect(dialogAlert).toHaveTextContent('');
+    const activeConfirmInput = screen.getByLabelText(/Type the exact project ID/i);
+    const activeAckCheckbox = screen.getByLabelText(
+      /I understand this retention warning and want to permanently delete/i,
+    );
+    fireEvent.change(activeConfirmInput, {
+      target: { value: 'wrong_id' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Delete work record permanently' }));
+    await waitFor(() =>
+      expect(within(activeDialog).getByRole('alert')).toHaveTextContent(
+        'Type the exact project ID (project_01)',
+      ),
+    );
+    expect(activeConfirmInput).toHaveAttribute('aria-invalid', 'true');
+    expect(activeConfirmInput).toHaveAttribute('aria-describedby', 'delete-dialog-error');
+    expect(activeAckCheckbox).not.toHaveAttribute('aria-invalid', 'true');
+    expect(requests).toHaveLength(0);
+
+    // Correct ID but unchecked retention risk box -> still refused locally with zero POSTs!
+    fireEvent.change(activeConfirmInput, {
+      target: { value: 'project_01' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Delete work record permanently' }));
+    await waitFor(() =>
+      expect(within(activeDialog).getByRole('alert')).toHaveTextContent(
+        'Check the retention-risk acknowledgment',
+      ),
+    );
+    expect(activeAckCheckbox).toHaveAttribute('aria-invalid', 'true');
+    expect(activeAckCheckbox).toHaveAttribute('aria-describedby', 'delete-dialog-error');
+    expect(activeConfirmInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(requests).toHaveLength(0);
+
+    // Check retention acknowledgment and confirm -> POSTs delete, closes dialog, removes trigger,
+    // and transfers focus to the Project work record heading!
+    fireEvent.click(
+      screen.getByLabelText(/I understand this retention warning and want to permanently delete/i),
+    );
+    expect(activeDialog).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Delete work record permanently' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Deleted Project work record'),
+    );
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Delete work record…' })).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole('heading', { name: 'Project work record', level: 2 }),
+      ),
+    );
+    expect(requests).toEqual([
+      {
+        path: '/api/ui/projects/project_01/work-record/delete',
+        fields: {
+          confirm: 'true',
+          confirm_project_id: 'project_01',
+          acknowledge_retention_risk: 'true',
+        },
+      },
+    ]);
+  });
+
+  it('uses Unicode code-point offsets for Locate span, clears stale helper text on target switch, and traps alertdialog focus including from document.body', async () => {
+    const astralEntry = {
+      seq: 2,
+      entry_id: 'wre_astral_1',
+      timestamp: '2026-12-01T11:00:00+00:00',
+      actor: { kind: 'user', id: 'author', name: 'Author' },
+      producer: 'reading_room_ui',
+      category: 'ai_assistance',
+      entry_type: 'manual_ai_entry',
+      attestation: 'user_attested',
+      summary: 'DraftHelper (2026-12-01): 🔍 Note: Secret123 end.',
+      details: {
+        event_date: '2026-12-01',
+        tool: 'DraftHelper',
+        description: '🔍 Note: Secret123 end.',
+        verified_by_library: false,
+      },
+      prev_hash: 'a'.repeat(64),
+      content_hash: 'b'.repeat(64),
+    };
+    const initial = makeProjectPage({
+      work_record: {
+        entries: [
+          ...(makeProjectPage().data.work_record as { entries: unknown[] }).entries,
+          astralEntry,
+        ],
+        has_record_files: true,
+        retention: {
+          is_course_project: true,
+          retain_until: '2099-12-31',
+          retain_until_source: 'course',
+          window_state: 'active',
+          warn_on_delete: true,
+          warning_title: 'Course project inside configured retention window',
+          warning_message:
+            'This Course project has a retention window set through 2099-12-31. Deleting a course work record during the term or appeal window permanently removes timestamped evidence, which could put course credit or an academic-integrity review at risk.',
+          status_summary:
+            'Retain at least through 2099-12-31 (inside configured retention window; never deleted automatically).',
+          auto_delete: false,
+        },
+      },
+    });
+
+    renderWithMockFetch(<ProjectDetailPage />, initial, '/projects/project_01', () =>
+      Response.json(initial),
+    );
+
+    // 1. Astral emoji counts as 1 Unicode code point (matching Python len), not 2 UTF-16 units.
+    fireEvent.change(screen.getByLabelText('Entry to redact'), {
+      target: { value: 'wre_astral_1' },
+    });
+    expect(
+      screen.getByText('Selected field text (22 characters, valid offsets 0–22):'),
+    ).toBeInTheDocument();
+
+    fireEvent.change(
+      screen.getByLabelText('Find exact text in preview to fill character offsets'),
+      { target: { value: 'Secret123' } },
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Locate span' }));
+    expect(screen.getByLabelText('Start character (inclusive)')).toHaveValue(8);
+    expect(screen.getByLabelText('End character (exclusive)')).toHaveValue(17);
+    const redactionsRegion = screen
+      .getByRole('heading', { name: 'Visible export redactions', level: 3 })
+      .closest('.work-record-redactions') as HTMLElement;
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Selected characters 8 to 17 (9 characters).',
+      ),
+    );
+    await waitFor(() =>
+      expect(redactionsRegion).toHaveTextContent('Selected characters 8 to 17 (9 characters).'),
+    );
+
+    // 2. Switching the target field immediately clears stale local helper status text.
+    fireEvent.change(screen.getByLabelText('Field'), { target: { value: 'summary' } });
+    expect(redactionsRegion).not.toHaveTextContent('Selected characters 8 to 17 (9 characters).');
+
+    // 3. Delete alertdialog wires retention warning via aria-describedby, exposes tabIndex=-1,
+    //    wraps Tab/Shift+Tab, and handles Tab/Escape even when focus drops to document.body.
+    const triggerBtn = screen.getByRole('button', { name: 'Delete work record…' });
+    triggerBtn.focus();
+    fireEvent.click(triggerBtn);
+
+    const dialog = screen.getByRole('alertdialog');
+    expect(dialog).toHaveAttribute('tabindex', '-1');
+    expect(dialog.getAttribute('aria-describedby')).toBe(
+      'delete-work-record-dialog-desc delete-work-record-retention-warning',
+    );
+    expect(document.getElementById('delete-work-record-retention-warning')).toHaveTextContent(
+      'Course project inside configured retention window',
+    );
+
+    const confirmInput = screen.getByLabelText(/Type the exact project ID/i);
+    const cancelBtn = screen.getByRole('button', { name: 'Cancel' });
+    await waitFor(() => expect(document.activeElement).toBe(confirmInput));
+
+    // Shift+Tab from first control wraps to last control (Cancel).
+    fireEvent.keyDown(confirmInput, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(cancelBtn);
+
+    // Tab from last control wraps to first control (confirmInput).
+    fireEvent.keyDown(cancelBtn, { key: 'Tab' });
+    expect(document.activeElement).toBe(confirmInput);
+
+    // Focus dropped to document.body (e.g., selecting text in <p>): Tab traps back to first control.
+    confirmInput.blur();
+    expect(document.activeElement).toBe(document.body);
+    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(document.activeElement).toBe(confirmInput);
+
+    // Focus dropped to document.body: Shift+Tab traps back to last control.
+    confirmInput.blur();
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(cancelBtn);
+
+    // Focus dropped to document.body: Escape still closes the dialog and restores trigger focus!
+    cancelBtn.blur();
+    expect(document.activeElement).toBe(document.body);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    await waitFor(() => expect(document.activeElement).toBe(triggerBtn));
+  });
+
+  it('preserves mid-flight edited redaction drafts, surfaces HTTP 200 refresh warnings, renders unavailable state honestly, and skips /turns when tampered', async () => {
+    const convA = {
+      conversation_id: 'conv_' + 'e'.repeat(24),
+      format: 'antigravity',
+      title: 'Tamper Guard Chat',
+      content_sha256: 'e'.repeat(64),
+      byte_size: 512,
+      source_path: '/synthetic/ag.jsonl',
+      imported_at: '2026-12-01T14:00:00+00:00',
+      linked_at: '2026-12-01T14:01:00+00:00',
+      linked_seq: 2,
+      user_prompt_count: 1,
+      assistant_response_count: 1,
+      integrity_valid: true,
+      integrity_error: '',
+      note: '',
+    };
+    const manualEntry = {
+      seq: 2,
+      entry_id: 'wre_draft_1',
+      timestamp: '2026-12-01T11:00:00+00:00',
+      actor: { kind: 'user', id: 'author', name: 'Author' },
+      producer: 'reading_room_ui',
+      category: 'ai_assistance',
+      entry_type: 'manual_ai_entry',
+      attestation: 'user_attested',
+      summary: 'DraftHelper (2026-12-01): Checked outline near PrivateTag77 in section 1.',
+      details: {
+        event_date: '2026-12-01',
+        tool: 'DraftHelper',
+        description: 'Checked outline near PrivateTag77 in section 1.',
+        verified_by_library: false,
+      },
+      prev_hash: 'a'.repeat(64),
+      content_hash: 'b'.repeat(64),
+    };
+    const initial = makeProjectPage({
+      work_record: {
+        entries: [
+          ...(makeProjectPage().data.work_record as { entries: unknown[] }).entries,
+          manualEntry,
+        ],
+        has_record_files: true,
+      },
+    });
+
+    let resolveRedaction!: (res: Response) => void;
+    let turnsFetchCount = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/ui/bootstrap') return Response.json({ csrf: 'test-token' });
+        if (url.includes('/turns')) {
+          turnsFetchCount += 1;
+          return Response.json({ turns: [] });
+        }
+        if (init?.method === 'POST' && url.endsWith('/work-record/redactions')) {
+          return new Promise<Response>((resolve) => {
+            resolveRedaction = resolve;
+          });
+        }
+        return Response.json(initial);
+      }),
+    );
+
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { staleTime: Infinity, retry: false },
+        mutations: { retry: false },
+      },
+    });
+    client.setQueryData(pageKey('/projects/project_01'), initial);
+    const router = createMemoryRouter([{ path: '*', element: <ProjectDetailPage /> }], {
+      initialEntries: ['/projects/project_01'],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    // 1. Mid-flight draft preservation + HTTP 200 refresh warning + honest unavailable state.
+    fireEvent.change(screen.getByLabelText('Entry to redact'), {
+      target: { value: 'wre_draft_1' },
+    });
+    fireEvent.change(screen.getByLabelText('Start character (inclusive)'), {
+      target: { value: '21' },
+    });
+    fireEvent.change(screen.getByLabelText('End character (exclusive)'), {
+      target: { value: '33' },
+    });
+    const reasonInput = screen.getByLabelText(/Redaction reason/i);
+    fireEvent.change(reasonInput, { target: { value: 'First reason' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Record export redaction' }));
+
+    // Edit reason mid-flight before the POST resolves!
+    await waitFor(() => expect(resolveRedaction).toBeDefined());
+    fireEvent.change(reasonInput, { target: { value: 'Edited mid-flight' } });
+
+    resolveRedaction(
+      Response.json(
+        makeProjectPage({
+          message: 'Recorded visible export redaction (Entry #3) for all exports.',
+          error:
+            'Your change was saved, but the page could not refresh work record entries. Reload the page before submitting again.',
+          work_record: {
+            project_id: 'project_01',
+            enabled: true,
+            verification: { valid: null, status: 'unavailable', issues: [] },
+            has_record_files: false,
+            entries: [manualEntry],
+            redactions: [],
+            linked_conversations: [],
+            export_scopes: ['all'],
+            retention: {},
+          },
+        }),
+      ),
+    );
+
+    // Both status confirmation AND HTTP 200 refresh warning render simultaneously!
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Recorded visible export redaction'),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Your change was saved, but the page could not refresh work record entries.',
+      ),
+    );
+
+    // Unavailable state renders honestly: badge says Refresh needed, retention & counts say
+    // Unavailable (refresh needed), malformed ['all'] scope never duplicates the built-in option,
+    // and Delete work record… button is blocked/hidden!
+    expect(screen.getByText('Refresh needed')).toBeInTheDocument();
+    expect(screen.queryByText('Verified intact')).not.toBeInTheDocument();
+    expect(screen.queryByText('Integrity warning — tampering detected')).not.toBeInTheDocument();
+    expect(screen.getAllByText('Unavailable (refresh needed)')).toHaveLength(7);
+    expect(screen.queryByLabelText('Export redaction scope')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Delete work record…' })).not.toBeInTheDocument();
+
+    // Now test mid-flight draft survival when the redaction form remains mounted on normal 200,
+    // plus deduplication and 'all' filtering on export_scopes.
+    client.setQueryData(
+      pageKey('/projects/project_01'),
+      makeProjectPage({
+        work_record: {
+          entries: [
+            ...(makeProjectPage().data.work_record as { entries: unknown[] }).entries,
+            manualEntry,
+          ],
+          export_scopes: ['all', 'committee-copy', 'committee-copy', ' all '],
+          has_record_files: true,
+        },
+      }),
+    );
+    const reasonInputAfter = await screen.findByLabelText(/Redaction reason/i);
+    expect(reasonInputAfter).toHaveValue('Edited mid-flight');
+    const scopeSelect = screen.getByLabelText('Export redaction scope') as HTMLSelectElement;
+    expect(Array.from(scopeSelect.options).map((opt) => opt.value)).toEqual([
+      'all',
+      'committee-copy',
+    ]);
+
+    // 2. Tampered record with linked conversation_turn selected must NOT fire doomed 409 /turns fetches,
+    //    and active redaction cards must hide the Remove redaction form when verification fails!
+    const convB = { ...convA, conversation_id: 'conv_' + 'f'.repeat(24), title: 'Second Chat' };
+    const linkedValidPage = makeProjectPage({
+      work_record: {
+        entries: [
+          ...(makeProjectPage().data.work_record as { entries: unknown[] }).entries,
+          manualEntry,
+        ],
+        linked_conversations: [convA],
+        has_record_files: true,
+      },
+    });
+    client.setQueryData(pageKey('/projects/project_01'), linkedValidPage);
+    fireEvent.change(await screen.findByLabelText('Redaction target type'), {
+      target: { value: 'conversation_turn' },
+    });
+    await waitFor(() => expect(turnsFetchCount).toBe(1));
+
+    // Switch to a tampered state with a new linked conversation and an active redaction:
+    // without the `valid` guard, this would fire a doomed 409 /turns fetch and leave Remove active!
+    const tamperedPage = makeProjectPage({
+      work_record: {
+        linked_conversations: [convB],
+        redactions: [
+          {
+            redaction_id: 'wre_tampered_red_1',
+            seq: 3,
+            timestamp: '2026-12-01T12:00:00+00:00',
+            actor: { kind: 'user', id: 'author', name: 'Author' },
+            target_kind: 'entry',
+            entry_id: 'wre_draft_1',
+            target_seq: 2,
+            field: 'details.description',
+            start: 21,
+            end: 33,
+            span_length: 12,
+            span_sha256: 'c'.repeat(64),
+            export_scope: 'all',
+            reason: 'Visible on tampered record',
+          },
+        ],
+        verification: {
+          record_id: 'project_01',
+          valid: false,
+          status: 'tampered',
+          entry_count: 3,
+          head_seq: 3,
+          head_hash: 'a'.repeat(64),
+          issues: [{ code: 'hash_mismatch', message: 'Tampered entry.', seq: 1, line: 1 }],
+        },
+        has_record_files: true,
+      },
+    });
+    client.setQueryData(pageKey('/projects/project_01'), tamperedPage);
+    await waitFor(() =>
+      expect(screen.getByText('Integrity warning — tampering detected')).toBeInTheDocument(),
+    );
+    expect(turnsFetchCount).toBe(1);
+    expect(screen.getByText('wre_tampered_red_1')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Remove redaction/i })).not.toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'New redactions cannot be appended while hash-chain verification is failing.',
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('hides export form while preserving selected scope on unavailable refresh, clears stale Locate span offsets, and announces /turns errors accessibly', async () => {
+    const convA = {
+      conversation_id: 'conv_' + 'b'.repeat(24),
+      title: 'Seminar Chat',
+      format: 'antigravity',
+      turn_count: 2,
+      byte_size: 400,
+      linked_at: '2026-12-01T11:00:00+00:00',
+      integrity_valid: true,
+    };
+    const manualEntry = {
+      seq: 2,
+      entry_id: 'wre_loc_1',
+      timestamp: '2026-12-01T10:30:00+00:00',
+      actor: { kind: 'user', id: 'author', name: 'Author' },
+      producer: 'reading_room_ui',
+      category: 'ai_assistance',
+      entry_type: 'manual_ai_entry',
+      attestation: 'user_attested',
+      summary: 'Manual AI entry (2026-12-01, NotesTool): AlphaToken12 beta.',
+      details: {
+        event_date: '2026-12-01',
+        tool: 'NotesTool',
+        description: 'AlphaToken12 beta.',
+      },
+      prev_hash: 'a'.repeat(64),
+      content_hash: 'b'.repeat(64),
+    };
+    const validWithScope = makeProjectPage({
+      work_record: {
+        entries: [
+          ...(makeProjectPage().data.work_record as { entries: unknown[] }).entries,
+          manualEntry,
+        ],
+        linked_conversations: [convA],
+        export_scopes: ['instructor'],
+        has_record_files: true,
+      },
+    });
+    const unavailablePage = makeProjectPage({
+      work_record: {
+        entries: [],
+        linked_conversations: [],
+        export_scopes: [],
+        verification: { valid: null, status: 'unavailable', issues: [] },
+        has_record_files: false,
+      },
+    });
+
+    let turnsMode: 'error' | 'malformed' = 'error';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/ui/bootstrap') return Response.json({ csrf: 'test-token' });
+        if (url.includes('/turns')) {
+          if (turnsMode === 'error') {
+            return Response.json(
+              { error: 'Archive transcript could not be read.' },
+              { status: 409 },
+            );
+          }
+          return Response.json({ unexpected: true }, { status: 200 });
+        }
+        return Response.json(validWithScope);
+      }),
+    );
+
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { staleTime: Infinity, retry: false },
+        mutations: { retry: false },
+      },
+    });
+    client.setQueryData(pageKey('/projects/project_01'), validWithScope);
+    const router = createMemoryRouter([{ path: '*', element: <ProjectDetailPage /> }], {
+      initialEntries: ['/projects/project_01'],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    // 1. Select a non-global export scope, then transition to unavailable: export form hides
+    //    and shows reload guidance, and returning to valid restores the selected scope!
+    const scopeSelect = (await screen.findByLabelText(
+      'Export redaction scope',
+    )) as HTMLSelectElement;
+    fireEvent.change(scopeSelect, { target: { value: 'instructor' } });
+    expect(scopeSelect.value).toBe('instructor');
+
+    client.setQueryData(pageKey('/projects/project_01'), unavailablePage);
+    await waitFor(() =>
+      expect(
+        screen.getByText(
+          'Reload the page to refresh the work record and its active export redactions before exporting.',
+        ),
+      ).toBeInTheDocument(),
+    );
+    expect(screen.queryByRole('button', { name: 'Export work record' })).not.toBeInTheDocument();
+
+    client.setQueryData(pageKey('/projects/project_01'), validWithScope);
+    const restoredScopeSelect = (await screen.findByLabelText(
+      'Export redaction scope',
+    )) as HTMLSelectElement;
+    expect(restoredScopeSelect.value).toBe('instructor');
+
+    // 2. Locate span populates offsets on match, then clears stale offsets on a failed search!
+    fireEvent.change(screen.getByLabelText('Entry to redact'), {
+      target: { value: 'wre_loc_1' },
+    });
+    const findInput = screen.getByLabelText('Find exact text in preview to fill character offsets');
+    const startInput = screen.getByLabelText('Start character (inclusive)') as HTMLInputElement;
+    const endInput = screen.getByLabelText('End character (exclusive)') as HTMLInputElement;
+    fireEvent.change(findInput, { target: { value: 'AlphaToken12' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Locate span' }));
+    expect(startInput.value).toBe('0');
+    expect(endInput.value).toBe('12');
+
+    fireEvent.change(findInput, { target: { value: 'NotPresentAnywhere' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Locate span' }));
+    expect(startInput.value).toBe('');
+    expect(endInput.value).toBe('');
+
+    // 3. Failed /turns fetch calls announceError, links #redaction-turns-error via aria-describedby,
+    //    sets aria-invalid on #redaction-turn-index, and avoids claiming "No redactable turns available".
+    turnsMode = 'error';
+    fireEvent.change(screen.getByLabelText('Redaction target type'), {
+      target: { value: 'conversation_turn' },
+    });
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent('Archive transcript could not be read.'),
+    );
+    const turnSelect = screen.getByLabelText('Conversation turn') as HTMLSelectElement;
+    expect(turnSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(turnSelect).toHaveAttribute('aria-describedby', 'redaction-turns-error');
+    const turnsErrNode = document.getElementById('redaction-turns-error');
+    expect(turnsErrNode).toHaveTextContent('Archive transcript could not be read.');
+    expect(turnSelect).toHaveTextContent('Could not load transcript turns');
+    expect(turnSelect).not.toHaveTextContent('No redactable turns available');
+
+    // Malformed /turns response also announces via alert and wires the same error attributes.
+    turnsMode = 'malformed';
+    fireEvent.change(screen.getByLabelText('Redaction target type'), {
+      target: { value: 'entry' },
+    });
+    fireEvent.change(screen.getByLabelText('Redaction target type'), {
+      target: { value: 'conversation_turn' },
+    });
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Received an unexpected turn listing from the local server.',
+      ),
+    );
+    expect(screen.getByLabelText('Conversation turn')).toHaveAttribute(
+      'aria-describedby',
+      'redaction-turns-error',
+    );
+  });
+
+  it('announces delete server errors inside alertdialog without flagging valid inputs aria-invalid', async () => {
+    const coursePage = makeProjectPage({
+      project: {
+        parent_type: 'course',
+        parent_id: 'course_01',
+        parent_title: 'Moral Theology',
+        effective_retain_until: '2027-06-30',
+        retain_until_source: 'course',
+      },
+      work_record: {
+        has_record_files: true,
+        retention: {
+          is_course_project: true,
+          effective_retain_until: '2027-06-30',
+          retain_until_source: 'course',
+          window_state: 'active',
+          warn_on_delete: true,
+          auto_delete: false,
+          warning_title: 'Course project inside configured retention window (2027-06-30)',
+          warning_message: 'Deleting early may remove evidence needed for course credit.',
+        },
+      },
+    });
+    renderWithMockFetch(<ProjectDetailPage />, coursePage, '/projects/project_01', (url) => {
+      if (url.endsWith('/work-record/delete')) {
+        return Response.json(
+          { error: 'Work-record directory contains unexpected entries.' },
+          { status: 400 },
+        );
+      }
+      return Response.json(coursePage);
+    });
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete work record…' }));
+    const activeDialog = screen.getByRole('alertdialog');
+    const confirmInput = screen.getByLabelText(/Type the exact project ID/i);
+    const ackCheckbox = screen.getByLabelText(
+      /I understand this retention warning and want to permanently delete/i,
+    );
+    fireEvent.change(confirmInput, { target: { value: 'project_01' } });
+    fireEvent.click(ackCheckbox);
+    fireEvent.click(screen.getByRole('button', { name: 'Delete work record permanently' }));
+
+    await waitFor(() =>
+      expect(within(activeDialog).getByRole('alert')).toHaveTextContent(
+        'Work-record directory contains unexpected entries.',
+      ),
+    );
+    expect(confirmInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(confirmInput).not.toHaveAttribute('aria-describedby', 'delete-dialog-error');
+    expect(ackCheckbox).not.toHaveAttribute('aria-invalid', 'true');
+    expect(ackCheckbox).not.toHaveAttribute('aria-describedby', 'delete-dialog-error');
   });
 });
