@@ -4214,3 +4214,169 @@ def test_prefix_chain_binding_sidecar_order_legacy_pending_markers_dir_fsync_and
     for rendered in (ell_html, ell_md):
         assert 'ShortEllipsisSecret99' not in rendered
         assert 'Continuing review of lantern sources tomorrow…' in rendered
+
+
+def test_agent_cli_refuses_redaction_deletion_and_retention_mutations_and_preserves_override_seams(
+    tmp_path, monkeypatch
+):
+    """Agent CLI refuses redaction/deletion/retention mutations, enforces forbid_all_ai, and preserves override seams."""
+    import copy
+
+    from book_library.agent_checkpoint import PolicyRefusalError
+
+    lib = Library(tmp_path / 'books_agent_redaction_seam')
+    course = lib.create_course(
+        term='Spring 2027',
+        title='Agent Guard Seminar',
+        ai_policy_restrictions={'forbid_reading': True},
+        retain_until='2099-12-31',
+    )
+    proj = lib.create_project(
+        title='Agent Guard Essay',
+        course_id=course['id'],
+        work_record_enabled=True,
+    )
+    banned_course = lib.create_course(
+        term='Spring 2027',
+        title='No AI Course',
+        ai_policy_restrictions={'forbid_all_ai': True},
+    )
+    banned_proj = lib.create_project(
+        title='No AI Essay',
+        course_id=banned_course['id'],
+        work_record_enabled=True,
+    )
+
+    manual = lib.add_manual_ai_entry(
+        proj['id'],
+        event_date='2026-12-01',
+        tool='NotesTool',
+        description='Checked outline. Private token AgentSeamSecret42 inside.',
+    )
+    desc = manual['details']['description']
+    start = desc.index('AgentSeamSecret42')
+    red = lib.redact_work_record_entry(
+        proj['id'],
+        entry_id=manual['entry_id'],
+        field='details.description',
+        start=start,
+        end=start + len('AgentSeamSecret42'),
+        reason='Hide private token',
+    )
+    red_id = red['entry_id']
+
+    # 1. In agent mode, redact / unredact / delete / export / retain-until updates MUST all fail closed.
+    monkeypatch.setenv('LIBRARY_AGENT_NAME', 'Codex')
+    export_out = tmp_path / 'agent_should_not_exist.html'
+    refused_commands = [
+        ('work-record', 'redact', proj['id'], '--entry', manual['entry_id'], '--field', 'summary', '--start', '0', '--end', '5'),
+        ('work-record', 'redact'),
+        ('work-record', 'unredact', proj['id'], '--redaction', red_id),
+        ('work-record', 'unredact'),
+        ('work-record', 'delete', proj['id'], '--confirm-delete', proj['id'], '--acknowledge-retention-risk'),
+        ('work-record', 'delete', proj['id']),
+        ('work-record', 'delete'),
+        ('work-record', 'export', proj['id'], '--export-scope', 'instructor', '--output', str(export_out)),
+        ('course', 'update', course['id'], '--retain-until', '2030-01-01'),
+        ('course', 'update', course['id'], '--clear-retain-until'),
+        ('project', 'update', proj['id'], '--retain-until', '2030-01-01'),
+        ('project', 'update', proj['id'], '--clear-retain-until'),
+    ]
+    for argv in refused_commands:
+        with pytest.raises(PolicyRefusalError) as exc_info:
+            _run_cli(lib.root, *argv)
+        assert exc_info.value.code == 'policy_refused', argv
+        assert exc_info.value.refusal['rule'] == 'author_only_governance', argv
+
+    assert not export_out.exists()
+    # State remains completely unchanged after every refused agent command.
+    snap = lib.project_work_record(proj['id'])
+    assert snap['has_record_files'] is True
+    assert [r['redaction_id'] for r in snap['redactions']] == [red_id]
+    assert lib.course(course['id'])['retain_until'] == '2099-12-31'
+
+    # 2. work-record show enforces forbid_all_ai in agent mode, while normal projects remain readable with redactions & retention.
+    with pytest.raises(PolicyRefusalError) as banned_exc:
+        _run_cli(lib.root, 'work-record', 'show', banned_proj['id'])
+    assert banned_exc.value.code == 'policy_refused'
+    assert banned_exc.value.refusal['rule'] == 'forbid_all_ai'
+
+    shown = _run_cli(lib.root, 'work-record', 'show', proj['id'])
+    assert shown['project_id'] == proj['id']
+    assert [r['redaction_id'] for r in shown['redactions']] == [red_id]
+    assert shown['retention']['retain_until'] == '2099-12-31'
+
+    monkeypatch.delenv('LIBRARY_AGENT_NAME', raising=False)
+
+    # 3. Generic activity / add-entry recording rejects ALL reserved entry types from both features.
+    for reserved_type in ('redaction', 'redaction_removed', 'policy_override_recorded', 'policy_override_revoked'):
+        with pytest.raises(ValueError, match='cannot be added manually'):
+            lib.record_work_entry(
+                proj['id'],
+                actor=Actor.user('Author'),
+                entry_type=reserved_type,
+                summary='Should be rejected.',
+            )
+
+    # 4. Pending deletion flushes BEFORE recording an AI policy override (never appending onto a deleted chain),
+    #    and deleting a work record while a policy_override_recorded governance event is pending preserves ai_policy_overrides!
+    proj_ovr = lib.create_project(
+        title='Override Seam Essay',
+        course_id=course['id'],
+        work_record_enabled=True,
+    )
+    lib.add_manual_ai_entry(
+        proj_ovr['id'],
+        event_date='2026-12-01',
+        tool='OldTool',
+        description='Old gen-0 entry.',
+    )
+    projects_path = lib.state / 'projects.json'
+    raw_store = json.loads(projects_path.read_text(encoding='utf-8'))
+    raw_store['projects'][proj_ovr['id']]['work_record_pending_delete'] = {'target_generation': 1}
+    projects_path.write_text(json.dumps(raw_store, indent=2), encoding='utf-8')
+
+    ovr_res = lib.record_project_ai_override(
+        proj_ovr['id'],
+        rule='forbid_reading',
+        reason='Instructor approved reading excerpts.',
+    )
+    assert ovr_res['work_record_recorded'] is True
+    after_ovr_raw = json.loads(projects_path.read_text(encoding='utf-8'))['projects'][proj_ovr['id']]
+    assert after_ovr_raw['work_record_generation'] == 1
+    assert after_ovr_raw['work_record_pending_delete'] is None
+    wr_entries_after = wr_mod.work_record_store(lib).entries(proj_ovr['id'])
+    assert len(wr_entries_after) == 1
+    assert wr_entries_after[0].entry_type == 'policy_override_recorded'
+    assert wr_entries_after[0].seq == 1
+
+    # Staged pending override revocation is preserved in projects.json when delete_work_record runs.
+    ovr_id = ovr_res['override']['id']
+    staged_revoked = copy.deepcopy(after_ovr_raw['ai_policy_overrides'])
+    staged_revoked[0]['active'] = False
+    staged_revoked[0]['revoked_at'] = '2026-12-05T12:00:00+00:00'
+    staged_revoked[0]['revoked_reason'] = 'Ending override before delete'
+    raw_store2 = json.loads(projects_path.read_text(encoding='utf-8'))
+    raw_store2['projects'][proj_ovr['id']]['work_record_pending_event'] = {
+        'entry_id': 'wre_pending_ovr_rev',
+        'entry_type': 'policy_override_revoked',
+        'actor': Actor.user('Author').to_dict(),
+        'category': 'author_work',
+        'attestation': 'user_attested',
+        'producer': 'reading_room',
+        'summary': f'Revoked Project AI policy override {ovr_id} (forbid_reading).',
+        'details': {'override_id': ovr_id, 'rule': 'forbid_reading', 'revoked_reason': 'Ending override before delete'},
+        'target_updates': {'ai_policy_overrides': staged_revoked},
+    }
+    projects_path.write_text(json.dumps(raw_store2, indent=2), encoding='utf-8')
+
+    del_ovr = lib.delete_work_record(
+        proj_ovr['id'],
+        confirm=True,
+        confirm_project_id=proj_ovr['id'],
+        acknowledge_retention_risk=True,
+    )
+    assert del_ovr['deleted'] is True
+    final_ovr_proj = lib.project(proj_ovr['id'])
+    assert final_ovr_proj['active_ai_policy_overrides'] == []
+    assert final_ovr_proj['ai_policy_overrides'][0]['active'] is False
