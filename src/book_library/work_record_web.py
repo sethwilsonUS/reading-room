@@ -81,7 +81,9 @@ def _conversation_json_action_schema(
     fields_schema = schema['properties']['fields']
     field_props: dict[str, Any] = {}
     for field_name, field_schema in properties.items():
-        array_schema: dict[str, Any] = {'type': 'array', 'items': dict(field_schema)}
+        # Match form() decoding (value[-1] on list[str] inputs): require non-empty arrays for
+        # required fields without imposing stricter per-element constraints than the handler enforces.
+        array_schema: dict[str, Any] = {'type': 'array', 'items': {'type': 'string'}}
         if field_name in required_set:
             array_schema['minItems'] = 1
         field_props[field_name] = {'anyOf': [dict(field_schema), array_schema]}

@@ -6221,7 +6221,7 @@ export interface operations {
                     /** Fields */
                     fields: {
                         source_path: string | string[];
-                        format?: ("auto" | "antigravity" | "codex") | ("auto" | "antigravity" | "codex")[];
+                        format?: ("auto" | "antigravity" | "codex") | string[];
                         title?: string | string[];
                         note?: string | string[];
                     } & {
@@ -12757,7 +12757,7 @@ export interface operations {
                     /** Fields */
                     fields: {
                         source_path: string | string[];
-                        format?: ("auto" | "antigravity" | "codex") | ("auto" | "antigravity" | "codex")[];
+                        format?: ("auto" | "antigravity" | "codex") | string[];
                         title?: string | string[];
                         note?: string | string[];
                     } & {

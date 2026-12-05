@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { notifyManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ReactNode } from 'react';
@@ -1541,5 +1541,101 @@ describe('Project work record UI controls', () => {
         screen.getByRole('heading', { name: 'Linked agent conversations', level: 3 }),
       ).toHaveFocus(),
     );
+  });
+
+  it('restores focus to the Linked agent conversations heading even when cache notification lags past animation frames', async () => {
+    const convA = {
+      conversation_id: 'conv_' + '5'.repeat(24),
+      format: 'codex',
+      title: 'Delayed Flush Chat',
+      content_sha256: '5'.repeat(64),
+      byte_size: 420,
+      source_path: '/synthetic/codex/delayed.jsonl',
+      imported_at: '2026-12-01T14:00:00+00:00',
+      linked_at: '2026-12-01T14:01:00+00:00',
+      linked_seq: 2,
+      user_prompt_count: 1,
+      assistant_response_count: 1,
+      integrity_valid: true,
+      integrity_error: '',
+      note: '',
+    };
+    const initial = makeProjectPage({
+      work_record: {
+        linked_conversations: [convA],
+        available_conversations: [],
+      },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/ui/bootstrap') return Promise.resolve(Response.json({ csrf: 'tok' }));
+        if (url.endsWith('/work-record/conversations/unlink')) {
+          return Promise.resolve(
+            Response.json(
+              makeProjectPage({
+                message: 'Unlinked conversation “Delayed Flush Chat”.',
+                work_record: {
+                  linked_conversations: [],
+                  available_conversations: [convA],
+                },
+              }),
+            ),
+          );
+        }
+        return Promise.resolve(Response.json(initial));
+      }),
+    );
+
+    // Delay TanStack Query notifications past two animation frames (45ms) so any
+    // requestAnimationFrame-based focus fallback would inspect activeElement too early.
+    notifyManager.setScheduler((cb) => {
+      setTimeout(cb, 45);
+    });
+    try {
+      const client = new QueryClient({
+        defaultOptions: {
+          queries: { staleTime: Infinity, retry: false },
+          mutations: { retry: false },
+        },
+      });
+      client.setQueryData(pageKey('/projects/project_01'), initial);
+      const router = createMemoryRouter([{ path: '*', element: <ProjectDetailPage /> }], {
+        initialEntries: ['/projects/project_01'],
+      });
+      render(
+        <QueryClientProvider client={client}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>,
+      );
+
+      const unlinkBtn = screen.getByRole('button', {
+        name: 'Unlink from project (Delayed Flush Chat)',
+      });
+      unlinkBtn.focus();
+      expect(unlinkBtn).toHaveFocus();
+      fireEvent.click(unlinkBtn);
+
+      await waitFor(() =>
+        expect(screen.getByRole('status')).toHaveTextContent(
+          'Unlinked conversation “Delayed Flush Chat”.',
+        ),
+      );
+      await waitFor(() =>
+        expect(
+          screen.queryByRole('button', { name: 'Unlink from project (Delayed Flush Chat)' }),
+        ).not.toBeInTheDocument(),
+      );
+      await waitFor(() =>
+        expect(
+          screen.getByRole('heading', { name: 'Linked agent conversations', level: 3 }),
+        ).toHaveFocus(),
+      );
+    } finally {
+      notifyManager.setScheduler((cb) => {
+        setTimeout(cb, 0);
+      });
+    }
   });
 });

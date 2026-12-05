@@ -609,6 +609,11 @@ def render_markdown(
                         ])
                         if turn.timestamp:
                             out.append(f'- **Timestamp:** {_md_inline(turn.timestamp)}')
+                        if turn.has_escaped_surrogates:
+                            out.append(
+                                '- **Encoding note:** Lone UTF-16 surrogates escaped for UTF-8 export '
+                                '(original bytes preserved in archive).'
+                            )
                         if turn.text:
                             out.extend(['', _md_verbatim_block(turn.text)])
                         if turn.thinking:
@@ -1255,6 +1260,11 @@ def _render_html_turn(
             '<p class="turn-sublabel"><strong>Attached media references</strong></p>'
             f'<ul class="turn-tool-list">{media_items}</ul>'
             '</div>'
+        )
+    if turn.has_escaped_surrogates:
+        body_parts.append(
+            '<p class="scope-note">Lone UTF-16 surrogates escaped for UTF-8 export '
+            '(original bytes preserved in archive).</p>'
         )
     if turn.truncated_fields:
         fields_html = ', '.join(f'<code>{_esc(field)}</code>' for field in turn.truncated_fields)

@@ -3044,9 +3044,7 @@
                           {
                             "type": "array",
                             "items": {
-                              "type": "string",
-                              "minLength": 1,
-                              "maxLength": 2000
+                              "type": "string"
                             },
                             "minItems": 1
                           }
@@ -3066,13 +3064,7 @@
                           {
                             "type": "array",
                             "items": {
-                              "type": "string",
-                              "enum": [
-                                "auto",
-                                "antigravity",
-                                "codex"
-                              ],
-                              "default": "auto"
+                              "type": "string"
                             }
                           }
                         ]
@@ -3086,8 +3078,7 @@
                           {
                             "type": "array",
                             "items": {
-                              "type": "string",
-                              "maxLength": 240
+                              "type": "string"
                             }
                           }
                         ]
@@ -3101,8 +3092,7 @@
                           {
                             "type": "array",
                             "items": {
-                              "type": "string",
-                              "maxLength": 2000
+                              "type": "string"
                             }
                           }
                         ]
@@ -3287,9 +3277,7 @@
                           {
                             "type": "array",
                             "items": {
-                              "type": "string",
-                              "minLength": 1,
-                              "maxLength": 64
+                              "type": "string"
                             },
                             "minItems": 1
                           }
@@ -3304,8 +3292,7 @@
                           {
                             "type": "array",
                             "items": {
-                              "type": "string",
-                              "maxLength": 2000
+                              "type": "string"
                             }
                           }
                         ]
@@ -3490,9 +3477,7 @@
                           {
                             "type": "array",
                             "items": {
-                              "type": "string",
-                              "minLength": 1,
-                              "maxLength": 64
+                              "type": "string"
                             },
                             "minItems": 1
                           }
@@ -3507,8 +3492,7 @@
                           {
                             "type": "array",
                             "items": {
-                              "type": "string",
-                              "maxLength": 2000
+                              "type": "string"
                             }
                           }
                         ]
@@ -32754,9 +32738,7 @@
                           {
                             "type": "array",
                             "items": {
-                              "type": "string",
-                              "minLength": 1,
-                              "maxLength": 2000
+                              "type": "string"
                             },
                             "minItems": 1
                           }
@@ -32776,13 +32758,7 @@
                           {
                             "type": "array",
                             "items": {
-                              "type": "string",
-                              "enum": [
-                                "auto",
-                                "antigravity",
-                                "codex"
-                              ],
-                              "default": "auto"
+                              "type": "string"
                             }
                           }
                         ]
@@ -32796,8 +32772,7 @@
                           {
                             "type": "array",
                             "items": {
-                              "type": "string",
-                              "maxLength": 240
+                              "type": "string"
                             }
                           }
                         ]
@@ -32811,8 +32786,7 @@
                           {
                             "type": "array",
                             "items": {
-                              "type": "string",
-                              "maxLength": 2000
+                              "type": "string"
                             }
                           }
                         ]
@@ -33221,9 +33195,7 @@
                           {
                             "type": "array",
                             "items": {
-                              "type": "string",
-                              "minLength": 1,
-                              "maxLength": 64
+                              "type": "string"
                             },
                             "minItems": 1
                           }
@@ -33238,8 +33210,7 @@
                           {
                             "type": "array",
                             "items": {
-                              "type": "string",
-                              "maxLength": 2000
+                              "type": "string"
                             }
                           }
                         ]
@@ -33648,9 +33619,7 @@
                           {
                             "type": "array",
                             "items": {
-                              "type": "string",
-                              "minLength": 1,
-                              "maxLength": 64
+                              "type": "string"
                             },
                             "minItems": 1
                           }
@@ -33665,8 +33634,7 @@
                           {
                             "type": "array",
                             "items": {
-                              "type": "string",
-                              "maxLength": 2000
+                              "type": "string"
                             }
                           }
                         ]

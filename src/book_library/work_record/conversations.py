@@ -419,6 +419,7 @@ class ConversationTurn:
     model: str = ''
     truncated_fields: tuple[str, ...] = ()
     media: tuple[dict[str, str], ...] = ()
+    has_escaped_surrogates: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -434,6 +435,7 @@ class ConversationTurn:
             'model': self.model,
             'truncated_fields': list(self.truncated_fields),
             'media': list(self.media),
+            'has_escaped_surrogates': self.has_escaped_surrogates,
         }
 
 
@@ -633,6 +635,60 @@ def detect_transcript_format(records: list[tuple[int, dict[str, Any]]]) -> Liter
     )
 
 
+def _contains_lone_surrogate(value: str) -> bool:
+    try:
+        value.encode('utf-8')
+        return False
+    except UnicodeEncodeError:
+        return True
+
+
+def _value_has_lone_surrogate(value: Any, *, _depth: int = 0) -> bool:
+    if _depth > _MAX_NORMALIZE_DEPTH:
+        raise RecursionError('Maximum JSON nesting depth exceeded.')
+    if isinstance(value, str):
+        return _contains_lone_surrogate(value)
+    if isinstance(value, list):
+        return any(_value_has_lone_surrogate(item, _depth=_depth + 1) for item in value)
+    if isinstance(value, dict):
+        return any(
+            _value_has_lone_surrogate(k, _depth=_depth + 1)
+            or _value_has_lone_surrogate(v, _depth=_depth + 1)
+            for k, v in value.items()
+        )
+    return False
+
+
+def _tool_calls_have_lone_surrogate(raw: Any) -> bool:
+    if not isinstance(raw, list):
+        return False
+    for item in raw:
+        if isinstance(item, dict):
+            raw_name = str(item.get('name') or item.get('tool') or 'tool')
+            if _contains_lone_surrogate(raw_name):
+                return True
+            if item.get('call_id') and _contains_lone_surrogate(str(item['call_id'])):
+                return True
+            args = item.get('args', item.get('arguments', item.get('input')))
+            if args is not None and _value_has_lone_surrogate(args):
+                return True
+        elif _value_has_lone_surrogate(item):
+            return True
+    return False
+
+
+def _media_have_lone_surrogate(raw: Any) -> bool:
+    if not isinstance(raw, list):
+        return False
+    for entry in raw:
+        if isinstance(entry, dict):
+            if _contains_lone_surrogate(str(entry.get('mime_type') or '')) or _contains_lone_surrogate(
+                str(entry.get('uri') or '')
+            ):
+                return True
+    return False
+
+
 def _sanitize_utf8_text(value: str) -> str:
     """Return ordinary UTF-8 unchanged; mark and escape lone UTF-16 surrogates distinctly for UTF-8 export."""
     try:
@@ -679,49 +735,53 @@ def _validate_export_json_depth(value: Any, *, _depth: int = 0) -> Any:
     return value
 
 
-def _stringify_content(value: Any, *, _depth: int = 0) -> str:
+def _stringify_content(value: Any, *, _depth: int = 0, sanitize: bool = True) -> str:
     if _depth > _MAX_NORMALIZE_DEPTH:
         raise RecursionError('Maximum JSON nesting depth exceeded.')
     if value is None:
         return ''
     if isinstance(value, str):
-        return _sanitize_utf8_text(value)
+        return _sanitize_utf8_text(value) if sanitize else value
     if isinstance(value, list):
         parts: list[str] = []
         for item in value:
-            part = _extract_content_part(item, _depth=_depth + 1)
+            part = _extract_content_part(item, _depth=_depth + 1, sanitize=sanitize)
             if part:
                 parts.append(part)
         return '\n\n'.join(parts)
     if isinstance(value, dict):
-        return _extract_content_part(value, _depth=_depth + 1)
-    return _sanitize_utf8_text(str(value))
+        return _extract_content_part(value, _depth=_depth + 1, sanitize=sanitize)
+    raw_str = str(value)
+    return _sanitize_utf8_text(raw_str) if sanitize else raw_str
 
 
-def _extract_content_part(item: Any, *, _depth: int = 0) -> str:
+def _extract_content_part(item: Any, *, _depth: int = 0, sanitize: bool = True) -> str:
     if _depth > _MAX_NORMALIZE_DEPTH:
         raise RecursionError('Maximum JSON nesting depth exceeded.')
     if item is None:
         return ''
     if isinstance(item, str):
-        return _sanitize_utf8_text(item)
+        return _sanitize_utf8_text(item) if sanitize else item
     if not isinstance(item, dict):
-        return dumps_export_json(_validate_export_json_depth(item, _depth=_depth + 1), indent=None)
-    itype = _sanitize_utf8_text(str(item.get('type') or ''))
+        validated = _validate_export_json_depth(item, _depth=_depth + 1)
+        return dumps_export_json(validated, indent=None) if sanitize else json.dumps(validated, ensure_ascii=False, sort_keys=True)
+    itype = _sanitize_utf8_text(str(item.get('type') or '')) if sanitize else str(item.get('type') or '')
     if isinstance(item.get('text'), str):
-        return _sanitize_utf8_text(item['text'])
+        return _sanitize_utf8_text(item['text']) if sanitize else item['text']
     if isinstance(item.get('content'), str):
-        return _sanitize_utf8_text(item['content'])
+        return _sanitize_utf8_text(item['content']) if sanitize else item['content']
     if isinstance(item.get('message'), str):
-        return _sanitize_utf8_text(item['message'])
+        return _sanitize_utf8_text(item['message']) if sanitize else item['message']
     if itype == 'encrypted_content' or 'encrypted_content' in item:
         return '[Encrypted content preserved in archived transcript]'
     if itype in ('image', 'input_image') or 'image_url' in item or 'uri' in item:
         uri = item.get('uri') or item.get('image_url') or ''
         mime = item.get('mime_type') or ''
-        detail = _sanitize_utf8_text(' '.join(p for p in (str(mime), str(uri)) if p).strip())
+        joined = ' '.join(p for p in (str(mime), str(uri)) if p).strip()
+        detail = _sanitize_utf8_text(joined) if sanitize else joined
         return f'[Attached media: {detail}]' if detail else '[Attached media]'
-    return dumps_export_json(_validate_export_json_depth(item, _depth=_depth + 1), indent=None)
+    validated = _validate_export_json_depth(item, _depth=_depth + 1)
+    return dumps_export_json(validated, indent=None) if sanitize else json.dumps(validated, ensure_ascii=False, sort_keys=True)
 
 
 def _normalize_tool_calls(raw: Any) -> tuple[dict[str, Any], ...]:
@@ -756,12 +816,12 @@ def _normalize_media(raw: Any) -> tuple[dict[str, str], ...]:
     return tuple(items)
 
 
-def _opt_clean_str(mapping: dict[str, Any], *keys: str) -> str:
+def _opt_clean_str(mapping: dict[str, Any], *keys: str, sanitize: bool = True) -> str:
     """Return the first non-empty stripped string value for ``keys``, ignoring non-string types."""
     for key in keys:
         value = mapping.get(key)
         if isinstance(value, str):
-            cleaned = _sanitize_utf8_text(value).strip()
+            cleaned = (_sanitize_utf8_text(value) if sanitize else value).strip()
             if cleaned:
                 return cleaned
     return ''
@@ -778,16 +838,39 @@ def _parse_antigravity_records(records: list[tuple[int, dict[str, Any]]]) -> Par
 
     for line_no, obj in records:
         try:
-            rec_type = _sanitize_utf8_text(str(obj.get('type') or 'UNKNOWN'))
+            raw_rec_type = str(obj.get('type') or 'UNKNOWN')
+            raw_source = _opt_clean_str(obj, 'source', sanitize=False)
+            raw_timestamp = _opt_clean_str(obj, 'created_at', sanitize=False)
+            raw_model = _opt_clean_str(obj, 'model', sanitize=False)
+            rec_type = _sanitize_utf8_text(raw_rec_type)
             source = _opt_clean_str(obj, 'source')
             timestamp = _opt_clean_str(obj, 'created_at')
             model = _opt_clean_str(obj, 'model')
             if model and not model_seen:
                 model_seen = model
 
+            raw_content = _stringify_content(obj.get('content'), sanitize=False)
+            raw_thinking = _stringify_content(obj.get('thinking'), sanitize=False)
+            raw_error = _stringify_content(obj.get('error'), sanitize=False)
             content = _stringify_content(obj.get('content'))
             thinking = _stringify_content(obj.get('thinking'))
             error_text = _stringify_content(obj.get('error'))
+            raw_truncated = obj.get('truncated_fields')
+            turn_has_surrogates = (
+                _contains_lone_surrogate(raw_rec_type)
+                or _contains_lone_surrogate(raw_source)
+                or _contains_lone_surrogate(raw_timestamp)
+                or _contains_lone_surrogate(raw_model)
+                or _contains_lone_surrogate(raw_content)
+                or _contains_lone_surrogate(raw_thinking)
+                or _contains_lone_surrogate(raw_error)
+                or _tool_calls_have_lone_surrogate(obj.get('tool_calls'))
+                or _media_have_lone_surrogate(obj.get('media'))
+                or (
+                    isinstance(raw_truncated, list)
+                    and any(_contains_lone_surrogate(str(f)) for f in raw_truncated if f)
+                )
+            )
             tool_calls = _normalize_tool_calls(obj.get('tool_calls'))
             media = _normalize_media(obj.get('media'))
 
@@ -864,6 +947,7 @@ def _parse_antigravity_records(records: list[tuple[int, dict[str, Any]]]) -> Par
                 model=model,
                 truncated_fields=truncated_fields,
                 media=media,
+                has_escaped_surrogates=turn_has_surrogates,
             )
         )
 
@@ -882,32 +966,64 @@ def _parse_antigravity_records(records: list[tuple[int, dict[str, Any]]]) -> Par
     )
 
 
-def _format_codex_item_completed_tool(item: dict[str, Any]) -> tuple[str, str, tuple[dict[str, Any], ...]]:
-    itype = _sanitize_utf8_text(str(item.get('type') or 'Tool'))
+def _format_codex_item_completed_tool(
+    item: dict[str, Any],
+) -> tuple[str, str, tuple[dict[str, Any], ...], bool]:
+    raw_itype = str(item.get('type') or 'Tool')
+    itype = _sanitize_utf8_text(raw_itype)
     if itype == 'CommandExecution':
         cmd = item.get('command')
-        cmd_str = _sanitize_utf8_text(' '.join(str(c) for c in cmd) if isinstance(cmd, list) else str(cmd or ''))
-        out = _stringify_content(
+        raw_cmd_str = ' '.join(str(c) for c in cmd) if isinstance(cmd, list) else str(cmd or '')
+        cmd_str = _sanitize_utf8_text(raw_cmd_str)
+        raw_out_src = (
             item.get('aggregated_output') or item.get('formatted_output') or item.get('stdout')
         )
+        raw_out = _stringify_content(raw_out_src, sanitize=False)
+        out = _stringify_content(raw_out_src)
+        raw_stderr = _stringify_content(item.get('stderr'), sanitize=False)
         stderr = _stringify_content(item.get('stderr'))
         exit_code = item.get('exit_code')
-        exit_str = _sanitize_utf8_text(str(exit_code)) if exit_code is not None else ''
-        parts = [p for p in (f'Command: {cmd_str}' if cmd_str else '', f'Exit code: {exit_str}' if exit_code is not None else '', out, f'Stderr:\n{stderr}' if stderr else '') if p]
-        return 'Tool: Command execution', '\n\n'.join(parts), ()
+        raw_exit_str = str(exit_code) if exit_code is not None else ''
+        exit_str = _sanitize_utf8_text(raw_exit_str) if exit_code is not None else ''
+        parts = [
+            p
+            for p in (
+                f'Command: {cmd_str}' if cmd_str else '',
+                f'Exit code: {exit_str}' if exit_code is not None else '',
+                out,
+                f'Stderr:\n{stderr}' if stderr else '',
+            )
+            if p
+        ]
+        has_surr = (
+            _contains_lone_surrogate(raw_cmd_str)
+            or _contains_lone_surrogate(raw_out)
+            or _contains_lone_surrogate(raw_stderr)
+            or _contains_lone_surrogate(raw_exit_str)
+        )
+        return 'Tool: Command execution', '\n\n'.join(parts), (), has_surr
     if itype == 'McpToolCall':
-        server = _sanitize_utf8_text(str(item.get('server') or '').strip())
-        tool = _sanitize_utf8_text(str(item.get('tool') or item.get('actionName') or 'mcp_tool').strip())
+        raw_server = str(item.get('server') or '').strip()
+        raw_tool = str(item.get('tool') or item.get('actionName') or 'mcp_tool').strip()
+        server = _sanitize_utf8_text(raw_server)
+        tool = _sanitize_utf8_text(raw_tool)
         label = f'MCP tool call: {server}/{tool}' if server else f'MCP tool call: {tool}'
         args = item.get('arguments')
         raw_result = item.get('result') if item.get('result') is not None else item.get('error')
+        raw_result_text = _stringify_content(raw_result, sanitize=False)
         result_text = _stringify_content(raw_result)
         calls = (
             ({'name': f'{server}/{tool}' if server else tool, 'args': _validate_export_json_depth(args)},)
             if args is not None
             else ()
         )
-        return label, result_text, calls
+        has_surr = (
+            _contains_lone_surrogate(raw_server)
+            or _contains_lone_surrogate(raw_tool)
+            or _contains_lone_surrogate(raw_result_text)
+            or (args is not None and _value_has_lone_surrogate(args))
+        )
+        return label, result_text, calls, has_surr
     if itype == 'FileChange':
         changes = item.get('changes')
         text = (
@@ -915,9 +1031,11 @@ def _format_codex_item_completed_tool(item: dict[str, Any]) -> tuple[str, str, t
             if changes is not None
             else ''
         )
-        return 'Tool: File change', text, ()
+        has_surr = changes is not None and _value_has_lone_surrogate(changes)
+        return 'Tool: File change', text, (), has_surr
     if itype == 'WebSearch':
-        query = _sanitize_utf8_text(str(item.get('query') or ''))
+        raw_query = str(item.get('query') or '')
+        query = _sanitize_utf8_text(raw_query)
         results = item.get('results')
         parts = [
             p
@@ -931,14 +1049,23 @@ def _format_codex_item_completed_tool(item: dict[str, Any]) -> tuple[str, str, t
             )
             if p
         ]
-        return 'Tool: Web search', '\n\n'.join(parts), ()
-    return f'Tool: {itype}', dumps_export_json(_validate_export_json_depth(item), indent=2), ()
+        has_surr = _contains_lone_surrogate(raw_query) or (bool(results) and _value_has_lone_surrogate(results))
+        return 'Tool: Web search', '\n\n'.join(parts), (), has_surr
+    validated_item = _validate_export_json_depth(item)
+    return (
+        f'Tool: {itype}',
+        dumps_export_json(validated_item, indent=2),
+        (),
+        _contains_lone_surrogate(raw_itype) or _value_has_lone_surrogate(validated_item),
+    )
 
 
 def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedConversation:
     source_session_id = ''
     provider_fallback = ''
+    provider_fallback_surr = False
     first_turn_model = ''
+    first_turn_model_surr = False
     canonical_item_ids: set[str] = set()
     canonical_call_ids: set[str] = set()
     canonical_messages: Counter[tuple[str, str]] = Counter()
@@ -955,13 +1082,17 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                 sid = _opt_clean_str(payload, 'id', 'session_id')
                 if sid and not source_session_id:
                     source_session_id = sid
+                raw_provider = _opt_clean_str(payload, 'model_provider', sanitize=False)
                 provider = _opt_clean_str(payload, 'model_provider')
                 if provider and not provider_fallback:
                     provider_fallback = provider
+                    provider_fallback_surr = _contains_lone_surrogate(raw_provider)
             elif rec_type == 'turn_context':
+                raw_turn_model = _opt_clean_str(payload, 'model', sanitize=False)
                 turn_model = _opt_clean_str(payload, 'model')
                 if turn_model and not first_turn_model:
                     first_turn_model = turn_model
+                    first_turn_model_surr = _contains_lone_surrogate(raw_turn_model)
             elif rec_type == 'response_item':
                 ptype = _sanitize_utf8_text(str(payload.get('type') or ''))
                 rendered_canonical = ptype in (
@@ -981,7 +1112,7 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                     )
                 )
                 if rendered_canonical:
-                    item_id = _opt_clean_str(payload, 'id')
+                    item_id = _opt_clean_str(payload, 'id', sanitize=False)
                     if item_id:
                         canonical_item_ids.add(item_id)
                 if ptype in (
@@ -991,19 +1122,19 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                     'custom_tool_call_output',
                     'web_search_call',
                 ):
-                    call_id = _opt_clean_str(payload, 'call_id')
+                    call_id = _opt_clean_str(payload, 'call_id', sanitize=False)
                     if call_id:
                         canonical_call_ids.add(call_id)
                 if ptype == 'message':
                     role = _sanitize_utf8_text(str(payload.get('role') or '')).strip().lower()
                     if role in ('user', 'assistant'):
-                        canonical_messages[(role, _stringify_content(payload.get('content')))] += 1
+                        canonical_messages[(role, _stringify_content(payload.get('content'), sanitize=False))] += 1
                 elif ptype == 'agent_message':
-                    canonical_messages[('assistant', _stringify_content(payload.get('content')))] += 1
+                    canonical_messages[('assistant', _stringify_content(payload.get('content'), sanitize=False))] += 1
                 elif ptype == 'web_search_call':
                     raw_action = payload.get('action')
-                    ws_query = _opt_clean_str(payload, 'query') or (
-                        _opt_clean_str(raw_action, 'query') if isinstance(raw_action, dict) else ''
+                    ws_query = _opt_clean_str(payload, 'query', sanitize=False) or (
+                        _opt_clean_str(raw_action, 'query', sanitize=False) if isinstance(raw_action, dict) else ''
                     )
                     if ws_query:
                         canonical_web_search_queries[ws_query] += 1
@@ -1018,6 +1149,7 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
     item_completed_web_search_mirrors: Counter[str] = Counter(canonical_web_search_queries)
     first_model = first_turn_model or provider_fallback
     current_model = first_model
+    current_model_surr = first_turn_model_surr if first_turn_model else provider_fallback_surr
     primary_model = ''
     user_count = 0
     assistant_count = 0
@@ -1027,15 +1159,20 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
 
     for line_no, obj in records:
         try:
-            rec_type = _sanitize_utf8_text(str(obj.get('type') or ''))
-            timestamp = _sanitize_utf8_text(str(obj.get('timestamp') or ''))
+            raw_rec_type = str(obj.get('type') or '')
+            raw_timestamp = str(obj.get('timestamp') or '')
+            rec_type = _sanitize_utf8_text(raw_rec_type)
+            timestamp = _sanitize_utf8_text(raw_timestamp)
+            ts_surr = _contains_lone_surrogate(raw_timestamp)
             payload = obj.get('payload')
 
             if rec_type == 'turn_context':
                 if isinstance(payload, dict):
+                    raw_turn_model = _opt_clean_str(payload, 'model', sanitize=False)
                     turn_model = _opt_clean_str(payload, 'model')
                     if turn_model:
                         current_model = turn_model
+                        current_model_surr = _contains_lone_surrogate(raw_turn_model)
                         if not primary_model:
                             primary_model = turn_model
                 telemetry_count += 1
@@ -1051,6 +1188,7 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                 continue
 
             if rec_type == 'compacted':
+                raw_msg = _stringify_content(payload.get('message'), sanitize=False) if isinstance(payload, dict) else ''
                 msg = _stringify_content(payload.get('message')) if isinstance(payload, dict) else ''
                 turns.append(
                     ConversationTurn(
@@ -1061,6 +1199,7 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                         timestamp=timestamp,
                         record_type='compacted',
                         text=msg or 'Session context compacted in log.',
+                        has_escaped_surrogates=ts_surr or _contains_lone_surrogate(raw_msg),
                     )
                 )
                 system_count += 1
@@ -1073,11 +1212,13 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                 ptype = _sanitize_utf8_text(str(payload.get('type') or ''))
 
                 if ptype == 'message':
-                    role = _sanitize_utf8_text(str(payload.get('role') or '')).strip().lower()
+                    raw_role = str(payload.get('role') or '').strip().lower()
+                    role = _sanitize_utf8_text(raw_role)
+                    raw_text = _stringify_content(payload.get('content'), sanitize=False)
                     text = _stringify_content(payload.get('content'))
                     speaker_role: Literal['user', 'assistant', 'tool', 'system']
                     if role == 'user':
-                        speaker_role, speaker_label = _classify_codex_user_message(text, payload)
+                        speaker_role, speaker_label = _classify_codex_user_message(raw_text, payload)
                         if speaker_role == 'system':
                             system_count += 1
                         else:
@@ -1100,19 +1241,28 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                             record_type=f'response_item.{ptype}',
                             text=text,
                             model=current_model if speaker_role == 'assistant' else '',
+                            has_escaped_surrogates=(
+                                ts_surr
+                                or (current_model_surr if speaker_role == 'assistant' else False)
+                                or _contains_lone_surrogate(raw_role)
+                                or _contains_lone_surrogate(raw_text)
+                            ),
                         )
                     )
                     continue
 
                 if ptype == 'agent_message':
-                    author = _sanitize_utf8_text(str(payload.get('author') or '').strip())
-                    recipient = _sanitize_utf8_text(str(payload.get('recipient') or '').strip())
+                    raw_author = str(payload.get('author') or '').strip()
+                    raw_recipient = str(payload.get('recipient') or '').strip()
+                    author = _sanitize_utf8_text(raw_author)
+                    recipient = _sanitize_utf8_text(raw_recipient)
                     if author and recipient:
                         speaker_label = f'Agent message ({author} → {recipient})'
                     elif author:
                         speaker_label = f'Agent message ({author})'
                     else:
                         speaker_label = 'Agent message'
+                    raw_text = _stringify_content(payload.get('content'), sanitize=False)
                     text = _stringify_content(payload.get('content'))
                     turns.append(
                         ConversationTurn(
@@ -1124,17 +1274,26 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                             record_type='response_item.agent_message',
                             text=text,
                             model=current_model,
+                            has_escaped_surrogates=(
+                                ts_surr
+                                or current_model_surr
+                                or _contains_lone_surrogate(raw_author)
+                                or _contains_lone_surrogate(raw_recipient)
+                                or _contains_lone_surrogate(raw_text)
+                            ),
                         )
                     )
                     assistant_count += 1
                     continue
 
                 if ptype in ('function_call', 'custom_tool_call'):
-                    name = _sanitize_utf8_text(str(payload.get('name') or 'tool'))
+                    raw_name = str(payload.get('name') or 'tool')
+                    name = _sanitize_utf8_text(raw_name)
                     raw_args = payload.get('arguments') if ptype == 'function_call' else payload.get('input')
+                    raw_call_id = str(payload['call_id']) if payload.get('call_id') else ''
                     call_entry: dict[str, Any] = {'name': name}
-                    if payload.get('call_id'):
-                        call_entry['call_id'] = _sanitize_utf8_text(str(payload['call_id']))
+                    if raw_call_id:
+                        call_entry['call_id'] = _sanitize_utf8_text(raw_call_id)
                     if raw_args is not None:
                         call_entry['args'] = _validate_export_json_depth(raw_args)
                     turns.append(
@@ -1147,13 +1306,21 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                             record_type=f'response_item.{ptype}',
                             text='',
                             tool_calls=(call_entry,),
+                            has_escaped_surrogates=(
+                                ts_surr
+                                or _contains_lone_surrogate(raw_name)
+                                or _contains_lone_surrogate(raw_call_id)
+                                or (raw_args is not None and _value_has_lone_surrogate(raw_args))
+                            ),
                         )
                     )
                     tool_count += 1
                     continue
 
                 if ptype in ('function_call_output', 'custom_tool_call_output'):
-                    name = _sanitize_utf8_text(str(payload.get('name') or '').strip())
+                    raw_name = str(payload.get('name') or '').strip()
+                    name = _sanitize_utf8_text(raw_name)
+                    raw_output_text = _stringify_content(payload.get('output'), sanitize=False)
                     output_text = _stringify_content(payload.get('output'))
                     turns.append(
                         ConversationTurn(
@@ -1164,12 +1331,19 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                             timestamp=timestamp,
                             record_type=f'response_item.{ptype}',
                             text=output_text,
+                            has_escaped_surrogates=(
+                                ts_surr
+                                or _contains_lone_surrogate(raw_name)
+                                or _contains_lone_surrogate(raw_output_text)
+                            ),
                         )
                     )
                     tool_count += 1
                     continue
 
                 if ptype == 'reasoning':
+                    raw_summary = _stringify_content(payload.get('summary'), sanitize=False)
+                    raw_content_r = _stringify_content(payload.get('content'), sanitize=False)
                     summary_text = _stringify_content(payload.get('summary'))
                     content_text = _stringify_content(payload.get('content'))
                     combined = '\n\n'.join(p for p in (summary_text, content_text) if p)
@@ -1185,6 +1359,12 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                                 text='',
                                 thinking=combined,
                                 model=current_model,
+                                has_escaped_surrogates=(
+                                    ts_surr
+                                    or current_model_surr
+                                    or _contains_lone_surrogate(raw_summary)
+                                    or _contains_lone_surrogate(raw_content_r)
+                                ),
                             )
                         )
                         assistant_count += 1
@@ -1193,6 +1373,7 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                     continue
 
                 if ptype == 'web_search_call':
+                    validated_ws = _validate_export_json_depth(payload)
                     turns.append(
                         ConversationTurn(
                             index=len(turns) + 1,
@@ -1201,13 +1382,16 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                             speaker_label='Tool: Web search',
                             timestamp=timestamp,
                             record_type='response_item.web_search_call',
-                            text=dumps_export_json(_validate_export_json_depth(payload), indent=2),
+                            text=dumps_export_json(validated_ws, indent=2),
+                            has_escaped_surrogates=ts_surr or _value_has_lone_surrogate(validated_ws),
                         )
                     )
                     tool_count += 1
                     continue
 
                 if ptype == 'compaction':
+                    raw_comp_src = payload.get('message') or payload.get('content')
+                    raw_comp = _stringify_content(raw_comp_src, sanitize=False)
                     turns.append(
                         ConversationTurn(
                             index=len(turns) + 1,
@@ -1216,8 +1400,8 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                             speaker_label='Context compaction',
                             timestamp=timestamp,
                             record_type='response_item.compaction',
-                            text=_stringify_content(payload.get('message') or payload.get('content'))
-                            or 'Session context compacted in log.',
+                            text=_stringify_content(raw_comp_src) or 'Session context compacted in log.',
+                            has_escaped_surrogates=ts_surr or _contains_lone_surrogate(raw_comp),
                         )
                     )
                     system_count += 1
@@ -1235,7 +1419,8 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                     telemetry_count += 1
                     continue
                 if ptype == 'turn_aborted':
-                    reason = _sanitize_utf8_text(str(payload.get('reason') or 'Turn aborted'))
+                    raw_reason = str(payload.get('reason') or 'Turn aborted')
+                    reason = _sanitize_utf8_text(raw_reason)
                     turns.append(
                         ConversationTurn(
                             index=len(turns) + 1,
@@ -1245,17 +1430,20 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                             timestamp=timestamp,
                             record_type='event_msg.turn_aborted',
                             text=reason,
+                            has_escaped_surrogates=ts_surr or _contains_lone_surrogate(raw_reason),
                         )
                     )
                     system_count += 1
                     continue
                 if ptype == 'user_message':
-                    text = _stringify_content(payload.get('message') or payload.get('text') or payload.get('content'))
-                    if event_msg_mirrors[('user', text)] > 0:
-                        event_msg_mirrors[('user', text)] -= 1
+                    raw_msg_src = payload.get('message') or payload.get('text') or payload.get('content')
+                    raw_text = _stringify_content(raw_msg_src, sanitize=False)
+                    if event_msg_mirrors[('user', raw_text)] > 0:
+                        event_msg_mirrors[('user', raw_text)] -= 1
                         telemetry_count += 1
                         continue
-                    speaker_role, speaker_label = _classify_codex_user_message(text, payload)
+                    text = _stringify_content(raw_msg_src)
+                    speaker_role, speaker_label = _classify_codex_user_message(raw_text, payload)
                     turns.append(
                         ConversationTurn(
                             index=len(turns) + 1,
@@ -1265,6 +1453,7 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                             timestamp=timestamp,
                             record_type='event_msg.user_message',
                             text=text,
+                            has_escaped_surrogates=ts_surr or _contains_lone_surrogate(raw_text),
                         )
                     )
                     if speaker_role == 'system':
@@ -1273,11 +1462,13 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                         user_count += 1
                     continue
                 if ptype == 'agent_message':
-                    text = _stringify_content(payload.get('message') or payload.get('text') or payload.get('content'))
-                    if event_msg_mirrors[('assistant', text)] > 0:
-                        event_msg_mirrors[('assistant', text)] -= 1
+                    raw_msg_src = payload.get('message') or payload.get('text') or payload.get('content')
+                    raw_text = _stringify_content(raw_msg_src, sanitize=False)
+                    if event_msg_mirrors[('assistant', raw_text)] > 0:
+                        event_msg_mirrors[('assistant', raw_text)] -= 1
                         telemetry_count += 1
                         continue
+                    text = _stringify_content(raw_msg_src)
                     turns.append(
                         ConversationTurn(
                             index=len(turns) + 1,
@@ -1288,25 +1479,27 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                             record_type='event_msg.agent_message',
                             text=text,
                             model=current_model,
+                            has_escaped_surrogates=ts_surr or current_model_surr or _contains_lone_surrogate(raw_text),
                         )
                     )
                     assistant_count += 1
                     continue
                 if ptype == 'item_completed' and isinstance(payload.get('item'), dict):
                     item = payload['item']
-                    item_id = _opt_clean_str(item, 'id')
-                    item_call_id = _opt_clean_str(item, 'call_id')
+                    item_id = _opt_clean_str(item, 'id', sanitize=False)
+                    item_call_id = _opt_clean_str(item, 'call_id', sanitize=False)
                     itype = _sanitize_utf8_text(str(item.get('type') or ''))
                     if item_id and item_id in canonical_item_ids:
                         telemetry_count += 1
                         continue
                     if itype == 'UserMessage':
-                        text = _stringify_content(item.get('content'))
-                        if item_completed_msg_mirrors[('user', text)] > 0:
-                            item_completed_msg_mirrors[('user', text)] -= 1
+                        raw_text = _stringify_content(item.get('content'), sanitize=False)
+                        if item_completed_msg_mirrors[('user', raw_text)] > 0:
+                            item_completed_msg_mirrors[('user', raw_text)] -= 1
                             telemetry_count += 1
                             continue
-                        speaker_role, speaker_label = _classify_codex_user_message(text, payload, item=item)
+                        text = _stringify_content(item.get('content'))
+                        speaker_role, speaker_label = _classify_codex_user_message(raw_text, payload, item=item)
                         turns.append(
                             ConversationTurn(
                                 index=len(turns) + 1,
@@ -1316,6 +1509,7 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                                 timestamp=timestamp,
                                 record_type='event_msg.item_completed.UserMessage',
                                 text=text,
+                                has_escaped_surrogates=ts_surr or _contains_lone_surrogate(raw_text),
                             )
                         )
                         if speaker_role == 'system':
@@ -1324,11 +1518,12 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                             user_count += 1
                         continue
                     if itype == 'AgentMessage':
-                        text = _stringify_content(item.get('content'))
-                        if item_completed_msg_mirrors[('assistant', text)] > 0:
-                            item_completed_msg_mirrors[('assistant', text)] -= 1
+                        raw_text = _stringify_content(item.get('content'), sanitize=False)
+                        if item_completed_msg_mirrors[('assistant', raw_text)] > 0:
+                            item_completed_msg_mirrors[('assistant', raw_text)] -= 1
                             telemetry_count += 1
                             continue
+                        text = _stringify_content(item.get('content'))
                         turns.append(
                             ConversationTurn(
                                 index=len(turns) + 1,
@@ -1339,16 +1534,20 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                                 record_type='event_msg.item_completed.AgentMessage',
                                 text=text,
                                 model=current_model,
+                                has_escaped_surrogates=ts_surr or current_model_surr or _contains_lone_surrogate(raw_text),
                             )
                         )
                         assistant_count += 1
                         continue
                     if itype == 'Plan':
-                        plan_text = _stringify_content(
-                            item.get('text') or item.get('content') or item.get('plan') or item.get('steps')
-                        )
+                        plan_src = item.get('text') or item.get('content') or item.get('plan') or item.get('steps')
+                        raw_plan_text = _stringify_content(plan_src, sanitize=False)
+                        plan_text = _stringify_content(plan_src)
+                        plan_has_surr = _contains_lone_surrogate(raw_plan_text)
                         if not plan_text:
-                            plan_text = dumps_export_json(_validate_export_json_depth(item), indent=2)
+                            validated_item = _validate_export_json_depth(item)
+                            plan_text = dumps_export_json(validated_item, indent=2)
+                            plan_has_surr = _value_has_lone_surrogate(validated_item)
                         turns.append(
                             ConversationTurn(
                                 index=len(turns) + 1,
@@ -1359,6 +1558,7 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                                 record_type='event_msg.item_completed.Plan',
                                 text=plan_text,
                                 model=current_model,
+                                has_escaped_surrogates=ts_surr or current_model_surr or plan_has_surr,
                             )
                         )
                         assistant_count += 1
@@ -1370,12 +1570,12 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                             telemetry_count += 1
                             continue
                         if itype == 'WebSearch':
-                            ws_query = _opt_clean_str(item, 'query')
+                            ws_query = _opt_clean_str(item, 'query', sanitize=False)
                             if ws_query and item_completed_web_search_mirrors[ws_query] > 0:
                                 item_completed_web_search_mirrors[ws_query] -= 1
                                 telemetry_count += 1
                                 continue
-                        label, text, calls = _format_codex_item_completed_tool(item)
+                        label, text, calls, tool_has_surr = _format_codex_item_completed_tool(item)
                         turns.append(
                             ConversationTurn(
                                 index=len(turns) + 1,
@@ -1386,6 +1586,7 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                                 record_type=f'event_msg.item_completed.{itype}',
                                 text=text,
                                 tool_calls=calls,
+                                has_escaped_surrogates=ts_surr or tool_has_surr,
                             )
                         )
                         tool_count += 1
@@ -1397,6 +1598,7 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                 continue
 
             # Unknown future top-level record type: preserve as system event regardless of payload shape.
+            validated_obj = _validate_export_json_depth(obj)
             turns.append(
                 ConversationTurn(
                     index=len(turns) + 1,
@@ -1405,7 +1607,12 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                     speaker_label=f'Transcript record ({rec_type or "unknown"})',
                     timestamp=timestamp,
                     record_type=rec_type or 'unknown',
-                    text=dumps_export_json(_validate_export_json_depth(obj), indent=None),
+                    text=dumps_export_json(validated_obj, indent=None),
+                    has_escaped_surrogates=(
+                        ts_surr
+                        or _contains_lone_surrogate(raw_rec_type)
+                        or _value_has_lone_surrogate(validated_obj)
+                    ),
                 )
             )
             system_count += 1

@@ -3489,7 +3489,7 @@ def test_bounded_archive_reads_retry_sync_metadata_discovery_resumable_partial_a
         arr_branch = next(branch for branch in field_prop['anyOf'] if branch.get('type') == 'array')
         assert str_branch['minLength'] == 1
         assert arr_branch['minItems'] == 1
-        assert arr_branch['items']['minLength'] == 1
+        assert arr_branch['items'] == {'type': 'string'}
         responses = op['responses']
         for code in ('400', '403', '404', '409', '413', '415', '500'):
             assert code in responses, (route_path, code)
@@ -3507,11 +3507,28 @@ def test_bounded_archive_reads_retry_sync_metadata_discovery_resumable_partial_a
             b for b in ui_fields_obj['properties'][required_field]['anyOf'] if b.get('type') == 'array'
         )
         assert ui_arr_branch['minItems'] == 1
+        assert ui_arr_branch['items'] == {'type': 'string'}
         ui_responses = ui_op['responses']
         for code in ('400', '403', '404', '409', '413', '415', '500'):
             assert code in ui_responses, (ui_path, code)
             assert 'application/json' in ui_responses[code]['content'], (ui_path, code)
         assert '422' not in ui_responses, ui_path
+
+    # Live check: JSON array contract matches handler (empty array rejected 400; ["", valid_id] accepted).
+    with TestClient(create_app(disc_lib), base_url='http://localhost') as client:
+        tok = client.get('/api/ui/bootstrap').json()['csrf']
+        r_empty_arr = client.post(
+            f'/api/ui/projects/{disc_p1["id"]}/work-record/conversations/link',
+            headers={'Origin': 'http://localhost', 'X-CSRF-Token': tok},
+            json={'fields': {'conversation_id': []}},
+        )
+        assert r_empty_arr.status_code == 400
+        r_leading_empty = client.post(
+            f'/projects/{disc_p1["id"]}/work-record/conversations/link',
+            headers={'Origin': 'http://localhost', 'X-CSRF-Token': tok},
+            json={'fields': {'conversation_id': ['', imp2['conversation']['conversation_id']]}},
+        )
+        assert r_leading_empty.status_code == 200
 
 
 def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_locks_and_single_observation(
@@ -3564,22 +3581,83 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     surr_html = surr_store.export_html('proj_surr_exp')
     surr_md.encode('utf-8')
     surr_html.encode('utf-8')
-    # Markdown tool JSON keeps literal "\\ud800" (double backslash in JSON) distinct from lone "\ud800" (single backslash).
+    # Markdown tool JSON keeps literal "\\ud800" (double backslash in JSON) distinct from lone "\ud800" (single backslash)
+    # and preserves U+FFFD verbatim alongside '?'.
     assert '"lit": "\\\\ud800"' in surr_md
     assert '"s0": "\\ud800"' in surr_md
     assert '"s1": "\\ud801"' in surr_md
     assert '"q": "?"' in surr_md
+    assert '"rep": "\ufffd"' in surr_md
     assert '"plain": "hello"' in surr_md
     assert 'Literal \\ud800 text.' in surr_md
     assert '[non-UTF-8 escaped: Surrogate \\ud800 text.]' in surr_md
-    # HTML tool JSON escapes quotes to &quot; and likewise renders literal vs lone surrogate distinctly.
+    # HTML tool JSON escapes quotes to &quot; and likewise renders literal, lone surrogate, and U+FFFD distinctly.
     assert '&quot;lit&quot;: &quot;\\\\ud800&quot;' in surr_html
     assert '&quot;s0&quot;: &quot;\\ud800&quot;' in surr_html
     assert '&quot;s1&quot;: &quot;\\ud801&quot;' in surr_html
     assert '&quot;q&quot;: &quot;?&quot;' in surr_html
+    assert '&quot;rep&quot;: &quot;\ufffd&quot;' in surr_html
     assert '&quot;plain&quot;: &quot;hello&quot;' in surr_html
     assert 'Literal \\ud800 text.' in surr_html
     assert '[non-UTF-8 escaped: Surrogate \\ud800 text.]' in surr_html
+
+    # 1b. Codex mirror matching uses unsanitized source text so literal "[non-UTF-8 escaped: ...]"
+    #     is NEVER falsely suppressed by a canonical lone-surrogate message (while identical source
+    #     surrogates still match as mirrors), and both rendered turns remain distinct in exports.
+    codex_mirror_marker_src = tmp_path / 'codex_surrogate_vs_marker.jsonl'
+    codex_mirror_marker_bytes = (
+        '{"timestamp":"2026-12-01T16:00:00Z","type":"session_meta","payload":{"id":"syn_mirror_01"}}\n'
+        '{"timestamp":"2026-12-01T16:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Prompt \\ud801"}]}}\n'
+        '{"timestamp":"2026-12-01T16:00:02Z","type":"event_msg","payload":{"type":"user_message","message":"[non-UTF-8 escaped: Prompt \\\\ud801]"}}\n'
+        '{"timestamp":"2026-12-01T16:00:03Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"\\ud800"}]}}\n'
+        '{"timestamp":"2026-12-01T16:00:04Z","type":"event_msg","payload":{"type":"agent_message","message":"\\ud800"}}\n'
+        '{"timestamp":"2026-12-01T16:00:05Z","type":"event_msg","payload":{"type":"agent_message","message":"[non-UTF-8 escaped: \\\\ud800]"}}\n'
+    ).encode('utf-8')
+    codex_mirror_marker_src.write_bytes(codex_mirror_marker_bytes)
+    parsed_cm = detect_and_parse_transcript(codex_mirror_marker_bytes, fmt='codex')
+    assert parsed_cm.user_prompt_count == 2
+    assert parsed_cm.assistant_response_count == 2
+    assert parsed_cm.telemetry_record_count == 2  # session_meta + exact "\ud800" mirror only
+    assert [t.has_escaped_surrogates for t in parsed_cm.turns] == [True, False, True, False]
+    cm_cid = surr_store.import_conversation(codex_mirror_marker_src, fmt='codex', title='Marker Vs Surrogate')['conversation']['conversation_id']
+    surr_store.link_conversation(cm_cid, ['proj_cm_marker'])
+    cm_md = surr_store.export_markdown('proj_cm_marker')
+    cm_html = surr_store.export_html('proj_cm_marker')
+    assert cm_md.count('Lone UTF-16 surrogates escaped for UTF-8 export') == 2
+    assert cm_html.count('Lone UTF-16 surrogates escaped for UTF-8 export') == 2
+    assert 'event_msg.user_message' in cm_md and 'event_msg.agent_message' in cm_md
+    assert 'event_msg.user_message' in cm_html and 'event_msg.agent_message' in cm_html
+
+    # 1c. Codex compacted, function_call (raw str args), and item_completed tool turns propagate
+    #     has_escaped_surrogates consistently alongside ordinary UTF-8 turns.
+    codex_tool_surr_src = tmp_path / 'codex_tool_and_compacted_surrogates.jsonl'
+    codex_tool_surr_src.write_bytes(
+        (
+            '{"timestamp":"2026-12-01T16:30:00Z","type":"session_meta","payload":{"id":"syn_tool_surr_01"}}\n'
+            '{"timestamp":"2026-12-01T16:30:01Z","type":"compacted","payload":{"message":"Compacted \\ud800"}}\n'
+            '{"timestamp":"2026-12-01T16:30:02Z","type":"response_item","payload":{"type":"function_call","name":"grep_notes","call_id":"call_surr_1","arguments":"raw \\ud800 arg"}}\n'
+            '{"timestamp":"2026-12-01T16:30:03Z","type":"event_msg","payload":{"type":"item_completed","item":{"id":"cmd_surr_1","type":"CommandExecution","command":["echo","\\ud800"],"stdout":"ok","exit_code":0}}}\n'
+            '{"timestamp":"2026-12-01T16:30:04Z","type":"event_msg","payload":{"type":"item_completed","item":{"id":"mcp_surr_1","type":"McpToolCall","server":"srv","tool":"lookup","arguments":"mcp \\ud800","result":"clean"}}}\n'
+            '{"timestamp":"2026-12-01T16:30:05Z","type":"event_msg","payload":{"type":"item_completed","item":{"id":"ws_surr_1","type":"WebSearch","query":"query \\ud800"}}}\n'
+            '{"timestamp":"2026-12-01T16:30:06Z","type":"compacted","payload":{"message":"Clean compaction"}}\n'
+        ).encode('utf-8')
+    )
+    parsed_tool_surr = detect_and_parse_transcript(codex_tool_surr_src.read_bytes(), fmt='codex')
+    assert [t.record_type for t in parsed_tool_surr.turns] == [
+        'compacted',
+        'response_item.function_call',
+        'event_msg.item_completed.CommandExecution',
+        'event_msg.item_completed.McpToolCall',
+        'event_msg.item_completed.WebSearch',
+        'compacted',
+    ]
+    assert [t.has_escaped_surrogates for t in parsed_tool_surr.turns] == [True, True, True, True, True, False]
+    ts_cid = surr_store.import_conversation(codex_tool_surr_src, fmt='codex', title='Tool & Compacted Surrogates')['conversation']['conversation_id']
+    surr_store.link_conversation(ts_cid, ['proj_tool_surr'])
+    ts_md = surr_store.export_markdown('proj_tool_surr')
+    ts_html = surr_store.export_html('proj_tool_surr')
+    assert ts_md.count('Lone UTF-16 surrogates escaped for UTF-8 export') == 5
+    assert ts_html.count('Lone UTF-16 surrogates escaped for UTF-8 export') == 5
 
     # 2. Completed Codex Plan is NEVER suppressed merely because an assistant message shares identical text
     #    (while confirmed AgentMessage mirrors stay suppressed), summary labels include suppressed mirrors
@@ -3718,6 +3796,65 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     assert sandbox_dir in retry_synced_dirs
     assert parent_sync_store.base_dir in retry_synced_dirs
     assert (parent_sync_store.base_dir / CONVERSATIONS_DIRNAME) in retry_synced_dirs
+
+    # Multi-level newly created library root: sandbox/new-library/.library/work-records.
+    # If syncing sandbox (parent of newly created new-library) fails on first import, BOTH new-publication
+    # retry and deduplicated retry re-sync every ancestor including new-library and sandbox!
+    deep_sandbox = tmp_path / 'deep-ancestor-sandbox'
+    deep_sandbox.mkdir()
+    deep_lib_root = deep_sandbox / 'new-library'
+    deep_dotlib = deep_lib_root / '.library'
+    deep_store = WorkRecordStore(deep_dotlib / 'work-records')
+    deep_first_failed = False
+    deep_dedup_failed = False
+
+    def fail_deep_sandbox_mkdir_sync(path: Path):
+        nonlocal deep_first_failed
+        if path == deep_sandbox and not deep_first_failed and (deep_store.base_dir / CONVERSATIONS_DIRNAME).exists():
+            deep_first_failed = True
+            raise OSError(errno.EIO, 'Simulated deep ancestor sandbox fsync failure')
+        retry_synced_dirs.append(path)
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(store_mod, '_fsync_dir', fail_deep_sandbox_mkdir_sync)
+    with pytest.raises(OSError, match='Simulated deep ancestor sandbox fsync failure'):
+        deep_store.import_conversation(ag_src, title='Deep Ancestor Retry')
+    assert deep_first_failed is True
+    retry_synced_dirs.clear()
+    deep_res = deep_store.import_conversation(ag_src, title='Deep Ancestor Retry')
+    assert deep_res['already_imported'] is False
+    for ancestor in (
+        deep_store.base_dir / CONVERSATIONS_DIRNAME,
+        deep_store.base_dir,
+        deep_dotlib,
+        deep_lib_root,
+        deep_sandbox,
+    ):
+        assert ancestor in retry_synced_dirs, ancestor
+
+    def fail_deep_sandbox_post_rename(path: Path):
+        nonlocal deep_dedup_failed
+        if path == deep_sandbox and not deep_dedup_failed:
+            deep_dedup_failed = True
+            raise OSError(errno.EIO, 'Simulated deep post-rename sandbox fsync failure')
+        retry_synced_dirs.append(path)
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(store_mod, '_fsync_dir', fail_deep_sandbox_post_rename)
+    with pytest.raises(OSError, match='Simulated deep post-rename sandbox fsync failure'):
+        deep_store.import_conversation(cx_src, title='Deep Ancestor Dedup Retry')
+    assert deep_dedup_failed is True
+    retry_synced_dirs.clear()
+    deep_dedup_res = deep_store.import_conversation(cx_src, title='Deep Ancestor Dedup Retry')
+    assert deep_dedup_res['already_imported'] is True
+    for ancestor in (
+        deep_store.base_dir / CONVERSATIONS_DIRNAME,
+        deep_store.base_dir,
+        deep_dotlib,
+        deep_lib_root,
+        deep_sandbox,
+    ):
+        assert ancestor in retry_synced_dirs, ancestor
     monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
 
     # 4. Excessively nested meta.json (< 1 MiB) reports conversation_archive_corrupt instead of crashing with RecursionError.
@@ -3859,9 +3996,98 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     assert resumed_pstat['linked_record_ids'] == ['proj_pstat_c']
     assert resumed_pstat['already_linked_record_ids'] == ['proj_pstat_a', 'proj_pstat_b']
 
+    # 6c. First target failing BEFORE appending in Phase 2 (retaining pending.json) MUST raise
+    #     PartialWorkRecordOperationError preserving the underlying OSError as __cause__,
+    #     AND partial resume statuses MUST include already_linked / already_unlinked targets
+    #     without adding them to committed_record_ids!
+    real_open_ordinary = store_mod._open_ordinary_file
+
+    def fail_first_target_open(path: Path, flags: int, label: str, *, mode: int = 0o600) -> int:
+        if path.name == LOG_FILENAME and path.parent.name == 'proj_first_a' and (flags & os.O_APPEND):
+            raise OSError(errno.EIO, 'Simulated first-target log open failure')
+        return real_open_ordinary(path, flags, label, mode=mode)
+
+    monkeypatch.setattr(store_mod, '_open_ordinary_file', fail_first_target_open)
+    with pytest.raises(PartialWorkRecordOperationError) as first_fail_exc:
+        pstat_store.link_conversation(pstat_cid, ['proj_first_a', 'proj_first_b'], note="Primary 'harbor' note")
+    monkeypatch.setattr(store_mod, '_open_ordinary_file', real_open_ordinary)
+    assert isinstance(first_fail_exc.value.__cause__, OSError)
+    assert first_fail_exc.value.conversation_id == pstat_cid
+    assert first_fail_exc.value.committed_record_ids == []
+    assert first_fail_exc.value.failed_record_id == 'proj_first_a'
+    assert first_fail_exc.value.failed_status == 'failed_pending_recovery'
+    assert first_fail_exc.value.unstarted_record_ids == ['proj_first_b']
+    assert first_fail_exc.value.target_statuses == {
+        'proj_first_a': 'failed_pending_recovery',
+        'proj_first_b': 'unstarted',
+    }
+    assert (pstat_store.base_dir / 'proj_first_a' / PENDING_FILENAME).exists()
+    assert not (pstat_store.base_dir / 'proj_first_b' / PENDING_FILENAME).exists()
+    assert f'CLI: library work-record link-conversation --conversation {pstat_cid}' in str(first_fail_exc.value)
+    assert "--note='Primary '\"'\"'harbor'\"'\"' note'" in str(first_fail_exc.value)
+
+    # Partial resume across [A (already_linked), B (commits), C (fails), D (cleared)]:
+    pstat_store.link_conversation(pstat_cid, ['proj_res_a'])
+
+    def fail_res_c_open(path: Path, flags: int, label: str, *, mode: int = 0o600) -> int:
+        if path.name == LOG_FILENAME and path.parent.name == 'proj_res_c' and (flags & os.O_APPEND):
+            raise OSError(errno.EIO, 'Simulated resume failure on C')
+        return real_open_ordinary(path, flags, label, mode=mode)
+
+    monkeypatch.setattr(store_mod, '_open_ordinary_file', fail_res_c_open)
+    with pytest.raises(PartialWorkRecordOperationError) as res_part_exc:
+        pstat_store.link_conversation(
+            pstat_cid,
+            ['proj_res_a', 'proj_res_b', 'proj_res_c', 'proj_res_d'],
+            resume=True,
+        )
+    monkeypatch.setattr(store_mod, '_open_ordinary_file', real_open_ordinary)
+    assert res_part_exc.value.committed_record_ids == ['proj_res_b']
+    assert res_part_exc.value.failed_record_id == 'proj_res_c'
+    assert res_part_exc.value.unstarted_record_ids == ['proj_res_d']
+    assert res_part_exc.value.target_statuses == {
+        'proj_res_a': 'already_linked',
+        'proj_res_b': 'committed',
+        'proj_res_c': 'failed_pending_recovery',
+        'proj_res_d': 'unstarted',
+    }
+
+    # Phase 1 staging rollback uncertainty during resume ALSO preserves already_linked statuses!
+    rb_res_b_dir = pstat_store.base_dir / 'proj_rbr_b'
+    rb_res_c_dir = pstat_store.base_dir / 'proj_rbr_c'
+    pstat_store.link_conversation(pstat_cid, ['proj_rbr_a'])
+
+    def fail_rbr_stage_c(path: Path, payload: dict, *, on_replaced=None):
+        if path.parent == rb_res_c_dir and path.name == PENDING_FILENAME:
+            raise OSError(errno.EIO, 'Simulated resume Phase 1 staging failure on C')
+        return real_atomic_write(path, payload, on_replaced=on_replaced)
+
+    def fail_rbr_rollback_b(path: Path):
+        if path == rb_res_b_dir and not (rb_res_b_dir / PENDING_FILENAME).exists():
+            raise OSError(errno.EIO, 'Simulated resume Phase 1 rollback sync failure on B')
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(store_mod, '_atomic_write_json', fail_rbr_stage_c)
+    monkeypatch.setattr(store_mod, '_fsync_dir', fail_rbr_rollback_b)
+    with pytest.raises(PartialWorkRecordOperationError) as rbr_exc:
+        pstat_store.link_conversation(
+            pstat_cid,
+            ['proj_rbr_a', 'proj_rbr_b', 'proj_rbr_c'],
+            resume=True,
+        )
+    monkeypatch.setattr(store_mod, '_atomic_write_json', real_atomic_write)
+    monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+    assert rbr_exc.value.committed_record_ids == []
+    assert rbr_exc.value.target_statuses == {
+        'proj_rbr_a': 'already_linked',
+        'proj_rbr_b': 'pending_cleanup_uncertain',
+        'proj_rbr_c': 'failed_staging',
+    }
+
     # 7. Partial multi-project import recovery binds strictly to the original archived conversation_id
-    #    via link-conversation --conversation <id> --resume (NOT by re-reading a mutable transcript file
-    #    via import-conversation --resume!).
+    #    via runnable `library work-record link-conversation --conversation <id> --project ... --note=... --resume`
+    #    (NOT by re-reading a mutable transcript file via import-conversation --resume!), and unlink preserves --reason.
+    import shlex
     imp_cli_root = tmp_path / 'cli-import-resume-books'
     imp_course = _run_cli(imp_cli_root, 'course', 'create', '--term', 'Spring 2027', '--title', 'Import Resume Seminar')
     ip1 = _run_cli(imp_cli_root, 'project', 'create', '--title', 'Import Proj 1', '--course', imp_course['id'])
@@ -3870,13 +4096,12 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     growing_src = tmp_path / 'growing_transcript.jsonl'
     growing_src.write_bytes(ag_src.read_bytes())
 
-    real_open_ordinary = store_mod._open_ordinary_file
-
     def fail_second_import_link(path: Path, flags: int, label: str, *, mode: int = 0o600) -> int:
         if path.name == LOG_FILENAME and path.parent.name == ip_ids[1] and (flags & os.O_APPEND):
             raise OSError(errno.EIO, 'Simulated partial import link failure')
         return real_open_ordinary(path, flags, label, mode=mode)
 
+    link_note_text = '- primary seminar chat (draft 1)'
     monkeypatch.setattr(store_mod, '_open_ordinary_file', fail_second_import_link)
     with pytest.raises(PartialWorkRecordOperationError) as imp_part_exc:
         _run_cli(
@@ -3889,13 +4114,15 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
             ip_ids[0],
             '--project',
             ip_ids[1],
+            f'--note={link_note_text}',
         )
     monkeypatch.setattr(store_mod, '_open_ordinary_file', real_open_ordinary)
     orig_cid = imp_part_exc.value.conversation_id
-    assert orig_cid in str(imp_part_exc.value)
-    assert f'link-conversation --conversation {orig_cid}' in str(imp_part_exc.value)
-    assert f'--project {ip_ids[0]}' in str(imp_part_exc.value)
-    assert f'--project {ip_ids[1]}' in str(imp_part_exc.value)
+    err_hint_text = str(imp_part_exc.value)
+    assert f'CLI: library work-record link-conversation --conversation {orig_cid}' in err_hint_text
+    assert f'--project {ip_ids[0]}' in err_hint_text
+    assert f'--project {ip_ids[1]}' in err_hint_text
+    assert f'--note={shlex.quote(link_note_text)}' in err_hint_text
 
     # Mutate the source transcript on disk before recovery (snapshot V2!).
     with growing_src.open('a', encoding='utf-8') as f:
@@ -3920,25 +4147,94 @@ def test_codex_plans_utf8_values_summary_honesty_parent_sync_meta_depth_case_loc
     with pytest.raises(ValueError, match='--resume'):
         _run_cli(imp_cli_root, 'work-record', 'show', ip_ids[0], '--resume')
 
-    # Resuming via link-conversation --conversation <orig_cid> --resume finishes V1 on ip_ids[1] without duplicating ip_ids[0] or linking V2!
-    resumed_link = _run_cli(
-        imp_cli_root,
-        'work-record',
-        'link-conversation',
-        '--conversation',
-        orig_cid,
-        '--project',
-        ip_ids[0],
-        '--project',
-        ip_ids[1],
-        '--resume',
-    )
+    # Run the EXACT emitted CLI hint (stripped of leading "library ") to prove it is directly runnable
+    # and preserves the original --note on ip_ids[1] without duplicating ip_ids[0] or linking V2!
+    cli_start = err_hint_text.index('CLI: library ') + len('CLI: library ')
+    cli_cmd_str = err_hint_text[cli_start:].rstrip(').')
+    resumed_link = _run_cli(imp_cli_root, *shlex.split(cli_cmd_str))
     assert resumed_link['linked_project_ids'] == [ip_ids[1]]
     assert resumed_link['already_linked_project_ids'] == [ip_ids[0]]
     imp_lib_check = Library(imp_cli_root)
     for pid in ip_ids:
         rec_snap = get_project_work_record(imp_lib_check, pid)
         assert [c['conversation_id'] for c in rec_snap['linked_conversations']] == [orig_cid]
+        assert rec_snap['linked_conversations'][0]['note'] == link_note_text
+
+    # Also verify partial unlink CLI hint preserves --reason and is directly runnable!
+    unlink_reason_text = '- moved to separate anthology'
+    monkeypatch.setattr(store_mod, '_open_ordinary_file', fail_second_import_link)
+    with pytest.raises(PartialWorkRecordOperationError) as unlink_part_exc:
+        _run_cli(
+            imp_cli_root,
+            'work-record',
+            'unlink-conversation',
+            '--conversation',
+            orig_cid,
+            '--project',
+            ip_ids[0],
+            '--project',
+            ip_ids[1],
+            f'--reason={unlink_reason_text}',
+        )
+    monkeypatch.setattr(store_mod, '_open_ordinary_file', real_open_ordinary)
+    unlink_hint_text = str(unlink_part_exc.value)
+    assert f'CLI: library work-record unlink-conversation --conversation {orig_cid}' in unlink_hint_text
+    assert f'--reason={shlex.quote(unlink_reason_text)}' in unlink_hint_text
+    u_start = unlink_hint_text.index('CLI: library ') + len('CLI: library ')
+    u_cmd_str = unlink_hint_text[u_start:].rstrip(').')
+    resumed_unlink = _run_cli(imp_cli_root, *shlex.split(u_cmd_str))
+    assert resumed_unlink['unlinked_record_ids' if 'unlinked_record_ids' in resumed_unlink else 'unlinked_project_ids'] == [ip_ids[1]]
+    assert resumed_unlink['already_unlinked_project_ids'] == [ip_ids[0]]
+    ip2_entries = work_record_store(imp_lib_check).entries(ip_ids[1])
+    assert ip2_entries[-1].entry_type == 'conversation_unlinked'
+    assert ip2_entries[-1].details['reason'] == unlink_reason_text
+
+    # Also verify agent-attributed AND custom user-attributed partial link failures raise
+    # PartialWorkRecordOperationError (never AttributeError) with runnable --actor-* CLI hints!
+    agent_actor = Actor.agent('Codex Helper', actor_id='codex-1')
+    monkeypatch.setattr(store_mod, '_open_ordinary_file', fail_second_import_link)
+    with pytest.raises(PartialWorkRecordOperationError) as agent_part_exc:
+        work_record_store(imp_lib_check).link_conversation(
+            orig_cid,
+            ip_ids,
+            note='agent partial link',
+            actor=agent_actor,
+        )
+    monkeypatch.setattr(store_mod, '_open_ordinary_file', real_open_ordinary)
+    agent_hint = str(agent_part_exc.value)
+    assert '--actor-kind agent' in agent_hint
+    assert "--actor-name='Codex Helper'" in agent_hint
+    assert '--actor-id=codex-1' in agent_hint
+    a_start = agent_hint.index('CLI: library ') + len('CLI: library ')
+    a_cmd_str = agent_hint[a_start:].rstrip(').')
+    resumed_agent = _run_cli(imp_cli_root, *shlex.split(a_cmd_str))
+    assert resumed_agent['linked_project_ids'] == [ip_ids[1]]
+    assert resumed_agent['already_linked_project_ids'] == [ip_ids[0]]
+    agent_entry = work_record_store(imp_lib_check).entries(ip_ids[1])[-1]
+    assert agent_entry.actor == agent_actor
+
+    # Custom non-default user actor on partial unlink preserves --actor-name and --actor-id too.
+    custom_user = Actor.user(name='Lead Researcher', actor_id='researcher-2')
+    monkeypatch.setattr(store_mod, '_open_ordinary_file', fail_second_import_link)
+    with pytest.raises(PartialWorkRecordOperationError) as user_part_exc:
+        work_record_store(imp_lib_check).unlink_conversation(
+            orig_cid,
+            ip_ids,
+            reason='reorganizing projects',
+            actor=custom_user,
+        )
+    monkeypatch.setattr(store_mod, '_open_ordinary_file', real_open_ordinary)
+    user_hint = str(user_part_exc.value)
+    assert '--actor-kind' not in user_hint
+    assert "--actor-name='Lead Researcher'" in user_hint
+    assert '--actor-id=researcher-2' in user_hint
+    cu_start = user_hint.index('CLI: library ') + len('CLI: library ')
+    cu_cmd_str = user_hint[cu_start:].rstrip(').')
+    resumed_custom_user = _run_cli(imp_cli_root, *shlex.split(cu_cmd_str))
+    assert resumed_custom_user['unlinked_project_ids'] == [ip_ids[1]]
+    assert resumed_custom_user['already_unlinked_project_ids'] == [ip_ids[0]]
+    cu_entry = work_record_store(imp_lib_check).entries(ip_ids[1])[-1]
+    assert cu_entry.actor == custom_user
 
     # Ordinary import-conversation (no --resume) still archives updated V2 cleanly as a separate snapshot!
     v2_imp = _run_cli(imp_cli_root, 'work-record', 'import-conversation', '--file', str(growing_src))
