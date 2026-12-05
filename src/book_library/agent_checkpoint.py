@@ -285,6 +285,38 @@ def lookup_unit_work_id(lib, unit_id: str) -> str | None:
     return None
 
 
+def lookup_section_work_id(lib, section_id: str) -> str | None:
+    """Resolve ``work_id`` for a section without reading full body text."""
+    try:
+        with lib._db() as db:
+            row = db.execute('SELECT work_id FROM sections WHERE id=?', (section_id,)).fetchone()
+            if row is not None:
+                return str(row['work_id'])
+    except ValueError:
+        return None
+    return None
+
+
+def _unit_selectable_blocks(lib, unit_id: str) -> list[dict[str, Any]]:
+    """Return selectable non-boilerplate text blocks for ``unit_id`` in reading order."""
+    from . import block_records
+
+    try:
+        with lib._db() as db:
+            blocks: list[dict[str, Any]] = []
+            for block in block_records.blocks_for_unit(db, unit_id):
+                if (
+                    block.get('is_boilerplate')
+                    or block.get('kind') == 'pagebreak'
+                    or not str(block.get('text') or '').strip()
+                ):
+                    continue
+                blocks.append(block)
+            return blocks
+    except ValueError:
+        return []
+
+
 def lookup_selection_work_id(lib, selection_id: str) -> str | None:
     """Resolve ``work_id`` for a saved selection without returning its quotation text."""
     selections_path = lib.state / 'selections.jsonl'
@@ -451,6 +483,131 @@ def _override_instructions(project_id: str | None, rule: str, *, override_allowe
         f'outside an agent session: '
         f'library project override-add {target} --rule {rule} --reason "<reason>"'
     )
+
+
+def resolve_agent_cli_checkpoint(
+    lib,
+    *,
+    project_id: str | None = None,
+    agent_name: str | None = None,
+    command_name: str | None = None,
+    check_active_env_project: bool = True,
+) -> AgentCheckpoint | None:
+    """Return an ``AgentCheckpoint`` when invoked in Agent CLI mode, or ``None`` for human CLI.
+
+    When ``check_active_env_project=True`` and ``LIBRARY_PROJECT`` names a different
+    project than ``project_id``, the active session project's ``forbid_all_ai`` rule
+    is also enforced before proceeding so an agent cannot bypass an active session ban
+    by targeting another project ID.
+    """
+    from .work_records import preflight_project_activity
+
+    if agent_name is not None:
+        agent_actor = Actor.agent(agent_name)
+    else:
+        env_agent = os.environ.get('LIBRARY_AGENT_NAME')
+        if env_agent is None or env_agent == '':
+            return None
+        agent_actor = Actor.agent(env_agent)
+
+    env_project = os.environ.get('LIBRARY_PROJECT')
+    cleaned_env_project: str | None = None
+    if env_project is not None and env_project != '':
+        if not env_project.strip():
+            raise ValueError('LIBRARY_PROJECT must be a valid project ID.')
+        cleaned_env_project = env_project
+
+    if check_active_env_project and cleaned_env_project and project_id and cleaned_env_project != project_id:
+        active_project = preflight_project_activity(
+            lib,
+            cleaned_env_project,
+            actor=agent_actor,
+            producer=CLI_PRODUCER,
+            require_enabled=False,
+            return_disabled=True,
+        )
+        active_cp = AgentCheckpoint(lib, actor=agent_actor, project=active_project, producer=CLI_PRODUCER)
+        active_cp.enforce_project_policy(command_name or 'agent')
+
+    effective_project_id = project_id if (isinstance(project_id, str) and project_id.strip()) else cleaned_env_project
+    project = None
+    if effective_project_id is not None:
+        project = preflight_project_activity(
+            lib,
+            effective_project_id,
+            actor=agent_actor,
+            producer=CLI_PRODUCER,
+            require_enabled=False,
+            return_disabled=True,
+        )
+    return AgentCheckpoint(lib, actor=agent_actor, project=project, producer=CLI_PRODUCER)
+
+
+def _resolve_work_record_entry_work_id(lib, entry: dict[str, Any]) -> str | None:
+    """Resolve ``work_id`` for a work-record entry from its ``details`` dict."""
+    details = entry.get('details')
+    if not isinstance(details, dict):
+        return None
+    found = resolve_usage_work_id(lib, details)
+    if found:
+        return found
+    scope = details.get('scope')
+    target_id = details.get('target_id')
+    if isinstance(scope, str) and isinstance(target_id, str) and target_id.strip():
+        cleaned = target_id.strip()
+        if scope == 'work':
+            return cleaned
+        if scope == 'passage':
+            return lookup_passage_work_id(lib, cleaned)
+        if scope == 'unit':
+            return lookup_unit_work_id(lib, cleaned)
+        if scope == 'selection':
+            return lookup_selection_work_id(lib, cleaned)
+        if scope == 'section':
+            return lookup_section_work_id(lib, cleaned)
+    return None
+
+
+_USAGE_PROSE_FIELDS: tuple[str, ...] = ('quotation', 'evidence', 'notes')
+_WORK_RECORD_DETAIL_PROSE_FIELDS: tuple[str, ...] = (
+    'quotation',
+    'evidence',
+    'note',
+    'evidence_preview',
+    'description',
+    'excerpt',
+    'text',
+)
+
+
+def _clip_text_fields_in_budget(
+    container: dict[str, Any],
+    fields: tuple[str, ...],
+    max_chars: int,
+) -> tuple[bool, int]:
+    """Share one single character budget across ``fields`` in ``container``.
+
+    Returns ``(any_clipped, chars_used)``.
+    """
+    remaining = max(0, max_chars)
+    used = 0
+    any_clipped = False
+    for field in fields:
+        val = container.get(field)
+        if not isinstance(val, str):
+            continue
+        if not val:
+            continue
+        if remaining <= 0:
+            container[field] = ''
+            any_clipped = True
+            continue
+        clipped, was_clipped = truncate_excerpt(val, remaining)
+        container[field] = clipped
+        used += len(clipped)
+        remaining = max(0, remaining - len(clipped))
+        any_clipped = any_clipped or was_clipped
+    return any_clipped, used
 
 
 class AgentCheckpoint:
@@ -1532,57 +1689,88 @@ class AgentCheckpoint:
         return result
 
     @staticmethod
-    def _bound_attached_work_record_entry(payload: dict[str, Any], max_chars: int | None) -> None:
+    def _bound_work_record_entry_dict(entry: dict[str, Any], max_chars: int | None) -> tuple[bool, int]:
+        """Share one character budget across prose fields in a work-record entry dict."""
+        if max_chars is None or not isinstance(entry, dict):
+            return False, 0
+        any_clipped = False
+        used = 0
+        details = entry.get('details')
+        if isinstance(details, dict):
+            clipped_details, used = _clip_text_fields_in_budget(
+                details,
+                _WORK_RECORD_DETAIL_PROSE_FIELDS,
+                max_chars,
+            )
+            any_clipped = any_clipped or clipped_details
+        summary = entry.get('summary')
+        if isinstance(summary, str) and len(summary) > max_chars:
+            if max_chars <= 0:
+                entry['summary'] = ''
+                any_clipped = True
+            else:
+                clipped_sum, was_clipped = truncate_excerpt(summary, max_chars)
+                entry['summary'] = clipped_sum
+                any_clipped = any_clipped or was_clipped
+        return any_clipped, used
+
+    @classmethod
+    def _bound_attached_work_record_entry(cls, payload: dict[str, Any], max_chars: int | None) -> None:
         """Ensure an attached `work_record_entry` response echo never leaks prose past `max_chars`."""
         if max_chars is None:
             return
         entry = payload.get('work_record_entry')
-        if not isinstance(entry, dict):
-            return
-        details = entry.get('details')
-        if not isinstance(details, dict):
-            return
-        quotation = details.get('quotation')
-        if isinstance(quotation, str):
-            clipped, _ = truncate_excerpt(quotation, max_chars)
-            details['quotation'] = clipped
+        if isinstance(entry, dict):
+            cls._bound_work_record_entry_dict(entry, max_chars)
+
+    def _project_excerpt_cap(self) -> int | None:
+        eff = self.effective_restrictions
+        if eff['require_local_only']:
+            lib_cap = self.agent_settings['local_only_max_excerpt_chars']
+            return min(lib_cap, eff['max_excerpt_chars']) if eff['max_excerpt_chars'] is not None else lib_cap
+        return eff['max_excerpt_chars']
 
     def apply_usage_record_bounds(
         self,
         saved_event: dict[str, Any],
         *,
         work_id: str | None = None,
+        work_used_chars: dict[str, int] | None = None,
     ) -> dict[str, Any]:
-        """Return a safe agent CLI response copy of a usage event without leaking unbounded quotations."""
+        """Return a safe agent CLI response copy of a usage event without leaking unbounded prose.
+
+        Shares one single character budget across ``quotation``, ``evidence``, and ``notes``
+        (and across all prose fields of any attached ``work_record_entry``), plus enforces
+        cumulative per-work budgets when ``work_used_chars`` is supplied.
+        """
         event_copy = copy.deepcopy(saved_event)
         resolved_work_id = work_id if (isinstance(work_id, str) and work_id.strip()) else resolve_usage_work_id(self.lib, event_copy)
         if not resolved_work_id:
-            has_quotation = isinstance(event_copy.get('quotation'), str)
+            has_prose = any(isinstance(event_copy.get(f), str) and bool(event_copy.get(f)) for f in _USAGE_PROSE_FIELDS)
             entry_details = (
                 event_copy['work_record_entry'].get('details')
                 if isinstance(event_copy.get('work_record_entry'), dict)
                 else None
             )
-            has_entry_quotation = isinstance(entry_details, dict) and isinstance(entry_details.get('quotation'), str)
-            eff = self.effective_restrictions
-            proj_cap: int | None = None
-            if eff['require_local_only']:
-                lib_cap = self.agent_settings['local_only_max_excerpt_chars']
-                proj_cap = min(lib_cap, eff['max_excerpt_chars']) if eff['max_excerpt_chars'] is not None else lib_cap
-            elif eff['max_excerpt_chars'] is not None:
-                proj_cap = eff['max_excerpt_chars']
+            has_entry_prose = isinstance(entry_details, dict) and any(
+                isinstance(entry_details.get(f), str) and bool(entry_details.get(f))
+                for f in _WORK_RECORD_DETAIL_PROSE_FIELDS
+            )
+            proj_cap = self._project_excerpt_cap()
             has_unresolved_target = any(
                 isinstance(event_copy.get(key), str) and event_copy[key].strip()
                 for key in ('passage_id', 'unit_id', 'selection_id', 'target_id')
             )
-            if (has_quotation or has_entry_quotation) and (proj_cap is not None or has_unresolved_target):
+            if (has_prose or has_entry_prose) and (proj_cap is not None or has_unresolved_target):
                 cap = proj_cap if proj_cap is not None else self.agent_settings['local_only_max_excerpt_chars']
                 if has_unresolved_target and proj_cap is not None:
                     cap = min(proj_cap, self.agent_settings['local_only_max_excerpt_chars'])
-                if has_quotation:
-                    clipped, _ = truncate_excerpt(event_copy['quotation'], cap)
-                    event_copy['quotation'] = clipped
-                self._bound_attached_work_record_entry(event_copy, cap)
+                bucket_key = '__unresolved__'
+                remaining = max(0, cap - work_used_chars.get(bucket_key, 0)) if work_used_chars is not None else cap
+                _, used = _clip_text_fields_in_budget(event_copy, _USAGE_PROSE_FIELDS, remaining)
+                self._bound_attached_work_record_entry(event_copy, remaining)
+                if work_used_chars is not None:
+                    work_used_chars[bucket_key] = work_used_chars.get(bucket_key, 0) + used
                 event_copy['bounded'] = True
                 event_copy['bound_reason'] = (
                     'Bounded excerpt enforced because the referenced source could not be verified.'
@@ -1599,14 +1787,172 @@ class AgentCheckpoint:
             event_copy['bound_reason'] = None
             event_copy['source_permission'] = source_policy.source_permission
             return event_copy
-        if isinstance(event_copy.get('quotation'), str) and source_policy.max_excerpt_chars is not None:
-            clipped, _ = truncate_excerpt(event_copy['quotation'], source_policy.max_excerpt_chars)
-            event_copy['quotation'] = clipped
-        self._bound_attached_work_record_entry(event_copy, source_policy.max_excerpt_chars)
+        if source_policy.max_excerpt_chars is not None:
+            remaining = (
+                max(0, source_policy.max_excerpt_chars - work_used_chars.get(resolved_work_id, 0))
+                if work_used_chars is not None
+                else source_policy.max_excerpt_chars
+            )
+            _, used = _clip_text_fields_in_budget(event_copy, _USAGE_PROSE_FIELDS, remaining)
+            self._bound_attached_work_record_entry(event_copy, remaining)
+            if work_used_chars is not None:
+                work_used_chars[resolved_work_id] = work_used_chars.get(resolved_work_id, 0) + used
         event_copy['bounded'] = True
         event_copy['bound_reason'] = source_policy.bound_reason
         event_copy['source_permission'] = source_policy.source_permission
         return event_copy
+
+    def apply_usage_list_bounds(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        work_used_chars: dict[str, int] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Bound a list of usage events sharing a cumulative per-work excerpt budget."""
+        budget = work_used_chars if work_used_chars is not None else {}
+        return [
+            self.apply_usage_record_bounds(
+                item,
+                work_id=resolve_usage_work_id(self.lib, item),
+                work_used_chars=budget,
+            )
+            for item in items
+        ]
+
+    def apply_work_record_bounds(
+        self,
+        record: dict[str, Any],
+        *,
+        work_used_chars: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
+        """Bound every entry in a Project work-record snapshot under per-work excerpt ceilings."""
+        result = copy.deepcopy(record)
+        entries = result.get('entries')
+        if not isinstance(entries, list):
+            return result
+        budget = work_used_chars if work_used_chars is not None else {}
+        proj_cap = self._project_excerpt_cap()
+        any_bounded = False
+        bound_reasons: list[str] = []
+
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            details = entry.get('details') if isinstance(entry.get('details'), dict) else {}
+            resolved_wid = _resolve_work_record_entry_work_id(self.lib, entry)
+            if resolved_wid:
+                source_policy = self.resolve_source_policy(resolved_wid)
+                if source_policy.excerpt_bounded and source_policy.max_excerpt_chars is not None:
+                    any_bounded = True
+                    if source_policy.bound_reason and source_policy.bound_reason not in bound_reasons:
+                        bound_reasons.append(source_policy.bound_reason)
+                    remaining = max(0, source_policy.max_excerpt_chars - budget.get(resolved_wid, 0))
+                    _, used = self._bound_work_record_entry_dict(entry, remaining)
+                    budget[resolved_wid] = budget.get(resolved_wid, 0) + used
+            else:
+                has_unresolved = bool(details.get('unresolved_target')) or any(
+                    isinstance(details.get(key), str) and details[key].strip()
+                    for key in ('passage_id', 'unit_id', 'selection_id', 'target_id')
+                )
+                has_prose = any(
+                    isinstance(details.get(f), str) and bool(details.get(f))
+                    for f in _WORK_RECORD_DETAIL_PROSE_FIELDS
+                )
+                if has_prose and (proj_cap is not None or has_unresolved):
+                    cap = proj_cap if proj_cap is not None else self.agent_settings['local_only_max_excerpt_chars']
+                    if has_unresolved and proj_cap is not None:
+                        cap = min(proj_cap, self.agent_settings['local_only_max_excerpt_chars'])
+                    any_bounded = True
+                    reason = (
+                        'Bounded excerpt enforced because the referenced source could not be verified.'
+                        if has_unresolved
+                        else f'Bounded excerpt enforced by Project AI policy: at most {cap} characters per agent call.'
+                    )
+                    if reason not in bound_reasons:
+                        bound_reasons.append(reason)
+                    bucket_key = '__unresolved__'
+                    remaining = max(0, cap - budget.get(bucket_key, 0))
+                    _, used = self._bound_work_record_entry_dict(entry, remaining)
+                    budget[bucket_key] = budget.get(bucket_key, 0) + used
+
+        result['bounded'] = any_bounded
+        result['bound_reason'] = (
+            bound_reasons[0]
+            if len(bound_reasons) == 1
+            else (
+                'One or more work-record entries reference bounded or local-only sources; excerpts were capped per policy.'
+                if any_bounded
+                else None
+            )
+        )
+        return result
+
+    def apply_correction_show_bounds(self, raw: dict[str, Any]) -> dict[str, Any]:
+        """Enforce single per-work char and block budgets across `correction show` source evidence."""
+        result = copy.deepcopy(raw)
+        target = result.get('target') if isinstance(result.get('target'), dict) else {}
+        work_id: str | None = None
+        if isinstance(target.get('work_id'), str) and target['work_id'].strip():
+            work_id = target['work_id'].strip()
+        elif target.get('scope') == 'work' and isinstance(target.get('id'), str) and target['id'].strip():
+            work_id = target['id'].strip()
+        elif target.get('scope') == 'passage' and isinstance(target.get('id'), str) and target['id'].strip():
+            work_id = lookup_passage_work_id(self.lib, target['id'].strip())
+        elif target.get('scope') == 'section' and isinstance(target.get('id'), str) and target['id'].strip():
+            work_id = lookup_section_work_id(self.lib, target['id'].strip())
+        source_policy = self.resolve_source_policy(work_id or '')
+        forbid_reading = bool(self.effective_restrictions.get('forbid_reading'))
+        if not source_policy.excerpt_bounded and not forbid_reading:
+            result['bounded'] = False
+            result['bound_reason'] = None
+            result['bound_scope'] = 'none'
+            result['source_permission'] = source_policy.source_permission
+            return result
+
+        remaining = 0 if forbid_reading else source_policy.max_excerpt_chars
+        max_blocks = 0 if forbid_reading else source_policy.max_excerpt_blocks
+        used_blocks = 0
+        evidence_items = result.get('evidence')
+        if isinstance(evidence_items, list):
+            for ev in evidence_items:
+                if not isinstance(ev, dict):
+                    continue
+                text = ev.get('text')
+                if not isinstance(text, str) or not text:
+                    continue
+                if (max_blocks is not None and used_blocks >= max_blocks) or (remaining is not None and remaining <= 0):
+                    ev['text'] = ''
+                    ev['bounded'] = True
+                    continue
+                if remaining is not None:
+                    clipped, _ = truncate_excerpt(text, remaining)
+                    ev['text'] = clipped
+                    remaining = max(0, remaining - len(clipped))
+                used_blocks += 1
+                ev['bounded'] = True
+
+        if remaining is not None:
+            for list_key in ('fields', 'items'):
+                entries = result.get(list_key)
+                if isinstance(entries, list):
+                    for entry in entries:
+                        if isinstance(entry, dict):
+                            _, used = _clip_text_fields_in_budget(entry, ('evidence',), remaining)
+                            remaining = max(0, remaining - used)
+            draft_changes = result.get('draft_changes')
+            if isinstance(draft_changes, dict):
+                for change in draft_changes.values():
+                    if isinstance(change, dict):
+                        _, used = _clip_text_fields_in_budget(change, ('evidence',), remaining)
+                        remaining = max(0, remaining - used)
+
+        result['bounded'] = True
+        result['bound_reason'] = source_policy.bound_reason
+        result['bound_scope'] = source_policy.bound_scope
+        result['source_permission'] = source_policy.source_permission
+        result['max_excerpt_chars'] = source_policy.max_excerpt_chars
+        result['max_excerpt_blocks'] = source_policy.max_excerpt_blocks
+        return result
 
     def apply_selection_bounds(
         self,
@@ -1637,8 +1983,10 @@ class AgentCheckpoint:
         self,
         source_policy: SourcePolicyDecision,
         source_ranges: Any,
+        *,
+        unit_id: str | None = None,
     ) -> None:
-        """Prevent agents from creating oversized selections on bounded/local-only sources."""
+        """Prevent agents from extracting beyond the head excerpt window via `create-selection`."""
         if not source_policy.excerpt_bounded or not isinstance(source_ranges, list):
             return
         too_many_blocks = (
@@ -1656,7 +2004,57 @@ class AgentCheckpoint:
             source_policy.max_excerpt_chars is not None
             and total_chars > source_policy.max_excerpt_chars
         )
-        if not (too_many_blocks or too_many_chars):
+
+        outside_head_blocks = False
+        outside_head_chars = False
+        if isinstance(unit_id, str) and unit_id.strip():
+            selectable_blocks = _unit_selectable_blocks(self.lib, unit_id.strip())
+            if selectable_blocks:
+                all_block_ids = {str(b['id']) for b in selectable_blocks if isinstance(b.get('id'), str)}
+                allowed_end: dict[str, int] = {}
+                prefix_chars = 0
+                for idx, blk in enumerate(selectable_blocks):
+                    if source_policy.max_excerpt_blocks is not None and idx >= source_policy.max_excerpt_blocks:
+                        break
+                    blk_id = str(blk.get('id') or '')
+                    blk_len = len(str(blk.get('text') or ''))
+                    if source_policy.max_excerpt_chars is not None:
+                        rem = source_policy.max_excerpt_chars - prefix_chars
+                        if rem <= 0:
+                            break
+                        allowed_end[blk_id] = min(blk_len, rem)
+                        prefix_chars += blk_len
+                    else:
+                        allowed_end[blk_id] = blk_len
+
+                for item in source_ranges:
+                    if not isinstance(item, dict):
+                        continue
+                    blk_id = item.get('block_id')
+                    if not isinstance(blk_id, str):
+                        continue
+                    if blk_id in all_block_ids and blk_id not in allowed_end:
+                        if (
+                            source_policy.max_excerpt_blocks is not None
+                            and any(
+                                str(b.get('id') or '') == blk_id and idx >= source_policy.max_excerpt_blocks
+                                for idx, b in enumerate(selectable_blocks)
+                            )
+                        ):
+                            outside_head_blocks = True
+                        else:
+                            outside_head_chars = True
+                        break
+                    if blk_id in allowed_end:
+                        start = item.get('start')
+                        end = item.get('end')
+                        if is_strict_int(start) and is_strict_int(end):
+                            lo, hi = (start, end) if start <= end else (end, start)
+                            if lo < 0 or hi > allowed_end[blk_id]:
+                                outside_head_chars = True
+                                break
+
+        if not (too_many_blocks or too_many_chars or outside_head_blocks or outside_head_chars):
             return
         is_source_bound = source_policy.source_permission == LOCAL_ONLY
         if is_source_bound:
@@ -1668,22 +2066,30 @@ class AgentCheckpoint:
             rule = (
                 'require_local_only'
                 if self.effective_restrictions['require_local_only']
-                else ('max_excerpt_chars' if too_many_chars else 'max_excerpt_blocks')
+                else (
+                    'max_excerpt_chars'
+                    if (too_many_chars or outside_head_chars)
+                    else 'max_excerpt_blocks'
+                )
             )
             scope = 'project_policy'
             policy_source = self.restriction_sources.get(rule, 'project')
             if policy_source not in ('course', 'project', 'course_and_project'):
                 policy_source = 'project'
             override_allowed = True
+        explanation = (
+            f'Refused creating a selection outside the leading bounded excerpt window on this restricted source '
+            f'({source_policy.bound_reason})'
+            if (outside_head_blocks or outside_head_chars)
+            else f'Refused creating a selection exceeding excerpt bounds on this restricted source '
+            f'({source_policy.bound_reason})'
+        )
         self.refuse(
             command_name='create-selection',
             rule=rule,
             scope=scope,
             policy_source=policy_source,
-            explanation=(
-                f'Refused creating a selection exceeding excerpt bounds on this restricted source '
-                f'({source_policy.bound_reason})'
-            ),
+            explanation=explanation,
             override_allowed=override_allowed,
             work_id=source_policy.work_id,
         )

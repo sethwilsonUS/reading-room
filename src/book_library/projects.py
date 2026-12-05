@@ -29,8 +29,8 @@ from .ai_policy import (
     validate_override_record,
     validate_restrictions,
 )
-from .storage import atomic_json, now, uid, writer
-from .work_record import Actor, validate_producer
+from .storage import atomic_json, now, stable, uid, writer
+from .work_record import Actor, WorkRecordIntegrityError, validate_producer
 from .work_record.models import is_strict_int, validate_multiline
 
 SCHEMA_VERSION = 1
@@ -222,10 +222,38 @@ def _validate_mapping(container: Any, key: str) -> dict[str, dict[str, Any]]:
                     or not isinstance(pending_ev.get('producer'), str)
                     or not isinstance(pending_ev.get('details'), dict)
                     or (target_updates is not None and not isinstance(target_updates, dict))
+                    or (
+                        'category' in pending_ev
+                        and pending_ev['category'] is not None
+                        and not isinstance(pending_ev['category'], str)
+                    )
+                    or (
+                        'attestation' in pending_ev
+                        and pending_ev['attestation'] is not None
+                        and not isinstance(pending_ev['attestation'], str)
+                    )
                 ):
                     raise PolicyConfigurationError(
                         f'Project {item_id!r} in private projects store has an invalid work_record_pending_event.'
                     )
+                if 'actor' in pending_ev and pending_ev['actor'] is not None:
+                    try:
+                        Actor.from_dict(pending_ev['actor'])
+                    except ValueError as exc:
+                        raise PolicyConfigurationError(str(exc)) from None
+                if isinstance(target_updates, dict) and 'ai_policy_overrides' in target_updates:
+                    staged_overrides = target_updates['ai_policy_overrides']
+                    if not isinstance(staged_overrides, list) or len(staged_overrides) > MAX_OVERRIDES_PER_PROJECT:
+                        raise PolicyConfigurationError(
+                            f'Project {item_id!r} in private projects store has invalid pending ai_policy_overrides.'
+                        )
+                    for staged_item in staged_overrides:
+                        try:
+                            validate_override_record(staged_item)
+                        except PolicyConfigurationError:
+                            raise
+                        except ValueError as exc:
+                            raise PolicyConfigurationError(str(exc)) from None
             if record.get('course_id') and record.get('series_id'):
                 raise PolicyConfigurationError(
                     f'Project {item_id!r} in private projects store cannot reference both a course and a series.'
@@ -1063,37 +1091,53 @@ def record_project_ai_override(
         if project.get('work_record_pending_event'):
             _flush_pending_governance_locked(lib, store, project, wr_store)
         _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
-        overrides = list(project.get('ai_policy_overrides') or [])
-        if len(overrides) >= MAX_OVERRIDES_PER_PROJECT:
+        existing_overrides = list(project.get('ai_policy_overrides') or [])
+        if len(existing_overrides) >= MAX_OVERRIDES_PER_PROJECT:
             raise ValueError(f'A project may record at most {MAX_OVERRIDES_PER_PROJECT} AI policy overrides.')
-        overrides.append(override)
-        project['ai_policy_overrides'] = overrides
-        project['updated_at'] = override['created_at']
-        decorated = _decorate_project(store, project)
+        updated_overrides = [*copy.deepcopy(existing_overrides), override]
+        decorated_current = _decorate_project(store, project)
 
         work_record_entry_id: str | None = None
-        if decorated.get('work_record_enabled'):
-            # Append to the tamper-evident work record BEFORE saving projects.json so a
-            # failed/tampered audit write can never leave an active unaudited override live.
-            entry = wr_store.append(
-                decorated['id'],
-                actor=Actor.user(name=actor_name),
-                entry_type='policy_override_recorded',
-                category='author_work',
-                attestation='user_attested',
-                producer=cleaned_producer,
-                summary=_single_line_summary(
+        if decorated_current.get('work_record_enabled'):
+            # Pre-verify chain integrity BEFORE staging anything in projects.json so a
+            # tampered work record fails closed without mutating private project state.
+            verification = wr_store.verify(decorated_current['id'])
+            if not verification.valid:
+                first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
+                raise WorkRecordIntegrityError(
+                    f"Cannot record Project AI policy override on a tampered Project work record for “{decorated_current['title']}”: {first_msg}",
+                    verification=verification,
+                )
+            entry_id = stable('wre_ovr_add', decorated_current['id'], override['id'])
+            project['work_record_pending_event'] = {
+                'entry_id': entry_id,
+                'entry_type': 'policy_override_recorded',
+                'actor': Actor.user(name=actor_name).to_dict(),
+                'category': 'author_work',
+                'attestation': 'user_attested',
+                'producer': cleaned_producer,
+                'summary': _single_line_summary(
                     f"Recorded Project AI policy override for {override['rule']}: {override['reason']}"
                 ),
-                details={
+                'details': {
                     'override_id': override['id'],
                     'rule': override['rule'],
                     'reason': override['reason'],
                     'recorded_by': 'user',
                 },
-            )
-            work_record_entry_id = entry.entry_id
-        _save_store(lib, store)
+                'target_updates': {
+                    'ai_policy_overrides': updated_overrides,
+                    'updated_at': override['created_at'],
+                },
+            }
+            _save_store(lib, store)
+            _flush_pending_governance_locked(lib, store, project, wr_store)
+            work_record_entry_id = entry_id
+        else:
+            project['ai_policy_overrides'] = updated_overrides
+            project['updated_at'] = override['created_at']
+            _save_store(lib, store)
+        decorated = _decorate_project(store, project)
 
     return {
         'project': decorated,
@@ -1141,8 +1185,8 @@ def revoke_project_ai_override(
         if project.get('work_record_pending_event'):
             _flush_pending_governance_locked(lib, store, project, wr_store)
         _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_project_id)
-        overrides = list(project.get('ai_policy_overrides') or [])
-        target = next((item for item in overrides if item.get('id') == cleaned_override_id), None)
+        updated_overrides = copy.deepcopy(list(project.get('ai_policy_overrides') or []))
+        target = next((item for item in updated_overrides if item.get('id') == cleaned_override_id), None)
         if target is None:
             raise ProjectNotFoundError('That Project AI policy override is not in this project.')
         if not target.get('active'):
@@ -1151,34 +1195,50 @@ def revoke_project_ai_override(
         target['active'] = False
         target['revoked_at'] = stamp
         target['revoked_reason'] = cleaned_reason or None
-        project['ai_policy_overrides'] = overrides
-        project['updated_at'] = stamp
-        decorated = _decorate_project(store, project)
         revoked_copy = copy.deepcopy(target)
+        decorated_current = _decorate_project(store, project)
 
         work_record_entry_id: str | None = None
-        if decorated.get('work_record_enabled'):
-            # Append to the tamper-evident work record BEFORE saving projects.json so a
-            # failed/tampered audit write cannot silently mutate override state.
+        if decorated_current.get('work_record_enabled'):
+            # Pre-verify chain integrity BEFORE staging anything in projects.json so a
+            # tampered work record fails closed without mutating private project state.
+            verification = wr_store.verify(decorated_current['id'])
+            if not verification.valid:
+                first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
+                raise WorkRecordIntegrityError(
+                    f"Cannot revoke Project AI policy override on a tampered Project work record for “{decorated_current['title']}”: {first_msg}",
+                    verification=verification,
+                )
             reason_suffix = f': {cleaned_reason}' if cleaned_reason else '.'
-            entry = wr_store.append(
-                decorated['id'],
-                actor=actor,
-                entry_type='policy_override_revoked',
-                category='author_work',
-                attestation='user_attested',
-                producer=cleaned_producer,
-                summary=_single_line_summary(
+            entry_id = stable('wre_ovr_rev', decorated_current['id'], cleaned_override_id)
+            project['work_record_pending_event'] = {
+                'entry_id': entry_id,
+                'entry_type': 'policy_override_revoked',
+                'actor': actor.to_dict(),
+                'category': 'author_work',
+                'attestation': 'user_attested',
+                'producer': cleaned_producer,
+                'summary': _single_line_summary(
                     f"Revoked Project AI policy override {cleaned_override_id} ({revoked_copy['rule']}){reason_suffix}"
                 ),
-                details={
+                'details': {
                     'override_id': cleaned_override_id,
                     'rule': revoked_copy['rule'],
                     'revoked_reason': cleaned_reason or None,
                 },
-            )
-            work_record_entry_id = entry.entry_id
-        _save_store(lib, store)
+                'target_updates': {
+                    'ai_policy_overrides': updated_overrides,
+                    'updated_at': stamp,
+                },
+            }
+            _save_store(lib, store)
+            _flush_pending_governance_locked(lib, store, project, wr_store)
+            work_record_entry_id = entry_id
+        else:
+            project['ai_policy_overrides'] = updated_overrides
+            project['updated_at'] = stamp
+            _save_store(lib, store)
+        decorated = _decorate_project(store, project)
 
     return {
         'project': decorated,

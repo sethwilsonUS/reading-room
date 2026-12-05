@@ -10,7 +10,7 @@ import sys
 import tempfile
 from typing import Any
 
-from .agent_checkpoint import assert_author_only_cli
+from .agent_checkpoint import assert_author_only_cli, resolve_agent_cli_checkpoint
 from .ai_policy import read_strict_text, reject_json_constant
 from .work_record import ACTOR_KINDS, Actor, CATEGORIES
 
@@ -261,6 +261,10 @@ def run(lib, args) -> dict[str, Any]:
         raise ValueError(f'Provide a project_id for work-record {action}.')
 
     if action == 'show':
+        checkpoint = resolve_agent_cli_checkpoint(lib, project_id=project_id, command_name='work-record show')
+        if checkpoint is not None:
+            checkpoint.enforce_project_policy('work-record show')
+            return checkpoint.apply_work_record_bounds(lib.project_work_record(project_id))
         return lib.project_work_record(project_id)
     if action == 'enable':
         assert_author_only_cli('work-record enable', action_label='changing Project work record recording state')
@@ -377,6 +381,7 @@ def run(lib, args) -> dict[str, Any]:
         )
 
     if action == 'export':
+        assert_author_only_cli('work-record export', action_label='exporting a Project work record')
         export_fmt = args.format_arg or 'html'
         exported = lib.export_work_record(project_id, fmt=export_fmt)
         if args.output is not None:

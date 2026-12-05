@@ -88,13 +88,41 @@ def _save(lib, target_id, changes, revision, version):
 
 
 def run(lib, args):
+    from .agent_checkpoint import assert_author_only_cli, resolve_agent_cli_checkpoint
     from .review import draft_change
     target = args.target_id
+    checkpoint = resolve_agent_cli_checkpoint(
+        lib,
+        project_id=getattr(args, 'project_id', None),
+        command_name=f'correction {args.action}',
+    )
+    if checkpoint is not None:
+        checkpoint.enforce_project_policy(f'correction {args.action}')
     if args.action == 'show':
+        if checkpoint is not None:
+            if checkpoint.effective_restrictions.get('forbid_reading'):
+                checkpoint._refuse_project_rule(
+                    'correction show',
+                    'forbid_reading',
+                    'Reading source evidence via `correction show` is forbidden for this project.',
+                )
+            return checkpoint.apply_correction_show_bounds(show(lib, target))
         return show(lib, target)
     if args.action == 'preview':
+        if checkpoint is not None and checkpoint.effective_restrictions.get('forbid_citation_drafting'):
+            checkpoint._refuse_project_rule(
+                'correction preview',
+                'forbid_citation_drafting',
+                'Previewing citation drafts via `correction preview` is forbidden for this project.',
+            )
         item = _require(args.item, 'Name the recommendation with --item.')
         return lib.review_recommendation_preview(target, item, args.select)
+    if args.action in ('unset', 'decide', 'recommendation', 'apply', 'discard', 'rebase'):
+        assert_author_only_cli(
+            f'correction {args.action}',
+            action_label=f'running author-only metadata review action `{args.action}`',
+            agent_name=checkpoint.actor.name if checkpoint is not None else None,
+        )
     context = lib.review_context(target)
     draft = lib.review_draft(target)
     revision = args.revision or context['revision']
@@ -104,9 +132,18 @@ def run(lib, args):
     match args.action:
         case 'set':
             if args.verified == 'yes':
-                from .agent_checkpoint import assert_author_only_cli
-                assert_author_only_cli('correction set --verified yes', action_label='marking metadata corrections as author-verified')
+                assert_author_only_cli(
+                    'correction set --verified yes',
+                    action_label='marking metadata corrections as author-verified',
+                    agent_name=checkpoint.actor.name if checkpoint is not None else None,
+                )
             key = _one_field(args)
+            if checkpoint is not None and isinstance(changes.get(key), dict) and changes[key].get('verified') is True:
+                assert_author_only_cli(
+                    'correction set',
+                    action_label='modifying an author-verified metadata draft change',
+                    agent_name=checkpoint.actor.name,
+                )
             fields = {field['key']: field for field in context['fields']}
             if key not in fields or not fields[key].get('editable', True):
                 raise ValueError('Choose an editable field listed by `library correction show`.')
@@ -122,14 +159,23 @@ def run(lib, args):
             key = _one_field(args)
             if key not in changes:
                 raise ValueError('That field has no pending draft change; use `set` first.')
+            if checkpoint is not None and isinstance(changes.get(key), dict) and changes[key].get('verified') is True:
+                assert_author_only_cli(
+                    'correction evidence',
+                    action_label='modifying evidence on an author-verified metadata draft change',
+                    agent_name=checkpoint.actor.name,
+                )
             if args.evidence is None and args.verified is None:
                 raise ValueError('Give --evidence, --verified, or both.')
             if args.evidence is not None:
                 changes[key]['evidence'] = args.evidence.strip()
             if args.verified is not None:
                 if args.verified == 'yes':
-                    from .agent_checkpoint import assert_author_only_cli
-                    assert_author_only_cli('correction evidence --verified yes', action_label='marking metadata corrections as author-verified')
+                    assert_author_only_cli(
+                        'correction evidence --verified yes',
+                        action_label='marking metadata corrections as author-verified',
+                        agent_name=checkpoint.actor.name if checkpoint is not None else None,
+                    )
                 changes[key]['verified'] = args.verified == 'yes'
             _save(lib, target, changes, revision, version)
         case 'decide':
@@ -142,8 +188,6 @@ def run(lib, args):
                                       revision=revision, expected_version=version, selected_item_ids=args.select,
                                       replace=args.replace)
         case 'apply':
-            from .agent_checkpoint import assert_author_only_cli
-            assert_author_only_cli('correction apply', action_label='applying verified metadata corrections')
             if args.all == bool(args.field):
                 raise ValueError('Choose the draft changes to save with --field (repeatable) or --all.')
             selected = list(changes) if args.all else args.field
@@ -158,4 +202,7 @@ def run(lib, args):
             lib.rebase_review_draft(target, expected_version=version)
     # Mutations return the refreshed review (with its new version); apply also
     # returns its save receipt.
-    return {**({'receipt': result} if result is not None else {}), 'review': show(lib, target)}
+    refreshed = show(lib, target)
+    if checkpoint is not None:
+        refreshed = checkpoint.apply_correction_show_bounds(refreshed)
+    return {**({'receipt': result} if result is not None else {}), 'review': refreshed}

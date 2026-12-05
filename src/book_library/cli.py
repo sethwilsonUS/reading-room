@@ -414,11 +414,11 @@ def run(args):
                 work_id=lookup_unit_work_id(lib,args.unit_id)
                 source_policy=checkpoint.resolve_source_policy(work_id) if work_id is not None else None
                 if source_policy is not None:
-                    checkpoint.enforce_selection_creation_bounds(source_policy,ranges_payload)
+                    checkpoint.enforce_selection_creation_bounds(source_policy,ranges_payload,unit_id=args.unit_id)
                 raw=lib.create_selection(args.unit_id,ranges_payload,project_id=project_id,actor=actor,producer=CLI_PRODUCER)
                 if source_policy is None:
                     source_policy=checkpoint.resolve_source_policy(str(raw.get('work_id') or ''))
-                    checkpoint.enforce_selection_creation_bounds(source_policy,ranges_payload)
+                    checkpoint.enforce_selection_creation_bounds(source_policy,ranges_payload,unit_id=args.unit_id)
                 return checkpoint.apply_selection_bounds(raw,source_policy)
             return lib.create_selection(args.unit_id,ranges_payload,project_id=project_id,producer=CLI_PRODUCER)
         case 'selection':
@@ -552,10 +552,16 @@ def run(args):
             from .work_records import CLI_PRODUCER
             project_id,actor,checkpoint=_prepare_cli_context(lib,args)
             if checkpoint is not None:
-                if args.origin=='user':
+                if args.origin!='codex':
                     assert_author_only_cli(
-                        'annotate --origin user',
-                        action_label='recording author-origin metadata annotations',
+                        f'annotate --origin {args.origin}',
+                        action_label='recording non-agent metadata annotations',
+                        agent_name=checkpoint.actor.name,
+                    )
+                if args.status!='provisional':
+                    assert_author_only_cli(
+                        f'annotate --status {args.status}',
+                        action_label='marking metadata annotations as author-confirmed or disputed',
                         agent_name=checkpoint.actor.name,
                     )
                 checkpoint.enforce_project_policy('annotate')
@@ -598,14 +604,10 @@ def run(args):
                 return import_usage(lib,args.path)
             agent_actor=_resolve_cli_agent_actor(args)
             if agent_actor is not None:
-                from .agent_checkpoint import resolve_usage_work_id
                 project_id, _, checkpoint=_prepare_cli_context(lib,args)
                 assert checkpoint is not None
                 checkpoint.enforce_project_policy('usage_list')
-                return [
-                    checkpoint.apply_usage_record_bounds(item,work_id=resolve_usage_work_id(lib,item))
-                    for item in lib.usage(args.limit,project_id=project_id)
-                ]
+                return checkpoint.apply_usage_list_bounds(lib.usage(args.limit,project_id=project_id))
             return lib.usage(args.limit,project_id=args.project_id)
         case 'taxonomy':
             from .taxonomy import list_taxonomy,save_term

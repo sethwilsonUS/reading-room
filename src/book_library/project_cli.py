@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .agent_checkpoint import assert_author_only_cli
+from .agent_checkpoint import assert_author_only_cli, resolve_agent_cli_checkpoint
 from .ai_policy import ALL_RESTRICTION_KEYS, read_strict_text, reject_json_constant
 from .projects import REQUIREMENT_LEVELS
 
@@ -148,10 +148,11 @@ def add_parsers(subparsers):
 
 def _run_course(lib, args):
     action = args.action
+    if action not in ('list', 'show'):
+        assert_author_only_cli(f'course {action}', action_label='modifying Course records or AI policies')
     if action == 'list':
         return lib.list_courses(include_archived=args.include_archived)
     if action == 'create':
-        assert_author_only_cli('course create', action_label='creating a Course')
         if args.term is None:
             raise ValueError('Provide --term when creating a course.')
         if args.title is None:
@@ -182,20 +183,16 @@ def _run_course(lib, args):
             updates['term'] = args.term
         policy = _resolve_ai_policy(args, required_absent_default=None)
         if policy is not None:
-            assert_author_only_cli('course update', action_label='changing Course AI policy text')
             updates['ai_policy'] = policy
         restrictions = _resolve_ai_restrictions(args)
         if restrictions is not None:
-            assert_author_only_cli('course update', action_label='changing Course AI policy restrictions')
             updates['ai_policy_restrictions'] = restrictions
         if not updates:
             raise ValueError('Provide at least one field to update (--title, --term, --ai-policy, --ai-policy-file, --ai-restrictions, or --ai-restrictions-file).')
         return lib.update_course(course_id, **updates)
     if action == 'archive':
-        assert_author_only_cli('course archive', action_label='archiving a Course')
         return lib.archive_course(course_id)
     if action == 'unarchive':
-        assert_author_only_cli('course unarchive', action_label='restoring an archived Course')
         return lib.unarchive_course(course_id)
     if action == 'reading-add':
         if args.title is None:
@@ -226,10 +223,11 @@ def _run_course(lib, args):
 
 def _run_series(lib, args):
     action = args.action
+    if action not in ('list', 'show'):
+        assert_author_only_cli(f'series {action}', action_label='modifying Series records or work-record defaults')
     if action == 'list':
         return lib.list_series(include_archived=args.include_archived)
     if action == 'create':
-        assert_author_only_cli('series create', action_label='creating a Series')
         if args.title is None:
             raise ValueError('Provide --title when creating a series.')
         return lib.create_series(
@@ -252,22 +250,24 @@ def _run_series(lib, args):
         if args.description is not None:
             updates['description'] = args.description
         if args.work_record is not None:
-            assert_author_only_cli('series update', action_label='changing Series work-record defaults')
             updates['work_record_enabled'] = args.work_record
         if not updates:
             raise ValueError('Provide at least one field to update (--title, --description, --work-record, or --no-work-record).')
         return lib.update_series(series_id, **updates)
     if action == 'archive':
-        assert_author_only_cli('series archive', action_label='archiving a Series')
         return lib.archive_series(series_id)
     if action == 'unarchive':
-        assert_author_only_cli('series unarchive', action_label='restoring an archived Series')
         return lib.unarchive_series(series_id)
     raise ValueError('Unknown series action.')
 
 
 def _run_project(lib, args):
     action = args.action
+    if action not in ('list', 'show', 'ai-policy'):
+        assert_author_only_cli(
+            f'project {action}',
+            action_label='modifying Project records, AI policies, or overrides',
+        )
     if action == 'list':
         return lib.list_projects(
             include_archived=args.include_archived,
@@ -276,7 +276,6 @@ def _run_project(lib, args):
             standalone=args.standalone,
         )
     if action == 'create':
-        assert_author_only_cli('project create', action_label='creating a Project')
         if args.title is None:
             raise ValueError('Provide --title when creating a project.')
         policy = _resolve_ai_policy(args, required_absent_default='')
@@ -297,6 +296,22 @@ def _run_project(lib, args):
         )
     project_id = _require_id(args.id, 'project')
     if action == 'show':
+        checkpoint = resolve_agent_cli_checkpoint(lib, project_id=project_id, command_name='project show')
+        if checkpoint is not None:
+            checkpoint.enforce_project_policy('project show')
+            project = lib.project(project_id)
+            shared_budget: dict[str, int] = {}
+            return {
+                **project,
+                'usage_entries': checkpoint.apply_usage_list_bounds(
+                    lib.usage(limit=50, project_id=project_id),
+                    work_used_chars=shared_budget,
+                ),
+                'work_record': checkpoint.apply_work_record_bounds(
+                    lib.project_work_record(project_id),
+                    work_used_chars=shared_budget,
+                ),
+            }
         project = lib.project(project_id)
         return {
             **project,
@@ -306,7 +321,6 @@ def _run_project(lib, args):
     if action == 'ai-policy':
         return lib.project_ai_policy(project_id)
     if action == 'override-add':
-        assert_author_only_cli('project override-add', action_label='recording a Project AI policy override')
         if not args.rule:
             raise ValueError('Provide --rule naming the Project AI policy restriction to override.')
         if not args.reason or not args.reason.strip():
@@ -319,7 +333,6 @@ def _run_project(lib, args):
             producer='reading_room_cli',
         )
     if action == 'override-revoke':
-        assert_author_only_cli('project override-revoke', action_label='revoking a Project AI policy override')
         override_id = _require_id(args.override_id, 'policy override (--override-id)')
         return lib.revoke_project_ai_override(
             project_id,
@@ -340,24 +353,18 @@ def _run_project(lib, args):
             updates['description'] = args.description
         policy = _resolve_ai_policy(args, required_absent_default=None)
         if policy is not None:
-            assert_author_only_cli('project update', action_label='changing Project AI policy text')
             updates['ai_policy'] = policy
         restrictions = _resolve_ai_restrictions(args)
         if restrictions is not None:
-            assert_author_only_cli('project update', action_label='changing Project AI policy restrictions')
             updates['ai_policy_restrictions'] = restrictions
         if args.course_id is not None:
-            assert_author_only_cli('project update', action_label='changing a project parent Course')
             updates['course_id'] = args.course_id
         elif args.series_id is not None:
-            assert_author_only_cli('project update', action_label='changing a project parent Series')
             updates['series_id'] = args.series_id
         elif args.standalone:
-            assert_author_only_cli('project update', action_label='detaching a project from its parent Course or Series')
             updates['course_id'] = None
             updates['series_id'] = None
         if args.work_record_mode is not None:
-            assert_author_only_cli('project update', action_label='changing Project work record recording state')
             desired: bool | None = True if args.work_record_mode == 'on' else (False if args.work_record_mode == 'off' else None)
             updates['work_record_enabled'] = desired
             updates['producer'] = 'reading_room_cli'
@@ -365,10 +372,8 @@ def _run_project(lib, args):
             raise ValueError('Provide at least one field to update (--title, --description, --course, --series, --standalone, --ai-policy, --ai-policy-file, --ai-restrictions, --ai-restrictions-file, --work-record, --no-work-record, or --work-record-default).')
         return lib.update_project(project_id, **updates)
     if action == 'archive':
-        assert_author_only_cli('project archive', action_label='archiving a Project')
         return lib.archive_project(project_id)
     if action == 'unarchive':
-        assert_author_only_cli('project unarchive', action_label='restoring an archived Project')
         return lib.unarchive_project(project_id)
     raise ValueError('Unknown project action.')
 

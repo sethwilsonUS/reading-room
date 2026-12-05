@@ -1891,10 +1891,11 @@ def test_attached_work_record_entry_quotation_bounded_in_agent_responses(
     assert res['work_record_entry']['actor']['kind'] == 'agent'
     assert len(res['work_record_entry']['details']['quotation']) <= 120
 
-    # 2. create-selection on a bounded work also bounds attached work_record_entry.details.quotation.
+    # 2. create-selection inside the leading head window also bounds attached work_record_entry.details.quotation.
     unit_payload = lib.read_unit(synth_library['ext_unit_id'])
-    first_block = next(b for b in unit_payload['blocks'] if len(b.get('text') or '') >= 110)
-    ranges = json.dumps([{'block_id': first_block['id'], 'start': 0, 'end': 100}])
+    head_block = next(b for b in unit_payload['blocks'] if str(b.get('text') or '').strip())
+    head_end = min(len(head_block['text']), 80)
+    ranges = json.dumps([{'block_id': head_block['id'], 'start': 0, 'end': head_end}])
     sel = _run_json(
         monkeypatch,
         capsys,
@@ -2054,3 +2055,493 @@ def test_independent_malformed_policy_fields_and_cli_nan_rejected(
         expect_code=1,
     )
     assert 'Non-standard JSON constant' in err_loc['error']
+
+
+def test_create_selection_enforces_leading_head_window_on_local_only_and_project_bounded_works(
+    synth_library, monkeypatch, capsys
+):
+    root = synth_library['root']
+    lib = synth_library['lib']
+    lib.configure_agent_policy(local_only_max_excerpt_chars=250, local_only_max_blocks=2)
+
+    local_unit = lib.read_unit(synth_library['local_unit_id'])
+    selectable = [
+        b
+        for b in local_unit['blocks']
+        if not b.get('is_boilerplate') and b.get('kind') != 'pagebreak' and str(b.get('text') or '').strip()
+    ]
+    assert len(selectable) >= 4
+    first_block = selectable[0]
+    deep_block = selectable[3]
+    long_block = next(b for b in selectable[:2] if len(b['text']) >= 260)
+    prefix_before_long = sum(len(b['text']) for b in selectable[: selectable.index(long_block)])
+    allowed_in_long = max(1, 250 - prefix_before_long)
+
+    agent_env = {'LIBRARY_AGENT_NAME': 'Codex'}
+
+    # 1. Selection strictly inside the leading head window succeeds.
+    ok_end = min(len(first_block['text']), 80)
+    ok_sel = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        [
+            'create-selection',
+            synth_library['local_unit_id'],
+            '--ranges',
+            json.dumps([{'block_id': first_block['id'], 'start': 0, 'end': ok_end}]),
+        ],
+        env=agent_env,
+    )
+    assert ok_sel['bounded'] is True
+    assert len(ok_sel['quotation']) <= 250
+
+    # 2. Stepping start/end past the head window within a visible block is refused (source_permission, no override).
+    step_start = max(0, allowed_in_long - 20)
+    step_end = min(len(long_block['text']), allowed_in_long + 80)
+    assert step_end > allowed_in_long
+    err_step = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        [
+            'create-selection',
+            synth_library['local_unit_id'],
+            '--ranges',
+            json.dumps([{'block_id': long_block['id'], 'start': step_start, 'end': step_end}]),
+        ],
+        env=agent_env,
+        expect_code=1,
+    )
+    assert err_step['code'] == 'policy_refused'
+    assert err_step['policy_refusal']['scope'] == 'source_permission'
+    assert err_step['policy_refusal']['override_allowed'] is False
+
+    # 3. Selecting a deep block beyond the head window is refused even if its own slice is tiny.
+    err_deep = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        [
+            'create-selection',
+            synth_library['local_unit_id'],
+            '--ranges',
+            json.dumps([{'block_id': deep_block['id'], 'start': 0, 'end': min(40, len(deep_block['text']))}]),
+        ],
+        env=agent_env,
+        expect_code=1,
+    )
+    assert err_deep['code'] == 'policy_refused'
+    assert err_deep['policy_refusal']['scope'] == 'source_permission'
+    assert err_deep['policy_refusal']['override_allowed'] is False
+
+    # 4. Human CLI (no agent identity) can still create selections on deep blocks of a local_only work.
+    human_sel = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        [
+            'create-selection',
+            synth_library['local_unit_id'],
+            '--ranges',
+            json.dumps([{'block_id': deep_block['id'], 'start': 0, 'end': min(60, len(deep_block['text']))}]),
+        ],
+    )
+    assert 'bounded' not in human_sel
+    assert len(human_sel['quotation']) == min(60, len(deep_block['text']))
+
+    # 5. Project-policy bounded external_allowed work also refuses deep-block selection with override_allowed=True.
+    course = lib.create_course(
+        term='Spring 2027',
+        title='Head Window Seminar',
+        ai_policy_restrictions={'max_excerpt_chars': 200, 'max_excerpt_blocks': 1},
+    )
+    proj = lib.create_project(title='Head Window Essay', course_id=course['id'])
+    ext_unit = lib.read_unit(synth_library['ext_unit_id'])
+    ext_blocks = [
+        b
+        for b in ext_unit['blocks']
+        if not b.get('is_boilerplate') and b.get('kind') != 'pagebreak' and str(b.get('text') or '').strip()
+    ]
+    assert len(ext_blocks) >= 2
+    err_proj_deep = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        [
+            'create-selection',
+            synth_library['ext_unit_id'],
+            '--ranges',
+            json.dumps([{'block_id': ext_blocks[1]['id'], 'start': 0, 'end': min(40, len(ext_blocks[1]['text']))}]),
+        ],
+        env={'LIBRARY_PROJECT': proj['id'], 'LIBRARY_AGENT_NAME': 'Codex'},
+        expect_code=1,
+    )
+    assert err_proj_deep['code'] == 'policy_refused'
+    assert err_proj_deep['policy_refusal']['scope'] == 'project_policy'
+    assert err_proj_deep['policy_refusal']['override_allowed'] is True
+
+
+def test_side_channels_project_show_work_record_show_export_and_correction_show_bounded_and_policy_gated(
+    synth_library, monkeypatch, capsys, tmp_path: Path
+):
+    root = synth_library['root']
+    lib = synth_library['lib']
+    lib.configure_agent_policy(local_only_max_excerpt_chars=180, local_only_max_blocks=2)
+
+    course = lib.create_course(term='Spring 2027', title='Side Channel Audit')
+    proj = lib.create_project(title='Side Channel Essay', course_id=course['id'])
+    pid = proj['id']
+
+    long_ev = ' '.join(f'harbor_ev_{i:03d}' for i in range(60))
+    long_note = ' '.join(f'harbor_note_{i:03d}' for i in range(60))
+    long_quote = ' '.join(f'harbor_quote_{i:03d}' for i in range(60))
+    assert len(long_ev) > 700
+    assert len(long_note) > 700
+
+    # Author records two usage events with long local_only prose across evidence, notes, and quotation.
+    lib.record_usage({
+        'id': 'use_sc_1',
+        'kind': 'used',
+        'work_id': synth_library['local_work_id'],
+        'project_id': pid,
+        'evidence': long_ev,
+        'notes': long_note,
+    })
+    lib.record_usage({
+        'id': 'use_sc_2',
+        'kind': 'selected',
+        'work_id': synth_library['local_work_id'],
+        'project_id': pid,
+        'quotation': long_quote,
+        'evidence': 'Short check.',
+    })
+
+    agent_env = {'LIBRARY_AGENT_NAME': 'Codex'}
+
+    # 1. usage list enforces ONE shared per-work 180-char ceiling across quotation + evidence + notes across all events.
+    usage_list = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['usage', 'list', '--project', pid],
+        env=agent_env,
+    )
+    total_usage_prose = sum(
+        len(str(item.get(f) or ''))
+        for item in usage_list
+        for f in ('quotation', 'evidence', 'notes')
+    )
+    assert total_usage_prose <= 180
+    assert 'harbor_ev_055' not in json.dumps(usage_list)
+    assert 'harbor_note_055' not in json.dumps(usage_list)
+
+    # 2. project show shares ONE 180-char per-work ceiling across BOTH usage_entries and work_record entries.
+    proj_show = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['project', 'show', pid],
+        env=agent_env,
+    )
+    proj_usage_chars = sum(
+        len(str(item.get(f) or ''))
+        for item in proj_show['usage_entries']
+        for f in ('quotation', 'evidence', 'notes')
+    )
+    proj_wr_chars = sum(
+        len(str((e.get('details') or {}).get(f) or ''))
+        for e in proj_show['work_record']['entries']
+        for f in ('quotation', 'evidence', 'note', 'evidence_preview', 'description', 'excerpt', 'text')
+    )
+    assert proj_usage_chars + proj_wr_chars <= 180
+    assert 'harbor_ev_055' not in json.dumps(proj_show)
+    assert 'harbor_note_055' not in json.dumps(proj_show)
+
+    # 3. work-record show bounds all local_only details prose to <= 180 chars total.
+    wr_show = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['work-record', 'show', pid],
+        env=agent_env,
+    )
+    assert wr_show['bounded'] is True
+    wr_prose = sum(
+        len(str((e.get('details') or {}).get(f) or ''))
+        for e in wr_show['entries']
+        for f in ('quotation', 'evidence', 'note', 'evidence_preview', 'description', 'excerpt', 'text')
+    )
+    assert wr_prose <= 180
+    assert 'harbor_ev_055' not in json.dumps(wr_show)
+
+    # 4. work-record export (stdout and --output) is refused in agent mode and creates no file.
+    export_out = tmp_path / 'agent-export.html'
+    for argv in (
+        ['work-record', 'export', pid],
+        ['work-record', 'export', pid, '--output', str(export_out)],
+    ):
+        err_exp = _run_json(monkeypatch, capsys, root, argv, env=agent_env, expect_code=1)
+        assert err_exp['code'] == 'policy_refused'
+        assert err_exp['policy_refusal']['rule'] == 'author_only_governance'
+    assert not export_out.exists()
+
+    # 5. correction show bounds evidence[*].text to <= 180 chars total and <= 2 non-empty blocks on local_only work.
+    corr_show = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['correction', 'show', synth_library['local_work_id']],
+        env=agent_env,
+    )
+    assert corr_show['bounded'] is True
+    ev_texts = [str(ev.get('text') or '') for ev in corr_show['evidence']]
+    assert sum(len(t) for t in ev_texts) <= 180
+    assert sum(1 for t in ev_texts if t) <= 2
+
+    # 6. forbid_all_ai refuses project show, work-record show, correction show, and cross-project show via LIBRARY_PROJECT.
+    banned_course = lib.create_course(
+        term='Spring 2027',
+        title='No AI Course',
+        ai_policy_restrictions={'forbid_all_ai': True},
+    )
+    banned_proj = lib.create_project(title='No AI Essay', course_id=banned_course['id'])
+    for argv, env_override in (
+        (['project', 'show', banned_proj['id']], agent_env),
+        (['work-record', 'show', banned_proj['id']], agent_env),
+        (['project', 'show', pid], {'LIBRARY_AGENT_NAME': 'Codex', 'LIBRARY_PROJECT': banned_proj['id']}),
+        (['work-record', 'show', pid], {'LIBRARY_AGENT_NAME': 'Codex', 'LIBRARY_PROJECT': banned_proj['id']}),
+        (['correction', 'show', synth_library['ext_work_id']], {'LIBRARY_AGENT_NAME': 'Codex', 'LIBRARY_PROJECT': banned_proj['id']}),
+    ):
+        err_ban = _run_json(monkeypatch, capsys, root, argv, env=env_override, expect_code=1)
+        assert err_ban['code'] == 'policy_refused', f'Expected forbid_all_ai refusal for {argv}: {err_ban}'
+        assert err_ban['policy_refusal']['rule'] == 'forbid_all_ai'
+
+    # 7. forbid_reading refuses correction show and clears evidence text on provisional correction set.
+    no_read_course = lib.create_course(
+        term='Spring 2027',
+        title='No Read Course',
+        ai_policy_restrictions={'forbid_reading': True},
+    )
+    no_read_proj = lib.create_project(title='No Read Essay', course_id=no_read_course['id'])
+    no_read_env = {'LIBRARY_AGENT_NAME': 'Codex', 'LIBRARY_PROJECT': no_read_proj['id']}
+    err_nr = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['correction', 'show', synth_library['ext_work_id']],
+        env=no_read_env,
+        expect_code=1,
+    )
+    assert err_nr['code'] == 'policy_refused'
+    assert err_nr['policy_refusal']['rule'] == 'forbid_reading'
+    set_nr = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        [
+            'correction',
+            'set',
+            synth_library['ext_work_id'],
+            '--field',
+            'title',
+            '--value',
+            'Provisional Draft Title',
+            '--verified',
+            'no',
+        ],
+        env=no_read_env,
+    )
+    assert all((ev.get('text') or '') == '' for ev in set_nr['review']['evidence'])
+
+
+def test_annotate_correction_and_project_cli_author_only_guards_and_no_file_read_oracle(
+    synth_library, monkeypatch, capsys
+):
+    root = synth_library['root']
+    lib = synth_library['lib']
+    course = lib.create_course(
+        term='Spring 2027',
+        title='Governance Guardrails',
+        reading_list=[{'title': 'Required Handbook', 'author': 'A. Author', 'requirement': 'required'}],
+    )
+    reading_id = course['reading_list'][0]['id']
+    series = lib.create_series(title='Seminar Series')
+    proj = lib.create_project(title='Guardrails Paper', course_id=course['id'])
+    agent_env = {'LIBRARY_AGENT_NAME': 'Codex'}
+
+    # 1. annotate refuses default --status confirmed AND non-codex origins in agent mode, allowing only provisional codex.
+    for argv in (
+        [
+            'annotate', synth_library['ext_work_id'],
+            '--field', 'title', '--value', json.dumps('Agent Confirmed'),
+            '--evidence', 'Check', '--origin', 'codex',
+        ],
+        [
+            'annotate', synth_library['ext_work_id'],
+            '--field', 'title', '--value', json.dumps('Imported Note'),
+            '--evidence', 'Check', '--origin', 'import', '--status', 'provisional',
+        ],
+        [
+            'annotate', synth_library['ext_work_id'],
+            '--field', 'title', '--value', json.dumps('Disputed Note'),
+            '--evidence', 'Check', '--origin', 'codex', '--status', 'disputed',
+        ],
+    ):
+        err = _run_json(monkeypatch, capsys, root, argv, env=agent_env, expect_code=1)
+        assert err['code'] == 'policy_refused'
+        assert err['policy_refusal']['rule'] == 'author_only_governance'
+
+    ok_ann = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        [
+            'annotate', synth_library['ext_work_id'],
+            '--field', 'notes', '--value', json.dumps('Provisional agent note'),
+            '--evidence', 'Observed in opening section',
+            '--origin', 'codex', '--status', 'provisional', '--project', proj['id'],
+        ],
+        env=agent_env,
+    )
+    assert ok_ann['status'] == 'provisional'
+    assert ok_ann['work_record_entry']['actor']['kind'] == 'agent'
+
+    # 2. correction refuses tampering with or discarding an author-verified draft change.
+    _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        [
+            'correction', 'set', synth_library['ext_work_id'],
+            '--field', 'title', '--value', 'Author Verified Title',
+            '--evidence', 'Verified on printed title page', '--verified', 'yes',
+        ],
+    )
+    for argv in (
+        ['correction', 'evidence', synth_library['ext_work_id'], '--field', 'title', '--evidence', 'Tampered evidence'],
+        ['correction', 'set', synth_library['ext_work_id'], '--field', 'title', '--value', 'Overwrite', '--verified', 'no'],
+        ['correction', 'unset', synth_library['ext_work_id'], '--field', 'title'],
+        ['correction', 'discard', synth_library['ext_work_id']],
+        ['correction', 'rebase', synth_library['ext_work_id']],
+    ):
+        err = _run_json(monkeypatch, capsys, root, argv, env=agent_env, expect_code=1)
+        assert err['code'] == 'policy_refused', f'Expected refusal for {argv}: {err}'
+        assert err['policy_refusal']['rule'] == 'author_only_governance'
+
+    draft_after = lib.review_draft(synth_library['ext_work_id'])
+    assert draft_after['changes']['title']['verified'] is True
+    assert draft_after['changes']['title']['evidence'] == 'Verified on printed title page'
+
+    # 3. Pre-guard file-read oracle closed: nonexistent --*-file flags refuse with policy_refused BEFORE stat/open.
+    missing_file = str(root / 'does-not-exist-oracle-canary.txt')
+    for argv in (
+        ['project', 'update', proj['id'], '--ai-policy-file', missing_file],
+        ['project', 'update', proj['id'], '--ai-restrictions-file', missing_file],
+        ['course', 'update', course['id'], '--ai-policy-file', missing_file],
+        ['course', 'update', course['id'], '--ai-restrictions-file', missing_file],
+    ):
+        err_oracle = _run_json(monkeypatch, capsys, root, argv, env=agent_env, expect_code=1)
+        assert err_oracle['code'] == 'policy_refused'
+        assert err_oracle['policy_refusal']['rule'] == 'author_only_governance'
+        assert 'existing readable file' not in err_oracle['error']
+
+    # 4. All course/series/project mutations (including rename, title/description, reading-list) are author-only.
+    for argv in (
+        ['course', 'rename', course['id'], '--title', 'Renamed Course'],
+        ['course', 'update', course['id'], '--title', 'Updated Course'],
+        ['course', 'reading-add', course['id'], '--title', 'Extra Reading'],
+        ['course', 'reading-update', course['id'], '--reading-id', reading_id, '--title', 'Edited Reading'],
+        ['course', 'reading-remove', course['id'], '--reading-id', reading_id],
+        ['series', 'rename', series['id'], '--title', 'Renamed Series'],
+        ['series', 'update', series['id'], '--title', 'Updated Series'],
+        ['project', 'rename', proj['id'], '--title', 'Renamed Project'],
+        ['project', 'update', proj['id'], '--title', 'Updated Project'],
+    ):
+        err_mut = _run_json(monkeypatch, capsys, root, argv, env=agent_env, expect_code=1)
+        assert err_mut['code'] == 'policy_refused', f'Expected refusal for {argv}: {err_mut}'
+        assert err_mut['policy_refusal']['rule'] == 'author_only_governance'
+
+
+def test_override_record_and_revoke_crash_recovery_prevents_split_brain(
+    synth_library, monkeypatch
+):
+    import book_library.projects as projects_mod
+
+    lib = synth_library['lib']
+    course = lib.create_course(
+        term='Spring 2027',
+        title='Crash Recovery Course',
+        ai_policy_restrictions={'forbid_reading': True},
+    )
+    proj = lib.create_project(title='Crash Recovery Essay', course_id=course['id'])
+    pid = proj['id']
+
+    # 1. Simulate disk-full failure on the SECOND projects.json save during record_project_ai_override
+    #    (right after wr_store.append writes policy_override_recorded, before target_updates flush).
+    orig_atomic = projects_mod.atomic_json
+    write_count = {'n': 0}
+
+    def fail_on_second_projects_save(path: Path, data):
+        if path.name == 'projects.json':
+            write_count['n'] += 1
+            if write_count['n'] == 2:
+                raise OSError('Simulated disk full')
+        return orig_atomic(path, data)
+
+    monkeypatch.setattr(projects_mod, 'atomic_json', fail_on_second_projects_save)
+    with pytest.raises(OSError, match='Simulated disk full'):
+        lib.record_project_ai_override(
+            pid,
+            rule='forbid_reading',
+            reason='Author approved limited passage checks.',
+        )
+    monkeypatch.setattr(projects_mod, 'atomic_json', orig_atomic)
+
+    # Work record already has 1 policy_override_recorded entry, and projects.json holds the pending event.
+    raw_before_recovery = json.loads((lib.state / 'projects.json').read_text(encoding='utf-8'))
+    assert raw_before_recovery['projects'][pid]['work_record_pending_event'] is not None
+    wr_before = lib.project_work_record(pid)
+    recorded_entries = [e for e in wr_before['entries'] if e['entry_type'] == 'policy_override_recorded']
+    assert len(recorded_entries) == 1
+
+    # Recovery reconciles projects.json WITHOUT duplicating the work-record entry.
+    recovered = lib.recover_work_record(pid)
+    assert recovered['valid'] is True
+    proj_after = lib.project(pid)
+    assert len(proj_after['active_ai_policy_overrides']) == 1
+    assert proj_after['effective_ai_policy_restrictions']['forbid_reading'] is False
+    raw_after = json.loads((lib.state / 'projects.json').read_text(encoding='utf-8'))
+    assert raw_after['projects'][pid]['work_record_pending_event'] is None
+    wr_after = lib.project_work_record(pid)
+    assert len([e for e in wr_after['entries'] if e['entry_type'] == 'policy_override_recorded']) == 1
+
+    override_id = proj_after['active_ai_policy_overrides'][0]['id']
+
+    # 2. Repeat the same simulated crash during revoke_project_ai_override.
+    write_count['n'] = 0
+    monkeypatch.setattr(projects_mod, 'atomic_json', fail_on_second_projects_save)
+    with pytest.raises(OSError, match='Simulated disk full'):
+        lib.revoke_project_ai_override(
+            pid,
+            override_id,
+            reason='Override no longer needed.',
+        )
+    monkeypatch.setattr(projects_mod, 'atomic_json', orig_atomic)
+
+    raw_rev_before = json.loads((lib.state / 'projects.json').read_text(encoding='utf-8'))
+    assert raw_rev_before['projects'][pid]['work_record_pending_event'] is not None
+    wr_rev_before = lib.project_work_record(pid)
+    assert len([e for e in wr_rev_before['entries'] if e['entry_type'] == 'policy_override_revoked']) == 1
+
+    # Recovery finishes applying the revocation in projects.json with zero duplicate work-record entries.
+    recovered_rev = lib.recover_work_record(pid)
+    assert recovered_rev['valid'] is True
+    proj_rev_after = lib.project(pid)
+    assert proj_rev_after['active_ai_policy_overrides'] == []
+    assert proj_rev_after['effective_ai_policy_restrictions']['forbid_reading'] is True
+    raw_rev_after = json.loads((lib.state / 'projects.json').read_text(encoding='utf-8'))
+    assert raw_rev_after['projects'][pid]['work_record_pending_event'] is None
+    wr_rev_after = lib.project_work_record(pid)
+    assert len([e for e in wr_rev_after['entries'] if e['entry_type'] == 'policy_override_revoked']) == 1
+    assert lib.verify_work_record(pid)['valid'] is True

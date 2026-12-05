@@ -129,6 +129,7 @@ _ALLOWED_TARGET_UPDATE_KEYS = frozenset({
     'description',
     'ai_policy',
     'ai_policy_restrictions',
+    'ai_policy_overrides',
     'course_id',
     'series_id',
     'work_record_enabled',
@@ -142,7 +143,7 @@ def _flush_pending_governance_locked(
     project: dict[str, Any],
     wr_store: WorkRecordStore,
 ) -> None:
-    """Complete any unfinished toggle governance event persisted on ``project`` (caller holds writer)."""
+    """Complete any unfinished governance or override event persisted on ``project`` (caller holds writer)."""
     pending = project.get('work_record_pending_event')
     if not pending:
         return
@@ -150,11 +151,16 @@ def _flush_pending_governance_locked(
     wr_store.recover(project_id)
     existing_entries = wr_store.entries(project_id)
     if not any(entry.entry_id == pending['entry_id'] for entry in existing_entries):
+        raw_actor = pending.get('actor')
+        pending_actor = Actor.from_dict(raw_actor) if raw_actor is not None else Actor.user()
+        pending_category = str(pending.get('category') or 'record_event')
+        pending_attestation = str(pending.get('attestation') or 'system_recorded')
         wr_store.append(
             project_id,
-            actor=Actor.user(),
+            actor=pending_actor,
             entry_type=pending['entry_type'],
-            category='record_event',
+            category=pending_category,
+            attestation=pending_attestation,
             producer=pending['producer'],
             summary=pending['summary'],
             details=pending['details'],
