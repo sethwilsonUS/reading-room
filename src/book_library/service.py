@@ -1,5 +1,5 @@
 from __future__ import annotations
-import collections, copy, gzip, hashlib, json, os, re, sqlite3, time, unicodedata
+import collections, copy, gzip, hashlib, json, os, re, sqlite3, stat as stat_mod, time, unicodedata
 from pathlib import Path
 from . import block_records, exact_index
 from .storage import now, uid, stable, digest, read_json, atomic_json, writer, append_jsonl, jsonl, SCHEMA, connect
@@ -61,6 +61,74 @@ def location(block, file):
     )
 
 
+_VALID_PDF_TEXT_LAYER_STATUSES = frozenset({'present', 'partial', 'missing_needs_ocr', 'empty'})
+
+
+def _valid_extraction_payload(extraction, path):
+    if not isinstance(extraction, dict):
+        return False
+    if not isinstance(extraction.get('blocks'), list) or not isinstance(extraction.get('metadata'), dict):
+        return False
+    if Path(path).suffix.lower() == '.pdf':
+        pdf_meta = extraction['metadata'].get('pdf')
+        if not isinstance(pdf_meta, dict):
+            return False
+        if pdf_meta.get('text_layer_status') not in _VALID_PDF_TEXT_LAYER_STATUSES:
+            return False
+        if type(pdf_meta.get('needs_ocr')) is not bool:
+            return False
+        for key in ('page_count', 'pages_with_text', 'pages_needing_ocr'):
+            val = pdf_meta.get(key)
+            if type(val) is not int or val < 0:
+                return False
+        image_only = pdf_meta.get('image_only_pages')
+        if not isinstance(image_only, list) or not all(type(p) is int and p >= 1 for p in image_only):
+            return False
+    return True
+
+
+def _pdf_text_layer_summary(extraction):
+    pdf_meta=(extraction.get('metadata') or {}).get('pdf') if isinstance(extraction,dict) else None
+    if not isinstance(pdf_meta,dict):
+        return None
+    return {
+        'status': pdf_meta.get('text_layer_status','present'),
+        'needs_ocr': bool(pdf_meta.get('needs_ocr')),
+        'page_count': int(pdf_meta.get('page_count',0)),
+        'pages_with_text': int(pdf_meta.get('pages_with_text',0)),
+        'pages_needing_ocr': int(pdf_meta.get('pages_needing_ocr',0)),
+        'image_only_pages': list(pdf_meta.get('image_only_pages',[]))[:100],
+        'has_page_labels_tree': bool(pdf_meta.get('has_page_labels_tree')),
+    }
+
+
+def _apply_extraction_state(file_record, cache_name, extraction):
+    pdf_summary=_pdf_text_layer_summary(extraction)
+    if pdf_summary is not None:
+        file_record['pdf_text_layer']=pdf_summary
+    else:
+        file_record.pop('pdf_text_layer',None)
+    if pdf_summary and pdf_summary['status']=='missing_needs_ocr':
+        pages_needed=pdf_summary['pages_needing_ocr']
+        total_pages=pdf_summary['page_count']
+        file_record.update(
+            state='needs_ocr',
+            cache=cache_name,
+            error=(
+                f"This PDF has no readable text layer ({pages_needed} of {total_pages} "
+                f"{'page appears' if pages_needed==1 else 'pages appear'} to be image-only scans and require OCR)."
+            ),
+        )
+    elif pdf_summary and pdf_summary['status']=='empty':
+        file_record.update(
+            state='failed',
+            cache=cache_name,
+            error='This PDF contains no extractable text layer (pages may be blank or vector outlines without embedded text).',
+        )
+    else:
+        file_record.update(state='ready',cache=cache_name,error=None)
+
+
 class Library:
     def __init__(self,root=None,*,free_space=None):
         self.root=Path(root or os.environ.get('LIBRARY_ROOT') or default_library_root()).expanduser().resolve()
@@ -97,13 +165,21 @@ class Library:
             dirs[:]=[d for d in dirs if not d.startswith('.') and not (Path(base)/d).is_symlink()]
             for name in files:
                 p=Path(base)/name
-                if p.suffix.lower() in {'.docx','.epub'} and not p.is_symlink():
-                    st=p.stat()
+                if p.suffix.lower() in {'.docx','.epub','.pdf'}:
+                    try:
+                        st=p.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not stat_mod.S_ISREG(st.st_mode):
+                        continue
                     alias=aliases.get(str(p),{})
                     if alias and (st.st_size,st.st_mtime_ns)==(alias.get('size'),alias.get('mtime_ns')) and [st.st_dev,st.st_ino,st.st_ctime_ns]==alias.get('signature'):
                         canonical=Path(alias.get('canonical_path',''))
-                        if canonical.is_file() and not canonical.is_symlink():
-                            original=canonical.stat()
+                        try:
+                            original=canonical.stat(follow_symlinks=False)
+                        except OSError:
+                            original=None
+                        if original is not None and stat_mod.S_ISREG(original.st_mode):
                             if (original.st_size,original.st_mtime_ns)==(alias.get('canonical_size'),alias.get('canonical_mtime_ns')) and [original.st_dev,original.st_ino,original.st_ctime_ns]==alias.get('canonical_signature'):
                                 continue
                     found[str(p)]={'size':st.st_size,'mtime_ns':st.st_mtime_ns}
@@ -189,11 +265,15 @@ class Library:
                 existing.setdefault('previous_folders',[]).append(existing.get('folder')); existing['folder']=b.get('folder')
             provider=b.get('_provider') or b.get('provider') or ('bookshare' if b.get('bookshare_id') is not None else 'local')
             provider_id=b.get('_provider_id',b.get('provider_id',b.get('bookshare_id')))
+            acq_provenance=copy.deepcopy(b['_provenance']) if isinstance(b.get('_provenance'),dict) and b['_provenance'] else None
             acquisition=cat['acquisitions'].get(b.get('_intake_acquisition_id')) if canonical_intake else next((a for a in cat['acquisitions'].values() if a['work_id']==workid and a.get('provider')==provider and a.get('provider_id')==provider_id),None)
             if acquisition is None:
-                aid=b.get('_intake_acquisition_id') or uid('acquisition'); acquisition={'id':aid,'work_id':workid,'edition_id':editionid,'provider':provider,'provider_id':provider_id,'record':enriched,'stage':'downloaded','created_at':now()};cat['acquisitions'][aid]=acquisition
-            elif acquisition['record']!=enriched:
-                acquisition.setdefault('previous_records',[]).append(acquisition['record']); acquisition['record']=enriched
+                aid=b.get('_intake_acquisition_id') or uid('acquisition'); acquisition={'id':aid,'work_id':workid,'edition_id':editionid,'provider':provider,'provider_id':provider_id,'record':enriched,'stage':'downloaded','created_at':now(),**({'provenance':acq_provenance} if acq_provenance else {})};cat['acquisitions'][aid]=acquisition
+            else:
+                if acquisition['record']!=enriched:
+                    acquisition.setdefault('previous_records',[]).append(acquisition['record']); acquisition['record']=enriched
+                if acq_provenance and acquisition.get('provenance')!=acq_provenance:
+                    acquisition['provenance']=acq_provenance
             if pending_bindings is not None:
                 pending_bindings.append((acquisition['id'], workid, acquisition))
             for order,metadata in enumerate(b.get('files',[])):
@@ -379,6 +459,8 @@ class Library:
             if pending_bindings:
                 from .ai_permissions import (
                     _acquisitions_by_work,
+                    _files_by_work,
+                    _has_unreconciled_unreadable_acquisitions,
                     _read_store,
                     _work_permission_from_store,
                     bind_acquisition_to_work,
@@ -405,6 +487,8 @@ class Library:
                 if missing:
                     return missing
                 acqs_by_work=_acquisitions_by_work(cat)
+                files_by_work=_files_by_work(cat)
+                unreadable_acqs=_has_unreconciled_unreadable_acquisitions(self.state,cat)
                 need_locks_set=set(need_locks)
                 blocked_unlockable=need_locks_set & set(unlockable)
                 if blocked_unlockable:
@@ -413,7 +497,14 @@ class Library:
                         # when external processing remains fail-closed blocked for the work.
                         still_blocked=(
                             perm_store is None
-                            or _work_permission_from_store(perm_store,cat,wid,acquisitions_by_work=acqs_by_work)['is_local_only']
+                            or _work_permission_from_store(
+                                perm_store,
+                                cat,
+                                wid,
+                                acquisitions_by_work=acqs_by_work,
+                                files_by_work=files_by_work,
+                                unreadable_acquisitions=unreadable_acqs,
+                            )['is_local_only']
                         )
                         if not still_blocked:
                             raise unlockable[wid]
@@ -484,7 +575,7 @@ class Library:
                 f=bypath.get(source)
                 same_source=bool(f and f.get('size')==stat['size'] and f.get('mtime_ns')==stat['mtime_ns'] and f.get('sha256'))
                 cache_present=bool(f and f.get('cache') and (self.state/'extractions'/f['cache']).is_file())
-                if same_source and cache_present and f.get('state')=='ready' and f.get('extract_version')==EXTRACT_VERSION:
+                if same_source and cache_present and f.get('state') in ('ready','needs_ocr') and f.get('extract_version')==EXTRACT_VERSION:
                     if not f.get('available'):
                         if not checked_exact:
                             _check_exact_space(post_init=True)
@@ -517,7 +608,24 @@ class Library:
                         data=extract_file(Path(source)); tmp=cache.with_suffix('.tmp')
                         with gzip.open(tmp,'wt',encoding='utf-8') as out: json.dump(data,out,ensure_ascii=False)
                         os.replace(tmp,cache); extracted+=1
-                    f.update(state='ready',cache=cache.name,error=None)
+                        _apply_extraction_state(f,cache.name,data)
+                        if f.get('state')=='failed':
+                            errors.append({'path':source,'error':f['error']})
+                    elif Path(source).suffix.lower()=='.pdf' or not f.get('state'):
+                        try:
+                            with gzip.open(cache,'rt',encoding='utf-8') as inp: data=json.load(inp)
+                            if not _valid_extraction_payload(data, source):
+                                raise ValueError('Invalid cached extraction payload.')
+                            _apply_extraction_state(f,cache.name,data)
+                        except (OSError,EOFError,ValueError,TypeError,KeyError,zlib.error):
+                            data=extract_file(Path(source)); tmp=cache.with_suffix('.tmp')
+                            with gzip.open(tmp,'wt',encoding='utf-8') as out: json.dump(data,out,ensure_ascii=False)
+                            os.replace(tmp,cache); extracted+=1
+                            _apply_extraction_state(f,cache.name,data)
+                        if f.get('state')=='failed':
+                            errors.append({'path':source,'error':f['error']})
+                    else:
+                        f.update(state='ready',cache=cache.name,error=None)
                 except Exception as exc:
                     f.update(state='failed',error=f'{type(exc).__name__}: {exc}'); errors.append({'path':source,'error':f['error']})
             for f in missing:
@@ -586,11 +694,11 @@ class Library:
                 repaired_works=set()
                 for workid in to_build:
                     for f in work_files[workid]:
-                        if not f.get('available') or f.get('state')!='ready': continue
+                        if not f.get('available') or f.get('state') not in ('ready','needs_ocr') or not f.get('cache'): continue
                         cache=self.state/'extractions'/f['cache']
                         try:
                             with gzip.open(cache,'rt',encoding='utf-8') as inp: cached=json.load(inp)
-                            if not isinstance(cached,dict) or not isinstance(cached.get('blocks'),list):
+                            if not _valid_extraction_payload(cached, f['path']):
                                 raise ValueError('Invalid extraction cache structure')
                             if any(not isinstance(b,dict) or b.get('ordinal')!=i or not isinstance(b.get('kind'),str) or not isinstance(b.get('text'),str) or not isinstance(b.get('locator'),dict) for i,b in enumerate(cached['blocks'])):
                                 raise ValueError('Invalid extraction cache block')
@@ -599,7 +707,9 @@ class Library:
                                 cached=extract_file(Path(f['path']));tmp=cache.with_suffix('.repair.tmp')
                                 with gzip.open(tmp,'wt',encoding='utf-8') as out: json.dump(cached,out,ensure_ascii=False)
                                 os.replace(tmp,cache);extracted+=1
-                                f['error']=None
+                                _apply_extraction_state(f,cache.name,cached)
+                                if f.get('state')=='failed':
+                                    errors.append({'path':f['path'],'error':f['error']})
                             except Exception as exc:
                                 f.update(state='failed',error=f'{type(exc).__name__}: {exc}')
                                 errors.append({'path':f['path'],'error':f['error']})
@@ -892,6 +1002,12 @@ class Library:
                     native,signature=self._section_evidence(f,b,following)
                     heading_evidence[b['ordinal']]=(following,native or signature);evidence_counts[native or signature]+=1
             for b in source_blocks:
+                # Break passage and attribution continuity across unreadable/image-only PDF pages.
+                if b.get('kind')=='pagebreak' and (
+                    b.get('unreadable_page') or (b.get('locator') or {}).get('break_type')=='pdf_unreadable_page'
+                ):
+                    flush()
+                    continuity_gap=True
                 # Heading boundaries are logical; a Word-part boundary is not.
                 if b['kind']=='heading' and b['text'].strip() and not b.get('is_boilerplate'):
                     following,key=heading_evidence[b['ordinal']]
@@ -944,13 +1060,13 @@ class Library:
     def _freshness(self,cat):
         inventory=self._inventory(); known={f['path']:f for f in cat['files'].values()}
         added=[p for p in inventory if p not in known]
-        changed=[p for p,s in inventory.items() if p in known and (s['size']!=known[p].get('size') or s['mtime_ns']!=known[p].get('mtime_ns') or known[p].get('state')!='ready')]
+        changed=[p for p,s in inventory.items() if p in known and (s['size']!=known[p].get('size') or s['mtime_ns']!=known[p].get('mtime_ns') or known[p].get('state') not in ('ready','needs_ocr'))]
         removed=[p for p,f in known.items() if f.get('available') and p not in inventory]
         return {'fresh':not(added or changed or removed),'added':added[:50],'changed':changed[:50],'removed':removed[:50],'counts':{'added':len(added),'changed':len(changed),'removed':len(removed)},'method':'directory entries and stat; no source content opened'}
 
     def status(self):
         cat=self._catalog(); works,edits=self._effective(cat); current=self._active()
-        result={'root':str(self.root),'state':str(self.state),'generation':current.get('generation'),'built_at':current.get('built_at'),'books':len(works),'files':len(cat['files']),'ready_files':sum(f.get('available') and f.get('state')=='ready' for f in cat['files'].values()),'metadata_pending':sum(w.get('metadata_pending',True) for w in works.values()),'failures':[{'path':f['path'],'error':f.get('error')} for f in cat['files'].values() if f.get('state')=='failed'],'missing_files':[f['path'] for f in cat['files'].values() if not f.get('available')],'freshness':self._freshness(cat),'semantic':read_json(self.state/'semantic.json',{'state':'awaiting_pilot_review','coverage_books':0,'engine':None})}
+        result={'root':str(self.root),'state':str(self.state),'generation':current.get('generation'),'built_at':current.get('built_at'),'books':len(works),'files':len(cat['files']),'ready_files':sum(f.get('available') and f.get('state')=='ready' for f in cat['files'].values()),'metadata_pending':sum(w.get('metadata_pending',True) for w in works.values()),'failures':[{'path':f['path'],'error':f.get('error')} for f in cat['files'].values() if f.get('state')=='failed'],'needs_ocr_files':[{'path':f['path'],'error':f.get('error'),'pdf_text_layer':f.get('pdf_text_layer')} for f in cat['files'].values() if f.get('state')=='needs_ocr'],'missing_files':[f['path'] for f in cat['files'].values() if not f.get('available')],'freshness':self._freshness(cat),'semantic':read_json(self.state/'semantic.json',{'state':'awaiting_pilot_review','coverage_books':0,'engine':None})}
         from .budget import Budget
         result['budget']=Budget(self.state).report()
         from .public_config import settings_status

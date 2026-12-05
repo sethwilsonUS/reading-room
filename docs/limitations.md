@@ -5,7 +5,7 @@ This is a source-installed macOS technical preview, maintained as a personal pro
 ## Supported scope
 
 - Python 3.12–3.15 and Node.js 22.22.2+ within 22.x, 24.15.0+ within 24.x, or 26.0.0+ for source setup/builds; 24.x is recommended. Normal use runs the Python server.
-- Local EPUB and DOCX sources, including supported split Word exports.
+- Local EPUB, DOCX (including supported split Word exports), and text-layer PDF sources.
 - Exact-text retrieval and optional OpenAI `text-embedding-3-large` semantic retrieval.
 - Optional evidence-backed metadata review, with provisional corrections and manual verification.
 - Native macOS window (`library app` / Reading Room.app), browser UI, and CLI, plus a tested Codex-oriented skill workflow.
@@ -23,7 +23,9 @@ The targeted Safari keyboard pass covered search, contextual reading, whole-unit
 
 ## Source fidelity and citations
 
-The reader presents structured extracted text, not a full facsimile or general-purpose ebook reader. Word headers/footers, complex layout, image text, and unsupported package parts may require consulting the original. There is no PDF ingestion, OCR expansion, DRM removal, or automatic interpretation of illustrations in this release.
+The reader presents structured extracted text, not a full facsimile or general-purpose ebook or PDF reader. Word headers/footers, complex layout, PDF tables, marginalia, footnotes, image text, and unsupported package parts may require consulting the original. PDF intake covers text-layer PDFs only: image-only PDF scans are detected and reported as needing OCR, while on-device OCR is not yet implemented in this release. There is no DRM removal, PDF decryption, or automatic interpretation of illustrations in this release.
+
+PDF page labels (`/PageLabels`) and detected printed folios are stored as unverified page evidence pending verification, separate from 1-based PDF page indices. Citations never present a raw PDF page index as a printed page, and PDF page evidence requires verification against the copy you consulted before submission.
 
 Source structure and contributor detection retain uncertainty. A detector supported by one book's byline pattern is not a universal authorship rule. Missing or ambiguous metadata does not make otherwise healthy text unavailable.
 

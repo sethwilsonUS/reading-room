@@ -2,7 +2,7 @@
 
 **Acquisition** is obtaining a particular copy and recording where it came from. **Intake** prepares that copy for reading, search, and any authorized review. Downloaded, readable, semantically indexed, and metadata-verified are separate states.
 
-The supported source formats are **EPUB** and **DOCX**. Keep books outside the application checkout, inside your configured library root. Original package bytes are not changed by intake, indexing, or correction.
+The supported source formats are **EPUB**, **DOCX**, and **text-layer PDF**. Keep books outside the application checkout, inside your configured library root. Original package bytes are not changed by intake, indexing, or correction.
 
 ## Manual intake
 
@@ -45,7 +45,16 @@ Replace `INTAKE_ID` with the actual returned identifier. Refresh explicitly for 
 
 `--local-only` is an operation choice (**local-only intake**), not a permanent prohibition on indexing that book. A later explicitly requested full-library semantic sync can include it. Another book's intake does not silently pull an earlier local-only import into paid processing: its semantic stage covers the selected book plus unchanged files already represented in the published authorized index.
 
-By contrast, `--ai-permission local-only` sets the source's durable **AI processing permission**. Licensed library e-resources default safely to `local-only` on intake. Local-only sources are skipped by external semantic indexing and AI metadata review regardless of library defaults, and changing a source from `local-only` to `external-allowed` requires explicit confirmation. See [AI setup](ai-and-privacy.md#per-source-ai-processing-permission) before opting in.
+By contrast, `--ai-permission local-only` sets the source's durable **AI processing permission**. Licensed library e-resources (including institutional library, SMU Libraries, interlibrary-loan, HathiTrust, and course-reserve/reading acquisitions) default safely to `local-only` on intake. Local-only sources are skipped by external semantic indexing and AI metadata review regardless of library defaults, and changing a source from `local-only` to `external-allowed` requires explicit confirmation. See [AI setup](ai-and-privacy.md#per-source-ai-processing-permission) before opting in.
+
+## Text-layer PDF intake
+
+PDF intake supports **PDFs that already contain a readable text layer** (such as accessible interlibrary-loan scans, HathiTrust downloads, publisher chapters, and course readings).
+
+- **Layout and structure:** Extraction handles single-column and two-column reading order and recovers headings from PDF outlines (`/Outlines`) or clear standalone heading typography (marked provisional when inferred from typography alone).
+- **Printed page evidence vs. PDF page index:** Printed page numbers come only from explicit PDF page labels (`/PageLabels`) or detected top/bottom margin folios, and are stored as **page evidence pending verification** — strictly distinct from 1-based PDF page indices. Citations never present a raw PDF page index as a printed page; if no page label or folio is detected, citation drafts fall back to the indexed section heading or report no reliable locator.
+- **Image-only scans:** PDFs without a text layer (and partially scanned PDFs with image-only pages) are detected and reported explicitly as needing OCR rather than silently succeeding empty. On-device OCR for image-only scans is not yet implemented in this release. Encrypted or password-protected PDFs are not decrypted.
+- **AI processing permission on PDFs:** Licensed or institutional library PDFs infer `local-only` automatically from acquisition context. For a new PDF whose acquisition does not declare a licensed source, an interactive terminal prompts for its durable AI processing permission (defaulting to `local-only`), while non-interactive or `--json` calls require `--ai-permission local-only` or `--ai-permission external-allowed` (or acquisition context). A PDF indexed outside intake without a recorded permission also stays `local-only` until you explicitly confirm otherwise.
 
 Each job records its resolved permissions. Changing a library default does not silently upgrade earlier imports. Request metadata review later for an existing intake with:
 

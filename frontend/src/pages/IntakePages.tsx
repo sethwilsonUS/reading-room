@@ -143,8 +143,8 @@ export function IntakeListPage() {
         <>
           <p className="notice">No books are in intake yet.</p>
           <p>
-            Ask Codex to add an EPUB or Word book, or use the Bookshare download skill. Your
-            existing books are not automatically queued.
+            Ask Codex to add an EPUB, Word, or text-layer PDF book, or use the Bookshare download
+            skill. Your existing books are not automatically queued.
           </p>
         </>
       )}

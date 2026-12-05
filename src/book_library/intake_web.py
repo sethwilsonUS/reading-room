@@ -28,7 +28,8 @@ STATUS_LABELS = {
     'superseded': 'Changed since this intake', 'active': 'Automatically saved',
     'generated': 'Review saved; changes pending', 'incomplete': 'Only part of the text inspected',
     'interrupted': 'Interrupted; needs your decision', 'retry_pending': 'Partial results saved; retry needed',
-    'partial': 'Some text is available', 'pending_engine_review': 'Waiting for indexing setup',
+    'partial': 'Some text is available', 'needs_ocr': 'Needs OCR (image-only PDF)',
+    'pending_engine_review': 'Waiting for indexing setup',
 }
 FIELD_LABELS = {
     'title': 'Displayed title', 'author': 'Displayed book credit', 'attribution': 'Section credit',

@@ -27,7 +27,7 @@ To open your own library afterward, double-click **Reading Room.app** in the che
 ./bin/library app
 ```
 
-The library opens in its own window; closing the window stops the server it started. The first launch may ask for permission to open files in your Documents folder. Prefer a browser tab? `./bin/library serve` serves the same interface at [http://127.0.0.1:18765](http://127.0.0.1:18765). Follow [your first book](docs/quickstart.md#add-your-first-book) to add a permitted EPUB or DOCX. The server listens on your computer only.
+The library opens in its own window; closing the window stops the server it started. The first launch may ask for permission to open files in your Documents folder. Prefer a browser tab? `./bin/library serve` serves the same interface at [http://127.0.0.1:18765](http://127.0.0.1:18765). Follow [your first book](docs/quickstart.md#add-your-first-book) to add a permitted EPUB, DOCX, or text-layer PDF. The server listens on your computer only.
 
 ## What works locally
 

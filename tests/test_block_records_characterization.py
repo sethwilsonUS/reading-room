@@ -21,9 +21,10 @@ from book_library import pilot, structure
 from book_library.service import Library
 
 # Per-surface (utf8_byte_length, sha256) captured on the canonical synthetic library.
-# Updated for per-source `ai_processing_permission` on read/review payloads and
-# local-only coverage counts on semantic coverage; all underlying block records,
-# passages, citations, and evidence spans remain byte-identical.
+# Updated for per-source `ai_processing_permission` (including `inferred_pdf_default`)
+# on read/review payloads and local-only coverage counts on semantic coverage;
+# all underlying block records, passages, citations, and evidence spans remain
+# byte-identical.
 EXPECTED_SURFACE_DIGESTS: dict[str, tuple[int, str]] = {
     'cite_epub_passage': (5401, 'be42678e4f3c511ecb54cee87e3e07269462acc9ee7c8b9143bb6d43726af6ed'),
     'cite_psalm_commentary': (7047, 'f03a422a392b937910612cd257b453c838e3d29c97e5d85164f3682fb13fc68e'),
@@ -34,22 +35,22 @@ EXPECTED_SURFACE_DIGESTS: dict[str, tuple[int, str]] = {
     'cite_unit_ch1': (5767, '97a5a881b5c6c86c496df72258e2f4ad4e390afb221ddb183f093b52c900e705'),
     'contents_epub': (15502, 'dea4ca56c315d1d5460c01ad0e8c44fa45677b597425468299f915dae7c2f81c'),
     'historical_cite': (5570, 'b410de54daeea5840c5a479305f38315707c967a3e574def58eb63825f5c3e79'),
-    'historical_read': (4381, '999c206b0ab8e71a63541fe34aeafee15b17146becc2dd0f1dd984b2f6d2e452'),
+    'historical_read': (4410, '223607190eaf753adf8fddb9aa920e2bd9660e5806893b6e007c5ec1e78ebb16'),
     'migrated_registry': (1466, '3b13c285c8fabb578d093f52e8a89982ff25d9f6710dea162c55318ea781a0c6'),
     'pilot_mapped': (1934, '8794107fa22502dc55f831acb1e45eac6ffbabd355837d518fd30ea50db6f0b1'),
-    'read_epub_context': (5438, '7afdac262b77882cc355b79263f07ad76d22b906955e5f7904e295e4abc8b6b4'),
-    'read_epub_fragment': (3470, '486eff4f05c21508a73a11974e26fcd518d83635cba1835972e13d0149e5b173'),
-    'read_psalm_segmented': (6272, 'd576cf664acf680fe4b6cfac865917ff97f648398c74d697ee29fe7304c21128'),
-    'read_split_continuation': (7997, '52c9ed065a6a832efe805d4bd05f8e3784c22433ebf52b10be6ffa28326885e6'),
-    'read_table': (5690, '5d6480e2e1e50b2ced0adc2c3312ebc8e2ddac4bdd21ddac0dfb94209ea56c06'),
-    'read_unit_full': (15827, '70141c82241cfe805da05d45846c6297770e9adcaf885caae9269296afb6a1c3'),
-    'read_unit_match': (15877, '2aa796c1f58404db82e6b123442663f6538e9edbb660eee8f73cd76ae91444b2'),
-    'read_unit_pagebreak': (15835, '1679d798fa910dacceaf94b3271cfffa8385b6c8b34dd700906bd3935c1c08b2'),
-    'read_unit_paged': (13542, '14f13367d4aeea29cab66472e9d1507829a37374ae7a691afe424481b16385be'),
-    'review_docx_work': (34630, 'c978cd8da9f34547d01b5696f96e906c61d68f5006c394e4c6771f0d351db0da'),
-    'review_passage': (24534, 'a792baeb8789dec0de927a8fe870ee036fe9a4e8a44d6ed6fe476b810453a836'),
-    'review_section': (40442, '9f5dd5c96858ef757f1f5914b7b12eb717846b32f88ad28f4bfa3df71ee82361'),
-    'review_work': (37253, '62f06ba2e8f7f75f666bc920ef2eed5c3a70fa68b3802c0e64d56f330509ef88'),
+    'read_epub_context': (5467, '713489c1a071ecb629e0fc4b7a53fd5039120dafcd6122257708ba51010eb904'),
+    'read_epub_fragment': (3499, 'e5841dcb0ff3afd2eb502be23e4eb62a80102d8a9cfc5515de1d6490786fe75b'),
+    'read_psalm_segmented': (6301, '09f10cc4a99cd95788b1eb8696268dbdc228220097ccf70eea9cb8647617662b'),
+    'read_split_continuation': (8026, 'b34bd8c00ea01a597265078aaff9493803f13aafdae157f5e477da1f0788a1d9'),
+    'read_table': (5719, 'e612b31719901d7dc38a7dfc72a2c3bd5eba78adb02f071d98703a968b3ff389'),
+    'read_unit_full': (15856, 'fb1fd52ba8b94b3b515444dc7e7659fae7c15b3a9589a1699876677c440f9d38'),
+    'read_unit_match': (15906, '6cf16cf71490604e756ba70af7a4b120f6951838ec1c547d8d5b930376049bd0'),
+    'read_unit_pagebreak': (15864, '73aa99f6c6f947d3e8fefd1d71a313cb1a4c14058a0b0ce60544c70967e74432'),
+    'read_unit_paged': (13571, '2529d46d0382137a73deb4dccaa96e19f44aa9c932150eff7fe678f177b5ef15'),
+    'review_docx_work': (34659, '2bec36643fc943b785b6cc3b49eecfe33869c83df4ba02f8e33ec44efab98949'),
+    'review_passage': (24563, '1144d529e70bfb96535ddbff32bcda71e44887f5b4aab976d334bb380f879822'),
+    'review_section': (40471, 'e24dbb1d542595143be17af30b5ade54fced0d7f965f83537c43f1b95b1e1c02'),
+    'review_work': (37282, 'fa9383e796203f0292ab96cf4c49efcc22c1eb204188aae3a111ad9befb23f67'),
     'search_harbor': (4809, 'cd2e959d584fb380d35e5b36a7e57a74126075164d812dfd770c0ff0120a7a13'),
     'search_lantern': (3523, '0f6fdd8c9784f6f905ff3aa3f17b21d00dab8d2ab849df2a1b6a5df09756844c'),
     'search_scripture': (2027, 'e2402696b074518243e6d7444a6d450268999ae3d5bc6e891dcf8f2da3e36cf1'),

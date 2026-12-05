@@ -28,6 +28,8 @@ from .ai_permissions import (
     EXTERNAL_ALLOWED,
     LOCAL_ONLY,
     _acquisitions_by_work,
+    _files_by_work,
+    _has_unreconciled_unreadable_acquisitions,
     _read_store as _read_ai_permission_store,
     _work_permission_from_store,
 )
@@ -186,6 +188,12 @@ def _validate_catalog_structure(catalog: dict[str, Any]) -> None:
             raise PolicyConfigurationError('Library catalog "acquisitions" must be a JSON object.')
         if any(not isinstance(item, dict) for item in acquisitions.values()):
             raise PolicyConfigurationError('Library catalog "acquisitions" contains an invalid entry.')
+    if 'files' in catalog:
+        files = catalog['files']
+        if not isinstance(files, dict):
+            raise PolicyConfigurationError('Library catalog "files" must be a JSON object.')
+        if any(not isinstance(item, dict) for item in files.values()):
+            raise PolicyConfigurationError('Library catalog "files" contains an invalid entry.')
 
 
 def _clear_block_extras(item: dict[str, Any]) -> bool:
@@ -720,6 +728,14 @@ class AgentCheckpoint:
         self._acquisitions_by_work: dict[str, list[dict[str, Any]]] = (
             _acquisitions_by_work(self._catalog) if self._catalog is not None else {}
         )
+        self._files_by_work: dict[str, list[dict[str, Any]]] = (
+            _files_by_work(self._catalog) if self._catalog is not None else {}
+        )
+        self._unreadable_acquisitions: bool = (
+            _has_unreconciled_unreadable_acquisitions(lib.state, self._catalog)
+            if self._catalog is not None
+            else False
+        )
         if project is not None:
             self.effective_restrictions: dict[str, Any] = dict(project['effective_ai_policy_restrictions'])
             self.restriction_sources: dict[str, str] = dict(project['ai_policy_restriction_sources'])
@@ -956,6 +972,8 @@ class AgentCheckpoint:
                 catalog,
                 work_id,
                 acquisitions_by_work=self._acquisitions_by_work,
+                files_by_work=self._files_by_work,
+                unreadable_acquisitions=self._unreadable_acquisitions,
             )
         except (PolicyConfigurationError, ValueError, OSError) as exc:
             raise PolicyStateError(
@@ -1388,6 +1406,15 @@ class AgentCheckpoint:
         {
             'No fixed page marker is available. This citation uses the indexed section heading; verify that heading in the source before submission.',
             'No reliable page or section locator is recorded. Extraction blocks and Word layout pages are not scholarly page numbers.',
+            'Ignored a PDF page label that refers to a PDF page index or layout position rather than a printed page.',
+            'Printed page locator comes from PDF page labels and is pending verification against the source copy before submission.',
+            'Printed page locator comes from detected printed folios and is pending verification against the source copy before submission.',
+            'Printed page locator comes from PDF page labels and detected printed folios and is pending verification against the source copy before submission.',
+            'PDF page labels and detected printed folios disagreed on at least one page in this span; verify the actual printed page.',
+            'Printed page evidence covers only part of this span; verify complete printed page numbers against the PDF.',
+            'No printed page label or folio was detected in this PDF; PDF page indices are not printed pages. This citation uses the indexed section heading; verify that heading in the source before submission.',
+            'No printed page label, folio, or section locator is recorded for this PDF. Extraction blocks, Word layout pages, and PDF page indices are not scholarly page numbers.',
+            'This passage spans both EPUB page markers and PDF blocks; printed page coverage is incomplete and requires verification against both sources before submission.',
             'This target is not verified as Scripture text only. Separate commentary, quotations, and translation notes before treating this as a citation of the complete passage.',
             'Scripture requires its biblical book, chapter, and verse; a page, heading, or extraction position is not sufficient.',
             'The passage exceeds the source-block inspection limit; verify complete reference coverage.',

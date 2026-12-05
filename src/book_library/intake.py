@@ -21,6 +21,8 @@ from .ai_permissions import (
     ExternalAIProhibitedError,
     LOCAL_ONLY,
     _acquisitions_by_work,
+    _files_by_work,
+    _has_unreconciled_unreadable_acquisitions,
     _is_safe_id,
     _read_store,
     acquisition_permission,
@@ -43,6 +45,9 @@ from .ai_permissions import (
 LOG = logging.getLogger(__name__)
 
 POLICY_VERSION = 'intake-1'
+_SKIP_REASON_NEEDS_OCR = 'No readable text layer; this PDF requires OCR.'
+_SKIP_REASON_TEXT_UNAVAILABLE = 'No readable text could be extracted from this source.'
+_TEXT_UNAVAILABLE_SKIP_REASONS = frozenset({_SKIP_REASON_NEEDS_OCR, _SKIP_REASON_TEXT_UNAVAILABLE})
 REFRESH_BATCH_SIZE = 25
 TERMINAL = {'applied', 'no_change', 'needs_evidence', 'incomplete', 'non_substantive', 'failed', 'stale'}
 _SOURCE_CHECKS = {}
@@ -77,7 +82,16 @@ def _check_version(job, expected_version):
         raise ValueError('Intake progress changed. Reload before making this choice.')
 
 
-def _job_permission(lib, job, *, catalog=None, perm_store=None, acquisitions_by_work=None):
+def _job_permission(
+    lib,
+    job,
+    *,
+    catalog=None,
+    perm_store=None,
+    acquisitions_by_work=None,
+    files_by_work=None,
+    unreadable_acquisitions=None,
+):
     raw_work_ids = job.get('work_ids')
     work_ids = [w for w in raw_work_ids if isinstance(w, str) and w] if isinstance(raw_work_ids, list) else None
     raw_acq_id = job.get('acquisition_id')
@@ -89,10 +103,22 @@ def _job_permission(lib, job, *, catalog=None, perm_store=None, acquisitions_by_
         catalog=catalog,
         store=perm_store,
         acquisitions_by_work=acquisitions_by_work,
+        files_by_work=files_by_work,
+        fallback_context=job if isinstance(job, dict) else None,
+        unreadable_acquisitions=unreadable_acquisitions,
     )
 
 
-def _safe_job_permission(lib, job, *, catalog=None, perm_store=None, acquisitions_by_work=None):
+def _safe_job_permission(
+    lib,
+    job,
+    *,
+    catalog=None,
+    perm_store=None,
+    acquisitions_by_work=None,
+    files_by_work=None,
+    unreadable_acquisitions=None,
+):
     try:
         return _job_permission(
             lib,
@@ -100,6 +126,8 @@ def _safe_job_permission(lib, job, *, catalog=None, perm_store=None, acquisition
             catalog=catalog,
             perm_store=perm_store,
             acquisitions_by_work=acquisitions_by_work,
+            files_by_work=files_by_work,
+            unreadable_acquisitions=unreadable_acquisitions,
         )
     except (OSError, ValueError):
         return unavailable_permission()
@@ -120,6 +148,8 @@ def _checkpoint_has_reusable_responses(checkpoint) -> bool:
 
 
 def can_retry_semantic(job, ai_permission, semantic_engine) -> bool:
+    if (job.get('readiness') or {}).get('text') in {'needs_ocr', 'unavailable'}:
+        return False
     return bool(
         job.get('status') == 'complete'
         and (job.get('readiness') or {}).get('semantic') == 'pending'
@@ -133,6 +163,8 @@ def can_retry_semantic(job, ai_permission, semantic_engine) -> bool:
 
 def can_request_review(job, ai_permission) -> bool:
     if (ai_permission or {}).get('is_local_only'):
+        return False
+    if (job.get('readiness') or {}).get('text') in {'needs_ocr', 'unavailable'}:
         return False
     targets = job.get('targets') or []
     has_unrequested = any(
@@ -178,7 +210,17 @@ def _summary(job, *, detail=False, permission=None):
     return result
 
 
-def _is_paid_blocker(lib, job, *, catalog=None, perm_store=None, acquisitions_by_work=None, semantic_cfg=None):
+def _is_paid_blocker(
+    lib,
+    job,
+    *,
+    catalog=None,
+    perm_store=None,
+    acquisitions_by_work=None,
+    files_by_work=None,
+    unreadable_acquisitions=None,
+    semantic_cfg=None,
+):
     if not isinstance(job, dict) or job.get('status') != 'paused' or job.get('reason_code') not in {'budget', 'provider', 'credentials', 'uncertain'}:
         return False
     if lib is None:
@@ -189,6 +231,8 @@ def _is_paid_blocker(lib, job, *, catalog=None, perm_store=None, acquisitions_by
         catalog=catalog,
         perm_store=perm_store,
         acquisitions_by_work=acquisitions_by_work,
+        files_by_work=files_by_work,
+        unreadable_acquisitions=unreadable_acquisitions,
     )
     if perm.get('is_local_only'):
         return False
@@ -207,7 +251,7 @@ def _is_paid_blocker(lib, job, *, catalog=None, perm_store=None, acquisitions_by
             sem_status == 'pending'
             or (
                 _semantic_authorized(job)
-                and sem_status not in ('ready', 'skipped_local_only', 'not_requested', 'disabled')
+                and sem_status not in ('ready', 'skipped_local_only', 'not_requested', 'disabled', 'unavailable')
                 and (
                     stage in ('registered', 'indexing', 'semantic', 'semantic_running')
                     or job.get('semantic_refresh_pending')
@@ -219,12 +263,22 @@ def _is_paid_blocker(lib, job, *, catalog=None, perm_store=None, acquisitions_by
     has_paid_review = bool(
         _review_authorized(job)
         and not job.get('review_disarmed_by_permission_change')
-        and rev_status not in ('complete', 'skipped_local_only', 'not_requested')
+        and rev_status not in ('complete', 'skipped_local_only', 'not_requested', 'unavailable')
     )
     return has_paid_semantic or has_paid_review
 
 
-def _paid_blocker(jobs, lib=None, *, catalog=None, perm_store=None, acquisitions_by_work=None, semantic_cfg=None):
+def _paid_blocker(
+    jobs,
+    lib=None,
+    *,
+    catalog=None,
+    perm_store=None,
+    acquisitions_by_work=None,
+    files_by_work=None,
+    unreadable_acquisitions=None,
+    semantic_cfg=None,
+):
     return next(
         (
             job
@@ -235,6 +289,8 @@ def _paid_blocker(jobs, lib=None, *, catalog=None, perm_store=None, acquisitions
                 catalog=catalog,
                 perm_store=perm_store,
                 acquisitions_by_work=acquisitions_by_work,
+                files_by_work=files_by_work,
+                unreadable_acquisitions=unreadable_acquisitions,
                 semantic_cfg=semantic_cfg,
             )
         ),
@@ -258,6 +314,8 @@ def intake_status(lib, intake_id=None):
     cat = lib._catalog()
     sem_cfg = _semantic_config(lib.state)
     by_work = _acquisitions_by_work(cat)
+    files_by_work = _files_by_work(cat)
+    unreadable_acqs = _has_unreconciled_unreadable_acquisitions(lib.state, cat)
     try:
         perm_store = _read_store(lib.state)
         store_unreadable = False
@@ -274,6 +332,8 @@ def intake_status(lib, intake_id=None):
             catalog=cat,
             perm_store=perm_store,
             acquisitions_by_work=by_work,
+            files_by_work=files_by_work,
+            unreadable_acquisitions=unreadable_acqs,
         )
 
     blocker = (
@@ -285,6 +345,8 @@ def intake_status(lib, intake_id=None):
             catalog=cat,
             perm_store=perm_store,
             acquisitions_by_work=by_work,
+            files_by_work=files_by_work,
+            unreadable_acquisitions=unreadable_acqs,
             semantic_cfg=sem_cfg,
         )
     )
@@ -360,8 +422,10 @@ def _reconcile_job_permission(job, is_local_only, semantic_engine):
         return _apply_local_only_to_job(job, semantic_engine)
     changed = False
     readiness = job.get('readiness')
+    text_readiness = readiness.get('text') if isinstance(readiness, dict) else None
+    text_unavailable = text_readiness in ('needs_ocr', 'unavailable')
     if isinstance(readiness, dict) and readiness.get('semantic') == 'skipped_local_only':
-        readiness['semantic'] = 'not_requested'
+        readiness['semantic'] = 'unavailable' if text_unavailable else 'not_requested'
         # Preserve the saved authorization record while disarming automatic semantic dispatch
         # until an explicit user action requests semantic indexing.
         job['semantic_disarmed_by_permission_change'] = True
@@ -370,13 +434,21 @@ def _reconcile_job_permission(job, is_local_only, semantic_engine):
             job['stage'] = 'reviewing'
         changed = True
     if isinstance(readiness, dict) and readiness.get('metadata_review') == 'skipped_local_only':
-        readiness['metadata_review'] = 'not_requested'
+        readiness['metadata_review'] = 'unavailable' if text_unavailable else 'not_requested'
         job['review_disarmed_by_permission_change'] = True
         changed = True
     for target in job.get('targets', []):
         if isinstance(target, dict) and target.get('status') == 'skipped_local_only':
-            target['status'] = 'not_requested'
-            target.pop('reason', None)
+            if text_unavailable:
+                target['status'] = 'skipped'
+                target['reason'] = (
+                    'No readable text layer; this PDF requires OCR.'
+                    if text_readiness == 'needs_ocr'
+                    else 'No readable text could be extracted from this source.'
+                )
+            else:
+                target['status'] = 'not_requested'
+                target.pop('reason', None)
             changed = True
     return changed
 
@@ -556,9 +628,10 @@ def enqueue_intake(
                     catalog_files = [file for file in lib._catalog()['files'].values() if file['work_id'] in existing_work_ids]
                     requested_hashes = {(file['path'], digest(file['path']) if Path(file['path']).is_file() else None) for file in catalog_files}
                     monitored_files = [{'path': file['path'], 'sha256': digest(file['path']), 'sequence': file.get('sequence', 0)} for file in catalog_files]
-                    for prior_path in sorted((lib.state / 'intakes').glob('*.json')):
+                    from .ai_permissions import _iter_json_dir, _read_json_nofollow
+                    for prior_path in _iter_json_dir(Path(lib.state) / 'intakes'):
                         try:
-                            prior = read_json(prior_path, {})
+                            prior = _read_json_nofollow(prior_path, None, label='Intake record')
                         except (OSError, ValueError):
                             continue
                         if not isinstance(prior, dict):
@@ -634,7 +707,7 @@ def pause_intake(lib, intake_id, expected_version=None):
     with writer(lib.state):
         job = _load(lib, intake_id)
         _check_version(job, expected_version)
-        if job['status'] != 'complete':
+        if job['status'] not in ('complete', 'needs_attention'):
             _pause(job, 'user', 'Paused at your request. Any request already in progress may finish; no next paid request will start.')
             _save(lib, job)
         perm = _safe_job_permission(lib, job)
@@ -687,6 +760,30 @@ def resume_intake(lib, intake_id, expected_version=None):
             # A timestamp-only change still needs the exact index's source
             # stat refreshed, but must not repeat completed paid reviews.
             job.update(stage='indexing', preserve_targets_on_index=True)
+        elif (
+            job.get('reason_code') in ('needs_ocr', 'partial_ocr', 'text_unavailable')
+            or (job.get('readiness') or {}).get('text') in ('needs_ocr', 'unavailable')
+            or (
+                job.get('stage') == 'complete'
+                and (job.get('readiness') or {}).get('text') == 'partial'
+                and job.get('needs_ocr')
+            )
+        ):
+            # Re-check indexing without discarding or replaying any completed paid reviews.
+            job.update(stage='indexing', preserve_targets_on_index=True)
+            readiness = job.setdefault('readiness', {})
+            if readiness.get('semantic') == 'unavailable':
+                readiness['semantic'] = (
+                    'skipped_local_only'
+                    if perm['is_local_only'] and is_external_semantic_engine(semantic_engine)
+                    else ('pending' if (_semantic_authorized(job) and not job.get('semantic_disarmed_by_permission_change')) else 'not_requested')
+                )
+            if readiness.get('metadata_review') == 'unavailable':
+                readiness['metadata_review'] = (
+                    'skipped_local_only'
+                    if perm['is_local_only']
+                    else ('pending' if (_review_authorized(job) and not job.get('review_disarmed_by_permission_change')) else 'not_requested')
+                )
         review_disarmed = bool(
             job.get('review_disarmed_by_permission_change')
             or job.get('readiness', {}).get('metadata_review') == 'not_requested'
@@ -766,6 +863,14 @@ def authorize_review(lib, intake_id, expected_version=None):
                 f"({perm['origin_label']}: {perm['reason']}). Change its AI processing "
                 'permission with explicit confirmation before requesting AI review.'
             )
+        if job.get('readiness', {}).get('text') == 'needs_ocr':
+            raise ValueError(
+                'This PDF has no readable text layer and requires OCR before AI metadata review can run.'
+            )
+        if job.get('readiness', {}).get('text') == 'unavailable':
+            raise ValueError(
+                'No readable text could be extracted from this source; resolve extraction errors before AI metadata review can run.'
+            )
         require_budget(lib.state)
         if not can_request_review(job, perm):
             return _summary(job, detail=True, permission=perm)
@@ -784,7 +889,11 @@ def authorize_review(lib, intake_id, expected_version=None):
                 target['continuation_pending'] = False
                 target.pop('reason', None)
         job['readiness']['metadata_review'] = 'pending'
-        if job['status'] == 'complete':
+        if job['status'] == 'complete' or (
+            job['status'] == 'needs_attention'
+            and job.get('reason_code') == 'partial_ocr'
+            and job.get('stage') == 'complete'
+        ):
             job.update(status='queued', stage='reviewing', reason='', reason_code=None)
             job.pop('finished_at', None)
         _save(lib, job)
@@ -1013,6 +1122,22 @@ def _targets(lib, job, *, locked_work_ids=None, unlockable_wids=None):
                 work_id,
                 type(exc).__name__,
             )
+    ready = [f for f in files if f.get('available') and f.get('state') == 'ready']
+    needs_ocr = [f for f in files if f.get('available') and f.get('state') == 'needs_ocr']
+    partial_ocr = [f for f in ready if (f.get('pdf_text_layer') or {}).get('status') == 'partial']
+    ocr_files = needs_ocr + partial_ocr
+    if ready:
+        # Requeue zero-attempt targets that were skipped solely because text was previously unavailable.
+        targets = [
+            {**{k: v for k, v in target.items() if k != 'reason'}, 'status': 'queued'}
+            if (
+                target.get('status') == 'skipped'
+                and target.get('attempts', 0) == 0
+                and target.get('reason') in _TEXT_UNAVAILABLE_SKIP_REASONS
+            )
+            else target
+            for target in targets
+        ]
     perm = _safe_job_permission(lib, job, catalog=catalog)
     if perm['is_local_only']:
         skip_reason = (
@@ -1038,9 +1163,42 @@ def _targets(lib, job, *, locked_work_ids=None, unlockable_wids=None):
             if target.get('status') in ('queued', 'skipped_local_only') else target
             for target in targets
         ]
+    if needs_ocr and not ready:
+        job['readiness']['text'] = 'needs_ocr'
+        targets = [
+            {**target, 'status': 'skipped', 'reason': _SKIP_REASON_NEEDS_OCR}
+            if target.get('status') == 'queued' else target
+            for target in targets
+        ]
+    elif len(ready) == len(files) and not partial_ocr:
+        job['readiness']['text'] = 'ready'
+    elif ready:
+        job['readiness']['text'] = 'partial'
+    else:
+        job['readiness']['text'] = 'unavailable'
+        targets = [
+            {**target, 'status': 'skipped', 'reason': _SKIP_REASON_TEXT_UNAVAILABLE}
+            if target.get('status') == 'queued' else target
+            for target in targets
+        ]
     job['targets'] = targets
-    ready = [f for f in files if f.get('available') and f.get('state') == 'ready']
-    job['readiness']['text'] = 'ready' if len(ready) == len(files) else 'partial' if ready else 'unavailable'
+    if ocr_files:
+        job['needs_ocr'] = True
+        job['ocr_report'] = [
+            {
+                'path': f['path'],
+                'status': (f.get('pdf_text_layer') or {}).get('status', 'missing_needs_ocr'),
+                'page_count': (f.get('pdf_text_layer') or {}).get('page_count', 0),
+                'pages_with_text': (f.get('pdf_text_layer') or {}).get('pages_with_text', 0),
+                'pages_needing_ocr': (f.get('pdf_text_layer') or {}).get('pages_needing_ocr', 0),
+                'image_only_pages': list((f.get('pdf_text_layer') or {}).get('image_only_pages', []))[:50],
+                'message': f.get('error') or 'Some PDF pages lack a text layer and require OCR.',
+            }
+            for f in ocr_files
+        ]
+    else:
+        job.pop('needs_ocr', None)
+        job.pop('ocr_report', None)
     job['extraction_errors'] = [{'path': f['path'], 'error': f.get('error', 'Source text is unavailable.')} for f in files if f not in ready]
     return []
 
@@ -1186,7 +1344,40 @@ def _index(lib, intake_id):
                         continue
                     job.pop('indexing_error', None)
                     job.pop('disk_guard', None)
-                    job.update(stage='semantic', active_operation=None)
+                    if job.get('readiness', {}).get('text') == 'needs_ocr':
+                        if job['readiness'].get('semantic') == 'pending':
+                            job['readiness']['semantic'] = 'unavailable'
+                        if job['readiness'].get('metadata_review') == 'pending':
+                            job['readiness']['metadata_review'] = 'unavailable'
+                        job.update(
+                            status='needs_attention',
+                            stage='complete',
+                            reason_code='needs_ocr',
+                            reason=(
+                                'No readable text layer was found in this PDF. Image-only scans require OCR '
+                                'before their text can be read or searched.'
+                            ),
+                            active_operation=None,
+                            finished_at=now(),
+                        )
+                    elif job.get('readiness', {}).get('text') == 'unavailable':
+                        if job['readiness'].get('semantic') == 'pending':
+                            job['readiness']['semantic'] = 'unavailable'
+                        if job['readiness'].get('metadata_review') == 'pending':
+                            job['readiness']['metadata_review'] = 'unavailable'
+                        job.update(
+                            status='needs_attention',
+                            stage='complete',
+                            reason_code='text_unavailable',
+                            reason=(
+                                'No readable text could be extracted from the selected source files. '
+                                'Check the extraction errors before trying again.'
+                            ),
+                            active_operation=None,
+                            finished_at=now(),
+                        )
+                    else:
+                        job.update(stage='semantic', active_operation=None)
                     _save(lib, job)
                     break
     except InsufficientDiskSpace as exc:
@@ -1777,7 +1968,7 @@ def run_next(lib):
                 _recover(lib, job)
             if _is_paid_blocker(lib, job):
                 blocker = job
-            if job['status'] in {'paused', 'complete'}:
+            if job['status'] in {'paused', 'complete', 'needs_attention'}:
                 if job.get('refresh_pending') and not job.get('refresh_error') and job.get('reason_code') not in {'source_changed', 'scope_changed', 'disk_space'}:
                     _refresh(lib, job['id'])
                     return True
@@ -1830,7 +2021,20 @@ def run_next(lib):
             with writer(lib.state):
                 job = _load(lib, job['id'])
                 perm = _safe_job_permission(lib, job)
-                job.update(status='complete', stage='complete', active_operation=None, finished_at=now())
+                if job.get('needs_ocr') and job.get('readiness', {}).get('text') == 'partial':
+                    job.update(
+                        status='needs_attention',
+                        stage='complete',
+                        reason_code='partial_ocr',
+                        reason=(
+                            'Readable text-layer pages were indexed, but one or more PDF pages '
+                            'appear to be image-only scans and require OCR.'
+                        ),
+                        active_operation=None,
+                        finished_at=now(),
+                    )
+                else:
+                    job.update(status='complete', stage='complete', active_operation=None, finished_at=now())
                 if perm['is_local_only']:
                     job['readiness']['metadata_review'] = 'skipped_local_only'
                     if is_external_semantic_engine(_semantic_engine_from_config(lib.state)):
