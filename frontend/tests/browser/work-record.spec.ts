@@ -614,11 +614,22 @@ test('import Antigravity and Codex conversations whole, link across projects, un
     );
     await expect(page.locator('.work-record-conversation')).toHaveCount(1);
     await expect(page.locator('#work-record-conversations-heading')).toBeFocused();
-    // Verify Project 1's append-only timeline retains BOTH the original link event AND the unlink event with its reason.
+    // Verify Project 1's append-only timeline retains BOTH the original link event AND the unlink event with its reason on the unlink article itself.
     const timelineList = page.locator('.work-record-list');
-    await expect(timelineList).toContainText('Linked agent conversation — Tide Motifs Session');
-    await expect(timelineList).toContainText('Unlinked agent conversation — Tide Motifs Session');
-    await expect(timelineList).toContainText('Belongs to Tide Anthology Paper.');
+    await expect(
+      timelineList.locator('article.work-record-entry', {
+        has: page.getByRole('heading', {
+          name: /^Entry #\d+: Linked agent conversation — Tide Motifs Session$/,
+        }),
+      }),
+    ).toHaveCount(1);
+    const unlinkArticle = timelineList.locator('article.work-record-entry', {
+      has: page.getByRole('heading', {
+        name: /^Entry #\d+: Unlinked agent conversation — Tide Motifs Session$/,
+      }),
+    });
+    await expect(unlinkArticle).toHaveCount(1);
+    await expect(unlinkArticle).toContainText('Belongs to Tide Anthology Paper.');
 
     // 5. Navigate to Project 2 and link BOTH already-archived conversations without re-importing!
     await page.getByRole('link', { name: 'Maritime Seminar', exact: true }).click();
@@ -646,21 +657,25 @@ test('import Antigravity and Codex conversations whole, link across projects, un
     expect(mdConvIdx).toBeGreaterThanOrEqual(0);
     expect(mdAuthorIdx).toBeLessThan(mdAiIdx);
     expect(mdAiIdx).toBeLessThan(mdConvIdx);
-    // Assert every complete prompt and response from BOTH fixtures is retained verbatim.
-    expect(mdText).toContain(
+    // Extract ONLY the Linked agent conversations section (up to the next top-level ## heading or EOF)
+    // and verify every complete prompt, response, and turn heading from BOTH fixtures lives inside it.
+    const nextSectionOffset = mdText.indexOf('\n## ', mdConvIdx + 1);
+    const mdConvSection =
+      nextSectionOffset >= 0 ? mdText.slice(mdConvIdx, nextSectionOffset) : mdText.slice(mdConvIdx);
+    expect(mdConvSection).toContain(
       'Outline the two coastal lantern optic designs from our synthetic maritime notebook. <script>window.convXss = true;</script>',
     );
-    expect(mdText).toContain(
+    expect(mdConvSection).toContain(
       'The brass reflector directed beam energy laterally while the stepped lens reduced dispersion in winter fog.',
     );
-    expect(mdText).toContain(
+    expect(mdConvSection).toContain(
       'List three recurring motifs from the synthetic tide-table anthology.',
     );
-    expect(mdText).toContain(
+    expect(mdConvSection).toContain(
       'Three recurring motifs appear: lunar periodicity, brass tide gauges, and seasonal equinox tables.',
     );
-    expect(mdText).toContain('#### Turn 1 — Author prompt');
-    expect(mdText).toContain('#### Turn 2 — Assistant response');
+    expect(mdConvSection).toContain('#### Turn 1 — Author prompt');
+    expect(mdConvSection).toContain('#### Turn 2 — Assistant response');
 
     await page.getByLabel('Export readable timeline', { exact: true }).selectOption('html');
     const [htmlDownload] = await Promise.all([

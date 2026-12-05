@@ -2904,9 +2904,9 @@
           "400": {
             "description": "Invalid conversation path, identifier, or request body",
             "content": {
-              "application/json": {
+              "text/html": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "type": "string"
                 }
               }
             }
@@ -2914,9 +2914,9 @@
           "403": {
             "description": "CSRF or origin check failed",
             "content": {
-              "application/json": {
+              "text/html": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "type": "string"
                 }
               }
             }
@@ -2924,9 +2924,9 @@
           "404": {
             "description": "Unknown project or archived conversation",
             "content": {
-              "application/json": {
+              "text/html": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "type": "string"
                 }
               }
             }
@@ -2934,9 +2934,9 @@
           "409": {
             "description": "Tampered Project work record or conversation archive",
             "content": {
-              "application/json": {
+              "text/html": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "type": "string"
                 }
               }
             }
@@ -2944,9 +2944,9 @@
           "413": {
             "description": "Request body too large",
             "content": {
-              "application/json": {
+              "text/html": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "type": "string"
                 }
               }
             }
@@ -2954,9 +2954,9 @@
           "415": {
             "description": "Unsupported request content type",
             "content": {
-              "application/json": {
+              "text/html": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "type": "string"
                 }
               }
             }
@@ -3003,29 +3003,91 @@
             },
             "application/json": {
               "schema": {
-                "additionalProperties": false,
+                "type": "object",
+                "title": "UiAction",
                 "properties": {
                   "fields": {
-                    "additionalProperties": {
-                      "anyOf": [
-                        {
-                          "type": "string"
-                        },
-                        {
-                          "items": {
-                            "type": "string"
+                    "type": "object",
+                    "properties": {
+                      "source_path": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 2000
                           },
-                          "type": "array"
-                        }
-                      ]
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "maxLength": 2000
+                            }
+                          }
+                        ]
+                      },
+                      "format": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "auto",
+                              "antigravity",
+                              "codex"
+                            ],
+                            "default": "auto"
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "enum": [
+                                "auto",
+                                "antigravity",
+                                "codex"
+                              ],
+                              "default": "auto"
+                            }
+                          }
+                        ]
+                      },
+                      "title": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 240
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "maxLength": 240
+                            }
+                          }
+                        ]
+                      },
+                      "note": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 2000
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "maxLength": 2000
+                            }
+                          }
+                        ]
+                      }
                     },
-                    "maxProperties": 200,
-                    "title": "Fields",
-                    "type": "object"
+                    "required": [
+                      "source_path"
+                    ]
                   }
                 },
-                "title": "UiAction",
-                "type": "object"
+                "required": [
+                  "fields"
+                ]
               }
             }
           }
@@ -3068,9 +3130,9 @@
           "400": {
             "description": "Invalid conversation path, identifier, or request body",
             "content": {
-              "application/json": {
+              "text/html": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "type": "string"
                 }
               }
             }
@@ -3078,9 +3140,9 @@
           "403": {
             "description": "CSRF or origin check failed",
             "content": {
-              "application/json": {
+              "text/html": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "type": "string"
                 }
               }
             }
@@ -3088,9 +3150,9 @@
           "404": {
             "description": "Unknown project or archived conversation",
             "content": {
-              "application/json": {
+              "text/html": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "type": "string"
                 }
               }
             }
@@ -3098,9 +3160,9 @@
           "409": {
             "description": "Tampered Project work record or conversation archive",
             "content": {
-              "application/json": {
+              "text/html": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "type": "string"
                 }
               }
             }
@@ -3108,9 +3170,9 @@
           "413": {
             "description": "Request body too large",
             "content": {
-              "application/json": {
+              "text/html": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "type": "string"
                 }
               }
             }
@@ -3118,9 +3180,9 @@
           "415": {
             "description": "Unsupported request content type",
             "content": {
-              "application/json": {
+              "text/html": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "type": "string"
                 }
               }
             }
@@ -3154,29 +3216,51 @@
             },
             "application/json": {
               "schema": {
-                "additionalProperties": false,
+                "type": "object",
+                "title": "UiAction",
                 "properties": {
                   "fields": {
-                    "additionalProperties": {
-                      "anyOf": [
-                        {
-                          "type": "string"
-                        },
-                        {
-                          "items": {
-                            "type": "string"
+                    "type": "object",
+                    "properties": {
+                      "conversation_id": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 64
                           },
-                          "type": "array"
-                        }
-                      ]
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "maxLength": 64
+                            }
+                          }
+                        ]
+                      },
+                      "note": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 2000
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "maxLength": 2000
+                            }
+                          }
+                        ]
+                      }
                     },
-                    "maxProperties": 200,
-                    "title": "Fields",
-                    "type": "object"
+                    "required": [
+                      "conversation_id"
+                    ]
                   }
                 },
-                "title": "UiAction",
-                "type": "object"
+                "required": [
+                  "fields"
+                ]
               }
             }
           }
@@ -3219,9 +3303,9 @@
           "400": {
             "description": "Invalid conversation path, identifier, or request body",
             "content": {
-              "application/json": {
+              "text/html": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "type": "string"
                 }
               }
             }
@@ -3229,9 +3313,9 @@
           "403": {
             "description": "CSRF or origin check failed",
             "content": {
-              "application/json": {
+              "text/html": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "type": "string"
                 }
               }
             }
@@ -3239,9 +3323,9 @@
           "404": {
             "description": "Unknown project or archived conversation",
             "content": {
-              "application/json": {
+              "text/html": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "type": "string"
                 }
               }
             }
@@ -3249,9 +3333,9 @@
           "409": {
             "description": "Tampered Project work record or conversation archive",
             "content": {
-              "application/json": {
+              "text/html": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "type": "string"
                 }
               }
             }
@@ -3259,9 +3343,9 @@
           "413": {
             "description": "Request body too large",
             "content": {
-              "application/json": {
+              "text/html": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "type": "string"
                 }
               }
             }
@@ -3269,9 +3353,9 @@
           "415": {
             "description": "Unsupported request content type",
             "content": {
-              "application/json": {
+              "text/html": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiError"
+                  "type": "string"
                 }
               }
             }
@@ -3305,29 +3389,51 @@
             },
             "application/json": {
               "schema": {
-                "additionalProperties": false,
+                "type": "object",
+                "title": "UiAction",
                 "properties": {
                   "fields": {
-                    "additionalProperties": {
-                      "anyOf": [
-                        {
-                          "type": "string"
-                        },
-                        {
-                          "items": {
-                            "type": "string"
+                    "type": "object",
+                    "properties": {
+                      "conversation_id": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 64
                           },
-                          "type": "array"
-                        }
-                      ]
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "maxLength": 64
+                            }
+                          }
+                        ]
+                      },
+                      "reason": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 2000
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "maxLength": 2000
+                            }
+                          }
+                        ]
+                      }
                     },
-                    "maxProperties": 200,
-                    "title": "Fields",
-                    "type": "object"
+                    "required": [
+                      "conversation_id"
+                    ]
                   }
                 },
-                "title": "UiAction",
-                "type": "object"
+                "required": [
+                  "fields"
+                ]
               }
             }
           }
@@ -32492,12 +32598,22 @@
             },
             "description": "Conflict"
           },
-          "422": {
-            "description": "Validation Error",
+          "413": {
+            "description": "Request body too large",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported request content type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
                 }
               }
             }
@@ -32508,29 +32624,91 @@
           "content": {
             "application/json": {
               "schema": {
-                "additionalProperties": false,
+                "type": "object",
+                "title": "UiAction",
                 "properties": {
                   "fields": {
-                    "additionalProperties": {
-                      "anyOf": [
-                        {
-                          "type": "string"
-                        },
-                        {
-                          "items": {
-                            "type": "string"
+                    "type": "object",
+                    "properties": {
+                      "source_path": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 2000
                           },
-                          "type": "array"
-                        }
-                      ]
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "maxLength": 2000
+                            }
+                          }
+                        ]
+                      },
+                      "format": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "auto",
+                              "antigravity",
+                              "codex"
+                            ],
+                            "default": "auto"
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "enum": [
+                                "auto",
+                                "antigravity",
+                                "codex"
+                              ],
+                              "default": "auto"
+                            }
+                          }
+                        ]
+                      },
+                      "title": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 240
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "maxLength": 240
+                            }
+                          }
+                        ]
+                      },
+                      "note": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 2000
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "maxLength": 2000
+                            }
+                          }
+                        ]
+                      }
                     },
-                    "maxProperties": 200,
-                    "title": "Fields",
-                    "type": "object"
+                    "required": [
+                      "source_path"
+                    ]
                   }
                 },
-                "title": "UiAction",
-                "type": "object"
+                "required": [
+                  "fields"
+                ]
               }
             }
           }
@@ -32858,12 +33036,22 @@
             },
             "description": "Conflict"
           },
-          "422": {
-            "description": "Validation Error",
+          "413": {
+            "description": "Request body too large",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported request content type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
                 }
               }
             }
@@ -32874,29 +33062,51 @@
           "content": {
             "application/json": {
               "schema": {
-                "additionalProperties": false,
+                "type": "object",
+                "title": "UiAction",
                 "properties": {
                   "fields": {
-                    "additionalProperties": {
-                      "anyOf": [
-                        {
-                          "type": "string"
-                        },
-                        {
-                          "items": {
-                            "type": "string"
+                    "type": "object",
+                    "properties": {
+                      "conversation_id": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 64
                           },
-                          "type": "array"
-                        }
-                      ]
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "maxLength": 64
+                            }
+                          }
+                        ]
+                      },
+                      "note": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 2000
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "maxLength": 2000
+                            }
+                          }
+                        ]
+                      }
                     },
-                    "maxProperties": 200,
-                    "title": "Fields",
-                    "type": "object"
+                    "required": [
+                      "conversation_id"
+                    ]
                   }
                 },
-                "title": "UiAction",
-                "type": "object"
+                "required": [
+                  "fields"
+                ]
               }
             }
           }
@@ -33224,12 +33434,22 @@
             },
             "description": "Conflict"
           },
-          "422": {
-            "description": "Validation Error",
+          "413": {
+            "description": "Request body too large",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported request content type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
                 }
               }
             }
@@ -33240,29 +33460,51 @@
           "content": {
             "application/json": {
               "schema": {
-                "additionalProperties": false,
+                "type": "object",
+                "title": "UiAction",
                 "properties": {
                   "fields": {
-                    "additionalProperties": {
-                      "anyOf": [
-                        {
-                          "type": "string"
-                        },
-                        {
-                          "items": {
-                            "type": "string"
+                    "type": "object",
+                    "properties": {
+                      "conversation_id": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 64
                           },
-                          "type": "array"
-                        }
-                      ]
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "maxLength": 64
+                            }
+                          }
+                        ]
+                      },
+                      "reason": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 2000
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "maxLength": 2000
+                            }
+                          }
+                        ]
+                      }
                     },
-                    "maxProperties": 200,
-                    "title": "Fields",
-                    "type": "object"
+                    "required": [
+                      "conversation_id"
+                    ]
                   }
                 },
-                "title": "UiAction",
-                "type": "object"
+                "required": [
+                  "fields"
+                ]
               }
             }
           }

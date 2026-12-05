@@ -6218,9 +6218,11 @@ export interface operations {
                     note?: string;
                 };
                 "application/json": {
-                    /** Fields */
-                    fields?: {
-                        [key: string]: string | string[];
+                    fields: {
+                        source_path: string | string[];
+                        format?: ("auto" | "antigravity" | "codex") | ("auto" | "antigravity" | "codex")[];
+                        title?: string | string[];
+                        note?: string | string[];
                     };
                 };
             };
@@ -6241,7 +6243,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiError"];
+                    "text/html": string;
                 };
             };
             /** @description CSRF or origin check failed */
@@ -6250,7 +6252,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiError"];
+                    "text/html": string;
                 };
             };
             /** @description Unknown project or archived conversation */
@@ -6259,7 +6261,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiError"];
+                    "text/html": string;
                 };
             };
             /** @description Tampered Project work record or conversation archive */
@@ -6268,7 +6270,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiError"];
+                    "text/html": string;
                 };
             };
             /** @description Request body too large */
@@ -6277,7 +6279,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiError"];
+                    "text/html": string;
                 };
             };
             /** @description Unsupported request content type */
@@ -6286,7 +6288,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiError"];
+                    "text/html": string;
                 };
             };
         };
@@ -6312,9 +6314,9 @@ export interface operations {
                     note?: string;
                 };
                 "application/json": {
-                    /** Fields */
-                    fields?: {
-                        [key: string]: string | string[];
+                    fields: {
+                        conversation_id: string | string[];
+                        note?: string | string[];
                     };
                 };
             };
@@ -6335,7 +6337,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiError"];
+                    "text/html": string;
                 };
             };
             /** @description CSRF or origin check failed */
@@ -6344,7 +6346,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiError"];
+                    "text/html": string;
                 };
             };
             /** @description Unknown project or archived conversation */
@@ -6353,7 +6355,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiError"];
+                    "text/html": string;
                 };
             };
             /** @description Tampered Project work record or conversation archive */
@@ -6362,7 +6364,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiError"];
+                    "text/html": string;
                 };
             };
             /** @description Request body too large */
@@ -6371,7 +6373,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiError"];
+                    "text/html": string;
                 };
             };
             /** @description Unsupported request content type */
@@ -6380,7 +6382,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiError"];
+                    "text/html": string;
                 };
             };
         };
@@ -6406,9 +6408,9 @@ export interface operations {
                     reason?: string;
                 };
                 "application/json": {
-                    /** Fields */
-                    fields?: {
-                        [key: string]: string | string[];
+                    fields: {
+                        conversation_id: string | string[];
+                        reason?: string | string[];
                     };
                 };
             };
@@ -6429,7 +6431,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiError"];
+                    "text/html": string;
                 };
             };
             /** @description CSRF or origin check failed */
@@ -6438,7 +6440,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiError"];
+                    "text/html": string;
                 };
             };
             /** @description Unknown project or archived conversation */
@@ -6447,7 +6449,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiError"];
+                    "text/html": string;
                 };
             };
             /** @description Tampered Project work record or conversation archive */
@@ -6456,7 +6458,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiError"];
+                    "text/html": string;
                 };
             };
             /** @description Request body too large */
@@ -6465,7 +6467,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiError"];
+                    "text/html": string;
                 };
             };
             /** @description Unsupported request content type */
@@ -6474,7 +6476,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiError"];
+                    "text/html": string;
                 };
             };
         };
@@ -12716,9 +12718,11 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
-                    /** Fields */
-                    fields?: {
-                        [key: string]: string | string[];
+                    fields: {
+                        source_path: string | string[];
+                        format?: ("auto" | "antigravity" | "codex") | ("auto" | "antigravity" | "codex")[];
+                        title?: string | string[];
+                        note?: string | string[];
                     };
                 };
             };
@@ -12769,13 +12773,22 @@ export interface operations {
                     "application/json": (components["schemas"]["SearchPage"] | components["schemas"]["BooksPage"] | components["schemas"]["BookPage"] | components["schemas"]["ReadPage"] | components["schemas"]["UnitPage"] | components["schemas"]["SelectionPage"] | components["schemas"]["CitationPage"] | components["schemas"]["UnitCitationPage"] | components["schemas"]["BibliographyPage"] | components["schemas"]["ReviewPage"] | components["schemas"]["IntakeListPage"] | components["schemas"]["IntakeDetailPage"] | components["schemas"]["TaxonomyPage"] | components["schemas"]["TaxonomyBooksPage"] | components["schemas"]["TaxonomyTermPage"] | components["schemas"]["FocusesPage"] | components["schemas"]["FocusPage"] | components["schemas"]["FocusBooksPage"] | components["schemas"]["MetadataPage"] | components["schemas"]["HistoryPage"] | components["schemas"]["ProjectsPage"] | components["schemas"]["CoursePage"] | components["schemas"]["SeriesPage"] | components["schemas"]["ProjectPage"] | components["schemas"]["StatusPage"] | components["schemas"]["IllustrationPage"] | components["schemas"]["ErrorPage"]) | components["schemas"]["UiRedirect"] | components["schemas"]["UiError"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Request body too large */
+            413: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unsupported request content type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
                 };
             };
         };
@@ -12794,9 +12807,9 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
-                    /** Fields */
-                    fields?: {
-                        [key: string]: string | string[];
+                    fields: {
+                        conversation_id: string | string[];
+                        note?: string | string[];
                     };
                 };
             };
@@ -12847,13 +12860,22 @@ export interface operations {
                     "application/json": (components["schemas"]["SearchPage"] | components["schemas"]["BooksPage"] | components["schemas"]["BookPage"] | components["schemas"]["ReadPage"] | components["schemas"]["UnitPage"] | components["schemas"]["SelectionPage"] | components["schemas"]["CitationPage"] | components["schemas"]["UnitCitationPage"] | components["schemas"]["BibliographyPage"] | components["schemas"]["ReviewPage"] | components["schemas"]["IntakeListPage"] | components["schemas"]["IntakeDetailPage"] | components["schemas"]["TaxonomyPage"] | components["schemas"]["TaxonomyBooksPage"] | components["schemas"]["TaxonomyTermPage"] | components["schemas"]["FocusesPage"] | components["schemas"]["FocusPage"] | components["schemas"]["FocusBooksPage"] | components["schemas"]["MetadataPage"] | components["schemas"]["HistoryPage"] | components["schemas"]["ProjectsPage"] | components["schemas"]["CoursePage"] | components["schemas"]["SeriesPage"] | components["schemas"]["ProjectPage"] | components["schemas"]["StatusPage"] | components["schemas"]["IllustrationPage"] | components["schemas"]["ErrorPage"]) | components["schemas"]["UiRedirect"] | components["schemas"]["UiError"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Request body too large */
+            413: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unsupported request content type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
                 };
             };
         };
@@ -12872,9 +12894,9 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
-                    /** Fields */
-                    fields?: {
-                        [key: string]: string | string[];
+                    fields: {
+                        conversation_id: string | string[];
+                        reason?: string | string[];
                     };
                 };
             };
@@ -12925,13 +12947,22 @@ export interface operations {
                     "application/json": (components["schemas"]["SearchPage"] | components["schemas"]["BooksPage"] | components["schemas"]["BookPage"] | components["schemas"]["ReadPage"] | components["schemas"]["UnitPage"] | components["schemas"]["SelectionPage"] | components["schemas"]["CitationPage"] | components["schemas"]["UnitCitationPage"] | components["schemas"]["BibliographyPage"] | components["schemas"]["ReviewPage"] | components["schemas"]["IntakeListPage"] | components["schemas"]["IntakeDetailPage"] | components["schemas"]["TaxonomyPage"] | components["schemas"]["TaxonomyBooksPage"] | components["schemas"]["TaxonomyTermPage"] | components["schemas"]["FocusesPage"] | components["schemas"]["FocusPage"] | components["schemas"]["FocusBooksPage"] | components["schemas"]["MetadataPage"] | components["schemas"]["HistoryPage"] | components["schemas"]["ProjectsPage"] | components["schemas"]["CoursePage"] | components["schemas"]["SeriesPage"] | components["schemas"]["ProjectPage"] | components["schemas"]["StatusPage"] | components["schemas"]["IllustrationPage"] | components["schemas"]["ErrorPage"]) | components["schemas"]["UiRedirect"] | components["schemas"]["UiError"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Request body too large */
+            413: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unsupported request content type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
                 };
             };
         };

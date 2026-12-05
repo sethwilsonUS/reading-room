@@ -642,19 +642,19 @@ def _is_valid_utf8(value: str) -> bool:
 
 
 def _sanitize_utf8_text(value: str) -> str:
-    """Replace any lone UTF-16 surrogates decoded from JSON escapes so UTF-8 export never crashes."""
+    """Return ordinary UTF-8 unchanged; reversibly escape lone UTF-16 surrogates for UTF-8 export."""
     try:
         value.encode('utf-8')
         return value
     except UnicodeEncodeError:
-        return value.encode('utf-8', errors='replace').decode('utf-8')
+        return _escape_surrogate_text(value)
 
 
-def _escape_surrogate_key(raw_key: str) -> str:
-    """Return a lossless UTF-8 representation of a dict key containing lone UTF-16 surrogates."""
+def _escape_surrogate_text(raw: str) -> str:
+    """Return a reversible UTF-8 representation of a string containing lone UTF-16 surrogates."""
     return ''.join(
-        f'\\u{ord(ch):04x}' if 0xD800 <= ord(ch) <= 0xDFFF else ch
-        for ch in raw_key
+        '\\\\' if ch == '\\' else (f'\\u{ord(ch):04x}' if 0xD800 <= ord(ch) <= 0xDFFF else ch)
+        for ch in raw
     )
 
 
@@ -675,7 +675,7 @@ def _sanitize_json_for_export(value: Any, *, _depth: int = 0) -> Any:
             if _is_valid_utf8(raw_key):
                 result[raw_key] = sanitized_val
             else:
-                escaped = _escape_surrogate_key(raw_key)
+                escaped = _escape_surrogate_text(raw_key)
                 candidate = escaped
                 suffix = 2
                 while candidate in result or candidate in reserved_valid:
@@ -1345,6 +1345,35 @@ def _parse_codex_records(records: list[tuple[int, dict[str, Any]]]) -> ParsedCon
                                 timestamp=timestamp,
                                 record_type='event_msg.item_completed.AgentMessage',
                                 text=text,
+                                model=current_model,
+                            )
+                        )
+                        assistant_count += 1
+                        continue
+                    if itype == 'Plan':
+                        plan_text = _stringify_content(
+                            item.get('text') or item.get('content') or item.get('plan') or item.get('steps')
+                        )
+                        if not plan_text:
+                            plan_text = json.dumps(
+                                _sanitize_json_for_export(item),
+                                ensure_ascii=False,
+                                indent=2,
+                                sort_keys=True,
+                            )
+                        if item_completed_msg_mirrors[('assistant', plan_text)] > 0:
+                            item_completed_msg_mirrors[('assistant', plan_text)] -= 1
+                            telemetry_count += 1
+                            continue
+                        turns.append(
+                            ConversationTurn(
+                                index=len(turns) + 1,
+                                line_number=line_no,
+                                speaker_role='assistant',
+                                speaker_label=f'Assistant plan ({current_model})' if current_model else 'Assistant plan',
+                                timestamp=timestamp,
+                                record_type='event_msg.item_completed.Plan',
+                                text=plan_text,
                                 model=current_model,
                             )
                         )

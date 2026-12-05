@@ -18,6 +18,8 @@ from typing import Any
 from .conversations import (
     ConversationTurn,
     LinkedConversationExport,
+    ParsedConversation,
+    UNCERTAIN_USER_HARNESS_LABEL,
     conversation_format_label,
     derive_conversation_links,
 )
@@ -189,7 +191,7 @@ def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str, str]]:
         'imported_at': 'Imported (UTC)',
         'source_session_id': 'Source session ID',
         'turn_count': 'Rendered turns / events',
-        'user_prompt_count': 'Author prompts',
+        'user_prompt_count': 'User-role messages',
         'assistant_response_count': 'Assistant responses',
         'archive_relpath': 'Private archive path',
         'archived_copy_retained': 'Archived transcript copy retained',
@@ -245,6 +247,35 @@ def _turn_heading_text(turn: ConversationTurn, author_label: str = 'Author') -> 
             return f'Turn {turn.index} — {label} ({turn.model})'
         return f'Turn {turn.index} — {label}'
     return f'Turn {turn.index} — {turn.speaker_label}'
+
+
+def _user_prompt_counts(parsed: ParsedConversation) -> tuple[int, int]:
+    """Return ``(author_prompt_count, uncertain_user_count)`` without merging uncertain messages into author prompts."""
+    uncertain_user_count = sum(
+        1
+        for turn in parsed.turns
+        if turn.speaker_role == 'user' and turn.speaker_label == UNCERTAIN_USER_HARNESS_LABEL
+    )
+    author_prompt_count = max(0, parsed.user_prompt_count - uncertain_user_count)
+    return author_prompt_count, uncertain_user_count
+
+
+def _transcript_records_summary(parsed: ParsedConversation) -> str:
+    """Format transcript record counts while keeping uncertain user-role messages distinct from author prompts."""
+    author_prompt_count, uncertain_user_count = _user_prompt_counts(parsed)
+    if uncertain_user_count > 0:
+        user_summary = (
+            f'{author_prompt_count} author prompts, '
+            f'{uncertain_user_count} uncertain-origin user-role messages'
+        )
+    else:
+        user_summary = f'{parsed.user_prompt_count} author prompts'
+    return (
+        f'{parsed.record_count} total JSONL records '
+        f'({user_summary}, {parsed.assistant_response_count} assistant responses, '
+        f'{parsed.tool_event_count} tool events, {parsed.system_event_count} system events, '
+        f'{parsed.telemetry_record_count} runtime telemetry records preserved in archived copy)'
+    )
 
 
 def _format_tool_call_args(args: Any) -> str:
@@ -529,12 +560,7 @@ def render_markdown(
                 parsed = conv.parsed
                 if parsed.model:
                     out.append(f'- **Model noted in log:** {_md_inline(parsed.model)}')
-                out.append(
-                    f'- **Transcript records:** {parsed.record_count} total JSONL records '
-                    f'({parsed.user_prompt_count} author prompts, {parsed.assistant_response_count} assistant responses, '
-                    f'{parsed.tool_event_count} tool events, {parsed.system_event_count} system events, '
-                    f'{parsed.telemetry_record_count} runtime telemetry records preserved in archived copy)'
-                )
+                out.append(f'- **Transcript records:** {_transcript_records_summary(parsed)}')
                 out.append('')
                 if parsed.turns:
                     for turn in parsed.turns:
@@ -1226,10 +1252,16 @@ def _render_html_conversation(
     if conv.integrity_error:
         badges.append('Archive integrity warning')
     elif conv.parsed is not None:
+        author_prompt_count, uncertain_user_count = _user_prompt_counts(conv.parsed)
         badges.append(
-            f'{conv.parsed.user_prompt_count} '
-            f'{"author prompt" if conv.parsed.user_prompt_count == 1 else "author prompts"}'
+            f'{author_prompt_count} '
+            f'{"author prompt" if author_prompt_count == 1 else "author prompts"}'
         )
+        if uncertain_user_count > 0:
+            badges.append(
+                f'{uncertain_user_count} '
+                f'{"uncertain user-role message" if uncertain_user_count == 1 else "uncertain user-role messages"}'
+            )
         badges.append(
             f'{conv.parsed.assistant_response_count} '
             f'{"assistant response" if conv.parsed.assistant_response_count == 1 else "assistant responses"}'
@@ -1268,13 +1300,7 @@ def _render_html_conversation(
         parsed = conv.parsed
         if parsed.model:
             pairs.append(('Model noted in log', parsed.model))
-        pairs.append((
-            'Transcript records',
-            f'{parsed.record_count} total JSONL records '
-            f'({parsed.user_prompt_count} author prompts, {parsed.assistant_response_count} assistant responses, '
-            f'{parsed.tool_event_count} tool events, {parsed.system_event_count} system events, '
-            f'{parsed.telemetry_record_count} runtime telemetry records preserved in archived copy)',
-        ))
+        pairs.append(('Transcript records', _transcript_records_summary(parsed)))
         if parsed.turns:
             turns_html = '\n'.join(
                 _render_html_turn(turn, conv_index=index, author_label=author_label)

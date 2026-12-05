@@ -148,7 +148,7 @@ def add_parsers(subparsers):
     wr.add_argument('--title', default='', help='Optional conversation title (import-conversation)')
     wr.add_argument('--note', default='', help='Optional note (mark-read / verify-quotation / conversation link entries)')
     wr.add_argument('--reason', default='', help='Optional reason recorded on conversation unlink entries')
-    wr.add_argument('--resume', action='store_true', help='Recover pending records and skip targets already linked/unlinked (link-conversation / unlink-conversation)')
+    wr.add_argument('--resume', action='store_true', help='Recover pending records and skip targets already linked/unlinked (import-conversation / link-conversation / unlink-conversation)')
     wr.add_argument('--date', dest='event_date', default=None, help='Date of AI use in YYYY-MM-DD format (add-manual)')
     wr.add_argument('--tool', default=None, help='AI tool or platform name (add-manual)')
     wr.add_argument('--description', default=None, help='Description of AI assistance (add-manual)')
@@ -192,11 +192,22 @@ def run(lib, args) -> dict[str, Any]:
     action = args.action
     project_id = args.project_id
 
+    if getattr(args, 'resume', False) and action not in (
+        'import-conversation',
+        'link-conversation',
+        'unlink-conversation',
+    ):
+        raise ValueError(
+            '--resume is only supported on import-conversation, link-conversation, and unlink-conversation.'
+        )
+
     if action == 'import-conversation':
         if args.conversation_file is None:
             raise ValueError('Provide --file with the path to an Antigravity transcript or Codex session log.')
         fmt = args.format_arg or 'auto'
         target_projects = _collect_project_ids(args)
+        if args.resume and not target_projects:
+            raise ValueError('Provide one or more projects via project_id or --project when using --resume on import-conversation.')
         actor = _resolve_actor(args) if target_projects else None
         return lib.import_work_record_conversation(
             args.conversation_file,
@@ -206,6 +217,7 @@ def run(lib, args) -> dict[str, Any]:
             note=args.note or '',
             actor=actor,
             producer=args.producer,
+            resume=bool(args.resume),
         )
 
     if action == 'link-conversation':

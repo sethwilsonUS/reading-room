@@ -971,9 +971,25 @@ describe('Project work record UI controls', () => {
       integrity_error: '',
       note: '',
     };
+    const convB = {
+      conversation_id: 'conv_' + 'f'.repeat(24),
+      format: 'codex',
+      title: 'Second Codex Chat',
+      content_sha256: 'f'.repeat(64),
+      byte_size: 640,
+      source_path: '/synthetic/codex/second.jsonl',
+      imported_at: '2026-12-01T14:02:00+00:00',
+      linked_at: '2026-12-01T14:03:00+00:00',
+      linked_seq: 3,
+      user_prompt_count: 1,
+      assistant_response_count: 1,
+      integrity_valid: true,
+      integrity_error: '',
+      note: '',
+    };
     const initial = makeProjectPage({
       work_record: {
-        linked_conversations: [convA],
+        linked_conversations: [convA, convB],
         available_conversations: [],
       },
     });
@@ -1031,10 +1047,13 @@ describe('Project work record UI controls', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Import and link conversation' }));
     await waitFor(() => expect(resolveImport).toBeTypeOf('function'));
 
-    // While import is pending, only the import button shows progress; unlink button keeps its name.
+    // While import is pending, only the import button shows progress; both unlink buttons keep their names.
     expect(screen.getByRole('button', { name: 'Importing…' })).toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: 'Unlink from project (Existing Lantern Chat)' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Unlink from project (Second Codex Chat)' }),
     ).toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText(/Conversation title/i), {
@@ -1044,7 +1063,7 @@ describe('Project work record UI controls', () => {
       Response.json(
         makeProjectPage({
           message: 'Imported and linked Antigravity transcript “First Title”.',
-          work_record: { linked_conversations: [convA] },
+          work_record: { linked_conversations: [convA, convB] },
         }),
       ),
     );
@@ -1063,10 +1082,14 @@ describe('Project work record UI controls', () => {
     );
     await waitFor(() => expect(resolveUnlink).toBeTypeOf('function'));
 
-    // While unlinking convA, only convA's button says Unlinking… and keeps its accessible name.
+    // While unlinking convA, only convA's button says Unlinking…; the second linked conversation's
+    // unlink button keeps "Unlink from project" while staying aria-disabled.
     expect(
       screen.getByRole('button', { name: 'Unlinking… (Existing Lantern Chat)' }),
     ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Unlink from project (Second Codex Chat)' }),
+    ).toHaveAttribute('aria-disabled', 'true');
     expect(
       screen.getByRole('button', { name: 'Import and link conversation' }),
     ).toBeInTheDocument();
@@ -1077,7 +1100,7 @@ describe('Project work record UI controls', () => {
         makeProjectPage({
           message: 'Unlinked conversation “Existing Lantern Chat”.',
           work_record: {
-            linked_conversations: [],
+            linked_conversations: [convB],
             available_conversations: [convA],
           },
         }),
@@ -1405,6 +1428,8 @@ describe('Project work record UI controls', () => {
     fireEvent.change(existingNoteInput, { target: { value: 'Note for Alpha' } });
     fireEvent.click(screen.getByRole('button', { name: 'Link archived conversation' }));
     await waitFor(() => expect(resolveLinkA).toBeTypeOf('function'));
+    expect(linkPayloads[0].conversation_id).toBe(convA.conversation_id);
+    expect(linkPayloads[0].note).toBe('Note for Alpha');
     expect(screen.getByRole('button', { name: 'Linking…' })).toHaveAttribute(
       'aria-disabled',
       'true',

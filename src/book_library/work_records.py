@@ -1276,6 +1276,24 @@ def _toggle_and_update_project_locked(
         return _with_optional_work_record_snapshot(wr_store, decorated, projects_store=store)
 
 
+def _chain_valid_from_verification(verification: dict[str, Any] | None) -> bool:
+    """Determine whether the project's hash chain itself verified valid (independent of archive faults)."""
+    if not isinstance(verification, dict):
+        return False
+    if verification.get('valid') is True:
+        return True
+    issues = verification.get('issues')
+    if not isinstance(issues, list) or not issues:
+        return False
+    return all(
+        isinstance(issue, dict)
+        and str(issue.get('code') or '').startswith(
+            ('conversation_', 'missing_conversation_', 'invalid_conversation_')
+        )
+        for issue in issues
+    )
+
+
 def _with_optional_work_record_snapshot(
     wr_store: WorkRecordStore,
     decorated: dict[str, Any],
@@ -1287,6 +1305,7 @@ def _with_optional_work_record_snapshot(
         inspected = wr_store.inspect(decorated['id'])
     except (OSError, ValueError):
         return {'project': decorated, 'work_record': None}
+    chain_valid = _chain_valid_from_verification(inspected.get('verification'))
     linked_ids = {item['conversation_id'] for item in inspected.get('linked_conversations', [])}
     titles: dict[str, str] = {}
     if isinstance(projects_store, dict):
@@ -1299,7 +1318,10 @@ def _with_optional_work_record_snapshot(
             }
     try:
         all_conversations = _enrich_conversation_projects(
-            wr_store.list_conversations(verify_content=False),
+            wr_store.list_conversations(
+                verify_content=False,
+                record_link_overrides={decorated['id']: (chain_valid, linked_ids)},
+            ),
             titles,
         )
         available = [
@@ -3229,6 +3251,7 @@ def import_work_record_conversation(
     producer: str = 'reading_room',
     imported_at: str | None = None,
     timestamp: str | None = None,
+    resume: bool = False,
 ) -> dict[str, Any]:
     """Import a whole Antigravity or Codex conversation and optionally link it to one or more projects."""
     cleaned_producer = validate_producer(producer)
@@ -3241,6 +3264,8 @@ def import_work_record_conversation(
     if timestamp is not None:
         validate_timestamp(timestamp, 'Entry timestamp')
     requested_ids = _normalize_project_ids(project_ids, required=False)
+    if resume and not requested_ids:
+        raise ValueError('resume=True requires one or more project IDs on import.')
     wr_store = work_record_store(lib)
 
     if not requested_ids:
@@ -3254,6 +3279,8 @@ def import_work_record_conversation(
             'conversation': imported['conversation'],
             'already_imported': imported['already_imported'],
             'linked_project_ids': [],
+            'already_linked_project_ids': [],
+            'target_statuses': {},
             'entries': [],
         }
 
@@ -3283,11 +3310,14 @@ def import_work_record_conversation(
             producer=cleaned_producer,
             note=cleaned_note,
             timestamp=timestamp,
+            resume=resume,
         )
         return {
             'conversation': imported['conversation'],
             'already_imported': imported['already_imported'],
             'linked_project_ids': linked['linked_record_ids'],
+            'already_linked_project_ids': linked['already_linked_record_ids'],
+            'target_statuses': linked['target_statuses'],
             'entries': linked['entries'],
         }
 
@@ -3379,20 +3409,30 @@ def list_work_record_conversations(lib, *, project_id: str | None = None) -> dic
     """List archived conversations across the library or for one specific project."""
     store = work_record_store(lib)
     titles = _project_titles_map(lib)
-    all_conversations = _enrich_conversation_projects(store.list_conversations(), titles)
     if project_id is None:
+        all_conversations = _enrich_conversation_projects(store.list_conversations(), titles)
         return {'conversations': all_conversations}
 
     project = get_project(lib, project_id)
-    linked_data = store.linked_conversations(project['id'])
-    linked_ids = {item['conversation_id'] for item in linked_data['linked_conversations']}
+    inspected = store.inspect(project['id'])
+    chain_valid = _chain_valid_from_verification(inspected.get('verification'))
+    linked_ids = {item['conversation_id'] for item in inspected['linked_conversations']}
+    all_conversations = _enrich_conversation_projects(
+        store.list_conversations(
+            record_link_overrides={project['id']: (chain_valid, linked_ids)},
+        ),
+        titles,
+    )
     available = [
         item
         for item in all_conversations
         if item['conversation_id'] not in linked_ids and item.get('integrity_valid') is not False
     ]
     return {
-        **linked_data,
+        'record_id': inspected['record_id'],
+        'linked_conversations': inspected['linked_conversations'],
+        'history': inspected['conversation_link_history'],
+        'verification': inspected['verification'],
         'project_id': project['id'],
         'project_title': project['title'],
         'available_conversations': available,
@@ -3404,11 +3444,15 @@ def get_project_work_record(lib, project_id: str) -> dict[str, Any]:
     project = get_project(lib, project_id)
     store = work_record_store(lib)
     inspected = store.inspect(project['id'])
+    chain_valid = _chain_valid_from_verification(inspected.get('verification'))
     linked_ids = {item['conversation_id'] for item in inspected.get('linked_conversations', [])}
     titles = _project_titles_map(lib)
     try:
         all_conversations = _enrich_conversation_projects(
-            store.list_conversations(verify_content=False),
+            store.list_conversations(
+                verify_content=False,
+                record_link_overrides={project['id']: (chain_valid, linked_ids)},
+            ),
             titles,
         )
         available = [

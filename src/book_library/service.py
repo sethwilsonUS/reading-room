@@ -1994,6 +1994,7 @@ class Library:
         producer='reading_room',
         imported_at=None,
         timestamp=None,
+        resume=False,
     ):
         from .work_records import import_work_record_conversation
         return import_work_record_conversation(
@@ -2007,6 +2008,7 @@ class Library:
             producer=producer,
             imported_at=imported_at,
             timestamp=timestamp,
+            resume=resume,
         )
 
     def link_work_record_conversation(

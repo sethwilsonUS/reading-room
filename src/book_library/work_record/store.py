@@ -96,6 +96,9 @@ class PartialWorkRecordOperationError(OSError):
         committed_record_ids: list[str],
         failed_record_id: str,
         unstarted_record_ids: list[str],
+        uncertain_record_ids: Sequence[str] = (),
+        failed_status: str = 'failed_pending_recovery',
+        target_statuses: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.action = action
@@ -103,11 +106,17 @@ class PartialWorkRecordOperationError(OSError):
         self.committed_record_ids = list(committed_record_ids)
         self.failed_record_id = failed_record_id
         self.unstarted_record_ids = list(unstarted_record_ids)
-        self.target_statuses: dict[str, str] = {
-            **{rid: 'committed' for rid in committed_record_ids},
-            failed_record_id: 'failed_pending_recovery',
-            **{rid: 'unstarted' for rid in unstarted_record_ids},
-        }
+        self.uncertain_record_ids = list(uncertain_record_ids)
+        self.target_statuses: dict[str, str] = (
+            dict(target_statuses)
+            if target_statuses is not None
+            else {
+                **{rid: 'committed' for rid in committed_record_ids},
+                failed_record_id: failed_status,
+                **{rid: 'unstarted' for rid in unstarted_record_ids},
+                **{rid: 'pending_cleanup_uncertain' for rid in uncertain_record_ids},
+            }
+        )
 
 
 def _lstat_optional(path: Path) -> os.stat_result | None:
@@ -358,6 +367,24 @@ def _normalize_record_ids(record_ids: Sequence[str]) -> list[str]:
     return unique
 
 
+def _is_case_insensitive_volume(path: Path) -> bool:
+    """Detect read-only whether the filesystem hosting ``path`` folds case on the same mount."""
+    cursor = path
+    while _lstat_optional(cursor) is None and cursor != cursor.parent:
+        cursor = cursor.parent
+    while cursor != cursor.parent:
+        cur_st = _lstat_optional(cursor)
+        parent_st = _lstat_optional(cursor.parent)
+        if cur_st is None or parent_st is None or cur_st.st_dev != parent_st.st_dev:
+            return False
+        swapped = cursor.name.swapcase()
+        if swapped != cursor.name:
+            alt_st = _lstat_optional(cursor.parent / swapped)
+            return alt_st is not None and alt_st.st_dev == cur_st.st_dev and alt_st.st_ino == cur_st.st_ino
+        cursor = cursor.parent
+    return False
+
+
 class WorkRecordStore:
     """Reusable append-only store for hash-chained project work records."""
 
@@ -399,8 +426,43 @@ class WorkRecordStore:
                 raise ValueError('Invalid conversation archive path.')
         return conv_dir
 
+    def _assert_distinct_record_dirs(self, target_ids: list[str], record_dirs: dict[str, Path]) -> None:
+        """Reject target sets where distinct record IDs resolve to the same directory."""
+        if len(target_ids) < 2:
+            return
+        seen_inodes: dict[tuple[int, int], str] = {}
+        for rid in target_ids:
+            st = _lstat_optional(record_dirs[rid])
+            if st is None:
+                continue
+            key = (st.st_dev, st.st_ino)
+            if key in seen_inodes:
+                raise ValueError(
+                    f'Work-record targets {seen_inodes[key]!r} and {rid!r} resolve to the same record directory.'
+                )
+            seen_inodes[key] = rid
+        casefolded: dict[str, str] = {}
+        case_collision: tuple[str, str] | None = None
+        for rid in target_ids:
+            folded = rid.casefold()
+            if folded in casefolded:
+                case_collision = (casefolded[folded], rid)
+                break
+            casefolded[folded] = rid
+        if case_collision is not None and _is_case_insensitive_volume(self.base_dir):
+            first_rid, second_rid = case_collision
+            raise ValueError(
+                f'Work-record targets {first_rid!r} and {second_rid!r} resolve to the same record directory on a case-insensitive filesystem.'
+            )
+
     @contextlib.contextmanager
-    def _write_lock(self, target_dir: Path, label: str = 'Work-record directory') -> Iterator[None]:
+    def _write_lock(
+        self,
+        target_dir: Path,
+        label: str = 'Work-record directory',
+        *,
+        held_lock_inodes: set[tuple[int, int]] | None = None,
+    ) -> Iterator[None]:
         _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
         _assert_ordinary_dir(target_dir, label)
         created_parents: list[Path] = []
@@ -420,11 +482,24 @@ class WorkRecordStore:
             mode=0o600,
         )
         with os.fdopen(lock_fd, 'r+b') as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            lock_key: tuple[int, int] | None = None
+            if held_lock_inodes is not None:
+                lock_st = os.fstat(lock_file.fileno())
+                lock_key = (lock_st.st_dev, lock_st.st_ino)
+                if lock_key in held_lock_inodes:
+                    raise ValueError(
+                        f'Multiple work-record targets resolve to the same record directory ({target_dir.name!r}).'
+                    )
+                held_lock_inodes.add(lock_key)
             try:
-                yield
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
             finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                if held_lock_inodes is not None and lock_key is not None:
+                    held_lock_inodes.discard(lock_key)
 
     @contextlib.contextmanager
     def _read_lock(self, target_dir: Path) -> Iterator[None]:
@@ -570,7 +645,7 @@ class WorkRecordStore:
                 'conversation_archive_corrupt',
                 f'Archived metadata file for conversation {cleaned_id!r} is missing.',
             )
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
             detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
             return (
                 None,
@@ -699,7 +774,7 @@ class WorkRecordStore:
                 'conversation_archive_corrupt',
                 f'Archived metadata file for conversation {cleaned_id!r} is missing.',
             )
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
             detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
             return (
                 None,
@@ -721,7 +796,13 @@ class WorkRecordStore:
             )
         return meta, None, ''
 
-    def _verify_referenced_conversations(self, entries: list[WorkRecordEntry]) -> list[VerificationIssue]:
+    def _verify_referenced_conversations_with_cache(
+        self,
+        entries: list[WorkRecordEntry],
+    ) -> tuple[
+        list[VerificationIssue],
+        dict[tuple[str, str, int | None, str, str, str], tuple[ArchivedConversation | None, str | None, str]],
+    ]:
         malformed_issues: list[VerificationIssue] = []
         to_check: list[tuple[int, str, str, int | None, str, str, str]] = []
         checked: set[tuple[str, str, int | None, str, str, str]] = set()
@@ -807,12 +888,21 @@ class WorkRecordStore:
             checked.add(key)
             to_check.append((entry.seq, *key))
         if not to_check:
-            return malformed_issues
+            return malformed_issues, {}
 
-        def _check_all(_conv_root: Path) -> list[VerificationIssue]:
+        def _check_all(
+            _conv_root: Path,
+        ) -> tuple[
+            list[VerificationIssue],
+            dict[tuple[str, str, int | None, str, str, str], tuple[ArchivedConversation | None, str | None, str]],
+        ]:
             issues: list[VerificationIssue] = []
+            cache: dict[
+                tuple[str, str, int | None, str, str, str],
+                tuple[ArchivedConversation | None, str | None, str],
+            ] = {}
             for seq, cid, expected_sha, expected_size, expected_fmt, expected_src, expected_imp in to_check:
-                _, _, code, message = self._inspect_conversation_archive(
+                meta, _, code, message = self._inspect_conversation_archive(
                     cid,
                     expected_sha256=expected_sha,
                     expected_byte_size=expected_size,
@@ -820,11 +910,21 @@ class WorkRecordStore:
                     expected_source_path=expected_src or None,
                     expected_imported_at=expected_imp or None,
                 )
+                cache[(cid, expected_sha, expected_size, expected_fmt, expected_src, expected_imp)] = (
+                    meta,
+                    code,
+                    message,
+                )
                 if code is not None:
                     issues.append(VerificationIssue(code=code, message=message, seq=seq))
-            return issues
+            return issues, cache
 
-        return malformed_issues + self._read_conversations_synchronized(_check_all)
+        archive_issues, archive_cache = self._read_conversations_synchronized(_check_all)
+        return malformed_issues + archive_issues, archive_cache
+
+    def _verify_referenced_conversations(self, entries: list[WorkRecordEntry]) -> list[VerificationIssue]:
+        issues, _ = self._verify_referenced_conversations_with_cache(entries)
+        return issues
 
     def _read_chain_only_unlocked(self, record_id: str, record_dir: Path) -> tuple[VerificationResult, list[WorkRecordEntry]]:
         log_path = record_dir / LOG_FILENAME
@@ -843,9 +943,19 @@ class WorkRecordStore:
             has_pending_file=has_pending,
         )
 
-    def _read_and_verify_unlocked(self, record_id: str, record_dir: Path) -> tuple[VerificationResult, list[WorkRecordEntry]]:
+    def _read_and_verify_with_cache_unlocked(
+        self,
+        record_id: str,
+        record_dir: Path,
+    ) -> tuple[
+        VerificationResult,
+        list[WorkRecordEntry],
+        bool,
+        dict[tuple[str, str, int | None, str, str, str], tuple[ArchivedConversation | None, str | None, str]],
+    ]:
         result, parsed = self._read_chain_only_unlocked(record_id, record_dir)
-        conv_issues = self._verify_referenced_conversations(parsed)
+        chain_valid = result.valid
+        conv_issues, conv_cache = self._verify_referenced_conversations_with_cache(parsed)
         if conv_issues:
             all_issues = result.issues + tuple(conv_issues)
             result = VerificationResult(
@@ -857,7 +967,40 @@ class WorkRecordStore:
                 head_hash=result.head_hash,
                 issues=all_issues,
             )
+        return result, parsed, chain_valid, conv_cache
+
+    def _read_and_verify_unlocked(self, record_id: str, record_dir: Path) -> tuple[VerificationResult, list[WorkRecordEntry]]:
+        result, parsed, _, _ = self._read_and_verify_with_cache_unlocked(record_id, record_dir)
         return result, parsed
+
+    def _read_and_verify_with_cache_synchronized(
+        self,
+        record_id: str,
+        record_dir: Path,
+    ) -> tuple[
+        VerificationResult,
+        list[WorkRecordEntry],
+        bool,
+        dict[tuple[str, str, int | None, str, str, str], tuple[ArchivedConversation | None, str | None, str]],
+    ]:
+        """Read and verify a record (retaining request-local archive check results) safely against lock creation."""
+        lock_path = record_dir / LOCK_FILENAME
+        for _ in range(5):
+            lock_st = _lstat_optional(lock_path)
+            if lock_st is not None:
+                if stat.S_ISLNK(lock_st.st_mode):
+                    raise ValueError('Work-record lock file must be an ordinary file.')
+                with self._read_lock(record_dir):
+                    return self._read_and_verify_with_cache_unlocked(record_id, record_dir)
+            try:
+                snapshot = self._read_and_verify_with_cache_unlocked(record_id, record_dir)
+            except FileNotFoundError:
+                continue
+            if _lstat_optional(lock_path) is not None:
+                continue
+            return snapshot
+        with self._read_lock(record_dir):
+            return self._read_and_verify_with_cache_unlocked(record_id, record_dir)
 
     def _read_and_verify_synchronized(self, record_id: str, record_dir: Path) -> tuple[VerificationResult, list[WorkRecordEntry]]:
         """Read and verify a record safely against concurrent first-append lock creation."""
@@ -1118,41 +1261,71 @@ class WorkRecordStore:
         linked: list[dict[str, Any]],
         *,
         link_issues_by_seq: dict[int, str] | None = None,
+        verified_archive_cache: dict[
+            tuple[str, str, int | None, str, str, str],
+            tuple[ArchivedConversation | None, str | None, str],
+        ]
+        | None = None,
     ) -> list[dict[str, Any]]:
         if not linked:
             return []
         issue_map = link_issues_by_seq or {}
+        cache = verified_archive_cache or {}
+
+        def _build_row(
+            item: dict[str, Any],
+            meta: ArchivedConversation | None,
+            code: str | None,
+            err_msg: str,
+        ) -> dict[str, Any]:
+            linked_seq = item.get('linked_seq')
+            link_issue = issue_map.get(linked_seq) if is_strict_int(linked_seq) else None
+            row = dict(item)
+            if meta is not None:
+                row.setdefault('raw_filename', meta.raw_filename)
+                row['record_count'] = meta.record_count
+                row['tool_event_count'] = meta.tool_event_count
+                row['system_event_count'] = meta.system_event_count
+                row['telemetry_record_count'] = meta.telemetry_record_count
+                row['has_truncated_source_fields'] = meta.has_truncated_source_fields
+            row['integrity_valid'] = code is None and link_issue is None
+            row['integrity_error'] = err_msg or link_issue or ''
+            return row
+
+        # Reuse request-local verification results whenever all active links were already verified.
+        pending_keys: list[tuple[dict[str, Any], tuple[str, str, int | None, str, str, str]]] = []
+        all_cached = True
+        for item in linked:
+            cid = item['conversation_id']
+            expected_sha = item.get('content_sha256') or ''
+            expected_size = item.get('byte_size') if is_strict_int(item.get('byte_size')) and item['byte_size'] > 0 else None
+            expected_fmt = item.get('format') if isinstance(item.get('format'), str) and item.get('format') else ''
+            expected_src = item.get('source_path') if isinstance(item.get('source_path'), str) and item.get('source_path') else ''
+            expected_imp = item.get('imported_at') if isinstance(item.get('imported_at'), str) and item.get('imported_at') else ''
+            key = (cid, expected_sha, expected_size, expected_fmt, expected_src, expected_imp)
+            pending_keys.append((item, key))
+            if key not in cache:
+                all_cached = False
+
+        if all_cached:
+            return [_build_row(item, *cache[key]) for item, key in pending_keys]
 
         def _enrich_all(_conv_root: Path) -> list[dict[str, Any]]:
             enriched: list[dict[str, Any]] = []
-            for item in linked:
-                cid = item['conversation_id']
-                expected_sha = item.get('content_sha256') or None
-                expected_size = item.get('byte_size') if is_strict_int(item.get('byte_size')) and item['byte_size'] > 0 else None
-                expected_fmt = item.get('format') if isinstance(item.get('format'), str) and item.get('format') else None
-                expected_src = item.get('source_path') if isinstance(item.get('source_path'), str) and item.get('source_path') else None
-                expected_imp = item.get('imported_at') if isinstance(item.get('imported_at'), str) and item.get('imported_at') else None
-                meta, _, code, err_msg = self._inspect_conversation_archive(
-                    cid,
-                    expected_sha256=expected_sha,
-                    expected_byte_size=expected_size,
-                    expected_format=expected_fmt,
-                    expected_source_path=expected_src,
-                    expected_imported_at=expected_imp,
-                )
-                linked_seq = item.get('linked_seq')
-                link_issue = issue_map.get(linked_seq) if is_strict_int(linked_seq) else None
-                row = dict(item)
-                if meta is not None:
-                    row.setdefault('raw_filename', meta.raw_filename)
-                    row['record_count'] = meta.record_count
-                    row['tool_event_count'] = meta.tool_event_count
-                    row['system_event_count'] = meta.system_event_count
-                    row['telemetry_record_count'] = meta.telemetry_record_count
-                    row['has_truncated_source_fields'] = meta.has_truncated_source_fields
-                row['integrity_valid'] = code is None and link_issue is None
-                row['integrity_error'] = err_msg or link_issue or ''
-                enriched.append(row)
+            for item, key in pending_keys:
+                if key in cache:
+                    meta, code, err_msg = cache[key]
+                else:
+                    cid, expected_sha, expected_size, expected_fmt, expected_src, expected_imp = key
+                    meta, _, code, err_msg = self._inspect_conversation_archive(
+                        cid,
+                        expected_sha256=expected_sha or None,
+                        expected_byte_size=expected_size,
+                        expected_format=expected_fmt or None,
+                        expected_source_path=expected_src or None,
+                        expected_imported_at=expected_imp or None,
+                    )
+                enriched.append(_build_row(item, meta, code, err_msg))
             return enriched
 
         return self._read_conversations_synchronized(_enrich_all)
@@ -1169,8 +1342,15 @@ class WorkRecordStore:
                 has_log_file=False,
                 has_head_file=False,
             )
+            conv_cache: dict[
+                tuple[str, str, int | None, str, str, str],
+                tuple[ArchivedConversation | None, str | None, str],
+            ] = {}
         else:
-            result, parsed = self._read_and_verify_synchronized(cleaned, record_dir)
+            result, parsed, _, conv_cache = self._read_and_verify_with_cache_synchronized(
+                cleaned,
+                record_dir,
+            )
         links = derive_conversation_links(parsed)
         link_issues_by_seq = {
             issue.seq: issue.message
@@ -1184,6 +1364,7 @@ class WorkRecordStore:
             'linked_conversations': self._enrich_linked_conversations(
                 links['linked'],
                 link_issues_by_seq=link_issues_by_seq,
+                verified_archive_cache=conv_cache,
             ),
             'conversation_link_history': links['history'],
             'entries': [entry.to_dict() for entry in parsed],
@@ -1351,7 +1532,9 @@ class WorkRecordStore:
                     raise ValueError(
                         f'Conversation archive identifier collision for {conv_id!r} with a different SHA-256 digest.'
                     )
-                # Ensure the archive directory entry is durable on disk even if a prior import failed after os.rename.
+                # Ensure both the archive root and its parent entry in base_dir are durable on disk
+                # even if an earlier import failed after mkdir or os.rename.
+                _fsync_dir(self.base_dir)
                 _fsync_dir(conv_root)
                 return {
                     'conversation': existing_meta.to_dict(),
@@ -1391,6 +1574,7 @@ class WorkRecordStore:
                 _fsync_dir(staging_dir)
                 os.rename(staging_dir, conv_dir)
                 _fsync_dir(conv_root)
+                _fsync_dir(self.base_dir)
             finally:
                 if _lstat_optional(staging_dir) is not None:
                     shutil.rmtree(staging_dir, ignore_errors=True)
@@ -1423,7 +1607,12 @@ class WorkRecordStore:
             raise WorkRecordIntegrityError(msg or f'Archived conversation {cleaned_id!r} failed verification.')
         return raw_bytes
 
-    def list_conversations(self, *, verify_content: bool = True) -> list[dict[str, Any]]:
+    def list_conversations(
+        self,
+        *,
+        verify_content: bool = True,
+        record_link_overrides: dict[str, tuple[bool, set[str]]] | None = None,
+    ) -> list[dict[str, Any]]:
         """List archived conversations with their linked record IDs (read-only).
 
         When ``verify_content=True`` (default), verifies every archived transcript's
@@ -1432,6 +1621,10 @@ class WorkRecordStore:
         discovers conversations from ``meta.json`` + file stat without rehashing transcripts
         and marks intact candidates explicitly unverified (``integrity_valid=None``,
         ``integrity_status='unverified'``).
+
+        Optional ``record_link_overrides`` supplies an already-observed ``(chain_valid, linked_cids)``
+        snapshot for specific record IDs so callers building a project-scoped view derive linked
+        lists, availability filters, and per-row project associations from one chain observation.
         """
         def _scan_archive(root: Path) -> list[dict[str, Any]]:
             dir_fd = _open_ordinary_dir_fd(root, 'Conversation archive directory', allow_missing_tail=True)
@@ -1480,9 +1673,17 @@ class WorkRecordStore:
         if not items:
             return []
 
+        overrides = record_link_overrides or {}
         linked_by_conv: dict[str, list[str]] = {}
         unverified_linked_by_conv: dict[str, list[str]] = {}
-        for rec_id in self.list_record_ids():
+        record_ids = sorted(set(self.list_record_ids()) | set(overrides.keys()))
+        for rec_id in record_ids:
+            if rec_id in overrides:
+                chain_valid, linked_cids = overrides[rec_id]
+                target_map = linked_by_conv if chain_valid else unverified_linked_by_conv
+                for cid in sorted(linked_cids):
+                    target_map.setdefault(cid, []).append(rec_id)
+                continue
             try:
                 validate_identifier(rec_id, 'record')
                 rec_dir = self._record_dir(rec_id)
@@ -1601,13 +1802,15 @@ class WorkRecordStore:
                     pass
             raise
 
-        # Phase 2: commit log -> head -> unlink(pending) per target.
+        # Phase 2: commit log -> head -> unlink(pending) -> fsync(record_dir) per target.
         committed_rids: list[str] = []
         entries_written: list[WorkRecordEntry] = []
         for idx, (rid, record_dir, entry, serialized_line, _, head_payload) in enumerate(prepared):
             log_path = record_dir / LOG_FILENAME
             head_path = record_dir / HEAD_FILENAME
             pending_path = record_dir / PENDING_FILENAME
+            head_committed = False
+            pending_unlinked = False
             try:
                 log_fd = _open_ordinary_file(
                     log_path,
@@ -1622,33 +1825,59 @@ class WorkRecordStore:
                     log_stream.flush()
                     os.fsync(log_stream.fileno())
                 _atomic_write_json(head_path, head_payload)
+                head_committed = True
                 pending_path.unlink()
+                pending_unlinked = True
                 _fsync_dir(record_dir)
                 committed_rids.append(rid)
                 entries_written.append(entry)
             except Exception as exc:
-                # Clean up staged pending.json on unstarted targets while preserving the
-                # failing target's pending.json so recover() can complete or discard it.
-                for _, unstarted_dir, _, _, _, _ in prepared[idx + 1 :]:
+                # Clean up staged pending.json on remaining targets and track whether each
+                # target's pending intent was cleanly removed or remains uncertain on disk.
+                clean_unstarted_rids: list[str] = []
+                cleanup_uncertain_rids: list[str] = []
+                for u_rid, unstarted_dir, _, _, _, _ in prepared[idx + 1 :]:
                     try:
                         (unstarted_dir / PENDING_FILENAME).unlink(missing_ok=True)
                         _fsync_dir(unstarted_dir)
+                        clean_unstarted_rids.append(u_rid)
                     except OSError:
-                        pass
-                if committed_rids:
-                    unstarted_rids = [item[0] for item in prepared[idx + 1 :]]
+                        cleanup_uncertain_rids.append(u_rid)
+                if committed_rids or head_committed or cleanup_uncertain_rids:
                     detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
                     conv_id = str(details.get('conversation_id') or '')
+                    if head_committed and pending_unlinked:
+                        failed_status = 'committed_durability_uncertain'
+                        failed_clause = (
+                            f'{rid!r} committed log and head (pending removed), '
+                            f'but final directory sync failed ({detail})'
+                        )
+                    else:
+                        failed_status = 'failed_pending_recovery'
+                        failed_clause = f'failed on {rid!r} ({detail}, pending recovery)'
+                    parts = [f'Partial multi-record conversation {action_label} ({conv_id}):']
+                    if committed_rids:
+                        parts.append(f'committed {committed_rids};')
+                    parts.append(f'{failed_clause};')
+                    if clean_unstarted_rids:
+                        parts.append(f'unstarted targets {clean_unstarted_rids} were cleared;')
+                    if cleanup_uncertain_rids:
+                        parts.append(
+                            f'targets {cleanup_uncertain_rids} still have uncertain pending cleanup;'
+                        )
+                    parts.append(
+                        f'refresh target state after recovery or retry with resume=True '
+                        f'(CLI: {action_label}-conversation --conversation {conv_id} --resume).'
+                    )
                     raise PartialWorkRecordOperationError(
-                        f'Partial multi-record conversation {action_label}: committed {committed_rids}; '
-                        f'failed on {rid!r} ({detail}, pending recovery); unstarted targets {unstarted_rids} '
-                        f'were not modified. Run recover({rid!r}) and refresh target state to retry only '
-                        f'outstanding targets, or retry with resume=True.',
+                        ' '.join(parts),
                         action=action_label,
                         conversation_id=conv_id,
                         committed_record_ids=committed_rids,
                         failed_record_id=rid,
-                        unstarted_record_ids=unstarted_rids,
+                        unstarted_record_ids=clean_unstarted_rids,
+                        uncertain_record_ids=cleanup_uncertain_rids,
+                        failed_status=failed_status,
                     ) from exc
                 raise
 
@@ -1680,6 +1909,7 @@ class WorkRecordStore:
 
         conv = self.get_conversation(cleaned_cid)
         record_dirs = {rid: self._record_dir(rid) for rid in target_ids}
+        self._assert_distinct_record_dirs(target_ids, record_dirs)
 
         # Read-only preflight before acquiring write locks so rejected targets never create empty lock dirs.
         for rid in target_ids:
@@ -1696,10 +1926,11 @@ class WorkRecordStore:
                         f'Conversation {cleaned_cid} is already linked to work record {rid!r}.'
                     )
 
+        held_lock_inodes: set[tuple[int, int]] = set()
         with contextlib.ExitStack() as stack:
             # Lock in canonical sorted order so concurrent multi-project links cannot deadlock.
             for rid in sorted(target_ids):
-                stack.enter_context(self._write_lock(record_dirs[rid]))
+                stack.enter_context(self._write_lock(record_dirs[rid], held_lock_inodes=held_lock_inodes))
 
             # Re-verify archived copy and preflight EVERY target record under exclusive locks.
             conv = self.get_conversation(cleaned_cid)
@@ -1796,6 +2027,7 @@ class WorkRecordStore:
 
         conv = self.get_conversation(cleaned_cid)
         record_dirs = {rid: self._record_dir(rid) for rid in target_ids}
+        self._assert_distinct_record_dirs(target_ids, record_dirs)
 
         # Read-only preflight before acquiring write locks so unlinked/missing targets never create empty lock dirs.
         lock_candidates: list[str] = []
@@ -1825,9 +2057,10 @@ class WorkRecordStore:
         outstanding_ids: list[str] = []
         entries_written: list[WorkRecordEntry] = []
 
+        held_lock_inodes: set[tuple[int, int]] = set()
         with contextlib.ExitStack() as stack:
             for rid in sorted(lock_candidates):
-                stack.enter_context(self._write_lock(record_dirs[rid]))
+                stack.enter_context(self._write_lock(record_dirs[rid], held_lock_inodes=held_lock_inodes))
 
             conv = self.get_conversation(cleaned_cid)
             verifications: dict[str, VerificationResult] = {}

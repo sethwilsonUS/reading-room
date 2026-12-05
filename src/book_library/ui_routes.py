@@ -27,6 +27,7 @@ from .ui_models import (
     UiError,
     UiResponse,
 )
+from .work_record_web import CONVERSATION_UI_JSON_SCHEMAS
 
 COOKIE = "book_library_csrf"
 NONCE_PLACEHOLDER = "__READING_ROOM_NONCE__"
@@ -214,8 +215,9 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             _, path, endpoint, methods, response_model, response_class, name, operation_id, is_mutation = spec
             extra = None
             if is_mutation:
+                action_schema = deepcopy(CONVERSATION_UI_JSON_SCHEMAS.get(name, _UI_ACTION_SCHEMA))
                 extra = {
-                    "requestBody": {"required": True, "content": {"application/json": {"schema": deepcopy(_UI_ACTION_SCHEMA)}}},
+                    "requestBody": {"required": True, "content": {"application/json": {"schema": action_schema}}},
                     "parameters": [{"in": "header", "name": "X-CSRF-Token", "required": True, "schema": {"type": "string"}}],
                 }
             responses = {status: dict(entry) for status, entry in _UI_ERROR_RESPONSES.items()}
@@ -223,6 +225,9 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
                 responses[400] = {"model": _UI_PAGE_400_MODELS[name]}
             if name in _UI_DISK_GUARD_ROUTES:
                 responses[507] = {"model": UiResponse | UiError}
+            if name in CONVERSATION_UI_JSON_SCHEMAS:
+                responses[413] = {"model": UiError, "description": "Request body too large"}
+                responses[415] = {"model": UiError, "description": "Unsupported request content type"}
             schema_router.add_api_route(
                 path, endpoint, methods=methods,
                 response_model=response_model,
@@ -262,6 +267,9 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             ("/projects/{project_id}/work-record/conversations/import", "post"),
             ("/projects/{project_id}/work-record/conversations/link", "post"),
             ("/projects/{project_id}/work-record/conversations/unlink", "post"),
+            ("/api/ui/projects/{project_id}/work-record/conversations/import", "post"),
+            ("/api/ui/projects/{project_id}/work-record/conversations/link", "post"),
+            ("/api/ui/projects/{project_id}/work-record/conversations/unlink", "post"),
         ):
             op = schema.get("paths", {}).get(activity_path, {}).get(method)
             if isinstance(op, dict) and isinstance(op.get("responses"), dict):

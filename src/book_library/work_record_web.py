@@ -38,14 +38,53 @@ _PROJECT_CONVERSATIONS_RESPONSES: dict[int | str, dict[str, Any]] = {
     400: {'model': UiError, 'description': 'Invalid project identifier or archive state'},
     404: {'model': UiError, 'description': 'Unknown project'},
 }
-_CONVERSATION_MUTATION_RESPONSES: dict[int | str, dict[str, Any]] = {
-    400: {'model': UiError, 'description': 'Invalid conversation path, identifier, or request body'},
-    403: {'model': UiError, 'description': 'CSRF or origin check failed'},
-    404: {'model': UiError, 'description': 'Unknown project or archived conversation'},
-    409: {'model': UiError, 'description': 'Tampered Project work record or conversation archive'},
-    413: {'model': UiError, 'description': 'Request body too large'},
-    415: {'model': UiError, 'description': 'Unsupported request content type'},
+_CONVERSATION_FORM_HTML_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {
+        'description': 'Invalid conversation path, identifier, or request body',
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+    },
+    403: {
+        'description': 'CSRF or origin check failed',
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+    },
+    404: {
+        'description': 'Unknown project or archived conversation',
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+    },
+    409: {
+        'description': 'Tampered Project work record or conversation archive',
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+    },
+    413: {
+        'description': 'Request body too large',
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+    },
+    415: {
+        'description': 'Unsupported request content type',
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+    },
 }
+
+
+def _conversation_json_action_schema(
+    properties: dict[str, dict[str, Any]],
+    required: list[str],
+) -> dict[str, Any]:
+    return {
+        'type': 'object',
+        'title': 'UiAction',
+        'properties': {
+            'fields': {
+                'type': 'object',
+                'properties': {
+                    field_name: {'anyOf': [dict(field_schema), {'type': 'array', 'items': dict(field_schema)}]}
+                    for field_name, field_schema in properties.items()
+                },
+                'required': list(required),
+            },
+        },
+        'required': ['fields'],
+    }
 
 
 def _conversation_form_openapi(
@@ -68,7 +107,7 @@ def _conversation_form_openapi(
                     },
                 },
                 'application/json': {
-                    'schema': deepcopy(UiAction.model_json_schema()),
+                    'schema': _conversation_json_action_schema(properties, required),
                 },
             },
         },
@@ -84,29 +123,46 @@ def _conversation_form_openapi(
     }
 
 
+_IMPORT_CONVERSATION_FIELDS: dict[str, dict[str, Any]] = {
+    'source_path': {'type': 'string', 'maxLength': MAX_SOURCE_PATH},
+    'format': {'type': 'string', 'enum': ['auto', 'antigravity', 'codex'], 'default': 'auto'},
+    'title': {'type': 'string', 'maxLength': MAX_CONVERSATION_TITLE},
+    'note': {'type': 'string', 'maxLength': MAX_LINK_NOTE},
+}
+_LINK_CONVERSATION_FIELDS: dict[str, dict[str, Any]] = {
+    'conversation_id': {'type': 'string', 'maxLength': 64},
+    'note': {'type': 'string', 'maxLength': MAX_LINK_NOTE},
+}
+_UNLINK_CONVERSATION_FIELDS: dict[str, dict[str, Any]] = {
+    'conversation_id': {'type': 'string', 'maxLength': 64},
+    'reason': {'type': 'string', 'maxLength': MAX_LINK_NOTE},
+}
 _IMPORT_CONVERSATION_OPENAPI = _conversation_form_openapi(
-    {
-        'source_path': {'type': 'string', 'maxLength': MAX_SOURCE_PATH},
-        'format': {'type': 'string', 'enum': ['auto', 'antigravity', 'codex'], 'default': 'auto'},
-        'title': {'type': 'string', 'maxLength': MAX_CONVERSATION_TITLE},
-        'note': {'type': 'string', 'maxLength': MAX_LINK_NOTE},
-    },
+    _IMPORT_CONVERSATION_FIELDS,
     required=['source_path'],
 )
 _LINK_CONVERSATION_OPENAPI = _conversation_form_openapi(
-    {
-        'conversation_id': {'type': 'string', 'maxLength': 64},
-        'note': {'type': 'string', 'maxLength': MAX_LINK_NOTE},
-    },
+    _LINK_CONVERSATION_FIELDS,
     required=['conversation_id'],
 )
 _UNLINK_CONVERSATION_OPENAPI = _conversation_form_openapi(
-    {
-        'conversation_id': {'type': 'string', 'maxLength': 64},
-        'reason': {'type': 'string', 'maxLength': MAX_LINK_NOTE},
-    },
+    _UNLINK_CONVERSATION_FIELDS,
     required=['conversation_id'],
 )
+CONVERSATION_UI_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
+    'ui_import_work_record_conversation': _conversation_json_action_schema(
+        _IMPORT_CONVERSATION_FIELDS,
+        required=['source_path'],
+    ),
+    'ui_link_work_record_conversation': _conversation_json_action_schema(
+        _LINK_CONVERSATION_FIELDS,
+        required=['conversation_id'],
+    ),
+    'ui_unlink_work_record_conversation': _conversation_json_action_schema(
+        _UNLINK_CONVERSATION_FIELDS,
+        required=['conversation_id'],
+    ),
+}
 
 
 def register_work_record_routes(app, library, page, form, call, identifier):
@@ -309,7 +365,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
 
     @app.post(
         '/projects/{project_id}/work-record/conversations/import',
-        responses=deepcopy(_CONVERSATION_MUTATION_RESPONSES),
+        responses=deepcopy(_CONVERSATION_FORM_HTML_RESPONSES),
         openapi_extra=deepcopy(_IMPORT_CONVERSATION_OPENAPI),
     )
     async def import_work_record_conversation(request: Request, project_id: str):
@@ -344,7 +400,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
 
     @app.post(
         '/projects/{project_id}/work-record/conversations/link',
-        responses=deepcopy(_CONVERSATION_MUTATION_RESPONSES),
+        responses=deepcopy(_CONVERSATION_FORM_HTML_RESPONSES),
         openapi_extra=deepcopy(_LINK_CONVERSATION_OPENAPI),
     )
     async def link_work_record_conversation(request: Request, project_id: str):
@@ -370,7 +426,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
 
     @app.post(
         '/projects/{project_id}/work-record/conversations/unlink',
-        responses=deepcopy(_CONVERSATION_MUTATION_RESPONSES),
+        responses=deepcopy(_CONVERSATION_FORM_HTML_RESPONSES),
         openapi_extra=deepcopy(_UNLINK_CONVERSATION_OPENAPI),
     )
     async def unlink_work_record_conversation(request: Request, project_id: str):
@@ -408,7 +464,10 @@ def register_work_record_routes(app, library, page, form, call, identifier):
 
     @app.get('/api/work-record/conversations', responses=deepcopy(_CONVERSATION_LIST_RESPONSES))
     async def api_work_record_conversations() -> Any:
-        return await call('list_work_record_conversations')
+        try:
+            return await call('list_work_record_conversations')
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
 
     @app.get('/api/projects/{project_id}/work-record')
     async def api_project_work_record(project_id: str) -> Any:
@@ -426,6 +485,8 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             return await call('list_work_record_conversations', project_id=identifier(project_id))
         except ProjectNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
 
     @app.get('/api/projects/{project_id}/work-record/verify')
     async def api_verify_work_record(project_id: str) -> Any:
