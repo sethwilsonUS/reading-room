@@ -173,10 +173,10 @@ Local agents—including **Antigravity (Gemini)**, **Codex**, and **Claude Code*
    ./bin/library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_NAME" --json
    ```
 
-2. Keep `LIBRARY_PROJECT` and `LIBRARY_AGENT_NAME` exported—or pass `--project` and `--agent-name`—on `search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`, `cite-selection`, `create-selection`, `selection`, `annotate` (`--origin codex --status provisional`), `usage record`, and `usage list`. Of those, `search`, `read`, `contents`, `read-unit`, `cite*`, `create-selection`, `selection`, `annotate`, and `usage record` automatically log attributed `ai_assistance` entries (plus checkpoint `agent_policy_refusal` entries) when the project's work record is enabled; exporting both variables also binds `status`, `books`, `browse`, `book`, `project show`, `work-record show`, `work-record list-conversations`, `usage list`, `correction show|preview|set|evidence`, and author-only governance guards (policy-checked and excerpt-bounded without appending allowed timeline entries).
+2. Keep `LIBRARY_PROJECT` and `LIBRARY_AGENT_NAME` exported—or pass `--project` and `--agent-name`—on `search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`, `cite-selection`, `create-selection`, `selection`, `annotate` (`--origin codex --status provisional`), `usage record`, and `usage list`. Of those, `search`, `read`, `contents`, `read-unit`, `cite*`, `create-selection`, `selection`, `annotate`, and `usage record` automatically log attributed `ai_assistance` entries (plus checkpoint `agent_policy_refusal` entries) when the project's work record is enabled; exporting both variables also binds `status`, `books`, `browse`, `book`, `project show`, `work-record show`, `work-record list-conversations`, `usage list`, read-only aggregate `eval status|baseline|report`, `correction show|preview|set|evidence`, and author-only governance guards (policy-checked and excerpt-bounded without appending allowed timeline entries).
 3. Agent-mode search defaults to wholly local exact-text retrieval (`--exact`) with zero paid requests unless `--semantic` or `--engine openai` is explicitly requested, authorized, and permitted by Project AI policy.
 4. Sources marked **Local only** (and projects with narrowing `--ai-restrictions` caps) are capped to `max_excerpt_chars` / `max_excerpt_blocks` (default 600 characters / 3 blocks, configurable by the author via `./bin/library agent policy configure`) and refuse continuation offsets/cursors or oversized selections with exit code `1` and `code: "policy_refused"`. Top-level `bounded: true` / `bound_reason` markers appear on `search`, `read`, `read-unit`, `contents`, `cite*`, `create-selection`, `selection`, `usage record`, `work-record show`, `correction show`, and `correction preview` (and on the refreshed `review` returned by `correction set|evidence`); `status`, `books`/`browse`/`book`, `usage list` (per-item), and `project show` (nested `usage_entries`/`work_record`) scrub or bound nested fields without adding a top-level `bounded` key.
-5. Governance, author-attestation, and paid-authorization commands (`agent policy configure`, all `course`/`series`/`project` mutations including `--retain-until`/`--clear-retain-until`, `work-record` mutations and `export` including `redact`, `unredact`, and `delete`, `ai-permission set`, `budget configure`, `semantic|review enable|disable`, `intake` mutations, `sync` without `--exact`, `focus set`, `taxonomy set`, `usage import`, non-provisional `annotate`, and `correction unset|decide|recommendation|apply|discard|rebase` or `--verified yes`) are author-only and fail closed when `LIBRARY_AGENT_NAME` (or `--agent-name`) is set. Inspect effective project rules with `./bin/library project ai-policy PROJECT_ID --json`, and verify multi-host attribution with `./bin/library work-record verify PROJECT_ID --json`.
+5. Governance, author-attestation, and paid-authorization commands (`agent policy configure`, all `course`/`series`/`project` mutations including `--retain-until`/`--clear-retain-until`, `work-record` mutations and `export` including `redact`, `unredact`, and `delete`, `ai-permission set`, `budget configure`, `semantic|review enable|disable`, `intake` mutations, `sync` without `--exact`, `focus set`, `taxonomy set`, `usage import`, `eval extract|list|show|add|judge|review|run`, `eval baseline --import|--from-file`, non-provisional `annotate`, and `correction unset|decide|recommendation|apply|discard|rebase` or `--verified yes`) are author-only and fail closed when `LIBRARY_AGENT_NAME` (or `--agent-name`) is set. Inspect effective project rules with `./bin/library project ai-policy PROJECT_ID --json`, and verify multi-host attribution with `./bin/library work-record verify PROJECT_ID --json`.
 
 See [Agent CLI and skills](codex.md) for host-specific skill setup and rules.
 
@@ -194,3 +194,20 @@ A CLI example for an inspected work linked to a Project:
 ```
 
 Keep this history separate from book content and metadata. It is private research information, included in your library backup and excluded from public bug reports.
+
+## Evaluate retrieval privately
+
+You can maintain a private golden query set inside your library's `.library/evaluation/` directory to compare search engines consistently without exposing private queries or triggering unexpected paid API calls:
+
+```sh
+./bin/library eval status --json
+./bin/library eval extract --limit 100 --json
+./bin/library eval review
+./bin/library eval baseline --import --json
+./bin/library eval run --engine exact --json
+./bin/library eval report
+```
+
+`eval extract` gathers candidate questions from private query-cache metadata (and optional `--include-pilot` or local `--source` files) and pools local candidate passages without making paid provider requests. You can spot-check and approve relevance judgments either in the terminal (`library eval review`) or in the Reading Room interface at **Library status → Open retrieval evaluation** (`/evaluation`). Both share the same private golden-set file.
+
+`eval baseline --import` imports aggregate metrics from an existing frozen pilot (`pilot/evaluation.json`) strictly read-only without modifying pilot files or rerunning pilot models. `eval run` reports top-k hit rates, MRR, per-query-type breakdowns, deterministic bootstrap confidence intervals, and latency statistics, defaulting to cached-only mode so OpenAI evaluations make zero new paid requests unless `--allow-paid` is passed explicitly.

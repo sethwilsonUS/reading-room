@@ -12,11 +12,13 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import contextlib
+import contextvars
 import errno
 import hashlib
 import heapq
 import inspect
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -62,6 +64,8 @@ from .storage import atomic_json, connect, now, open_sqlite, read_json, stable, 
 
 SCHEMA_VERSION = 1
 MAX_OPEN_WINDOW_SHARDS = 16
+_CACHED_ONLY_QUERIES: contextvars.ContextVar[bool] = contextvars.ContextVar('semantic_cached_only_queries', default=False)
+_ALLOW_PAID_QUERIES: contextvars.ContextVar[bool] = contextvars.ContextVar('semantic_allow_paid_queries', default=True)
 
 SHARD_WINDOW_SCHEMA = '''
 PRAGMA page_size=2048;
@@ -93,6 +97,33 @@ class ExactGenerationChanged(RuntimeError):
 
 class SemanticPermissionChanged(ValueError):
     """Source AI permission exclusions changed during semantic processing."""
+
+
+class CachedQueryMissing(ValueError):
+    """Cached-only semantic search found no stored vector and made no provider request."""
+
+
+@contextlib.contextmanager
+def cached_only_queries(enabled: bool = True):
+    """Restrict semantic_library.search to already-cached query vectors in this context."""
+    token = _CACHED_ONLY_QUERIES.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _CACHED_ONLY_QUERIES.reset(token)
+
+
+@contextlib.contextmanager
+def paid_queries_allowed(allowed: bool = False):
+    """Control whether semantic_library.search and shared paid OpenAI/budget paths may run in this context."""
+    from .budget import paid_requests_allowed
+
+    token = _ALLOW_PAID_QUERIES.set(bool(allowed))
+    try:
+        with paid_requests_allowed(bool(allowed)):
+            yield
+    finally:
+        _ALLOW_PAID_QUERIES.reset(token)
 
 
 def _accepts_engine_kwarg(fn) -> bool:
@@ -3299,29 +3330,174 @@ def _embed_batch(lib, engine, snapshot, cache, config, batch, scope, *, should_c
         _put_vectors(cache, [r[0] for r in part], vectors, config['dimensions'], 'full library')
 
 
-def _query_vector(lib, root: Path, engine: str, config: dict[str, Any], expected_dimensions: int, query: str) -> np.ndarray:
-    cache = root / 'queries' / provider.canonical_hash(config)
-    key = provider.canonical_hash({'query': query, 'kind': 'query', 'config': config}) + '.npy'
-    with writer(cache):
-        path = cache / key
-        if path.exists():
-            matrix = provider._load_vectors(path, 1, expected_dimensions)
+_NON_ORDINARY_CACHE_ERRNOS = frozenset(
+    err
+    for name in ('ELOOP', 'EISDIR', 'ENOTDIR', 'ENXIO')
+    if (err := getattr(errno, name, None)) is not None
+)
+
+
+def _ordinary_cached_vector(
+    base: Path,
+    dir_parts: tuple[str, ...],
+    filename: str,
+    *,
+    label: str = 'Semantic query cache',
+) -> Path | None:
+    """Return an ordinary cached vector path or None ONLY on confirmed FileNotFoundError.
+
+    Symlinks, FIFOs, directories, and permission/I/O errors raise ValueError so callers
+    never confuse an unreadable paid cache with a cache miss and double-charge.
+    """
+    cur = base
+    try:
+        st = os.lstat(cur)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno in _NON_ORDINARY_CACHE_ERRNOS:
+            raise ValueError(f'{label} directory must be an ordinary directory.') from None
+        raise ValueError(f'{label} directory is not accessible.') from None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f'{label} directory must be an ordinary directory.')
+    for part in dir_parts:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno in _NON_ORDINARY_CACHE_ERRNOS:
+                raise ValueError(f'{label} directory must be an ordinary directory.') from None
+            raise ValueError(f'{label} directory is not accessible.') from None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f'{label} directory must be an ordinary directory.')
+    target = cur / filename
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno in _NON_ORDINARY_CACHE_ERRNOS:
+            raise ValueError(f'{label} file must be an ordinary file.') from None
+        raise ValueError(f'{label} file is not accessible.') from None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f'{label} file must be an ordinary file.')
+    return target
+
+
+def _assert_ordinary_cache_dir(path: Path, label: str) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        if exc.errno in _NON_ORDINARY_CACHE_ERRNOS:
+            raise ValueError(f'{label} must be an ordinary directory.') from None
+        raise ValueError(f'{label} is not accessible.') from None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f'{label} must be an ordinary directory.')
+
+
+def _assert_ordinary_cache_file(path: Path, label: str) -> bool:
+    """Return True if path exists as an ordinary regular file, False if missing; raise on symlink/FIFO/dir/inaccessible."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        if exc.errno in _NON_ORDINARY_CACHE_ERRNOS:
+            raise ValueError(f'{label} must be an ordinary file.') from None
+        raise ValueError(f'{label} is not accessible.') from None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f'{label} must be an ordinary file.')
+    return True
+
+
+def _record_cached_query(cache_dir, key_stem, query, engine, config_hash):
+    """Record private query metadata beside a cached query vector (best-effort on filesystem errors)."""
+    try:
+        meta_path = cache_dir / (key_stem + '.json')
+        _assert_ordinary_cache_dir(cache_dir.parent, 'Semantic query cache directory')
+        _assert_ordinary_cache_dir(cache_dir, 'Semantic query cache directory')
+        if _assert_ordinary_cache_file(meta_path, 'Semantic query cache metadata'):
+            return
+        atomic_json(meta_path, {
+            'schema_version': 1,
+            'query': query,
+            'query_hash': key_stem,
+            'engine': engine,
+            'config_hash': config_hash,
+            'cached_at': now(),
+        })
+    except (OSError, ValueError, UnicodeEncodeError) as exc:
+        logging.getLogger(__name__).warning('Query cache metadata sidecar write skipped (%s).', type(exc).__name__)
+
+
+def _query_vector(
+    lib,
+    root: Path,
+    engine: str,
+    config: dict[str, Any],
+    expected_dimensions: int,
+    query: str,
+    *,
+    cached_only: bool = False,
+    allow_paid: bool = True,
+) -> np.ndarray:
+    config_hash = provider.canonical_hash(config)
+    queries_root = root / 'queries'
+    cache = queries_root / config_hash
+    key_stem = provider.canonical_hash({'query': query, 'kind': 'query', 'config': config})
+    key = key_stem + '.npy'
+    from .budget import paid_requests_are_allowed
+
+    allow_paid_now = bool(allow_paid and _ALLOW_PAID_QUERIES.get() and paid_requests_are_allowed())
+    use_cached_only = bool(cached_only or _CACHED_ONLY_QUERIES.get() or (engine == 'openai' and not allow_paid_now))
+    if use_cached_only:
+        cached_path = _ordinary_cached_vector(root, ('queries', config_hash), key, label='Semantic query cache')
+        if cached_path is not None:
+            matrix = provider._load_vectors(cached_path, 1, expected_dimensions)
         else:
-            pilot_path = lib.state / 'pilot' / engine / 'queries' / provider.canonical_hash(config) / key
-            if pilot_path.exists():
-                matrix = provider._load_vectors(pilot_path, 1, expected_dimensions)
+            pilot_cached = _ordinary_cached_vector(lib.state, ('pilot', engine, 'queries', config_hash), key, label='Pilot query cache')
+            if pilot_cached is not None:
+                matrix = provider._load_vectors(pilot_cached, 1, expected_dimensions)
             else:
-                _approved(lib, engine)
-                matrix = provider.embed_local([query], kind='query') if engine == 'local' else provider.embed_openai(lib.state, [query], scope='monthly')
-            provider._save_vectors(path, provider._validate_vectors(matrix, 1, expected_dimensions))
+                raise CachedQueryMissing(
+                    'No cached semantic query embedding is available for this query; '
+                    'cached-only mode makes no provider requests.'
+                )
+    else:
+        _assert_ordinary_cache_dir(root, 'Semantic cache directory')
+        _assert_ordinary_cache_dir(queries_root, 'Semantic query cache directory')
+        _assert_ordinary_cache_dir(cache, 'Semantic query cache directory')
+        _assert_ordinary_cache_file(cache / 'writer.lock', 'Semantic query cache lock file')
+        with writer(cache):
+            path = cache / key
+            if _assert_ordinary_cache_file(path, 'Semantic query cache file'):
+                matrix = provider._load_vectors(path, 1, expected_dimensions)
+            else:
+                pilot_cached = _ordinary_cached_vector(lib.state, ('pilot', engine, 'queries', config_hash), key, label='Pilot query cache')
+                if pilot_cached is not None:
+                    matrix = provider._load_vectors(pilot_cached, 1, expected_dimensions)
+                else:
+                    _approved(lib, engine)
+                    if engine == 'openai' and not allow_paid_now:
+                        raise CachedQueryMissing(
+                            'No cached semantic query embedding is available for this query; '
+                            'cached-only mode makes no provider requests.'
+                        )
+                    matrix = provider.embed_local([query], kind='query') if engine == 'local' else provider.embed_openai(lib.state, [query], scope='monthly')
+                provider._save_vectors(path, provider._validate_vectors(matrix, 1, expected_dimensions))
+            _record_cached_query(cache, key_stem, query, engine, config_hash)
     return matrix[0]
 
 
-def search(lib, query, *, limit=60):
+def search(lib, query, *, limit=60, cached_only=False, allow_paid=True):
     """Query the approved full index; callers retain exact-search fallback."""
     root = _root(lib)
     with semantic_reader(root, create=root.exists()):
-        return _search(lib, query, limit=limit)
+        return _search(lib, query, limit=limit, cached_only=cached_only, allow_paid=allow_paid)
 
 
 def _search_sharded(
@@ -3335,6 +3511,8 @@ def _search_sharded(
     limit: int,
     *,
     restricted_works: set[str] | None = None,
+    cached_only: bool = False,
+    allow_paid: bool = True,
 ):
     try:
         validated = validate_sharded_manifest(info)
@@ -3372,7 +3550,16 @@ def _search_sharded(
             raise ValueError('The semantic index does not match its published generation; rebuild it.') from None
         shard_specs.append((wid, idx_path, win_path, int(entry['windows'])))
 
-    q_vec = _query_vector(lib, root, engine, config, expected_dimensions, query)
+    q_vec = _query_vector(
+        lib,
+        root,
+        engine,
+        config,
+        expected_dimensions,
+        query,
+        cached_only=cached_only,
+        allow_paid=allow_paid,
+    )
     limit = max(1, min(int(limit), 200))
     per_shard_k = max(100, limit * 5)
 
@@ -3442,10 +3629,14 @@ def _search_sharded(
     return result
 
 
-def _search(lib, query, *, limit=60):
+def _search(lib, query, *, limit=60, cached_only=False, allow_paid=True):
     engine, _ = _approved(lib)
     if not isinstance(query, str) or not query.strip() or len(query) > 1500:
         raise ValueError('Enter a semantic query of 1–1500 characters.')
+    try:
+        query.encode('utf-8')
+    except UnicodeEncodeError:
+        raise ValueError('Enter a valid UTF-8 semantic query.') from None
     root = _root(lib)
     info = _current(lib)
     if info.get('engine') != engine:
@@ -3455,7 +3646,7 @@ def _search(lib, query, *, limit=60):
     expected_dimensions = provider.LOCAL_DIMENSIONS if engine == 'local' else provider.OPENAI_DIMENSIONS
     if config.get('engine') != engine or config.get('model') != expected_model or config.get('dimensions') != expected_dimensions:
         raise ValueError('Semantic embedding configuration is invalid; rebuild before querying.')
-    if engine == 'local' and config.get('model_revision') != provider.local_revision():
+    if engine == 'local' and not (cached_only or _CACHED_ONLY_QUERIES.get()) and config.get('model_revision') != provider.local_revision():
         raise ValueError('The local model revision changed; rebuild semantic indexing.')
     if not info.get('windows'):
         return []
@@ -3471,6 +3662,8 @@ def _search(lib, query, *, limit=60):
             query,
             limit,
             restricted_works=restricted_works,
+            cached_only=cached_only,
+            allow_paid=allow_paid,
         )
     indexed_work_ids = _valid_work_id_set(info.get('work_ids'), allow_empty=False)
     if indexed_work_ids is not None:
@@ -3489,7 +3682,16 @@ def _search(lib, query, *, limit=60):
     try:
         if index.ndim != expected_dimensions or len(index) != info['windows']:
             raise ValueError('The semantic index does not match its published generation; rebuild it.')
-        q_vec = _query_vector(lib, root, engine, config, expected_dimensions, query)
+        q_vec = _query_vector(
+            lib,
+            root,
+            engine,
+            config,
+            expected_dimensions,
+            query,
+            cached_only=cached_only,
+            allow_paid=allow_paid,
+        )
         limit = max(1, min(int(limit), 200))
         total_windows = info['windows']
         candidate_k = min(total_windows, max(100, limit * 5))

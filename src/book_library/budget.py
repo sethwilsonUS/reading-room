@@ -1,10 +1,63 @@
 """Library-only cost reservations. Unknown outcomes remain charged conservatively."""
 from __future__ import annotations
+import contextlib
+import contextvars
 from decimal import Decimal
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from .storage import writer, jsonl, append_jsonl, now, uid
 from .public_config import budget_settings, require_budget
+
+_PAID_REQUEST_COUNTER: contextvars.ContextVar[tuple[dict[str, int], ...]] = contextvars.ContextVar(
+    'budget_paid_request_counter',
+    default=(),
+)
+_PAID_REQUESTS_ALLOWED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    'budget_paid_requests_allowed',
+    default=True,
+)
+
+
+class PaidRequestsDisabledError(RuntimeError):
+    """Raised when a paid provider request or budget reservation is attempted in no-paid mode."""
+
+
+@contextlib.contextmanager
+def paid_requests_allowed(allowed: bool = False):
+    """Control whether paid budget reservations and provider calls may run in this execution context."""
+    token = _PAID_REQUESTS_ALLOWED.set(bool(allowed))
+    try:
+        yield
+    finally:
+        _PAID_REQUESTS_ALLOWED.reset(token)
+
+
+def paid_requests_are_allowed() -> bool:
+    return bool(_PAID_REQUESTS_ALLOWED.get())
+
+
+def require_paid_requests_allowed(operation: str = 'Paid provider request') -> None:
+    if not _PAID_REQUESTS_ALLOWED.get():
+        raise PaidRequestsDisabledError(
+            f'{operation} is disabled in cached-only / no-paid mode; no budget reservation or provider request was sent.'
+        )
+
+
+@contextlib.contextmanager
+def track_requests():
+    """Count paid reservations initiated within this execution context only (nestable)."""
+    counter = {'requests': 0}
+    stack = _PAID_REQUEST_COUNTER.get()
+    token = _PAID_REQUEST_COUNTER.set((*stack, counter))
+    try:
+        yield counter
+    finally:
+        _PAID_REQUEST_COUNTER.reset(token)
+
+
+def _record_context_request():
+    for counter in _PAID_REQUEST_COUNTER.get():
+        counter['requests'] += 1
 
 RATE_PER_MILLION=Decimal('0.13')  # text-embedding-3-large; verified 2026-10-30
 CAPS={'pilot':Decimal('10'),'initial':Decimal('50'),'monthly':Decimal('25')}
@@ -60,6 +113,7 @@ class Budget:
             if e['kind']=='settle': settlements[e['request_id']]=Decimal(e['dollars'])
         return sum((settlements.get(k,v) for k,v in reservations.items()),Decimal('0'))
     def reserve(self,tokens,scope='pilot',initial_approved=False,*,before_reserve=None):
+        require_paid_requests_allowed('Budget reservation')
         if not isinstance(tokens,int) or tokens<0: raise ValueError('Token reservation must be a nonnegative integer.')
         if scope not in CAPS: raise ValueError('Unknown budget scope.')
         if scope=='initial' and not initial_approved: raise BudgetExceeded('Full build awaits an explicit engine choice and authorization.')
@@ -67,11 +121,13 @@ class Budget:
         estimate=Decimal(int(tokens))*RATE_PER_MILLION/Decimal(1_000_000)
         period=self.period(scope)
         with writer(self.state):
+            require_paid_requests_allowed('Budget reservation')
             if before_reserve is not None:
                 before_reserve()
             spent=self._spent(scope,period)
             if spent+estimate>self._caps()[scope]: raise BudgetExceeded(f'{scope} ceiling would be exceeded; exact search remains available.')
             rid=uid('request'); append_jsonl(self.path,{'kind':'reserve','request_id':rid,'scope':scope,'period':period,'tokens':int(tokens),'dollars':str(estimate),'model':'text-embedding-3-large','created_at':now()})
+            _record_context_request()
         return {'id':rid,'scope':scope,'period':period,'reserved_tokens':int(tokens)}
     def settle(self,reservation,actual_tokens):
         if not isinstance(actual_tokens,int) or actual_tokens<0: raise ValueError('Actual tokens must be a nonnegative integer.')
@@ -87,6 +143,7 @@ class Budget:
 
     def reserve_review(self, stages=None, *, before_reserve=None):
         """Reserve all possible stages atomically against the existing monthly cap."""
+        require_paid_requests_allowed('AI metadata review budget reservation')
         require_budget(self.state)
         if stages is None:
             stages = list(REVIEW_STAGE_HOLDS)
@@ -96,6 +153,7 @@ class Budget:
         reserve = sum(holds.values(), Decimal('0'))
         period = self.period('monthly')
         with writer(self.state):
+            require_paid_requests_allowed('AI metadata review budget reservation')
             if before_reserve is not None:
                 before_reserve()
             if self._spent('monthly', period) + reserve > self._caps()['monthly']:
@@ -104,6 +162,7 @@ class Budget:
             append_jsonl(self.path, {'kind': 'reserve', 'request_id': rid, 'scope': 'monthly', 'period': period,
                 'dollars': str(reserve), 'model': REVIEW_MODEL, 'rate_version': REVIEW_RATE_VERSION,
                 'purpose': 'correction_review', 'stage_holds': {key: str(value) for key, value in holds.items()}, 'created_at': now()})
+            _record_context_request()
         return {'id': rid, 'scope': 'monthly', 'period': period, 'reserved_dollars': str(reserve)}
 
     def begin_review_stage(self, reservation, stage, *, before_start=None):

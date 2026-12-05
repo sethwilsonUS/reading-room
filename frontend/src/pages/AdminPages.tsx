@@ -1012,6 +1012,18 @@ export function StatusPage() {
           </dl>
         </section>
       )}
+      <section aria-labelledby="evaluation-link-heading">
+        <h2 id="evaluation-link-heading">Retrieval evaluation</h2>
+        <p>
+          Review your private golden query set, spot-check relevance judgments, and compare search
+          engines without making paid requests.
+        </p>
+        <p>
+          <Link className="button secondary" to="/evaluation">
+            Open retrieval evaluation
+          </Link>
+        </p>
+      </section>
     </>
   );
 }

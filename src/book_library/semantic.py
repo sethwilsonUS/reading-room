@@ -178,6 +178,9 @@ def _authorize_openai_request(state, scope):
 
 def dispatch_embed_openai(fn, state, texts, *, scope='pilot', source_file_ids=None, source_work_ids=None):
     """Invoke embed_openai with source permission bindings when the callable supports them."""
+    from .budget import require_paid_requests_allowed
+
+    require_paid_requests_allowed('OpenAI semantic embedding')
     params = inspect.signature(fn).parameters
     accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
     extra = {}
@@ -189,6 +192,9 @@ def dispatch_embed_openai(fn, state, texts, *, scope='pilot', source_file_ids=No
 
 
 def embed_openai(state, texts, scope='pilot', *, source_file_ids=None, source_work_ids=None):
+    from .budget import require_paid_requests_allowed
+
+    require_paid_requests_allowed('OpenAI semantic embedding')
     from openai import OpenAI
     import tiktoken
     from .ai_permissions import (
@@ -198,6 +204,7 @@ def embed_openai(state, texts, scope='pilot', *, source_file_ids=None, source_wo
     )
 
     def check_sources():
+        require_paid_requests_allowed('OpenAI semantic embedding')
         if (source_file_ids is not None or source_work_ids is not None) and not source_file_ids and not source_work_ids:
             raise ExternalAIProhibitedError(
                 'Cannot verify AI processing permission for OpenAI semantic embedding with empty source bindings.'
@@ -442,7 +449,13 @@ def semantic_search(lib, query, engine, limit=60, scope='monthly'):
         if path.exists():
             vector = _load_vectors(path, 1, config['dimensions'])[0]
         else:
-            matrix = embed_local([query], kind='query') if engine == 'local' else embed_openai(lib.state, [query], scope=scope)
+            if engine == 'local':
+                matrix = embed_local([query], kind='query')
+            else:
+                from .budget import require_paid_requests_allowed
+
+                require_paid_requests_allowed('OpenAI semantic query embedding')
+                matrix = embed_openai(lib.state, [query], scope=scope)
             matrix = _validate_vectors(matrix, 1, config['dimensions'])
             _save_vectors(path, matrix)
             vector = matrix[0]
