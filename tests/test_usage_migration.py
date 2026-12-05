@@ -1584,8 +1584,8 @@ def test_crash_recovery_for_interrupted_apply_and_rollback(tmp_path, monkeypatch
     monkeypatch.setattr(um, '_atomic_bytes', real_atomic_bytes)
 
     bak8_dir = next((lib8.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME).iterdir())
-    # Edit usage.jsonl so bak8 is a diverged 'applying' backup requiring --force rollback.
-    lib8.record_usage({'kind': 'used', 'project': 'diverged-edit', 'evidence': 'E_div'})
+    # Externally append to usage.jsonl (out-of-band edit) so bak8 is a diverged 'applying' backup requiring --force rollback.
+    _seed_events(lib8, [{'id': 'div_ext_8', 'kind': 'used', 'project': 'diverged-edit', 'evidence': 'E_div'}])
 
     def crash_on_manifest_failed_reverted(path: Path, data) -> None:
         if path.name == 'manifest.json' and isinstance(data, dict) and data.get('status') == 'failed_reverted':
@@ -3204,3 +3204,326 @@ def test_author_only_cli_json_depth_and_retention_pending_delete_interop(tmp_pat
 
     rb_ret = lib_ret.rollback_usage_migration(force=True)
     assert rb_ret['rolled_back'] is True
+
+
+def test_rollback_generation_monotonicity_orphan_guard_and_write_path_recovery(tmp_path, monkeypatch):
+    """Forced rollback preserves monotonic work_record_generation, ordinary rollback guards migration-created work records, and ordinary writes recover interrupted migrations."""
+    import book_library.usage_migration as um
+    from book_library.work_record import Actor
+
+    # 1. Forced rollback preserves work_record_generation monotonically so retrying a pre-deletion
+    #    tracked usage event never resurrects a confirmed deleted work record.
+    lib_gen = Library(tmp_path / 'monotonic_gen')
+    c_gen = lib_gen.create_course(term='Fall 2027', title='Ethics')
+    p_gen = lib_gen.create_project(title='Tracked Essay', course_id=c_gen['id'])
+    tracked_event = {
+        'kind': 'inspected',
+        'title': 'Primary Source',
+        'evidence': 'Initial tracked use.',
+        'project_id': p_gen['id'],
+        'request_id': 'req_monotonic_001',
+    }
+    first_use = lib_gen.record_usage(tracked_event)
+    assert first_use.get('work_record_entry') is not None
+    _seed_events(lib_gen, [
+        {'id': 'u_leg_gen', 'kind': 'inspected', 'title': 'Legacy Note', 'project': 'old-seminar'},
+    ])
+    prop_gen = lib_gen.propose_usage_migration()
+    app_gen = lib_gen.apply_usage_migration(prop_gen['plan_relative_path'], confirm=True)
+    assert app_gen['applied'] is True
+
+    # Confirm work-record deletion on p_gen -> increments work_record_generation to 1.
+    deleted = lib_gen.delete_work_record(
+        p_gen['id'],
+        confirm=True,
+        confirm_project_id=p_gen['id'],
+        acknowledge_retention_risk=True,
+    )
+    assert deleted['deleted'] is True
+    store_before_rb = json.loads((lib_gen.state / PROJECTS_STORE_FILENAME).read_text(encoding='utf-8'))
+    assert store_before_rb['projects'][p_gen['id']]['work_record_generation'] == 1
+
+    # Forced rollback restores pre-migration usage.jsonl & projects.json while preserving work_record_generation == 1.
+    rb_gen = lib_gen.rollback_usage_migration(force=True)
+    assert rb_gen['rolled_back'] is True
+    store_after_rb = json.loads((lib_gen.state / PROJECTS_STORE_FILENAME).read_text(encoding='utf-8'))
+    assert store_after_rb['projects'][p_gen['id']]['work_record_generation'] == 1
+
+    # Idempotent repeat rollback still returns already_rolled_back=True when generation was preserved.
+    rb_gen_repeat = lib_gen.rollback_usage_migration()
+    assert rb_gen_repeat['already_rolled_back'] is True
+
+    # Retrying the original tracked usage request MUST NOT resurrect the deleted work-record entry.
+    retried = lib_gen.record_usage(tracked_event)
+    assert retried.get('duplicate') is True
+    assert retried.get('work_record_entry') is None
+    assert lib_gen.project_work_record(p_gen['id'])['entries'] == []
+    assert not (lib_gen.state / 'work-records' / p_gen['id'] / 'entries.jsonl').exists()
+
+    # 2. Ordinary rollback refuses to remove a migration-created project that has subsequent work-record activity.
+    lib_orph = Library(tmp_path / 'orphan_guard')
+    c_orph = lib_orph.create_course(term='Spring 2028', title='History')
+    _seed_events(lib_orph, [
+        {'id': 'u_o1', 'kind': 'inspected', 'title': 'Draft Source', 'project': 'course-draft-label'},
+    ])
+    prop_orph = lib_orph.propose_usage_migration()
+    plan_orph = json.loads(Path(prop_orph['plan_path']).read_text(encoding='utf-8'))
+    plan_orph['mappings'][0]['target'] = {
+        'parent_type': 'course',
+        'course_id': c_orph['id'],
+        'project_title': 'Created Course Project',
+    }
+    Path(prop_orph['plan_path']).write_text(json.dumps(plan_orph, indent=2) + '\n', encoding='utf-8')
+    app_orph = lib_orph.apply_usage_migration(prop_orph['plan_relative_path'], confirm=True)
+    created_pid = app_orph['receipt']['created_project_ids'][0]
+
+    # Positive control: pristine migration-created project (only opening work_record_enabled) rolls back cleanly.
+    rb_pristine = lib_orph.rollback_usage_migration(force=False)
+    assert rb_pristine['rolled_back'] is True
+
+    # Re-apply and add a Manual AI entry on the created project (projects.json & usage.jsonl untouched).
+    app_orph2 = lib_orph.apply_usage_migration(prop_orph['plan_relative_path'], confirm=True)
+    created_pid2 = app_orph2['receipt']['created_project_ids'][0]
+    lib_orph.add_manual_ai_entry(
+        created_pid2,
+        event_date='2026-04-02',
+        tool='Assistant',
+        description='Brainstormed outline questions.',
+    )
+    with pytest.raises(ValueError, match='subsequent work-record activity'):
+        lib_orph.rollback_usage_migration(force=False)
+    assert lib_orph.project(created_pid2)['id'] == created_pid2
+    assert lib_orph.verify_work_record(created_pid2)['valid'] is True
+    # Explicit --force still succeeds.
+    assert lib_orph.rollback_usage_migration(force=True)['rolled_back'] is True
+
+    # 3. Ordinary writes (record_usage, create_project, add_manual_ai_entry) recover an interrupted
+    #    mid-apply crash before committing on top of split-brain state.
+    real_atomic_bytes = um._atomic_bytes
+    for label_suffix, trigger_fn in (
+        (
+            'via_usage',
+            lambda lib_obj, _existing_pid: lib_obj.record_usage(
+                {'kind': 'inspected', 'title': 'New Event', 'evidence': 'After crash'}
+            ),
+        ),
+        (
+            'via_project',
+            lambda lib_obj, _existing_pid: lib_obj.create_project(title='Unrelated New Project'),
+        ),
+        (
+            'via_work_record',
+            lambda lib_obj, existing_pid: lib_obj.add_manual_ai_entry(
+                existing_pid,
+                event_date='2026-04-02',
+                tool='Assistant',
+                description='Work record write after crash.',
+            ),
+        ),
+    ):
+        lib_rec = Library(tmp_path / f'recover_{label_suffix}')
+        c_rec = lib_rec.create_course(term='Fall 2028', title='Methods')
+        existing_proj = lib_rec.create_project(title='Preexisting Project', course_id=c_rec['id'])
+        _seed_events(lib_rec, [
+            {'id': f'u_r_{label_suffix}', 'kind': 'used', 'project': 'harbor-journal:2026-04-01', 'evidence': 'E1'},
+        ])
+        p_rec = lib_rec.propose_usage_migration()
+
+        def crash_before_usage(path: Path, data: bytes, _target=lib_rec.state / USAGE_FILENAME) -> None:
+            if path == _target:
+                raise BaseException('Simulated SIGKILL mid-apply')
+            real_atomic_bytes(path, data)
+
+        monkeypatch.setattr(um, '_atomic_bytes', crash_before_usage)
+        with pytest.raises(BaseException, match='Simulated SIGKILL mid-apply'):
+            lib_rec.apply_usage_migration(p_rec['plan_relative_path'], confirm=True)
+        monkeypatch.setattr(um, '_atomic_bytes', real_atomic_bytes)
+
+        # Split-brain state present: .pending-apply.json exists and projects.json contains orphaned project.
+        assert (lib_rec.state / MIGRATIONS_DIRNAME / um.PENDING_APPLY_FILENAME).exists()
+        assert len(lib_rec.list_projects()) == 2
+
+        # Ordinary write triggers recovery FIRST: orphaned migration project reverted, marker cleared, new write succeeds.
+        trigger_fn(lib_rec, existing_proj['id'])
+        assert not (lib_rec.state / MIGRATIONS_DIRNAME / um.PENDING_APPLY_FILENAME).exists()
+        project_titles = {p['title'] for p in lib_rec.list_projects()}
+        assert 'Harbor Journal — 2026-04-01' not in project_titles
+        assert 'Preexisting Project' in project_titles
+        bak_dir = next((lib_rec.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME).iterdir())
+        assert json.loads((bak_dir / 'manifest.json').read_text(encoding='utf-8'))['status'] == 'failed_reverted'
+
+
+def test_replay_verification_ancestry_rebuild_payload_status_ambiguity_unicode_size_quoting_and_nested_plans(
+    tmp_path, monkeypatch
+):
+    """Covers replay decision verification, inactive backup ancestry rebuild, payload status checks, ambiguous titles, Unicode slugs, plan size cap, shell quoting, and nested plans."""
+    import book_library.usage_migration as um
+
+    # 4. Replay verification rejects partial restore + new legacy event instead of falsely reporting already_applied.
+    lib_rep = Library(tmp_path / 'replay_check')
+    _seed_events(lib_rep, [
+        {'id': 'r1', 'kind': 'used', 'project': 'alpha-notes', 'evidence': 'E1'},
+        {'id': 'r2', 'kind': 'used', 'project': 'beta-notes', 'evidence': 'E2'},
+    ])
+    p_rep = lib_rep.propose_usage_migration()
+    app_rep = lib_rep.apply_usage_migration(p_rep['plan_relative_path'], confirm=True)
+    assert app_rep['applied'] is True
+
+    # Positive control: adding an unrelated new legacy event still recognizes Plan P as already applied.
+    _seed_events(lib_rep, [
+        {'id': 'r3_new', 'kind': 'used', 'project': 'gamma-new', 'evidence': 'E3'},
+    ])
+    assert lib_rep.validate_usage_migration(p_rep['plan_relative_path'])['already_applied'] is True
+    assert lib_rep.apply_usage_migration(p_rep['plan_relative_path'], confirm=True)['already_applied'] is True
+
+    # Partial restore (revert r1 back to unmigrated while r2 stays migrated and r3_new exists):
+    # live_fp != expected_fp, yet r1 is unmigrated -> MUST NOT report already_applied.
+    rows = [
+        json.loads(line)
+        for line in (lib_rep.state / USAGE_FILENAME).read_text(encoding='utf-8').split('\n')
+        if line.strip()
+    ]
+    rows[0] = {'id': 'r1', 'kind': 'used', 'project': 'alpha-notes', 'evidence': 'E1'}
+    (lib_rep.state / USAGE_FILENAME).write_text(
+        '\n'.join(json.dumps(r) for r in rows) + '\n',
+        encoding='utf-8',
+    )
+    with pytest.raises(ValueError, match='does not cover every legacy label|changed since this migration plan'):
+        lib_rep.validate_usage_migration(p_rep['plan_relative_path'])
+    with pytest.raises(ValueError, match='does not cover every legacy label|changed since this migration plan'):
+        lib_rep.apply_usage_migration(p_rep['plan_relative_path'], confirm=True)
+
+    # 5. Restoring an inactive backup reconstructs active migration ancestry via prior_active_backup_id.
+    lib_anc = Library(tmp_path / 'ancestry_rebuild')
+    _seed_events(lib_anc, [
+        {'id': 'a1', 'kind': 'used', 'project': 'series-a:2026-01-01', 'evidence': 'EA'},
+        {'id': 'b1', 'kind': 'used', 'project': '---', 'evidence': 'EB'},
+    ])
+    plan_a = lib_anc.propose_usage_migration(out='plan-a.json')
+    app_a = lib_anc.apply_usage_migration(plan_a['plan_relative_path'], confirm=True)
+
+    # Plan B revisits the unassigned event so B's backup equals A's exact post-apply state.
+    plan_b = lib_anc.propose_usage_migration(out='plan-b.json', include_unassigned=True)
+    plan_b_doc = json.loads(Path(plan_b['plan_path']).read_text(encoding='utf-8'))
+    plan_b_doc['mappings'][0]['action'] = 'map'
+    plan_b_doc['mappings'][0]['target'] = {'parent_type': 'standalone', 'project_title': 'Revisited Note'}
+    Path(plan_b['plan_path']).write_text(json.dumps(plan_b_doc, indent=2) + '\n', encoding='utf-8')
+    app_b = lib_anc.apply_usage_migration(plan_b['plan_relative_path'], confirm=True)
+
+    # Force-restore A's backup (back to pre-A), then force-restore B's backup (restores post-A state!).
+    assert lib_anc.rollback_usage_migration(app_a['backup_id'], force=True)['rolled_back'] is True
+    assert lib_anc.rollback_usage_migration(app_b['backup_id'], force=True)['rolled_back'] is True
+
+    # Plan A is recognized as active again, and default non-forced rollback selects app_a['backup_id'].
+    assert lib_anc.validate_usage_migration(plan_a['plan_relative_path'])['already_applied'] is True
+    default_rb = lib_anc.rollback_usage_migration()
+    assert default_rb['rolled_back'] is True
+    assert default_rb['backup_id'] == app_a['backup_id']
+
+    # 6. usage_migration_status verifies backup payload SHA-256 digests, not only manifest.json.
+    st_ok = lib_anc.usage_migration_status()
+    by_bak_ok = {b['backup_id']: b for b in st_ok['backups']}
+    assert by_bak_ok[app_a['backup_id']]['valid'] is True
+
+    bak_usage_path = lib_anc.state / MIGRATIONS_DIRNAME / BACKUPS_DIRNAME / app_a['backup_id'] / USAGE_FILENAME
+    orig_bak_usage = bak_usage_path.read_bytes()
+    bak_usage_path.write_bytes(orig_bak_usage + b' ')
+    by_bak_tampered = {b['backup_id']: b for b in lib_anc.usage_migration_status()['backups']}
+    assert by_bak_tampered[app_a['backup_id']] == {'backup_id': app_a['backup_id'], 'valid': False}
+
+    bak_usage_path.unlink()
+    by_bak_missing = {b['backup_id']: b for b in lib_anc.usage_migration_status()['backups']}
+    assert by_bak_missing[app_a['backup_id']] == {'backup_id': app_a['backup_id'], 'valid': False}
+    bak_usage_path.write_bytes(orig_bak_usage)
+
+    # 7. Ambiguous colliding active titles prefer unique exact match and flag unresolved collisions with candidate IDs.
+    lib_amb = Library(tmp_path / 'ambiguous_titles')
+    p_hyphen = lib_amb.create_project(title='Field-Notes')
+    p_space = lib_amb.create_project(title='Field Notes')
+    s_hyphen = lib_amb.create_series(title='Alpha-Track')
+    s_space = lib_amb.create_series(title='Alpha Track')
+    _seed_events(lib_amb, [
+        {'id': 'amb1', 'kind': 'used', 'project': 'Field Notes', 'evidence': 'Exact space match'},
+        {'id': 'amb2', 'kind': 'used', 'project': 'field_notes', 'evidence': 'Ambiguous underscore'},
+        {'id': 'amb3', 'kind': 'used', 'project': 'alpha_track:2026-04-01', 'evidence': 'Ambiguous series'},
+    ])
+    prop_amb = lib_amb.propose_usage_migration()
+    amb_plan = json.loads(Path(prop_amb['plan_path']).read_text(encoding='utf-8'))
+    amb_by_label = {m['legacy_label']: m for m in amb_plan['mappings']}
+
+    assert amb_by_label['Field Notes']['target']['project_id'] == p_space['id']
+    assert amb_by_label['field_notes']['target']['project_id'] is None
+    assert amb_by_label['field_notes']['confidence'] == 'needs_review'
+    assert p_hyphen['id'] in amb_by_label['field_notes']['review_note']
+    assert p_space['id'] in amb_by_label['field_notes']['review_note']
+
+    assert amb_by_label['alpha_track:2026-04-01']['target']['series_id'] is None
+    assert amb_by_label['alpha_track:2026-04-01']['confidence'] == 'needs_review'
+    assert s_hyphen['id'] in amb_by_label['alpha_track:2026-04-01']['review_note']
+    assert s_space['id'] in amb_by_label['alpha_track:2026-04-01']['review_note']
+
+    # 8. Unicode letters/digits are retained for matching (CJK and accented Latin), while punctuation stays unusable.
+    lib_uni = Library(tmp_path / 'unicode_labels')
+    proj_cjk = lib_uni.create_project(title='研究')
+    series_fr = lib_uni.create_series(title='Études bibliques')
+    _seed_events(lib_uni, [
+        {'id': 'uni1', 'kind': 'used', 'project': '研究', 'evidence': 'CJK label'},
+        {'id': 'uni2', 'kind': 'used', 'project': 'Études bibliques:2026-04-05', 'evidence': 'Accented series'},
+        {'id': 'uni3', 'kind': 'used', 'project': '---!!!---', 'evidence': 'Punctuation only'},
+    ])
+    prop_uni = lib_uni.propose_usage_migration()
+    uni_plan = json.loads(Path(prop_uni['plan_path']).read_text(encoding='utf-8'))
+    uni_by_label = {m['legacy_label']: m for m in uni_plan['mappings']}
+    assert uni_by_label['研究']['action'] == 'map'
+    assert uni_by_label['研究']['target']['project_id'] == proj_cjk['id']
+    assert uni_by_label['Études bibliques:2026-04-05']['action'] == 'map'
+    assert uni_by_label['Études bibliques:2026-04-05']['target']['series_id'] == series_fr['id']
+    assert uni_by_label['Études bibliques:2026-04-05']['target']['project_title'] == 'Études bibliques — 2026-04-05'
+    assert uni_by_label['---!!!---']['action'] == 'unassigned'
+
+    # 9. MAX_PLAN_BYTES enforced before writing plan or review Markdown, and alternate_labels capped.
+    lib_cap = Library(tmp_path / 'plan_size_cap')
+    _seed_events(lib_cap, [
+        {'id': f'cap_{i}', 'kind': 'used', 'project': 'shared-label', 'destination': f'alt-dest-{i}', 'evidence': 'E'}
+        for i in range(25)
+    ])
+    cap_prop = lib_cap.propose_usage_migration(out='capped-alts.json')
+    cap_plan = json.loads(Path(cap_prop['plan_path']).read_text(encoding='utf-8'))
+    assert len(cap_plan['mappings'][0]['alternate_labels']) == um.MAX_ALTERNATE_LABELS
+
+    monkeypatch.setattr(um, 'MAX_PLAN_BYTES', 256)
+    with pytest.raises(ValueError, match='exceeds the maximum allowed size'):
+        lib_cap.propose_usage_migration(out='oversized.json')
+    monkeypatch.undo()
+    assert not (lib_cap.state / MIGRATIONS_DIRNAME / 'oversized.json').exists()
+    assert not (lib_cap.state / MIGRATIONS_DIRNAME / 'oversized-review.md').exists()
+
+    # 10. Shell-quoted plan paths in review_instructions and Markdown Next steps, plus nested plan listing (#11).
+    lib_nest = Library(tmp_path / 'nested_and_quoted')
+    _seed_events(lib_nest, [
+        {'id': 'nq1', 'kind': 'used', 'project': 'notes-item', 'evidence': 'E1'},
+    ])
+    spaced_prop = lib_nest.propose_usage_migration(out='December review.json')
+    spaced_plan = json.loads(Path(spaced_prop['plan_path']).read_text(encoding='utf-8'))
+    spaced_md = Path(spaced_prop['review_markdown_path']).read_text(encoding='utf-8')
+    assert "'usage-migrations/December review.json'" in spaced_plan['review_instructions']
+    assert "'usage-migrations/December review.json'" in spaced_md
+
+    nested_prop = lib_nest.propose_usage_migration(out='usage-migrations/reviews/sub/plan.json')
+    assert nested_prop['plan_relative_path'] == 'usage-migrations/reviews/sub/plan.json'
+    # Hidden files and symlinked files/dirs under nested folders are skipped cleanly.
+    (lib_nest.state / MIGRATIONS_DIRNAME / 'reviews' / '.hidden.json').write_text('{}\n', encoding='utf-8')
+    outside_json = tmp_path / 'outside.json'
+    outside_json.write_text('{}\n', encoding='utf-8')
+    os.symlink(outside_json, lib_nest.state / MIGRATIONS_DIRNAME / 'reviews' / 'linked.json')
+    listed_plans = lib_nest.usage_migration_status()['plans']
+    assert 'usage-migrations/December review.json' in listed_plans
+    assert 'usage-migrations/reviews/sub/plan.json' in listed_plans
+    assert 'usage-migrations/reviews/.hidden.json' not in listed_plans
+    assert 'usage-migrations/reviews/linked.json' not in listed_plans
+
+    # Overflowing float literal (1e309 -> inf) is rejected on JSON load before later serialization.
+    overflow_plan = lib_nest.state / MIGRATIONS_DIRNAME / 'overflow.json'
+    overflow_plan.write_text('{"schema_version": 1, "bad": 1e309}\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='non-finite'):
+        lib_nest.validate_usage_migration('usage-migrations/overflow.json')
