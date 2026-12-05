@@ -210,15 +210,31 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
         LOG.exception("Reading room request failed", exc_info=exc)
         return await known_error(request, HTTPException(500, "The library could not finish this request. Your source books have not been changed. Check Library status, then try again."))
 
-    async def search_result(q: str, focus: str, mode: str, subject: str, form_name: str, book: str, author: str, limit: int = 12, connections: int = 5, engine: str | None = None, text_type: str = "") -> dict[str, Any]:
+    def _optional_bool_field(raw: str, label: str) -> bool | None:
+        cleaned = raw.strip().lower()
+        if not cleaned:
+            return None
+        if cleaned == "true":
+            return True
+        if cleaned == "false":
+            return False
+        raise HTTPException(400, f"Choose true or false for {label}.")
+
+    async def search_result(q: str, focus: str, mode: str, subject: str, form_name: str, book: str, author: str, limit: int = 12, connections: int = 5, engine: str | None = None, text_type: str = "", *, hybrid: bool | None = None, rerank: bool | None = None, reranker: str | None = None) -> dict[str, Any]:
         if mode not in ("", *MODES):
             raise HTTPException(400, "Choose focused, balanced, or exploratory search.")
         if focus:
             _identifier(focus)
         filters = {key: value for key, value in {"subject": subject, "form": form_name, "book": book, "author": author, "text_type": text_type}.items() if value}
-        options = {"focus": focus or None, "mode": mode or None, "filters": filters or None, "limit": limit, "connections": connections}
+        options: dict[str, Any] = {"focus": focus or None, "mode": mode or None, "filters": filters or None, "limit": limit, "connections": connections}
         if engine:
             options["engine"] = engine
+        if hybrid is not None:
+            options["hybrid"] = hybrid
+        if rerank is not None:
+            options["rerank"] = rerank
+        if reranker is not None:
+            options["reranker"] = reranker
         return await call("search", q, **options)
 
     @app.get("/", response_class=HTMLResponse)
@@ -243,9 +259,19 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
         if not q:raise HTTPException(400,'Enter a research question.')
         selected=data.get('engine','')
         if selected not in ('','exact'):raise HTTPException(400,'Choose combined or exact search.')
+        hybrid_opt=_optional_bool_field(data.get('hybrid',''),'hybrid fusion')
+        rerank_opt=_optional_bool_field(data.get('rerank',''),'local reranking')
+        if hybrid_opt is False and rerank_opt is True:
+            raise HTTPException(400,'Local reranking requires hybrid fusion; do not disable hybrid while enabling reranking.')
+        reranker_opt=check_text(data.get('reranker',''),64) or None
+        if reranker_opt is not None:
+            from .rerank import list_rerankers
+            known_rerankers={item['name'] for item in list_rerankers()}
+            if reranker_opt not in known_rerankers:
+                raise HTTPException(400,'Choose a supported local reranker.')
         focus=check_text(data.get('focus',''),160);mode=data.get('mode','')
         filters={key:check_text(data.get(key,''),200) for key in ('subject','form','book','author','text_type')}
-        result=await search_result(q,focus,mode,filters['subject'],filters['form'],filters['book'],filters['author'],engine=selected or None,text_type=filters['text_type'])
+        result=await search_result(q,focus,mode,filters['subject'],filters['form'],filters['book'],filters['author'],engine=selected or None,text_type=filters['text_type'],hybrid=hybrid_opt,rerank=rerank_opt,reranker=reranker_opt)
         return page(request,'search.html',title='Find a thread',nav='search',q=q,selected_focus=focus,mode=mode,filters=filters,focuses=await call('focuses'),result=result,engine=selected)
 
     @app.get("/taxonomy", response_class=HTMLResponse)

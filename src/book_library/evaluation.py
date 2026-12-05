@@ -119,6 +119,8 @@ class RetrievalResponse:
     latency_ms: float | None = None
     warnings: tuple[str, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
+    fusion_ms: float | None = None
+    rerank_ms: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1283,7 +1285,7 @@ def pool_local_candidates(
     if not lib._active():
         return []
     pooled: dict[str, dict[str, Any]] = {}
-    exact_res = lib.search(query, engine='exact', limit=min(limit, 30), connections=min(limit, 10))
+    exact_res = lib.search(query, engine='exact', limit=min(limit, 30), connections=min(limit, 10), hybrid=False, rerank=False)
     exact_hits = [*exact_res.get('direct', []), *exact_res.get('connections', [])]
     for rank, hit in enumerate(exact_hits[:limit], start=1):
         pid = hit['id']
@@ -1961,17 +1963,46 @@ def bootstrap_ci(
     }
 
 
-def _latency_summary(latencies: list[float]) -> dict[str, float | None]:
+def _latency_summary(latencies: list[float]) -> dict[str, float | int | None]:
     if not latencies:
-        return {'mean': None, 'median': None, 'p95': None}
+        return {'mean': None, 'median': None, 'p50': None, 'p95': None, 'measured_queries': 0}
     arr = np.asarray(latencies, dtype=np.float64)
     if not np.isfinite(arr).all():
         raise ValueError('Latency values must be finite numbers.')
+    p50 = round(float(np.median(arr)), 3)
     return {
         'mean': round(float(arr.mean()), 3),
-        'median': round(float(np.median(arr)), 3),
+        'median': p50,
+        'p50': p50,
         'p95': round(float(np.percentile(arr, 95)), 3),
+        'measured_queries': int(arr.size),
     }
+
+
+def _recall_and_ndcg(
+    ranked_targets: list[str | None],
+    gold_targets: set[str],
+    ks: tuple[int, ...],
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Compute binary-relevance Recall@k and nDCG@k, counting each gold target once."""
+    if not gold_targets:
+        zeros = {str(k): 0.0 for k in ks}
+        return dict(zeros), dict(zeros)
+    total_gold = len(gold_targets)
+    recall_at: dict[str, float] = {}
+    ndcg_at: dict[str, float] = {}
+    for k in ks:
+        matched: set[str] = set()
+        dcg = 0.0
+        for rank_idx, target in enumerate(ranked_targets[:k], start=1):
+            if target is not None and target in gold_targets and target not in matched:
+                matched.add(target)
+                dcg += 1.0 / math.log2(rank_idx + 1)
+        ideal_count = min(k, total_gold)
+        idcg = sum(1.0 / math.log2(rank_idx + 1) for rank_idx in range(1, ideal_count + 1))
+        recall_at[str(k)] = round(len(matched) / total_gold, 6)
+        ndcg_at[str(k)] = round(dcg / idcg, 6) if idcg > 0.0 else 0.0
+    return recall_at, ndcg_at
 
 
 def _summarize_answerable_rows(
@@ -1986,15 +2017,42 @@ def _summarize_answerable_rows(
     evaluated = [r for r in rows if r['status'] == 'ok']
     uncached = sum(1 for r in rows if r['status'] == 'uncached')
     errored = sum(1 for r in rows if r['status'] == 'error')
+    has_recall = bool(rows) and all(
+        isinstance(r.get('recall_at'), dict) and all(str(k) in r['recall_at'] for k in ks)
+        for r in (evaluated if evaluated else rows)
+    )
+    has_ndcg = bool(rows) and all(
+        isinstance(r.get('ndcg_at'), dict) and all(str(k) in r['ndcg_at'] for k in ks)
+        for r in (evaluated if evaluated else rows)
+    )
     hit_at: dict[str, dict[str, Any]] = {}
+    recall_at: dict[str, dict[str, Any]] | None = {} if has_recall else None
+    ndcg_at: dict[str, dict[str, Any]] | None = {} if has_ndcg else None
     for k in ks:
-        vals = [float(r['hits_at'][str(k)]) for r in evaluated]
-        hit_at[str(k)] = bootstrap_ci(
-            vals,
+        key = str(k)
+        hit_vals = [float(r['hits_at'][key]) for r in evaluated]
+        hit_at[key] = bootstrap_ci(
+            hit_vals,
             resamples=resamples,
             confidence_level=confidence_level,
             seed=_derived_seed(seed, scope_key, f'hit@{k}'),
         )
+        if recall_at is not None:
+            recall_vals = [float(r['recall_at'][key]) for r in evaluated]
+            recall_at[key] = bootstrap_ci(
+                recall_vals,
+                resamples=resamples,
+                confidence_level=confidence_level,
+                seed=_derived_seed(seed, scope_key, f'recall@{k}'),
+            )
+        if ndcg_at is not None:
+            ndcg_vals = [float(r['ndcg_at'][key]) for r in evaluated]
+            ndcg_at[key] = bootstrap_ci(
+                ndcg_vals,
+                resamples=resamples,
+                confidence_level=confidence_level,
+                seed=_derived_seed(seed, scope_key, f'ndcg@{k}'),
+            )
     mrr = bootstrap_ci(
         [float(r['reciprocal_rank']) for r in evaluated],
         resamples=resamples,
@@ -2019,9 +2077,13 @@ def _summarize_answerable_rows(
         'uncached_queries': uncached,
         'errored_queries': errored,
         'hit_at': hit_at,
+        'recall_at': recall_at,
+        'ndcg_at': ndcg_at,
         'mrr': mrr,
         'section_hit_at': section_hit_at,
         'latency_ms': _latency_summary([float(r['latency_ms']) for r in evaluated if r.get('latency_ms') is not None]),
+        'fusion_latency_ms': _latency_summary([float(r['fusion_ms']) for r in evaluated if r.get('fusion_ms') is not None]),
+        'rerank_latency_ms': _latency_summary([float(r['rerank_ms']) for r in evaluated if r.get('rerank_ms') is not None]),
     }
 
 
@@ -2150,6 +2212,8 @@ def import_pilot_baseline(
                 raw_kind = d.get('kind')
                 qtype = raw_kind if isinstance(raw_kind, str) and raw_kind in QUERY_TYPES else 'direct'
                 lat_val = d.get('latency_ms')
+                # Frozen pilot details record only minimum known_anchor_rank, not full
+                # multi-gold judgments; never fabricate Recall@k or nDCG@k from it.
                 synth_rows.append({
                     'query_type': qtype,
                     'status': 'ok',
@@ -2157,6 +2221,8 @@ def import_pilot_baseline(
                     'reciprocal_rank': (1.0 / valid_rank) if (valid_rank is not None and valid_rank <= max_k) else 0.0,
                     'section_hits_at': None,
                     'latency_ms': float(lat_val) if (_is_finite_number(lat_val) and float(lat_val) >= 0.0) else None,
+                    'fusion_ms': None,
+                    'rerank_ms': None,
                 })
             derived_overall = _summarize_answerable_rows(
                 synth_rows, ks=cleaned_ks, resamples=resamples, confidence_level=confidence_level,
@@ -2267,10 +2333,8 @@ def load_pilot_baseline(lib) -> dict[str, Any] | None:
 # Engine registry & retrieval evaluation harness
 # ---------------------------------------------------------------------------
 
-def _run_exact_engine(lib, query: str, top_k: int, options: dict[str, Any]) -> RetrievalResponse:
-    limit = min(max(top_k, 12), 30)
-    connections = min(max(top_k, 5), 10)
-    result = lib.search(query, engine='exact', limit=limit, connections=connections)
+def _hits_from_search_result(result: dict[str, Any], top_k: int) -> tuple[list[RetrievalHit], int]:
+    """Extract post-selection direct + connection hits identically across Library.search engines."""
     hits: list[RetrievalHit] = []
     seen: set[str] = set()
     direct = result.get('direct', [])
@@ -2298,11 +2362,66 @@ def _run_exact_engine(lib, query: str, top_k: int, options: dict[str, Any]) -> R
             score=float(item['score']) if _is_finite_number(item.get('score')) else None,
             match_kind='connection',
         ))
+    return hits[:top_k], len(direct)
+
+
+def _run_exact_engine(lib, query: str, top_k: int, options: dict[str, Any]) -> RetrievalResponse:
+    limit = min(max(top_k, 12), 30)
+    connections = min(max(top_k, 5), 10)
+    result = lib.search(query, engine='exact', limit=limit, connections=connections, hybrid=False, rerank=False)
+    hits, direct_count = _hits_from_search_result(result, top_k)
     return RetrievalResponse(
-        hits=hits[:top_k],
-        direct_count=len(direct),
+        hits=hits,
+        direct_count=direct_count,
         warnings=tuple(str(w) for w in result.get('warnings', [])),
     )
+
+
+def _semantic_coverage_metadata_and_warnings(info: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    warnings: list[str] = []
+    if info.get('permission_store_unavailable'):
+        warnings.append(
+            'AI processing permissions are unavailable; external semantic search excluded all sources until permissions are restored.'
+        )
+    raw_unindexed = info.get('eligible_unindexed_books', 0)
+    unindexed_books = int(raw_unindexed) if (_is_real_int(raw_unindexed) and raw_unindexed > 0) else 0
+    if info.get('pending') or unindexed_books > 0:
+        if unindexed_books > 0:
+            warnings.append(
+                f'Semantic indexing has pending changes ({unindexed_books} eligible '
+                f'{"book is" if unindexed_books == 1 else "books are"} not yet indexed); stale semantic candidates are excluded.'
+            )
+        else:
+            warnings.append(
+                'Semantic indexing has pending changes; stale semantic candidates are excluded.'
+            )
+    raw_skipped = info.get('local_only_skipped_books', 0)
+    skipped_books = int(raw_skipped) if (_is_real_int(raw_skipped) and raw_skipped > 0) else 0
+    if skipped_books > 0:
+        warnings.append(
+            f'{skipped_books} local-only {"source is" if skipped_books == 1 else "sources are"} excluded from '
+            'external semantic search; exact search covers local-only files that are present and unchanged.'
+        )
+    metadata: dict[str, Any] = {
+        'semantic_engine': info.get('engine'),
+        'pending': bool(info.get('pending', False)),
+    }
+    for key in (
+        'coverage_books',
+        'total_books',
+        'eligible_books',
+        'eligible_unindexed_books',
+        'local_only_books',
+        'local_only_skipped_books',
+        'local_only_skipped_files',
+        'excluded_source_files',
+    ):
+        val = info.get(key)
+        if _is_real_int(val) and val >= 0:
+            metadata[key] = int(val)
+    if info.get('permission_store_unavailable'):
+        metadata['permission_store_unavailable'] = True
+    return metadata, warnings
 
 
 def _run_semantic_engine(lib, query: str, top_k: int, options: dict[str, Any]) -> RetrievalResponse:
@@ -2339,50 +2458,8 @@ def _run_semantic_engine(lib, query: str, top_k: int, options: dict[str, Any]) -
             match_kind='semantic',
         ))
     info = semantic_library.status(lib)
-    warnings: list[str] = []
-    if info.get('permission_store_unavailable'):
-        warnings.append(
-            'AI processing permissions are unavailable; external semantic search excluded all sources until permissions are restored.'
-        )
-    raw_unindexed = info.get('eligible_unindexed_books', 0)
-    unindexed_books = int(raw_unindexed) if (_is_real_int(raw_unindexed) and raw_unindexed > 0) else 0
-    if info.get('pending') or unindexed_books > 0:
-        if unindexed_books > 0:
-            warnings.append(
-                f'Semantic indexing has pending changes ({unindexed_books} eligible '
-                f'{"book is" if unindexed_books == 1 else "books are"} not yet indexed); stale semantic candidates are excluded.'
-            )
-        else:
-            warnings.append(
-                'Semantic indexing has pending changes; stale semantic candidates are excluded.'
-            )
-    raw_skipped = info.get('local_only_skipped_books', 0)
-    skipped_books = int(raw_skipped) if (_is_real_int(raw_skipped) and raw_skipped > 0) else 0
-    if skipped_books > 0:
-        warnings.append(
-            f'{skipped_books} local-only {"source is" if skipped_books == 1 else "sources are"} excluded from '
-            'external semantic search; exact search covers local-only files that are present and unchanged.'
-        )
-    metadata: dict[str, Any] = {
-        'semantic_engine': info.get('engine'),
-        'allow_paid': allow_paid,
-        'pending': bool(info.get('pending', False)),
-    }
-    for key in (
-        'coverage_books',
-        'total_books',
-        'eligible_books',
-        'eligible_unindexed_books',
-        'local_only_books',
-        'local_only_skipped_books',
-        'local_only_skipped_files',
-        'excluded_source_files',
-    ):
-        val = info.get(key)
-        if _is_real_int(val) and val >= 0:
-            metadata[key] = int(val)
-    if info.get('permission_store_unavailable'):
-        metadata['permission_store_unavailable'] = True
+    cov_metadata, warnings = _semantic_coverage_metadata_and_warnings(info)
+    metadata: dict[str, Any] = {**cov_metadata, 'allow_paid': allow_paid}
     return RetrievalResponse(
         hits=hits,
         direct_count=len(hits),
@@ -2397,7 +2474,7 @@ def _run_combined_engine(lib, query: str, top_k: int, options: dict[str, Any]) -
     connections = min(max(top_k, 5), 10)
     started = time.perf_counter()
     with semantic_library.paid_queries_allowed(allow_paid):
-        result = lib.search(query, limit=limit, connections=connections)
+        result = lib.search(query, limit=limit, connections=connections, hybrid=False, rerank=False)
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     warnings = [str(w) for w in result.get('warnings', [])]
     # Combined evaluation must never silently score an exact-only fallback as a combined hit.
@@ -2421,40 +2498,101 @@ def _run_combined_engine(lib, query: str, top_k: int, options: dict[str, Any]) -
             active = semantic_library._current(lib)
             if active.get('engine') != approved_engine or not semantic_library._generation_ready(root, active):
                 raise RuntimeError('Semantic index is not ready for combined retrieval evaluation.')
-    hits: list[RetrievalHit] = []
-    seen: set[str] = set()
-    direct = result.get('direct', [])
-    for item in direct:
-        pid = item['id']
-        if pid in seen:
-            continue
-        seen.add(pid)
-        hits.append(RetrievalHit(
-            passage_id=pid,
-            work_id=item.get('work_id'),
-            section_id=item.get('section_id'),
-            score=float(item['score']) if _is_finite_number(item.get('score')) else None,
-            match_kind='direct',
-        ))
-    for item in result.get('connections', []):
-        pid = item['id']
-        if pid in seen:
-            continue
-        seen.add(pid)
-        hits.append(RetrievalHit(
-            passage_id=pid,
-            work_id=item.get('work_id'),
-            section_id=item.get('section_id'),
-            score=float(item['score']) if _is_finite_number(item.get('score')) else None,
-            match_kind='connection',
-        ))
+    hits, direct_count = _hits_from_search_result(result, top_k)
     return RetrievalResponse(
-        hits=hits[:top_k],
-        direct_count=len(direct),
+        hits=hits,
+        direct_count=direct_count,
         latency_ms=elapsed_ms,
         warnings=tuple(warnings),
         metadata={'allow_paid': allow_paid},
     )
+
+
+def _run_hybrid_search(lib, query: str, top_k: int, options: dict[str, Any], *, rerank: bool) -> RetrievalResponse:
+    sem_info = semantic_library.status(lib)
+    if sem_info.get('permission_store_unavailable'):
+        raise ValueError('Source AI permissions could not be verified for hybrid evaluation.')
+    if sem_info.get('state') in ('disabled', 'awaiting_engine_selection') or not sem_info.get('full_build_approved'):
+        raise ValueError('No full-library semantic engine is configured or enabled for hybrid evaluation.')
+    if int(sem_info.get('windows') or 0) <= 0:
+        raise ValueError('No eligible books are currently indexed for semantic search; hybrid evaluation requires active semantic coverage.')
+    allow_paid = bool(options.get('allow_paid', False)) and bool(semantic_library._ALLOW_PAID_QUERIES.get()) and paid_requests_are_allowed()
+    limit = min(max(top_k, 12), 30)
+    connections = min(max(top_k, 5), 10)
+    search_kwargs: dict[str, Any] = {
+        'limit': limit,
+        'connections': connections,
+        'hybrid': True,
+        'rerank': rerank,
+        '_require_semantic': True,
+    }
+    if options.get('rrf_k') is not None:
+        search_kwargs['rrf_k'] = options['rrf_k']
+    if rerank:
+        if options.get('reranker') is not None:
+            search_kwargs['reranker'] = options['reranker']
+        if options.get('reranker_model') is not None:
+            search_kwargs['reranker_model'] = options['reranker_model']
+        if options.get('rerank_top_n') is not None:
+            search_kwargs['rerank_top_n'] = options['rerank_top_n']
+    started = time.perf_counter()
+    with semantic_library.paid_queries_allowed(allow_paid):
+        result = lib.search(query, **search_kwargs)
+    elapsed_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
+    warnings = [str(w) for w in result.get('warnings', [])]
+    # Never silently score an exact-only fallback as a hybrid run.
+    for warning in warnings:
+        lower = warning.lower()
+        if 'semantic search unavailable' in lower:
+            if 'cached-only mode makes no provider requests' in lower:
+                raise semantic_library.CachedQueryMissing(warning)
+            raise RuntimeError(warning)
+        if 'no full-library semantic engine is configured' in lower or 'exact-text search only' in lower:
+            raise ValueError(warning)
+    hybrid_info = result.get('hybrid') if isinstance(result.get('hybrid'), dict) else {}
+    if not hybrid_info.get('hybrid_fusion'):
+        raise ValueError('Hybrid evaluation requires active semantic fusion; exact-only fallback cannot be scored as hybrid.')
+    hits, direct_count = _hits_from_search_result(result, top_k)
+    fusion_info = hybrid_info.get('fusion') if isinstance(hybrid_info.get('fusion'), dict) else {}
+    rerank_info = hybrid_info.get('rerank') if isinstance(hybrid_info.get('rerank'), dict) else {}
+    sem_info = semantic_library.status(lib)
+    cov_metadata, cov_warnings = _semantic_coverage_metadata_and_warnings(sem_info)
+    merged_warnings: list[str] = []
+    has_specific_pending = any('eligible' in w and 'not yet indexed' in w for w in cov_warnings)
+    for w in warnings:
+        if has_specific_pending and w.startswith('Semantic indexing has pending changes; exact search includes'):
+            continue
+        if w not in merged_warnings:
+            merged_warnings.append(w)
+    for w in cov_warnings:
+        if w not in merged_warnings:
+            merged_warnings.append(w)
+    return RetrievalResponse(
+        hits=hits,
+        direct_count=direct_count,
+        latency_ms=elapsed_ms,
+        fusion_ms=float(fusion_info['latency_ms']) if _is_finite_number(fusion_info.get('latency_ms')) else None,
+        rerank_ms=float(rerank_info['latency_ms']) if _is_finite_number(rerank_info.get('latency_ms')) else None,
+        warnings=tuple(merged_warnings),
+        metadata={
+            **cov_metadata,
+            'allow_paid': allow_paid,
+            'fusion_method': fusion_info.get('method', 'rrf'),
+            'rrf_k': fusion_info.get('rrf_k'),
+            'rerank_enabled': bool(rerank),
+            'reranker': rerank_info.get('backend'),
+            'reranker_model': rerank_info.get('model'),
+            'rerank_top_n': rerank_info.get('top_n'),
+        },
+    )
+
+
+def _run_hybrid_engine(lib, query: str, top_k: int, options: dict[str, Any]) -> RetrievalResponse:
+    return _run_hybrid_search(lib, query, top_k, options, rerank=False)
+
+
+def _run_hybrid_rerank_engine(lib, query: str, top_k: int, options: dict[str, Any]) -> RetrievalResponse:
+    return _run_hybrid_search(lib, query, top_k, options, rerank=True)
 
 
 _BUILTIN_ENGINES: dict[str, EngineSpec] = {
@@ -2474,8 +2612,22 @@ _BUILTIN_ENGINES: dict[str, EngineSpec] = {
     ),
     'combined': EngineSpec(
         name='combined',
-        description='Current Library.search combining exact and semantic retrieval (cached-only for OpenAI unless allow_paid=True).',
+        description='Current default Library.search combining exact and semantic retrieval (cached-only for OpenAI unless allow_paid=True).',
         runner=_run_combined_engine,
+        local_only=False,
+        max_k=30,
+    ),
+    'hybrid': EngineSpec(
+        name='hybrid',
+        description='Feature-flagged exact + semantic Reciprocal Rank Fusion without reranking (cached-only for OpenAI unless allow_paid=True).',
+        runner=_run_hybrid_engine,
+        local_only=False,
+        max_k=30,
+    ),
+    'hybrid_rerank': EngineSpec(
+        name='hybrid_rerank',
+        description='Feature-flagged exact + semantic Reciprocal Rank Fusion with on-device local reranking (cached-only for OpenAI unless allow_paid=True).',
+        runner=_run_hybrid_rerank_engine,
         local_only=False,
         max_k=30,
     ),
@@ -2520,6 +2672,10 @@ def _coerce_response(raw: Any, top_k: int) -> RetrievalResponse:
             raise ValueError('RetrievalResponse.direct_count must be a nonnegative integer or None.')
         if raw.latency_ms is not None and (not _is_finite_number(raw.latency_ms) or float(raw.latency_ms) < 0.0):
             raise ValueError('RetrievalResponse.latency_ms must be a finite nonnegative number or None.')
+        if raw.fusion_ms is not None and (not _is_finite_number(raw.fusion_ms) or float(raw.fusion_ms) < 0.0):
+            raise ValueError('RetrievalResponse.fusion_ms must be a finite nonnegative number or None.')
+        if raw.rerank_ms is not None and (not _is_finite_number(raw.rerank_ms) or float(raw.rerank_ms) < 0.0):
+            raise ValueError('RetrievalResponse.rerank_ms must be a finite nonnegative number or None.')
         if not isinstance(raw.hits, (list, tuple)):
             raise ValueError('RetrievalResponse.hits must be a list of RetrievalHit items.')
         clean_hits: list[RetrievalHit] = []
@@ -2550,6 +2706,8 @@ def _coerce_response(raw: Any, top_k: int) -> RetrievalResponse:
             hits=clean_hits,
             direct_count=raw.direct_count,
             latency_ms=float(raw.latency_ms) if raw.latency_ms is not None else None,
+            fusion_ms=float(raw.fusion_ms) if raw.fusion_ms is not None else None,
+            rerank_ms=float(raw.rerank_ms) if raw.rerank_ms is not None else None,
             warnings=clean_warnings,
             metadata=clean_metadata,
         )
@@ -2659,6 +2817,87 @@ def _paired_comparison(
         )
         for k in ks
     }
+    has_recall_pair = bool(shared_ids) and all(
+        isinstance(cand_rows[qid].get('recall_at'), dict)
+        and isinstance(ref_rows[qid].get('recall_at'), dict)
+        and all(str(k) in cand_rows[qid]['recall_at'] and str(k) in ref_rows[qid]['recall_at'] for k in ks)
+        for qid in shared_ids
+    )
+    has_ndcg_pair = bool(shared_ids) and all(
+        isinstance(cand_rows[qid].get('ndcg_at'), dict)
+        and isinstance(ref_rows[qid].get('ndcg_at'), dict)
+        and all(str(k) in cand_rows[qid]['ndcg_at'] and str(k) in ref_rows[qid]['ndcg_at'] for k in ks)
+        for qid in shared_ids
+    )
+    recall_deltas = (
+        {
+            str(k): bootstrap_ci(
+                [
+                    float(cand_rows[qid]['recall_at'][str(k)]) - float(ref_rows[qid]['recall_at'][str(k)])
+                    for qid in shared_ids
+                ],
+                resamples=resamples,
+                confidence_level=confidence_level,
+                seed=_derived_seed(seed, 'pair', reference_name, candidate_name, f'recall@{k}'),
+            )
+            for k in ks
+        }
+        if has_recall_pair
+        else None
+    )
+    ndcg_deltas = (
+        {
+            str(k): bootstrap_ci(
+                [
+                    float(cand_rows[qid]['ndcg_at'][str(k)]) - float(ref_rows[qid]['ndcg_at'][str(k)])
+                    for qid in shared_ids
+                ],
+                resamples=resamples,
+                confidence_level=confidence_level,
+                seed=_derived_seed(seed, 'pair', reference_name, candidate_name, f'ndcg@{k}'),
+            )
+            for k in ks
+        }
+        if has_ndcg_pair
+        else None
+    )
+    latency_diffs = [
+        float(cand_rows[qid]['latency_ms']) - float(ref_rows[qid]['latency_ms'])
+        for qid in shared_ids
+        if _is_finite_number(cand_rows[qid].get('latency_ms')) and _is_finite_number(ref_rows[qid].get('latency_ms'))
+    ]
+    improved = worsened = unchanged = gained_hit = lost_hit = 0
+    both_found_diffs: list[int] = []
+    per_query_deltas: list[dict[str, Any]] = []
+    for qid in shared_ids:
+        ref_rank = ref_rows[qid].get('first_relevant_rank')
+        cand_rank = cand_rows[qid].get('first_relevant_rank')
+        rank_delta: int | None = None
+        if ref_rank is None and cand_rank is not None:
+            improved += 1
+            gained_hit += 1
+        elif ref_rank is not None and cand_rank is None:
+            worsened += 1
+            lost_hit += 1
+        elif ref_rank is not None and cand_rank is not None:
+            rank_delta = int(ref_rank) - int(cand_rank)
+            both_found_diffs.append(rank_delta)
+            if rank_delta > 0:
+                improved += 1
+            elif rank_delta < 0:
+                worsened += 1
+            else:
+                unchanged += 1
+        else:
+            unchanged += 1
+        per_query_deltas.append({
+            'query_id': qid,
+            'query_type': cand_rows[qid]['query_type'],
+            'reference_rank': ref_rank,
+            'candidate_rank': cand_rank,
+            'rank_delta': rank_delta,
+            'mrr_delta': round(float(cand_rows[qid]['reciprocal_rank']) - float(ref_rows[qid]['reciprocal_rank']), 6),
+        })
     return {
         'reference_engine': reference_name,
         'candidate_engine': candidate_name,
@@ -2670,6 +2909,18 @@ def _paired_comparison(
             seed=_derived_seed(seed, 'pair', reference_name, candidate_name, 'mrr'),
         ),
         'hit_at_delta': hit_deltas,
+        'recall_at_delta': recall_deltas,
+        'ndcg_at_delta': ndcg_deltas,
+        'latency_delta_ms': _latency_summary(latency_diffs),
+        'rank_deltas': {
+            'improved': improved,
+            'worsened': worsened,
+            'unchanged': unchanged,
+            'gained_hit': gained_hit,
+            'lost_hit': lost_hit,
+            'mean_rank_improvement': round(float(np.mean(both_found_diffs)), 4) if both_found_diffs else None,
+            'per_query': per_query_deltas,
+        },
         'mrr_wins': wins,
         'mrr_losses': losses,
         'mrr_ties': ties,
@@ -2692,8 +2943,15 @@ def evaluate_golden_set(
     save: bool = True,
     include_baseline: bool = True,
     golden_set: dict[str, Any] | None = None,
+    reranker: Any = None,
+    reranker_model: str | None = None,
+    rrf_k: int | None = None,
+    rerank_top_n: int | None = None,
 ) -> dict[str, Any]:
     """Run retrieval evaluation across registered engines and save the report privately."""
+    from . import hybrid as hybrid_mod
+    from . import rerank as rerank_mod
+
     if not ks or any(not _is_real_int(k) or k <= 0 or k > 200 for k in ks):
         raise ValueError('Top-k cutoffs must be integers between 1 and 200.')
     cleaned_ks = tuple(sorted({int(k) for k in ks}))
@@ -2709,6 +2967,16 @@ def evaluate_golden_set(
         for qtype in query_types:
             if qtype not in QUERY_TYPES:
                 raise ValueError(f'Unknown query type filter "{qtype}".')
+    validated_rrf_k = hybrid_mod.validate_rrf_k(rrf_k) if rrf_k is not None else None
+    validated_rerank_top_n = hybrid_mod.validate_rerank_top_n(rerank_top_n) if rerank_top_n is not None else None
+    validated_reranker_model = rerank_mod._validate_model_name(reranker_model) if reranker_model is not None else None
+    validated_reranker_label: str | None = None
+    effective_reranker_opt = reranker
+    if reranker is not None or validated_reranker_model is not None:
+        if effective_reranker_opt is None and hasattr(lib, 'state'):
+            effective_reranker_opt = hybrid_mod.hybrid_settings(lib.state, root_path=getattr(lib, 'root', None))['reranker']
+        resolved_rr = rerank_mod.get_reranker(effective_reranker_opt, model=validated_reranker_model)
+        validated_reranker_label = _ensure_utf8_text(resolved_rr.name, 'reranker name')
 
     loaded = golden_set if golden_set is not None else load_golden_set(lib)
     if not isinstance(loaded, dict) or not isinstance(loaded.get('queries'), list):
@@ -2744,6 +3012,17 @@ def evaluate_golden_set(
         _latest_report_path(lib)
         _reports_dir(lib)
 
+    effective_allow_paid = bool(allow_paid and semantic_library._ALLOW_PAID_QUERIES.get() and paid_requests_are_allowed())
+    runner_options: dict[str, Any] = {'allow_paid': effective_allow_paid}
+    if effective_reranker_opt is not None:
+        runner_options['reranker'] = effective_reranker_opt
+    if validated_reranker_model is not None:
+        runner_options['reranker_model'] = validated_reranker_model
+    if validated_rrf_k is not None:
+        runner_options['rrf_k'] = validated_rrf_k
+    if validated_rerank_top_n is not None:
+        runner_options['rerank_top_n'] = validated_rerank_top_n
+
     engine_reports: dict[str, Any] = {}
     answerable_by_engine: dict[str, dict[str, dict[str, Any]]] = {}
     all_details: list[dict[str, Any]] = []
@@ -2756,7 +3035,6 @@ def evaluate_golden_set(
             if isinstance(gen, str) and gen and gen not in observed_generations:
                 observed_generations.append(gen)
 
-    effective_allow_paid = bool(allow_paid and semantic_library._ALLOW_PAID_QUERIES.get() and paid_requests_are_allowed())
     with track_requests() as paid_counter:
         for spec in specs:
             answerable_rows: list[dict[str, Any]] = []
@@ -2778,14 +3056,19 @@ def evaluate_golden_set(
                         'status': 'error',
                         'error': err,
                         'latency_ms': 0.0,
+                        'fusion_ms': None,
+                        'rerank_ms': None,
                         'first_relevant_rank': None,
                         'first_relevant_section_rank': None,
                         'hits_at': {str(k): 0.0 for k in cleaned_ks},
+                        'recall_at': {str(k): 0.0 for k in cleaned_ks},
+                        'ndcg_at': {str(k): 0.0 for k in cleaned_ks},
                         'section_hits_at': None,
                         'reciprocal_rank': 0.0,
                         'direct_count': 0,
                         'returned_count': 0,
                         'top_passage_ids': [],
+                        'top_match_kinds': [],
                     }
                     answerable_rows.append(row)
                     all_details.append(row)
@@ -2798,7 +3081,7 @@ def evaluate_golden_set(
                 response: RetrievalResponse | None = None
                 try:
                     with semantic_library.paid_queries_allowed(effective_allow_paid):
-                        raw_response = spec.runner(lib, q['query'], max_k, {'allow_paid': effective_allow_paid})
+                        raw_response = spec.runner(lib, q['query'], max_k, dict(runner_options))
                     response = _coerce_response(raw_response, max_k)
                 except semantic_library.CachedQueryMissing as exc:
                     status_code = 'uncached'
@@ -2822,6 +3105,16 @@ def evaluate_golden_set(
                     if (response and response.latency_ms is not None and _is_finite_number(response.latency_ms) and float(response.latency_ms) >= 0.0)
                     else measured_ms
                 )
+                fusion_ms = (
+                    round(float(response.fusion_ms), 3)
+                    if (status_code == 'ok' and response and _is_finite_number(response.fusion_ms) and float(response.fusion_ms) >= 0.0)
+                    else None
+                )
+                rerank_ms = (
+                    round(float(response.rerank_ms), 3)
+                    if (status_code == 'ok' and response and _is_finite_number(response.rerank_ms) and float(response.rerank_ms) >= 0.0)
+                    else None
+                )
                 if response and response.metadata:
                     engine_metadata.update(response.metadata)
                 row_warnings: list[str] = []
@@ -2835,6 +3128,7 @@ def evaluate_golden_set(
 
                 ranked_passages: list[str] = []
                 ranked_sections: list[str | None] = []
+                ranked_match_kinds: list[str] = []
                 seen_p: set[str] = set()
                 if response:
                     for hit in response.hits:
@@ -2843,6 +3137,7 @@ def evaluate_golden_set(
                         seen_p.add(hit.passage_id)
                         ranked_passages.append(hit.passage_id)
                         ranked_sections.append(hit.section_id or None)
+                        ranked_match_kinds.append(str(hit.match_kind or 'direct'))
                         if len(ranked_passages) >= max_k:
                             break
 
@@ -2861,10 +3156,13 @@ def evaluate_golden_set(
                         'status': status_code,
                         'error': error_msg,
                         'latency_ms': round(elapsed_ms, 3),
+                        'fusion_ms': fusion_ms,
+                        'rerank_ms': rerank_ms,
                         'direct_count': resolved_direct_count,
                         'returned_count': len(ranked_passages) if status_code == 'ok' else 0,
                         'abstained': abstained,
                         'top_passage_ids': ranked_passages[:max_k] if status_code == 'ok' else [],
+                        'top_match_kinds': ranked_match_kinds[:max_k] if status_code == 'ok' else [],
                         **({'warnings': row_warnings} if row_warnings else {}),
                     }
                     no_support_rows.append(row)
@@ -2900,6 +3198,14 @@ def evaluate_golden_set(
                     str(k): 1.0 if (status_code == 'ok' and first_rank is not None and first_rank <= k) else 0.0
                     for k in cleaned_ks
                 }
+                if status_code == 'ok':
+                    if gold_passages:
+                        recall_at, ndcg_at = _recall_and_ndcg(ranked_passages, gold_passages, cleaned_ks)
+                    else:
+                        recall_at, ndcg_at = _recall_and_ndcg(ranked_sections, gold_sections, cleaned_ks)
+                else:
+                    recall_at = {str(k): 0.0 for k in cleaned_ks}
+                    ndcg_at = {str(k): 0.0 for k in cleaned_ks}
                 rr = (1.0 / first_rank) if (status_code == 'ok' and first_rank is not None and first_rank <= max_k) else 0.0
                 row = {
                     'engine': spec.name,
@@ -2908,14 +3214,19 @@ def evaluate_golden_set(
                     'status': status_code,
                     'error': error_msg,
                     'latency_ms': round(elapsed_ms, 3),
+                    'fusion_ms': fusion_ms,
+                    'rerank_ms': rerank_ms,
                     'first_relevant_rank': first_rank,
                     'first_relevant_section_rank': first_section_rank,
                     'hits_at': hits_at,
+                    'recall_at': recall_at,
+                    'ndcg_at': ndcg_at,
                     'section_hits_at': section_hits_at,
                     'reciprocal_rank': round(rr, 6),
                     'direct_count': resolved_direct_count,
                     'returned_count': len(ranked_passages) if status_code == 'ok' else 0,
                     'top_passage_ids': ranked_passages[:max_k] if status_code == 'ok' else [],
+                    'top_match_kinds': ranked_match_kinds[:max_k] if status_code == 'ok' else [],
                     **({'warnings': row_warnings} if row_warnings else {}),
                 }
                 answerable_rows.append(row)
@@ -2973,6 +3284,7 @@ def evaluate_golden_set(
                 if formatted_w not in warnings:
                     warnings.append(formatted_w)
 
+            all_ok_rows = [r for r in [*answerable_rows, *no_support_rows] if r['status'] == 'ok']
             engine_reports[spec.name] = {
                 'name': spec.name,
                 'description': spec.description,
@@ -2982,6 +3294,8 @@ def evaluate_golden_set(
                 'overall': overall,
                 'by_query_type': by_type,
                 'no_support': no_support_summary,
+                'rerank_latency_ms': _latency_summary([float(r['rerank_ms']) for r in all_ok_rows if r.get('rerank_ms') is not None]),
+                'fusion_latency_ms': _latency_summary([float(r['fusion_ms']) for r in all_ok_rows if r.get('fusion_ms') is not None]),
             }
             answerable_by_engine[spec.name] = {r['query_id']: r for r in answerable_rows}
 
@@ -3040,6 +3354,10 @@ def evaluate_golden_set(
             'confidence_level': confidence_level,
             'seed': seed,
             'allow_paid': effective_allow_paid,
+            'reranker': validated_reranker_label,
+            'reranker_model': validated_reranker_model,
+            'rrf_k': validated_rrf_k,
+            'rerank_top_n': validated_rerank_top_n,
         },
         'paid_requests_made': paid_requests_made,
         'warnings': warnings,

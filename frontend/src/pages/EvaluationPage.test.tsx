@@ -1357,4 +1357,91 @@ describe('EvaluationPage', () => {
       screen.getByText(/1 local-only source is excluded from external semantic search/i),
     ).toBeVisible();
   });
+
+  it('displays local reranker latency and paired rank deltas in the latest evaluation report', () => {
+    const page = makeEvaluationPage({
+      latest_report: {
+        report_id: 'eval_hybrid_compare_1234',
+        answerable_query_count: 5,
+        no_support_query_count: 1,
+        paid_requests_made: 0,
+        warnings: [],
+        engines: {
+          semantic: {
+            overall: {
+              answerable_queries: 5,
+              evaluated_queries: 5,
+              mrr: { mean: 0.717, ci_low: 0.417, ci_high: 1.0, n: 5 },
+              hit_at: {
+                '1': { mean: 0.6, ci_low: 0.2, ci_high: 1.0, n: 5 },
+                '5': { mean: 1.0, ci_low: 1.0, ci_high: 1.0, n: 5 },
+                '10': { mean: 1.0, ci_low: 1.0, ci_high: 1.0, n: 5 },
+              },
+              latency_ms: { median: 8.8 },
+              rerank_latency_ms: { median: null, measured_queries: 0 },
+            },
+          },
+          hybrid_rerank: {
+            overall: {
+              answerable_queries: 5,
+              evaluated_queries: 5,
+              mrr: { mean: 1.0, ci_low: 1.0, ci_high: 1.0, n: 5 },
+              hit_at: {
+                '1': { mean: 1.0, ci_low: 1.0, ci_high: 1.0, n: 5 },
+                '5': { mean: 1.0, ci_low: 1.0, ci_high: 1.0, n: 5 },
+                '10': { mean: 1.0, ci_low: 1.0, ci_high: 1.0, n: 5 },
+              },
+              latency_ms: { median: 22.4 },
+              rerank_latency_ms: { median: 0.42, p95: 1.15, measured_queries: 5 },
+            },
+          },
+        },
+        comparisons: [
+          {
+            reference_engine: 'semantic',
+            candidate_engine: 'hybrid_rerank',
+            shared_queries: 5,
+            mrr_delta: { mean: 0.283, ci_low: 0.0, ci_high: 0.583, n: 5 },
+            mrr_wins: 2,
+            mrr_losses: 0,
+            mrr_ties: 3,
+            rank_deltas: { improved: 2, worsened: 0, unchanged: 3 },
+          },
+        ],
+      },
+    });
+    renderEvaluation(page);
+
+    expect(screen.getByText('22.4 ms (rerank 0.42 ms)')).toBeInTheDocument();
+    expect(screen.getByText(/ranks improved 2, worsened 0, unchanged 3/i)).toBeInTheDocument();
+  });
+
+  it('displays engine-level rerank latency fallback on no_support-only evaluation reports', () => {
+    const page = makeEvaluationPage({
+      latest_report: {
+        report_id: 'eval_nosupport_only_1234',
+        answerable_query_count: 0,
+        no_support_query_count: 2,
+        paid_requests_made: 0,
+        warnings: [],
+        engines: {
+          hybrid_rerank: {
+            overall: {
+              answerable_queries: 0,
+              evaluated_queries: 0,
+              mrr: { mean: null, ci_low: null, ci_high: null, n: 0 },
+              hit_at: {},
+              latency_ms: { median: null, p95: null },
+              rerank_latency_ms: { median: null, p95: null, measured_queries: 0 },
+            },
+            rerank_latency_ms: { median: 0.55, p95: 0.72, measured_queries: 2 },
+          },
+        },
+        comparisons: [],
+      },
+    });
+    renderEvaluation(page);
+
+    expect(screen.getByText('n/a (rerank 0.55 ms)')).toBeInTheDocument();
+  });
 });

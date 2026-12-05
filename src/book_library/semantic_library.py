@@ -66,6 +66,7 @@ SCHEMA_VERSION = 1
 MAX_OPEN_WINDOW_SHARDS = 16
 _CACHED_ONLY_QUERIES: contextvars.ContextVar[bool] = contextvars.ContextVar('semantic_cached_only_queries', default=False)
 _ALLOW_PAID_QUERIES: contextvars.ContextVar[bool] = contextvars.ContextVar('semantic_allow_paid_queries', default=True)
+_LAST_SEARCH_META: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar('semantic_last_search_meta', default=None)
 
 SHARD_WINDOW_SCHEMA = '''
 PRAGMA page_size=2048;
@@ -124,6 +125,23 @@ def paid_queries_allowed(allowed: bool = False):
             yield
     finally:
         _ALLOW_PAID_QUERIES.reset(token)
+
+
+@contextlib.contextmanager
+def capture_search_meta():
+    """Capture execution vs skip metadata from semantic_library.search within this context."""
+    meta: dict[str, Any] = {}
+    token = _LAST_SEARCH_META.set(meta)
+    try:
+        yield meta
+    finally:
+        _LAST_SEARCH_META.reset(token)
+
+
+def _record_search_meta(**fields: Any) -> None:
+    meta = _LAST_SEARCH_META.get()
+    if meta is not None:
+        meta.update(fields)
 
 
 def _accepts_engine_kwarg(fn) -> bool:
@@ -3523,6 +3541,8 @@ def _search_sharded(
     restricted = restricted_works or set()
     eligible_work_order = [wid for wid in work_order if wid not in restricted]
     if not eligible_work_order or not validated['windows']:
+        skip_reason = 'all_indexed_works_restricted' if (works and restricted and not eligible_work_order) else 'no_indexed_windows'
+        _record_search_meta(skipped=True, executed=False, skip_reason=skip_reason)
         return []
 
     from usearch.index import Index
@@ -3626,6 +3646,7 @@ def _search_sharded(
     finally:
         for conn in open_dbs.values():
             conn.close()
+    _record_search_meta(skipped=False, executed=True, skip_reason=None)
     return result
 
 
@@ -3649,6 +3670,7 @@ def _search(lib, query, *, limit=60, cached_only=False, allow_paid=True):
     if engine == 'local' and not (cached_only or _CACHED_ONLY_QUERIES.get()) and config.get('model_revision') != provider.local_revision():
         raise ValueError('The local model revision changed; rebuild semantic indexing.')
     if not info.get('windows'):
+        _record_search_meta(skipped=True, executed=False, skip_reason='no_indexed_windows')
         return []
     restricted_works = local_only_work_ids(lib) if is_external_semantic_engine(engine) else set()
     if is_sharded_generation(info):
@@ -3668,9 +3690,14 @@ def _search(lib, query, *, limit=60, cached_only=False, allow_paid=True):
     indexed_work_ids = _valid_work_id_set(info.get('work_ids'), allow_empty=False)
     if indexed_work_ids is not None:
         if restricted_works and not (indexed_work_ids - restricted_works):
+            _record_search_meta(skipped=True, executed=False, skip_reason='all_indexed_works_restricted')
             return []
         indexed_restricted_works = restricted_works & indexed_work_ids
     else:
+        total_works = set(lib._catalog().get('works', {}))
+        if restricted_works and total_works and not (total_works - restricted_works):
+            _record_search_meta(skipped=True, executed=False, skip_reason='all_indexed_works_restricted')
+            return []
         indexed_restricted_works = restricted_works
 
     index_path = _safe_path(root, info.get('index_file'))
@@ -3738,6 +3765,7 @@ def _search(lib, query, *, limit=60, cached_only=False, allow_paid=True):
         result = sorted(best_by_passage.values(), key=lambda item: item['distance'])[:limit]
     finally:
         index.reset()
+    _record_search_meta(skipped=False, executed=True, skip_reason=None)
     return result
 
 

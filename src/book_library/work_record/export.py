@@ -624,7 +624,18 @@ def _project_cli_activity_summary(
             raw_engine = str(details.get('engine') or '')
             engine_label = 'exact' if exact else (raw_engine or 'default')
             engine_key: str | None = None if (exact or not raw_engine) else 'engine'
-            ctx_suffix = ', with context' if details.get('with_context') is True else ''
+            extra_parts: list[tuple[str | None, str, int | None]] = []
+            if details.get('hybrid') is True:
+                extra_parts.append((None, ', hybrid' if details.get('hybrid_fusion') is True else ', exact-only rank fusion', None))
+            if details.get('rerank') is True:
+                raw_reranker = str(details.get('reranker') or '')
+                if raw_reranker:
+                    extra_parts.append((None, ', rerank=', None))
+                    extra_parts.append(('reranker', raw_reranker, 64))
+                else:
+                    extra_parts.append((None, ', rerank', None))
+            if details.get('with_context') is True:
+                extra_parts.append((None, ', with context', None))
             direct_count = details.get('direct_count')
             connections_count = details.get('connections_count')
             if is_strict_int(direct_count) and is_strict_int(connections_count):
@@ -633,7 +644,8 @@ def _project_cli_activity_summary(
                     [
                         (None, 'CLI search (', None),
                         (engine_key, engine_label, 40),
-                        (None, f'{ctx_suffix}) for "', None),
+                        *extra_parts,
+                        (None, ') for "', None),
                         ('query', raw_query, 160),
                         (None, f'" ({direct_count} direct, {connections_count} connections).', None),
                     ],

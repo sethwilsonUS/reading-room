@@ -210,4 +210,152 @@ describe('explicit research searches', () => {
       restoreSearch({ version: 2, fields: { q: 'river' }, result, submitted: 'river' }),
     ).toBeNull();
   });
+
+  it('displays hybrid rank-fusion provenance while keeping direct matches separate from semantic connections', async () => {
+    const hybridResult = {
+      direct: [
+        {
+          ...hit,
+          match_kind: 'direct',
+          fusion: {
+            method: 'rrf',
+            exact_rank: 2,
+            semantic_rank: 1,
+            fused_rank: 1,
+            rerank_rank: 2,
+            reranker: 'lexical',
+            sources: ['exact', 'semantic'],
+          },
+        },
+      ],
+      connections: [
+        {
+          id: 'passage-sem',
+          title: 'Semantic Neighbor',
+          text: 'Related conceptual reflection.',
+          attribution: 'By another author',
+          reason:
+            'Possible conceptual connection suggested by semantic search (rank fusion; not a direct text match).',
+          match_kind: 'connection',
+          fusion: {
+            method: 'rrf',
+            exact_rank: null,
+            semantic_rank: 2,
+            fused_rank: 2,
+            rerank_rank: 1,
+            reranker: 'lexical',
+            sources: ['semantic'],
+          },
+          read_url: '/read/passage-sem',
+        },
+        {
+          id: 'passage-partial',
+          title: 'Partial Wording Neighbor',
+          text: 'Mentions one word from the question in passing.',
+          attribution: 'By a third author',
+          reason:
+            'Partial wording overlap and possible semantic connection (rank fusion; not a direct text match).',
+          match_kind: 'connection',
+          fusion: {
+            method: 'rrf',
+            exact_rank: 3,
+            semantic_rank: 4,
+            vocab_rank: null,
+            fused_rank: 3,
+            rerank_rank: null,
+            reranker: null,
+            sources: ['exact_partial', 'semantic'],
+          },
+          read_url: '/read/passage-partial',
+        },
+        {
+          id: 'passage-vocab',
+          title: 'Vocabulary Neighbor',
+          text: 'Discusses a related taxonomy concept.',
+          attribution: 'By a fourth author',
+          reason: 'Vocabulary connection: river → watershed.',
+          match_kind: 'connection',
+          fusion: {
+            method: 'rrf',
+            exact_rank: null,
+            semantic_rank: null,
+            vocab_rank: 1,
+            fused_rank: 4,
+            rerank_rank: null,
+            reranker: null,
+            sources: ['vocabulary'],
+          },
+          read_url: '/read/passage-vocab',
+        },
+      ],
+      warnings: [],
+      coverage: { exact_books: 2 },
+      hybrid: {
+        enabled: true,
+        fusion: { method: 'rrf', rrf_k: 60, latency_ms: 0.4 },
+        rerank: { enabled: true, backend: 'lexical', latency_ms: 1.2 },
+      },
+    };
+    const fetcher = vi.fn(async (_url: string) => json(empty));
+    vi.stubGlobal('fetch', fetcher);
+    start({
+      readingRoomSearch: {
+        version: 2,
+        fields,
+        result: hybridResult,
+        submitted: 'river',
+        disclosures: [],
+      },
+    });
+
+    await screen.findByText(
+      'Rank fusion: exact #2 · semantic #1 · fused #1 · reranked #2 (lexical)',
+    );
+    expect(
+      screen.getByText('Rank fusion: semantic #2 · fused #2 · reranked #1 (lexical)'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('Rank fusion: partial wording #3 · semantic #4 · fused #3'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/exact #3/)).not.toBeInTheDocument();
+    expect(screen.getByText('Rank fusion: vocabulary #1 · fused #4')).toBeInTheDocument();
+    expect(screen.getAllByText(/Possible connection:/i)).toHaveLength(3);
+    expect(
+      screen.getByText(
+        /Reciprocal Rank Fusion \(k=60, 0\.4 ms\); on-device reranker: lexical \(1\.2 ms\)/,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('labels exact-only local reranking honestly when hybrid semantic fusion was skipped', async () => {
+    const exactRerankResult = {
+      direct: [{ ...hit, match_kind: 'direct' }],
+      connections: [],
+      warnings: [
+        'Hybrid semantic fusion skipped in exact-only mode; this query was processed locally.',
+      ],
+      coverage: { exact_books: 2 },
+      hybrid: {
+        enabled: true,
+        hybrid_fusion: false,
+        fusion: { method: 'rrf', rrf_k: 60, latency_ms: 0.2 },
+        rerank: { enabled: true, backend: 'lexical', latency_ms: 0.8 },
+      },
+    };
+    const fetcher = vi.fn(async (_url: string) => json(empty));
+    vi.stubGlobal('fetch', fetcher);
+    start({
+      readingRoomSearch: {
+        version: 2,
+        fields,
+        result: exactRerankResult,
+        submitted: 'river',
+        disclosures: [],
+      },
+    });
+
+    await screen.findByText(
+      /Exact-only rank fusion \(k=60, 0\.2 ms\); on-device reranker: lexical \(0\.8 ms\)/,
+    );
+  });
 });
