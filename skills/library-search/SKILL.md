@@ -47,10 +47,13 @@ local agent host:
    `LIBRARY_AGENT_NAME` in the session environment or pass `--project PROJECT_ID`
    and `--agent-name HOST_NAME` on `search`, `read`, `contents`, `read-unit`,
    `cite`, `cite-unit`, `cite-selection`, `create-selection`, `selection`,
-   `usage record`, and `usage list`. Exporting `LIBRARY_PROJECT` and
-   `LIBRARY_AGENT_NAME` also binds `books`, `browse`, `book`, and author-only
-   governance guards to the active session. Explicit flags override environment
-   variables when both are supplied.
+   `annotate`, `usage record`, and `usage list`. Exporting `LIBRARY_PROJECT` and
+   `LIBRARY_AGENT_NAME` also binds `status`, `books`, `browse`, `book`,
+   `project show`, `work-record show`, `work-record list-conversations`,
+   `correction show|preview|set|evidence`, and author-only governance guards to
+   the active session. Explicit flags override environment variables when both
+   are supplied, except that an active `LIBRARY_PROJECT` enforcing
+   `forbid_all_ai` cannot be bypassed by passing a different `--project`.
 3. **Exact-by-default agent search:** when `--agent-name` or `LIBRARY_AGENT_NAME`
    is set, `library search` defaults to wholly local exact-text search (`--exact`)
    with zero paid API calls, even when semantic search is enabled for the library.
@@ -59,10 +62,15 @@ local agent host:
 4. **Honor `local_only` bounded excerpts and `policy_refused` errors — never
    bypass:**
    - Sources with `local_only` AI processing permission (and projects with
-     narrowing Project AI policy caps) return `bounded: true` with `bound_reason`,
-     `bound_scope`, and `source_permission`, capped to `max_excerpt_chars` and
+     narrowing Project AI policy caps) return bounded payloads (`bounded: true`
+     with `bound_reason`, `bound_scope`, and `source_permission` on retrieval,
+     citation, selection, and usage calls), capped to `max_excerpt_chars` and
      `max_excerpt_blocks` (default 600 characters / 3 blocks), with continuation
-     (`--offset`, `--cursor`, `--anchor`) disabled.
+     (`--offset`, `--cursor`, `--anchor`) disabled and shared excerpt/metadata
+     bounding applied across `search`, `read`, `read-unit`, `contents`, `cite*`,
+     `selection`, `create-selection`, `status`, `books`/`browse`/`book`,
+     `usage record|list`, `project show`, `work-record show`, and
+     `correction show|preview` (plus refreshed reviews from `correction set|evidence`).
    - When any command exits with status `1` and `code: "policy_refused"` (printed
      as JSON on stderr with `--json`), report the `policy_refusal` details
      (`rule`, `policy_source`, `explanation`, and `override_instructions`) to the
@@ -72,16 +80,23 @@ local agent host:
      `.epub`, `.docx`, `.library`, or index files directly from disk, stepping
      around caps, or unsetting/clearing `LIBRARY_AGENT_NAME` or omitting
      `--agent-name`.
-5. **Respect author-only governance commands:** when `LIBRARY_AGENT_NAME` is set,
-   author-only governance and paid-authorization commands fail closed with
+5. **Respect author-only governance commands:** when `LIBRARY_AGENT_NAME` (or
+   `--agent-name` on commands that accept it) is set, author-only governance,
+   author-attestation, and paid-authorization commands fail closed with
    `code: "policy_refused"` (`rule: "author_only_governance"`):
-   `agent policy configure`, `project override-add`, `project override-revoke`,
-   `project`/`course`/`series` policy, parent, work-record, and archive mutations,
-   `work-record enable|disable|default|add-manual`, `ai-permission set`,
-   `budget configure`, `semantic enable|disable`, `review enable|disable`,
-   `intake` mutations (`add`, `review`, `pause`, `resume`, `undo`), and `sync`
-   without `--exact`. Only the author runs those directly without
-   `LIBRARY_AGENT_NAME` set.
+   `agent policy configure`, all `course`/`series`/`project` mutations
+   (`create`, `rename`, `update`, `archive`, `unarchive`, `reading-*`,
+   `override-add`, `override-revoke`), `work-record` mutations and export
+   (`enable`, `disable`, `default`, `mark-read`, `verify-quotation`,
+   `add-manual`, `add-entry`, `import-conversation`, `link-conversation`,
+   `unlink-conversation`, `export`), `ai-permission set`, `budget configure`,
+   `semantic enable|disable`, `review enable|disable`, `intake` mutations
+   (`add`, `review`, `pause`, `resume`, `undo`), `sync` without `--exact`,
+   `focus set`, `taxonomy set`, `usage import`, `annotate` unless
+   `--origin codex --status provisional`, and `correction`
+   `unset|decide|recommendation|apply|discard|rebase` (or `--verified yes` /
+   editing an already author-verified draft change). Only the author runs those
+   directly without `--agent-name` or `LIBRARY_AGENT_NAME` set.
 
 ## Search a changing shelf
 
@@ -224,13 +239,16 @@ reading, and citations available. The frozen pilot remains a separate comparison
 record; report live full-library coverage rather than assuming pilot coverage.
 
 Classifications generated by an agent are provisional, supported by inspected
-front matter, contents, and selected passages (use `--origin codex` in
-`annotate`, the CLI's agent-origin value). For intake, use the shared intake pipeline rather than direct annotations.
+front matter, contents, and selected passages (use `--origin codex --status provisional`
+in `annotate`; other `--origin` or `--status` values are author-only in agent mode).
+For intake, use the shared intake pipeline rather than direct annotations.
 Outside intake, use `annotate` for explicitly requested, evidence-backed
-corrections or additional labels, preserving user corrections and uncertainty.
-`library correction` runs the interface's review workflow; draft freely, but
-`apply` only corrections the user asks for or approves, and never mark a value
-verified on the user's behalf ([commands](references/commands.md#review-and-correct-metadata)).
+provisional proposals, preserving user corrections and uncertainty.
+`library correction` runs the interface's review workflow; in agent mode,
+agents may inspect (`show`, `preview`) and draft unverified field changes or
+evidence (`set`, `evidence` without `--verified yes`), while `unset`, `decide`,
+`recommendation`, `apply`, `discard`, `rebase`, and `--verified yes` are
+author-only ([commands](references/commands.md#review-and-correct-metadata)).
 Taxonomy terms can overlap; do not move books into subject folders. The browser
 interface offers the same focuses and editing operations as the command.
 

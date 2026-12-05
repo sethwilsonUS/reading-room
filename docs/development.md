@@ -5,24 +5,24 @@ The supported development environment is macOS, Python 3.12–3.15, and Node.js 
 ## Architecture
 
 ```text
-Codex skills / library CLI / Reading Room UI
-                    |
-              Python service
-                    |
+Agent skills (Antigravity, Codex, Claude Code) / Agent CLI / Reading Room UI
+                                |
+                          Python service
+                                |
  acquisition → extraction → source structure → exact index
-                    |                 |
-           durable corrections   optional embeddings
-                    |
-            reading and citations
+                                |                 |
+                       durable corrections   optional embeddings
+                                |
+                        reading and citations
 
  optional review → proposals / eligible provisional corrections
 ```
 
-`src/book_library` owns the service, storage, extraction, attribution, citations, intake worker, and paid-request accounting. `frontend` owns the React/TypeScript interface. FastAPI serves the built assets and typed page APIs on loopback. Skills orchestrate acquisition and research through the same service boundary rather than maintaining another index.
+`src/book_library` owns the service, storage, extraction, attribution, citations, intake worker, paid-request accounting, per-source AI permissions, Project work records, and the zero-dependency Agent CLI checkpoint (`agent_checkpoint.py`, `agent_cli.py`, `ai_policy.py`). `frontend` owns the React/TypeScript interface. FastAPI serves the built assets and typed page APIs on loopback. Skills orchestrate acquisition and research through the same CLI/service boundary rather than maintaining another index or running an MCP server.
 
 Original book packages are immutable inputs. Durable records under the selected library's `.library` are separate from derived text/index generations. A writer lock serializes publication of durable changes; completed index generations publish atomically. Review proposals, saved corrections, personal verification, and usage history have distinct meanings. Read the [glossary](../GLOSSARY.md) and [architectural decisions](adr/0001-source-structure-overlay.md) before changing those relationships.
 
-The complete skill sources live in [`skills/`](../skills/README.md). Setup creates ignored relative links under `.agents/skills` for Codex discovery. Edit the originals; keep generated discovery links out of Git and source archives.
+The complete skill sources live in [`skills/`](../skills/README.md). Setup creates ignored relative links under `.agents/skills` for project skill discovery, and `scripts/manage_skills.py` installs managed links for user-wide (`~/.agents/skills`) or custom host skill folders (`--destination`). Edit the originals; keep generated discovery links out of Git and source archives.
 
 ## Install development dependencies
 
@@ -96,7 +96,7 @@ Stop both processes, rebuild, and restart your normal service after frontend cha
 
 ## CLI and HTTP interfaces
 
-`library --help` and each subcommand's `--help` document accepted arguments. `--root` precedes the command; `--json` is available on service commands for agent use. Prefer service methods and CLI JSON over reading private JSONL or SQLite internals directly.
+`library --help` and each subcommand's `--help` document accepted arguments. `--root` precedes the command; `--json` is available on service commands for agent use. There is no local or remote MCP server in this release: Antigravity, Codex, and Claude Code use the zero-dependency Agent CLI (`agent context`, `--project`/`LIBRARY_PROJECT`, `--agent-name`/`LIBRARY_AGENT_NAME`), which enforces exact-by-default search, `local_only` bounded excerpts, Course/Project AI policy, attributed Project work-record logging, and author-only governance guards. Prefer service methods and CLI JSON over reading private JSONL or SQLite internals directly.
 
 The `/api/ui/` routes provide typed UI page data; existing `/api/` reading and citation contracts remain supported. Read-only GET routes must not enqueue work or make paid calls. Mutations use protected JSON actions; preserve loopback Host/Origin and CSRF checks. HTML/XML extracted from a book is untrusted data: escape it and never execute scripts or load source network resources.
 

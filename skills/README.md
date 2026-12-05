@@ -15,9 +15,9 @@ All three skills operate over Reading Room's zero-dependency **Agent CLI** ([`li
 Every project-backed agent session follows the same host-agnostic protocol:
 
 1. Start read-only with `library agent context --project PROJECT_ID --agent-name HOST_NAME --json` (for example `antigravity`, `codex`, or `claude-code`). This creates no work-record directory or entries and returns active project metadata, Course/Project AI policy restrictions, `local_only_excerpt_bounds`, work-record status, and `agent_defaults`.
-2. Pass `--project` / `LIBRARY_PROJECT` and `--agent-name` / `LIBRARY_AGENT_NAME` on every library command (`search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`, `cite-selection`, `create-selection`, `selection`, `usage record`, `usage list`). Exporting both environment variables also covers `books`, `browse`, `book`, and author-only governance guards.
+2. Pass `--project` / `LIBRARY_PROJECT` and `--agent-name` / `LIBRARY_AGENT_NAME` on every library command (`search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`, `cite-selection`, `create-selection`, `selection`, `annotate`, `usage record`, `usage list`). Exporting both environment variables also covers `status`, `books`, `browse`, `book`, `project show`, `work-record show`, `work-record list-conversations`, `correction show|preview|set|evidence`, and author-only governance guards.
 3. Rely on exact-by-default agent search (zero paid API calls unless explicitly opted into with `--semantic` or `--engine openai` when authorized and permitted).
-4. Honor `local_only` bounded excerpts (`bounded: true`, `bound_reason`) and `policy_refused` errors (exit `1`) without bypassing via raw book/index file reads or clearing `LIBRARY_AGENT_NAME`.
+4. Honor `local_only` bounded excerpts (`bounded: true`, `bound_reason`, applied across retrieval, citations, selections, `status`, `usage`, `project show`, `work-record show`, and `correction show|preview`) and `policy_refused` errors (exit `1`) without bypassing via raw book/index file reads or clearing `LIBRARY_AGENT_NAME`.
 5. Keep quotation verification and attribution strict: never invent printed pages, conflate volume editors with essay/poem authors, or treat possible connections as direct evidence.
 
 ## Installing skill links

@@ -59,12 +59,14 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
 - **Session tracking flags and environment variables:** pass `--project` /
   `LIBRARY_PROJECT` and `--agent-name` / `LIBRARY_AGENT_NAME` on `search`,
   `read`, `contents`, `read-unit`, `cite`, `cite-unit`, `cite-selection`,
-  `create-selection`, `selection`, `usage record`, and `usage list` (and on
-  `agent context`). Explicit CLI flags override environment variables.
-  Exporting `LIBRARY_PROJECT` and `LIBRARY_AGENT_NAME` also binds `books`,
-  `browse`, and `book` (which honor those environment variables directly without
-  repeating CLI flags) and keeps author-only governance guards active for the
-  entire shell session.
+  `create-selection`, `selection`, `annotate`, `usage record`, and `usage list`
+  (and on `agent context`). Explicit CLI flags override environment variables,
+  except that an active `LIBRARY_PROJECT` with `forbid_all_ai` cannot be
+  bypassed by passing another `--project`. Exporting `LIBRARY_PROJECT` and
+  `LIBRARY_AGENT_NAME` also binds `status`, `books`, `browse`, `book`,
+  `project show`, `work-record show`, `work-record list-conversations`,
+  `correction show|preview|set|evidence`, and author-only governance guards for
+  the entire shell session (`correction` also accepts `--project`).
 - **Exact-by-default agent search:** whenever `--agent-name` or
   `LIBRARY_AGENT_NAME` is active, `search` defaults to wholly local `--exact`
   retrieval with zero paid API calls, even if semantic search is configured for
@@ -76,15 +78,20 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
   when configured, or uses `--exact` for wholly local text search.
 - **`local_only` bounded excerpts:** in agent mode, sources with `local_only` AI
   processing permission (and projects with narrowing Project AI policy caps)
-  return `bounded: true` with `bound_reason`, `bound_scope`, and
-  `source_permission` (plus `max_excerpt_chars` and `max_excerpt_blocks` where
-  applicable; defaults are 600 characters and 3 blocks, configurable by the
-  author via `agent policy configure` within 100–4000 characters and 1–10 blocks).
-  Continuation (`read --offset`, `read-unit --cursor`, `read-unit --anchor`) and
-  oversized `create-selection` requests are refused with `code: "policy_refused"`.
-  Structure prose samples (`boundary_samples`, `contents_evidence`) are scrubbed
-  from `contents`, `book`, `books`, and `browse`, and stored quotations returned
-  by `selection`, `usage record`, and `usage list` are bounded.
+  return bounded payloads (`bounded: true` with `bound_reason`, `bound_scope`,
+  and `source_permission`, plus `max_excerpt_chars` and `max_excerpt_blocks`
+  where applicable; defaults are 600 characters and 3 blocks, configurable by
+  the author via `agent policy configure` within 100–4000 characters and 1–10
+  blocks). Continuation (`read --offset`, `read-unit --cursor`,
+  `read-unit --anchor`) and oversized `create-selection` requests are refused
+  with `code: "policy_refused"`. Shared character and block budgets bound
+  snippets, passage context, citation excerpts and component citations, curated
+  notes and evidence, structure diagnostics (`status`, `contents`, `book`,
+  `books`, `browse`), stored quotations (`selection`, `usage record`,
+  `usage list`, `project show`, `work-record show`, and attached
+  `work_record_entry` echoes), and metadata review payloads (`correction show`,
+  `correction preview`, and refreshed reviews returned by `correction set` and
+  `correction evidence`).
 - **Policy refusals and state errors:** when Project AI policy or source
   permission blocks an agent command, the CLI exits with status `1` and writes a
   JSON error object to stderr (with `--json`) containing `code: "policy_refused"`
@@ -95,18 +102,24 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
   `code: "policy_state_error"` (exit `1`). Never bypass a refusal or bound by
   reading raw book or `.library` files directly or by clearing
   `LIBRARY_AGENT_NAME`.
-- **Author-only governance commands:** when `LIBRARY_AGENT_NAME` is set, the CLI
-  refuses author-only mutations with `code: "policy_refused"`
+- **Author-only governance commands:** when `LIBRARY_AGENT_NAME` (or
+  `--agent-name` on commands that accept it) is set, the CLI refuses author-only
+  mutations and attestations with `code: "policy_refused"`
   (`rule: "author_only_governance"`, `override_allowed: false`):
-  `agent policy configure`, `project override-add`, `project override-revoke`,
-  `project update` (policy, restrictions, parent, or work-record changes),
-  `course update` (policy or restrictions), `series update` (`--work-record` /
-  `--no-work-record`), `course`/`series`/`project` `archive` and `unarchive`,
-  `work-record enable|disable|default|add-manual`, `ai-permission set`,
-  `budget configure`, `semantic enable|disable`, `review enable|disable`,
-  `intake` mutations (`add`, `review`, `pause`, `resume`, `undo`), and `sync`
-  without `--exact`. Use `library sync --exact --json` inside an agent session
-  for local exact-index refreshes.
+  `agent policy configure`, all `course` mutations (everything except `list` and
+  `show`), all `series` mutations (everything except `list` and `show`), all
+  `project` mutations (everything except `list`, `show`, and `ai-policy`),
+  `work-record` mutations and export (`enable`, `disable`, `default`,
+  `mark-read`, `verify-quotation`, `add-manual`, `add-entry`,
+  `import-conversation`, `link-conversation`, `unlink-conversation`, `export`),
+  `ai-permission set`, `budget configure`, `semantic enable|disable`,
+  `review enable|disable`, `intake` mutations (`add`, `review`, `pause`,
+  `resume`, `undo`), `sync` without `--exact`, `focus set`, `taxonomy set`,
+  `usage import`, `annotate` unless `--origin codex --status provisional`, and
+  `correction unset|decide|recommendation|apply|discard|rebase` (plus
+  `correction set|evidence --verified yes` and modifying an already
+  author-verified draft field). Use `library sync --exact --json` inside an
+  agent session for local exact-index refreshes.
 
 Inspect actual semantic coverage and pending updates rather than assuming engine
 selection guarantees complete coverage. Review each result's reason and
@@ -231,13 +244,19 @@ Name fields take one person per line; tag fields are comma-separated. Only
 the **user's** corrections: `provisional` unless verified, `confirmed` if
 verified. Repeating a `--request-id` never saves twice.
 
-Agents may draft, decide, and preview to prepare a review. Apply only the
-corrections the user explicitly asks for or approves, because `apply` records
-them as the user's own. Never pass `--verified yes` unless the user personally
-checked that source. For an agent's own proposal that the user has not
-reviewed, use `annotate --origin codex --status provisional` instead.
-Requesting paid AI suggestions remains an interface-only action; suggestions
-already generated appear in `show` as items and recommendations.
+In agent mode (`LIBRARY_AGENT_NAME` set), agents may inspect (`show`, `preview`,
+subject to `forbid_reading`, `forbid_citation_drafting`, and bounded excerpts)
+and prepare unverified draft proposals (`set` and `evidence` without
+`--verified yes`, and without modifying already author-verified draft fields).
+`unset`, `decide`, `recommendation`, `apply`, `discard`, `rebase`, and
+`--verified yes` are author-only and fail closed with `code: "policy_refused"`
+in agent mode so the author makes final review decisions and saves corrections
+directly (either in the terminal without `LIBRARY_AGENT_NAME` or in the Reading
+Room interface). For an agent's own provisional annotation outside the review
+draft, use `annotate --origin codex --status provisional` (with `--project` /
+`--agent-name` when inside a Project). Requesting paid AI suggestions remains an
+interface-only action; suggestions already generated appear in `show` as items
+and recommendations.
 
 ## Browse the shelves
 
@@ -249,8 +268,10 @@ available book with one classification from `taxonomy list` (for example
 
 Research focuses contain a name, description, preferred subjects, forms and
 books, and breadth (`focused`, `balanced`, or `exploratory`). Inspect the current
-record and use `focus set --help` or the local interface to edit it. Shared
-focuses should express reusable preferences, not hardcoded current inventories.
+record with `focus list` / `focus show`; `focus set` is author-only when
+`LIBRARY_AGENT_NAME` is set (run it directly as the author or edit focuses in
+the local interface). Shared focuses should express reusable preferences, not
+hardcoded current inventories.
 
 ## Vocabulary and faceted browsing
 
@@ -265,11 +286,12 @@ library taxonomy list --query poetry --json
 library taxonomy set haiku --value '{"label":"Haiku","aliases":["hokku"],"broader":["poetry"],"related":["ecology"],"origin":"codex","status":"provisional","evidence":"An explicit discovery vocabulary proposal; verify against inspected source usage."}' --json
 ```
 
-Create a missing relationship target before linking to it. Vocabulary updates do
-not relabel source books or require re-extraction; annotate the actual work or
-section separately when its text supports a classification. Preserve user
-corrections and use provisional agent origin (`"origin":"codex"`, the CLI's
-agent-origin value) for agent-generated proposals.
+`taxonomy list` works in agent sessions; `taxonomy set` is author-only when
+`LIBRARY_AGENT_NAME` is set. Create a missing relationship target before linking
+to it. Vocabulary updates do not relabel source books or require re-extraction;
+annotate the actual work or section separately when its text supports a
+classification. Preserve user corrections and use provisional agent origin
+(`"origin":"codex"`, the CLI's agent-origin value) for agent-generated proposals.
 
 ## Complete units and exact selections
 
@@ -330,7 +352,7 @@ library project rename PROJECT_ID --title 'Final Ethics Essay' --json
 library project archive PROJECT_ID --json
 ```
 
-Policy updates, overrides, parent changes, work-record toggles, and archive/unarchive commands are author-only and fail closed with `code: "policy_refused"` when `LIBRARY_AGENT_NAME` is set.
+All `course`, `series`, and `project` mutations (`create`, `rename`, `update`, `archive`, `unarchive`, `reading-*`, `override-add`, and `override-revoke`) are author-only and fail closed with `code: "policy_refused"` when `LIBRARY_AGENT_NAME` is set. `course list|show`, `series list|show`, `project list|show`, and `project ai-policy` remain readable in agent mode (`project show` bounds embedded usage and work-record excerpts).
 
 ## Project work records
 

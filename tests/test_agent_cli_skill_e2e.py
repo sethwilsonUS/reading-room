@@ -563,6 +563,16 @@ def test_skill_launcher_uses_worktree_source_and_handles_multi_host_agent_cli_wo
     assert ag_ctx['work_record']['enabled'] is True
     assert ag_ctx['work_record']['entry_count'] == 1  # opening governance entry only
 
+    # Agent-mode `status` succeeds and scrubs bounded structure diagnostics.
+    _, ag_status, _, _ = _run_launcher(
+        e2e_env['antigravity_launcher'],
+        ['status', '--json'],
+        env=antigravity_env,
+        cwd=workdir,
+    )
+    assert isinstance(ag_status, dict)
+    assert e2e_env['local_tail'] not in json.dumps(ag_status)
+
     # Exact-by-default search (NO --exact flag) on a semantic-enabled library makes ZERO paid calls.
     _, ag_search, _, _ = _run_launcher(
         e2e_env['antigravity_launcher'],
@@ -842,11 +852,43 @@ def test_skill_launcher_uses_worktree_source_and_handles_multi_host_agent_cli_wo
     assert claude_oversized_refusal['code'] == 'policy_refused'
     assert claude_oversized_refusal['policy_refusal']['override_allowed'] is False
 
+    # Agent-mode `correction show`, `work-record show`, and `work-record list-conversations`
+    # remain readable while bounding restricted local_only source prose.
+    _, claude_corr_show, _, _ = _run_launcher(
+        e2e_env['claude_launcher'],
+        ['correction', 'show', e2e_env['local_passage_id'], '--json'],
+        env=claude_env,
+        cwd=workdir,
+    )
+    assert isinstance(claude_corr_show, dict)
+    assert e2e_env['local_tail'] not in json.dumps(claude_corr_show)
+
+    _, claude_wr_show, _, _ = _run_launcher(
+        e2e_env['claude_launcher'],
+        ['work-record', 'show', pid, '--json'],
+        env=claude_env,
+        cwd=workdir,
+    )
+    assert isinstance(claude_wr_show, dict)
+    assert e2e_env['local_tail'] not in json.dumps(claude_wr_show)
+
+    _, claude_convs, _, _ = _run_launcher(
+        e2e_env['claude_launcher'],
+        ['work-record', 'list-conversations', pid, '--json'],
+        env=claude_env,
+        cwd=workdir,
+    )
+    assert isinstance(claude_convs, dict)
+
     # Author-only mutations fail closed with exit 1 and code=policy_refused when LIBRARY_AGENT_NAME is set.
     author_only_attempts = [
         ['agent', 'policy', 'configure', '--local-only-max-excerpt-chars', '4000', '--json'],
         ['work-record', 'disable', pid, '--json'],
+        ['work-record', 'mark-read', pid, '--unit', e2e_env['local_unit_id'], '--json'],
+        ['work-record', 'export', pid, '--format', 'markdown', '--json'],
+        ['work-record', 'import-conversation', '--file', str(workdir / 'missing.jsonl'), '--project', pid, '--json'],
         ['project', 'override-add', pid, '--rule', 'forbid_reading', '--reason', 'Agent attempt', '--json'],
+        ['project', 'create', '--title', 'Agent Created Project', '--json'],
         [
             'ai-permission',
             'set',
@@ -859,6 +901,24 @@ def test_skill_launcher_uses_worktree_source_and_handles_multi_host_agent_cli_wo
             '--json',
         ],
         ['budget', 'configure', '--initial-usd', '99', '--json'],
+        ['focus', 'set', 'agent-focus', '--value', '{}', '--json'],
+        ['taxonomy', 'set', 'agent-term', '--value', '{}', '--json'],
+        ['correction', 'apply', e2e_env['local_passage_id'], '--all', '--json'],
+        [
+            'annotate',
+            e2e_env['ext_work_id'],
+            '--field',
+            'notes',
+            '--value',
+            '"Agent confirmed note"',
+            '--evidence',
+            'Synthetic check.',
+            '--origin',
+            'user',
+            '--status',
+            'confirmed',
+            '--json',
+        ],
         ['sync', '--json'],
     ]
     for argv in author_only_attempts:

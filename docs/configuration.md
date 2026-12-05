@@ -24,8 +24,8 @@ A configured missing directory is an error for ordinary commands; it does not si
 | Variable | Purpose and default |
 | --- | --- |
 | `LIBRARY_ROOT` | Book directory. Overrides the checkout binding; `--root` takes priority. |
-| `LIBRARY_PROJECT` | Active Project ID for Agent CLI work-record logging and Project AI policy enforcement. Explicit `--project` takes priority. |
-| `LIBRARY_AGENT_NAME` | Agent host/identity name (for example `antigravity`, `codex`, or `claude-code`) enabling Agent CLI safeguards (exact-by-default search, `local_only` bounded excerpts, Project AI policy enforcement, author-only governance guards, and agent work-record attribution). Explicit `--agent-name` takes priority on commands that accept it; `LIBRARY_AGENT_NAME` also governs `books`, `browse`, `book`, and author-only CLI mutations. |
+| `LIBRARY_PROJECT` | Active Project ID for Agent CLI work-record logging and Project AI policy enforcement. Explicit `--project` takes priority, except an active `LIBRARY_PROJECT` enforcing `forbid_all_ai` cannot be bypassed with another `--project`. |
+| `LIBRARY_AGENT_NAME` | Agent host/identity name (for example `antigravity`, `codex`, or `claude-code`) enabling Agent CLI safeguards (exact-by-default search, `local_only` bounded excerpts, Project AI policy enforcement, author-only governance guards, and agent work-record attribution). Explicit `--agent-name` takes priority on commands that accept it; `LIBRARY_AGENT_NAME` also governs `status`, `books`, `browse`, `book`, `project show`, `work-record show|list-conversations`, `correction`, and author-only CLI mutations. |
 | `OPENAI_API_KEY` | Optional server-side API key. If nonempty, takes precedence over credential files. It does not enable paid features. |
 | `LIBRARY_OPENAI_ENV` | Path to a private environment file containing `OPENAI_API_KEY`. Used when the direct key is absent; overrides `openai_env_file`. |
 
