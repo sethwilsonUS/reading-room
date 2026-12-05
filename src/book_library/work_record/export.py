@@ -30,6 +30,7 @@ from .models import (
     VerificationResult,
     WorkRecordEntry,
     entry_type_label,
+    is_strict_int,
     utc_now,
 )
 from .redactions import (
@@ -359,6 +360,22 @@ _SUMMARY_DETAIL_KEYS: frozenset[str] = frozenset({
     'description',
     'title',
     'conversation_id',
+    'query',
+    'engine',
+    'location',
+    'passage_id',
+    'work_id',
+    'unit_id',
+    'selection_id',
+    'target_scope',
+    'target_id',
+    'usage_event_id',
+    'kind',
+    'cli_command',
+    'override_id',
+    'rule',
+    'reason',
+    'revoked_reason',
 })
 
 
@@ -455,6 +472,507 @@ def _clip_summary_expected(value: str) -> str:
     if len(value) <= MAX_SUMMARY:
         return value
     return value[: MAX_SUMMARY - 1].rstrip() + '…'
+
+
+def _clip_collapsed_preview(value: str, maximum: int) -> str:
+    """Replicate whitespace-collapsing preview clipping used by CLI and governance summaries."""
+    compact = ' '.join(normalize_redactable_text(value).split())
+    if len(compact) <= maximum:
+        return compact
+    return compact[: max(1, maximum - 1)].rstrip() + '…'
+
+
+def _project_collapsed_preview_redactions(
+    raw_text: str,
+    redactions: Sequence[ActiveRedaction],
+    *,
+    preview_len: int,
+    clipped: bool,
+    offset: int,
+    summary_len: int,
+    summary_clipped: bool = False,
+) -> list[ActiveRedaction]:
+    """Project detail redactions through full-text whitespace-collapsing and preview clipping."""
+    if not redactions or preview_len <= 0 or offset >= summary_len:
+        return []
+    normalized = normalize_redactable_text(raw_text)
+    if not normalized:
+        return []
+    collapsed_ranges: list[tuple[int, int]] = []
+    collapsed_pos = 0
+    seen_token = False
+    pending_space = False
+    for ch in normalized:
+        if ch.isspace():
+            if seen_token:
+                pending_space = True
+                collapsed_ranges.append((collapsed_pos, collapsed_pos + 1))
+            else:
+                collapsed_ranges.append((0, 0))
+        else:
+            if pending_space:
+                collapsed_pos += 1
+                pending_space = False
+            collapsed_ranges.append((collapsed_pos, collapsed_pos + 1))
+            collapsed_pos += 1
+            seen_token = True
+    collapsed_len = collapsed_pos
+    idx = len(normalized) - 1
+    while idx >= 0 and normalized[idx].isspace():
+        collapsed_ranges[idx] = (collapsed_len, collapsed_len)
+        idx -= 1
+
+    visible_body_len = (preview_len - 1) if clipped else preview_len
+    summary_body_len = (summary_len - 1) if summary_clipped else summary_len
+    slot_end = min(offset + preview_len, summary_len)
+    projected: list[ActiveRedaction] = []
+    for item in redactions:
+        rs = max(item.start, 0)
+        re_ = min(item.end, len(normalized))
+        if rs >= re_:
+            continue
+        non_empty = [collapsed_ranges[i] for i in range(rs, re_) if collapsed_ranges[i][0] < collapsed_ranges[i][1]]
+        if not non_empty:
+            continue
+        c_start = min(r[0] for r in non_empty)
+        c_end = max(r[1] for r in non_empty)
+        if c_start >= visible_body_len:
+            continue
+        s_start = max(offset + c_start, 0)
+        if s_start >= summary_body_len:
+            continue
+        if c_end > visible_body_len:
+            s_end = slot_end
+        else:
+            s_end = min(offset + c_end, summary_len)
+        if offset + c_end > summary_body_len and s_start < summary_len:
+            s_end = max(s_end, summary_len)
+        if s_start < s_end:
+            projected.append(_project_redaction(item, s_start, s_end))
+    return projected
+
+
+def _project_collapsed_template_parts(
+    summary_text: str,
+    specs: Sequence[tuple[str | tuple[str, ...] | None, str, int | None]],
+    *,
+    summary_limit: int,
+    entry_id: str,
+    entry_map: dict[tuple[str, str], list[ActiveRedaction]],
+) -> list[ActiveRedaction] | None:
+    """Match a template whose dynamic detail parts are whitespace-collapsed and optionally preview-clipped."""
+    rendered_parts: list[tuple[str | tuple[str, ...] | None, str, str, bool]] = []
+    for key_spec, raw_val, preview_limit in specs:
+        if key_spec is None:
+            rendered_parts.append((None, raw_val, raw_val, False))
+        elif preview_limit is not None:
+            compact = ' '.join(normalize_redactable_text(raw_val).split())
+            piece = _clip_collapsed_preview(raw_val, preview_limit)
+            rendered_parts.append((key_spec, raw_val, piece, len(compact) > preview_limit))
+        else:
+            compact = ' '.join(normalize_redactable_text(raw_val).split())
+            rendered_parts.append((key_spec, raw_val, compact, False))
+
+    full_joined = ''.join(piece for _, _, piece, _ in rendered_parts)
+    if len(full_joined) <= summary_limit:
+        expected = full_joined
+        summary_clipped = False
+    else:
+        expected = full_joined[: max(1, summary_limit - 1)].rstrip() + '…'
+        summary_clipped = True
+    if summary_text != expected:
+        return None
+
+    summary_len = len(summary_text)
+    projected: list[ActiveRedaction] = []
+    offset = 0
+    for key_spec, raw_val, piece, part_clipped in rendered_parts:
+        if offset >= summary_len:
+            break
+        if key_spec is not None:
+            keys = (key_spec,) if isinstance(key_spec, str) else key_spec
+            for key in keys:
+                reds = entry_map.get((entry_id, f'details.{key}'), [])
+                if reds:
+                    projected.extend(
+                        _project_collapsed_preview_redactions(
+                            raw_val,
+                            reds,
+                            preview_len=len(piece),
+                            clipped=part_clipped,
+                            offset=offset,
+                            summary_len=summary_len,
+                            summary_clipped=summary_clipped,
+                        )
+                    )
+        offset += len(piece)
+    return projected
+
+
+def _project_cli_activity_summary(
+    summary_text: str,
+    entry: WorkRecordEntry,
+    entry_map: dict[tuple[str, str], list[ActiveRedaction]],
+) -> list[ActiveRedaction] | None:
+    """Project detail redactions onto CLI-recorded activity, override, and refusal summaries."""
+    details = entry.details
+    cli_command = details.get('cli_command')
+    if isinstance(cli_command, str) and cli_command:
+        if cli_command == 'search' and entry.entry_type in ('agent_search', 'author_action'):
+            raw_query = str(details.get('query') or '')
+            exact = details.get('exact') is True
+            raw_engine = str(details.get('engine') or '')
+            engine_label = 'exact' if exact else (raw_engine or 'default')
+            engine_key: str | None = None if (exact or not raw_engine) else 'engine'
+            ctx_suffix = ', with context' if details.get('with_context') is True else ''
+            direct_count = details.get('direct_count')
+            connections_count = details.get('connections_count')
+            if is_strict_int(direct_count) and is_strict_int(connections_count):
+                matched = _project_collapsed_template_parts(
+                    summary_text,
+                    [
+                        (None, 'CLI search (', None),
+                        (engine_key, engine_label, 40),
+                        (None, f'{ctx_suffix}) for "', None),
+                        ('query', raw_query, 160),
+                        (None, f'" ({direct_count} direct, {connections_count} connections).', None),
+                    ],
+                    summary_limit=900,
+                    entry_id=entry.entry_id,
+                    entry_map=entry_map,
+                )
+                if matched is not None:
+                    return matched
+            # Fail closed on custom/unmappable CLI search summaries when details.query is redacted.
+            query_reds = entry_map.get((entry.entry_id, 'details.query'), [])
+            if query_reds:
+                return [_project_redaction(item, 0, len(summary_text)) for item in query_reds]
+            return None
+
+        if cli_command == 'read' and entry.entry_type in ('agent_read', 'author_action'):
+            passage_id = str(details.get('passage_id') or '')
+            work_id = str(details.get('work_id') or '')
+            raw_title = str(details.get('title') or '')
+            raw_location = str(details.get('location') or '')
+            offset_val = details.get('offset')
+            if is_strict_int(offset_val):
+                title_key = 'title' if raw_title else 'work_id'
+                title_raw = raw_title or work_id
+                base_specs: list[tuple[str | tuple[str, ...] | None, str, int | None]] = [
+                    (None, 'CLI read passage ', None),
+                    ('passage_id', passage_id, 160),
+                    (None, ' from "', None),
+                    (title_key, title_raw, 160),
+                ]
+                if raw_location:
+                    matched = _project_collapsed_template_parts(
+                        summary_text,
+                        [
+                            *base_specs,
+                            (None, '" (', None),
+                            ('location', raw_location, 160),
+                            (None, f', offset {offset_val}).', None),
+                        ],
+                        summary_limit=900,
+                        entry_id=entry.entry_id,
+                        entry_map=entry_map,
+                    )
+                    if matched is not None:
+                        return matched
+                else:
+                    matched = _project_collapsed_template_parts(
+                        summary_text,
+                        [*base_specs, (None, f'" (offset {offset_val}).', None)],
+                        summary_limit=900,
+                        entry_id=entry.entry_id,
+                        entry_map=entry_map,
+                    )
+                    if matched is not None:
+                        return matched
+                    # Passage heading fallback when details.location is empty: project verified prefix before heading.
+                    prefix_specs: list[tuple[str | tuple[str, ...] | None, str, int | None]] = [
+                        *base_specs,
+                        (None, '" (', None),
+                    ]
+                    prefix_str = (
+                        f'CLI read passage {_clip_collapsed_preview(passage_id, 160)} '
+                        f'from "{_clip_collapsed_preview(title_raw, 160)}" ('
+                    )
+                    suffix_str = f', offset {offset_val}).'
+                    if summary_text.startswith(prefix_str) and summary_text.endswith(suffix_str):
+                        return _project_collapsed_template_parts(
+                            prefix_str,
+                            prefix_specs,
+                            summary_limit=900,
+                            entry_id=entry.entry_id,
+                            entry_map=entry_map,
+                        )
+            return None
+
+        if cli_command == 'contents' and entry.entry_type in ('agent_read', 'author_action'):
+            work_id = str(details.get('work_id') or '')
+            raw_title = str(details.get('title') or '')
+            offset_val = details.get('offset')
+            total_nodes = details.get('total_nodes')
+            if is_strict_int(offset_val) and is_strict_int(total_nodes):
+                title_key = 'title' if raw_title else 'work_id'
+                title_raw = raw_title or work_id
+                return _project_collapsed_template_parts(
+                    summary_text,
+                    [
+                        (None, 'CLI listed contents of "', None),
+                        (title_key, title_raw, 160),
+                        (None, '" (', None),
+                        ('work_id', work_id, 160),
+                        (None, f'; offset {offset_val}, {total_nodes} outline nodes).', None),
+                    ],
+                    summary_limit=900,
+                    entry_id=entry.entry_id,
+                    entry_map=entry_map,
+                )
+            return None
+
+        if cli_command == 'read-unit' and entry.entry_type in ('agent_read', 'author_action'):
+            unit_id = str(details.get('unit_id') or '')
+            work_id = str(details.get('work_id') or '')
+            raw_unit_title = str(details.get('unit_title') or '')
+            raw_work_title = str(details.get('work_title') or '')
+            cursor_val = details.get('cursor')
+            block_count = details.get('block_count')
+            if is_strict_int(cursor_val) and is_strict_int(block_count):
+                u_key = 'unit_title' if raw_unit_title else 'unit_id'
+                u_raw = raw_unit_title or unit_id
+                w_key = 'work_title' if raw_work_title else 'work_id'
+                w_raw = raw_work_title or work_id
+                return _project_collapsed_template_parts(
+                    summary_text,
+                    [
+                        (None, 'CLI read unit "', None),
+                        (u_key, u_raw, 160),
+                        (None, '" in "', None),
+                        (w_key, w_raw, 160),
+                        (None, '" (', None),
+                        ('unit_id', unit_id, 160),
+                        (None, f'; cursor {cursor_val}, {block_count} blocks).', None),
+                    ],
+                    summary_limit=900,
+                    entry_id=entry.entry_id,
+                    entry_map=entry_map,
+                )
+            return None
+
+        if cli_command in ('cite', 'cite-unit', 'cite-selection') and entry.entry_type in (
+            'agent_citation',
+            'author_action',
+        ):
+            target_scope = str(details.get('target_scope') or '')
+            target_id = str(details.get('target_id') or '')
+            warning_count = details.get('warning_count')
+            if is_strict_int(warning_count):
+                ready_str = 'yes' if details.get('ready') is True else 'no'
+                return _project_collapsed_template_parts(
+                    summary_text,
+                    [
+                        (None, 'CLI drafted citation for ', None),
+                        ('target_scope', target_scope, 40),
+                        (None, ' ', None),
+                        ('target_id', target_id, 160),
+                        (None, f' (ready: {ready_str}, warnings: {warning_count}).', None),
+                    ],
+                    summary_limit=900,
+                    entry_id=entry.entry_id,
+                    entry_map=entry_map,
+                )
+            return None
+
+        if cli_command in ('create-selection', 'selection') and entry.entry_type in (
+            'agent_selection',
+            'agent_read',
+            'author_action',
+        ):
+            sel_id = str(details.get('selection_id') or '')
+            unit_id = str(details.get('unit_id') or '')
+            verb = 'created selection' if cli_command == 'create-selection' else 'inspected selection'
+            return _project_collapsed_template_parts(
+                summary_text,
+                [
+                    (None, f'CLI {verb} ', None),
+                    ('selection_id', sel_id, 160),
+                    (None, ' in unit ', None),
+                    ('unit_id', unit_id, 160),
+                    (None, '.', None),
+                ],
+                summary_limit=900,
+                entry_id=entry.entry_id,
+                entry_map=entry_map,
+            )
+
+        if cli_command == 'usage_record' and entry.entry_type in ('agent_action', 'author_action'):
+            event_id = str(details.get('usage_event_id') or '')
+            kind = str(details.get('kind') or '')
+            target_scope = str(details.get('target_scope') or '')
+            raw_target_id = str(details.get('target_id') or '')
+            raw_work_id = str(details.get('work_id') or '')
+            target_id = raw_target_id or raw_work_id
+            if target_id:
+                tid_key: str | tuple[str, ...] = (
+                    ('target_id', 'work_id')
+                    if raw_target_id and raw_target_id == raw_work_id
+                    else ('target_id' if raw_target_id else 'work_id')
+                )
+                return _project_collapsed_template_parts(
+                    summary_text,
+                    [
+                        (None, 'CLI recorded research use (', None),
+                        ('kind', kind, 60),
+                        (None, ') for ', None),
+                        ('target_scope', target_scope, 40),
+                        (None, ' ', None),
+                        (tid_key, target_id, 160),
+                        (None, ' (event ', None),
+                        ('usage_event_id', event_id, 160),
+                        (None, ').', None),
+                    ],
+                    summary_limit=900,
+                    entry_id=entry.entry_id,
+                    entry_map=entry_map,
+                )
+            return _project_collapsed_template_parts(
+                summary_text,
+                [
+                    (None, 'CLI recorded research use (', None),
+                    ('kind', kind, 60),
+                    (None, ') (', None),
+                    ('target_scope', target_scope, 40),
+                    (None, ') (event ', None),
+                    ('usage_event_id', event_id, 160),
+                    (None, ').', None),
+                ],
+                summary_limit=900,
+                entry_id=entry.entry_id,
+                entry_map=entry_map,
+            )
+
+        if entry.entry_type == 'agent_policy_refusal':
+            rule = str(details.get('rule') or '')
+            cmd_norm = ' '.join(normalize_redactable_text(cli_command).split())
+            rule_norm = ' '.join(normalize_redactable_text(rule).split())
+            if cmd_norm and rule_norm:
+                policy_source = str(details.get('policy_source') or '')
+                source_phrase = {
+                    'course': 'parent Course AI policy',
+                    'project': 'Project AI policy',
+                    'course_and_project': 'parent Course and Project AI policy',
+                }.get(policy_source, 'source AI processing permission')
+                full_rule_prefix = (
+                    f"Refused {cmd_norm} under {rule_norm}: "
+                    f"Refused agent command '{cmd_norm}' because the {source_phrase} enforces '{rule_norm}': "
+                )
+                full_rule_specs: list[tuple[str | tuple[str, ...] | None, str, int | None]] = [
+                    (None, 'Refused ', None),
+                    ('cli_command', cli_command, None),
+                    (None, ' under ', None),
+                    ('rule', rule, None),
+                    (None, ": Refused agent command '", None),
+                    ('cli_command', cli_command, None),
+                    (None, f"' because the {source_phrase} enforces '", None),
+                    ('rule', rule, None),
+                    (None, "': ", None),
+                ]
+                default_tail_specs: list[tuple[str | tuple[str, ...] | None, str, int | None]] = [
+                    *full_rule_specs,
+                    (None, 'Rule ', None),
+                    ('rule', rule, None),
+                    (None, ' forbids this action.', None),
+                ]
+                matched_default = _project_collapsed_template_parts(
+                    summary_text,
+                    default_tail_specs,
+                    summary_limit=900,
+                    entry_id=entry.entry_id,
+                    entry_map=entry_map,
+                )
+                if matched_default is not None:
+                    return matched_default
+                if summary_text.startswith(full_rule_prefix):
+                    return _project_collapsed_template_parts(
+                        full_rule_prefix,
+                        full_rule_specs,
+                        summary_limit=900,
+                        entry_id=entry.entry_id,
+                        entry_map=entry_map,
+                    )
+                short_prefix = f'Refused {cmd_norm} under {rule_norm}: '
+                if summary_text.startswith(short_prefix):
+                    return _project_collapsed_template_parts(
+                        short_prefix,
+                        [
+                            (None, 'Refused ', None),
+                            ('cli_command', cli_command, None),
+                            (None, ' under ', None),
+                            ('rule', rule, None),
+                            (None, ': ', None),
+                        ],
+                        summary_limit=900,
+                        entry_id=entry.entry_id,
+                        entry_map=entry_map,
+                    )
+            return None
+
+    if entry.entry_type == 'policy_override_recorded':
+        rule = str(details.get('rule') or '')
+        reason = str(details.get('reason') or '')
+        if rule and reason:
+            return _project_collapsed_template_parts(
+                summary_text,
+                [
+                    (None, 'Recorded Project AI policy override for ', None),
+                    ('rule', rule, None),
+                    (None, ': ', None),
+                    ('reason', reason, None),
+                ],
+                summary_limit=800,
+                entry_id=entry.entry_id,
+                entry_map=entry_map,
+            )
+        return None
+
+    if entry.entry_type == 'policy_override_revoked':
+        override_id = str(details.get('override_id') or '')
+        rule = str(details.get('rule') or '')
+        revoked_reason = str(details.get('revoked_reason') or '')
+        if override_id and rule:
+            if revoked_reason:
+                return _project_collapsed_template_parts(
+                    summary_text,
+                    [
+                        (None, 'Revoked Project AI policy override ', None),
+                        ('override_id', override_id, None),
+                        (None, ' (', None),
+                        ('rule', rule, None),
+                        (None, '): ', None),
+                        ('revoked_reason', revoked_reason, None),
+                    ],
+                    summary_limit=800,
+                    entry_id=entry.entry_id,
+                    entry_map=entry_map,
+                )
+            return _project_collapsed_template_parts(
+                summary_text,
+                [
+                    (None, 'Revoked Project AI policy override ', None),
+                    ('override_id', override_id, None),
+                    (None, ' (', None),
+                    ('rule', rule, None),
+                    (None, ').', None),
+                ],
+                summary_limit=800,
+                entry_id=entry.entry_id,
+                entry_map=entry_map,
+            )
+        return None
+
+    return None
 
 
 def _locator_suffix_parts(details: dict[str, Any]) -> list[tuple[str | tuple[str, ...] | None, str]]:
@@ -829,7 +1347,8 @@ def _entry_summary_segments(
                 )
             )
 
-    # Library-generated Reading Room activity summaries (template-anchored to avoid false-positive boilerplate hits).
+    # Library-generated Reading Room, CLI, agent, and policy-override activity summaries
+    # (template-anchored to avoid false-positive boilerplate hits).
     if has_detail_redaction and entry.entry_type in (
         'reading_marked',
         'quotation_verified',
@@ -839,255 +1358,288 @@ def _entry_summary_segments(
         'citation_verified',
         'agent_citation',
         'author_note',
+        'author_action',
+        'agent_search',
+        'agent_read',
         'agent_action',
+        'agent_policy_refusal',
+        'policy_override_recorded',
+        'policy_override_revoked',
     ):
         details = entry.details
-        work_title = normalize_redactable_text(str(details.get('work_title') or ''))
-        unit_title = normalize_redactable_text(str(details.get('unit_title') or ''))
-        section_title = normalize_redactable_text(str(details.get('section_title') or ''))
-        target_title_detail = normalize_redactable_text(str(details.get('target_title') or ''))
-        scope = normalize_redactable_text(str(details.get('scope') or ''))
-        loc_parts = _locator_suffix_parts(details)
-        section_parts: list[tuple[str | None, str]] = (
-            [(None, ' — '), ('section_title', section_title)] if section_title else []
+        matched_proj: list[ActiveRedaction] | None = _project_cli_activity_summary(
+            summary_text,
+            entry,
+            entry_map,
         )
-
-        matched_proj: list[ActiveRedaction] | None = None
-        if entry.entry_type == 'reading_marked':
-            if scope == 'unit':
-                matched_proj = _project_template_parts(
-                    summary_text,
-                    [
-                        (None, 'Marked reading unit as read: “'),
-                        ('unit_title', unit_title),
-                        (None, '” in '),
-                        ('work_title', work_title),
-                        *loc_parts,
-                        (None, '.'),
-                    ],
-                    entry.entry_id,
-                    entry_map,
-                )
-            elif scope == 'passage':
-                matched_proj = _project_template_parts(
-                    summary_text,
-                    [
-                        (None, 'Marked passage as read: '),
-                        ('work_title', work_title),
-                        *section_parts,
-                        *loc_parts,
-                        (None, '.'),
-                    ],
-                    entry.entry_id,
-                    entry_map,
-                )
-        elif entry.entry_type in ('quotation_verified', 'agent_quotation'):
-            if scope == 'selection':
-                first_key = 'unit_title' if unit_title else 'work_title'
-                first_val = unit_title or work_title
-                matched_proj = _project_template_parts(
-                    summary_text,
-                    [
-                        (None, 'Verified quotation and citation for selection in “'),
-                        (first_key, first_val),
-                        (None, '” ('),
-                        ('work_title', work_title),
-                        (None, ')'),
-                        *loc_parts,
-                        (None, '.'),
-                    ],
-                    entry.entry_id,
-                    entry_map,
-                )
-            elif scope == 'unit':
-                matched_proj = _project_template_parts(
-                    summary_text,
-                    [
-                        (None, 'Verified citation for reading unit “'),
-                        ('unit_title', unit_title),
-                        (None, '” in '),
-                        ('work_title', work_title),
-                        *loc_parts,
-                        (None, '.'),
-                    ],
-                    entry.entry_id,
-                    entry_map,
-                )
-            elif scope == 'passage':
-                matched_proj = _project_template_parts(
-                    summary_text,
-                    [
-                        (None, 'Verified quotation and citation for passage in '),
-                        ('work_title', work_title),
-                        *section_parts,
-                        *loc_parts,
-                        (None, '.'),
-                    ],
-                    entry.entry_id,
-                    entry_map,
-                )
-        elif entry.entry_type in ('selection_created', 'agent_selection'):
-            matched_proj = _project_template_parts(
-                summary_text,
-                [
-                    (None, 'Created exact source selection in “'),
-                    ('unit_title', unit_title),
-                    (None, '” ('),
-                    ('work_title', work_title),
-                    (None, ')'),
-                    *loc_parts,
-                    (None, '.'),
-                ],
-                entry.entry_id,
-                entry_map,
+        is_cli_or_override = (
+            entry.entry_type in (
+                'author_action',
+                'agent_search',
+                'agent_read',
+                'agent_policy_refusal',
+                'policy_override_recorded',
+                'policy_override_revoked',
             )
-        else:
-            # Usage notes (`author_note` / `agent_action`)
-            usage_kind = normalize_redactable_text(str(details.get('usage_kind') or ''))
-            if usage_kind:
-                scope_label = {
-                    'selection': 'selection',
-                    'unit': 'reading unit',
-                    'passage': 'passage',
-                    'section': 'section',
-                }.get(scope, 'source')
-                target_parts: list[tuple[str | None, str]] = (
+            or (isinstance(details.get('cli_command'), str) and bool(details.get('cli_command')))
+        )
+        if matched_proj is None and not is_cli_or_override:
+            work_title = normalize_redactable_text(str(details.get('work_title') or ''))
+            unit_title = normalize_redactable_text(str(details.get('unit_title') or ''))
+            section_title = normalize_redactable_text(str(details.get('section_title') or ''))
+            target_title_detail = normalize_redactable_text(str(details.get('target_title') or ''))
+            scope = normalize_redactable_text(str(details.get('scope') or ''))
+            loc_parts = _locator_suffix_parts(details)
+            section_parts: list[tuple[str | None, str]] = (
+                [(None, ' — '), ('section_title', section_title)] if section_title else []
+            )
+            if entry.entry_type == 'reading_marked':
+                if scope == 'unit':
+                    matched_proj = _project_template_parts(
+                        summary_text,
+                        [
+                            (None, 'Marked reading unit as read: “'),
+                            ('unit_title', unit_title),
+                            (None, '” in '),
+                            ('work_title', work_title),
+                            *loc_parts,
+                            (None, '.'),
+                        ],
+                        entry.entry_id,
+                        entry_map,
+                    )
+                elif scope == 'passage':
+                    matched_proj = _project_template_parts(
+                        summary_text,
+                        [
+                            (None, 'Marked passage as read: '),
+                            ('work_title', work_title),
+                            *section_parts,
+                            *loc_parts,
+                            (None, '.'),
+                        ],
+                        entry.entry_id,
+                        entry_map,
+                    )
+            elif entry.entry_type in ('quotation_verified', 'agent_quotation'):
+                if scope == 'selection':
+                    first_key = 'unit_title' if unit_title else 'work_title'
+                    first_val = unit_title or work_title
+                    matched_proj = _project_template_parts(
+                        summary_text,
+                        [
+                            (None, 'Verified quotation and citation for selection in “'),
+                            (first_key, first_val),
+                            (None, '” ('),
+                            ('work_title', work_title),
+                            (None, ')'),
+                            *loc_parts,
+                            (None, '.'),
+                        ],
+                        entry.entry_id,
+                        entry_map,
+                    )
+                elif scope == 'unit':
+                    matched_proj = _project_template_parts(
+                        summary_text,
+                        [
+                            (None, 'Verified citation for reading unit “'),
+                            ('unit_title', unit_title),
+                            (None, '” in '),
+                            ('work_title', work_title),
+                            *loc_parts,
+                            (None, '.'),
+                        ],
+                        entry.entry_id,
+                        entry_map,
+                    )
+                elif scope == 'passage':
+                    matched_proj = _project_template_parts(
+                        summary_text,
+                        [
+                            (None, 'Verified quotation and citation for passage in '),
+                            ('work_title', work_title),
+                            *section_parts,
+                            *loc_parts,
+                            (None, '.'),
+                        ],
+                        entry.entry_id,
+                        entry_map,
+                    )
+            elif entry.entry_type in ('selection_created', 'agent_selection'):
+                matched_proj = _project_template_parts(
+                    summary_text,
                     [
-                        (None, '“'),
+                        (None, 'Created exact source selection in “'),
                         ('unit_title', unit_title),
                         (None, '” ('),
                         ('work_title', work_title),
                         (None, ')'),
-                    ]
-                    if unit_title and unit_title != work_title
-                    else [(None, '“'), ('work_title', work_title), (None, '”')]
-                )
-                matched_proj = _project_template_parts(
-                    summary_text,
-                    [
-                        (None, f'Recorded {scope_label} research note ('),
-                        ('usage_kind', usage_kind),
-                        (None, ') for '),
-                        *target_parts,
+                        *loc_parts,
                         (None, '.'),
                     ],
                     entry.entry_id,
                     entry_map,
                 )
-
-            # Annotation and guided-review apply templates
-            if matched_proj is None and details.get('target_scope'):
-                target_scope = normalize_redactable_text(str(details.get('target_scope') or ''))
-                confirmed_title = normalize_redactable_text(str(details.get('confirmed_title') or ''))
-                updated_title = normalize_redactable_text(str(details.get('updated_title') or ''))
-                title_key = 'confirmed_title' if confirmed_title else ('updated_title' if updated_title else None)
-                submitted_title = confirmed_title or updated_title
-                ann_field = normalize_redactable_text(str(details.get('field') or ''))
-                ann_status = normalize_redactable_text(str(details.get('status') or ''))
-                candidate_prefixes: list[list[tuple[str | None, str]]] = []
-                if ann_field:
-                    title_as_parts: list[tuple[str | None, str]] = (
-                        [(None, ' as “'), (title_key, submitted_title), (None, '”')] if title_key else []
-                    )
-                    if ann_field == 'notes':
-                        candidate_prefixes.append([(None, 'Saved note on ')])
-                    candidate_prefixes.append([
-                        (None, 'Verified '),
-                        ('field', ann_field),
-                        (None, ' citation details'),
-                        *title_as_parts,
-                        (None, ' for '),
-                    ])
-                    candidate_prefixes.append([
-                        (None, 'Verified '),
-                        ('field', ann_field),
-                        (None, ' citation details for '),
-                    ])
-                    if ann_status:
-                        candidate_prefixes.append([
-                            (None, 'Recorded '),
-                            ('field', ann_field),
-                            (None, ' annotation ('),
-                            ('status', ann_status),
+            else:
+                # Usage notes (`author_note` / `agent_action`)
+                usage_kind = normalize_redactable_text(str(details.get('usage_kind') or ''))
+                if usage_kind:
+                    scope_label = {
+                        'selection': 'selection',
+                        'unit': 'reading unit',
+                        'passage': 'passage',
+                        'section': 'section',
+                    }.get(scope, 'source')
+                    target_parts: list[tuple[str | None, str]] = (
+                        [
+                            (None, '“'),
+                            ('unit_title', unit_title),
+                            (None, '” ('),
+                            ('work_title', work_title),
                             (None, ')'),
+                        ]
+                        if unit_title and unit_title != work_title
+                        else [(None, '“'), ('work_title', work_title), (None, '”')]
+                    )
+                    matched_proj = _project_template_parts(
+                        summary_text,
+                        [
+                            (None, f'Recorded {scope_label} research note ('),
+                            ('usage_kind', usage_kind),
+                            (None, ') for '),
+                            *target_parts,
+                            (None, '.'),
+                        ],
+                        entry.entry_id,
+                        entry_map,
+                    )
+
+                # Annotation and guided-review apply templates
+                if matched_proj is None and details.get('target_scope'):
+                    target_scope = normalize_redactable_text(str(details.get('target_scope') or ''))
+                    confirmed_title = normalize_redactable_text(str(details.get('confirmed_title') or ''))
+                    updated_title = normalize_redactable_text(str(details.get('updated_title') or ''))
+                    title_key = 'confirmed_title' if confirmed_title else ('updated_title' if updated_title else None)
+                    submitted_title = confirmed_title or updated_title
+                    ann_field = normalize_redactable_text(str(details.get('field') or ''))
+                    ann_status = normalize_redactable_text(str(details.get('status') or ''))
+                    candidate_prefixes: list[list[tuple[str | None, str]]] = []
+                    if ann_field:
+                        title_as_parts: list[tuple[str | None, str]] = (
+                            [(None, ' as “'), (title_key, submitted_title), (None, '”')] if title_key else []
+                        )
+                        if ann_field == 'notes':
+                            candidate_prefixes.append([(None, 'Saved note on ')])
+                        candidate_prefixes.append([
+                            (None, 'Verified '),
+                            ('field', ann_field),
+                            (None, ' citation details'),
                             *title_as_parts,
                             (None, ' for '),
                         ])
                         candidate_prefixes.append([
-                            (None, 'Recorded '),
+                            (None, 'Verified '),
                             ('field', ann_field),
-                            (None, ' annotation ('),
-                            ('status', ann_status),
-                            (None, ') for '),
+                            (None, ' citation details for '),
                         ])
-                if isinstance(details.get('fields'), list):
-                    raw_vf = details.get('verified_fields')
-                    raw_pf = details.get('provisional_fields')
-                    all_fields = [str(f) for f in details['fields'] if isinstance(f, str)]
-                    verified_fields = (
-                        [str(f) for f in raw_vf if isinstance(f, str)]
-                        if isinstance(raw_vf, list)
-                        else []
-                    )
-                    provisional_fields = (
-                        [str(f) for f in raw_pf if isinstance(f, str)]
-                        if isinstance(raw_pf, list)
-                        else []
-                    )
-                    title_paren_parts: list[tuple[str | None, str]] = (
-                        [(None, ' (title “'), (title_key, submitted_title), (None, '”)')]
-                        if title_key
-                        else []
-                    )
-                    field_list_all = ', '.join(all_fields) or 'metadata'
-                    if ann_status:
+                        if ann_status:
+                            candidate_prefixes.append([
+                                (None, 'Recorded '),
+                                ('field', ann_field),
+                                (None, ' annotation ('),
+                                ('status', ann_status),
+                                (None, ')'),
+                                *title_as_parts,
+                                (None, ' for '),
+                            ])
+                            candidate_prefixes.append([
+                                (None, 'Recorded '),
+                                ('field', ann_field),
+                                (None, ' annotation ('),
+                                ('status', ann_status),
+                                (None, ') for '),
+                            ])
+                    if isinstance(details.get('fields'), list):
+                        raw_vf = details.get('verified_fields')
+                        raw_pf = details.get('provisional_fields')
+                        all_fields = [str(f) for f in details['fields'] if isinstance(f, str)]
+                        verified_fields = (
+                            [str(f) for f in raw_vf if isinstance(f, str)]
+                            if isinstance(raw_vf, list)
+                            else []
+                        )
+                        provisional_fields = (
+                            [str(f) for f in raw_pf if isinstance(f, str)]
+                            if isinstance(raw_pf, list)
+                            else []
+                        )
+                        title_paren_parts: list[tuple[str | None, str]] = (
+                            [(None, ' (title “'), (title_key, submitted_title), (None, '”)')]
+                            if title_key
+                            else []
+                        )
+                        field_list_all = ', '.join(all_fields) or 'metadata'
+                        if ann_status:
+                            candidate_prefixes.append([
+                                (None, f'Recorded {field_list_all} ('),
+                                ('status', ann_status),
+                                (None, ')'),
+                                *title_paren_parts,
+                                (None, ' for '),
+                            ])
+                            candidate_prefixes.append([
+                                (None, f'Recorded {field_list_all} ('),
+                                ('status', ann_status),
+                                (None, ') for '),
+                            ])
+                        if verified_fields and provisional_fields:
+                            ver_str = ', '.join(verified_fields)
+                            prov_str = ', '.join(provisional_fields)
+                            candidate_prefixes.append([
+                                (None, f'Verified {ver_str} and saved provisional {prov_str}'),
+                                *title_paren_parts,
+                                (None, ' for '),
+                            ])
+                            candidate_prefixes.append([
+                                (None, f'Verified {ver_str} and saved provisional {prov_str} for '),
+                            ])
+                        verb = 'Verified' if verified_fields else 'Saved'
+                        field_list_v = ', '.join(verified_fields or all_fields) or 'metadata'
                         candidate_prefixes.append([
-                            (None, f'Recorded {field_list_all} ('),
-                            ('status', ann_status),
-                            (None, ')'),
+                            (None, f'{verb} {field_list_v}'),
                             *title_paren_parts,
                             (None, ' for '),
                         ])
-                        candidate_prefixes.append([
-                            (None, f'Recorded {field_list_all} ('),
-                            ('status', ann_status),
-                            (None, ') for '),
-                        ])
-                    if verified_fields and provisional_fields:
-                        ver_str = ', '.join(verified_fields)
-                        prov_str = ', '.join(provisional_fields)
-                        candidate_prefixes.append([
-                            (None, f'Verified {ver_str} and saved provisional {prov_str}'),
-                            *title_paren_parts,
-                            (None, ' for '),
-                        ])
-                        candidate_prefixes.append([
-                            (None, f'Verified {ver_str} and saved provisional {prov_str} for '),
-                        ])
-                    verb = 'Verified' if verified_fields else 'Saved'
-                    field_list_v = ', '.join(verified_fields or all_fields) or 'metadata'
-                    candidate_prefixes.append([
-                        (None, f'{verb} {field_list_v}'),
-                        *title_paren_parts,
-                        (None, ' for '),
-                    ])
-                    candidate_prefixes.append([(None, f'{verb} {field_list_v} for ')])
+                        candidate_prefixes.append([(None, f'{verb} {field_list_v} for ')])
 
-                for prefix_parts in candidate_prefixes:
-                    matched_proj = _project_for_target_template(
-                        summary_text,
-                        prefix_parts,
-                        target_scope=target_scope,
-                        work_title=work_title,
-                        target_title_detail=target_title_detail,
-                        entry_id=entry.entry_id,
-                        entry_map=entry_map,
-                    )
-                    if matched_proj is not None:
-                        break
+                    for prefix_parts in candidate_prefixes:
+                        matched_proj = _project_for_target_template(
+                            summary_text,
+                            prefix_parts,
+                            target_scope=target_scope,
+                            work_title=work_title,
+                            target_title_detail=target_title_detail,
+                            entry_id=entry.entry_id,
+                            entry_map=entry_map,
+                        )
+                        if matched_proj is not None:
+                            break
+        clip_min_len = (
+            799
+            if entry.entry_type in ('policy_override_recorded', 'policy_override_revoked')
+            else (
+                899
+                if (
+                    entry.entry_type == 'agent_policy_refusal'
+                    or (isinstance(details.get('cli_command'), str) and bool(details.get('cli_command')))
+                )
+                else MAX_SUMMARY - 1
+            )
+        )
         if matched_proj:
             combined.extend(matched_proj)
-        elif matched_proj is None and summary_len >= MAX_SUMMARY - 1 and summary_text.endswith('…'):
+        elif matched_proj is None and summary_len >= clip_min_len and summary_text.endswith('…'):
             # Fail closed on clipped summaries when a summary-contributing detail redaction
             # cannot be mapped safely to exact offsets.
             fallback_reds: list[ActiveRedaction] = []

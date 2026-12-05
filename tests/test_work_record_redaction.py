@@ -4380,3 +4380,313 @@ def test_agent_cli_refuses_redaction_deletion_and_retention_mutations_and_preser
     final_ovr_proj = lib.project(proj_ovr['id'])
     assert final_ovr_proj['active_ai_policy_overrides'] == []
     assert final_ovr_proj['ai_policy_overrides'][0]['active'] is False
+
+
+def test_cli_agent_and_override_detail_redactions_project_into_summaries(tmp_path):
+    """Redacting detail fields on real CLI search/read/cite/usage and policy-override entries masks summaries too."""
+    root = tmp_path / 'books_cli_summary_redaction'
+    source = docx(
+        root / 'Fixture' / 'CliProjBook.docx',
+        [('Heading1', 'CliSecretUnitTitle88'), 'Copper lantern passage for CLI summary projection tests.'],
+    )
+    lib = seed(
+        root,
+        [{'title': 'CliSecretBookTitle77 ' + ('B' * 170), 'author': 'A. Writer', 'paths': [source]}],
+    )
+    course = lib.create_course(
+        term='Spring 2027',
+        title='CLI Projection Seminar',
+        ai_policy_restrictions={'forbid_reading': True},
+    )
+    proj = lib.create_project(
+        title='CLI Summary Projection Essay',
+        course_id=course['id'],
+        work_record_enabled=True,
+    )
+    pid = proj['id']
+    wr_store = wr_mod.work_record_store(lib)
+
+    # 1. Real CLI search entries via record_cli_project_activity (author_action + agent_search, short + long clipped).
+    author_q = 'Comparing copper lanterns with AuthorQuerySecret11 in chapter one'
+    e_author_search = wr_mod.record_cli_project_activity(
+        lib,
+        pid,
+        action='search',
+        result={'direct': [{'id': 'p_1'}], 'connections': []},
+        actor=Actor.user('Author'),
+        context={'query': author_q, 'exact': True, 'engine': 'exact'},
+    )
+    assert e_author_search is not None and e_author_search['entry_type'] == 'author_action'
+
+    agent_q = 'Investigating "AgentQuerySecret22" across lantern essays'
+    e_agent_search = wr_mod.record_cli_project_activity(
+        lib,
+        pid,
+        action='search',
+        result={'direct': [], 'connections': []},
+        actor=Actor.agent('Codex'),
+        context={'query': agent_q, 'exact': False, 'engine': 'exact', 'with_context': True},
+    )
+    assert e_agent_search is not None and e_agent_search['entry_type'] == 'agent_search'
+
+    # Long query (> 160 chars) where one secret sits inside the 160-char preview, one straddles index 159,
+    # and one sits beyond char 160 (in details.query only).
+    prefix_part = 'Intro ClippedPreviewSecret33 '
+    pad_to_155 = 'w' * (155 - len(prefix_part))
+    long_q = f'{prefix_part}{pad_to_155}BoundaryStraddleSecret44 trailing TailOnlySecret55 end'
+    assert long_q.index('BoundaryStraddleSecret44') == 155
+    e_long_search = wr_mod.record_cli_project_activity(
+        lib,
+        pid,
+        action='search',
+        result={'direct': [], 'connections': []},
+        actor=Actor.agent('Codex'),
+        context={'query': long_q, 'exact': True},
+    )
+    assert e_long_search is not None
+    assert 'ClippedPreviewSecret33' in e_long_search['summary']
+    assert 'Boun…' in e_long_search['summary']
+    assert 'TailOnlySecret55' not in e_long_search['summary']
+
+    # Also test a global ('all') redaction on a real CLI author search entry via cli_run!
+    _run_cli(lib.root, 'search', 'GlobalCliQuerySecret66', '--exact', '--project', pid)
+    all_entries = wr_store.entries(pid)
+    e_global_cli = next(e for e in all_entries if 'GlobalCliQuerySecret66' in str(e.details.get('query', '')))
+    assert e_global_cli.entry_type == 'author_action'
+
+    # 2. Sibling CLI entries: read (long >160-char title + location), contents, read-unit, cite, selection, usage_record.
+    long_book_title = 'ReadSecretTitle77 ' + ('T' * 170)
+    e_cli_read = wr_mod.record_cli_project_activity(
+        lib,
+        pid,
+        action='read',
+        result={
+            'passage': {
+                'id': 'pas_cli_1',
+                'work_id': 'work_cli_1',
+                'title': long_book_title,
+                'location': 'ReadSecretLoc88',
+            },
+            'offset': 0,
+            'blocks': [],
+        },
+        actor=Actor.agent('Codex'),
+        context={'passage_id': 'pas_cli_1'},
+    )
+    e_cli_contents = wr_mod.record_cli_project_activity(
+        lib,
+        pid,
+        action='contents',
+        result={'work': {'id': 'work_cli_2', 'title': 'ContentsSecretTitle99'}, 'offset': 0, 'total_nodes': 3, 'nodes': []},
+        actor=Actor.agent('Codex'),
+        context={'work_id': 'work_cli_2'},
+    )
+    e_cli_read_unit = wr_mod.record_cli_project_activity(
+        lib,
+        pid,
+        action='read-unit',
+        result={
+            'unit': {'id': 'unit_cli_1', 'work_id': 'work_cli_1', 'title': 'ReadUnitSecret11'},
+            'work': {'id': 'work_cli_1', 'title': 'ReadUnitWorkSecret22'},
+            'cursor': 0,
+            'blocks': [],
+        },
+        actor=Actor.agent('Codex'),
+        context={'unit_id': 'unit_cli_1'},
+    )
+    e_cli_cite = wr_mod.record_cli_project_activity(
+        lib,
+        pid,
+        action='cite',
+        result={'target_scope': 'passage', 'target_id': 'pas_CiteSecret33', 'ready': True, 'warnings': []},
+        actor=Actor.agent('Codex'),
+        context={'target_id': 'pas_CiteSecret33'},
+    )
+    e_cli_sel = wr_mod.record_cli_project_activity(
+        lib,
+        pid,
+        action='create-selection',
+        result={'id': 'sel_SelSecret44', 'unit_id': 'unit_SelUnit55', 'work_id': 'work_cli_1', 'source_ranges': []},
+        actor=Actor.agent('Codex'),
+        context={'unit_id': 'unit_SelUnit55'},
+    )
+    e_cli_use = wr_mod.record_cli_project_activity(
+        lib,
+        pid,
+        action='usage_record',
+        result={'id': 'use_UseEventSecret66', 'kind': 'used', 'target_scope': 'work', 'target_id': 'work_UseTarget77', 'work_id': 'work_UseTarget77'},
+        actor=Actor.agent('Codex'),
+        context={'kind': 'used'},
+    )
+
+    # 3. Real policy_override_recorded & policy_override_revoked with multiline reasons (secret on line 2!).
+    ovr_add = lib.record_project_ai_override(
+        pid,
+        rule='forbid_reading',
+        reason='First line approved.\nSecond line OverrideSecretReason88 private note.',
+    )
+    ovr_rev = lib.revoke_project_ai_override(
+        pid,
+        ovr_add['override']['id'],
+        reason='Done reading.\nLine two RevokeSecretReason99 private note.',
+    )
+    e_ovr_add = next(e for e in wr_store.entries(pid) if e.entry_id == ovr_add['work_record_entry_id'])
+    e_ovr_rev = next(e for e in wr_store.entries(pid) if e.entry_id == ovr_rev['work_record_entry_id'])
+
+    # 3b. CLI read with empty details.location + passage heading fallback, AND real agent_policy_refusal entries
+    #     (both real AgentCheckpoint._refuse_project_rule and custom-rule fallback tail repeating rule 3 times).
+    from book_library.agent_checkpoint import AgentCheckpoint, PolicyRefusalError
+
+    e_cli_read_hdg = wr_mod.record_cli_project_activity(
+        lib,
+        pid,
+        action='read',
+        result={
+            'passage': {
+                'id': 'pas_cli_hdg',
+                'work_id': 'work_cli_hdg',
+                'title': 'HeadingReadSecret12',
+                'location': '',
+                'heading': 'VisibleChapterHeading',
+            },
+            'offset': 0,
+            'blocks': [],
+        },
+        actor=Actor.agent('Codex'),
+        context={'passage_id': 'pas_cli_hdg'},
+    )
+    checkpoint = AgentCheckpoint(lib, actor=Actor.agent('Codex'), project=lib.project(pid))
+    with pytest.raises(PolicyRefusalError) as refusal_exc:
+        checkpoint.enforce_project_policy('read')
+    refusal_entry_id = refusal_exc.value.refusal['work_record_entry_id']
+    e_refusal = next(e for e in wr_store.entries(pid) if e.entry_id == refusal_entry_id)
+    assert "Refused agent command 'read'" in e_refusal.summary
+    assert "enforces 'forbid_reading'" in e_refusal.summary
+
+    e_refusal_fallback = wr_store.append(
+        pid,
+        actor=Actor.agent('Codex'),
+        entry_type='agent_policy_refusal',
+        category='ai_assistance',
+        summary=(
+            "Refused custom_cmd under SecretCustomRule99: Refused agent command 'custom_cmd' "
+            "because the Project AI policy enforces 'SecretCustomRule99': Rule SecretCustomRule99 forbids this action."
+        ),
+        details={
+            'cli_command': 'custom_cmd',
+            'rule': 'SecretCustomRule99',
+            'scope': 'project_policy',
+            'policy_source': 'project',
+        },
+    )
+
+    # 4. Custom/unmappable CLI search summary fails closed when details.query is redacted.
+    e_custom_cli_search = wr_store.append(
+        pid,
+        actor=Actor.agent('Codex'),
+        entry_type='agent_search',
+        category='ai_assistance',
+        summary='Custom shortened CLI search preview: UnmappableCliSecret00…',
+        details={'cli_command': 'search', 'query': 'UnmappableCliSecret00 full query text'},
+    )
+
+    # Record redactions ONLY on details.* (NEVER directly on summary!) with export_scope='redacted' (except global CLI search).
+    scoped_targets = [
+        (e_author_search['entry_id'], e_author_search['details'], 'query', 'AuthorQuerySecret11'),
+        (e_agent_search['entry_id'], e_agent_search['details'], 'query', 'AgentQuerySecret22'),
+        (e_long_search['entry_id'], e_long_search['details'], 'query', 'ClippedPreviewSecret33'),
+        (e_long_search['entry_id'], e_long_search['details'], 'query', 'BoundaryStraddleSecret44'),
+        (e_long_search['entry_id'], e_long_search['details'], 'query', 'TailOnlySecret55'),
+        (e_cli_read['entry_id'], e_cli_read['details'], 'title', 'ReadSecretTitle77'),
+        (e_cli_read['entry_id'], e_cli_read['details'], 'location', 'ReadSecretLoc88'),
+        (e_cli_contents['entry_id'], e_cli_contents['details'], 'title', 'ContentsSecretTitle99'),
+        (e_cli_read_unit['entry_id'], e_cli_read_unit['details'], 'unit_title', 'ReadUnitSecret11'),
+        (e_cli_read_unit['entry_id'], e_cli_read_unit['details'], 'work_title', 'ReadUnitWorkSecret22'),
+        (e_cli_cite['entry_id'], e_cli_cite['details'], 'target_id', 'pas_CiteSecret33'),
+        (e_cli_sel['entry_id'], e_cli_sel['details'], 'selection_id', 'sel_SelSecret44'),
+        (e_cli_use['entry_id'], e_cli_use['details'], 'usage_event_id', 'use_UseEventSecret66'),
+        (e_cli_read_hdg['entry_id'], e_cli_read_hdg['details'], 'title', 'HeadingReadSecret12'),
+        (e_refusal.entry_id, e_refusal.details, 'cli_command', 'read'),
+        (e_refusal.entry_id, e_refusal.details, 'rule', 'forbid_reading'),
+        (e_refusal_fallback.entry_id, e_refusal_fallback.details, 'cli_command', 'custom_cmd'),
+        (e_refusal_fallback.entry_id, e_refusal_fallback.details, 'rule', 'SecretCustomRule99'),
+        (e_ovr_add.entry_id, e_ovr_add.details, 'reason', 'OverrideSecretReason88'),
+        (e_ovr_rev.entry_id, e_ovr_rev.details, 'revoked_reason', 'RevokeSecretReason99'),
+        (e_custom_cli_search.entry_id, e_custom_cli_search.details, 'query', 'UnmappableCliSecret00'),
+    ]
+    for entry_id, details, key, token in scoped_targets:
+        val = str(details[key])
+        s_idx = val.index(token)
+        lib.redact_work_record_entry(
+            pid,
+            entry_id=entry_id,
+            field=f'details.{key}',
+            start=s_idx,
+            end=s_idx + len(token),
+            reason=f'Hide {key}',
+            export_scope='redacted',
+        )
+
+    global_q_val = str(e_global_cli.details['query'])
+    g_idx = global_q_val.index('GlobalCliQuerySecret66')
+    lib.redact_work_record_entry(
+        pid,
+        entry_id=e_global_cli.entry_id,
+        field='details.query',
+        start=g_idx,
+        end=g_idx + len('GlobalCliQuerySecret66'),
+        reason='Hide global CLI query',
+        export_scope='all',
+    )
+
+    # Scoped 'redacted' export (both HTML and Markdown) MUST hide EVERY secret in BOTH summary and details!
+    red_html = lib.export_work_record(pid, fmt='html', export_scope='redacted')
+    red_md = lib.export_work_record(pid, fmt='markdown', export_scope='redacted')
+    assert red_html['active_redaction_count'] == len(scoped_targets) + 1
+    assert red_md['active_redaction_count'] == len(scoped_targets) + 1
+    assert 'class="redaction-marker"' in red_html['content']
+    for rendered in (red_html['content'], red_md['content']):
+        assert 'Redacted by ' in rendered
+        for secret in (
+            'AuthorQuerySecret11',
+            'AgentQuerySecret22',
+            'ClippedPreviewSecret33',
+            'BoundaryStraddleSecret44',
+            'Boun…',
+            'TailOnlySecret55',
+            'GlobalCliQuerySecret66',
+            'ReadSecretTitle77',
+            'ReadSecretLoc88',
+            'HeadingReadSecret12',
+            'ContentsSecretTitle99',
+            'ReadUnitSecret11',
+            'ReadUnitWorkSecret22',
+            'pas_CiteSecret33',
+            'sel_SelSecret44',
+            'use_UseEventSecret66',
+            'OverrideSecretReason88',
+            'RevokeSecretReason99',
+            'SecretCustomRule99',
+            'custom_cmd',
+            'UnmappableCliSecret00',
+        ):
+            assert secret not in rendered, f'{secret} leaked in redacted export'
+        # Unredacted boilerplate and surrounding words remain intact!
+        assert 'CLI search (exact) for' in rendered
+        assert 'VisibleChapterHeading' in rendered
+        assert 'Refused read under forbid_reading:' not in rendered
+        assert "Refused agent command 'read'" not in rendered
+        assert "enforces 'forbid_reading'" not in rendered
+        assert 'Recorded Project AI policy override for forbid_reading:' in rendered
+        assert 'First line approved.' in rendered
+
+    # Full ('all') export keeps the global redaction masked while still showing 'redacted'-scoped items!
+    full_html = lib.export_work_record(pid, fmt='html', export_scope='all')
+    full_md = lib.export_work_record(pid, fmt='markdown', export_scope='all')
+    assert full_html['active_redaction_count'] == 1
+    assert full_md['active_redaction_count'] == 1
+    for rendered in (full_html['content'], full_md['content']):
+        assert 'GlobalCliQuerySecret66' not in rendered
+        assert 'AuthorQuerySecret11' in rendered
+        assert 'AgentQuerySecret22' in rendered
+        assert 'OverrideSecretReason88' in rendered
