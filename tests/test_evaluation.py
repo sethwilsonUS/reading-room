@@ -2005,3 +2005,104 @@ def test_deep_json_recursion_guard_and_local_only_permission_interoperability(sy
     assert rep_corrupt_perm['engines']['combined']['overall']['errored_queries'] == 2
     assert rep_corrupt_perm['engines']['combined']['no_support']['evaluated_queries'] == 0
     assert rep_corrupt_perm['engines']['combined']['no_support']['errored_queries'] == 1
+
+
+def test_eval_cli_enforces_author_only_and_agent_policy_checkpoint(synthetic_library, tmp_path, monkeypatch, capsys):
+    import sys
+    from book_library.agent_checkpoint import PolicyRefusalError
+
+    lib, passages = synthetic_library
+    p_water = passages['Water and memory']['id']
+    _write_synthetic_pilot(lib)
+    pilot_file = lib.state / 'pilot' / 'evaluation.json'
+
+    # Seed one golden-set query, baseline, and report as the author (no LIBRARY_AGENT_NAME).
+    monkeypatch.delenv('LIBRARY_AGENT_NAME', raising=False)
+    monkeypatch.delenv('LIBRARY_PROJECT', raising=False)
+    added = ev.add_query(
+        lib,
+        'copper birds beside the river',
+        query_type='direct',
+        relevant_passage_ids=[p_water],
+        status='approved',
+        populate_candidates=True,
+    )['query']
+    ev.import_pilot_baseline(lib, save=True, resamples=0)
+    saved_rep = ev.evaluate_golden_set(lib, engines=['exact'], statuses=('approved',), resamples=0, save=True)
+    version_before = ev.load_golden_set(lib)['version']
+
+    def run_cmd(*cmd_args):
+        return cli_run(parser().parse_args(['--root', str(lib.root), 'eval', *cmd_args, '--json']))
+
+    # 1. Under LIBRARY_AGENT_NAME, every mutating, paid-capable, or excerpt/query-reading eval action
+    #    is refused as author-only BEFORE touching files or mutating state.
+    monkeypatch.setenv('LIBRARY_AGENT_NAME', 'research-agent')
+    author_only_invocations = [
+        ('extract', '--limit', '5'),
+        ('list',),
+        ('show', added['id']),
+        ('show', added['id'], '--refresh-candidates'),
+        ('add', 'agent attempted question'),
+        ('judge', added['id'], '--status', 'skipped'),
+        ('review',),
+        ('baseline', '--import', '--resamples', '0'),
+        ('baseline', '--from-file', str(pilot_file), '--resamples', '0'),
+        ('run', '--engine', 'exact', '--resamples', '0'),
+        ('run', '--engine', 'openai', '--allow-paid', '--resamples', '0'),
+    ]
+    for inv in author_only_invocations:
+        with pytest.raises(PolicyRefusalError) as refusal:
+            run_cmd(*inv)
+        assert refusal.value.refusal['rule'] == 'author_only_governance'
+        assert refusal.value.refusal['override_allowed'] is False
+
+    # Confirm zero golden-set mutations occurred.
+    assert ev.load_golden_set(lib)['version'] == version_before
+
+    # Verify CLI main() exits 1 with structured JSON policy_refused payload.
+    old_argv = sys.argv
+    try:
+        sys.argv = ['library', '--root', str(lib.root), 'eval', 'run', '--engine', 'exact', '--json']
+        assert cli_main() == 1
+    finally:
+        sys.argv = old_argv
+    err_payload = json.loads(capsys.readouterr().err)
+    assert err_payload['code'] == 'policy_refused'
+    assert err_payload['policy_refusal']['rule'] == 'author_only_governance'
+
+    # 2. Aggregate read-only eval commands (status, baseline, report, report --list) succeed in Agent CLI mode
+    #    when no project forbids AI and expose zero private query text or book excerpts.
+    course_ok = lib.create_course(term='Spring 2027', title='Open Seminar')
+    proj_ok = lib.create_project(title='Allowed Study', course_id=course_ok['id'])
+    monkeypatch.setenv('LIBRARY_PROJECT', proj_ok['id'])
+
+    st = run_cmd('status')
+    assert st['total_queries'] == 1
+    assert 'copper birds beside the river' not in json.dumps(st)
+    bl = run_cmd('baseline')
+    assert bl['imported'] is True
+    assert 'copper birds beside the river' not in json.dumps(bl)
+    rep_list = run_cmd('report', '--list')
+    assert len(rep_list['reports']) == 1
+    rep_one = run_cmd('report', saved_rep['report_id'])
+    assert rep_one['report_id'] == saved_rep['report_id']
+    assert 'copper birds beside the river' not in json.dumps(rep_one)
+
+    # 3. When the active project's Course/Project AI policy sets forbid_all_ai, even read-only
+    #    aggregate eval commands are refused with rule='forbid_all_ai'.
+    course_ban = lib.create_course(
+        term='Fall 2027',
+        title='No-AI Seminar',
+        ai_policy_restrictions={'forbid_all_ai': True},
+    )
+    proj_ban = lib.create_project(title='Author-Only Paper', course_id=course_ban['id'])
+    monkeypatch.setenv('LIBRARY_PROJECT', proj_ban['id'])
+    for ro_inv in (
+        ('status',),
+        ('baseline',),
+        ('report',),
+        ('report', '--list'),
+    ):
+        with pytest.raises(PolicyRefusalError) as ban_err:
+            run_cmd(*ro_inv)
+        assert ban_err.value.refusal['rule'] == 'forbid_all_ai'

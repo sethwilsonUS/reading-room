@@ -387,11 +387,20 @@ def format_report_text(report: dict[str, Any]) -> str:
 
 
 def run(lib, args) -> Any:
+    from .agent_checkpoint import assert_author_only_cli, resolve_agent_cli_checkpoint
+
     action = args.action
     if action == 'status':
+        checkpoint = resolve_agent_cli_checkpoint(lib, command_name='eval status')
+        if checkpoint is not None:
+            checkpoint.enforce_project_policy('eval status')
         _forbid_unsupported(args, set())
         return ev.evaluation_status(lib)
     if action == 'extract':
+        assert_author_only_cli(
+            'eval extract',
+            action_label='extracting private evaluation queries and candidate excerpts',
+        )
         allowed = {'source', 'include_pilot', 'cached_only_candidates', 'limit', 'no_populate', 'seed'}
         if not args.no_populate:
             allowed.add('candidates')
@@ -407,6 +416,10 @@ def run(lib, args) -> Any:
             cached_only_candidates=args.cached_only_candidates,
         )
     if action == 'list':
+        assert_author_only_cli(
+            'eval list',
+            action_label='reading private evaluation questions and candidate excerpts',
+        )
         _forbid_unsupported(args, {'status', 'query_type', 'limit', 'offset'})
         qtype = args.query_type[0] if args.query_type else ''
         if len(args.query_type) > 1:
@@ -419,6 +432,10 @@ def run(lib, args) -> Any:
             offset=0 if args.offset is None else args.offset,
         )
     if action == 'show':
+        assert_author_only_cli(
+            'eval show',
+            action_label='reading or refreshing private evaluation questions and candidate excerpts',
+        )
         allowed = {'refresh_candidates', 'candidates'} if args.refresh_candidates else {'refresh_candidates'}
         _forbid_unsupported(args, allowed, allow_target=True)
         if not args.target:
@@ -431,6 +448,10 @@ def run(lib, args) -> Any:
             )
         return ev.get_query(lib, args.target)
     if action == 'add':
+        assert_author_only_cli(
+            'eval add',
+            action_label='modifying the private golden evaluation set',
+        )
         allowed = {'query_type', 'relevant', 'relevant_section', 'notes', 'status', 'no_populate', 'version'}
         if not args.no_populate:
             allowed.add('candidates')
@@ -454,6 +475,10 @@ def run(lib, args) -> Any:
             expected_version=args.version,
         )
     if action == 'judge':
+        assert_author_only_cli(
+            'eval judge',
+            action_label='recording author relevance judgments in the private golden set',
+        )
         _forbid_unsupported(
             args,
             {
@@ -491,6 +516,10 @@ def run(lib, args) -> Any:
             expected_version=args.version,
         )
     if action == 'review':
+        assert_author_only_cli(
+            'eval review',
+            action_label='reviewing and approving author relevance judgments',
+        )
         _forbid_unsupported(args, {'status', 'query_type'})
         if len(args.query_type) > 1:
             raise ValueError('Pass at most one --query-type when reviewing.')
@@ -503,6 +532,10 @@ def run(lib, args) -> Any:
         )
     if action == 'baseline':
         if args.import_baseline or args.from_file is not None:
+            assert_author_only_cli(
+                'eval baseline --import',
+                action_label='importing the frozen pilot baseline reference',
+            )
             _forbid_unsupported(
                 args,
                 {'import_baseline', 'from_file', 'k', 'resamples', 'confidence', 'seed', 'no_save'},
@@ -517,6 +550,9 @@ def run(lib, args) -> Any:
                 confidence_level=ev.DEFAULT_CONFIDENCE_LEVEL if args.confidence is None else args.confidence,
                 seed=ev.DEFAULT_SEED if args.seed is None else args.seed,
             )
+        checkpoint = resolve_agent_cli_checkpoint(lib, command_name='eval baseline')
+        if checkpoint is not None:
+            checkpoint.enforce_project_policy('eval baseline')
         _forbid_unsupported(args, set())
         baseline = ev.load_pilot_baseline(lib)
         cache = ev.inspect_query_cache(lib)
@@ -526,6 +562,10 @@ def run(lib, args) -> Any:
             'baseline': baseline,
         }
     if action == 'run':
+        assert_author_only_cli(
+            'eval run',
+            action_label='running private retrieval evaluation benchmarks',
+        )
         _forbid_unsupported(
             args,
             {'engine', 'status', 'query_type', 'k', 'resamples', 'confidence', 'seed', 'allow_paid', 'strict', 'no_save'},
@@ -554,6 +594,10 @@ def run(lib, args) -> Any:
             return None
         return report
     if action == 'report':
+        cmd_label = 'eval report --list' if args.list_reports else 'eval report'
+        checkpoint = resolve_agent_cli_checkpoint(lib, command_name=cmd_label)
+        if checkpoint is not None:
+            checkpoint.enforce_project_policy(cmd_label)
         if args.list_reports:
             _forbid_unsupported(args, {'list_reports', 'limit'}, allow_target=False, action_label='eval report --list')
             return {'reports': ev.list_reports(lib, limit=25 if args.limit is None else args.limit)}
