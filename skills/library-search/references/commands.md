@@ -39,6 +39,7 @@ library project ai-policy PROJECT_ID --json
 library work-record show PROJECT_ID --json
 library work-record verify PROJECT_ID --json
 library usage list --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_NAME" --json
+library eval status --json
 library serve
 ```
 
@@ -77,7 +78,8 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
   - **Policy-checked and excerpt-bounded without appending allowed timeline
     entries:** exporting `LIBRARY_PROJECT` and `LIBRARY_AGENT_NAME` also binds
     `status`, `books`, `browse`, `book`, `project show`, `work-record show`,
-    `work-record list-conversations`, `usage list`, `correction show|preview|set|evidence`
+    `work-record list-conversations`, `usage list`, `eval status`,
+    read-only `eval baseline`, `eval report`, `correction show|preview|set|evidence`
     (`correction` also accepts `--project`), and author-only governance guards.
     These commands enforce Project AI policy (logging `agent_policy_refusal` on
     checkpoint refusals when enabled) and bound restricted excerpts without
@@ -136,7 +138,8 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
   `ai-permission set`, `budget configure`, `semantic enable|disable`,
   `review enable|disable`, `intake` mutations (`add`, `review`, `pause`,
   `resume`, `undo`), `sync` without `--exact`, `focus set`, `taxonomy set`,
-  `usage import`, `annotate` unless `--origin codex --status provisional`, and
+  `usage import`, `eval extract|list|show|add|judge|review|run`,
+  `eval baseline --import|--from-file`, `annotate` unless `--origin codex --status provisional`, and
   `correction unset|decide|recommendation|apply|discard|rebase` (plus
   `correction set|evidence --verified yes` and modifying an already
   author-verified draft field). Use `library sync --exact --json` inside an

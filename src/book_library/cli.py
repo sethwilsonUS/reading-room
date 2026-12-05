@@ -13,10 +13,11 @@ def _add_project_tracking_args(cmd):
 def parser():
     p=argparse.ArgumentParser(prog='library',description='Local book research: exact sources, explicit connections.')
     p.add_argument('--root',type=Path); sub=p.add_subparsers(dest='command',required=True)
-    from . import agent_cli, correction_cli, onboarding, paid_cli, project_cli, work_record_cli
+    from . import agent_cli, correction_cli, evaluation_cli, onboarding, paid_cli, project_cli, work_record_cli
     onboarding.add_parsers(sub)
     paid_cli.add_parsers(sub)
     correction_cli.add_parser(sub)
+    evaluation_cli.add_parser(sub)
     project_cli.add_parsers(sub)
     work_record_cli.add_parsers(sub)
     agent_cli.add_parsers(sub)
@@ -223,6 +224,9 @@ def run(args):
     if args.command=='correction':
         from . import correction_cli
         return correction_cli.run(lib,args)
+    if args.command=='eval':
+        from . import evaluation_cli
+        return evaluation_cli.run(lib,args)
     if args.command in {'semantic','review','budget','ai-permission'}:
         from . import paid_cli
         return paid_cli.run(lib,args)

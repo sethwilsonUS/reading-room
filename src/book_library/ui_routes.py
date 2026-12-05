@@ -20,6 +20,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from .ui_models import (
     BookPage,
+    EvaluationPage,
     IntakeDetailPage,
     PAGE_ADAPTER,
     UiAction,
@@ -43,6 +44,10 @@ _UI_DISK_GUARD_ROUTES = {"ui_sync", "ui_annotate", "ui_intake_action"}
 _UI_PAGE_400_MODELS: dict[str, Any] = {
     "ui_update_book_ai_permission": BookPage | UiError,
     "ui_intake_action": IntakeDetailPage | UiError,
+    "ui_evaluation_judge": EvaluationPage | UiError,
+    "ui_evaluation_refresh_candidates": EvaluationPage | UiError,
+    "ui_evaluation_add": EvaluationPage | UiError,
+    "ui_evaluation_import_baseline": EvaluationPage | UiError,
 }
 
 
@@ -240,6 +245,16 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             elif name in REDACTION_UI_JSON_SCHEMAS:
                 responses[413] = {"model": UiError, "description": "Request body too large"}
                 responses[415] = {"model": UiError, "description": "Unsupported request content type"}
+            if name in {"ui_evaluation_judge", "ui_evaluation_refresh_candidates"}:
+                responses[409] = {"model": EvaluationPage | UiError}
+            elif name == "ui_evaluation_add":
+                responses[409] = {"model": EvaluationPage | UiError}
+                responses.pop(404, None)
+            elif name == "ui_evaluation_import_baseline":
+                responses.pop(404, None)
+                responses.pop(409, None)
+            elif name == "ui_evaluation_page":
+                responses.pop(409, None)
             schema_router.add_api_route(
                 path, endpoint, methods=methods,
                 response_model=response_model,
@@ -289,6 +304,7 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             ("/api/ui/projects/{project_id}/work-record/redactions", "post"),
             ("/api/ui/projects/{project_id}/work-record/redactions/remove", "post"),
             ("/api/ui/projects/{project_id}/work-record/delete", "post"),
+            ("/api/ui/evaluation", "get"),
         ):
             op = schema.get("paths", {}).get(activity_path, {}).get(method)
             if isinstance(op, dict) and isinstance(op.get("responses"), dict):
