@@ -259,6 +259,9 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             ("/api/projects/{project_id}/work-record/mark-read", "post"),
             ("/api/projects/{project_id}/work-record/verify-quotation", "post"),
             ("/api/projects/{project_id}/work-record/conversations", "get"),
+            ("/projects/{project_id}/work-record/conversations/import", "post"),
+            ("/projects/{project_id}/work-record/conversations/link", "post"),
+            ("/projects/{project_id}/work-record/conversations/unlink", "post"),
         ):
             op = schema.get("paths", {}).get(activity_path, {}).get(method)
             if isinstance(op, dict) and isinstance(op.get("responses"), dict):

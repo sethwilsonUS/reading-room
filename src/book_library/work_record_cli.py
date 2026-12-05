@@ -148,6 +148,7 @@ def add_parsers(subparsers):
     wr.add_argument('--title', default='', help='Optional conversation title (import-conversation)')
     wr.add_argument('--note', default='', help='Optional note (mark-read / verify-quotation / conversation link entries)')
     wr.add_argument('--reason', default='', help='Optional reason recorded on conversation unlink entries')
+    wr.add_argument('--resume', action='store_true', help='Recover pending records and skip targets already linked/unlinked (link-conversation / unlink-conversation)')
     wr.add_argument('--date', dest='event_date', default=None, help='Date of AI use in YYYY-MM-DD format (add-manual)')
     wr.add_argument('--tool', default=None, help='AI tool or platform name (add-manual)')
     wr.add_argument('--description', default=None, help='Description of AI assistance (add-manual)')
@@ -219,6 +220,7 @@ def run(lib, args) -> dict[str, Any]:
             note=args.note or '',
             actor=_resolve_actor(args),
             producer=args.producer,
+            resume=bool(args.resume),
         )
 
     if action == 'unlink-conversation':
@@ -233,6 +235,7 @@ def run(lib, args) -> dict[str, Any]:
             reason=args.reason or '',
             actor=_resolve_actor(args),
             producer=args.producer,
+            resume=bool(args.resume),
         )
 
     if action == 'list-conversations':

@@ -750,7 +750,7 @@ def test_full_export_order_speaker_distinction_no_excerpts_xss_and_outline(tmp_p
 
 
 def test_codex_harness_wrappers_not_credited_to_author_and_markdown_verbatim_fences(tmp_path):
-    """Codex harness wrappers sent as role=user stay system events, and Markdown fences stay verbatim."""
+    """Codex harness wrappers with explicit provenance stay system events, prefix-only user messages stay visible and uncertain, and Markdown fences stay verbatim."""
     store = WorkRecordStore(tmp_path / 'records')
     special_body = (
         '# AGENTS.md synthetic note\n'
@@ -771,6 +771,7 @@ def test_codex_harness_wrappers_not_credited_to_author_and_markdown_verbatim_fen
                     'type': 'message',
                     'id': 'wrap_agents',
                     'role': 'user',
+                    'origin': 'harness',
                     'content': [{'type': 'input_text', 'text': '# AGENTS.md instructions for synthetic workspace\nStay local.'}],
                 },
             },
@@ -781,6 +782,7 @@ def test_codex_harness_wrappers_not_credited_to_author_and_markdown_verbatim_fen
                     'type': 'message',
                     'id': 'wrap_env',
                     'role': 'user',
+                    'source': 'system',
                     'content': [{'type': 'input_text', 'text': '<environment_context>\n  <shell>zsh</shell>\n</environment_context>'}],
                 },
             },
@@ -791,6 +793,7 @@ def test_codex_harness_wrappers_not_credited_to_author_and_markdown_verbatim_fen
                     'type': 'message',
                     'id': 'wrap_user_instr',
                     'role': 'user',
+                    'is_meta': True,
                     'content': [{'type': 'input_text', 'text': '<user_instructions>Keep citations verified.</user_instructions>'}],
                 },
             },
@@ -801,7 +804,18 @@ def test_codex_harness_wrappers_not_credited_to_author_and_markdown_verbatim_fen
                     'type': 'message',
                     'id': 'wrap_hb',
                     'role': 'user',
+                    'synthetic': True,
                     'content': [{'type': 'input_text', 'text': '<heartbeat>tick</heartbeat>'}],
+                },
+            },
+            {
+                'timestamp': '2026-12-01T15:00:05.500Z',
+                'type': 'response_item',
+                'payload': {
+                    'type': 'message',
+                    'id': 'uncertain_prefix_user',
+                    'role': 'user',
+                    'content': [{'type': 'input_text', 'text': '<environment_context> Why does this tag appear in logs?'}],
                 },
             },
             {
@@ -828,8 +842,9 @@ def test_codex_harness_wrappers_not_credited_to_author_and_markdown_verbatim_fen
     )
     imp = store.import_conversation(codex_file, fmt='codex', title='Harness Separation Check')
     conv = imp['conversation']
-    # Only the single genuine author prompt counts as a user prompt; all 4 harness wrappers are system events!
-    assert conv['user_prompt_count'] == 1
+    # The 4 wrappers with explicit provenance are verified system events; the prefix-only message
+    # without provenance stays visible in user_prompt_count alongside the genuine author prompt.
+    assert conv['user_prompt_count'] == 2
     assert conv['system_event_count'] == 4
     assert conv['assistant_response_count'] == 1
 
@@ -837,11 +852,18 @@ def test_codex_harness_wrappers_not_credited_to_author_and_markdown_verbatim_fen
     md_doc = store.export_markdown('proj_harness')
     html_doc = store.export_html('proj_harness')
 
-    # Harness wrappers are explicitly labelled and separated from Author prompt.
-    assert html_doc.count('data-speaker-role="user"') == 1
+    # Verified harness wrappers are labelled as harness context; prefix-only user-role messages
+    # stay visible as user turns with an explicit uncertain-origin label (never verified harness).
+    assert html_doc.count('data-speaker-role="user"') == 2
     assert html_doc.count('data-speaker-role="system"') == 4
     assert 'Harness context (sent as user role)' in html_doc
     assert 'Harness context (sent as user role)' in md_doc
+    assert 'User-role message (origin uncertain — possible harness context)' in html_doc
+    assert 'User-role message (origin uncertain — possible harness context)' in md_doc
+    assert 'Why does this tag appear in logs?' in html_doc
+    assert 'Why does this tag appear in logs?' in md_doc
+    assert '#### Turn 5 — User-role message (origin uncertain — possible harness context)' in md_doc
+    assert '#### Turn 6 — Author prompt' in md_doc
 
     # Dynamic fences: nested ``` uses ```` fence, nested ```` uses ````` fence; no raw HTML or > # outside fences!
     assert '````text\nGenuine author prompt:' in md_doc
@@ -1530,8 +1552,11 @@ def test_conversation_web_post_save_refresh_failure_returns_http_200(tmp_path, m
     def failing_snapshot(_project_id: str):
         raise RuntimeError('simulated post-save refresh failure')
 
+    from book_library.work_records import work_record_store
+
     with TestClient(app, base_url='http://localhost') as client:
         headers = _csrf_headers(client)
+        unpatched_store = work_record_store(lib)
 
         monkeypatch.setattr(lib, 'project_work_record', failing_snapshot)
 
@@ -1546,8 +1571,15 @@ def test_conversation_web_post_save_refresh_failure_returns_http_200(tmp_path, m
         assert 'Imported and linked Codex session log' in imp_data['message']
         assert 'Your change was saved' in imp_data['error']
         assert imp_data['work_record']['verification']['status'] == 'unavailable'
+        assert imp_data['work_record']['available_conversations_available'] is False
         assert len(imp_data['work_record']['entries']) == 1
         assert imp_data['work_record']['entries'][0]['entry_type'] == 'conversation_linked'
+        imp_cid = imp_data['work_record']['entries'][0]['details']['conversation_id']
+        # Verify through the unpatched store that both the archive and active link persisted.
+        assert unpatched_store.get_conversation(imp_cid).title == 'Codex Refresh Test'
+        p1_inspected = unpatched_store.inspect(p1['id'])
+        assert p1_inspected['verification']['valid'] is True
+        assert [row['conversation_id'] for row in p1_inspected['linked_conversations']] == [imp_cid]
 
         # 2. Link route commits durably and still returns HTTP 200 + warning.
         link_resp = client.post(
@@ -1560,6 +1592,9 @@ def test_conversation_web_post_save_refresh_failure_returns_http_200(tmp_path, m
         assert 'Linked conversation' in link_data['message']
         assert 'Your change was saved' in link_data['error']
         assert link_data['work_record']['entries'][0]['entry_type'] == 'conversation_linked'
+        p2_after_link = unpatched_store.inspect(p2['id'])
+        assert p2_after_link['verification']['valid'] is True
+        assert [row['conversation_id'] for row in p2_after_link['linked_conversations']] == [pre_cid]
 
         # 3. Unlink route commits durably and still returns HTTP 200 + warning.
         unlink_resp = client.post(
@@ -1572,6 +1607,16 @@ def test_conversation_web_post_save_refresh_failure_returns_http_200(tmp_path, m
         assert 'remains intact' in unlink_data['message']
         assert 'Your change was saved' in unlink_data['error']
         assert unlink_data['work_record']['entries'][0]['entry_type'] == 'conversation_unlinked'
+        p2_after_unlink = unpatched_store.inspect(p2['id'])
+        assert p2_after_unlink['verification']['valid'] is True
+        assert p2_after_unlink['linked_conversations'] == []
+        assert [entry['entry_type'] for entry in p2_after_unlink['entries']] == [
+            'work_record_enabled',
+            'conversation_linked',
+            'conversation_unlinked',
+        ]
+        # The archive itself must remain intact after unlinking.
+        assert unpatched_store.get_conversation(pre_cid).conversation_id == pre_cid
 
 
 def test_malformed_conversation_link_fails_verify_and_session_id_and_u2028_parse_safely(tmp_path):
@@ -1675,18 +1720,43 @@ def test_multi_project_two_phase_rollback_partial_failure_and_nofollow_sync(tmp_
     ag_src = _synthetic_antigravity_transcript(tmp_path / 'two_phase_ag.jsonl')
     cid = store.import_conversation(ag_src, title='Two-Phase Chat')['conversation']['conversation_id']
 
-    # 1. Phase 1 staging failure on target 2 rolls back target 1's pending.json with zero committed writes.
+    # 1a. Pre-replacement Phase 1 staging failure on target 2 rolls back target 1's pending.json with zero committed writes.
     real_atomic_write_json = store_mod._atomic_write_json
 
-    def fail_stage_second(path: Path, payload: dict):
+    def fail_stage_second(path: Path, payload: dict, **kwargs):
         if path.name == PENDING_FILENAME and path.parent.name == 'proj_two':
             raise OSError('simulated staging disk full on proj_two')
-        return real_atomic_write_json(path, payload)
+        return real_atomic_write_json(path, payload, **kwargs)
 
     monkeypatch.setattr(store_mod, '_atomic_write_json', fail_stage_second)
     with pytest.raises(OSError, match='simulated staging disk full'):
         store.link_conversation(cid, ['proj_one', 'proj_two'])
     monkeypatch.setattr(store_mod, '_atomic_write_json', real_atomic_write_json)
+    assert not (store.base_dir / 'proj_one' / PENDING_FILENAME).exists()
+    assert not (store.base_dir / 'proj_two' / PENDING_FILENAME).exists()
+    assert store.entries('proj_one') == []
+    assert store.entries('proj_two') == []
+
+    # 1b. Post-replacement Phase 1 _fsync_dir failure on target 2 ALSO rolls back target 2's replaced pending.json.
+    real_fsync_dir = store_mod._fsync_dir
+    post_replace_triggered = False
+
+    def fail_stage_dir_sync_after_replace(path: Path):
+        nonlocal post_replace_triggered
+        if (
+            not post_replace_triggered
+            and path == (store.base_dir / 'proj_two')
+            and (path / PENDING_FILENAME).exists()
+        ):
+            post_replace_triggered = True
+            raise OSError('simulated post-replace dir sync failure on proj_two')
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(store_mod, '_fsync_dir', fail_stage_dir_sync_after_replace)
+    with pytest.raises(OSError, match='simulated post-replace dir sync failure'):
+        store.link_conversation(cid, ['proj_one', 'proj_two'])
+    monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+    assert post_replace_triggered is True
     assert not (store.base_dir / 'proj_one' / PENDING_FILENAME).exists()
     assert not (store.base_dir / 'proj_two' / PENDING_FILENAME).exists()
     assert store.entries('proj_one') == []
@@ -1913,7 +1983,7 @@ def test_fsync_dir_nofollow_ancestor_symlink_walk_blockquote_escaping_and_strict
     with pytest.raises(ValueError, match='ordinary directory'):
         _fsync_dir(regular_file)
 
-    # 2. Non-existent nested store paths under a symlinked or non-directory ancestor fail closed without creating dirs.
+    # 2. Both missing AND existing stores under a symlinked or non-directory ancestor fail closed.
     nested_store = WorkRecordStore(sym_parent / 'nested_wr')
     with pytest.raises(ValueError, match='ordinary directory'):
         nested_store.append('proj_a', actor=Actor.user(), entry_type='author_note', summary='Blocked.')
@@ -1921,6 +1991,19 @@ def test_fsync_dir_nofollow_ancestor_symlink_walk_blockquote_escaping_and_strict
     with pytest.raises(ValueError, match='ordinary directory'):
         nested_store.import_conversation(ag_src)
     assert not (outside_base / 'nested_wr').exists()
+
+    existing_real_store = WorkRecordStore(outside_base / 'existing_wr')
+    existing_real_store.append('proj_ok', actor=Actor.user(), entry_type='author_note', summary='Real store entry.')
+    existing_real_store.import_conversation(ag_src, title='Real Store Chat')
+    existing_via_symlink = WorkRecordStore(sym_parent / 'existing_wr')
+    with pytest.raises(ValueError, match='ordinary directory'):
+        existing_via_symlink.verify('proj_ok')
+    with pytest.raises(ValueError, match='ordinary directory'):
+        existing_via_symlink.list_record_ids()
+    with pytest.raises(ValueError, match='ordinary directory'):
+        existing_via_symlink.list_conversations()
+    with pytest.raises(ValueError, match='ordinary directory'):
+        existing_via_symlink.import_conversation(ag_src)
 
     file_parent_store = WorkRecordStore(regular_file / 'nested_wr')
     with pytest.raises(ValueError, match='ordinary directory'):
@@ -1973,14 +2056,30 @@ def test_fsync_dir_nofollow_ancestor_symlink_walk_blockquote_escaping_and_strict
     (rec_dir / PENDING_FILENAME).write_text(json.dumps(pending_payload) + '\n', encoding='utf-8')
     with (rec_dir / LOG_FILENAME).open('ab') as log_stream:
         log_stream.write((canonical_json(staged.to_dict()) + '\n').encode('utf-8'))
-    # Corrupt head.json with non-standard NaN while still structurally matching old count -> verify_chain sees invalid_checkpoint;
-    # confirm parse_strict_json rejects NaN cleanly inside recovery head check.
+    # Corrupt head.json on disk with non-standard NaN before calling recover(); verify recovery
+    # rejects the invalid checkpoint without deleting pending.json, then succeeds once restored.
     from book_library.work_record.chain import parse_strict_json
 
     with pytest.raises(ValueError, match='Invalid JSON constant'):
         parse_strict_json('{"entry_count": 2, "head_hash": "a", "extra": NaN}')
-    assert (rec_dir / HEAD_FILENAME).exists()
-    assert rec_store.recover('proj_nan').valid is True
+    head_path = rec_dir / HEAD_FILENAME
+    valid_head_bytes = head_path.read_bytes()
+    head_path.write_text(
+        '{"schema_version": 1, "record_id": "proj_nan", "entry_count": 1, "head_seq": 1, '
+        f'"head_hash": "{first.content_hash}", "updated_at": "{first.timestamp}", "extra": NaN}}\n',
+        encoding='utf-8',
+    )
+    with pytest.raises(WorkRecordIntegrityError) as nan_exc:
+        rec_store.recover('proj_nan')
+    assert nan_exc.value.verification is not None
+    assert any(issue.code == 'invalid_checkpoint' for issue in nan_exc.value.verification.issues)
+    assert (rec_dir / PENDING_FILENAME).exists()
+
+    head_path.write_bytes(valid_head_bytes)
+    recovered_nan = rec_store.recover('proj_nan')
+    assert recovered_nan.valid is True
+    assert recovered_nan.entry_count == 2
+    assert not (rec_dir / PENDING_FILENAME).exists()
 
     root = tmp_path / 'cli-strict-books'
     course = _run_cli(root, 'course', 'create', '--term', 'Spring 2027', '--title', 'Strict JSON Seminar')
@@ -2151,7 +2250,14 @@ def test_path_redaction_cross_project_isolation_manual_link_guard_and_verify_exp
 
     # 1. meta.json OSError never leaks private library paths in verify/list/API/export, nor in partial multi-record errors.
     meta_path = store.base_dir / CONVERSATIONS_DIRNAME / cid / CONVERSATION_META_FILENAME
-    meta_path.chmod(0o000)
+    real_read_ordinary_bytes = store_mod._read_ordinary_bytes
+
+    def fail_meta_permission(path: Path, label: str, **kwargs):
+        if path == meta_path:
+            raise PermissionError(errno.EACCES, 'Permission denied', str(meta_path))
+        return real_read_ordinary_bytes(path, label, **kwargs)
+
+    monkeypatch.setattr(store_mod, '_read_ordinary_bytes', fail_meta_permission)
     try:
         verify_res = verify_project_work_record(lib, proj_a['id'])
         assert verify_res['valid'] is False
@@ -2178,7 +2284,7 @@ def test_path_redaction_cross_project_isolation_manual_link_guard_and_verify_exp
             assert str(root) not in api_list.text
             assert str(meta_path) not in api_list.text
     finally:
-        meta_path.chmod(0o600)
+        monkeypatch.setattr(store_mod, '_read_ordinary_bytes', real_read_ordinary_bytes)
 
     # Partial multi-record OSError also strips exc.filename from the raised message.
     pstore = WorkRecordStore(tmp_path / 'partial-err-records')
@@ -2187,13 +2293,13 @@ def test_path_redaction_cross_project_isolation_manual_link_guard_and_verify_exp
     real_atomic_write = store_mod._atomic_write_json
     head_writes = 0
 
-    def fail_second_head(path, payload):
+    def fail_second_head(path, payload, **kwargs):
         nonlocal head_writes
         if path.name == store_mod.HEAD_FILENAME:
             head_writes += 1
             if head_writes == 2:
                 raise OSError(errno.EACCES, 'Permission denied', '/private/leaked/secret/head.json')
-        return real_atomic_write(path, payload)
+        return real_atomic_write(path, payload, **kwargs)
 
     monkeypatch.setattr(store_mod, '_atomic_write_json', fail_second_head)
     with pytest.raises(OSError) as partial_exc:
@@ -2227,15 +2333,22 @@ def test_path_redaction_cross_project_isolation_manual_link_guard_and_verify_exp
         proj_a_log.unlink()
         proj_a_log.write_bytes(original_log_bytes)
 
-    proj_a_log.chmod(0o000)
+    def fail_proj_a_log_permission(path: Path, label: str, **kwargs):
+        if path == proj_a_log:
+            raise PermissionError(errno.EACCES, 'Permission denied', str(proj_a_log))
+        return real_read_ordinary_bytes(path, label, **kwargs)
+
+    monkeypatch.setattr(store_mod, '_read_ordinary_bytes', fail_proj_a_log_permission)
     try:
         healthy_rec = lib.project_work_record(proj_b['id'])
         assert healthy_rec['verification']['valid'] is True
         with TestClient(create_app(lib), base_url='http://localhost') as client:
             assert client.get(f'/api/projects/{proj_b["id"]}/work-record').status_code == 200
             assert client.get('/api/work-record/conversations').status_code == 200
+        with pytest.raises(PermissionError):
+            verify_project_work_record(lib, proj_a['id'])
     finally:
-        proj_a_log.chmod(0o600)
+        monkeypatch.setattr(store_mod, '_read_ordinary_bytes', real_read_ordinary_bytes)
 
     # 3. record_work_entry / CLI add-entry reject manual conversation_linked / conversation_unlinked entries.
     before_count = lib.project_work_record(proj_b['id'])['verification']['entry_count']
@@ -2382,32 +2495,43 @@ def test_corrupt_conversations_dir_isolation_malformed_transcript_fields_and_rec
 
     wr_store = work_record_store(lib)
     conv_root = wr_store.base_dir / CONVERSATIONS_DIRNAME
-    conv_root.chmod(0o000)
+    real_open_dir_fd = store_mod._open_ordinary_dir_fd
+
+    def fail_conv_root_permission(path: Path, label: str, *, allow_missing_tail: bool = False):
+        if path == conv_root or conv_root in path.parents:
+            raise PermissionError(errno.EACCES, 'Permission denied', str(conv_root))
+        return real_open_dir_fd(path, label, allow_missing_tail=allow_missing_tail)
+
+    monkeypatch.setattr(store_mod, '_open_ordinary_dir_fd', fail_conv_root_permission)
     try:
-        # Unlinked healthy project remains readable via service, HTTP UI/API, and toggle snapshot.
+        # Unlinked healthy project remains readable via service, HTTP UI/API, and toggle snapshot,
+        # while clearly flagging available_conversations_available=False.
         snap = lib.project_work_record(proj_unlinked['id'])
         assert snap['verification']['valid'] is True
         assert snap['available_conversations'] == []
+        assert snap['available_conversations_available'] is False
 
         with TestClient(create_app(lib), base_url='http://localhost') as client:
             assert client.get(f'/api/projects/{proj_unlinked["id"]}/work-record').status_code == 200
             ui_resp = client.get(f'/api/ui/projects/{proj_unlinked["id"]}')
             assert ui_resp.status_code == 200
+            assert ui_resp.json()['data']['work_record']['available_conversations_available'] is False
 
         toggled = set_project_work_record(lib, proj_unlinked['id'], enabled=False)
         assert toggled['work_record'] is not None
         assert toggled['work_record']['available_conversations'] == []
+        assert toggled['work_record']['available_conversations_available'] is False
         set_project_work_record(lib, proj_unlinked['id'], enabled=True)
 
         # Direct conversation listing and projects with linked conversations still fail closed.
-        with pytest.raises((OSError, ValueError)):
+        with pytest.raises(PermissionError):
             list_work_record_conversations(lib)
-        with pytest.raises((OSError, ValueError)):
+        with pytest.raises(PermissionError):
             lib.project_work_record(proj_linked['id'])
     finally:
-        conv_root.chmod(0o700)
+        monkeypatch.setattr(store_mod, '_open_ordinary_dir_fd', real_open_dir_fd)
 
-    # Also test _conversations replaced by a regular file on a fresh unlinked-project library.
+    # Also test _conversations replaced by a regular file as an independent filesystem check.
     file_root = tmp_path / 'file-conv-dir-books'
     file_lib = Library(file_root)
     f_course = _run_cli(file_root, 'course', 'create', '--term', 'Spring 2027', '--title', 'File Conv Seminar')
@@ -2417,6 +2541,7 @@ def test_corrupt_conversations_dir_isolation_malformed_transcript_fields_and_rec
     f_snap = file_lib.project_work_record(f_proj['id'])
     assert f_snap['verification']['valid'] is True
     assert f_snap['available_conversations'] == []
+    assert f_snap['available_conversations_available'] is False
     with pytest.raises(ValueError, match='ordinary directory'):
         list_work_record_conversations(file_lib)
 
@@ -2526,3 +2651,745 @@ def test_corrupt_conversations_dir_isolation_malformed_transcript_fields_and_rec
     assert recovered.valid is True
     assert recovered.entry_count == 2
     assert not pending_path.exists()
+
+
+def test_source_path_whitespace_parent_symlink_strict_json_and_utc_import_normalization(tmp_path):
+    """Preserve path whitespace, block symlinked source parents, enforce strict/bounded JSON decoding, preserve surrogate key collisions and unknown Codex payloads, and normalize import timestamps to UTC."""
+    from book_library.work_record.conversations import (
+        detect_and_parse_transcript,
+        read_transcript_source_file,
+    )
+
+    # 1. Preserve leading/trailing whitespace in source_path & raw_filename when sibling paths differ only by whitespace.
+    dir_ws = tmp_path / 'whitespace_sources'
+    dir_ws.mkdir()
+    plain_file = _write_jsonl(
+        dir_ws / 'session.jsonl',
+        [
+            {
+                'step_index': 0,
+                'type': 'USER_INPUT',
+                'source': 'USER',
+                'created_at': '2026-12-01T10:00:00Z',
+                'content': 'Content from untrimmed sibling A.',
+            },
+        ],
+    )
+    trailing_file = _write_jsonl(
+        dir_ws / 'session.jsonl ',
+        [
+            {
+                'step_index': 0,
+                'type': 'USER_INPUT',
+                'source': 'USER',
+                'created_at': '2026-12-01T10:00:00Z',
+                'content': 'Content from trailing-space sibling B.',
+            },
+        ],
+    )
+    leading_file = _write_jsonl(
+        dir_ws / ' lead_session.jsonl',
+        [
+            {
+                'step_index': 0,
+                'type': 'USER_INPUT',
+                'source': 'USER',
+                'created_at': '2026-12-01T10:00:00Z',
+                'content': 'Content from leading-space sibling C.',
+            },
+        ],
+    )
+
+    store = WorkRecordStore(tmp_path / 'ws-records')
+    imp_str = store.import_conversation(str(trailing_file))
+    conv_b = imp_str['conversation']
+    assert conv_b['source_path'] == str(trailing_file)
+    assert conv_b['raw_filename'] == 'session.jsonl '
+    assert store.read_conversation_bytes(conv_b['conversation_id']) == trailing_file.read_bytes()
+    assert store.read_conversation_bytes(conv_b['conversation_id']) != plain_file.read_bytes()
+
+    imp_lead = store.import_conversation(leading_file)
+    assert imp_lead['conversation']['source_path'] == str(leading_file)
+    assert imp_lead['conversation']['raw_filename'] == ' lead_session.jsonl'
+
+    with pytest.raises(ValueError, match='Provide a path'):
+        store.import_conversation('   ')
+
+    # Verify HTTP web import route also preserves trailing whitespace in source_path.
+    web_root = tmp_path / 'ws-web-books'
+    web_lib = Library(web_root)
+    web_course = _run_cli(web_root, 'course', 'create', '--term', 'Spring 2027', '--title', 'Whitespace Seminar')
+    web_proj = _run_cli(web_root, 'project', 'create', '--title', 'Whitespace Paper', '--course', web_course['id'])
+    with TestClient(create_app(web_lib), base_url='http://localhost') as client:
+        headers = _csrf_headers(client)
+        resp = client.post(
+            f'/api/ui/projects/{web_proj["id"]}/work-record/conversations/import',
+            headers=headers,
+            json={'fields': {'source_path': str(trailing_file), 'format': 'antigravity'}},
+        )
+        assert resp.status_code == 200
+        linked = resp.json()['data']['work_record']['linked_conversations']
+        assert len(linked) == 1
+        assert linked[0]['source_path'] == str(trailing_file)
+        assert linked[0]['raw_filename'] == 'session.jsonl '
+
+    # 2. Parent directory symlinks are rejected before reading a regular transcript inside.
+    real_parent = tmp_path / 'real_parent_dir'
+    real_parent.mkdir()
+    real_src = _synthetic_antigravity_transcript(real_parent / 'transcript.jsonl')
+    sym_parent = tmp_path / 'sym_parent_dir'
+    sym_parent.symlink_to(real_parent, target_is_directory=True)
+    with pytest.raises(ValueError, match='symbolic link'):
+        read_transcript_source_file(sym_parent / 'transcript.jsonl')
+    with pytest.raises(ValueError, match='symbolic link'):
+        store.import_conversation(sym_parent / 'transcript.jsonl')
+    # Positive control: reading through the real parent succeeds (and macOS /var -> /private/var root alias stays usable).
+    raw_ok, _, _, _ = read_transcript_source_file(real_src)
+    assert len(raw_ok) > 0
+    if sys.platform == 'darwin' and str(real_src).startswith('/private/var/'):
+        darwin_alias_src = '/' + str(real_src).removeprefix('/private/')
+        raw_alias, _, _, _ = read_transcript_source_file(darwin_alias_src)
+        assert raw_alias == raw_ok
+
+    # 3. Duplicate JSON keys fail with line-numbered ValueError.
+    dup_line = (
+        b'{"step_index":0,"type":"USER_INPUT","source":"USER","created_at":"2026-12-01T10:00:00Z",'
+        b'"content":"first","content":"second"}\n'
+    )
+    with pytest.raises(ValueError, match='line 1.*Duplicate JSON key'):
+        detect_and_parse_transcript(dup_line, fmt='antigravity')
+
+    # 4. Excessively nested JSON fails with line-numbered ValueError (never unhandled RecursionError).
+    deep_norm = ('{"step_index":0,"type":"TOOL_RESULT","source":"SYSTEM","content":' + '[' * 90 + '1' + ']' * 90 + '}\n').encode('utf-8')
+    with pytest.raises(ValueError, match='line 1.*nesting depth'):
+        detect_and_parse_transcript(deep_norm, fmt='antigravity')
+    deep_parser = ('{"step_index":0,"type":"USER_INPUT","source":"USER","content":' + '[' * 1500 + '1' + ']' * 1500 + '}\n').encode('utf-8')
+    with pytest.raises(ValueError, match='line 1.*nesting depth'):
+        detect_and_parse_transcript(deep_parser, fmt='antigravity')
+
+    # 5. Surrogate dict key collision preserves BOTH values in exported/parsed tool arguments.
+    surrogate_tool_line = (
+        '{"step_index":0,"type":"TOOL_CALL","source":"AGENT","created_at":"2026-12-01T10:00:00Z",'
+        '"tool_calls":[{"name":"inspect","arguments":{"?":"literal_q","\\ud800":"lone_surrogate"}}]}\n'
+    ).encode('utf-8')
+    parsed_surr = detect_and_parse_transcript(surrogate_tool_line, fmt='antigravity')
+    assert len(parsed_surr.turns) == 1
+    args_map = parsed_surr.turns[0].tool_calls[0]['args']
+    assert len(args_map) == 2
+    assert 'literal_q' in args_map.values()
+    assert 'lone_surrogate' in args_map.values()
+    assert args_map['?'] == 'literal_q'
+
+    # 6. Unknown Codex records with non-dict payloads reach the preservation fallback (never silently telemetry).
+    unknown_non_dict_codex = _write_jsonl(
+        tmp_path / 'codex_unknown_nondict.jsonl',
+        [
+            {'timestamp': '2026-12-01T15:00:00Z', 'type': 'session_meta', 'payload': {'id': 'syn_nondict_01'}},
+            {'timestamp': '2026-12-01T15:00:01Z', 'type': 'future_notice', 'payload': 'Important string notice'},
+            {'timestamp': '2026-12-01T15:00:02Z', 'type': 'future_list', 'payload': ['item_alpha', 'item_beta']},
+            {
+                'timestamp': '2026-12-01T15:00:03Z',
+                'type': 'response_item',
+                'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Hello.'}]},
+            },
+        ],
+    )
+    parsed_unknown = detect_and_parse_transcript(unknown_non_dict_codex.read_bytes(), fmt='codex')
+    # Only session_meta counts as telemetry; both unknown non-dict records become system events.
+    assert parsed_unknown.telemetry_record_count == 1
+    assert parsed_unknown.system_event_count == 2
+    assert any('Important string notice' in turn.text for turn in parsed_unknown.turns)
+    assert any('item_alpha' in turn.text for turn in parsed_unknown.turns)
+
+    # 7. Explicit non-UTC imported_at timestamps are normalized to UTC while preserving the instant.
+    imp_utc = store.import_conversation(
+        plain_file,
+        title='UTC Normalized Chat',
+        imported_at='2026-12-01T10:00:00-05:00',
+    )
+    assert imp_utc['conversation']['imported_at'] == '2026-12-01T15:00:00+00:00'
+    linked_utc = store.link_conversation(imp_utc['conversation']['conversation_id'], ['proj_utc'])
+    assert linked_utc['entries'][0]['details']['imported_at'] == '2026-12-01T15:00:00+00:00'
+    assert store.verify('proj_utc').valid is True
+
+
+def test_codex_per_item_mirror_suppression_historical_entries_and_markdown_inline_escaping(tmp_path):
+    """Suppress only matched Codex mirrors per item, keep historical schema-v1 entries readable, and escape Markdown inline syntax."""
+    from book_library.work_record.chain import build_head, compute_content_hash, verify_chain
+    from book_library.work_record.models import SCHEMA_VERSION, WorkRecordEntry
+
+    # 1. Per-item message & tool mirror suppression keeps unmatched fallbacks visible while suppressing matched mirrors.
+    codex_mixed = _write_jsonl(
+        tmp_path / 'codex_per_item_mirrors.jsonl',
+        [
+            {'timestamp': '2026-12-01T16:00:00Z', 'type': 'session_meta', 'payload': {'id': 'syn_mirrors_01'}},
+            # A developer-role response_item.message MUST NOT suppress later unmatched event_msg.user_message!
+            {
+                'timestamp': '2026-12-01T16:00:01Z',
+                'type': 'response_item',
+                'payload': {'type': 'message', 'role': 'developer', 'content': [{'type': 'input_text', 'text': 'Developer guidance.'}]},
+            },
+            {
+                'timestamp': '2026-12-01T16:00:02Z',
+                'type': 'event_msg',
+                'payload': {'type': 'user_message', 'message': 'Unmatched fallback user prompt.'},
+            },
+            # Matched canonical user prompt + both event_msg and item_completed mirrors -> keep once!
+            {
+                'timestamp': '2026-12-01T16:00:03Z',
+                'type': 'response_item',
+                'payload': {'type': 'message', 'id': 'msg_u2', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Matched canonical prompt.'}]},
+            },
+            {
+                'timestamp': '2026-12-01T16:00:03Z',
+                'type': 'event_msg',
+                'payload': {'type': 'user_message', 'message': 'Matched canonical prompt.'},
+            },
+            {
+                'timestamp': '2026-12-01T16:00:03Z',
+                'type': 'event_msg',
+                'payload': {
+                    'type': 'item_completed',
+                    'item': {'id': 'msg_u2', 'type': 'UserMessage', 'content': [{'text': 'Matched canonical prompt.'}]},
+                },
+            },
+            # Matched canonical assistant reply + mirror + separate UNMATCHED assistant event_msg.
+            {
+                'timestamp': '2026-12-01T16:00:04Z',
+                'type': 'response_item',
+                'payload': {'type': 'message', 'id': 'msg_a1', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Matched assistant reply.'}]},
+            },
+            {
+                'timestamp': '2026-12-01T16:00:04Z',
+                'type': 'event_msg',
+                'payload': {'type': 'agent_message', 'message': 'Matched assistant reply.'},
+            },
+            {
+                'timestamp': '2026-12-01T16:00:05Z',
+                'type': 'event_msg',
+                'payload': {'type': 'agent_message', 'message': 'Unmatched assistant fallback.'},
+            },
+            # Canonical function_call + matched CommandExecution mirror + UNMATCHED FileChange & CommandExecution.
+            {
+                'timestamp': '2026-12-01T16:00:06Z',
+                'type': 'response_item',
+                'payload': {'type': 'function_call', 'name': 'shell', 'call_id': 'call_cmd_1', 'arguments': '{"cmd":"ls"}'},
+            },
+            {
+                'timestamp': '2026-12-01T16:00:06Z',
+                'type': 'event_msg',
+                'payload': {
+                    'type': 'item_completed',
+                    'item': {'id': 'call_cmd_1', 'type': 'CommandExecution', 'command': 'ls', 'status': 'completed'},
+                },
+            },
+            {
+                'timestamp': '2026-12-01T16:00:07Z',
+                'type': 'event_msg',
+                'payload': {
+                    'type': 'item_completed',
+                    'item': {'id': 'fc_unique_1', 'type': 'FileChange', 'changes': [{'path': 'chapter1.md', 'kind': 'update'}]},
+                },
+            },
+            {
+                'timestamp': '2026-12-01T16:00:08Z',
+                'type': 'event_msg',
+                'payload': {
+                    'type': 'item_completed',
+                    'item': {'id': 'cmd_unique_2', 'type': 'CommandExecution', 'command': 'pytest -q', 'status': 'completed'},
+                },
+            },
+            # Canonical web_search_call + matched WebSearch mirror + UNMATCHED WebSearch.
+            {
+                'timestamp': '2026-12-01T16:00:09Z',
+                'type': 'response_item',
+                'payload': {'type': 'web_search_call', 'action': {'query': 'alpha search query'}},
+            },
+            {
+                'timestamp': '2026-12-01T16:00:09Z',
+                'type': 'event_msg',
+                'payload': {
+                    'type': 'item_completed',
+                    'item': {'id': 'ws_m', 'type': 'WebSearch', 'query': 'alpha search query'},
+                },
+            },
+            {
+                'timestamp': '2026-12-01T16:00:10Z',
+                'type': 'event_msg',
+                'payload': {
+                    'type': 'item_completed',
+                    'item': {'id': 'ws_u', 'type': 'WebSearch', 'query': 'beta search query'},
+                },
+            },
+        ],
+    )
+    store = WorkRecordStore(tmp_path / 'mirror-records')
+    imp = store.import_conversation(codex_mixed, fmt='codex', title='Mirror Fidelity Check')
+    conv = imp['conversation']
+    # User prompts: unmatched fallback + matched canonical (mirrors suppressed) = 2.
+    assert conv['user_prompt_count'] == 2
+    # Assistant replies: matched canonical (mirror suppressed) + unmatched fallback = 2.
+    assert conv['assistant_response_count'] == 2
+    # Tool events: function_call + unmatched FileChange + unmatched CommandExecution + web_search_call + unmatched WebSearch = 5.
+    assert conv['tool_event_count'] == 5
+
+    store.link_conversation(conv['conversation_id'], ['proj_mirrors'])
+    md_doc = store.export_markdown('proj_mirrors')
+    html_doc = store.export_html('proj_mirrors')
+    for doc in (md_doc, html_doc):
+        assert 'Unmatched fallback user prompt.' in doc
+        assert doc.count('Matched canonical prompt.') == 1
+        assert doc.count('Matched assistant reply.') == 1
+        assert 'Unmatched assistant fallback.' in doc
+        assert 'chapter1.md' in doc
+        assert 'pytest -q' in doc
+        assert doc.count('alpha search query') == 1
+        assert 'beta search query' in doc
+
+    # 1b. Unrendered telemetry response_item records (empty reasoning, unknown response_item types)
+    #     must NEVER suppress completed tool events that share an id or call_id.
+    codex_unrendered_ids = _write_jsonl(
+        tmp_path / 'codex_unrendered_ids.jsonl',
+        [
+            {'timestamp': '2026-12-01T16:10:00Z', 'type': 'session_meta', 'payload': {'id': 'syn_unrendered_01'}},
+            {
+                'timestamp': '2026-12-01T16:10:01Z',
+                'type': 'response_item',
+                'payload': {'type': 'reasoning', 'id': 'item-empty-r', 'summary': '', 'content': ''},
+            },
+            {
+                'timestamp': '2026-12-01T16:10:02Z',
+                'type': 'event_msg',
+                'payload': {
+                    'type': 'item_completed',
+                    'item': {'id': 'item-empty-r', 'type': 'FileChange', 'changes': [{'path': 'empty_r_change.md', 'kind': 'update'}]},
+                },
+            },
+            {
+                'timestamp': '2026-12-01T16:10:03Z',
+                'type': 'response_item',
+                'payload': {'type': 'future_meta', 'id': 'item-unk', 'call_id': 'call-unk'},
+            },
+            {
+                'timestamp': '2026-12-01T16:10:04Z',
+                'type': 'event_msg',
+                'payload': {
+                    'type': 'item_completed',
+                    'item': {'id': 'item-unk', 'type': 'FileChange', 'changes': [{'path': 'unk_id_change.md', 'kind': 'create'}]},
+                },
+            },
+            {
+                'timestamp': '2026-12-01T16:10:05Z',
+                'type': 'event_msg',
+                'payload': {
+                    'type': 'item_completed',
+                    'item': {'id': 'other-1', 'call_id': 'call-unk', 'type': 'CommandExecution', 'command': 'echo retained', 'status': 'completed'},
+                },
+            },
+        ],
+    )
+    unrendered_imp = store.import_conversation(codex_unrendered_ids, fmt='codex', title='Unrendered Telemetry Non-Suppression')
+    assert unrendered_imp['conversation']['turn_count'] == 3
+    assert unrendered_imp['conversation']['tool_event_count'] == 3
+    store.link_conversation(unrendered_imp['conversation']['conversation_id'], ['proj_unrendered_ids'])
+    for doc in (store.export_markdown('proj_unrendered_ids'), store.export_html('proj_unrendered_ids')):
+        assert 'empty_r_change.md' in doc
+        assert 'unk_id_change.md' in doc
+        assert 'echo retained' in doc
+
+    # 2. Historical schema-v1 conversation_linked entries with legacy category/attestation stay readable & verifiable,
+    #    while strict build_entry() rejects invalid category/attestation for newly constructed entries.
+    legacy_body = {
+        'schema_version': SCHEMA_VERSION,
+        'record_id': 'proj_legacy',
+        'seq': 1,
+        'entry_id': 'wre_legacyconv00000001',
+        'timestamp': '2026-01-01T12:00:00+00:00',
+        'actor': Actor.user().to_dict(),
+        'producer': 'work_record',
+        'category': 'author_work',
+        'entry_type': 'conversation_linked',
+        'attestation': 'user_attested',
+        'summary': 'Legacy conversation link entry.',
+        'details': {'conversation_id': 'conv_' + 'a' * 24},
+        'prev_hash': '0' * 64,
+    }
+    legacy_raw = {**legacy_body, 'content_hash': compute_content_hash(legacy_body)}
+    parsed_legacy = WorkRecordEntry.from_dict(legacy_raw)
+    assert parsed_legacy.entry_type == 'conversation_linked'
+    assert parsed_legacy.category == 'author_work'
+    assert parsed_legacy.attestation == 'user_attested'
+    legacy_head = build_head(
+        record_id='proj_legacy',
+        entry_count=1,
+        head_seq=1,
+        head_hash=parsed_legacy.content_hash,
+        updated_at=parsed_legacy.timestamp,
+    )
+    chain_ver, chain_entries = verify_chain(
+        'proj_legacy',
+        raw_log_bytes=(canonical_json(legacy_raw) + '\n').encode('utf-8'),
+        raw_head_bytes=(json.dumps(legacy_head) + '\n').encode('utf-8'),
+        has_log_file=True,
+        has_head_file=True,
+    )
+    assert chain_ver.valid is True
+    assert len(chain_entries) == 1
+
+    with pytest.raises(ValueError, match="category 'ai_assistance'"):
+        build_entry(
+            record_id='proj_strict',
+            seq=1,
+            prev_hash='0' * 64,
+            actor=Actor.user(),
+            entry_type='conversation_linked',
+            category='author_work',
+            attestation='system_recorded',
+            summary='Strict reject category.',
+        )
+    with pytest.raises(ValueError, match="attestation 'system_recorded'"):
+        build_entry(
+            record_id='proj_strict',
+            seq=1,
+            prev_hash='0' * 64,
+            actor=Actor.user(),
+            entry_type='conversation_unlinked',
+            category='ai_assistance',
+            attestation='user_attested',
+            summary='Strict reject attestation.',
+        )
+
+    # 3. Markdown inline escaping prevents image/link rendering in titles and single-line notes outside fences.
+    md_src = _synthetic_antigravity_transcript(tmp_path / 'md_inline_ag.jsonl')
+    md_title = 'Draft ![pixel](https://example.invalid/p.png) [link](https://example.invalid) `code`'
+    md_note = 'Check ![tracker](https://example.invalid/n.png) and [ref](https://example.invalid)'
+    md_imp = store.import_conversation(md_src, title=md_title)
+    store.link_conversation(md_imp['conversation']['conversation_id'], ['proj_md_escape'], note=md_note)
+    escaped_md = store.export_markdown('proj_md_escape')
+
+    in_fence = False
+    fence_len = 0
+    outside_lines: list[str] = []
+    for line in escaped_md.splitlines():
+        stripped = line.lstrip()
+        if not in_fence:
+            if stripped.startswith('```'):
+                in_fence = True
+                fence_len = len(stripped) - len(stripped.lstrip('`'))
+                continue
+            outside_lines.append(line)
+        elif stripped.startswith('`' * fence_len) and stripped.strip('`') == '':
+            in_fence = False
+            fence_len = 0
+    assert not in_fence
+    outside_md = '\n'.join(outside_lines)
+    assert '![pixel](' not in outside_md
+    assert '![tracker](' not in outside_md
+    assert '[link](' not in outside_md
+    assert '[ref](' not in outside_md
+    assert r'\!\[pixel\]' in outside_md
+    assert r'\!\[tracker\]' in outside_md
+    assert r'\[link\]' in outside_md
+
+
+def test_bounded_archive_reads_retry_sync_metadata_discovery_resumable_partial_and_activity_guard(tmp_path, monkeypatch):
+    """Verify bounded archive reads, post-rename retry sync, metadata-only discovery, invalid-chain association separation, resumable partial link/unlink, activity guard, and OpenAPI POST bodies."""
+    import errno
+    from book_library.work_record import PartialWorkRecordOperationError
+    from book_library.work_record import store as store_mod
+    from book_library.work_record.conversations import (
+        CONVERSATION_RAW_FILENAME,
+        CONVERSATIONS_DIRNAME,
+    )
+    from book_library.work_records import (
+        import_work_record_conversation,
+        work_record_store,
+    )
+
+    ag_src = _synthetic_antigravity_transcript(tmp_path / 'hardening_ag.jsonl')
+    cx_src = _synthetic_codex_session(tmp_path / 'hardening_cx.jsonl')
+
+    # 1. Bounded archive reads reject oversized archived replacements across verify/list/export without reading to EOF.
+    cap_store = WorkRecordStore(tmp_path / 'cap-records')
+    cap_imp = cap_store.import_conversation(ag_src, title='Bounded Read Chat')
+    cap_cid = cap_imp['conversation']['conversation_id']
+    cap_store.link_conversation(cap_cid, ['proj_cap'])
+    raw_path = cap_store.base_dir / CONVERSATIONS_DIRNAME / cap_cid / CONVERSATION_RAW_FILENAME
+    orig_bytes = raw_path.read_bytes()
+
+    # Ordinary archive right at the limit remains verifiable.
+    monkeypatch.setattr(store_mod, 'MAX_CONVERSATION_BYTES', len(orig_bytes))
+    assert cap_store.verify('proj_cap').valid is True
+
+    # Replacing with bytes larger than MAX_CONVERSATION_BYTES fails closed as conversation_size_mismatch.
+    raw_path.write_bytes(orig_bytes + b'X' * 64)
+    v_over = cap_store.verify('proj_cap')
+    assert v_over.valid is False
+    assert v_over.status == 'tampered'
+    assert any(issue.code == 'conversation_size_mismatch' for issue in v_over.issues)
+
+    l_over = cap_store.list_conversations(verify_content=True)
+    assert l_over[0]['integrity_valid'] is False
+    assert l_over[0]['integrity_status'] == 'corrupt'
+    assert 'exceeds maximum supported size' in l_over[0]['integrity_error']
+
+    e_over = cap_store.export('proj_cap', fmt='html')
+    assert e_over['verification']['valid'] is False
+
+    # Restore MAX_CONVERSATION_BYTES & original bytes.
+    monkeypatch.undo()
+    raw_path.write_bytes(orig_bytes)
+    assert cap_store.verify('proj_cap').valid is True
+
+    # 2. Post-rename _fsync_dir failure leaves archive visible; retry syncs conv_root under write lock before returning already_imported=True.
+    sync_store = WorkRecordStore(tmp_path / 'post-rename-sync-records')
+    conv_root = sync_store.base_dir / CONVERSATIONS_DIRNAME
+    real_fsync_dir = store_mod._fsync_dir
+    post_rename_failed = False
+    retry_fsync_targets: list[Path] = []
+
+    def fail_post_rename_sync(path: Path):
+        nonlocal post_rename_failed
+        if path == conv_root and not post_rename_failed:
+            # Trigger ONLY after os.rename has published a conv_* directory inside conv_root!
+            if any(child.name.startswith('conv_') for child in conv_root.iterdir()):
+                post_rename_failed = True
+                raise OSError(errno.EIO, 'Simulated post-rename conv_root fsync failure')
+        if post_rename_failed:
+            retry_fsync_targets.append(path)
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(store_mod, '_fsync_dir', fail_post_rename_sync)
+    with pytest.raises(OSError, match='Simulated post-rename conv_root fsync failure'):
+        sync_store.import_conversation(ag_src, title='Post-Rename Retry Sync')
+    assert post_rename_failed is True
+
+    retried = sync_store.import_conversation(ag_src, title='Post-Rename Retry Sync')
+    assert retried['already_imported'] is True
+    assert conv_root in retry_fsync_targets
+    monkeypatch.setattr(store_mod, '_fsync_dir', real_fsync_dir)
+
+    # 3. Metadata-only discovery in get_project_work_record & list_conversations(verify_content=False) avoids reading transcript.jsonl
+    #    and never labels metadata-only rows as verified; invalid project chains are separated into unverified_linked_record_ids.
+    disc_root = tmp_path / 'discovery-books'
+    disc_lib = Library(disc_root)
+    disc_course = _run_cli(disc_root, 'course', 'create', '--term', 'Spring 2027', '--title', 'Discovery Seminar')
+    disc_p1 = _run_cli(disc_root, 'project', 'create', '--title', 'Discovery One', '--course', disc_course['id'])
+    disc_p2 = _run_cli(disc_root, 'project', 'create', '--title', 'Discovery Two', '--course', disc_course['id'])
+    disc_p3 = _run_cli(disc_root, 'project', 'create', '--title', 'Discovery Unlinked', '--course', disc_course['id'])
+
+    imp1 = import_work_record_conversation(disc_lib, ag_src, title='Discovery AG', project_ids=[disc_p1['id'], disc_p2['id']])
+    imp2 = import_work_record_conversation(disc_lib, cx_src, title='Discovery CX')
+    disc_cid1 = imp1['conversation']['conversation_id']
+    disc_cid2 = imp2['conversation']['conversation_id']
+    disc_store = work_record_store(disc_lib)
+
+    # Tamper disc_p2's head checkpoint so its chain is invalid while disc_p1 remains valid.
+    p2_head = disc_store.base_dir / disc_p2['id'] / store_mod.HEAD_FILENAME
+    p2_head_orig = p2_head.read_bytes()
+    p2_head.write_text('{"corrupt": true}\n', encoding='utf-8')
+
+    read_paths: list[Path] = []
+    real_read_ordinary = store_mod._read_ordinary_bytes
+
+    def spy_read_ordinary(path: Path, label: str, **kwargs):
+        read_paths.append(path)
+        return real_read_ordinary(path, label, **kwargs)
+
+    monkeypatch.setattr(store_mod, '_read_ordinary_bytes', spy_read_ordinary)
+    try:
+        snap = disc_lib.project_work_record(disc_p3['id'])
+        assert snap['available_conversations_available'] is True
+        avail = snap['available_conversations']
+        assert {row['conversation_id'] for row in avail} == {disc_cid1, disc_cid2}
+        # Metadata-only discovery MUST NEVER read transcript.jsonl or claim integrity_valid=True!
+        assert not any(p.name == CONVERSATION_RAW_FILENAME for p in read_paths)
+        for row in avail:
+            assert row['integrity_valid'] is None
+            assert row['integrity_status'] == 'unverified'
+        row1 = next(row for row in avail if row['conversation_id'] == disc_cid1)
+        assert row1['linked_record_ids'] == [disc_p1['id']]
+        assert row1.get('unverified_linked_record_ids') == [disc_p2['id']]
+
+        # Explicit full list_conversations(verify_content=True) DOES verify transcripts and marks integrity_valid=True.
+        read_paths.clear()
+        full_rows = disc_store.list_conversations(verify_content=True)
+        assert any(p.name == CONVERSATION_RAW_FILENAME for p in read_paths)
+        assert all(row['integrity_valid'] is True and row['integrity_status'] == 'verified' for row in full_rows)
+        full_row1 = next(row for row in full_rows if row['conversation_id'] == disc_cid1)
+        assert full_row1['linked_record_ids'] == [disc_p1['id']]
+        assert full_row1.get('unverified_linked_record_ids') == [disc_p2['id']]
+    finally:
+        monkeypatch.setattr(store_mod, '_read_ordinary_bytes', real_read_ordinary)
+        p2_head.write_bytes(p2_head_orig)
+
+    # 4. Resumable partial multi-project link & unlink (both pre-append and post-append failures).
+    res_store = WorkRecordStore(tmp_path / 'resume-records')
+    rcid = res_store.import_conversation(ag_src, title='Resumable Session')['conversation']['conversation_id']
+
+    # 4a. Pre-append failure on proj_b during link -> PartialWorkRecordOperationError -> resume=True completes cleanly.
+    real_open_ordinary = store_mod._open_ordinary_file
+
+    def fail_proj_b_pre_append(path: Path, flags: int, label: str, *, mode: int = 0o600) -> int:
+        if path.name == LOG_FILENAME and path.parent.name == 'proj_b' and (flags & os.O_APPEND):
+            raise OSError(errno.EIO, 'Simulated pre-append failure on proj_b')
+        return real_open_ordinary(path, flags, label, mode=mode)
+
+    monkeypatch.setattr(store_mod, '_open_ordinary_file', fail_proj_b_pre_append)
+    with pytest.raises(PartialWorkRecordOperationError) as pre_exc:
+        res_store.link_conversation(rcid, ['proj_a', 'proj_b', 'proj_c'])
+    monkeypatch.setattr(store_mod, '_open_ordinary_file', real_open_ordinary)
+
+    assert pre_exc.value.action == 'link'
+    assert pre_exc.value.conversation_id == rcid
+    assert pre_exc.value.committed_record_ids == ['proj_a']
+    assert pre_exc.value.failed_record_id == 'proj_b'
+    assert pre_exc.value.unstarted_record_ids == ['proj_c']
+    assert pre_exc.value.target_statuses == {
+        'proj_a': 'committed',
+        'proj_b': 'failed_pending_recovery',
+        'proj_c': 'unstarted',
+    }
+    # Without resume=True, retrying the original full list fails because proj_a is already linked.
+    with pytest.raises(ValueError, match='already linked'):
+        res_store.link_conversation(rcid, ['proj_a', 'proj_b', 'proj_c'])
+    # With resume=True, proj_b recovers cleanly (discarding unappended pending), proj_a is skipped, and proj_b/proj_c link once.
+    resumed_pre = res_store.link_conversation(rcid, ['proj_a', 'proj_b', 'proj_c'], resume=True)
+    assert resumed_pre['linked_record_ids'] == ['proj_b', 'proj_c']
+    assert resumed_pre['already_linked_record_ids'] == ['proj_a']
+    assert resumed_pre['target_statuses'] == {'proj_a': 'already_linked', 'proj_b': 'linked', 'proj_c': 'linked'}
+    for rid in ('proj_a', 'proj_b', 'proj_c'):
+        assert res_store.verify(rid).valid is True
+        assert len(res_store.entries(rid)) == 1
+
+    # 4b. Post-append failure on proj_e (head.json write fails AFTER entries.jsonl appended) -> resume=True finishes proj_e
+    #     via recovery, skips both proj_d and recovered proj_e without duplicating entries, and links proj_f.
+    real_atomic_write = store_mod._atomic_write_json
+
+    def fail_proj_e_head(path: Path, payload: dict, **kwargs):
+        if path.name == store_mod.HEAD_FILENAME and path.parent.name == 'proj_e':
+            raise OSError(errno.EIO, 'Simulated post-append head failure on proj_e')
+        return real_atomic_write(path, payload, **kwargs)
+
+    monkeypatch.setattr(store_mod, '_atomic_write_json', fail_proj_e_head)
+    with pytest.raises(PartialWorkRecordOperationError) as post_exc:
+        res_store.link_conversation(rcid, ['proj_d', 'proj_e', 'proj_f'])
+    monkeypatch.setattr(store_mod, '_atomic_write_json', real_atomic_write)
+
+    assert post_exc.value.committed_record_ids == ['proj_d']
+    assert post_exc.value.failed_record_id == 'proj_e'
+    assert post_exc.value.unstarted_record_ids == ['proj_f']
+    resumed_post = res_store.link_conversation(rcid, ['proj_d', 'proj_e', 'proj_f'], resume=True)
+    assert resumed_post['linked_record_ids'] == ['proj_f']
+    assert resumed_post['already_linked_record_ids'] == ['proj_d', 'proj_e']
+    assert resumed_post['target_statuses'] == {
+        'proj_d': 'already_linked',
+        'proj_e': 'already_linked',
+        'proj_f': 'linked',
+    }
+    for rid in ('proj_d', 'proj_e', 'proj_f'):
+        assert res_store.verify(rid).valid is True
+        assert len(res_store.entries(rid)) == 1
+
+    # 4c. Partial multi-project unlink failure + CLI --resume completes cleanly with zero duplicate unlinks.
+    cli_root = tmp_path / 'cli-resume-books'
+    cli_lib = Library(cli_root)
+    cli_course = _run_cli(cli_root, 'course', 'create', '--term', 'Spring 2027', '--title', 'Resume CLI Seminar')
+    cp1 = _run_cli(cli_root, 'project', 'create', '--title', 'CLI Proj 1', '--course', cli_course['id'])
+    cp2 = _run_cli(cli_root, 'project', 'create', '--title', 'CLI Proj 2', '--course', cli_course['id'])
+    cp3 = _run_cli(cli_root, 'project', 'create', '--title', 'CLI Proj 3', '--course', cli_course['id'])
+    cli_ids = sorted([cp1['id'], cp2['id'], cp3['id']])
+    cli_imp = import_work_record_conversation(cli_lib, ag_src, title='CLI Resume Chat', project_ids=cli_ids)
+    cli_cid = cli_imp['conversation']['conversation_id']
+
+    def fail_second_unlink(path: Path, flags: int, label: str, *, mode: int = 0o600) -> int:
+        if path.name == LOG_FILENAME and path.parent.name == cli_ids[1] and (flags & os.O_APPEND):
+            raise OSError(errno.EIO, 'Simulated unlink failure on second project')
+        return real_open_ordinary(path, flags, label, mode=mode)
+
+    monkeypatch.setattr(store_mod, '_open_ordinary_file', fail_second_unlink)
+    with pytest.raises(PartialWorkRecordOperationError) as unlink_exc:
+        cli_lib.unlink_work_record_conversation(cli_cid, cli_ids, reason='Partial unlink test')
+    monkeypatch.setattr(store_mod, '_open_ordinary_file', real_open_ordinary)
+    assert unlink_exc.value.action == 'unlink'
+    assert unlink_exc.value.committed_record_ids == [cli_ids[0]]
+    assert unlink_exc.value.failed_record_id == cli_ids[1]
+    assert unlink_exc.value.unstarted_record_ids == [cli_ids[2]]
+
+    resumed_unlink = _run_cli(
+        cli_root,
+        'work-record',
+        'unlink-conversation',
+        '--conversation',
+        cli_cid,
+        '--project',
+        cli_ids[0],
+        '--project',
+        cli_ids[1],
+        '--project',
+        cli_ids[2],
+        '--reason',
+        'Resumed unlink test',
+        '--resume',
+    )
+    assert resumed_unlink['unlinked_project_ids'] == [cli_ids[1], cli_ids[2]]
+    assert resumed_unlink['already_unlinked_project_ids'] == [cli_ids[0]]
+    cli_store = work_record_store(cli_lib)
+    for pid in cli_ids:
+        inspected = cli_store.inspect(pid)
+        assert inspected['verification']['valid'] is True
+        assert inspected['linked_conversations'] == []
+        assert [e['entry_type'] for e in inspected['entries']] == [
+            'work_record_enabled',
+            'conversation_linked',
+            'conversation_unlinked',
+        ]
+
+    # 5. Library.record_project_activity rejects reserved conversation_linked / conversation_unlinked before locking.
+    guard_root = tmp_path / 'activity-guard-books'
+    guard_lib = Library(guard_root)
+    for forbidden in ('conversation_linked', 'conversation_unlinked'):
+        with pytest.raises(ValueError, match='import-conversation, link-conversation, or unlink-conversation'):
+            guard_lib.record_project_activity(
+                'proj_guard_01',
+                actor=Actor.user(),
+                entry_type=forbidden,
+                category='ai_assistance',
+                summary='Blocked via shared activity API.',
+                details={},
+            )
+    assert not (guard_root / '.library').exists()
+
+    # Also verify on an intact enabled project that record_project_activity rejects without corrupting the chain.
+    before_entries = cli_store.entries(cli_ids[0])
+    with pytest.raises(ValueError, match='import-conversation, link-conversation, or unlink-conversation'):
+        cli_lib.record_project_activity(
+            cli_ids[0],
+            actor=Actor.user(),
+            entry_type='conversation_linked',
+            category='ai_assistance',
+            summary='Blocked on active project.',
+            details={},
+        )
+    assert cli_store.verify(cli_ids[0]).valid is True
+    assert len(cli_store.entries(cli_ids[0])) == len(before_entries)
+
+    # 6. Non-UI conversation POST routes declare full OpenAPI requestBody (form + JSON + CSRF) & error responses without 422.
+    schema = create_app(disc_lib).openapi()
+    expected_form_fields = {
+        '/projects/{project_id}/work-record/conversations/import': {'csrf', 'source_path', 'format', 'title', 'note'},
+        '/projects/{project_id}/work-record/conversations/link': {'csrf', 'conversation_id', 'note'},
+        '/projects/{project_id}/work-record/conversations/unlink': {'csrf', 'conversation_id', 'reason'},
+    }
+    for route_path, fields in expected_form_fields.items():
+        op = schema['paths'][route_path]['post']
+        body = op['requestBody']
+        assert body['required'] is True
+        form_schema = body['content']['application/x-www-form-urlencoded']['schema']
+        assert fields.issubset(set(form_schema['properties'].keys()))
+        assert 'csrf' in form_schema['required']
+        assert 'application/json' in body['content']
+        responses = op['responses']
+        for code in ('400', '403', '404', '409', '413', '415'):
+            assert code in responses, (route_path, code)
+        assert '422' not in responses, route_path

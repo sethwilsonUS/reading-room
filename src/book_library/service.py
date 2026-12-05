@@ -2018,6 +2018,7 @@ class Library:
         actor=None,
         producer='reading_room',
         timestamp=None,
+        resume=False,
     ):
         from .work_records import link_work_record_conversation
         return link_work_record_conversation(
@@ -2028,6 +2029,7 @@ class Library:
             actor=actor,
             producer=producer,
             timestamp=timestamp,
+            resume=resume,
         )
 
     def unlink_work_record_conversation(
@@ -2039,6 +2041,7 @@ class Library:
         actor=None,
         producer='reading_room',
         timestamp=None,
+        resume=False,
     ):
         from .work_records import unlink_work_record_conversation
         return unlink_work_record_conversation(
@@ -2049,6 +2052,7 @@ class Library:
             actor=actor,
             producer=producer,
             timestamp=timestamp,
+            resume=resume,
         )
 
     def list_work_record_conversations(self, *, project_id=None):

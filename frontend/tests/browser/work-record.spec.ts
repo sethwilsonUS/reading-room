@@ -614,6 +614,11 @@ test('import Antigravity and Codex conversations whole, link across projects, un
     );
     await expect(page.locator('.work-record-conversation')).toHaveCount(1);
     await expect(page.locator('#work-record-conversations-heading')).toBeFocused();
+    // Verify Project 1's append-only timeline retains BOTH the original link event AND the unlink event with its reason.
+    const timelineList = page.locator('.work-record-list');
+    await expect(timelineList).toContainText('Linked agent conversation — Tide Motifs Session');
+    await expect(timelineList).toContainText('Unlinked agent conversation — Tide Motifs Session');
+    await expect(timelineList).toContainText('Belongs to Tide Anthology Paper.');
 
     // 5. Navigate to Project 2 and link BOTH already-archived conversations without re-importing!
     await page.getByRole('link', { name: 'Maritime Seminar', exact: true }).click();
@@ -633,14 +638,27 @@ test('import Antigravity and Codex conversations whole, link across projects, un
       page.getByRole('button', { name: 'Export work record', exact: true }).click(),
     ]);
     const mdText = await fs.readFile((await mdDownload.path())!, 'utf-8');
-    expect(mdText.indexOf("## Process summary: Author's work")).toBeLessThan(
-      mdText.indexOf('## AI assistance'),
+    const mdAuthorIdx = mdText.indexOf("## Process summary: Author's work");
+    const mdAiIdx = mdText.indexOf('## AI assistance');
+    const mdConvIdx = mdText.indexOf('## Linked agent conversations (full transcripts)');
+    expect(mdAuthorIdx).toBeGreaterThanOrEqual(0);
+    expect(mdAiIdx).toBeGreaterThanOrEqual(0);
+    expect(mdConvIdx).toBeGreaterThanOrEqual(0);
+    expect(mdAuthorIdx).toBeLessThan(mdAiIdx);
+    expect(mdAiIdx).toBeLessThan(mdConvIdx);
+    // Assert every complete prompt and response from BOTH fixtures is retained verbatim.
+    expect(mdText).toContain(
+      'Outline the two coastal lantern optic designs from our synthetic maritime notebook. <script>window.convXss = true;</script>',
     );
-    expect(mdText.indexOf('## AI assistance')).toBeLessThan(
-      mdText.indexOf('## Linked agent conversations (full transcripts)'),
+    expect(mdText).toContain(
+      'The brass reflector directed beam energy laterally while the stepped lens reduced dispersion in winter fog.',
     );
-    expect(mdText).toContain('Outline the two coastal lantern optic designs');
-    expect(mdText).toContain('Three recurring motifs appear: lunar periodicity');
+    expect(mdText).toContain(
+      'List three recurring motifs from the synthetic tide-table anthology.',
+    );
+    expect(mdText).toContain(
+      'Three recurring motifs appear: lunar periodicity, brass tide gauges, and seasonal equinox tables.',
+    );
     expect(mdText).toContain('#### Turn 1 — Author prompt');
     expect(mdText).toContain('#### Turn 2 — Assistant response');
 
@@ -658,10 +676,16 @@ test('import Antigravity and Codex conversations whole, link across projects, un
     ).toBeUndefined();
     await expect(exportPage.locator('script')).toHaveCount(0);
     await expect(exportPage.locator('#linked-conversations')).toContainText(
-      'Outline the two coastal lantern optic designs',
+      'Outline the two coastal lantern optic designs from our synthetic maritime notebook. <script>window.convXss = true;</script>',
     );
     await expect(exportPage.locator('#linked-conversations')).toContainText(
-      'Three recurring motifs appear: lunar periodicity',
+      'The brass reflector directed beam energy laterally while the stepped lens reduced dispersion in winter fog.',
+    );
+    await expect(exportPage.locator('#linked-conversations')).toContainText(
+      'List three recurring motifs from the synthetic tide-table anthology.',
+    );
+    await expect(exportPage.locator('#linked-conversations')).toContainText(
+      'Three recurring motifs appear: lunar periodicity, brass tide gauges, and seasonal equinox tables.',
     );
 
     // Confirm Author prompts and Assistant responses are BOTH structurally AND visually distinct!

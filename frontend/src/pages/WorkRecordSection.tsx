@@ -85,7 +85,7 @@ function entryHeading(entry: JsonObject): string {
   }
   if (entryType === 'conversation_linked' || entryType === 'conversation_unlinked') {
     const typeLabel = ENTRY_TYPE_LABELS[entryType] ?? humanize(entryType);
-    const title = text(details.title, text(details.conversation_id));
+    const title = text(details.title) || text(details.conversation_id);
     return title ? `Entry #${seq}: ${typeLabel} — ${title}` : `Entry #${seq}: ${typeLabel}`;
   }
   const typeLabel = ENTRY_TYPE_LABELS[entryType] ?? humanize(entryType);
@@ -125,6 +125,7 @@ export function WorkRecordSection({
   const issues = records(verification.issues);
   const linkedConversations = records(workRecord.linked_conversations);
   const availableConversations = records(workRecord.available_conversations);
+  const archiveListAvailable = workRecord.available_conversations_available !== false;
 
   const verificationStatus = text(verification.status, entries.length > 0 ? 'valid' : 'empty');
   const tampered = verification.valid === false;
@@ -144,8 +145,15 @@ export function WorkRecordSection({
   const [convNote, setConvNote] = useState('');
 
   const [rawExistingId, setRawExistingId] = useState('');
-  const [existingNote, setExistingNote] = useState('');
+  const [existingNotes, setExistingNotes] = useState<Record<string, string>>({});
   const [unlinkReasons, setUnlinkReasons] = useState<Record<string, string>>({});
+  const [pendingConvAction, setPendingConvAction] = useState<
+    | { kind: 'import' }
+    | { kind: 'link' }
+    | { kind: 'unlink'; conversationId: string }
+    | { kind: 'manual' }
+    | null
+  >(null);
 
   const toggleButtonRef = useRef<HTMLButtonElement>(null);
   const verifyButtonRef = useRef<HTMLButtonElement>(null);
@@ -154,18 +162,20 @@ export function WorkRecordSection({
   const importSubmitRef = useRef<HTMLButtonElement>(null);
 
   const encodedId = encodeURIComponent(projectId);
+  const activeConvAction = busy ? pendingConvAction : null;
   const selectedExistingId = availableConversations.some(
     (item) => text(item.conversation_id) === rawExistingId,
   )
     ? rawExistingId
     : text(availableConversations[0]?.conversation_id);
+  const selectedExistingNote = selectedExistingId ? (existingNotes[selectedExistingId] ?? '') : '';
 
   const manualAiCount = number(summary.manual_ai_count);
   const agentActionCount = number(summary.agent_action_count);
   const convEventCount = number(summary.conversation_link_event_count);
   const linkedTitleCounts = new Map<string, number>();
   for (const conv of linkedConversations) {
-    const label = text(conv.title, text(conv.conversation_id));
+    const label = text(conv.title) || text(conv.conversation_id);
     linkedTitleCounts.set(label, (linkedTitleCounts.get(label) ?? 0) + 1);
   }
 
@@ -480,6 +490,7 @@ export function WorkRecordSection({
                           event.preventDefault();
                           if (busy) return;
                           const submittedReason = reasonValue;
+                          setPendingConvAction({ kind: 'unlink', conversationId: convId });
                           void runAction(
                             `/projects/${encodedId}/work-record/conversations/unlink`,
                             {
@@ -497,7 +508,7 @@ export function WorkRecordSection({
                               },
                               focusFallback: () => conversationsHeadingRef.current,
                             },
-                          );
+                          ).finally(() => setPendingConvAction(null));
                         }}
                       >
                         <label htmlFor={`unlink-reason-${convId}`}>
@@ -526,8 +537,12 @@ export function WorkRecordSection({
                             aria-disabled={busy}
                             aria-describedby={cardHeadingId}
                           >
-                            {busy ? (
-                              'Unlinking…'
+                            {activeConvAction?.kind === 'unlink' &&
+                            activeConvAction.conversationId === convId ? (
+                              <>
+                                Unlinking…{' '}
+                                <span className="visually-hidden">({convAccessibleLabel})</span>
+                              </>
                             ) : (
                               <>
                                 Unlink from project{' '}
@@ -583,6 +598,7 @@ export function WorkRecordSection({
                   const submittedFormat = convFormat;
                   const submittedTitle = convTitle;
                   const submittedNote = convNote;
+                  setPendingConvAction({ kind: 'import' });
                   void runAction(
                     `/projects/${encodedId}/work-record/conversations/import`,
                     {
@@ -602,9 +618,10 @@ export function WorkRecordSection({
                         setConvTitle((current) => (current === submittedTitle ? '' : current));
                         setConvNote((current) => (current === submittedNote ? '' : current));
                       },
-                      focusFallback: () => importSubmitRef.current,
+                      focusFallback: () =>
+                        importSubmitRef.current ?? conversationsHeadingRef.current,
                     },
-                  );
+                  ).finally(() => setPendingConvAction(null));
                 }}
               >
                 <div className="form-grid">
@@ -670,84 +687,107 @@ export function WorkRecordSection({
                 </div>
                 <div className="form-actions">
                   <button ref={importSubmitRef} type="submit" aria-disabled={busy}>
-                    {busy ? 'Importing…' : 'Import and link conversation'}
+                    {activeConvAction?.kind === 'import'
+                      ? 'Importing…'
+                      : 'Import and link conversation'}
                   </button>
                 </div>
               </form>
 
-              {availableConversations.length > 0 && (
-                <form
-                  className="editor-form work-record-link-existing-form"
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    if (busy || !selectedExistingId) return;
-                    const submittedExistingId = selectedExistingId;
-                    const submittedExistingNote = existingNote;
-                    void runAction(
-                      `/projects/${encodedId}/work-record/conversations/link`,
-                      {
-                        conversation_id: submittedExistingId,
-                        note: submittedExistingNote,
-                      },
-                      {
-                        onSuccess: () => {
-                          setRawExistingId((current) =>
-                            current === submittedExistingId ? '' : current,
-                          );
-                          setExistingNote((current) =>
-                            current === submittedExistingNote ? '' : current,
-                          );
+              {!archiveListAvailable ? (
+                <p className="hint work-record-link-existing-form">
+                  Previously archived conversations could not be loaded right now. Reload the page
+                  to link an existing archive.
+                </p>
+              ) : (
+                availableConversations.length > 0 && (
+                  <form
+                    className="editor-form work-record-link-existing-form"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      if (busy || !selectedExistingId) return;
+                      const submittedExistingId = selectedExistingId;
+                      const submittedExistingNote = existingNotes[submittedExistingId] ?? '';
+                      setPendingConvAction({ kind: 'link' });
+                      void runAction(
+                        `/projects/${encodedId}/work-record/conversations/link`,
+                        {
+                          conversation_id: submittedExistingId,
+                          note: submittedExistingNote,
                         },
-                        focusFallback: () => conversationsHeadingRef.current,
-                      },
-                    );
-                  }}
-                >
-                  <h4 id="link-existing-conversation-heading">Link an archived conversation</h4>
-                  <p className="hint">
-                    One archived conversation can be linked to several projects without duplicating
-                    its transcript bytes.
-                  </p>
-                  <div className="form-grid">
-                    <div>
-                      <label htmlFor="existing-conversation-id">Archived conversation</label>
-                      <select
-                        id="existing-conversation-id"
-                        name="conversation_id"
-                        value={selectedExistingId}
-                        onChange={(event) => setRawExistingId(event.target.value)}
-                      >
-                        {availableConversations.map((item) => {
-                          const cid = text(item.conversation_id);
-                          const label = `${text(item.title, cid)} (${formatLabel(text(item.format))} — ${cid})`;
-                          return (
-                            <option key={cid} value={cid}>
-                              {label}
-                            </option>
-                          );
-                        })}
-                      </select>
+                        {
+                          onSuccess: () => {
+                            setRawExistingId((current) =>
+                              current === submittedExistingId ? '' : current,
+                            );
+                            setExistingNotes((prev) => {
+                              if ((prev[submittedExistingId] ?? '') !== submittedExistingNote)
+                                return prev;
+                              const next = { ...prev };
+                              delete next[submittedExistingId];
+                              return next;
+                            });
+                          },
+                          focusFallback: () => conversationsHeadingRef.current,
+                        },
+                      ).finally(() => setPendingConvAction(null));
+                    }}
+                  >
+                    <h4 id="link-existing-conversation-heading">Link an archived conversation</h4>
+                    <p className="hint">
+                      One archived conversation can be linked to several projects without
+                      duplicating its transcript bytes.
+                    </p>
+                    <div className="form-grid">
+                      <div>
+                        <label htmlFor="existing-conversation-id">Archived conversation</label>
+                        <select
+                          id="existing-conversation-id"
+                          name="conversation_id"
+                          value={selectedExistingId}
+                          onChange={(event) => setRawExistingId(event.target.value)}
+                        >
+                          {availableConversations.map((item) => {
+                            const cid = text(item.conversation_id);
+                            const label = `${text(item.title) || cid} (${formatLabel(text(item.format))} — ${cid})`;
+                            return (
+                              <option key={cid} value={cid}>
+                                {label}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+                      <div>
+                        <label htmlFor="existing-conversation-note">
+                          Link note <span className="optional">(optional)</span>
+                        </label>
+                        <input
+                          id="existing-conversation-note"
+                          type="text"
+                          name="note"
+                          value={selectedExistingNote}
+                          onChange={(event) => {
+                            if (!selectedExistingId) return;
+                            const nextVal = event.target.value;
+                            setExistingNotes((prev) => ({
+                              ...prev,
+                              [selectedExistingId]: nextVal,
+                            }));
+                          }}
+                          maxLength={2000}
+                        />
+                      </div>
                     </div>
-                    <div>
-                      <label htmlFor="existing-conversation-note">
-                        Link note <span className="optional">(optional)</span>
-                      </label>
-                      <input
-                        id="existing-conversation-note"
-                        type="text"
-                        name="note"
-                        value={existingNote}
-                        onChange={(event) => setExistingNote(event.target.value)}
-                        maxLength={2000}
-                      />
+                    <div className="form-actions">
+                      <button type="submit" className="secondary" aria-disabled={busy}>
+                        {activeConvAction?.kind === 'link'
+                          ? 'Linking…'
+                          : 'Link archived conversation'}
+                      </button>
                     </div>
-                  </div>
-                  <div className="form-actions">
-                    <button type="submit" className="secondary" aria-disabled={busy}>
-                      {busy ? 'Linking…' : 'Link archived conversation'}
-                    </button>
-                  </div>
-                </form>
+                  </form>
+                )
               )}
             </>
           )}
@@ -778,6 +818,7 @@ export function WorkRecordSection({
               const submittedDate = manualDate;
               const submittedTool = manualTool;
               const submittedDescription = manualDescription;
+              setPendingConvAction({ kind: 'manual' });
               void runAction(
                 `/projects/${encodedId}/work-record/manual-ai`,
                 {
@@ -795,7 +836,7 @@ export function WorkRecordSection({
                   },
                   focusFallback: () => manualSubmitRef.current,
                 },
-              );
+              ).finally(() => setPendingConvAction(null));
             }}
           >
             <div className="form-grid">
@@ -836,7 +877,7 @@ export function WorkRecordSection({
             />
             <div className="form-actions">
               <button ref={manualSubmitRef} type="submit" aria-disabled={busy}>
-                {busy ? 'Recording…' : 'Add Manual AI entry'}
+                {activeConvAction?.kind === 'manual' ? 'Recording…' : 'Add Manual AI entry'}
               </button>
             </div>
           </form>

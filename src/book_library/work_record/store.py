@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import sys
 import tempfile
 from typing import Any, Callable, Iterator, Sequence, TypeVar
 
@@ -33,6 +34,9 @@ from .conversations import (
     CONVERSATION_RAW_FILENAME,
     ConversationNotFoundError,
     LinkedConversationExport,
+    MAX_CONVERSATION_BYTES,
+    _DARWIN_ROOT_SYMLINKS,
+    _READ_CHUNK_BYTES,
     conversation_format_label,
     conversation_id_from_sha256,
     default_conversation_title,
@@ -72,7 +76,38 @@ HEAD_FILENAME = 'head.json'
 PENDING_FILENAME = 'pending.json'
 LOCK_FILENAME = '.lock'
 _STAGING_PREFIX = '.importing-'
+MAX_CONVERSATION_META_BYTES = 1 * 1024 * 1024  # 1 MiB ceiling for immutable meta.json
 _T = TypeVar('_T')
+
+
+class _ArchiveSizeExceededError(ValueError):
+    """Internal marker raised when an archived file exceeds its safety size ceiling."""
+
+
+class PartialWorkRecordOperationError(OSError):
+    """Raised when a multi-record conversation link or unlink commits a subset of targets before failing."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        action: str,
+        conversation_id: str,
+        committed_record_ids: list[str],
+        failed_record_id: str,
+        unstarted_record_ids: list[str],
+    ) -> None:
+        super().__init__(message)
+        self.action = action
+        self.conversation_id = conversation_id
+        self.committed_record_ids = list(committed_record_ids)
+        self.failed_record_id = failed_record_id
+        self.unstarted_record_ids = list(unstarted_record_ids)
+        self.target_statuses: dict[str, str] = {
+            **{rid: 'committed' for rid in committed_record_ids},
+            failed_record_id: 'failed_pending_recovery',
+            **{rid: 'unstarted' for rid in unstarted_record_ids},
+        }
 
 
 def _lstat_optional(path: Path) -> os.stat_result | None:
@@ -83,49 +118,112 @@ def _lstat_optional(path: Path) -> os.stat_result | None:
         return None
 
 
+def _open_ordinary_dir_fd(path: Path, label: str, *, allow_missing_tail: bool = False) -> int | None:
+    """Walk ``path`` component-by-component with ``O_NOFOLLOW | O_DIRECTORY`` and return the bound dir FD."""
+    dir_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
+    nofollow_flags = dir_flags | getattr(os, 'O_NOFOLLOW', 0)
+    parts = path.parts
+    if path.is_absolute():
+        cur_fd = os.open(parts[0], dir_flags)
+        components = parts[1:]
+        at_root = True
+    else:
+        cur_fd = os.open('.', dir_flags)
+        components = parts
+        at_root = False
+    try:
+        for idx, comp in enumerate(components):
+            if comp in ('', '.'):
+                continue
+            if comp == '..':
+                raise ValueError(f'{label} must be an ordinary directory.')
+            try:
+                next_fd = os.open(comp, nofollow_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if allow_missing_tail:
+                    os.close(cur_fd)
+                    return None
+                raise
+            except OSError as exc:
+                if (
+                    exc.errno in (errno.ELOOP, errno.ENOTDIR)
+                    and at_root
+                    and idx == 0
+                    and sys.platform == 'darwin'
+                    and comp in _DARWIN_ROOT_SYMLINKS
+                ):
+                    try:
+                        link_target = os.readlink(comp, dir_fd=cur_fd)
+                    except OSError:
+                        link_target = ''
+                    if link_target == f'private/{comp}':
+                        priv_fd = os.open('private', nofollow_flags, dir_fd=cur_fd)
+                        try:
+                            next_fd = os.open(comp, nofollow_flags, dir_fd=priv_fd)
+                        finally:
+                            os.close(priv_fd)
+                    else:
+                        raise ValueError(f'{label} must be an ordinary directory.') from None
+                elif exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f'{label} must be an ordinary directory.') from None
+                else:
+                    raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
 def _assert_ordinary_dir(path: Path, label: str) -> None:
-    cursor = path
-    while True:
-        try:
-            st = os.lstat(cursor)
-        except FileNotFoundError:
-            parent = cursor.parent
-            if parent == cursor:
-                return
-            cursor = parent
-            continue
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                raise ValueError(f'{label} must be an ordinary directory.') from None
-            raise
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            raise ValueError(f'{label} must be an ordinary directory.')
-        return
+    dir_fd = _open_ordinary_dir_fd(path, label, allow_missing_tail=True)
+    if dir_fd is not None:
+        os.close(dir_fd)
 
 
 def _assert_ordinary_file(path: Path, label: str) -> None:
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
+    parent_fd = _open_ordinary_dir_fd(path.parent, label, allow_missing_tail=True)
+    if parent_fd is None:
         return
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-            raise ValueError(f'{label} must be an ordinary file.') from None
-        raise
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise ValueError(f'{label} must be an ordinary file.')
+    try:
+        try:
+            st = os.lstat(path.name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ValueError(f'{label} must be an ordinary file.') from None
+            raise
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f'{label} must be an ordinary file.')
+    finally:
+        os.close(parent_fd)
 
 
 def _open_ordinary_file(path: Path, flags: int, label: str, *, mode: int = 0o600) -> int:
-    """Open an ordinary regular file without following symlinks or blocking on FIFOs."""
-    _assert_ordinary_file(path, label)
-    open_flags = flags | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    """Open an ordinary regular file bound to its verified no-symlink parent directory."""
+    parent_fd = _open_ordinary_dir_fd(path.parent, label, allow_missing_tail=False)
     try:
-        fd = os.open(path, open_flags, mode)
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
-            raise ValueError(f'{label} must be an ordinary file.') from None
-        raise
+        try:
+            st = os.lstat(path.name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            st = None
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ValueError(f'{label} must be an ordinary file.') from None
+            raise
+        if st is not None and (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode)):
+            raise ValueError(f'{label} must be an ordinary file.')
+        open_flags = flags | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+        try:
+            fd = os.open(path.name, open_flags, mode, dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
+                raise ValueError(f'{label} must be an ordinary file.') from None
+            raise
+    finally:
+        os.close(parent_fd)
     try:
         opened_stat = os.fstat(fd)
         if not stat.S_ISREG(opened_stat.st_mode):
@@ -136,11 +234,34 @@ def _open_ordinary_file(path: Path, flags: int, label: str, *, mode: int = 0o600
     return fd
 
 
-def _read_ordinary_bytes(path: Path, label: str) -> bytes:
-    """Read an ordinary regular file without following symlinks (O_NOFOLLOW + fstat)."""
+def _read_ordinary_bytes(path: Path, label: str, *, max_bytes: int | None = None) -> bytes:
+    """Read an ordinary regular file without following symlinks, enforcing an optional byte cap."""
     fd = _open_ordinary_file(path, os.O_RDONLY, label)
+    if max_bytes is not None:
+        try:
+            if os.fstat(fd).st_size > max_bytes:
+                raise _ArchiveSizeExceededError(
+                    f'{label} exceeds maximum supported size of {max_bytes:,} bytes.'
+                )
+        except Exception:
+            os.close(fd)
+            raise
     with os.fdopen(fd, 'rb') as stream:
-        return stream.read()
+        if max_bytes is None:
+            return stream.read()
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = stream.read(_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise _ArchiveSizeExceededError(
+                    f'{label} exceeds maximum supported size of {max_bytes:,} bytes.'
+                )
+            chunks.append(chunk)
+        return b''.join(chunks)
 
 
 def _read_optional_ordinary_bytes(path: Path, label: str) -> tuple[bool, bytes | None]:
@@ -153,13 +274,8 @@ def _read_optional_ordinary_bytes(path: Path, label: str) -> tuple[bool, bytes |
 
 def _fsync_dir(path: Path) -> None:
     """Flush directory entry changes (mkdir, rename, unlink) to stable storage."""
-    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
-    try:
-        dir_fd = os.open(path, flags)
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-            raise ValueError('Directory path must be an ordinary directory.') from None
-        raise
+    dir_fd = _open_ordinary_dir_fd(path, 'Directory path', allow_missing_tail=False)
+    assert dir_fd is not None
     try:
         os.fsync(dir_fd)
     finally:
@@ -168,21 +284,33 @@ def _fsync_dir(path: Path) -> None:
 
 def _cleanup_stale_staging_dirs(conv_root: Path) -> None:
     """Remove abandoned hidden staging directories left by an interrupted conversation import."""
+    dir_fd = _open_ordinary_dir_fd(conv_root, 'Conversation archive directory', allow_missing_tail=False)
+    assert dir_fd is not None
+    try:
+        with os.scandir(dir_fd) as entries:
+            stale_names = [
+                entry.name
+                for entry in entries
+                if entry.name.startswith(_STAGING_PREFIX)
+                and not entry.is_symlink()
+                and entry.is_dir(follow_symlinks=False)
+            ]
+    finally:
+        os.close(dir_fd)
     removed = False
-    with os.scandir(conv_root) as entries:
-        for entry in entries:
-            if not entry.name.startswith(_STAGING_PREFIX):
-                continue
-            if entry.is_symlink():
-                continue
-            if entry.is_dir(follow_symlinks=False):
-                shutil.rmtree(entry.path)
-                removed = True
+    for name in stale_names:
+        shutil.rmtree(conv_root / name)
+        removed = True
     if removed:
         _fsync_dir(conv_root)
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+def _atomic_write_json(
+    path: Path,
+    payload: dict[str, Any],
+    *,
+    on_replaced: Callable[[], None] | None = None,
+) -> None:
     _assert_ordinary_dir(path.parent, 'Work-record directory')
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
@@ -196,6 +324,8 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             os.fsync(stream.fileno())
         os.replace(temp_name, path)
         temp_removed = True
+        if on_replaced is not None:
+            on_replaced()
         _fsync_dir(path.parent)
     finally:
         if fd >= 0:
@@ -393,13 +523,24 @@ class WorkRecordStore:
             return None, None, 'conversation_archive_corrupt', detail
 
         try:
-            raw_bytes = _read_ordinary_bytes(raw_path, 'Archived transcript file')
+            raw_bytes = _read_ordinary_bytes(
+                raw_path,
+                'Archived transcript file',
+                max_bytes=MAX_CONVERSATION_BYTES,
+            )
         except FileNotFoundError:
             return (
                 None,
                 None,
                 'missing_conversation_archive',
                 f'Archived transcript file for conversation {cleaned_id!r} is missing.',
+            )
+        except _ArchiveSizeExceededError as exc:
+            return (
+                None,
+                None,
+                'conversation_size_mismatch',
+                f'Archived transcript for {cleaned_id!r} failed size check: {exc}',
             )
         except (OSError, ValueError) as exc:
             detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
@@ -415,7 +556,11 @@ class WorkRecordStore:
 
         meta: ArchivedConversation | None = None
         try:
-            meta_raw = _read_ordinary_bytes(meta_path, 'Archived conversation metadata')
+            meta_raw = _read_ordinary_bytes(
+                meta_path,
+                'Archived conversation metadata',
+                max_bytes=MAX_CONVERSATION_META_BYTES,
+            )
             meta_obj = parse_strict_json(meta_raw.decode('utf-8'))
             meta = ArchivedConversation.from_dict(meta_obj)
         except FileNotFoundError:
@@ -491,6 +636,90 @@ class WorkRecordStore:
                 f'Archived metadata imported_at for conversation {cleaned_id!r} does not match its chained work-record entry.',
             )
         return meta, raw_bytes, None, ''
+
+    def _inspect_conversation_metadata_only(
+        self,
+        conversation_id: str,
+    ) -> tuple[ArchivedConversation | None, str | None, str]:
+        """Inspect archived conversation metadata and file stat WITHOUT hashing ``transcript.jsonl``."""
+        try:
+            cleaned_id = validate_conversation_id(conversation_id)
+            conv_dir = self._conversation_dir(cleaned_id)
+            conv_dir_fd = _open_ordinary_dir_fd(conv_dir, 'Archived conversation directory', allow_missing_tail=True)
+        except (OSError, ValueError) as exc:
+            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+            return None, 'conversation_archive_corrupt', detail
+
+        if conv_dir_fd is None:
+            return (
+                None,
+                'missing_conversation_archive',
+                f'Archived transcript for conversation {cleaned_id!r} is missing.',
+            )
+
+        try:
+            try:
+                raw_st = os.lstat(CONVERSATION_RAW_FILENAME, dir_fd=conv_dir_fd)
+            except FileNotFoundError:
+                return (
+                    None,
+                    'missing_conversation_archive',
+                    f'Archived transcript file for conversation {cleaned_id!r} is missing.',
+                )
+            except OSError as exc:
+                detail = exc.strerror if exc.strerror else str(exc)
+                return (
+                    None,
+                    'conversation_archive_corrupt',
+                    f'Could not inspect archived transcript for {cleaned_id!r} ({detail}).',
+                )
+            if stat.S_ISLNK(raw_st.st_mode) or not stat.S_ISREG(raw_st.st_mode):
+                return None, 'conversation_archive_corrupt', 'Archived transcript file must be an ordinary file.'
+            if raw_st.st_size > MAX_CONVERSATION_BYTES:
+                return (
+                    None,
+                    'conversation_size_mismatch',
+                    f'Archived transcript for {cleaned_id!r} exceeds maximum supported size of {MAX_CONVERSATION_BYTES:,} bytes.',
+                )
+        finally:
+            os.close(conv_dir_fd)
+
+        meta_path = conv_dir / CONVERSATION_META_FILENAME
+        try:
+            meta_raw = _read_ordinary_bytes(
+                meta_path,
+                'Archived conversation metadata',
+                max_bytes=MAX_CONVERSATION_META_BYTES,
+            )
+            meta_obj = parse_strict_json(meta_raw.decode('utf-8'))
+            meta = ArchivedConversation.from_dict(meta_obj)
+        except FileNotFoundError:
+            return (
+                None,
+                'conversation_archive_corrupt',
+                f'Archived metadata file for conversation {cleaned_id!r} is missing.',
+            )
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+            return (
+                None,
+                'conversation_archive_corrupt',
+                f'Archived metadata for conversation {cleaned_id!r} is invalid: {detail}',
+            )
+
+        if meta.conversation_id != cleaned_id:
+            return (
+                meta,
+                'conversation_archive_corrupt',
+                f'Archived metadata conversation_id does not match directory {cleaned_id!r}.',
+            )
+        if raw_st.st_size != meta.byte_size:
+            return (
+                meta,
+                'conversation_size_mismatch',
+                f'Archived transcript byte size for conversation {cleaned_id!r} does not match its recorded metadata.',
+            )
+        return meta, None, ''
 
     def _verify_referenced_conversations(self, entries: list[WorkRecordEntry]) -> list[VerificationIssue]:
         malformed_issues: list[VerificationIssue] = []
@@ -847,23 +1076,26 @@ class WorkRecordStore:
 
     def list_record_ids(self) -> list[str]:
         """List record identifiers currently stored on disk (read-only)."""
-        _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
-        if not self.base_dir.exists():
+        dir_fd = _open_ordinary_dir_fd(self.base_dir, 'Work-record store directory', allow_missing_tail=True)
+        if dir_fd is None:
             return []
-        ids: list[str] = []
-        with os.scandir(self.base_dir) as entries:
-            dir_entries = sorted(entries, key=lambda item: item.name)
-        for entry in dir_entries:
-            if entry.name.startswith(('.', '_')) or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-                continue
-            child = Path(entry.path)
-            if (
-                (child / LOG_FILENAME).exists()
-                or (child / HEAD_FILENAME).exists()
-                or (child / PENDING_FILENAME).exists()
-            ):
-                ids.append(entry.name)
-        return ids
+        try:
+            with os.scandir(dir_fd) as entries:
+                dir_entries = sorted(entries, key=lambda item: item.name)
+            ids: list[str] = []
+            for entry in dir_entries:
+                if entry.name.startswith(('.', '_')) or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                    continue
+                child = self.base_dir / entry.name
+                if (
+                    _lstat_optional(child / LOG_FILENAME) is not None
+                    or _lstat_optional(child / HEAD_FILENAME) is not None
+                    or _lstat_optional(child / PENDING_FILENAME) is not None
+                ):
+                    ids.append(entry.name)
+            return ids
+        finally:
+            os.close(dir_fd)
 
     def verify(self, record_id: str) -> VerificationResult:
         """Verify a record's hash chain, checkpoint, and archived conversation copies."""
@@ -1119,6 +1351,8 @@ class WorkRecordStore:
                     raise ValueError(
                         f'Conversation archive identifier collision for {conv_id!r} with a different SHA-256 digest.'
                     )
+                # Ensure the archive directory entry is durable on disk even if a prior import failed after os.rename.
+                _fsync_dir(conv_root)
                 return {
                     'conversation': existing_meta.to_dict(),
                     'already_imported': True,
@@ -1189,14 +1423,26 @@ class WorkRecordStore:
             raise WorkRecordIntegrityError(msg or f'Archived conversation {cleaned_id!r} failed verification.')
         return raw_bytes
 
-    def list_conversations(self) -> list[dict[str, Any]]:
-        """List all archived conversations with their currently linked record IDs (read-only)."""
+    def list_conversations(self, *, verify_content: bool = True) -> list[dict[str, Any]]:
+        """List archived conversations with their linked record IDs (read-only).
+
+        When ``verify_content=True`` (default), verifies every archived transcript's
+        SHA-256 digest and size (setting ``integrity_valid`` to ``True``/``False`` and
+        ``integrity_status`` to ``'verified'``/``'corrupt'``). When ``verify_content=False``,
+        discovers conversations from ``meta.json`` + file stat without rehashing transcripts
+        and marks intact candidates explicitly unverified (``integrity_valid=None``,
+        ``integrity_status='unverified'``).
+        """
         def _scan_archive(root: Path) -> list[dict[str, Any]]:
-            if _lstat_optional(root) is None:
+            dir_fd = _open_ordinary_dir_fd(root, 'Conversation archive directory', allow_missing_tail=True)
+            if dir_fd is None:
                 return []
+            try:
+                with os.scandir(dir_fd) as entries:
+                    dir_entries = sorted(entries, key=lambda item: item.name)
+            finally:
+                os.close(dir_fd)
             items: list[dict[str, Any]] = []
-            with os.scandir(root) as entries:
-                dir_entries = sorted(entries, key=lambda item: item.name)
             for entry in dir_entries:
                 if entry.name.startswith('.'):
                     continue
@@ -1204,7 +1450,10 @@ class WorkRecordStore:
                     cid = validate_conversation_id(entry.name)
                 except ValueError:
                     continue
-                meta, _, code, err_msg = self._inspect_conversation_archive(cid)
+                if verify_content:
+                    meta, _, code, err_msg = self._inspect_conversation_archive(cid)
+                else:
+                    meta, code, err_msg = self._inspect_conversation_metadata_only(cid)
                 if meta is not None:
                     row = meta.to_dict()
                 else:
@@ -1217,7 +1466,12 @@ class WorkRecordStore:
                         'source_path': '',
                         'imported_at': '',
                     }
-                row['integrity_valid'] = code is None
+                if verify_content:
+                    row['integrity_valid'] = code is None
+                    row['integrity_status'] = 'verified' if code is None else 'corrupt'
+                else:
+                    row['integrity_valid'] = None if code is None else False
+                    row['integrity_status'] = 'unverified' if code is None else 'corrupt'
                 row['integrity_error'] = err_msg
                 items.append(row)
             return items
@@ -1227,19 +1481,24 @@ class WorkRecordStore:
             return []
 
         linked_by_conv: dict[str, list[str]] = {}
+        unverified_linked_by_conv: dict[str, list[str]] = {}
         for rec_id in self.list_record_ids():
             try:
                 validate_identifier(rec_id, 'record')
                 rec_dir = self._record_dir(rec_id)
-                _, parsed = self._read_chain_only_synchronized(rec_id, rec_dir)
+                chain_ver, parsed = self._read_chain_only_synchronized(rec_id, rec_dir)
             except (OSError, ValueError):
                 continue
             links = derive_conversation_links(parsed)
+            target_map = linked_by_conv if chain_ver.valid else unverified_linked_by_conv
             for cid in links['linked_ids']:
-                linked_by_conv.setdefault(cid, []).append(rec_id)
+                target_map.setdefault(cid, []).append(rec_id)
 
         for row in items:
             row['linked_record_ids'] = linked_by_conv.get(row['conversation_id'], [])
+            unverified_ids = unverified_linked_by_conv.get(row['conversation_id'], [])
+            if unverified_ids:
+                row['unverified_linked_record_ids'] = unverified_ids
 
         items.sort(key=lambda item: (str(item.get('imported_at') or ''), str(item.get('conversation_id') or '')))
         return items
@@ -1323,11 +1582,16 @@ class WorkRecordStore:
             prepared.append((rid, record_dir, entry, serialized_line, pending_payload, head_payload))
 
         # Phase 1: stage pending.json across all targets before committing any log line.
+        # Track every target whose pending.json was actually replaced (including if _fsync_dir
+        # fails right after os.replace) so rollback cleans up only files created by this call.
         staged: list[tuple[str, Path]] = []
         try:
             for rid, record_dir, _, _, pending_payload, _ in prepared:
-                _atomic_write_json(record_dir / PENDING_FILENAME, pending_payload)
-                staged.append((rid, record_dir))
+                _atomic_write_json(
+                    record_dir / PENDING_FILENAME,
+                    pending_payload,
+                    on_replaced=lambda _rid=rid, _dir=record_dir: staged.append((_rid, _dir)),
+                )
         except Exception:
             for _, staged_dir in reversed(staged):
                 try:
@@ -1374,10 +1638,17 @@ class WorkRecordStore:
                 if committed_rids:
                     unstarted_rids = [item[0] for item in prepared[idx + 1 :]]
                     detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
-                    raise OSError(
+                    conv_id = str(details.get('conversation_id') or '')
+                    raise PartialWorkRecordOperationError(
                         f'Partial multi-record conversation {action_label}: committed {committed_rids}; '
-                        f'failed on {rid!r} ({detail}); unstarted targets {unstarted_rids} were not modified. '
-                        f'Run recover() on {rid!r} before retrying.'
+                        f'failed on {rid!r} ({detail}, pending recovery); unstarted targets {unstarted_rids} '
+                        f'were not modified. Run recover({rid!r}) and refresh target state to retry only '
+                        f'outstanding targets, or retry with resume=True.',
+                        action=action_label,
+                        conversation_id=conv_id,
+                        committed_record_ids=committed_rids,
+                        failed_record_id=rid,
+                        unstarted_record_ids=unstarted_rids,
                     ) from exc
                 raise
 
@@ -1392,8 +1663,14 @@ class WorkRecordStore:
         producer: str = 'work_record',
         note: str = '',
         timestamp: str | None = None,
+        resume: bool = False,
     ) -> dict[str, Any]:
-        """Preflight all targets, stage pending records, and append ``conversation_linked`` under sorted locks."""
+        """Preflight all targets, stage pending records, and append ``conversation_linked`` under sorted locks.
+
+        When ``resume=True``, recovers any staged pending record on each target under lock,
+        skips targets already linked after recovery (avoiding duplicates), and appends only
+        to still-outstanding targets.
+        """
         cleaned_cid = validate_conversation_id(conversation_id)
         target_ids = _normalize_record_ids(record_ids)
         resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
@@ -1414,7 +1691,7 @@ class WorkRecordStore:
                         f'Cannot link conversation to tampered work record {rid!r}: {first_msg}',
                         verification=verification,
                     )
-                if cleaned_cid in derive_conversation_links(parsed)['linked_ids']:
+                if not resume and cleaned_cid in derive_conversation_links(parsed)['linked_ids']:
                     raise ValueError(
                         f'Conversation {cleaned_cid} is already linked to work record {rid!r}.'
                     )
@@ -1428,55 +1705,69 @@ class WorkRecordStore:
             conv = self.get_conversation(cleaned_cid)
             verifications: dict[str, VerificationResult] = {}
             parsed_by_id: dict[str, list[WorkRecordEntry]] = {}
+            already_linked_ids: list[str] = []
+            outstanding_ids: list[str] = []
             for rid in target_ids:
                 verification, parsed = self._recover_pending_unlocked(rid, record_dirs[rid])
                 links = derive_conversation_links(parsed)
                 if cleaned_cid in links['linked_ids']:
-                    raise ValueError(
-                        f'Conversation {cleaned_cid} is already linked to work record {rid!r}.'
-                    )
+                    if not resume:
+                        raise ValueError(
+                            f'Conversation {cleaned_cid} is already linked to work record {rid!r}.'
+                        )
+                    already_linked_ids.append(rid)
+                    continue
                 verifications[rid] = verification
                 parsed_by_id[rid] = parsed
+                outstanding_ids.append(rid)
 
-            fmt_label = conversation_format_label(conv.format)
-            summary_candidate = f'Linked {fmt_label}: {conv.title} ({conv.conversation_id})'
-            if len(summary_candidate) > MAX_SUMMARY:
-                summary_candidate = summary_candidate[: MAX_SUMMARY - 1].rstrip() + '…'
+            entries_written: list[WorkRecordEntry] = []
+            if outstanding_ids:
+                fmt_label = conversation_format_label(conv.format)
+                summary_candidate = f'Linked {fmt_label}: {conv.title} ({conv.conversation_id})'
+                if len(summary_candidate) > MAX_SUMMARY:
+                    summary_candidate = summary_candidate[: MAX_SUMMARY - 1].rstrip() + '…'
 
-            details: dict[str, Any] = {
-                'conversation_id': conv.conversation_id,
-                'format': conv.format,
-                'title': conv.title,
-                'content_sha256': conv.content_sha256,
-                'byte_size': conv.byte_size,
-                'source_path': conv.source_path,
-                'imported_at': conv.imported_at,
-                'source_session_id': conv.source_session_id,
-                'turn_count': conv.turn_count,
-                'user_prompt_count': conv.user_prompt_count,
-                'assistant_response_count': conv.assistant_response_count,
-                'archive_relpath': f'{CONVERSATIONS_DIRNAME}/{conv.conversation_id}/{CONVERSATION_RAW_FILENAME}',
-            }
-            if cleaned_note:
-                details['note'] = cleaned_note
+                details: dict[str, Any] = {
+                    'conversation_id': conv.conversation_id,
+                    'format': conv.format,
+                    'title': conv.title,
+                    'content_sha256': conv.content_sha256,
+                    'byte_size': conv.byte_size,
+                    'source_path': conv.source_path,
+                    'imported_at': conv.imported_at,
+                    'source_session_id': conv.source_session_id,
+                    'turn_count': conv.turn_count,
+                    'user_prompt_count': conv.user_prompt_count,
+                    'assistant_response_count': conv.assistant_response_count,
+                    'archive_relpath': f'{CONVERSATIONS_DIRNAME}/{conv.conversation_id}/{CONVERSATION_RAW_FILENAME}',
+                }
+                if cleaned_note:
+                    details['note'] = cleaned_note
 
-            entries_written = self._append_multi_record_entries_unlocked(
-                action_label='link',
-                target_ids=target_ids,
-                record_dirs=record_dirs,
-                verifications=verifications,
-                parsed_by_id=parsed_by_id,
-                actor=resolved_actor,
-                entry_type='conversation_linked',
-                summary=summary_candidate,
-                details=details,
-                producer=cleaned_producer,
-                timestamp=event_timestamp,
-            )
+                entries_written = self._append_multi_record_entries_unlocked(
+                    action_label='link',
+                    target_ids=outstanding_ids,
+                    record_dirs=record_dirs,
+                    verifications=verifications,
+                    parsed_by_id=parsed_by_id,
+                    actor=resolved_actor,
+                    entry_type='conversation_linked',
+                    summary=summary_candidate,
+                    details=details,
+                    producer=cleaned_producer,
+                    timestamp=event_timestamp,
+                )
 
+        target_statuses = {
+            **{rid: 'already_linked' for rid in already_linked_ids},
+            **{rid: 'linked' for rid in outstanding_ids},
+        }
         return {
             'conversation': conv.to_dict(),
-            'linked_record_ids': target_ids,
+            'linked_record_ids': outstanding_ids,
+            'already_linked_record_ids': already_linked_ids,
+            'target_statuses': target_statuses,
             'entries': [entry.to_dict() for entry in entries_written],
         }
 
@@ -1489,8 +1780,13 @@ class WorkRecordStore:
         producer: str = 'work_record',
         reason: str = '',
         timestamp: str | None = None,
+        resume: bool = False,
     ) -> dict[str, Any]:
-        """Preflight all targets, stage pending records, and append ``conversation_unlinked`` without deleting archive."""
+        """Preflight all targets, stage pending records, and append ``conversation_unlinked`` without deleting archive.
+
+        When ``resume=True``, recovers any staged pending record on each existing target under lock,
+        skips targets already unlinked after recovery, and unlinks only still-linked targets.
+        """
         cleaned_cid = validate_conversation_id(conversation_id)
         target_ids = _normalize_record_ids(record_ids)
         resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
@@ -1502,11 +1798,16 @@ class WorkRecordStore:
         record_dirs = {rid: self._record_dir(rid) for rid in target_ids}
 
         # Read-only preflight before acquiring write locks so unlinked/missing targets never create empty lock dirs.
+        lock_candidates: list[str] = []
+        missing_targets: set[str] = set()
         for rid in target_ids:
             if _lstat_optional(record_dirs[rid]) is None:
-                raise ValueError(
-                    f'Conversation {cleaned_cid} is not currently linked to work record {rid!r}.'
-                )
+                if not resume:
+                    raise ValueError(
+                        f'Conversation {cleaned_cid} is not currently linked to work record {rid!r}.'
+                    )
+                missing_targets.add(rid)
+                continue
             verification, parsed = self._read_and_verify_synchronized(rid, record_dirs[rid])
             if not verification.valid:
                 first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
@@ -1514,63 +1815,79 @@ class WorkRecordStore:
                     f'Cannot unlink conversation on tampered work record {rid!r}: {first_msg}',
                     verification=verification,
                 )
-            if cleaned_cid not in derive_conversation_links(parsed)['linked_ids']:
+            if not resume and cleaned_cid not in derive_conversation_links(parsed)['linked_ids']:
                 raise ValueError(
                     f'Conversation {cleaned_cid} is not currently linked to work record {rid!r}.'
                 )
+            lock_candidates.append(rid)
+
+        already_unlinked_ids: list[str] = [rid for rid in target_ids if rid in missing_targets]
+        outstanding_ids: list[str] = []
+        entries_written: list[WorkRecordEntry] = []
 
         with contextlib.ExitStack() as stack:
-            for rid in sorted(target_ids):
+            for rid in sorted(lock_candidates):
                 stack.enter_context(self._write_lock(record_dirs[rid]))
 
             conv = self.get_conversation(cleaned_cid)
             verifications: dict[str, VerificationResult] = {}
             parsed_by_id: dict[str, list[WorkRecordEntry]] = {}
-            for rid in target_ids:
+            for rid in lock_candidates:
                 verification, parsed = self._recover_pending_unlocked(rid, record_dirs[rid])
                 links = derive_conversation_links(parsed)
                 if cleaned_cid not in links['linked_ids']:
-                    raise ValueError(
-                        f'Conversation {cleaned_cid} is not currently linked to work record {rid!r}.'
-                    )
+                    if not resume:
+                        raise ValueError(
+                            f'Conversation {cleaned_cid} is not currently linked to work record {rid!r}.'
+                        )
+                    already_unlinked_ids.append(rid)
+                    continue
                 verifications[rid] = verification
                 parsed_by_id[rid] = parsed
+                outstanding_ids.append(rid)
 
-            fmt_label = conversation_format_label(conv.format)
-            summary_candidate = (
-                f'Unlinked {fmt_label}: {conv.title} ({conv.conversation_id}). '
-                'Archived transcript copy remains intact.'
-            )
-            if len(summary_candidate) > MAX_SUMMARY:
-                summary_candidate = summary_candidate[: MAX_SUMMARY - 1].rstrip() + '…'
+            if outstanding_ids:
+                fmt_label = conversation_format_label(conv.format)
+                summary_candidate = (
+                    f'Unlinked {fmt_label}: {conv.title} ({conv.conversation_id}). '
+                    'Archived transcript copy remains intact.'
+                )
+                if len(summary_candidate) > MAX_SUMMARY:
+                    summary_candidate = summary_candidate[: MAX_SUMMARY - 1].rstrip() + '…'
 
-            details: dict[str, Any] = {
-                'conversation_id': conv.conversation_id,
-                'format': conv.format,
-                'title': conv.title,
-                'content_sha256': conv.content_sha256,
-                'archived_copy_retained': True,
-            }
-            if cleaned_reason:
-                details['reason'] = cleaned_reason
+                details: dict[str, Any] = {
+                    'conversation_id': conv.conversation_id,
+                    'format': conv.format,
+                    'title': conv.title,
+                    'content_sha256': conv.content_sha256,
+                    'archived_copy_retained': True,
+                }
+                if cleaned_reason:
+                    details['reason'] = cleaned_reason
 
-            entries_written = self._append_multi_record_entries_unlocked(
-                action_label='unlink',
-                target_ids=target_ids,
-                record_dirs=record_dirs,
-                verifications=verifications,
-                parsed_by_id=parsed_by_id,
-                actor=resolved_actor,
-                entry_type='conversation_unlinked',
-                summary=summary_candidate,
-                details=details,
-                producer=cleaned_producer,
-                timestamp=event_timestamp,
-            )
+                entries_written = self._append_multi_record_entries_unlocked(
+                    action_label='unlink',
+                    target_ids=outstanding_ids,
+                    record_dirs=record_dirs,
+                    verifications=verifications,
+                    parsed_by_id=parsed_by_id,
+                    actor=resolved_actor,
+                    entry_type='conversation_unlinked',
+                    summary=summary_candidate,
+                    details=details,
+                    producer=cleaned_producer,
+                    timestamp=event_timestamp,
+                )
 
+        target_statuses = {
+            **{rid: 'already_unlinked' for rid in already_unlinked_ids},
+            **{rid: 'unlinked' for rid in outstanding_ids},
+        }
         return {
             'conversation': conv.to_dict(),
-            'unlinked_record_ids': target_ids,
+            'unlinked_record_ids': outstanding_ids,
+            'already_unlinked_record_ids': already_unlinked_ids,
+            'target_statuses': target_statuses,
             'entries': [entry.to_dict() for entry in entries_written],
             'archived_copy_retained': True,
         }

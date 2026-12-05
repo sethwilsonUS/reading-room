@@ -216,9 +216,15 @@ def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str, str]]:
     return pairs
 
 
-def _speaker_role_badge(role: str, author_label: str = 'Author') -> str:
+def _speaker_role_badge(
+    role: str,
+    author_label: str = 'Author',
+    speaker_label: str = '',
+) -> str:
     cleaned_author = author_label.strip() or 'Author'
     if role == 'user':
+        if speaker_label and speaker_label != 'Author prompt':
+            return speaker_label
         return f'{cleaned_author} prompt'
     if role == 'assistant':
         return 'Assistant response'
@@ -230,6 +236,8 @@ def _speaker_role_badge(role: str, author_label: str = 'Author') -> str:
 def _turn_heading_text(turn: ConversationTurn, author_label: str = 'Author') -> str:
     cleaned_author = author_label.strip() or 'Author'
     if turn.speaker_role == 'user':
+        if turn.speaker_label and turn.speaker_label != 'Author prompt':
+            return f'Turn {turn.index} — {turn.speaker_label}'
         return f'Turn {turn.index} — {cleaned_author} prompt'
     if turn.speaker_role == 'assistant':
         label = turn.speaker_label or 'Assistant response'
@@ -247,7 +255,14 @@ def _format_tool_call_args(args: Any) -> str:
 
 def _md_inline(value: str) -> str:
     cleaned = ' '.join(value.replace('\r\n', '\n').replace('\r', '\n').split())
-    return cleaned.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+    escaped = cleaned.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+    return (
+        escaped.replace('\\', '\\\\')
+        .replace('!', '\\!')
+        .replace('[', '\\[')
+        .replace(']', '\\]')
+        .replace('`', '\\`')
+    )
 
 
 def _md_blockquote(value: str) -> str:
@@ -528,7 +543,7 @@ def render_markdown(
                         out.extend([
                             f'#### {_md_inline(heading)} (Line {turn.line_number}{time_suffix})',
                             '',
-                            f'- **Speaker role:** {_md_inline(_speaker_role_badge(turn.speaker_role, ctx.author_label))}',
+                            f'- **Speaker role:** {_md_inline(_speaker_role_badge(turn.speaker_role, ctx.author_label, turn.speaker_label))}',
                             f'- **Record type:** {_md_code_span(turn.record_type)}',
                         ])
                         if turn.timestamp:
@@ -1127,7 +1142,7 @@ def _render_html_turn(
     heading_id = f'{turn_id}-heading'
     role = turn.speaker_role if turn.speaker_role in ('user', 'assistant', 'tool', 'system') else 'system'
     heading_text = _turn_heading_text(turn, author_label)
-    role_badge = _speaker_role_badge(role, author_label)
+    role_badge = _speaker_role_badge(role, author_label, turn.speaker_label)
 
     meta_parts: list[str] = [
         f'<span class="speaker-badge speaker-badge--{_esc(role)}">{_esc(role_badge)}</span>',

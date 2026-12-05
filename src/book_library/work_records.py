@@ -1298,14 +1298,19 @@ def _with_optional_work_record_snapshot(
                 if isinstance(item, dict)
             }
     try:
-        all_conversations = _enrich_conversation_projects(wr_store.list_conversations(), titles)
+        all_conversations = _enrich_conversation_projects(
+            wr_store.list_conversations(verify_content=False),
+            titles,
+        )
         available = [
             item
             for item in all_conversations
-            if item['conversation_id'] not in linked_ids and item.get('integrity_valid', True)
+            if item['conversation_id'] not in linked_ids and item.get('integrity_valid') is not False
         ]
+        available_ok = True
     except (OSError, ValueError):
         available = []
+        available_ok = False
     return {
         'project': decorated,
         'work_record': {
@@ -1317,6 +1322,7 @@ def _with_optional_work_record_snapshot(
             'source': decorated.get('work_record_source', 'default'),
             'archived': bool(decorated.get('archived')),
             'available_conversations': available,
+            'available_conversations_available': available_ok,
         },
     }
 
@@ -1577,6 +1583,11 @@ def record_project_activity(
     """
     resolved_actor = Actor.from_dict(actor)
     cleaned_entry_type = validate_entry_type(entry_type)
+    if cleaned_entry_type in ('conversation_linked', 'conversation_unlinked'):
+        raise ValueError(
+            f"Entry type {cleaned_entry_type!r} cannot be recorded via generic activity recording; "
+            'use import-conversation, link-conversation, or unlink-conversation instead.'
+        )
     cleaned_producer = validate_producer(producer)
     cleaned_summary = validate_line(summary, 'Entry summary', maximum=MAX_SUMMARY, required=True)
     cleaned_attestation = validate_attestation(attestation)
@@ -3290,6 +3301,7 @@ def link_work_record_conversation(
     actor: Actor | dict[str, Any] | None = None,
     producer: str = 'reading_room',
     timestamp: str | None = None,
+    resume: bool = False,
 ) -> dict[str, Any]:
     """Link an already-archived conversation to one or more enabled projects."""
     cleaned_cid = validate_conversation_id(conversation_id)
@@ -3310,10 +3322,13 @@ def link_work_record_conversation(
             producer=cleaned_producer,
             note=cleaned_note,
             timestamp=timestamp,
+            resume=resume,
         )
         return {
             'conversation': linked['conversation'],
             'linked_project_ids': linked['linked_record_ids'],
+            'already_linked_project_ids': linked['already_linked_record_ids'],
+            'target_statuses': linked['target_statuses'],
             'entries': linked['entries'],
         }
 
@@ -3327,6 +3342,7 @@ def unlink_work_record_conversation(
     actor: Actor | dict[str, Any] | None = None,
     producer: str = 'reading_room',
     timestamp: str | None = None,
+    resume: bool = False,
 ) -> dict[str, Any]:
     """Append a hash-chained unlink entry on each project without deleting the archived copy."""
     cleaned_cid = validate_conversation_id(conversation_id)
@@ -3347,10 +3363,13 @@ def unlink_work_record_conversation(
             producer=cleaned_producer,
             reason=cleaned_reason,
             timestamp=timestamp,
+            resume=resume,
         )
         return {
             'conversation': unlinked['conversation'],
             'unlinked_project_ids': unlinked['unlinked_record_ids'],
+            'already_unlinked_project_ids': unlinked['already_unlinked_record_ids'],
+            'target_statuses': unlinked['target_statuses'],
             'entries': unlinked['entries'],
             'archived_copy_retained': True,
         }
@@ -3370,7 +3389,7 @@ def list_work_record_conversations(lib, *, project_id: str | None = None) -> dic
     available = [
         item
         for item in all_conversations
-        if item['conversation_id'] not in linked_ids and item.get('integrity_valid', True)
+        if item['conversation_id'] not in linked_ids and item.get('integrity_valid') is not False
     ]
     return {
         **linked_data,
@@ -3388,14 +3407,19 @@ def get_project_work_record(lib, project_id: str) -> dict[str, Any]:
     linked_ids = {item['conversation_id'] for item in inspected.get('linked_conversations', [])}
     titles = _project_titles_map(lib)
     try:
-        all_conversations = _enrich_conversation_projects(store.list_conversations(), titles)
+        all_conversations = _enrich_conversation_projects(
+            store.list_conversations(verify_content=False),
+            titles,
+        )
         available = [
             item
             for item in all_conversations
-            if item['conversation_id'] not in linked_ids and item.get('integrity_valid', True)
+            if item['conversation_id'] not in linked_ids and item.get('integrity_valid') is not False
         ]
+        available_ok = True
     except (OSError, ValueError):
         available = []
+        available_ok = False
     return {
         **inspected,
         'project_id': project['id'],
@@ -3405,6 +3429,7 @@ def get_project_work_record(lib, project_id: str) -> dict[str, Any]:
         'source': project.get('work_record_source', 'default'),
         'archived': bool(project.get('archived')),
         'available_conversations': available,
+        'available_conversations_available': available_ok,
     }
 
 

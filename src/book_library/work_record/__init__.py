@@ -79,7 +79,13 @@ from .models import (
     validate_producer,
     validate_timestamp,
 )
-from .store import HEAD_FILENAME, LOG_FILENAME, PENDING_FILENAME, WorkRecordStore
+from .store import (
+    HEAD_FILENAME,
+    LOG_FILENAME,
+    PENDING_FILENAME,
+    PartialWorkRecordOperationError,
+    WorkRecordStore,
+)
 
 __all__ = [
     'ACTOR_KINDS',
@@ -117,6 +123,7 @@ __all__ = [
     'MAX_TOOL',
     'PENDING_FILENAME',
     'ParsedConversation',
+    'PartialWorkRecordOperationError',
     'SCHEMA_VERSION',
     'VerificationIssue',
     'VerificationResult',

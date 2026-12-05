@@ -252,8 +252,8 @@ library work-record verify-quotation PROJECT_ID --passage PASSAGE_ID --segment S
 library work-record add-manual PROJECT_ID --date 2026-12-01 --tool 'Web assistant' --description 'Reviewed draft structure.' --json
 library work-record add-entry PROJECT_ID --type author_note --category author_work --summary 'Reviewed primary chapter notes.' --json
 library work-record import-conversation --file /path/to/transcript_full.jsonl --format auto --project PROJECT_ID --json
-library work-record link-conversation --conversation CONVERSATION_ID --project PROJECT_ID --project OTHER_PROJECT_ID --json
-library work-record unlink-conversation --conversation CONVERSATION_ID --project PROJECT_ID --reason 'Optional reason' --json
+library work-record link-conversation --conversation CONVERSATION_ID --project PROJECT_ID --project OTHER_PROJECT_ID [--resume] --json
+library work-record unlink-conversation --conversation CONVERSATION_ID --project PROJECT_ID --reason 'Optional reason' [--resume] --json
 library work-record list-conversations [PROJECT_ID] --json
 library work-record verify PROJECT_ID --json
 library work-record export PROJECT_ID --format html --output /tmp/work-record.html --json

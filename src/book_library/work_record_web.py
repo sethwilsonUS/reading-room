@@ -38,6 +38,75 @@ _PROJECT_CONVERSATIONS_RESPONSES: dict[int | str, dict[str, Any]] = {
     400: {'model': UiError, 'description': 'Invalid project identifier or archive state'},
     404: {'model': UiError, 'description': 'Unknown project'},
 }
+_CONVERSATION_MUTATION_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'model': UiError, 'description': 'Invalid conversation path, identifier, or request body'},
+    403: {'model': UiError, 'description': 'CSRF or origin check failed'},
+    404: {'model': UiError, 'description': 'Unknown project or archived conversation'},
+    409: {'model': UiError, 'description': 'Tampered Project work record or conversation archive'},
+    413: {'model': UiError, 'description': 'Request body too large'},
+    415: {'model': UiError, 'description': 'Unsupported request content type'},
+}
+
+
+def _conversation_form_openapi(
+    properties: dict[str, dict[str, Any]],
+    required: list[str],
+) -> dict[str, Any]:
+    form_properties: dict[str, dict[str, Any]] = {
+        'csrf': {'type': 'string', 'description': 'CSRF token matching the session cookie (required for form submissions)'},
+        **properties,
+    }
+    return {
+        'requestBody': {
+            'required': True,
+            'content': {
+                'application/x-www-form-urlencoded': {
+                    'schema': {
+                        'type': 'object',
+                        'properties': form_properties,
+                        'required': ['csrf', *required],
+                    },
+                },
+                'application/json': {
+                    'schema': deepcopy(UiAction.model_json_schema()),
+                },
+            },
+        },
+        'parameters': [
+            {
+                'in': 'header',
+                'name': 'X-CSRF-Token',
+                'required': False,
+                'description': 'CSRF token matching the session cookie (required for application/json submissions)',
+                'schema': {'type': 'string'},
+            },
+        ],
+    }
+
+
+_IMPORT_CONVERSATION_OPENAPI = _conversation_form_openapi(
+    {
+        'source_path': {'type': 'string', 'maxLength': MAX_SOURCE_PATH},
+        'format': {'type': 'string', 'enum': ['auto', 'antigravity', 'codex'], 'default': 'auto'},
+        'title': {'type': 'string', 'maxLength': MAX_CONVERSATION_TITLE},
+        'note': {'type': 'string', 'maxLength': MAX_LINK_NOTE},
+    },
+    required=['source_path'],
+)
+_LINK_CONVERSATION_OPENAPI = _conversation_form_openapi(
+    {
+        'conversation_id': {'type': 'string', 'maxLength': 64},
+        'note': {'type': 'string', 'maxLength': MAX_LINK_NOTE},
+    },
+    required=['conversation_id'],
+)
+_UNLINK_CONVERSATION_OPENAPI = _conversation_form_openapi(
+    {
+        'conversation_id': {'type': 'string', 'maxLength': 64},
+        'reason': {'type': 'string', 'maxLength': MAX_LINK_NOTE},
+    },
+    required=['conversation_id'],
+)
 
 
 def register_work_record_routes(app, library, page, form, call, identifier):
@@ -125,6 +194,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
                     'verification': {'valid': None, 'status': 'unavailable', 'issues': []},
                     'linked_conversations': [],
                     'available_conversations': [],
+                    'available_conversations_available': False,
                     'entries': [saved_entry] if saved_entry is not None else [],
                 }
                 refresh_errors.append('work record entries')
@@ -237,10 +307,17 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             status_code=409,
         )
 
-    @app.post('/projects/{project_id}/work-record/conversations/import')
+    @app.post(
+        '/projects/{project_id}/work-record/conversations/import',
+        responses=deepcopy(_CONVERSATION_MUTATION_RESPONSES),
+        openapi_extra=deepcopy(_IMPORT_CONVERSATION_OPENAPI),
+    )
     async def import_work_record_conversation(request: Request, project_id: str):
         data = await form(request)
-        source_path = clean(data.get('source_path', ''), MAX_SOURCE_PATH)
+        raw_source_path = data.get('source_path', '')
+        if len(raw_source_path) > MAX_SOURCE_PATH:
+            raise HTTPException(400, f'Please keep this field to {MAX_SOURCE_PATH:,} characters or fewer.')
+        source_path = raw_source_path
         fmt = clean(data.get('format', 'auto') or 'auto', 20)
         title = clean(data.get('title', ''), MAX_CONVERSATION_TITLE)
         note = clean(data.get('note', ''), MAX_LINK_NOTE)
@@ -265,7 +342,11 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             saved_entry=saved_entry,
         )
 
-    @app.post('/projects/{project_id}/work-record/conversations/link')
+    @app.post(
+        '/projects/{project_id}/work-record/conversations/link',
+        responses=deepcopy(_CONVERSATION_MUTATION_RESPONSES),
+        openapi_extra=deepcopy(_LINK_CONVERSATION_OPENAPI),
+    )
     async def link_work_record_conversation(request: Request, project_id: str):
         data = await form(request)
         conversation_id = clean(data.get('conversation_id', ''), 64)
@@ -287,7 +368,11 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             saved_entry=saved_entry,
         )
 
-    @app.post('/projects/{project_id}/work-record/conversations/unlink')
+    @app.post(
+        '/projects/{project_id}/work-record/conversations/unlink',
+        responses=deepcopy(_CONVERSATION_MUTATION_RESPONSES),
+        openapi_extra=deepcopy(_UNLINK_CONVERSATION_OPENAPI),
+    )
     async def unlink_work_record_conversation(request: Request, project_id: str):
         data = await form(request)
         conversation_id = clean(data.get('conversation_id', ''), 64)

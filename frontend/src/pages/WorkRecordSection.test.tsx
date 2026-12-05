@@ -828,6 +828,7 @@ describe('Project work record UI controls', () => {
           );
         }
         if (url.endsWith('/work-record/conversations/link')) {
+          expect(fields.conversation_id).toBe(convB.conversation_id);
           return Response.json(
             makeProjectPage({
               message: `Linked conversation “${convB.title}” (${convB.conversation_id}) to this project.`,
@@ -978,6 +979,7 @@ describe('Project work record UI controls', () => {
     });
     let resolveImport!: (resp: Response) => void;
     let resolveUnlink!: (resp: Response) => void;
+    let resolveRelink!: (resp: Response) => void;
 
     vi.stubGlobal(
       'fetch',
@@ -992,6 +994,11 @@ describe('Project work record UI controls', () => {
         if (url.endsWith('/work-record/conversations/unlink')) {
           return new Promise<Response>((resolve) => {
             resolveUnlink = resolve;
+          });
+        }
+        if (url.endsWith('/work-record/conversations/link')) {
+          return new Promise<Response>((resolve) => {
+            resolveRelink = resolve;
           });
         }
         return Promise.resolve(Response.json(initial));
@@ -1024,6 +1031,12 @@ describe('Project work record UI controls', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Import and link conversation' }));
     await waitFor(() => expect(resolveImport).toBeTypeOf('function'));
 
+    // While import is pending, only the import button shows progress; unlink button keeps its name.
+    expect(screen.getByRole('button', { name: 'Importing…' })).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Unlink from project (Existing Lantern Chat)' }),
+    ).toBeInTheDocument();
+
     fireEvent.change(screen.getByLabelText(/Conversation title/i), {
       target: { value: 'Next Draft Title' },
     });
@@ -1041,7 +1054,8 @@ describe('Project work record UI controls', () => {
     expect(screen.getByLabelText('Transcript file path')).toHaveValue('');
     expect(screen.getByLabelText(/Conversation title/i)).toHaveValue('Next Draft Title');
 
-    // 2. Submit unlink and edit the unlink reason while in flight: edited reason stays intact.
+    // 2. Submit unlink, edit reason mid-flight, receive unlinked response removing convA, then relink
+    //    and verify the live unlink reason input preserves the mid-flight edit.
     const reasonInput = screen.getByLabelText('Unlink reason (optional) for Existing Lantern Chat');
     fireEvent.change(reasonInput, { target: { value: 'Initial reason.' } });
     fireEvent.click(
@@ -1049,19 +1063,54 @@ describe('Project work record UI controls', () => {
     );
     await waitFor(() => expect(resolveUnlink).toBeTypeOf('function'));
 
+    // While unlinking convA, only convA's button says Unlinking… and keeps its accessible name.
+    expect(
+      screen.getByRole('button', { name: 'Unlinking… (Existing Lantern Chat)' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Import and link conversation' }),
+    ).toBeInTheDocument();
+
     fireEvent.change(reasonInput, { target: { value: 'Edited reason mid-flight.' } });
     resolveUnlink(
       Response.json(
         makeProjectPage({
           message: 'Unlinked conversation “Existing Lantern Chat”.',
-          work_record: { linked_conversations: [convA] },
+          work_record: {
+            linked_conversations: [],
+            available_conversations: [convA],
+          },
         }),
       ),
     );
     await waitFor(() =>
       expect(screen.getByRole('status')).toHaveTextContent('Unlinked conversation'),
     );
-    expect(reasonInput).toHaveValue('Edited reason mid-flight.');
+    expect(
+      screen.queryByLabelText('Unlink reason (optional) for Existing Lantern Chat'),
+    ).not.toBeInTheDocument();
+
+    // Relink convA and inspect the newly mounted live unlink input.
+    fireEvent.click(screen.getByRole('button', { name: 'Link archived conversation' }));
+    await waitFor(() => expect(resolveRelink).toBeTypeOf('function'));
+    resolveRelink(
+      Response.json(
+        makeProjectPage({
+          message: 'Linked conversation “Existing Lantern Chat”.',
+          work_record: {
+            linked_conversations: [convA],
+            available_conversations: [],
+          },
+        }),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Linked conversation'),
+    );
+    const liveReasonInput = screen.getByLabelText(
+      'Unlink reason (optional) for Existing Lantern Chat',
+    );
+    expect(liveReasonInput).toHaveValue('Edited reason mid-flight.');
   });
 
   it('disambiguates unlink accessible names when linked conversations share a title and shows Not recorded fallbacks', () => {
@@ -1218,5 +1267,242 @@ describe('Project work record UI controls', () => {
     expect(
       screen.queryByRole('button', { name: 'Link archived conversation' }),
     ).not.toBeInTheDocument();
+  });
+
+  it('handles empty timeline title fallback, unavailable archive list guidance, per-archive link notes, and import-refresh-failure focus return', async () => {
+    const cidEmpty = 'conv_' + '5'.repeat(24);
+    const convA = {
+      conversation_id: 'conv_' + '6'.repeat(24),
+      format: 'antigravity',
+      title: 'Archive Alpha',
+    };
+    const convB = {
+      conversation_id: 'conv_' + '7'.repeat(24),
+      format: 'codex',
+      title: 'Archive Beta',
+    };
+
+    // 1. Empty timeline title falls back to conversation_id, and archive list unavailable shows reload guidance.
+    const unavailableListPage = makeProjectPage({
+      work_record: {
+        linked_conversations: [],
+        available_conversations: [],
+        available_conversations_available: false,
+        entries: [
+          {
+            seq: 2,
+            entry_id: 'wre_empty_title',
+            timestamp: '2026-12-01T15:00:00+00:00',
+            actor: { kind: 'user', id: 'author', name: 'Author' },
+            producer: 'reading_room_ui',
+            category: 'ai_assistance',
+            entry_type: 'conversation_linked',
+            attestation: 'system_recorded',
+            summary: 'Linked conversation without title.',
+            details: { conversation_id: cidEmpty, title: '' },
+            prev_hash: 'a'.repeat(64),
+            content_hash: 'b'.repeat(64),
+          },
+        ],
+      },
+    });
+    const firstView = renderWithMockFetch(
+      <ProjectDetailPage />,
+      unavailableListPage,
+      '/projects/project_01',
+      () => Response.json(unavailableListPage),
+    );
+    expect(
+      screen.getByRole('heading', {
+        name: `Entry #2: Linked agent conversation — ${cidEmpty}`,
+        level: 4,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Previously archived conversations could not be loaded right now/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Link archived conversation' }),
+    ).not.toBeInTheDocument();
+    firstView.unmount();
+
+    // 2. Archive list available but empty hides link form without any reload warning.
+    const emptyListPage = makeProjectPage({
+      work_record: {
+        linked_conversations: [],
+        available_conversations: [],
+        available_conversations_available: true,
+      },
+    });
+    const secondView = renderWithMockFetch(
+      <ProjectDetailPage />,
+      emptyListPage,
+      '/projects/project_01',
+      () => Response.json(emptyListPage),
+    );
+    expect(
+      screen.queryByText(/Previously archived conversations could not be loaded right now/i),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Link archived conversation' }),
+    ).not.toBeInTheDocument();
+    secondView.unmount();
+
+    // 3. Per-archive link notes never leak from A to B across pending submission,
+    //    and import returning verification unavailable moves focus to the Linked conversations heading.
+    const twoArchivePage = makeProjectPage({
+      work_record: {
+        linked_conversations: [],
+        available_conversations: [convA, convB],
+        available_conversations_available: true,
+      },
+    });
+    const linkPayloads: Fields[] = [];
+    let resolveLinkA!: (resp: Response) => void;
+    let resolveLinkB!: (resp: Response) => void;
+    let resolveUnavailableImport!: (resp: Response) => void;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/ui/bootstrap') return Promise.resolve(Response.json({ csrf: 'tok' }));
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        const fields = (body.fields ?? {}) as Fields;
+        if (url.endsWith('/work-record/conversations/link')) {
+          linkPayloads.push(fields);
+          return new Promise<Response>((resolve) => {
+            if (linkPayloads.length === 1) resolveLinkA = resolve;
+            else resolveLinkB = resolve;
+          });
+        }
+        if (url.endsWith('/work-record/conversations/import')) {
+          return new Promise<Response>((resolve) => {
+            resolveUnavailableImport = resolve;
+          });
+        }
+        return Promise.resolve(Response.json(twoArchivePage));
+      }),
+    );
+
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { staleTime: Infinity, retry: false },
+        mutations: { retry: false },
+      },
+    });
+    client.setQueryData(pageKey('/projects/project_01'), twoArchivePage);
+    const router = createMemoryRouter([{ path: '*', element: <ProjectDetailPage /> }], {
+      initialEntries: ['/projects/project_01'],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    const existingNoteInput = screen.getAllByLabelText(/Link note/i)[1];
+    fireEvent.change(existingNoteInput, { target: { value: 'Note for Alpha' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Link archived conversation' }));
+    await waitFor(() => expect(resolveLinkA).toBeTypeOf('function'));
+    expect(screen.getByRole('button', { name: 'Linking…' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    expect(screen.getByRole('button', { name: 'Import and link conversation' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    expect(screen.getByRole('button', { name: 'Add Manual AI entry' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+
+    // Edit Alpha's note while link request for Alpha is in flight; when selector advances to Beta, Beta's note stays blank!
+    fireEvent.change(existingNoteInput, { target: { value: 'Edited Alpha note mid-flight' } });
+    resolveLinkA(
+      Response.json(
+        makeProjectPage({
+          message: 'Linked conversation “Archive Alpha”.',
+          work_record: {
+            linked_conversations: [
+              {
+                ...convA,
+                content_sha256: '6'.repeat(64),
+                byte_size: 256,
+                source_path: '/synthetic/a.jsonl',
+                imported_at: '2026-12-01T14:00:00+00:00',
+                linked_at: '2026-12-01T14:01:00+00:00',
+                linked_seq: 2,
+                integrity_valid: true,
+              },
+            ],
+            available_conversations: [convB],
+            available_conversations_available: true,
+          },
+        }),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Linked conversation “Archive Alpha”'),
+    );
+    expect(existingNoteInput).toHaveValue('');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Link archived conversation' }));
+    await waitFor(() => expect(resolveLinkB).toBeTypeOf('function'));
+    expect(linkPayloads[1].conversation_id).toBe(convB.conversation_id);
+    expect(linkPayloads[1].note).toBe('');
+    resolveLinkB(
+      Response.json(
+        makeProjectPage({
+          message: 'Linked conversation “Archive Beta”.',
+          work_record: {
+            linked_conversations: [],
+            available_conversations: [],
+            available_conversations_available: true,
+          },
+        }),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Linked conversation “Archive Beta”'),
+    );
+
+    // Import returns HTTP 200 with verification unavailable (unmounting import button) -> focus moves to heading.
+    fireEvent.change(screen.getByLabelText('Transcript file path'), {
+      target: { value: '/synthetic/unavail.jsonl' },
+    });
+    const importBtn = screen.getByRole('button', { name: 'Import and link conversation' });
+    importBtn.focus();
+    expect(importBtn).toHaveFocus();
+    fireEvent.click(importBtn);
+    await waitFor(() => expect(resolveUnavailableImport).toBeTypeOf('function'));
+    resolveUnavailableImport(
+      Response.json(
+        makeProjectPage({
+          message: 'Imported and linked Antigravity transcript.',
+          error: 'Your change was saved, but the page could not refresh work record entries.',
+          work_record: {
+            verification: {
+              record_id: 'project_01',
+              valid: null,
+              status: 'unavailable',
+              entry_count: 0,
+              head_seq: 0,
+              head_hash: '',
+              issues: [],
+            },
+            linked_conversations: [],
+            available_conversations: [],
+            available_conversations_available: false,
+          },
+        }),
+      ),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole('heading', { name: 'Linked agent conversations', level: 3 }),
+      ).toHaveFocus(),
+    );
   });
 });
