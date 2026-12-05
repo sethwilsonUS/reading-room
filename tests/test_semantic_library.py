@@ -275,10 +275,11 @@ def test_pause_is_checked_for_each_token_split_request(library, monkeypatch):
     monkeypatch.setattr(tiktoken, 'get_encoding', lambda _: type('LargeTokens', (), {'encode': lambda self, text, **kwargs: range(130_000)})())
     monkeypatch.setattr(provider, 'embed_openai', lambda state, texts, scope: calls.append(texts) or np.ones((len(texts), 3072)))
     monkeypatch.setattr(sem, '_put_vectors', lambda cache, keys, *_args: cached.extend(keys))
+    file_id = next(iter(lib._catalog()['files']))
     snapshot = {'exact_generation': lib._active()['generation']}
     with pytest.raises(sem.SemanticPaused):
         sem._embed_batch(lib, 'openai', snapshot, None, {'dimensions': 3072},
-                         [('first', 'First text', []), ('second', 'Second text', [])],
+                         [('first', 'First text', [file_id]), ('second', 'Second text', [file_id])],
                          'monthly', should_continue=lambda: not calls)
     assert calls == [['First text']] and cached == ['first']
 

@@ -7,6 +7,7 @@ only around ledger writes, so embedding never deadlocks inside a reservation.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -175,32 +176,81 @@ def _authorize_openai_request(state, scope):
     return initial_approved
 
 
-def embed_openai(state, texts, scope='pilot'):
+def dispatch_embed_openai(fn, state, texts, *, scope='pilot', source_file_ids=None, source_work_ids=None):
+    """Invoke embed_openai with source permission bindings when the callable supports them."""
+    params = inspect.signature(fn).parameters
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    extra = {}
+    if source_file_ids is not None and (accepts_var_kw or 'source_file_ids' in params):
+        extra['source_file_ids'] = source_file_ids
+    if source_work_ids is not None and (accepts_var_kw or 'source_work_ids' in params):
+        extra['source_work_ids'] = source_work_ids
+    return fn(state, texts, scope=scope, **extra)
+
+
+def embed_openai(state, texts, scope='pilot', *, source_file_ids=None, source_work_ids=None):
     from openai import OpenAI
     import tiktoken
+    from .ai_permissions import (
+        ExternalAIProhibitedError,
+        external_ai_dispatch_guard,
+        require_sources_external_allowed,
+    )
+
+    def check_sources():
+        if (source_file_ids is not None or source_work_ids is not None) and not source_file_ids and not source_work_ids:
+            raise ExternalAIProhibitedError(
+                'Cannot verify AI processing permission for OpenAI semantic embedding with empty source bindings.'
+            )
+        if source_file_ids or source_work_ids:
+            require_sources_external_allowed(
+                state,
+                file_ids=source_file_ids,
+                work_ids=source_work_ids,
+                operation='OpenAI semantic embedding',
+            )
 
     texts = _texts(texts)
     _authorize_openai_request(state, scope)
+    check_sources()
     encoding = tiktoken.get_encoding('cl100k_base')
     counts = [len(encoding.encode(t, disallowed_special=())) for t in texts]
     if max(counts) > 8192 or sum(counts) > 300_000:
         raise ValueError('Embedding request exceeds the API input limits; split the batch first.')
     client = OpenAI(api_key=api_key(state), base_url='https://api.openai.com/v1', max_retries=0, timeout=90)
     try:
-        # Tokenization and client preparation can outlive a user's disable
-        # action. Recheck at the request/reservation boundary as well.
+        # Tokenization and client preparation can outlive a user's disable or
+        # local-only permission change. Recheck atomically under writer(state)
+        # during budget reservation and again immediately before dispatch.
         initial_approved = _authorize_openai_request(state, scope)
+        check_sources()
         budget = Budget(state)
         # Reserve before every actual attempt. No hidden SDK retries can escape it.
-        reservation = budget.reserve(int(sum(counts) * 1.05) + len(texts) * 2, scope, initial_approved=initial_approved)
+        reservation = budget.reserve(
+            int(sum(counts) * 1.05) + len(texts) * 2,
+            scope,
+            initial_approved=initial_approved,
+            before_reserve=check_sources,
+        )
         try:
-            # Omitting encoding_format lets the SDK request compact base64 and
-            # decode it to floats before our unchanged shape/row/finite checks.
-            response = client.embeddings.create(model=OPENAI_MODEL, dimensions=OPENAI_DIMENSIONS, input=texts)
-        except Exception as exc:
-            # Timeouts may be billable; never echo provider messages, request
-            # bodies, URLs, headers, or credential fragments from their causes.
-            raise RuntimeError(f'OpenAI embedding request failed ({_exception_types(exc)}); its reservation is retained. Exact search remains available.') from None
+            with external_ai_dispatch_guard(
+                state,
+                file_ids=source_file_ids,
+                work_ids=source_work_ids,
+                operation='OpenAI semantic embedding',
+            ):
+                check_sources()
+                try:
+                    # Omitting encoding_format lets the SDK request compact base64 and
+                    # decode it to floats before our unchanged shape/row/finite checks.
+                    response = client.embeddings.create(model=OPENAI_MODEL, dimensions=OPENAI_DIMENSIONS, input=texts)
+                except Exception as exc:
+                    # Timeouts may be billable; never echo provider messages, request
+                    # bodies, URLs, headers, or credential fragments from their causes.
+                    raise RuntimeError(f'OpenAI embedding request failed ({_exception_types(exc)}); its reservation is retained. Exact search remains available.') from None
+        except ExternalAIProhibitedError:
+            budget.settle(reservation, 0)
+            raise
         budget.settle(reservation, response.usage.total_tokens)
     finally:
         try:
@@ -283,6 +333,10 @@ def build_engine(lib, engine, windows):
     with writer(pilot):
         manifest, windows = _validate_manifest(lib, windows)
         _validate_sources(lib, manifest)
+        if engine == 'openai':
+            from .ai_permissions import require_external_ai_allowed
+            for work_id in manifest.get('work_ids', []):
+                require_external_ai_allowed(lib, work_id, operation='OpenAI pilot semantic indexing')
         config = embedding_config(engine)
         if manifest['tokenizer_revision'] != config['window_tokenizer_revision']:
             raise ValueError('Current tokenizer differs from the frozen pilot revision.')
@@ -304,7 +358,24 @@ def build_engine(lib, engine, windows):
                 vec = _load_vectors(path, len(part), config['dimensions'])
                 cached_batches += 1
             else:
-                vec = embed_local([w['text'] for w in part]) if engine == 'local' else embed_openai(lib.state, [w['text'] for w in part], scope='pilot')
+                if engine == 'local':
+                    vec = embed_local([w['text'] for w in part])
+                else:
+                    from .ai_permissions import ExternalAIProhibitedError, require_external_ai_allowed
+                    if any(not isinstance(w.get('work_id'), str) or not w['work_id'].strip() for w in part):
+                        raise ExternalAIProhibitedError(
+                            'Cannot run OpenAI pilot semantic indexing without verified source work identifiers.'
+                        )
+                    batch_works = sorted({w['work_id'] for w in part})
+                    for work_id in batch_works:
+                        require_external_ai_allowed(lib, work_id, operation='OpenAI pilot semantic indexing')
+                    vec = dispatch_embed_openai(
+                        embed_openai,
+                        lib.state,
+                        [w['text'] for w in part],
+                        scope='pilot',
+                        source_work_ids=batch_works,
+                    )
                 vec = _validate_vectors(vec, len(part), config['dimensions'])
                 _save_vectors(path, vec)
                 embedded_batches += 1
@@ -362,6 +433,10 @@ def semantic_search(lib, query, engine, limit=60, scope='monthly'):
         if any(info.get(key) != value for key, value in config.items()):
             raise ValueError('Embedding configuration changed; rebuild the pilot before querying.')
         _check_local_limit([query], 'query')
+        from .ai_permissions import is_external_semantic_engine, local_only_work_ids
+        restricted_works = local_only_work_ids(lib) if is_external_semantic_engine(engine) else set()
+        if restricted_works and not (set(manifest.get('work_ids', [])) - restricted_works):
+            return []
         cache = folder / 'queries' / canonical_hash(config)
         path = cache / (canonical_hash({'query': query, 'kind': 'query', 'config': config}) + '.npy')
         if path.exists():
@@ -377,12 +452,14 @@ def semantic_search(lib, query, engine, limit=60, scope='monthly'):
         if folder.resolve() not in index_path.parents:
             raise ValueError('Pilot index path is outside its engine directory.')
         index = Index.restore(str(index_path), view=True)
-        matches = index.search(vector, min(max(1, int(limit)), len(windows), 200))
+        target_limit = min(max(1, int(limit)), len(windows), 200)
+        fetch_k = len(windows) if restricted_works else target_limit
+        matches = index.search(vector, fetch_k)
         seen = set()
         results = []
         for match in matches:
             w = windows[int(match.key)]
-            if w['passage_id'] in seen:
+            if w['work_id'] in restricted_works or w['passage_id'] in seen:
                 continue
             try:
                 lib.read(w['passage_id'], context=0)
@@ -390,4 +467,6 @@ def semantic_search(lib, query, engine, limit=60, scope='monthly'):
                 continue  # changed/removed passages cannot become current evidence
             seen.add(w['passage_id'])
             results.append({'passage_id': w['passage_id'], 'work_id': w['work_id'], 'distance': float(match.distance), 'window_id': w['id']})
+            if len(results) >= target_limit:
+                break
         return results

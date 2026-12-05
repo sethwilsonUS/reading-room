@@ -367,6 +367,7 @@ def register_review_routes(app, library, page, form, call, identifier):
         projects, projects_error = await optional_project_choices(library, call)
         return page(request, 'review.html', status_code=status_code, title='Review and edit information', nav='books',
                     review=context, target=context['target'], draft=draft, groups=grouped, field_map=field_map,
+                    ai_permission=context.get('ai_processing_permission'),
                     proposals=proposals, pending=pending, message=message, error=error, error_field=error_field,
                     saved_fields=saved_fields or [], navigation=nav, review_url=url(target_id, nav),
                     items=items, action_groups=action_groups, deferred=deferred, handled=handled, investigate_id=investigate_id,
@@ -643,6 +644,8 @@ def register_review_routes(app, library, page, form, call, identifier):
         nav = navigation(data)
         try:
             context = await call('review_context', target_id)
+            from .ai_permissions import ExternalAIProhibitedError, require_external_ai_allowed
+            await run_in_threadpool(require_external_ai_allowed, library, context['target']['work_id'], operation='AI metadata review')
             if context['revision'] != data.get('revision'):
                 raise ValueError('The information changed while this page was open. Reload and review it before requesting suggestions.')
             if target_id in inflight:
@@ -658,6 +661,9 @@ def register_review_routes(app, library, page, form, call, identifier):
                 result = await run_in_threadpool(generate, library, context)
                 await call('store_review_suggestions', target_id, result, revision=context['revision'])
                 await run_in_threadpool(finish_generation, library, target_id, generation_id, status=result.get('status', 'complete'))
+            except ExternalAIProhibitedError:
+                await run_in_threadpool(finish_generation, library, target_id, generation_id, status='skipped_local_only')
+                raise
             except BaseException:
                 await run_in_threadpool(finish_generation, library, target_id, generation_id, status='interrupted')
                 raise

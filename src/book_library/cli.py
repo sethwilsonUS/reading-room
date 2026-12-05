@@ -24,6 +24,10 @@ def parser():
     review_choice.add_argument('--no-review-metadata',dest='review_metadata',action='store_false',help='Skip automatic metadata review for this intake')
     intake.set_defaults(review_metadata=None)
     intake.add_argument('--local-only',action='store_true',help='Skip both paid stages for this intake')
+    intake.add_argument('--ai-permission',choices=['local-only','external-allowed','local_only','external_allowed'],default=None,help='Set durable per-source AI processing permission (local-only or external-allowed)')
+    intake.add_argument('--ai-permission-reason',default=None,help='Reason recorded with the source AI processing permission')
+    intake.add_argument('--ai-permission-origin',choices=['institutional_license','publisher_terms','user_choice','intake_default'],default=None,help='Origin recorded with the source AI processing permission')
+    intake.add_argument('--confirm-less-restrictive',action='store_true',help='Explicitly confirm changing a local-only default or source to external-allowed')
     search=sub.add_parser('search'); search.add_argument('query'); search.add_argument('--focus'); search.add_argument('--mode',choices=['focused','balanced','exploratory'],default=None); search.add_argument('--filter',action='append',default=[]); search.add_argument('--limit',type=int,default=12); search.add_argument('--connections',type=int,default=5); engine=search.add_mutually_exclusive_group(); engine.add_argument('--engine',choices=['local','openai']); engine.add_argument('--exact',action='store_true',help='Wholly local exact-text search')
     search.add_argument('--with-context',action='store_true',help='Attach surrounding source text and a citation draft to every hit (for agents; pair with --json)')
     search.add_argument('--context',type=int,default=2,help='With --with-context: neighboring passages on each side (0-8, default 2)')
@@ -90,7 +94,7 @@ def run(args):
     if args.command=='correction':
         from . import correction_cli
         return correction_cli.run(lib,args)
-    if args.command in {'semantic','review','budget'}:
+    if args.command in {'semantic','review','budget','ai-permission'}:
         from . import paid_cli
         return paid_cli.run(lib,args)
     if args.command in {'course','series','project'}:
@@ -105,7 +109,9 @@ def run(args):
             if args.action=='add':
                 if not args.path: raise ValueError('Provide --path for one book file or folder.')
                 if args.context and args.context.stat().st_size>1_000_000: raise ValueError('Intake context must be at most one million bytes.')
-                return lib.intake(args.path,json.loads(args.context.read_text()) if args.context else None,review_metadata=args.review_metadata,local_only=args.local_only)
+                return lib.intake(args.path,json.loads(args.context.read_text()) if args.context else None,review_metadata=args.review_metadata,local_only=args.local_only,ai_permission=args.ai_permission,ai_permission_reason=args.ai_permission_reason,ai_permission_origin=args.ai_permission_origin,confirm_less_restrictive=args.confirm_less_restrictive)
+            if any((args.ai_permission is not None,args.ai_permission_reason is not None,args.ai_permission_origin is not None,args.confirm_less_restrictive)):
+                raise ValueError('AI permission flags apply only to `intake add`; use `library ai-permission set` to change an existing intake or book.')
             if args.action=='status': return lib.intake_status(args.intake_id)
             if not args.intake_id: raise ValueError('Provide the intake identifier from intake status.')
             if args.action=='review': return lib.review_intake(args.intake_id,expected_version=args.version)
@@ -221,7 +227,7 @@ def main():
     try: result=run(args)
     except InsufficientDiskSpace as exc:
         print(json.dumps({'error':str(exc),'code':'insufficient_disk_space','disk':exc.details},ensure_ascii=False) if args.json else 'Error: '+str(exc),file=sys.stderr); return 1
-    except (ValueError,OSError,KeyError,WorkRecordIntegrityError) as exc:
+    except (ValueError,OSError,LookupError,WorkRecordIntegrityError) as exc:
         print(json.dumps({'error':str(exc)}) if args.json else 'Error: '+str(exc),file=sys.stderr); return 1
     if result is None: return 0
     if args.json: print(json.dumps(result,ensure_ascii=False,indent=2))

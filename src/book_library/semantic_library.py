@@ -15,6 +15,7 @@ import contextlib
 import errno
 import hashlib
 import heapq
+import inspect
 import json
 import math
 import os
@@ -29,6 +30,12 @@ import numpy as np
 
 from . import openai_windowing
 from . import semantic as provider
+from .ai_permissions import (
+    ExternalAIProhibitedError,
+    is_external_semantic_engine,
+    local_only_file_ids,
+    local_only_work_ids,
+)
 from .budget import Budget
 from .semantic_retention import (
     GENERATION,
@@ -84,9 +91,79 @@ class ExactGenerationChanged(RuntimeError):
     """The exact-text index changed while preparing a semantic build or estimate."""
 
 
-def _continue_build(should_continue):
-    if should_continue is not None and not should_continue():
+class SemanticPermissionChanged(ValueError):
+    """Source AI permission exclusions changed during semantic processing."""
+
+
+def _accepts_engine_kwarg(fn) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    eng = params.get('engine')
+    return eng is not None and eng.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+def _continue_build(should_continue, *, engine=None):
+    if should_continue is None:
+        return
+    keep_going = (
+        should_continue(engine=engine)
+        if (engine is not None and _accepts_engine_kwarg(should_continue))
+        else should_continue()
+    )
+    if not keep_going:
         raise SemanticPaused('Semantic indexing paused before another request. Completed vectors are retained.')
+
+
+def _valid_work_id_set(raw, *, allow_empty: bool = False) -> set[str] | None:
+    if not isinstance(raw, list):
+        return None
+    if not raw and not allow_empty:
+        return None
+    if not all(isinstance(wid, str) and wid for wid in raw):
+        return None
+    return set(raw)
+
+
+def _generation_work_ids(info, *, allow_empty: bool = False) -> set[str] | None:
+    if not isinstance(info, dict):
+        return None
+    if is_sharded_generation(info):
+        works = info.get('works')
+        return _valid_work_id_set(list(works), allow_empty=allow_empty) if isinstance(works, dict) else None
+    return _valid_work_id_set(info.get('work_ids'), allow_empty=allow_empty)
+
+
+def _valid_file_bindings(raw) -> bool:
+    return isinstance(raw, dict) and all(
+        isinstance(fid, str)
+        and bool(fid)
+        and isinstance(binding, dict)
+        and isinstance(binding.get('sha256'), str)
+        and bool(binding.get('sha256'))
+        for fid, binding in raw.items()
+    )
+
+
+def _generation_authorized_files(info) -> set[str] | None:
+    if not isinstance(info, dict):
+        return None
+    raw_files = info.get('files')
+    if not _valid_file_bindings(raw_files):
+        return None
+    result = set(raw_files)
+    if 'authorized_files' in info:
+        raw_auth = info['authorized_files']
+        if not _valid_file_bindings(raw_auth):
+            return None
+        result.update(raw_auth)
+    return result
 
 
 def _settings(lib):
@@ -627,6 +704,7 @@ def _estimate_sharded_manifest_bytes(
     work_count: int,
     sharded_fids,
     empty_fids=(),
+    excluded_ids=(),
 ) -> int:
     """Estimate serialized byte size of one sharded generation manifest copy.
 
@@ -637,7 +715,8 @@ def _estimate_sharded_manifest_bytes(
     """
     sharded_bytes = sum(512 + 6 * len(str(fid)) for fid in sharded_fids)
     empty_bytes = sum(256 + 2 * len(str(fid)) for fid in empty_fids)
-    return 4096 + 896 * int(work_count) + sharded_bytes + empty_bytes
+    excluded_bytes = sum(16 + len(str(eid)) for eid in excluded_ids)
+    return 4096 + 896 * int(work_count) + sharded_bytes + empty_bytes + excluded_bytes
 
 
 def _indicates_openai_initial_complete(record: Any) -> bool:
@@ -921,18 +1000,39 @@ def refresh_acquisition_statuses(lib, cat, *, published=None):
             if active.get('allowed_file_ids') is not None:
                 empty &= set(active['allowed_file_ids'])
     changed = False
+    external_engine = is_external_semantic_engine(settings.get('engine'))
+    permission_store_unreadable = False
+    if external_engine:
+        try:
+            restricted_works = local_only_work_ids(lib, catalog=cat)
+        except (OSError, ValueError):
+            # Fail closed during local exact-sync status refresh when permission state is unreadable.
+            restricted_works = set(cat.get('works', {}))
+            permission_store_unreadable = True
+    else:
+        restricted_works = set()
     for acquisition in cat.get('acquisitions', {}).values():
         before = dict(acquisition)
         files = grouped.get(acquisition['id'], [])
         text_ready = bool(files) and all(file.get('available') and file.get('state') == 'ready' for file in files)
         acquisition['stage'] = 'text_ready' if text_ready else 'downloaded'
-        acquisition['semantic_status'] = 'pending' if approved else 'pending_engine_review'
+        is_skipped_local_only = bool(external_engine and acquisition.get('work_id') in restricted_works)
+        acquisition['semantic_status'] = (
+            'skipped_local_only' if is_skipped_local_only
+            else 'pending' if approved else 'pending_engine_review'
+        )
         for key in ('semantic_engine', 'semantic_generation', 'semantic_exact_generation',
                     'semantic_empty_file_ids', 'semantic_limitations'):
             acquisition.pop(key, None)
-        if approved:
+        if approved and not is_skipped_local_only:
             acquisition['semantic_engine'] = settings.get('engine')
-        if ready and text_ready:
+        if is_skipped_local_only:
+            acquisition['semantic_limitations'] = [
+                'Skipped from external semantic indexing because the AI processing permission store could not be verified.'
+                if permission_store_unreadable
+                else 'Skipped from external semantic indexing because this source is marked local-only (AI processing permission).'
+            ]
+        elif ready and text_ready:
             current_files = True
             for file in files:
                 binding = covered.get(file['id'])
@@ -987,12 +1087,65 @@ def _build_settings(lib, engine, current):
 def status(lib):
     """A cheap coverage check; no source reads, tokenizer loads, or API calls."""
     settings = _settings(lib)
+    catalog = lib._catalog()
+    total_works = set(catalog.get('works', {}))
+    permission_store_unavailable = False
+    try:
+        restricted_works = local_only_work_ids(lib, catalog=catalog)
+    except (OSError, ValueError):
+        # Fail closed on unreadable permission state so local exact search and status remain usable.
+        restricted_works = set(total_works)
+        permission_store_unavailable = True
+    restricted_files = (
+        {
+            fid
+            for fid, rec in catalog.get('files', {}).items()
+            if isinstance(rec, dict) and isinstance(rec.get('work_id'), str) and rec['work_id'] in restricted_works
+        }
+        if restricted_works
+        else set()
+    )
+    root = _root(lib)
     if not settings.get('enabled') or not settings.get('full_build_approved'):
         retained = read_json(lib.state / 'semantic.json', {'coverage_books': 0, 'engine': None})
+        engine = settings.get('engine')
+        effective_engine = engine or retained.get('engine')
+        external = is_external_semantic_engine(effective_engine)
+        skipped_works = restricted_works if external else set()
+        eligible_works = total_works - skipped_works
+        skipped_files = sum(
+            1 for fid, rec in catalog.get('files', {}).items()
+            if rec.get('available') and rec.get('state') == 'ready' and fid in (restricted_files if external else set())
+        )
+        try:
+            with semantic_reader(root, create=False):
+                active = _current(lib)
+        except (ValueError, OSError):
+            active = {}
+        if active and active.get('engine') == retained.get('engine'):
+            active_works = _generation_work_ids(active, allow_empty=not bool(active.get('windows')))
+            if active_works is not None:
+                retained_coverage = len(active_works & eligible_works)
+            else:
+                retained_coverage = min(len(eligible_works), max(0, int(retained.get('coverage_books') or 0)))
+        else:
+            retained_coverage = min(len(eligible_works), max(0, int(retained.get('coverage_books') or 0)))
+        eligible_unindexed = max(0, len(eligible_works) - retained_coverage)
         return {**retained, 'state': 'disabled' if settings.get('disabled_at') else 'awaiting_engine_selection',
-                'enabled': False, 'engine': settings.get('engine'), 'pending': False}
-    root = _root(lib)
+                'enabled': False, 'engine': engine, 'pending': False,
+                'coverage_books': retained_coverage,
+                'total_books': len(total_works),
+                'eligible_books': len(eligible_works),
+                'eligible_unindexed_books': eligible_unindexed,
+                'local_only_books': len(restricted_works),
+                'local_only_skipped_books': len(skipped_works),
+                'local_only_skipped_files': skipped_files,
+                **({'permission_store_unavailable': True} if permission_store_unavailable else {})}
     engine = settings.get('engine')
+    external = is_external_semantic_engine(engine)
+    skipped_works = restricted_works if external else set()
+    skipped_file_set = restricted_files if external else set()
+    eligible_works = total_works - skipped_works
     try:
         with semantic_reader(root, create=False):
             active = _current(lib)
@@ -1001,20 +1154,52 @@ def status(lib):
     except (ValueError, OSError):
         active, matching, available = {}, False, False
     current_generation = lib._active().get('generation')
-    catalog = lib._catalog()
     eligible = {fid: record for fid, record in catalog.get('files', {}).items()
-                if record.get('available') and record.get('state') == 'ready'}
+                if record.get('available') and record.get('state') == 'ready' and fid not in skipped_file_set}
     bindings = active.get('authorized_files', active.get('files', {}))
     excluded = sorted(fid for fid, record in eligible.items()
                       if bindings.get(fid, {}).get('sha256') != record.get('sha256')) if active.get('source_scope') == 'intake' else []
-    pending = not available or active.get('exact_generation') != current_generation or bool(excluded)
+    indexed_works_opt = (
+        _generation_work_ids(active, allow_empty=not bool(active.get('windows')))
+        if available
+        else set()
+    )
+    unknown_indexed = available and indexed_works_opt is None
+    indexed_works = indexed_works_opt or set()
+    indexed_eligible = indexed_works & eligible_works
+    stale_restricted = bool(indexed_works & skipped_works) or (unknown_indexed and bool(skipped_works))
+    valid_excluded = _valid_work_id_set(active.get('excluded_local_only_work_ids', []), allow_empty=True)
+    excluded_changed = (
+        available
+        and external
+        and active.get('source_scope', 'whole_library') == 'whole_library'
+        and (valid_excluded is None or sorted(skipped_works) != sorted(valid_excluded))
+    )
+    pending = (
+        not available
+        or unknown_indexed
+        or active.get('exact_generation') != current_generation
+        or bool(excluded)
+        or stale_restricted
+        or excluded_changed
+    )
     progress = read_json(root / 'progress.json', {})
+    skipped_files_count = sum(
+        1 for fid, rec in catalog.get('files', {}).items()
+        if rec.get('available') and rec.get('state') == 'ready' and fid in skipped_file_set
+    )
     result = {'state': 'pending_update' if pending else 'ready', 'engine': engine,
+              **({'permission_store_unavailable': True} if permission_store_unavailable else {}),
               'scope': active.get('scope', 'whole library') if available else 'whole library',
               'source_scope': active.get('source_scope', 'whole_library') if available else None,
               'excluded_source_files': len(excluded), 'full_build_approved': True,
-              'coverage_books': active.get('coverage_books', 0) if available else 0,
-              'total_books': len(catalog.get('works', {})),
+              'coverage_books': len(indexed_eligible) if available else 0,
+              'total_books': len(total_works),
+              'eligible_books': len(eligible_works),
+              'eligible_unindexed_books': len(eligible_works - indexed_eligible) if available else len(eligible_works),
+              'local_only_books': len(restricted_works),
+              'local_only_skipped_books': len(skipped_works),
+              'local_only_skipped_files': skipped_files_count,
               'windows': active.get('windows', 0) if available else 0,
               'exact_generation': current_generation,
               'indexed_generation': active.get('exact_generation') if matching else None,
@@ -1158,10 +1343,19 @@ def _snapshot_identity(lib, config, *, allowed_file_ids=None, source_bindings=No
         if db_path.is_symlink() or not db_path.is_file():
             raise ValueError('Build the exact-text index before semantic indexing.')
     cat = lib._catalog()
+    external = is_external_semantic_engine(config.get('engine'))
+    restricted_works = local_only_work_ids(lib, catalog=cat) if external else set()
+    restricted_files = local_only_file_ids(lib, catalog=cat, restricted_works=restricted_works) if external else set()
     windowing_ver = 2 if config.get('window_tokenizer') == openai_windowing.TOKENIZER else 1
     identity: dict[str, Any] = {'exact_generation': generation, 'config': config, 'windowing': windowing_ver}
+    if restricted_works:
+        identity['excluded_local_only_work_ids'] = sorted(restricted_works)
     if allowed_file_ids is not None:
         allowed_file_ids = sorted(set(allowed_file_ids))
+        if external and (set(allowed_file_ids) & restricted_files):
+            raise ExternalAIProhibitedError(
+                'Cannot include local-only source files in an external semantic snapshot.'
+            )
         source_bindings = (
             source_bindings
             if source_bindings is not None
@@ -1179,7 +1373,7 @@ def _snapshot_identity(lib, config, *, allowed_file_ids=None, source_bindings=No
     if expected_generation is not None and lib._active().get('generation') != expected_generation:
         raise ExactGenerationChanged('The exact index changed before semantic indexing started; retry to check disk space against the current exact index.')
     snapshot_id = provider.canonical_hash(identity)
-    return generation, cat, windowing_ver, allowed_file_ids, source_bindings, snapshot_id
+    return generation, cat, windowing_ver, allowed_file_ids, source_bindings, snapshot_id, restricted_works, restricted_files
 
 
 def _segment_passage(
@@ -1312,6 +1506,22 @@ def _iter_work_windows(
             local_ord += 1
 
 
+class _ResolvedAllowedFiles(set):
+    """Precomputed allowed file-ID set with snapshot restricted files already excluded."""
+
+
+def _effective_allowed_files(
+    cat: dict[str, Any],
+    allowed: set[str] | None,
+    restricted_files: set[str],
+) -> set[str] | None:
+    if not restricted_files:
+        return allowed
+    if allowed is not None:
+        return _ResolvedAllowedFiles(allowed - restricted_files)
+    return _ResolvedAllowedFiles(set(cat.get('files', ())) - restricted_files)
+
+
 def _load_verified_rebuilt_work_passages(
     lib,
     snapshot: dict[str, Any],
@@ -1327,18 +1537,26 @@ def _load_verified_rebuilt_work_passages(
     config_hash = provider.canonical_hash(config)
     windowing_ver = 2 if config.get('window_tokenizer') == openai_windowing.TOKENIZER else 1
     active_cat = lib._catalog() if cat is None else cat
+    if isinstance(allowed, _ResolvedAllowedFiles) or not snapshot.get('excluded_local_only_file_ids'):
+        resolved_allowed = allowed
+    else:
+        resolved_allowed = _effective_allowed_files(
+            active_cat,
+            allowed,
+            set(snapshot.get('excluded_local_only_file_ids', ())),
+        )
     if source is None:
         with lib._db() as opened_source:
             _assert_source_exact_generation(opened_source, snapshot['exact_generation'], during_processing=True)
             is_sharded_exact = bool(getattr(opened_source, 'is_sharded', False))
             eligible_passages, _ = _load_eligible_work_passages(
-                opened_source, is_sharded_exact, active_cat, wid, allowed
+                opened_source, is_sharded_exact, active_cat, wid, resolved_allowed
             )
     else:
         _assert_source_exact_generation(source, snapshot['exact_generation'], during_processing=True)
         is_sharded_exact = bool(getattr(source, 'is_sharded', False))
         eligible_passages, _ = _load_eligible_work_passages(
-            source, is_sharded_exact, active_cat, wid, allowed
+            source, is_sharded_exact, active_cat, wid, resolved_allowed
         )
     work_sig = _compute_work_semantic_signature(config_hash, windowing_ver, wid, eligible_passages)
     if work_sig != plan['work_signature']:
@@ -1361,7 +1579,16 @@ def _plan_sharded_snapshot(
     on_rebuilt_window=None,
 ):
     """Plan per-work shard reuse vs incremental segmentation without retaining window text."""
-    generation, cat, windowing_ver, allowed_file_ids, source_bindings, snapshot_id = _snapshot_identity(
+    (
+        generation,
+        cat,
+        windowing_ver,
+        allowed_file_ids,
+        source_bindings,
+        snapshot_id,
+        restricted_works,
+        restricted_files,
+    ) = _snapshot_identity(
         lib,
         config,
         allowed_file_ids=allowed_file_ids,
@@ -1375,6 +1602,7 @@ def _plan_sharded_snapshot(
         fid: {'sha256': record['sha256']}
         for fid, record in cat['files'].items()
         if record.get('available') and record.get('state') == 'ready'
+        and fid not in restricted_files
         and (allowed is None or fid in allowed)
     }
     work_auth_files: dict[str, dict[str, dict[str, str]]] = {}
@@ -1399,6 +1627,7 @@ def _plan_sharded_snapshot(
 
     tokenizer_box: list[Any] = [None]
     work_plans: list[dict[str, Any]] = []
+    effective_allowed = _effective_allowed_files(cat, allowed, restricted_files)
     with lib._db() as source:
         is_sharded_exact = bool(getattr(source, 'is_sharded', False))
         _assert_source_exact_generation(source, expected_generation, during_processing=False)
@@ -1409,6 +1638,8 @@ def _plan_sharded_snapshot(
             else sorted(row[0] for row in source.execute('SELECT id FROM works'))
         )
         for wid in work_ids_ordered:
+            if wid in restricted_works:
+                continue
             w_auth = work_auth_files.get(wid, {})
             exact_entry = exact_manifest['works'].get(wid) if exact_manifest else None
             if exact_entry is not None and exact_entry.get('nonboilerplate_passages', 0) == 0:
@@ -1431,7 +1662,7 @@ def _plan_sharded_snapshot(
                 continue
 
             eligible_passages, work_file_ids = _load_eligible_work_passages(
-                source, is_sharded_exact, cat, wid, allowed
+                source, is_sharded_exact, cat, wid, effective_allowed
             )
             if not eligible_passages:
                 continue
@@ -1510,6 +1741,8 @@ def _plan_sharded_snapshot(
         'files': {fid: all_files[fid] for fid in sorted(all_files)},
         'allowed_file_ids': allowed_file_ids,
         'authorized_files': authorized_files,
+        'excluded_local_only_work_ids': sorted(restricted_works),
+        'excluded_local_only_file_ids': sorted(restricted_files),
         'source_scope': 'whole_library' if allowed_file_ids is None else 'intake',
         'created_at': now(),
     }
@@ -1542,7 +1775,16 @@ def _snapshot(
             expected_generation=expected_generation,
             on_rebuilt_window=on_rebuilt_window,
         )
-    generation, cat, _windowing_ver, allowed_file_ids, source_bindings, snapshot_id = _snapshot_identity(
+    (
+        generation,
+        cat,
+        _windowing_ver,
+        allowed_file_ids,
+        source_bindings,
+        snapshot_id,
+        restricted_works,
+        restricted_files,
+    ) = _snapshot_identity(
         lib,
         config,
         allowed_file_ids=allowed_file_ids,
@@ -1573,6 +1815,7 @@ def _snapshot(
         allowed = set(allowed_file_ids) if allowed_file_ids is not None else None
         authorized_files = {fid: {'sha256': record['sha256']} for fid, record in cat['files'].items()
                             if record.get('available') and record.get('state') == 'ready'
+                            and fid not in restricted_files
                             and (allowed is None or fid in allowed)}
         works = set()
         files = set()
@@ -1582,7 +1825,7 @@ def _snapshot(
                 if expected_generation is not None and source.generation != expected_generation:
                     raise ExactGenerationChanged('The exact index changed before semantic indexing started; retry to check disk space against the current exact index.')
                 def _iter_passages():
-                    for _wid, shard_db in source.iter_work_shards(sorted(source.work_order)):
+                    for _wid, shard_db in source.iter_work_shards(sorted(w for w in source.work_order if w not in restricted_works)):
                         yield from shard_db.execute(
                             'SELECT p.*, w.title FROM passages p JOIN works w ON w.id=p.work_id '
                             'WHERE p.boilerplate=0 ORDER BY p.ordinal'
@@ -1595,8 +1838,12 @@ def _snapshot(
                         raise ExactGenerationChanged('The exact index changed before semantic indexing started; retry to check disk space against the current exact index.')
                 passage_iter = source.execute('SELECT p.*, w.title FROM passages p JOIN works w ON w.id=p.work_id WHERE p.boilerplate=0 ORDER BY p.work_id,p.ordinal')
             for p in passage_iter:
+                if p['work_id'] in restricted_works:
+                    continue
                 data = json.loads(p['data'])
                 file_ids = data['file_ids']
+                if restricted_files and (set(file_ids) & restricted_files):
+                    continue
                 if allowed is not None and not set(file_ids).issubset(allowed):
                     continue
                 if any(not cat['files'].get(fid, {}).get('available') or cat['files'][fid].get('state') != 'ready' for fid in file_ids):
@@ -1618,6 +1865,8 @@ def _snapshot(
                 'exact_generation': generation, 'config': config, 'windows': counter,
                 'work_ids': sorted(works), 'files': {fid: {'sha256': cat['files'][fid]['sha256']} for fid in sorted(files)},
                 'allowed_file_ids': allowed_file_ids, 'authorized_files': authorized_files,
+                'excluded_local_only_work_ids': sorted(restricted_works),
+                'excluded_local_only_file_ids': sorted(restricted_files),
                 'source_scope': 'whole_library' if allowed_file_ids is None else 'intake',
                 'created_at': now()}
     _validate_files(lib, metadata)
@@ -1761,9 +2010,16 @@ def _merge_intake_scope(lib, file_ids, current, engine, source_bindings=None):
         return None, None
     if not isinstance(file_ids, (list, tuple, set, frozenset)) or any(not isinstance(fid, str) for fid in file_ids):
         raise ValueError('An intake semantic scope must contain explicit source file identifiers.')
-    catalog = lib._catalog()['files']
+    full_catalog = lib._catalog()
+    catalog = full_catalog['files']
     if any(fid not in catalog for fid in file_ids):
         raise ValueError('An authorized semantic source is no longer in the catalog.')
+    external = is_external_semantic_engine(engine)
+    restricted_files = local_only_file_ids(lib, catalog=full_catalog) if external else set()
+    if external and (set(file_ids) & restricted_files):
+        raise ExternalAIProhibitedError(
+            'Cannot send local-only source files to an external semantic provider.'
+        )
     expected = source_bindings if source_bindings is not None else {fid: {'sha256': catalog[fid].get('sha256')} for fid in file_ids}
     if not isinstance(expected, dict) or set(expected) != set(file_ids):
         raise ValueError('Every authorized semantic source needs its original hash binding.')
@@ -1776,12 +2032,23 @@ def _merge_intake_scope(lib, file_ids, current, engine, source_bindings=None):
         bindings[fid] = {'sha256': binding['sha256']}
     # Reuse already-published permission only for the same provider and exact
     # same source bytes. Retain these bindings through snapshot construction.
-    prior_bindings = current.get('authorized_files', current.get('files', {})) if current.get('engine') == engine else {}
-    for fid, binding in prior_bindings.items():
-        record = catalog.get(fid, {})
-        if (record.get('sha256') == binding.get('sha256') and record.get('available')
-                and record.get('state') == 'ready'):
-            bindings[fid] = {'sha256': binding['sha256']}
+    prior_sources = []
+    if current.get('engine') == engine:
+        for key in ('files', 'authorized_files'):
+            raw_map = current.get(key)
+            if isinstance(raw_map, dict):
+                prior_sources.append(raw_map)
+    for source_map in prior_sources:
+        for fid, binding in source_map.items():
+            if not isinstance(fid, str) or not fid or not isinstance(binding, dict) or fid in restricted_files:
+                continue
+            sha = binding.get('sha256')
+            if not isinstance(sha, str) or not sha:
+                continue
+            record = catalog.get(fid, {})
+            if (record.get('sha256') == sha and record.get('available')
+                    and record.get('state') == 'ready'):
+                bindings[fid] = {'sha256': sha}
     return sorted(bindings), bindings
 
 
@@ -1890,14 +2157,33 @@ def estimate_update_disk(
             lib, allowed_file_ids, current, selected_engine, source_bindings
         )
 
+    cat = lib._catalog()
+    external = is_external_semantic_engine(selected_engine)
+    restricted_works = local_only_work_ids(lib, catalog=cat) if external else set()
+    restricted_files = local_only_file_ids(lib, catalog=cat, restricted_works=restricted_works) if external else set()
+    current_excluded = sorted(restricted_works)
+    current_excluded_files = sorted(restricted_files)
+    current_indexed_works = _generation_work_ids(current, allow_empty=not bool(current.get('windows')))
+    current_excluded_valid = _valid_work_id_set(current.get('excluded_local_only_work_ids', []), allow_empty=True)
+    current_excluded_files_valid = _valid_work_id_set(current.get('excluded_local_only_file_ids', []), allow_empty=True)
+    current_auth_files = _generation_authorized_files(current)
+
     # When not forced and all published artifacts are intact for the matching exact
     # generation and scope, build_index(force=False) returns unchanged without opening
     # content.sqlite3 or rewriting shards.
     if (
         not force
         and current_ready
+        and current_indexed_works is not None
+        and current_excluded_valid is not None
+        and current_excluded_files_valid is not None
+        and current_auth_files is not None
         and current.get('exact_generation') == exact_active.get('generation')
         and current.get('allowed_file_ids') == allowed_file_ids
+        and sorted(current_excluded_valid) == current_excluded
+        and sorted(current_excluded_files_valid) == current_excluded_files
+        and not (current_indexed_works & restricted_works)
+        and not (current_auth_files & restricted_files)
         and (allowed_file_ids is None or current.get('authorized_files') == source_bindings)
     ):
         shared_existing = (
@@ -1917,12 +2203,12 @@ def estimate_update_disk(
             'estimated_peak_disk_bytes': 0,
         }
 
-    cat = lib._catalog()
     allowed = set(allowed_file_ids) if allowed_file_ids is not None else None
     authorized_files = {
         fid: {'sha256': record['sha256']}
         for fid, record in cat.get('files', {}).items()
         if record.get('available') and record.get('state') == 'ready'
+        and fid not in restricted_files
         and (allowed is None or fid in allowed)
     }
     work_auth_files: dict[str, dict[str, dict[str, str]]] = {}
@@ -1987,6 +2273,8 @@ def estimate_update_disk(
         legacy_bindings = current.get('files')
 
     for wid, wmeta in sorted(exact_works_meta.items()):
+        if wid in restricted_works:
+            continue
         nonbp = int(wmeta.get('nonboilerplate_passages', 0))
         if nonbp <= 0:
             continue
@@ -2066,7 +2354,8 @@ def estimate_update_disk(
                 current_ready
                 and not sharded_current
                 and current.get('exact_generation') == exact_active.get('generation')
-                and wid in set(current.get('work_ids', ()))
+                and current_indexed_works is not None
+                and wid in current_indexed_works
                 and isinstance(legacy_bindings, dict)
                 and all(
                     isinstance(binding.get('sha256'), str)
@@ -2111,7 +2400,12 @@ def estimate_update_disk(
     sharded_fids = [fid for wid in target_work_ids for fid in work_auth_files.get(wid, ())]
     sharded_fid_set = set(sharded_fids)
     empty_fids = [fid for fid in authorized_files if fid not in sharded_fid_set]
-    est_manifest_bytes = _estimate_sharded_manifest_bytes(total_target_works, sharded_fids, empty_fids)
+    est_manifest_bytes = _estimate_sharded_manifest_bytes(
+        total_target_works,
+        sharded_fids,
+        empty_fids,
+        excluded_ids=(*restricted_works, *restricted_files),
+    )
     estimated_written_bytes = est_new_shards_bytes + est_manifest_bytes
     shard_build_peak = est_new_shards_bytes + est_cache_growth_bytes + max_single_shard_db_bytes * 2
     publish_peak = est_new_shards_bytes + est_cache_growth_bytes + est_manifest_bytes * 2
@@ -2195,7 +2489,12 @@ def estimate_index(lib, *, engine=None):
             current = _current(lib)
             completed = settings.get('openai_initial_complete') or current.get('initial_build_completed') or (current.get('budget_scope') == 'initial' and current.get('source_scope', 'whole_library') == 'whole_library')
             scope = 'monthly' if completed else 'initial'
+            total_books = len(lib._catalog().get('works', {}))
+            skipped_books = len(snapshot.get('excluded_local_only_work_ids', []))
             return {'engine': engine, 'scope': scope, 'windows': snapshot['windows'], 'coverage_books': len(snapshot['work_ids']),
+                    'total_books': total_books,
+                    'eligible_books': max(0, total_books - skipped_books),
+                    'local_only_skipped_books': skipped_books,
                     'uncached_unique_windows': count, 'uncached_tokens': tokens,
                     'estimated_api_dollars': round(tokens * .13 / 1_000_000, 6) if engine == 'openai' else 0,
                     'estimated_peak_disk_bytes': disk_estimate['estimated_peak_disk_bytes'],
@@ -2471,16 +2770,55 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
             allowed_file_ids, source_bindings = _merge_intake_scope(
                 lib, orig_allowed_file_ids, current, engine, orig_source_bindings
             )
+            if is_external_semantic_engine(engine):
+                initial_cat = lib._catalog()
+                current_restricted_works = local_only_work_ids(lib, catalog=initial_cat)
+                current_restricted_files = local_only_file_ids(
+                    lib, catalog=initial_cat, restricted_works=current_restricted_works
+                )
+                current_excluded = sorted(current_restricted_works)
+            else:
+                current_restricted_works = set()
+                current_restricted_files = set()
+                current_excluded = []
+            current_indexed_works = _generation_work_ids(current, allow_empty=not bool(current.get('windows')))
+            current_excluded_valid = _valid_work_id_set(current.get('excluded_local_only_work_ids', []), allow_empty=True)
+            current_excluded_files_valid = _valid_work_id_set(current.get('excluded_local_only_file_ids', []), allow_empty=True)
+            current_auth_files = _generation_authorized_files(current)
             if (not force and current.get('engine') == engine
+                    and current_indexed_works is not None
+                    and current_excluded_valid is not None
+                    and current_excluded_files_valid is not None
+                    and current_auth_files is not None
                     and current.get('exact_generation') == lib._active().get('generation')
                     and current.get('allowed_file_ids') == allowed_file_ids
+                    and sorted(current_excluded_valid) == current_excluded
+                    and sorted(current_excluded_files_valid) == sorted(current_restricted_files)
+                    and not (current_indexed_works & current_restricted_works)
+                    and not (current_auth_files & current_restricted_files)
                     and (allowed_file_ids is None or current.get('authorized_files') == source_bindings)):
                 if _generation_ready(root, current):
                     unchanged_result = None
                     with writer(lib.state):
-                        if current.get('exact_generation') == lib._active().get('generation'):
+                        cat = lib._catalog()
+                        live_restricted_works = (
+                            local_only_work_ids(lib, catalog=cat)
+                            if is_external_semantic_engine(engine)
+                            else set()
+                        )
+                        live_restricted_files = (
+                            local_only_file_ids(lib, catalog=cat, restricted_works=live_restricted_works)
+                            if is_external_semantic_engine(engine)
+                            else set()
+                        )
+                        if (
+                            current.get('exact_generation') == lib._active().get('generation')
+                            and sorted(current_excluded_valid) == sorted(live_restricted_works)
+                            and sorted(current_excluded_files_valid) == sorted(live_restricted_files)
+                            and not (current_indexed_works & live_restricted_works)
+                            and not (current_auth_files & live_restricted_files)
+                        ):
                             _validate_files(lib, current)
-                            cat = lib._catalog()
                             if refresh_acquisition_statuses(lib, cat, published=current):
                                 atomic_json(lib.state / 'catalog.json', cat)
                             existing_shared = (
@@ -2618,6 +2956,11 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                         phase2_source, snapshot['exact_generation'], during_processing=True
                     )
                     phase2_cat = lib._catalog()
+                    phase2_effective_allowed = _effective_allowed_files(
+                        phase2_cat,
+                        allowed_set,
+                        set(snapshot.get('excluded_local_only_file_ids', ())),
+                    )
                     for plan in rebuilt_plans:
                         if (lib._active() or {}).get('generation') != snapshot['exact_generation']:
                             raise ValueError(
@@ -2628,7 +2971,7 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                             snapshot,
                             plan,
                             config,
-                            allowed_set,
+                            phase2_effective_allowed,
                             source=phase2_source,
                             cat=phase2_cat,
                         )
@@ -2698,12 +3041,18 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
             with contextlib.ExitStack() as phase3_stack:
                 phase3_source = None
                 phase3_cat = None
+                phase3_effective_allowed = allowed_set
                 if rebuilt_plans:
                     phase3_source = phase3_stack.enter_context(lib._db())
                     _assert_source_exact_generation(
                         phase3_source, snapshot['exact_generation'], during_processing=True
                     )
                     phase3_cat = lib._catalog()
+                    phase3_effective_allowed = _effective_allowed_files(
+                        phase3_cat,
+                        allowed_set,
+                        set(snapshot.get('excluded_local_only_file_ids', ())),
+                    )
                 for plan in work_plans:
                     wid = plan['work_id']
                     work_order.append(wid)
@@ -2722,7 +3071,7 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                             snapshot,
                             plan,
                             config,
-                            allowed_set,
+                            phase3_effective_allowed,
                             source=phase3_source,
                             cat=phase3_cat,
                         )
@@ -2748,11 +3097,14 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                         max_transient_bytes = max(max_transient_bytes, transient)
                         rebuilt_windows += int(entry['windows'])
 
-            prev_work_ids = set(current.get('works', ())) if is_sharded_generation(current) else set(current.get('work_ids', ()))
+            prev_work_ids = _generation_work_ids(current, allow_empty=True) or set()
             removed_works = len(prev_work_ids - set(works_entries))
             cache_growth_bytes = max(0, _dir_logical_bytes(cache_dir) - cache_bytes_before)
 
             after = Budget(lib.state).report()
+            total_books = len(lib._catalog()['works'])
+            skipped_books = len(snapshot.get('excluded_local_only_work_ids', []))
+            eligible_books = max(0, total_books - skipped_books)
             info = {
                 **snapshot,
                 **config,
@@ -2763,7 +3115,9 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                 'engine': engine,
                 'scope': 'whole library' if allowed_file_ids is None else 'authorized intake sources',
                 'coverage_books': len(works_entries),
-                'total_books': len(lib._catalog()['works']),
+                'total_books': total_books,
+                'eligible_books': eligible_books,
+                'local_only_skipped_books': skipped_books,
                 'work_order': work_order,
                 'works': works_entries,
                 'built_at': now(),
@@ -2795,6 +3149,34 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                 _approved(lib, engine)
                 if lib._active().get('generation') != snapshot['exact_generation']:
                     raise ValueError('The exact index changed during semantic processing. Cached vectors are safe; resume to publish a current index.')
+                if is_external_semantic_engine(engine):
+                    live_cat = lib._catalog()
+                    live_restricted_works = local_only_work_ids(lib, catalog=live_cat)
+                    snapshot_excluded = set(snapshot.get('excluded_local_only_work_ids', ()))
+                    live_restricted_files = local_only_file_ids(
+                        lib, catalog=live_cat, restricted_works=live_restricted_works
+                    )
+                    snapshot_excluded_files = set(snapshot.get('excluded_local_only_file_ids', ()))
+                    snapshot_authorized_files = (
+                        set(snapshot.get('authorized_files', ()))
+                        | set(snapshot.get('files', ()))
+                    )
+                    if (
+                        (set(works_entries) & live_restricted_works)
+                        or (snapshot_authorized_files & live_restricted_files)
+                        or (live_restricted_works - snapshot_excluded)
+                        or (live_restricted_files - snapshot_excluded_files)
+                    ):
+                        raise ExternalAIProhibitedError(
+                            'Cannot publish external semantic generation because a source was marked local-only during the build.'
+                        )
+                    if (
+                        live_restricted_works != snapshot_excluded
+                        or live_restricted_files != snapshot_excluded_files
+                    ):
+                        raise SemanticPermissionChanged(
+                            'Source AI permissions changed during semantic processing. Cached vectors are safe; resume to publish a current index.'
+                        )
                 _validate_files(lib, snapshot)
                 _ensure_readers_lock(root)
                 manifest_path = folder / 'generation.json'
@@ -2827,7 +3209,7 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
                 if engine == 'openai' and info['initial_build_completed']:
                     cfg['semantic']['openai_initial_complete'] = True
                     atomic_json(lib.state / 'config.json', cfg)
-                atomic_json(lib.state / 'semantic.json', {'state': 'ready', 'engine': engine, 'full_build_approved': True, 'scope': info['scope'], 'coverage_books': info['coverage_books'], 'total_books': info['total_books'], 'windows': info['windows'], 'generation': generation})
+                atomic_json(lib.state / 'semantic.json', {'state': 'ready', 'engine': engine, 'full_build_approved': True, 'scope': info['scope'], 'coverage_books': info['coverage_books'], 'total_books': info['total_books'], 'eligible_books': info['eligible_books'], 'local_only_skipped_books': info['local_only_skipped_books'], 'windows': info['windows'], 'generation': generation})
                 cat = lib._catalog()
                 if refresh_acquisition_statuses(lib, cat, published=info):
                     atomic_json(lib.state / 'catalog.json', cat)
@@ -2853,6 +3235,19 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
             cache.close()
 
 
+def _assert_batch_external_allowed(lib, rows):
+    restricted_files = local_only_file_ids(lib)
+    for _, _, ids in rows:
+        if not ids:
+            raise ExternalAIProhibitedError(
+                'Stopped external semantic embedding because a window batch is missing source file bindings.'
+            )
+        if restricted_files and any(fid in restricted_files for fid in ids):
+            raise ExternalAIProhibitedError(
+                'Stopped external semantic embedding because a source in this batch is marked local-only.'
+            )
+
+
 def _embed_batch(lib, engine, snapshot, cache, config, batch, scope, *, should_continue=None):
     _approved(lib, engine)
     _validate_files(lib, snapshot, {fid for _, _, ids in batch for fid in ids})
@@ -2860,10 +3255,13 @@ def _embed_batch(lib, engine, snapshot, cache, config, batch, scope, *, should_c
         raise ValueError('The exact index changed during semantic processing; synchronize and resume.')
     texts = [row[1] for row in batch]
     if engine == 'local':
-        _continue_build(should_continue)
+        _continue_build(should_continue, engine=engine)
         vectors = provider.embed_local(texts)
         _put_vectors(cache, [row[0] for row in batch], vectors, config['dimensions'], 'full library')
         return
+    # Defense-in-depth: recheck live source AI permissions immediately before
+    # every external provider call in case a source became local-only mid-build.
+    _assert_batch_external_allowed(lib, batch)
     # Larger requests amortize network overhead. A conservative token boundary
     # still protects unusual multilingual windows from aggregate API limits.
     import tiktoken
@@ -2872,16 +3270,32 @@ def _embed_batch(lib, engine, snapshot, cache, config, batch, scope, *, should_c
     for row in batch:
         tokens = len(encoding.encode(row[1], disallowed_special=()))
         if part and token_count + tokens > 250_000:
-            _continue_build(should_continue)
+            _continue_build(should_continue, engine=engine)
             _approved(lib, engine)
-            vectors = provider.embed_openai(lib.state, [r[1] for r in part], scope=scope)
+            _assert_batch_external_allowed(lib, part)
+            part_files = sorted({fid for _, _, ids in part for fid in ids})
+            vectors = provider.dispatch_embed_openai(
+                provider.embed_openai,
+                lib.state,
+                [r[1] for r in part],
+                scope=scope,
+                source_file_ids=part_files,
+            )
             _put_vectors(cache, [r[0] for r in part], vectors, config['dimensions'], 'full library')
             part = []; token_count = 0
         part.append(row); token_count += tokens
     if part:
-        _continue_build(should_continue)
+        _continue_build(should_continue, engine=engine)
         _approved(lib, engine)
-        vectors = provider.embed_openai(lib.state, [r[1] for r in part], scope=scope)
+        _assert_batch_external_allowed(lib, part)
+        part_files = sorted({fid for _, _, ids in part for fid in ids})
+        vectors = provider.dispatch_embed_openai(
+            provider.embed_openai,
+            lib.state,
+            [r[1] for r in part],
+            scope=scope,
+            source_file_ids=part_files,
+        )
         _put_vectors(cache, [r[0] for r in part], vectors, config['dimensions'], 'full library')
 
 
@@ -2910,21 +3324,34 @@ def search(lib, query, *, limit=60):
         return _search(lib, query, limit=limit)
 
 
-def _search_sharded(lib, root: Path, info: dict[str, Any], engine: str, config: dict[str, Any], expected_dimensions: int, query: str, limit: int):
+def _search_sharded(
+    lib,
+    root: Path,
+    info: dict[str, Any],
+    engine: str,
+    config: dict[str, Any],
+    expected_dimensions: int,
+    query: str,
+    limit: int,
+    *,
+    restricted_works: set[str] | None = None,
+):
     try:
         validated = validate_sharded_manifest(info)
     except ValueError:
         raise ValueError('The semantic index is unavailable; rebuild it. Exact search remains available.') from None
     works = validated['works']
     work_order = validated.get('work_order') or sorted(works)
-    if not works or not validated['windows']:
+    restricted = restricted_works or set()
+    eligible_work_order = [wid for wid in work_order if wid not in restricted]
+    if not eligible_work_order or not validated['windows']:
         return []
 
     from usearch.index import Index
 
-    # Validate EVERY shard file, checksum, SQLite windows map, and USearch header BEFORE spending any query embedding call.
+    # Validate EVERY eligible shard file, checksum, SQLite windows map, and USearch header BEFORE spending any query embedding call.
     shard_specs: list[tuple[str, Path, Path, int]] = []
-    for wid in work_order:
+    for wid in eligible_work_order:
         entry = works[wid]
         try:
             idx_path = _safe_path(root, entry['index_file'])
@@ -2949,7 +3376,7 @@ def _search_sharded(lib, root: Path, info: dict[str, Any], engine: str, config: 
     limit = max(1, min(int(limit), 200))
     per_shard_k = max(100, limit * 5)
 
-    # Search each work shard (releasing mmap immediately) and merge globally by ascending cosine distance.
+    # Search each eligible work shard (releasing mmap immediately) and merge globally by ascending cosine distance.
     per_shard_hits: list[list[tuple[float, str, int]]] = []
     win_paths: dict[str, Path] = {}
     for wid, idx_path, win_path, w_count in shard_specs:
@@ -2976,6 +3403,8 @@ def _search_sharded(lib, root: Path, info: dict[str, Any], engine: str, config: 
     scope_label = validated.get('scope', 'whole library')
     try:
         for distance, wid, ordinal in heapq.merge(*per_shard_hits):
+            if wid in restricted:
+                continue
             wdb = open_dbs.get(wid)
             if wdb is None:
                 while len(open_dbs) >= MAX_OPEN_WINDOW_SHARDS:
@@ -2989,7 +3418,7 @@ def _search_sharded(lib, root: Path, info: dict[str, Any], engine: str, config: 
                 'SELECT passage_id,work_id,id,char_start,char_end FROM windows WHERE ordinal=?',
                 (ordinal,),
             ).fetchone()
-            if not row or row[0] in seen:
+            if not row or row[0] in seen or row[1] in restricted:
                 continue
             seen.add(row[0])
             try:
@@ -3030,8 +3459,26 @@ def _search(lib, query, *, limit=60):
         raise ValueError('The local model revision changed; rebuild semantic indexing.')
     if not info.get('windows'):
         return []
+    restricted_works = local_only_work_ids(lib) if is_external_semantic_engine(engine) else set()
     if is_sharded_generation(info):
-        return _search_sharded(lib, root, info, engine, config, expected_dimensions, query, limit)
+        return _search_sharded(
+            lib,
+            root,
+            info,
+            engine,
+            config,
+            expected_dimensions,
+            query,
+            limit,
+            restricted_works=restricted_works,
+        )
+    indexed_work_ids = _valid_work_id_set(info.get('work_ids'), allow_empty=False)
+    if indexed_work_ids is not None:
+        if restricted_works and not (indexed_work_ids - restricted_works):
+            return []
+        indexed_restricted_works = restricted_works & indexed_work_ids
+    else:
+        indexed_restricted_works = restricted_works
 
     index_path = _safe_path(root, info.get('index_file'))
     windows_path = _safe_path(root, info.get('windows_file'))
@@ -3044,26 +3491,51 @@ def _search(lib, query, *, limit=60):
             raise ValueError('The semantic index does not match its published generation; rebuild it.')
         q_vec = _query_vector(lib, root, engine, config, expected_dimensions, query)
         limit = max(1, min(int(limit), 200))
-        matches = index.search(q_vec, min(info['windows'], max(100, limit * 5)))
-        matched_pairs = [(int(m.key), float(m.distance)) for m in matches]
+        total_windows = info['windows']
+        candidate_k = min(total_windows, max(100, limit * 5))
+        best_by_passage: dict[str, dict] = {}
+        seen_ordinals: set[int] = set()
+        exact_fallback = False
+        with open_sqlite(windows_path.as_uri() + '?mode=ro', uri=True) as windows:
+            while True:
+                matches = index.search(q_vec, candidate_k, exact=True) if exact_fallback else index.search(q_vec, candidate_k)
+                for match in matches:
+                    ordinal = int(match.key)
+                    if ordinal in seen_ordinals:
+                        continue
+                    seen_ordinals.add(ordinal)
+                    row = windows.execute('SELECT passage_id,work_id,id,char_start,char_end FROM windows WHERE ordinal=?', (ordinal,)).fetchone()
+                    if not row or row[1] in restricted_works:
+                        continue
+                    passage_id = row[0]
+                    distance = float(match.distance)
+                    existing = best_by_passage.get(passage_id)
+                    if existing is not None and existing['distance'] <= distance:
+                        continue
+                    try:
+                        lib.read(passage_id, context=0, offset=row[3], max_chars=500)
+                    except ValueError:
+                        continue
+                    best_by_passage[passage_id] = {
+                        'passage_id': passage_id, 'work_id': row[1], 'window_id': row[2],
+                        'char_start': row[3], 'char_end': row[4],
+                        'distance': distance, 'scope': info.get('scope', 'whole library'),
+                    }
+                    if not indexed_restricted_works and len(best_by_passage) >= limit:
+                        break
+                if len(best_by_passage) >= limit or not indexed_restricted_works:
+                    break
+                if candidate_k >= total_windows:
+                    if exact_fallback:
+                        break
+                    exact_fallback = True
+                    best_by_passage.clear()
+                    seen_ordinals.clear()
+                    continue
+                candidate_k = min(total_windows, candidate_k * 2)
+        result = sorted(best_by_passage.values(), key=lambda item: item['distance'])[:limit]
     finally:
         index.reset()
-    seen = set(); result = []
-    with open_sqlite(windows_path.as_uri() + '?mode=ro', uri=True) as windows:
-        for ordinal, distance in matched_pairs:
-            row = windows.execute('SELECT passage_id,work_id,id,char_start,char_end FROM windows WHERE ordinal=?', (ordinal,)).fetchone()
-            if not row or row[0] in seen:
-                continue
-            seen.add(row[0])
-            try:
-                lib.read(row[0], context=0, offset=row[3], max_chars=500)
-            except ValueError:
-                continue
-            result.append({'passage_id': row[0], 'work_id': row[1], 'window_id': row[2],
-                           'char_start': row[3], 'char_end': row[4],
-                           'distance': distance, 'scope': info.get('scope', 'whole library')})
-            if len(result) >= limit:
-                break
     return result
 
 
@@ -3235,6 +3707,29 @@ def rollback_semantic_generation(lib, target_generation: str | None = None) -> d
             info, _ = _generation_info(root, folder)
             _verify_rollback_target(root, info, operations, expected_engine=approved_engine)
             _ensure_readers_lock(root)
+            cat = lib._catalog()
+            semantic_summary = None
+            if info.get('engine') in ('local', 'openai'):
+                total_works = set(cat.get('works', {}))
+                skipped_works = (
+                    local_only_work_ids(lib, catalog=cat)
+                    if is_external_semantic_engine(info['engine'])
+                    else set()
+                )
+                eligible_works = total_works - skipped_works
+                indexed_works = _generation_work_ids(info, allow_empty=True) or set()
+                semantic_summary = {
+                    'state': 'ready',
+                    'engine': info['engine'],
+                    'full_build_approved': True,
+                    'scope': info.get('scope', 'whole library'),
+                    'coverage_books': len(indexed_works & eligible_works),
+                    'total_books': len(total_works),
+                    'eligible_books': len(eligible_works),
+                    'local_only_skipped_books': len(skipped_works),
+                    'windows': info.get('windows', 0),
+                    'generation': info['generation'],
+                }
             # Preserve durable OpenAI initial-build completion from an outgoing whole-library
             # build if a prior crash prevented saving openai_initial_complete into config.json.
             outgoing_completed_initial = _generation_manifest_committed(
@@ -3246,21 +3741,8 @@ def rollback_semantic_generation(lib, target_generation: str | None = None) -> d
                     cfg['semantic']['openai_initial_complete'] = True
                     atomic_json(lib.state / 'config.json', cfg)
             atomic_json(pointer, info)
-            if info.get('engine') in ('local', 'openai'):
-                atomic_json(
-                    lib.state / 'semantic.json',
-                    {
-                        'state': 'ready',
-                        'engine': info['engine'],
-                        'full_build_approved': True,
-                        'scope': info.get('scope', 'whole library'),
-                        'coverage_books': info.get('coverage_books', len(info.get('work_ids', ()))),
-                        'total_books': info.get('total_books', len(lib._catalog().get('works', {}))),
-                        'windows': info.get('windows', 0),
-                        'generation': info['generation'],
-                    },
-                )
-            cat = lib._catalog()
+            if semantic_summary is not None:
+                atomic_json(lib.state / 'semantic.json', semantic_summary)
             if refresh_acquisition_statuses(lib, cat, published=info):
                 atomic_json(lib.state / 'catalog.json', cat)
             return info

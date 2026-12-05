@@ -8,7 +8,7 @@ import {
   type ReactNode,
 } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   apiAction,
   apiDownload,
@@ -30,6 +30,7 @@ import {
   type DataRecord,
   type SourceRange,
 } from '../components/SourceBlocks';
+import { AiPermissionPanel } from '../components/AiPermissionPanel';
 import { ReadAloudControls, useReadAloud } from '../components/ReadAloudControls';
 import { ReadingDisplayControls } from '../components/ReadingDisplayControls';
 import { fieldsSignature, newRequestId } from '../data';
@@ -641,12 +642,15 @@ function Outline({ outline, work }: { outline: DataRecord; work: DataRecord }) {
 }
 
 function BookContent({ data }: { data: DataRecord }) {
+  const [searchParams] = useSearchParams();
   const work = record(data.work);
   const profile = record(work.profile);
   const metadata = record(work.metadata);
+  const aiPermission = record(data.ai_permission ?? work.ai_processing_permission);
   const edition = text(work.edition) || text(metadata.edition);
   const year = text(work.year) || text(metadata.publication_year);
   const offset = number(data.section_offset);
+  const outlineOffset = number(record(data.outline).offset);
   return (
     <>
       <p className="breadcrumb">
@@ -765,6 +769,16 @@ function BookContent({ data }: { data: DataRecord }) {
           <p>
             <Link to={`/review/${encode(work.id)}`}>Review book citation details</Link>
           </p>
+          <AiPermissionPanel
+            entityId={text(work.id)}
+            actionPath={`/books/${encode(work.id)}/ai-permission`}
+            permission={aiPermission}
+            extraFields={{
+              section_offset: searchParams.get('section_offset') ?? String(offset),
+              outline_offset: searchParams.get('outline_offset') ?? String(outlineOffset),
+            }}
+            headingLevel="h3"
+          />
           {array(work.files).length > 0 && (
             <details>
               <summary>Local source files</summary>

@@ -76,7 +76,7 @@ def _legacy_paid_authorization(state, config=None):
 def is_existing_library(lib):
     """Data-preservation detection is deliberately broader than paid consent."""
     return any((lib.state / name).exists() for name in
-               ('catalog.json', 'current.json', 'taxonomy.json', 'costs.jsonl', 'defaults-initialized.json')) or any((lib.state / 'intakes').glob('*.json'))
+               ('catalog.json', 'current.json', 'taxonomy.json', 'costs.jsonl', 'defaults-initialized.json', 'ai-permissions.json')) or any((lib.state / 'intakes').glob('*.json'))
 
 
 def initialize(lib, timezone=None, *, locked=False):

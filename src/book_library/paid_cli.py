@@ -15,12 +15,88 @@ def add_parsers(subparsers):
         command.add_argument('--monthly-usd')
         command.add_argument('--timezone')
         command.add_argument('--approval-evidence', default='Explicit library command-line choice')
+    ai_perm = subparsers.add_parser(
+        'ai-permission',
+        help='Inspect or update per-source AI processing permissions (local-only vs external AI allowed)',
+    )
+    ai_perm.add_argument('action', choices=['status', 'set'], nargs='?', default='status')
+    ai_perm.add_argument('target_id', nargs='?', help='Book (work) ID or intake ID')
+    ai_perm.add_argument('--permission', choices=['local-only', 'external-allowed', 'local_only', 'external_allowed'])
+    ai_perm.add_argument('--reason', help='Reason for this AI processing permission')
+    ai_perm.add_argument('--origin', choices=['institutional_license', 'publisher_terms', 'user_choice'], default=None)
+    ai_perm.add_argument('--version', type=int, help='Expected permission version for optimistic concurrency')
+    ai_perm.add_argument(
+        '--confirm-less-restrictive',
+        action='store_true',
+        help='Explicitly confirm changing a local-only source to external AI allowed',
+    )
     return subparsers
 
 
 def run(lib, args):
-    from . import semantic_library
+    from . import ai_permissions, semantic_library
     from .budget import Budget
+    if args.command == 'ai-permission':
+        if args.action == 'status':
+            if any((
+                args.permission is not None,
+                args.reason is not None,
+                args.origin is not None,
+                args.version is not None,
+                args.confirm_less_restrictive,
+            )):
+                raise ValueError(
+                    'Use `library ai-permission set` to change an AI processing permission; `status` is read-only.'
+                )
+            if not args.target_id:
+                cat = lib._catalog()
+                perm_store = ai_permissions._read_store(lib.state)
+                return {
+                    'summary': ai_permissions.permission_summary(lib, catalog=cat, store=perm_store),
+                    'books': ai_permissions.list_work_permissions(lib, catalog=cat, store=perm_store),
+                }
+            if args.target_id.startswith('intake_'):
+                job = lib.intake_status(args.target_id)
+                return {
+                    'target_scope': 'intake',
+                    'target_id': job['id'],
+                    'ai_processing_permission': job['ai_processing_permission'],
+                    'history': ai_permissions.permission_history(lib, job['acquisition_id']),
+                }
+            cat = lib._catalog()
+            if args.target_id not in cat.get('works', {}):
+                raise LookupError('Unknown book or intake identifier.')
+            return {
+                'target_scope': 'work',
+                'target_id': args.target_id,
+                'title': cat['works'][args.target_id].get('title', args.target_id),
+                'ai_processing_permission': ai_permissions.work_permission(lib, args.target_id, catalog=cat),
+                'history': ai_permissions.permission_history(lib, args.target_id),
+            }
+        if not args.target_id:
+            raise ValueError('Provide a book (work) ID or intake ID.')
+        if not args.permission:
+            raise ValueError('Provide --permission local-only or --permission external-allowed.')
+        if not args.reason or not args.reason.strip():
+            raise ValueError('Provide --reason explaining this AI processing permission.')
+        origin = args.origin or 'user_choice'
+        if args.target_id.startswith('intake_'):
+            return lib.set_intake_ai_permission(
+                args.target_id,
+                args.permission,
+                reason=args.reason,
+                origin=origin,
+                confirm_less_restrictive=args.confirm_less_restrictive,
+                expected_version=args.version,
+            )
+        return lib.set_ai_permission(
+            args.target_id,
+            args.permission,
+            reason=args.reason,
+            origin=origin,
+            confirm_less_restrictive=args.confirm_less_restrictive,
+            expected_version=args.version,
+        )
     action = args.action
     budget_changes = args.accept_budget or args.initial_usd is not None or args.monthly_usd is not None or args.timezone is not None
     if action in ('status', 'estimate', 'disable') and budget_changes:

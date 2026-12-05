@@ -29,6 +29,11 @@ source = docx(root / "The River" / "Source.docx", [
 (root / ".catalog" / "library.json").write_text(json.dumps({"books": [{"title": "The River and the Thread", "author": "Jane Doe", "folder": str(source.parent), "files": [{"path": str(source), "name": source.name, "format": "docx"}]}]}))
 library = Library(root)
 library.sync(semantic=False)
+sample_intake = library.intake(source.parent, review_metadata=False)
+from book_library import intake as intake_module
+for _ in range(10):
+    if not intake_module.run_next(library):
+        break
 library._local_base_url = "http://127.0.0.1:18767"
 searches: list[dict] = []
 original_search = library.search
@@ -54,7 +59,7 @@ app = create_app(library, enable_intake_worker=False)
 def observations():
     work = library.books()[0]
     hit = original_search("copper birds", engine="exact")["direct"][0]
-    return {"searches": searches, "work_id": work["id"], "hit": hit, "curation_count": len(library._curation())}
+    return {"searches": searches, "work_id": work["id"], "intake_id": sample_intake["id"], "hit": hit, "curation_count": len(library._curation())}
 
 
 if __name__ == "__main__":

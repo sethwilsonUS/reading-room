@@ -322,13 +322,179 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
         previous_url = "/books?" + urlencode({**params, "offset": max(0, offset - 50)}) if offset else None
         return page(request, "books.html", title="The shelves", nav="books", books=result["books"], result=result, q=q, facet=facet, sort=sort, next_url=next_url, previous_url=previous_url, clear_filter_url="/books?" + urlencode({"q": q, "sort": sort}), first_page_url="/books?" + urlencode(params))
 
-    @app.get("/books/{work_id}", response_class=HTMLResponse)
-    async def book_page(request: Request, work_id: str, section_offset: int = Query(0, ge=0, le=100000), outline_offset: int = Query(0, ge=0, le=100000)) -> HTMLResponse:
+    async def render_book(request: Request, work_id: str, *, section_offset: int = 0, outline_offset: int = 0,
+                          message: str = "", error: str = "", permission_message: str = "", permission_error: str = "",
+                          saved_permission: dict | None = None,
+                          status_code: int = 200) -> HTMLResponse:
         work = await call("book", _identifier(work_id), section_offset=section_offset, section_limit=100)
         if not work:
             raise HTTPException(404, "That book is not in the current library.")
-        outline = await call("contents", work_id, offset=outline_offset, limit=100) if hasattr(library, "contents") else None
-        return page(request, "book.html", title=work.get("title", "Book"), nav="books", work=work, section_offset=section_offset, outline=outline)
+        ai_permission = work.get("ai_processing_permission")
+        if saved_permission is not None and isinstance(ai_permission, dict):
+            if ai_permission.get("unavailable"):
+                permission_message = (
+                    "Your AI processing permission change was saved, but the current permission state "
+                    "could not be verified on refresh. Reload before making another change."
+                )
+            elif (
+                ai_permission.get("version") != saved_permission.get("version")
+                or ai_permission.get("permission") != saved_permission.get("permission")
+            ):
+                current_label = ai_permission.get("permission_label") or (
+                    "Local only" if ai_permission.get("is_local_only") else "External AI allowed"
+                )
+                permission_message = (
+                    f"Your AI processing permission change was saved, but a newer edit superseded it; "
+                    f"showing the current permission ({current_label})."
+                )
+        outline = None
+        refresh_failed = False
+        if hasattr(library, "contents"):
+            if saved_permission is not None:
+                try:
+                    outline = await call("contents", work_id, offset=outline_offset, limit=100)
+                except OSError:
+                    LOG.exception("Book outline refresh failed after saving AI processing permission for %s", work_id)
+                    outline = None
+                    refresh_failed = True
+                    if permission_message and "reload before making another change" not in permission_message.lower():
+                        permission_message = (
+                            permission_message
+                            + " The page could not refresh every detail; reload before making another change."
+                        )
+            else:
+                outline = await call("contents", work_id, offset=outline_offset, limit=100)
+        return page(request, "book.html", status_code=status_code, title=work.get("title", "Book"), nav="books",
+                    work=work, section_offset=section_offset, outline=outline,
+                    ai_permission=ai_permission, message=message, error=error,
+                    permission_message=permission_message, permission_error=permission_error,
+                    **({"refresh_failed": True} if refresh_failed else {}))
+
+    @app.get("/books/{work_id}", response_class=HTMLResponse)
+    async def book_page(request: Request, work_id: str, section_offset: int = Query(0, ge=0, le=100000), outline_offset: int = Query(0, ge=0, le=100000)) -> HTMLResponse:
+        return await render_book(request, work_id, section_offset=section_offset, outline_offset=outline_offset)
+
+    @app.post("/books/{work_id}/ai-permission", response_class=HTMLResponse)
+    async def update_book_ai_permission(request: Request, work_id: str) -> HTMLResponse:
+        from .ai_permissions import PermissionConflictError
+        data = await form(request)
+        _identifier(work_id)
+        def _bounded_offset(raw_value):
+            try:
+                parsed = int(raw_value or "0")
+                return parsed if 0 <= parsed <= 100000 else 0
+            except (ValueError, TypeError):
+                return 0
+        section_offset = _bounded_offset(data.get("section_offset", request.query_params.get("section_offset", "0")))
+        outline_offset = _bounded_offset(data.get("outline_offset", request.query_params.get("outline_offset", "0")))
+        raw_version = data.get("version", "")
+        try:
+            expected_version = int(raw_version)
+            if expected_version < 0:
+                raise ValueError
+        except (ValueError, TypeError):
+            return await render_book(
+                request, work_id, section_offset=section_offset, outline_offset=outline_offset,
+                permission_error="Reload this book before changing its AI processing permission.",
+                status_code=409,
+            )
+        permission = data.get("permission", "")
+        origin = data.get("origin", "user_choice")
+        reason = data.get("reason", "").strip()
+        confirm = data.get("confirm_less_restrictive") == "yes"
+        try:
+            updated = await call(
+                "set_ai_permission",
+                work_id,
+                permission,
+                reason=reason,
+                origin=origin,
+                confirm_less_restrictive=confirm,
+                expected_version=expected_version,
+            )
+        except PermissionConflictError as exc:
+            return await render_book(request, work_id, section_offset=section_offset, outline_offset=outline_offset, permission_error=str(exc), status_code=409)
+        except ValueError as exc:
+            return await render_book(request, work_id, section_offset=section_offset, outline_offset=outline_offset, permission_error=str(exc), status_code=400)
+        notice = (
+            "AI processing permission saved as Local only. This source will not be sent to external AI providers."
+            if updated["is_local_only"]
+            else "AI processing permission saved as External AI allowed. No paid processing was started automatically."
+        )
+        reconcile_warning = str(updated.get("reconciliation_warning") or "")
+        try:
+            return await render_book(
+                request,
+                work_id,
+                section_offset=section_offset,
+                outline_offset=outline_offset,
+                permission_message=notice,
+                permission_error=reconcile_warning,
+                saved_permission=updated,
+            )
+        except Exception as exc:
+            from pydantic import ValidationError
+            if isinstance(exc, ValidationError):
+                raise
+            LOG.exception("Book page refresh failed after saving AI processing permission for %s", work_id)
+            from .ai_permissions import unavailable_permission
+            refreshed_permission = None
+            if hasattr(library, "ai_permission"):
+                try:
+                    refreshed_permission = await call("ai_permission", work_id)
+                except (OSError, ValueError):
+                    refreshed_permission = None
+            if isinstance(refreshed_permission, dict) and not refreshed_permission.get("unavailable"):
+                fallback_permission = refreshed_permission
+                if (
+                    refreshed_permission.get("version") != updated.get("version")
+                    or refreshed_permission.get("permission") != updated.get("permission")
+                ):
+                    current_label = refreshed_permission.get("permission_label") or (
+                        "Local only" if refreshed_permission.get("is_local_only") else "External AI allowed"
+                    )
+                    fallback_message = (
+                        f"Your AI processing permission change was saved, but a newer edit superseded it; "
+                        f"showing the current permission ({current_label}). "
+                        "The page could not refresh every detail; reload before making another change."
+                    )
+                else:
+                    fallback_message = (
+                        notice + " The page could not refresh every detail; reload before making another change."
+                    )
+            else:
+                fallback_permission = unavailable_permission(
+                    "Your AI processing permission change was saved, but the current permission state "
+                    "could not be verified on refresh. Reload before making another change."
+                )
+                fallback_message = (
+                    "Your AI processing permission change was saved, but the current permission state "
+                    "could not be verified on refresh. Reload before making another change."
+                )
+            fallback_work = {
+                "id": work_id,
+                "title": work_id,
+                "author": "",
+                "files": [],
+                "sections": [],
+                "ai_processing_permission": fallback_permission,
+            }
+            return page(
+                request,
+                "book.html",
+                status_code=200,
+                title=work_id,
+                nav="books",
+                work=fallback_work,
+                section_offset=section_offset,
+                outline=None,
+                ai_permission=fallback_permission,
+                message="",
+                error="",
+                permission_message=fallback_message,
+                permission_error=reconcile_warning,
+                refresh_failed=True,
+            )
 
     @app.get("/read/{passage_id}", response_class=HTMLResponse)
     async def read_page(request: Request, passage_id: str, context: int = Query(3, ge=0, le=8), offset: int = Query(0, ge=0), saved: bool = False) -> HTMLResponse:

@@ -1415,17 +1415,38 @@ def _estimate_artifacts_with_context(
         raw_bindings = sem_current.get('files')
     published_bindings = raw_bindings if isinstance(raw_bindings, dict) else None
 
+    from .ai_permissions import is_external_semantic_engine, local_only_file_ids, local_only_work_ids
+    if is_external_semantic_engine(resolved_engine):
+        try:
+            restricted_works = local_only_work_ids(lib, catalog=catalog)
+            restricted_fids = local_only_file_ids(lib, catalog=catalog, restricted_works=restricted_works)
+        except (OSError, ValueError):
+            restricted_works = set()
+            restricted_fids = set()
+    else:
+        restricted_works = set()
+        restricted_fids = set()
+
     if allowed_file_ids is not None:
-        target_fids = {fid for fid in allowed_file_ids if isinstance(fid, str) and fid in ready_files}
+        target_fids = {
+            fid for fid in allowed_file_ids
+            if isinstance(fid, str) and fid in ready_files and fid not in restricted_fids
+        }
         if engine_matches and published_bindings is not None:
             for fid, binding in published_bindings.items():
                 rec = ready_files.get(fid)
-                if rec is not None and isinstance(binding, dict) and rec.get('sha256') == binding.get('sha256'):
+                if (
+                    rec is not None
+                    and fid not in restricted_fids
+                    and isinstance(binding, dict)
+                    and rec.get('sha256') == binding.get('sha256')
+                ):
                     target_fids.add(fid)
         effective_pending_bytes = sum(pending_by_fid.get(fid, 0) for fid in target_fids)
     else:
-        target_fids = set(ready_files.keys())
-        effective_pending_bytes = pending_source_bytes
+        target_fids = {fid for fid in ready_files.keys() if fid not in restricted_fids}
+        restricted_pending = sum(pending_by_fid.get(fid, 0) for fid in restricted_fids)
+        effective_pending_bytes = max(0, pending_source_bytes - restricted_pending)
 
     target_works = {ready_files[fid].get('work_id') for fid in target_fids if ready_files[fid].get('work_id')}
     incremental_exact_base = effective_pending_bytes * EXACT_SOURCE_EXPANSION_FACTOR
@@ -1498,7 +1519,10 @@ def _estimate_artifacts_with_context(
     if extra_unready > 0:
         sharded_manifest_fids.extend(['file_' + '0' * 24] * extra_unready)
     single_manifest_bytes = _estimate_sharded_manifest_bytes(
-        len(target_works) + extra_unready, sharded_manifest_fids, empty_manifest_fids
+        len(target_works) + extra_unready,
+        sharded_manifest_fids,
+        empty_manifest_fids,
+        excluded_ids=(*sorted(restricted_works), *sorted(restricted_fids)),
     )
     manifest_bytes = single_manifest_bytes * 2
     empty_fid_set = set(empty_manifest_fids)
@@ -1770,7 +1794,7 @@ def _estimate_artifacts_with_context(
                     *target_works,
                     *(raw_sem_work_ids if isinstance(raw_sem_work_ids, list) else ()),
                 )
-                if isinstance(wid, str) and wid and wid not in empty_work_ids
+                if isinstance(wid, str) and wid and wid not in empty_work_ids and wid not in restricted_works
             }
             if fallback_works:
                 missing_by_work = _missing_cached_windows_by_work(sem_root, sem_current, fallback_works)
@@ -1879,7 +1903,7 @@ def _estimate_artifacts_with_context(
             if projected_index_bytes == 0 and projected_snapshot_bytes == 0 and expansion_cache == 0 and pilot_import == 0:
                 semantic_peak_bytes = max(semantic_peak_bytes, EMPTY_EXACT_SCHEMA_BYTES)
     else:
-        if allowed_file_ids is not None:
+        if allowed_file_ids is not None or restricted_fids:
             target_weight = sum(ready_w[fid] for fid in target_fids if fid in ready_w)
             if current_exact_bytes > 0 and total_ready_weight > 0 and target_weight > 0:
                 exact_base = math.ceil(current_exact_bytes * (target_weight / total_ready_weight)) + incremental_exact_base
@@ -2092,17 +2116,51 @@ def semantic_build_needed(lib, *, force: bool = False, allowed_file_ids=None, so
     """Read-only check for whether build_index would write a new semantic index."""
     if force:
         return True
-    from .semantic_library import _approved, _current, _generation_ready, _merge_intake_scope, _root
+    from .ai_permissions import is_external_semantic_engine, local_only_file_ids, local_only_work_ids
+    from .semantic_library import (
+        _approved,
+        _current,
+        _generation_authorized_files,
+        _generation_ready,
+        _generation_work_ids,
+        _merge_intake_scope,
+        _root,
+        _valid_work_id_set,
+    )
 
     engine, _ = _approved(lib)
     current = _current(lib)
     merged_ids, merged_bindings = _merge_intake_scope(lib, allowed_file_ids, current, engine, source_bindings)
+    try:
+        if is_external_semantic_engine(engine):
+            cat = lib._catalog()
+            restricted_works = local_only_work_ids(lib, catalog=cat)
+            restricted_files = local_only_file_ids(lib, catalog=cat, restricted_works=restricted_works)
+            current_excluded = sorted(restricted_works)
+        else:
+            restricted_works = set()
+            restricted_files = set()
+            current_excluded = []
+    except (OSError, ValueError):
+        return True
+    current_indexed_works = _generation_work_ids(current, allow_empty=not bool(current.get('windows')))
+    current_excluded_valid = _valid_work_id_set(current.get('excluded_local_only_work_ids', []), allow_empty=True)
+    current_excluded_files_valid = _valid_work_id_set(current.get('excluded_local_only_file_ids', []), allow_empty=True)
+    current_auth_files = _generation_authorized_files(current)
     exact_gen = lib._active().get('generation')
     if (
         current.get('engine') == engine
         and exact_gen
+        and current_indexed_works is not None
+        and current_excluded_valid is not None
+        and current_excluded_files_valid is not None
+        and current_auth_files is not None
         and current.get('exact_generation') == exact_gen
         and current.get('allowed_file_ids') == merged_ids
+        and sorted(current_excluded_valid) == current_excluded
+        and sorted(current_excluded_files_valid) == sorted(restricted_files)
+        and not (current_indexed_works & restricted_works)
+        and not (current_auth_files & restricted_files)
         and (merged_ids is None or current.get('authorized_files') == merged_bindings)
     ):
         root = _root(lib)

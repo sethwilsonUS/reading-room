@@ -273,3 +273,86 @@ test('status page shows disk space estimates and announces low-disk sync refusal
     true,
   );
 });
+
+test('book and intake pages edit AI processing permission accessibly with less-restrictive confirmation', async ({
+  page,
+  request,
+}) => {
+  const initial = await (await request.get('/__testing/state')).json();
+
+  // 1. Restrict source to Local only on the Book page.
+  await page.goto(`/books/${initial.work_id}`);
+  const permissionSection = page.locator('#ai-permission');
+  await expect(permissionSection).toContainText('External AI allowed');
+  await permissionSection.getByRole('button', { name: 'Change AI processing permission' }).click();
+  await permissionSection.getByRole('radio', { name: /Local only/i }).check();
+  await permissionSection.getByLabel('Origin').selectOption('institutional_license');
+  await permissionSection
+    .getByLabel('Reason')
+    .fill('Licensed library e-resource; keep strictly local.');
+  await permissionSection.getByRole('button', { name: 'Save AI processing permission' }).click();
+  await expect(permissionSection.getByRole('status')).toContainText('saved as Local only');
+  await expect(permissionSection).toContainText('Institutional or library license');
+
+  // Accessibility check on Book page while restricted (all rules inside main + WCAG AA full page).
+  expect((await new AxeBuilder({ page }).include('main').analyze()).violations).toEqual([]);
+  expect(
+    (await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa']).analyze())
+      .violations,
+  ).toEqual([]);
+
+  // 2. Verify persistence across reload and sync to the Intake detail page.
+  await page.reload();
+  await expect(page.locator('#ai-permission')).toContainText('Local only');
+  await page.goto(`/intake/${initial.intake_id}`);
+  const intakePerm = page.locator('#ai-permission');
+  await expect(intakePerm).toContainText('Local only');
+  await expect(intakePerm).toContainText('Licensed library e-resource; keep strictly local.');
+
+  // 3. Changing from Local only to External AI allowed requires explicit confirmation.
+  await intakePerm.getByRole('button', { name: 'Change AI processing permission' }).click();
+  await intakePerm.getByRole('radio', { name: /External AI allowed/i }).check();
+  const confirmCheckbox = intakePerm.getByRole('checkbox', {
+    name: /I confirm this source’s license or terms allow external AI processing/i,
+  });
+  await expect(confirmCheckbox).not.toBeChecked();
+
+  // Axe check across every theme (light, sepia, dark, high-contrast) while confirmation UI is open.
+  const appearance = page.getByLabel('Appearance');
+  const themes = await appearance
+    .locator('option')
+    .evaluateAll((options) =>
+      options.map((opt) => (opt as HTMLOptionElement).value).filter((value) => value !== 'system'),
+    );
+  expect(themes.length).toBeGreaterThanOrEqual(2);
+  for (const theme of themes) {
+    await appearance.selectOption(theme);
+    expect(
+      (await new AxeBuilder({ page }).include('main').analyze()).violations,
+      `ai-permission-${theme}`,
+    ).toEqual([]);
+  }
+  await appearance.selectOption(themes[0]);
+
+  // Verify 320px reflow (2.7x zoom parity) produces zero horizontal overflow while confirmation UI is open.
+  await page.setViewportSize({ width: 320, height: 800 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
+    true,
+  );
+  await page.setViewportSize({ width: 1280, height: 900 });
+
+  // Submitting without confirmation is rejected and focuses the checkbox.
+  await intakePerm.getByRole('button', { name: 'Confirm and allow external AI' }).click();
+  await expect(intakePerm.getByRole('alert')).toContainText(/Confirm that this source/i);
+  await expect(confirmCheckbox).toBeFocused();
+
+  // Checking confirmation and saving succeeds and updates both Intake and Book pages.
+  await confirmCheckbox.check();
+  await intakePerm.getByLabel('Origin').selectOption('user_choice');
+  await intakePerm.getByLabel('Reason').fill('Replaced with personal copy.');
+  await intakePerm.getByRole('button', { name: 'Confirm and allow external AI' }).click();
+  await expect(intakePerm.getByRole('status')).toContainText('External AI allowed');
+  await page.goto(`/books/${initial.work_id}`);
+  await expect(page.locator('#ai-permission')).toContainText('External AI allowed');
+  await expect(page.locator('#ai-permission')).toContainText('Replaced with personal copy.');
+});

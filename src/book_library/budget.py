@@ -59,7 +59,7 @@ class Budget:
             if e['kind']=='reserve': reservations[e['request_id']]=Decimal(e['dollars'])
             if e['kind']=='settle': settlements[e['request_id']]=Decimal(e['dollars'])
         return sum((settlements.get(k,v) for k,v in reservations.items()),Decimal('0'))
-    def reserve(self,tokens,scope='pilot',initial_approved=False):
+    def reserve(self,tokens,scope='pilot',initial_approved=False,*,before_reserve=None):
         if not isinstance(tokens,int) or tokens<0: raise ValueError('Token reservation must be a nonnegative integer.')
         if scope not in CAPS: raise ValueError('Unknown budget scope.')
         if scope=='initial' and not initial_approved: raise BudgetExceeded('Full build awaits an explicit engine choice and authorization.')
@@ -67,6 +67,8 @@ class Budget:
         estimate=Decimal(int(tokens))*RATE_PER_MILLION/Decimal(1_000_000)
         period=self.period(scope)
         with writer(self.state):
+            if before_reserve is not None:
+                before_reserve()
             spent=self._spent(scope,period)
             if spent+estimate>self._caps()[scope]: raise BudgetExceeded(f'{scope} ceiling would be exceeded; exact search remains available.')
             rid=uid('request'); append_jsonl(self.path,{'kind':'reserve','request_id':rid,'scope':scope,'period':period,'tokens':int(tokens),'dollars':str(estimate),'model':'text-embedding-3-large','created_at':now()})
@@ -83,7 +85,7 @@ class Budget:
                 raise ValueError('Conflicting settlement for an already settled reservation.')
             append_jsonl(self.path,{'kind':'settle','request_id':reservation['id'],'scope':reservation['scope'],'period':reservation['period'],'tokens':int(actual_tokens),'dollars':str(dollars),'created_at':now()})
 
-    def reserve_review(self, stages=None):
+    def reserve_review(self, stages=None, *, before_reserve=None):
         """Reserve all possible stages atomically against the existing monthly cap."""
         require_budget(self.state)
         if stages is None:
@@ -94,6 +96,8 @@ class Budget:
         reserve = sum(holds.values(), Decimal('0'))
         period = self.period('monthly')
         with writer(self.state):
+            if before_reserve is not None:
+                before_reserve()
             if self._spent('monthly', period) + reserve > self._caps()['monthly']:
                 raise BudgetExceeded('The monthly allowance cannot reserve this AI review. Manual editing remains available.')
             rid = uid('review_request')

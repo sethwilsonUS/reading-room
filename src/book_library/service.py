@@ -109,7 +109,7 @@ class Library:
                     found[str(p)]={'size':st.st_size,'mtime_ns':st.st_mtime_ns}
         return found
 
-    def _bootstrap(self,cat):
+    def _bootstrap(self,cat,*,pending_bindings=None):
         before=compact(cat)
         source=read_json(self.root/'.catalog/library.json',{})
         books=source.get('books',[]) if isinstance(source,dict) else source
@@ -194,6 +194,8 @@ class Library:
                 aid=b.get('_intake_acquisition_id') or uid('acquisition'); acquisition={'id':aid,'work_id':workid,'edition_id':editionid,'provider':provider,'provider_id':provider_id,'record':enriched,'stage':'downloaded','created_at':now()};cat['acquisitions'][aid]=acquisition
             elif acquisition['record']!=enriched:
                 acquisition.setdefault('previous_records',[]).append(acquisition['record']); acquisition['record']=enriched
+            if pending_bindings is not None:
+                pending_bindings.append((acquisition['id'], workid, acquisition))
             for order,metadata in enumerate(b.get('files',[])):
                 path=metadata['path']
                 file=next((f for f in cat['files'].values() if f['path']==path or path in f.get('previous_paths',[])),None) or rename_matches.get(path)
@@ -290,10 +292,48 @@ class Library:
             hint=Path(path).expanduser().resolve()
             if hint!=self.root and self.root not in hint.parents: raise ValueError('sync --path must be inside the library.')
         if not self.root.is_dir(): raise ValueError('Library root does not exist: '+str(self.root))
-        from .disk_guard import InsufficientDiskSpace, check_build_space, exact_build_needed, reword_refusal
+        from contextlib import ExitStack
+        from .ai_permissions import permission_write_guard, probe_work_dispatch_lock
+        from .disk_guard import check_build_space, exact_build_needed
         if exact_build_needed(self,rebuild=rebuild):
             check_build_space(self,'exact')
         lock_created=not (self.state/'writer.lock').exists()
+        locked_wids: list[str]=[]
+        unlockable_wids: dict[str, Exception]={}
+        while True:
+            attempt_lock_wids=[wid for wid in locked_wids if wid not in unlockable_wids]
+            with ExitStack() as stack:
+                try:
+                    stack.enter_context(permission_write_guard(self.state,attempt_lock_wids))
+                except (OSError,ValueError) as lock_exc:
+                    if len(attempt_lock_wids)==1:
+                        unlockable_wids[attempt_lock_wids[0]]=lock_exc
+                    else:
+                        found_any=False
+                        for wid in attempt_lock_wids:
+                            probe_err=probe_work_dispatch_lock(self.state,wid)
+                            if probe_err is not None:
+                                unlockable_wids[wid]=probe_err
+                                found_any=True
+                        if not found_any:
+                            for wid in attempt_lock_wids:
+                                unlockable_wids[wid]=lock_exc
+                    continue
+                missing_or_result=self._sync_exact_under_locks(
+                    path=path,
+                    rebuild=rebuild,
+                    start=start,
+                    lock_created=lock_created,
+                    locked_wids=attempt_lock_wids,
+                    unlockable_wids=unlockable_wids,
+                )
+            if isinstance(missing_or_result,list):
+                locked_wids=sorted(set(locked_wids)|set(missing_or_result))
+                continue
+            return missing_or_result
+
+    def _sync_exact_under_locks(self,*,path,rebuild,start,lock_created,locked_wids,unlockable_wids=None):
+        from .disk_guard import InsufficientDiskSpace, check_build_space, exact_build_needed, reword_refusal
         with writer(self.state):
             checked_exact=False
             def _check_exact_space(*,post_init=False):
@@ -332,7 +372,105 @@ class Library:
             old_catalog_signature=catalog_signature(cat)
             old_file_fingerprints=_work_file_fingerprints(cat)
             old_work_records=copy.deepcopy(cat.get('works',{}))
-            bootstrapped=self._bootstrap(cat)
+            existing_work_ids=set(old_work_records)
+            permission_warnings=[]
+            pending_bindings=[]
+            bootstrapped=self._bootstrap(cat,pending_bindings=pending_bindings)
+            if pending_bindings:
+                from .ai_permissions import (
+                    _acquisitions_by_work,
+                    _read_store,
+                    _work_permission_from_store,
+                    bind_acquisition_to_work,
+                    restrictive_bind_work_ids,
+                )
+                unlockable = unlockable_wids or {}
+                store_load_err = None
+                try:
+                    perm_store = _read_store(self.state)
+                except (OSError, ValueError) as exc:
+                    perm_store = None
+                    store_load_err = exc
+                need_locks = (
+                    restrictive_bind_work_ids(
+                        self,
+                        pending_bindings,
+                        existing_work_ids=existing_work_ids,
+                        store=perm_store,
+                    )
+                    if perm_store is not None
+                    else []
+                )
+                missing=[wid for wid in need_locks if wid not in locked_wids and wid not in unlockable]
+                if missing:
+                    return missing
+                acqs_by_work=_acquisitions_by_work(cat)
+                need_locks_set=set(need_locks)
+                blocked_unlockable=need_locks_set & set(unlockable)
+                if blocked_unlockable:
+                    for wid in sorted(blocked_unlockable):
+                        # Only allow local exact indexing without this work's dispatch lock
+                        # when external processing remains fail-closed blocked for the work.
+                        still_blocked=(
+                            perm_store is None
+                            or _work_permission_from_store(perm_store,cat,wid,acquisitions_by_work=acqs_by_work)['is_local_only']
+                        )
+                        if not still_blocked:
+                            raise unlockable[wid]
+                for bind_aid,bind_wid,bind_acq in pending_bindings:
+                    if bind_wid in blocked_unlockable:
+                        lock_err=unlockable[bind_wid]
+                        permission_warnings.append({
+                            'kind': 'ai_permission_bind',
+                            'work_id': bind_wid,
+                            'acquisition_id': bind_aid,
+                            'message': (
+                                'Could not acquire the AI permission coordination lock for this acquisition '
+                                'because permission lock state needs repair. Local exact indexing continued '
+                                f'while external AI processing remains blocked ({type(lock_err).__name__}).'
+                            ),
+                        })
+                        continue
+                    if store_load_err is not None:
+                        permission_warnings.append({
+                            'kind': 'ai_permission_bind',
+                            'work_id': bind_wid,
+                            'acquisition_id': bind_aid,
+                            'message': (
+                                'Could not bind durable AI processing permission for this acquisition '
+                                'because the permission store needs repair. External AI processing remains '
+                                f'blocked until repaired ({type(store_load_err).__name__}).'
+                            ),
+                        })
+                        continue
+                    try:
+                        if perm_store is None:
+                            perm_store = _read_store(self.state)
+                        bind_acquisition_to_work(
+                            self,
+                            bind_aid,
+                            bind_wid,
+                            acquisition_record=bind_acq,
+                            catalog=cat,
+                            acquisitions_by_work=acqs_by_work,
+                            store=perm_store,
+                            locked=True,
+                            require_write_lock=bind_wid in existing_work_ids,
+                        )
+                    except (OSError,ValueError) as exc:
+                        # A failed write may have replaced ai-permissions.json before failing;
+                        # invalidate the cached view so the next bind reloads disk state.
+                        perm_store = None
+                        permission_warnings.append({
+                            'kind': 'ai_permission_bind',
+                            'work_id': bind_wid,
+                            'acquisition_id': bind_aid,
+                            'message': (
+                                'Could not bind durable AI processing permission for this acquisition '
+                                'because the permission store needs repair. External AI processing remains '
+                                f'blocked until repaired ({type(exc).__name__}).'
+                            ),
+                        })
             inventory=self._inventory()  # Complete scan must succeed before missing-file tombstones.
             bypath={f['path']:f for f in cat['files'].values()}
             missing=[f for f in cat['files'].values() if f['path'] not in inventory]
@@ -400,7 +538,7 @@ class Library:
                 from .storage_maintenance import maintain_exact_generations, maintain_structure_caches
                 exact_retention=maintain_exact_generations(self)
                 retention=maintain_structure_caches(self)
-                return {'changed':False,'extracted':0,'generation':current['generation'],'seconds':round(time.perf_counter()-start,3),'errors':errors,'exact_retention':exact_retention,'structure_retention':retention}
+                return {'changed':False,'extracted':0,'generation':current['generation'],'seconds':round(time.perf_counter()-start,3),'errors':errors,'exact_retention':exact_retention,'structure_retention':retention,**({'warnings':permission_warnings} if permission_warnings else {})}
             if not checked_exact:
                 _check_exact_space(post_init=True)
             cat['updated_at']=now()
@@ -553,7 +691,7 @@ class Library:
             from .storage_maintenance import maintain_exact_generations, maintain_structure_caches
             exact_retention=maintain_exact_generations(self)
             retention=maintain_structure_caches(self)
-            return {'changed':True,'extracted':extracted,'generation':gen,'rebuilt_works':len(new_shards),'reused_works':len(reused_works),'seconds':round(time.perf_counter()-start,3),'errors':errors,'exact_retention':exact_retention,'structure_retention':retention}
+            return {'changed':True,'extracted':extracted,'generation':gen,'rebuilt_works':len(new_shards),'reused_works':len(reused_works),'seconds':round(time.perf_counter()-start,3),'errors':errors,'exact_retention':exact_retention,'structure_retention':retention,**({'warnings':permission_warnings} if permission_warnings else {})}
 
     @staticmethod
     def _section_evidence(file,block,following=''):
@@ -821,8 +959,11 @@ class Library:
         result['semantic']=semantic_status(self)
         from .disk_guard import disk_space_report
         result['disk']=disk_space_report(self)
+        from .ai_permissions import permission_summary, review_coverage_summary
+        result['ai_permissions']=permission_summary(self,catalog=cat)
+        result['ai_review']=review_coverage_summary(self,works,catalog=cat,local_only_ids=set(result['ai_permissions']['local_only_work_ids']))
         from .citation_status import metadata_coverage
-        result['citations']=metadata_coverage(works,edits)
+        result['citations']=metadata_coverage(works,edits,local_only_work_ids=result['ai_permissions']['local_only_work_ids'])
         source_signature=catalog_signature(cat)
         from .structure import ANALYZER_VERSION
         result['index_pending']=bool(current and (current.get('source_signature')!=source_signature or current.get('index_version')!=INDEX_VERSION or current.get('structure_version')!=ANALYZER_VERSION))
@@ -1062,9 +1203,21 @@ class Library:
                 out['work_record_entry']=work_entry
             return out
 
-    def intake(self,path,context=None,*,review_metadata=None,local_only=False):
+    def intake(self,path,context=None,*,review_metadata=None,local_only=False,ai_permission=None,ai_permission_reason=None,ai_permission_origin=None,confirm_less_restrictive=False):
         from .intake import enqueue_intake
-        return enqueue_intake(self,path,context,review_metadata=review_metadata,local_only=local_only)
+        return enqueue_intake(self,path,context,review_metadata=review_metadata,local_only=local_only,ai_permission=ai_permission,ai_permission_reason=ai_permission_reason,ai_permission_origin=ai_permission_origin,confirm_less_restrictive=confirm_less_restrictive)
+
+    def ai_permission(self,work_id):
+        from .ai_permissions import work_permission
+        return work_permission(self,work_id)
+
+    def set_ai_permission(self,work_id,permission,*,reason,origin='user_choice',confirm_less_restrictive=False,expected_version=None):
+        from .ai_permissions import set_work_permission
+        return set_work_permission(self,work_id,permission,reason=reason,origin=origin,confirm_less_restrictive=confirm_less_restrictive,expected_version=expected_version)
+
+    def set_intake_ai_permission(self,intake_id,permission,*,reason,origin='user_choice',confirm_less_restrictive=False,expected_version=None):
+        from .intake import set_intake_permission
+        return set_intake_permission(self,intake_id,permission,reason=reason,origin=origin,confirm_less_restrictive=confirm_less_restrictive,expected_version=expected_version)
 
     def review_intake(self,intake_id,*,expected_version=None):
         from .intake import authorize_review
@@ -1186,6 +1339,11 @@ class Library:
             w['sections_total']=db.execute('SELECT count(*) FROM sections WHERE work_id=?',(id,)).fetchone()[0]
             w['next_section_offset']=section_offset+section_limit if section_offset+section_limit<w['sections_total'] else None
             w['previous_section_offset']=max(0,section_offset-section_limit) if section_offset else None
+        from .ai_permissions import unavailable_permission, work_permission
+        try:
+            w['ai_processing_permission']=work_permission(self,id)
+        except (OSError, ValueError):
+            w['ai_processing_permission']=unavailable_permission()
         return w
 
     def _filter_work(self,w,filters):
@@ -1308,6 +1466,12 @@ class Library:
                     from .semantic_library import search as semantic_search
                     semantic_results=semantic_search(self,query,limit=60)
                     if semcoverage.get('pending'):warnings.append('Semantic indexing has pending changes; exact search includes the current text index. Stale semantic candidates are excluded.')
+                    if semcoverage.get('local_only_skipped_books',0)>0:
+                        skipped=semcoverage['local_only_skipped_books']
+                        warnings.append(
+                            f"{skipped} local-only {'source is' if skipped==1 else 'sources are'} excluded from "
+                            "external semantic search; exact search covers local-only files that are present and unchanged."
+                        )
                 else:
                     from .semantic import semantic_search
                     semantic_results=semantic_search(self,query,engine,limit=60)
@@ -1414,61 +1578,54 @@ class Library:
     }
 
     def _reading_ai_permission(self,work_id,work=None,*,include_default=True):
+        unreadable={
+            'permission':'local_only',
+            'is_local_only':True,
+            'allows_external_ai':False,
+            'reason':'Source AI processing permissions could not be read; keeping cloud services disabled.',
+        }
         if callable(getattr(self,'ai_permission',None)):
-            return self.ai_permission(work_id)
+            try:
+                perm=self.ai_permission(work_id)
+            except (OSError,ValueError):
+                return dict(unreadable)
+            if isinstance(perm,dict):
+                is_local=perm.get('is_local_only')
+                perm_val=perm.get('permission')
+                if is_local is True or perm_val=='local_only':
+                    return perm
+                if perm_val=='external_allowed' and (is_local is False or is_local is None):
+                    if isinstance(work,dict) and work.get('local_only') is True:
+                        return {'permission':'local_only','is_local_only':True,'allows_external_ai':False,'reason':'This source is marked local-only.'}
+                    return perm
+                return dict(unreadable)
+            if perm is not None:
+                return dict(unreadable)
         if isinstance(work,dict) and work.get('ai_processing_permission') is not None:
             return work['ai_processing_permission']
         if isinstance(work,dict) and work.get('local_only') is True:
-            return {'permission':'local_only','is_local_only':True,'reason':'This source is marked local-only.'}
-        work_paths=set()
-        if isinstance(work,dict):
-            for entry in work.get('files',[]):
-                if not isinstance(entry,dict): continue
-                if entry.get('path'): work_paths.add(entry['path'])
-                for prev in entry.get('previous_paths',[]):
-                    if prev: work_paths.add(prev)
-        intakes_dir=self.state/'intakes'
-        unreadable={'permission':'local_only','is_local_only':True,'reason':'Source intake permissions could not be read; keeping cloud services disabled.'}
-        # Enumerate explicitly: Path.glob() silently skips unreadable directories on newer Pythons.
-        try:
-            with os.scandir(intakes_dir) as entries:
-                job_names=sorted(e.name for e in entries if e.name.endswith('.json') and not e.name.startswith('.'))
-        except FileNotFoundError:
-            job_names=[]
-        except OSError:
-            return unreadable
-        missing=object()
-        for job_name in job_names:
-            try:
-                job=read_json(intakes_dir/job_name,missing)
-            except (OSError,ValueError):
-                return unreadable
-            if job is missing:
-                continue  # Removed between listing and reading.
-            if not isinstance(job,dict):
-                return unreadable
-            auth=job.get('authorization')
-            if not isinstance(auth,dict) or auth.get('local_only') is not True:
-                continue
-            job_work_ids=job.get('work_ids')
-            if isinstance(job_work_ids,list) and work_id in job_work_ids:
-                return {'permission':'local_only','is_local_only':True,'reason':'This source was added as a local-only intake.'}
-            job_files=job.get('files')
-            job_paths={f.get('path') for f in job_files if isinstance(f,dict) and f.get('path')} if isinstance(job_files,list) else set()
-            if work_paths and work_paths.intersection(job_paths):
-                return {'permission':'local_only','is_local_only':True,'reason':'This source was added as a local-only intake.'}
+            return {'permission':'local_only','is_local_only':True,'allows_external_ai':False,'reason':'This source is marked local-only.'}
         if include_default:
             return dict(self._DEFAULT_EXTERNAL_ALLOWED_PERMISSION)
         return None
 
     def _ensure_http_ai_permission(self,reading):
         if (
-            not callable(getattr(self,'ai_permission',None))
-            and isinstance(reading,dict)
+            isinstance(reading,dict)
             and isinstance(reading.get('work'),dict)
             and 'ai_processing_permission' not in reading['work']
         ):
-            reading['work']['ai_processing_permission']=dict(self._DEFAULT_EXTERNAL_ALLOWED_PERMISSION)
+            work=reading['work']
+            work_id=work.get('id')
+            if isinstance(work_id,str) and work_id:
+                reading['work']['ai_processing_permission']=self._reading_ai_permission(work_id,work,include_default=True)
+            else:
+                reading['work']['ai_processing_permission']={
+                    'permission':'local_only',
+                    'is_local_only':True,
+                    'allows_external_ai':False,
+                    'reason':'Source AI processing permission could not be verified; keeping cloud services disabled.',
+                }
         return reading
 
     def read(self,passage_id,context=3,offset=0,max_chars=20000):

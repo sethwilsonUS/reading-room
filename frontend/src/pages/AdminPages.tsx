@@ -722,6 +722,8 @@ export function StatusPage() {
   if (!s.page) return <PageLoading query={s.query} />;
   const status = object(s.data.status),
     semantic = object(status.semantic),
+    aiPermissions = object(status.ai_permissions),
+    aiReview = object(status.ai_review),
     freshness = object(status.freshness),
     structure = object(status.structure),
     citations = object(status.citations),
@@ -785,10 +787,21 @@ export function StatusPage() {
         {Object.keys(semantic).length > 0 ? (
           <>
             <p>
-              <strong>{number(semantic.coverage_books)}</strong> of {number(status.books)} books
-              available for meaning-based search.{' '}
+              <strong>{number(semantic.coverage_books)}</strong> of{' '}
+              {number(semantic.eligible_books, number(status.books))} eligible books available for
+              meaning-based search.{' '}
               <span className="hint">{humanize(text(semantic.state, 'unknown'))}</span>
             </p>
+            {(number(semantic.eligible_unindexed_books) > 0 ||
+              number(semantic.local_only_skipped_books) > 0) && (
+              <p className="hint">
+                {number(semantic.eligible_unindexed_books)} eligible{' '}
+                {number(semantic.eligible_unindexed_books) === 1 ? 'book is' : 'books are'} not yet
+                semantically indexed; {number(semantic.local_only_skipped_books)} local-only{' '}
+                {number(semantic.local_only_skipped_books) === 1 ? 'source is' : 'sources are'}{' '}
+                skipped from external semantic indexing (exact search covers them locally).
+              </p>
+            )}
             <details>
               <summary>Semantic index details</summary>
               <StructuredDetails value={semantic} />
@@ -798,6 +811,32 @@ export function StatusPage() {
           <p>
             No semantic index is recorded. Exact-text and structural search can work independently.
           </p>
+        )}
+        {Object.keys(aiPermissions).length > 0 && (
+          <>
+            <h3>AI processing permissions</h3>
+            <p>
+              <strong>{number(aiPermissions.local_only_books)}</strong> local-only{' '}
+              {number(aiPermissions.local_only_books) === 1 ? 'source' : 'sources'} ·{' '}
+              <strong>{number(aiPermissions.external_allowed_books)}</strong>{' '}
+              {number(aiPermissions.external_allowed_books) === 1 ? 'source' : 'sources'} allowing
+              separately authorized external AI processing.
+            </p>
+          </>
+        )}
+        {Object.keys(aiReview).length > 0 && (
+          <>
+            <h3>AI metadata review coverage</h3>
+            <p>
+              <strong>{number(aiReview.ai_reviewed_books)}</strong> of{' '}
+              {number(aiReview.eligible_books)} eligible books have an AI metadata review;{' '}
+              {number(aiReview.eligible_unreviewed_books)} eligible{' '}
+              {number(aiReview.eligible_unreviewed_books) === 1 ? 'book has' : 'books have'} not
+              been AI-reviewed; {number(aiReview.local_only_skipped_books)} local-only{' '}
+              {number(aiReview.local_only_skipped_books) === 1 ? 'source is' : 'sources are'}{' '}
+              skipped by external AI review (manual editing and verification remain available).
+            </p>
+          </>
         )}
         {Boolean(status.failures) && (
           <>

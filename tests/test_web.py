@@ -514,8 +514,13 @@ def test_reading_endpoints_forward_source_ai_processing_permission(tmp_path, mon
     )
     lib = Library(tmp_path)
     lib.sync(semantic=False)
-    # Persist a genuine local-only intake on main without monkeypatching ai_permission.
-    lib.intake(local_source, local_only=True)
+    # Persist a genuine per-source local-only AI processing permission during intake.
+    lib.intake(
+        local_source,
+        ai_permission='local_only',
+        ai_permission_origin='institutional_license',
+        ai_permission_reason='Synthetic institutional e-resource license.',
+    )
     while intake.run_next(lib):
         pass
 
@@ -557,65 +562,80 @@ def test_reading_endpoints_forward_source_ai_processing_permission(tmp_path, mon
             assert perm['permission'] == 'external_allowed'
             assert perm['is_local_only'] is False
 
-        # Corrupt intake permission records fail closed to local_only over HTTP.
-        corrupt_intake = lib.state / 'intakes' / 'corrupt.json'
-        corrupt_intake.write_text('{not valid json')
+        # Corrupt, JSON null, wrong-typed, directory, or symlink permission stores fail closed to local_only over HTTP.
+        store_path = lib.state / 'ai-permissions.json'
+        saved_store = store_path.read_text()
         try:
-            corrupt_perm = client.get(f'/api/units/{open_unit_id}').json()['work']['ai_processing_permission']
-            assert corrupt_perm['permission'] == 'local_only'
-            assert corrupt_perm['is_local_only'] is True
-        finally:
-            corrupt_intake.unlink()
+            for payload in (
+                '{not valid json',
+                'null',
+                '[]',
+                '"local_only"',
+                '{"schema_version": 1, "works": null, "acquisitions": {}}',
+                '{"schema_version": 1, "works": {"' + open_work['id'] + '": {}}, "acquisitions": {}}',
+            ):
+                store_path.write_text(payload)
+                for path in (f'/api/units/{open_unit_id}', f'/api/read/{open_hit_id}'):
+                    bad_perm = client.get(path).json()['work']['ai_processing_permission']
+                    assert bad_perm['permission'] == 'local_only', payload
+                    assert bad_perm['is_local_only'] is True, payload
 
-        # Valid JSON `null` (or any non-object) intake record also fails closed.
-        for payload in ('null', '[]', '"local_only"'):
-            odd_intake = lib.state / 'intakes' / 'odd.json'
-            odd_intake.write_text(payload)
-            try:
-                odd_perm = client.get(f'/api/units/{open_unit_id}').json()['work']['ai_processing_permission']
-                assert odd_perm['permission'] == 'local_only', payload
-                assert odd_perm['is_local_only'] is True, payload
-            finally:
-                odd_intake.unlink()
-
-        # An intake directory that exists but cannot be listed fails closed instead of being skipped.
-        import book_library.service as service_module
-
-        real_scandir = service_module.os.scandir
-
-        def unreadable_scandir(path, *args, **kwargs):
-            if str(path) == str(lib.state / 'intakes'):
-                raise PermissionError('synthetic unreadable intake directory')
-            return real_scandir(path, *args, **kwargs)
-
-        monkeypatch.setattr(service_module.os, 'scandir', unreadable_scandir)
-        try:
+            # Unreadable permission store (OSError / PermissionError) fails closed.
+            store_path.write_text(saved_store)
             for path in (f'/api/units/{open_unit_id}', f'/api/read/{open_hit_id}'):
-                denied_perm = client.get(path).json()['work']['ai_processing_permission']
-                assert denied_perm['permission'] == 'local_only'
-                assert denied_perm['is_local_only'] is True
-        finally:
-            monkeypatch.setattr(service_module.os, 'scandir', real_scandir)
+                restored_perm = client.get(path).json()['work']['ai_processing_permission']
+                assert restored_perm['permission'] == 'external_allowed'
+                assert restored_perm['is_local_only'] is False
 
-        # A path that is not a directory also fails closed; only a missing directory keeps the default.
-        intakes_dir = lib.state / 'intakes'
-        parked = lib.state / 'intakes-parked'
-        intakes_dir.rename(parked)
-        try:
+            import book_library.ai_permissions as ai_perm_module
+
+            real_open = ai_perm_module.os.open
+            intercepted_store_reads: list[str] = []
+
+            def unreadable_open(path, *args, **kwargs):
+                if str(path) == str(store_path):
+                    intercepted_store_reads.append(str(path))
+                    raise PermissionError('synthetic unreadable permission store')
+                return real_open(path, *args, **kwargs)
+
+            monkeypatch.setattr(ai_perm_module.os, 'open', unreadable_open)
+            try:
+                for path in (f'/api/units/{open_unit_id}', f'/api/read/{open_hit_id}'):
+                    denied_perm = client.get(path).json()['work']['ai_processing_permission']
+                    assert denied_perm['permission'] == 'local_only'
+                    assert denied_perm['is_local_only'] is True
+            finally:
+                monkeypatch.setattr(ai_perm_module.os, 'open', real_open)
+            assert len(intercepted_store_reads) >= 2
+
+            # A directory or symlink at ai-permissions.json fails closed; only a missing store uses default.
+            store_path.unlink()
             missing_perm = client.get(f'/api/units/{open_unit_id}').json()['work']['ai_processing_permission']
             assert missing_perm['permission'] == 'external_allowed'
-            intakes_dir.write_text('not a directory')
+
+            store_path.mkdir()
             try:
-                file_perm = client.get(f'/api/units/{open_unit_id}').json()['work']['ai_processing_permission']
-                assert file_perm['permission'] == 'local_only'
-                assert file_perm['is_local_only'] is True
+                dir_perm = client.get(f'/api/units/{open_unit_id}').json()['work']['ai_processing_permission']
+                assert dir_perm['permission'] == 'local_only'
+                assert dir_perm['is_local_only'] is True
             finally:
-                intakes_dir.unlink()
+                store_path.rmdir()
+
+            decoy = tmp_path / 'decoy-permissions.json'
+            decoy.write_text('{"schema_version": 1, "works": {}, "acquisitions": {}}')
+            store_path.symlink_to(decoy)
+            try:
+                link_perm = client.get(f'/api/units/{open_unit_id}').json()['work']['ai_processing_permission']
+                assert link_perm['permission'] == 'local_only'
+                assert link_perm['is_local_only'] is True
+            finally:
+                store_path.unlink()
         finally:
-            parked.rename(intakes_dir)
+            store_path.write_text(saved_store)
+
         assert client.get(f'/api/units/{local_unit_id}').json()['work']['ai_processing_permission']['permission'] == 'local_only'
 
-        # Forward compatibility: an explicit Ticket 14 ai_permission() hook takes precedence on both HTTP routes.
+        # Forward compatibility: an explicit ai_permission() override takes precedence on both HTTP routes.
         explicit = {
             'permission': 'local_only',
             'is_local_only': True,

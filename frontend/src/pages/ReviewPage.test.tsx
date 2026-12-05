@@ -46,6 +46,17 @@ function reviewPage(
       },
       groups: { 'Display information': [field] },
       field_map: { title: field },
+      ai_permission: {
+        permission: 'external_allowed',
+        permission_label: 'External AI allowed',
+        is_local_only: false,
+        allows_external_ai: true,
+        origin: 'default',
+        origin_label: 'Library default (unrestricted source)',
+        reason: 'No source-specific restriction recorded.',
+        recorded: false,
+        version: 0,
+      },
       guidance: [],
       current_recommendation: null,
       pending: [],
@@ -586,5 +597,46 @@ describe('review drafts', () => {
     } finally {
       sessionStorage.clear();
     }
+  });
+
+  it('disables AI review and keeps manual editing available for a local-only source', () => {
+    const page = reviewPage();
+    page.data.ai_permission = {
+      permission: 'local_only',
+      permission_label: 'Local only',
+      is_local_only: true,
+      allows_external_ai: false,
+      origin: 'institutional_license',
+      origin_label: 'Institutional or library license',
+      reason: 'Licensed library e-resource.',
+      recorded: true,
+      version: 1,
+    };
+    setup(page);
+    expect(screen.queryByRole('button', { name: 'Review with AI' })).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/AI metadata review is disabled for this local-only source/i),
+    ).toBeVisible();
+    expect(screen.getByRole('link', { name: 'the book page' })).toHaveAttribute(
+      'href',
+      '/books/book-1#ai-permission',
+    );
+    const titleInput = screen.getByLabelText('Proposed displayed title');
+    expect(titleInput).toBeEnabled();
+    fireEvent.change(titleInput, { target: { value: 'Manual title edit' } });
+    expect(titleInput).toHaveValue('Manual title edit');
+  });
+
+  it('fails closed and hides AI review when ai_permission is missing or null', () => {
+    const page = reviewPage();
+    page.data.ai_permission = null;
+    setup(page);
+    expect(screen.queryByRole('button', { name: 'Review with AI' })).not.toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /AI metadata review is disabled until this source’s AI processing permission is verified/i,
+      ),
+    ).toBeVisible();
+    expect(screen.getByLabelText('Proposed displayed title')).toBeEnabled();
   });
 });

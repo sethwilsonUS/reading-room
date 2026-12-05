@@ -18,7 +18,15 @@ from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from pydantic import TypeAdapter, ValidationError
 
-from .ui_models import PAGE_ADAPTER, UiAction, UiBootstrap, UiError, UiResponse
+from .ui_models import (
+    BookPage,
+    IntakeDetailPage,
+    PAGE_ADAPTER,
+    UiAction,
+    UiBootstrap,
+    UiError,
+    UiResponse,
+)
 
 COOKIE = "book_library_csrf"
 NONCE_PLACEHOLDER = "__READING_ROOM_NONCE__"
@@ -31,6 +39,10 @@ _UI_ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
     409: {"model": UiResponse | UiError},
 }
 _UI_DISK_GUARD_ROUTES = {"ui_sync", "ui_annotate", "ui_intake_action"}
+_UI_PAGE_400_MODELS: dict[str, Any] = {
+    "ui_update_book_ai_permission": BookPage | UiError,
+    "ui_intake_action": IntakeDetailPage | UiError,
+}
 
 
 def page_response(template: str, context: dict, status_code: int = 200) -> JSONResponse:
@@ -207,6 +219,8 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
                     "parameters": [{"in": "header", "name": "X-CSRF-Token", "required": True, "schema": {"type": "string"}}],
                 }
             responses = {status: dict(entry) for status, entry in _UI_ERROR_RESPONSES.items()}
+            if name in _UI_PAGE_400_MODELS:
+                responses[400] = {"model": _UI_PAGE_400_MODELS[name]}
             if name in _UI_DISK_GUARD_ROUTES:
                 responses[507] = {"model": UiResponse | UiError}
             schema_router.add_api_route(

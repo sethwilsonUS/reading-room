@@ -42,7 +42,26 @@ def _context(value):
         if files is None:
             identity = book.get('bookshare_id')
             files = [f for f in raw.get('files', []) if identity is not None and str(f.get('bookshare_id')) == str(identity)]
-        raw = {**book, 'files': files or [], 'provenance': {**raw.get('provenance', {}), **book.get('provenance', {})}}
+        outer_perm = raw.get('ai_processing_permission')
+        inner_perm = book.get('ai_processing_permission')
+        if outer_perm is not None and inner_perm is not None:
+            from .ai_permissions import parse_context_permission
+            if parse_context_permission(outer_perm) != parse_context_permission(inner_perm):
+                raise ValueError('Conflicting ai_processing_permission values in intake context wrapper and book entry.')
+        raw_outer_prov = raw['provenance'] if 'provenance' in raw else {}
+        raw_inner_prov = book['provenance'] if 'provenance' in book else {}
+        if not isinstance(raw_outer_prov, dict) or not isinstance(raw_inner_prov, dict):
+            raise ValueError('Acquisition provenance must be an object.')
+        merged_provenance = {**raw_outer_prov, **raw_inner_prov}
+        for key in ('licensed_library', 'institutional_license', 'license', 'license_type', 'source_type'):
+            if key in raw and key not in book and key not in merged_provenance:
+                merged_provenance[key] = raw[key]
+        raw = {
+            **book,
+            'files': files or [],
+            'provenance': merged_provenance,
+            **({'ai_processing_permission': outer_perm} if outer_perm is not None and inner_perm is None else {}),
+        }
     provider = raw.get('provider') or ('bookshare' if raw.get('bookshare_id') else 'local')
     if not isinstance(provider, str) or not re.fullmatch(r'[a-z][a-z0-9_-]{0,79}', provider):
         raise ValueError('Use a short provider name such as local, bookshare, or publisher.')
@@ -74,9 +93,11 @@ def _context(value):
     provenance = copy.deepcopy(raw.get('provenance', {}))
     if not isinstance(provenance, dict):
         raise ValueError('Acquisition provenance must be an object.')
-    for key in ('source_file', 'source_sha256', 'source_bytes', 'archive_path', 'archive_sha256', 'archive_bytes', 'downloaded_at', 'format_reason'):
+    for key in ('source_file', 'source_sha256', 'source_bytes', 'archive_path', 'archive_sha256', 'archive_bytes', 'downloaded_at', 'format_reason', 'license', 'license_type', 'source_type', 'licensed_library', 'institutional_license'):
         if key in raw:
             provenance[key] = raw[key]
+    from .ai_permissions import parse_context_permission
+    ai_permission = parse_context_permission(raw.get('ai_processing_permission'))
     evidence = raw.get('inspection_evidence', [])
     discrepancies = raw.get('discrepancies', [])
     if not isinstance(evidence, list) or len(evidence) > 100 or not isinstance(discrepancies, list) or len(discrepancies) > 100:
@@ -88,7 +109,8 @@ def _context(value):
     if not isinstance(label, str) or len(label) > 160:
         raise ValueError('Use a short source label.')
     return {**raw, 'provider': provider, 'provider_id': provider_id, 'metadata': metadata,
-            'provenance': provenance, 'inspection_evidence': evidence, 'discrepancies': discrepancies, 'source_label': label}
+            'provenance': provenance, 'inspection_evidence': evidence, 'discrepancies': discrepancies, 'source_label': label,
+            **({'ai_processing_permission': ai_permission} if ai_permission is not None else {})}
 
 
 def _regular(path):
@@ -153,10 +175,10 @@ def _validate_provenance(provenance, files):
     return verified
 
 
-def register_intake(lib, path, context=None):
+def _prepare_intake_files(lib, path, context=None):
     raw_path = Path(path).expanduser()
-    path = raw_path.resolve()
-    if raw_path.is_symlink() or not _inside(path, lib.root) or _inside(path, lib.state) or path == lib.root or not path.exists():
+    resolved_path = raw_path.resolve()
+    if raw_path.is_symlink() or not _inside(resolved_path, lib.root) or _inside(resolved_path, lib.state) or resolved_path == lib.root or not resolved_path.exists():
         raise ValueError('Choose one existing book file or folder inside the library, outside private state.')
     supplied = _context(context)
     provided = supplied.get('files')
@@ -165,7 +187,7 @@ def register_intake(lib, path, context=None):
     if provided:
         selected = provided
     else:
-        paths = [path] if path.is_file() else [p for p in path.rglob('*') if p.is_file() and not any(part.startswith('.') for part in p.relative_to(path).parts) and p.suffix.lower() in FORMATS]
+        paths = [resolved_path] if resolved_path.is_file() else [p for p in resolved_path.rglob('*') if p.is_file() and not any(part.startswith('.') for part in p.relative_to(resolved_path).parts) and p.suffix.lower() in FORMATS]
         if len({p.parent for p in paths}) > 1:
             raise ValueError('Several source folders were found. Choose one book folder or supply its exact ordered parts.')
         if sum(p.suffix.lower() == '.epub' for p in paths) > 1 or len({p.suffix.lower() for p in paths}) > 1:
@@ -179,7 +201,7 @@ def register_intake(lib, path, context=None):
             raise ValueError('Every file entry needs a path.')
         original = Path(item['path']).expanduser()
         file_path = _regular(original)
-        if file_path.suffix.lower() not in FORMATS or not _inside(file_path, path) or not _inside(file_path, lib.root) or any(p.startswith('.') for p in file_path.relative_to(lib.root).parts):
+        if file_path.suffix.lower() not in FORMATS or not _inside(file_path, resolved_path) or not _inside(file_path, lib.root) or any(p.startswith('.') for p in file_path.relative_to(lib.root).parts):
             raise ValueError('Every selected EPUB or Word file must be inside the requested book path.')
         file_stat = file_path.stat()
         sha = digest(file_path)
@@ -195,81 +217,140 @@ def register_intake(lib, path, context=None):
         raise ValueError('File paths and reading-order positions must be unique.')
     files.sort(key=lambda f: f['sequence'])
     validation = _validate_provenance(supplied['provenance'], files)
-    with writer(lib.state):
-        catalog = lib._catalog()
-        known = {f['path']: f for f in catalog['files'].values()}
-        work_ids = {known[f['path']]['work_id'] for f in files if f['path'] in known}
-        if len(work_ids) > 1:
-            raise ValueError('These files already belong to different books. Intake each book separately.')
-        source_folder = path.parent if path.is_file() else path
-        selected_paths = {f['path'] for f in files}
-        for neighbor in lib._inventory():
-            shares_scope = Path(neighbor).parent == source_folder if path.is_file() else _inside(Path(neighbor), source_folder)
-            if shares_scope and neighbor not in selected_paths:
-                existing_neighbor = known.get(neighbor)
-                if not existing_neighbor or existing_neighbor['work_id'] not in work_ids:
-                    raise ValueError('Unselected book files share this folder. Keep distinct books in separate folders, or provide every ordered part of this one book; adjacent files cannot be silently merged.')
-        if work_ids and not context:
-            known_work = catalog['works'][next(iter(work_ids))]
-            prior_sources = [a for a in catalog['acquisitions'].values() if a['work_id'] == known_work['id']]
-            if prior_sources:
-                prior_source = prior_sources[0]
-                supplied['provider'] = prior_source.get('provider') or 'local'
-                supplied['provider_id'] = prior_source.get('provider_id')
-                supplied['source_label'] = known_work.get('metadata', {}).get('acquisition_source_label') or ('Bookshare accessible export' if supplied['provider'] == 'bookshare' else 'Local copy')
-        requested_files = copy.deepcopy(files)
-        hashes = [f['sha256'] for f in files]
-        matches = []
-        if not work_ids:
-            for work_id in catalog['works']:
-                existing = sorted([f for f in catalog['files'].values() if f['work_id'] == work_id and Path(f['path']).is_file()], key=lambda f: (f.get('sequence', 0), f['path']))
-                if [f.get('sha256') for f in existing] == hashes and all(digest(f['path']) == f['sha256'] for f in existing):
-                    matches.append(existing)
-            if len(matches) > 1:
-                raise ValueError('Identical copies belong to several existing records. Choose the intended existing book path.')
-            if matches:
-                old_files = matches[0]
-                work_ids = {old_files[0]['work_id']}
-                aliases = read_json(lib.state / 'source-aliases.json', {})
-                for file, old in zip(files, old_files):
-                    current = Path(old['path']).stat()
-                    aliases[file['path']] = {'canonical_path': old['path'], 'sha256': file['sha256'],
-                        'size': file['bytes'], 'mtime_ns': file['mtime_ns'], 'canonical_size': current.st_size, 'canonical_mtime_ns': current.st_mtime_ns,
-                        'signature': [getattr(Path(file['path']).stat(), key) for key in ('st_dev', 'st_ino', 'st_ctime_ns')],
-                        'canonical_signature': [getattr(current, key) for key in ('st_dev', 'st_ino', 'st_ctime_ns')]}
-                    file.update(observed_path=file['path'], path=old['path'], name=Path(old['path']).name,
-                                mtime_ns=current.st_mtime_ns, sequence=old.get('sequence', file['sequence']))
-                atomic_json(lib.state / 'source-aliases.json', aliases)
-        folder = catalog['works'][next(iter(work_ids))]['folder'] if work_ids else str(path.parent if path.is_file() else path)
-        identity = stable('source', folder, *[f['sha256'] for f in files])
-        if not context:
-            for prior_path in sorted((lib.state / 'acquisitions').glob('*.json')):
+    return {'path': resolved_path, 'context': context, 'supplied': supplied, 'files': files, 'validation': validation}
+
+
+def resolve_intake_registration(lib, prepared):
+    """Resolve an acquisition record under writer(lib.state) without mutating disk yet."""
+    path = prepared['path']
+    context = prepared['context']
+    supplied = copy.deepcopy(prepared['supplied'])
+    files = copy.deepcopy(prepared['files'])
+    validation = copy.deepcopy(prepared['validation'])
+    pending = {'aliases': None, 'record_path': None, 'record': None}
+    catalog = lib._catalog()
+    known = {f['path']: f for f in catalog['files'].values()}
+    work_ids = {known[f['path']]['work_id'] for f in files if f['path'] in known}
+    if len(work_ids) > 1:
+        raise ValueError('These files already belong to different books. Intake each book separately.')
+    source_folder = path.parent if path.is_file() else path
+    selected_paths = {f['path'] for f in files}
+    for neighbor in lib._inventory():
+        shares_scope = Path(neighbor).parent == source_folder if path.is_file() else _inside(Path(neighbor), source_folder)
+        if shares_scope and neighbor not in selected_paths:
+            existing_neighbor = known.get(neighbor)
+            if not existing_neighbor or existing_neighbor['work_id'] not in work_ids:
+                raise ValueError('Unselected book files share this folder. Keep distinct books in separate folders, or provide every ordered part of this one book; adjacent files cannot be silently merged.')
+    if work_ids and not context:
+        known_work = catalog['works'][next(iter(work_ids))]
+        prior_sources = [a for a in catalog['acquisitions'].values() if a['work_id'] == known_work['id']]
+        if prior_sources:
+            prior_source = prior_sources[0]
+            supplied['provider'] = prior_source.get('provider') or 'local'
+            supplied['provider_id'] = prior_source.get('provider_id')
+            supplied['source_label'] = known_work.get('metadata', {}).get('acquisition_source_label') or ('Bookshare accessible export' if supplied['provider'] == 'bookshare' else 'Local copy')
+    requested_files = copy.deepcopy(files)
+    hashes = [f['sha256'] for f in files]
+    matches = []
+    if not work_ids:
+        for work_id in catalog['works']:
+            existing = sorted([f for f in catalog['files'].values() if f['work_id'] == work_id and Path(f['path']).is_file()], key=lambda f: (f.get('sequence', 0), f['path']))
+            if [f.get('sha256') for f in existing] == hashes and all(digest(f['path']) == f['sha256'] for f in existing):
+                matches.append(existing)
+        if len(matches) > 1:
+            raise ValueError('Identical copies belong to several existing records. Choose the intended existing book path.')
+        if matches:
+            old_files = matches[0]
+            work_ids = {old_files[0]['work_id']}
+            aliases = read_json(lib.state / 'source-aliases.json', {})
+            for file, old in zip(files, old_files):
+                current = Path(old['path']).stat()
+                aliases[file['path']] = {'canonical_path': old['path'], 'sha256': file['sha256'],
+                    'size': file['bytes'], 'mtime_ns': file['mtime_ns'], 'canonical_size': current.st_size, 'canonical_mtime_ns': current.st_mtime_ns,
+                    'signature': [getattr(Path(file['path']).stat(), key) for key in ('st_dev', 'st_ino', 'st_ctime_ns')],
+                    'canonical_signature': [getattr(current, key) for key in ('st_dev', 'st_ino', 'st_ctime_ns')]}
+                file.update(observed_path=file['path'], path=old['path'], name=Path(old['path']).name,
+                            mtime_ns=current.st_mtime_ns, sequence=old.get('sequence', file['sequence']))
+            pending['aliases'] = aliases
+    folder = catalog['works'][next(iter(work_ids))]['folder'] if work_ids else str(path.parent if path.is_file() else path)
+    identity = stable('source', folder, *[f['sha256'] for f in files])
+    if not context:
+        from .ai_permissions import _is_safe_id
+        prior_acquisitions = []
+        for prior_path in sorted((lib.state / 'acquisitions').glob('*.json')):
+            try:
                 prior = read_json(prior_path, {})
-                if prior.get('identity') == identity:
-                    return prior
-        record_id = stable('acquisition', identity, supplied['provider'], supplied.get('provider_id') or '')
-        record_path = lib.state / 'acquisitions' / (record_id + '.json')
-        existing = read_json(record_path)
-        if existing:
-            changed = any(existing.get('supplied_metadata', existing.get('metadata', {})).get(key) != value for key, value in supplied['metadata'].items())
-            changed = changed or any(value and value != existing.get(key) for key, value in
-                                    ((key, supplied[key]) for key in ('inspection_evidence', 'discrepancies')))
-            changed = changed or any(existing.get('provenance', {}).get(key) != value for key, value in supplied['provenance'].items())
-            if changed:
-                raise ValueError('These files already have intake context with different information. The existing record is preserved; use its guided review to add or correct evidence instead of silently replacing the acquisition context.')
-            return existing
-        title = supplied['metadata'].get('title') or (catalog['works'][next(iter(work_ids))]['title'] if work_ids else path.stem if path.is_file() else path.name)
-        candidates = [w['id'] for w in catalog['works'].values() if w['id'] not in work_ids and
-                      (re.sub(r'\W', '', str(w.get('title', '')).casefold()) == re.sub(r'\W', '', str(title).casefold()) or
-                       supplied['metadata'].get('isbn') and supplied['metadata']['isbn'] == w.get('metadata', {}).get('isbn'))]
-        record = {'schema_version': 1, 'id': record_id, 'identity': identity, 'path': folder, 'folder': folder,
-                  'provider': supplied['provider'], 'provider_id': supplied['provider_id'], 'source_label': supplied['source_label'],
-                  'metadata': {**supplied['metadata'], 'title': title}, 'supplied_metadata': copy.deepcopy(supplied['metadata']),
-                  'files': files, 'requested_files': requested_files,
-                  'provenance': supplied['provenance'], 'inspection_evidence': supplied['inspection_evidence'],
-                  'discrepancies': supplied['discrepancies'], 'validation': validation, 'existing_work_ids': sorted(work_ids),
-                  'duplicate_candidates': candidates, 'created_at': now()}
-        atomic_json(record_path, record)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(prior, dict) or not _is_safe_id(prior.get('id')):
+                continue
+            if prior.get('identity') == identity:
+                return prior, pending
+            prior_acquisitions.append(prior)
+        if work_ids:
+            sorted_work_ids = sorted(work_ids)
+            cat_acqs = catalog.get('acquisitions') if isinstance(catalog.get('acquisitions'), dict) else {}
+            work_matches = [
+                prior for prior in prior_acquisitions
+                if prior.get('provider') == supplied['provider']
+                and prior.get('provider_id') == supplied.get('provider_id')
+                and (
+                    prior.get('existing_work_ids') == sorted_work_ids
+                    or (
+                        len(work_ids) == 1
+                        and isinstance(cat_acqs.get(prior['id']), dict)
+                        and cat_acqs[prior['id']].get('work_id') in work_ids
+                    )
+                )
+            ]
+            if len(work_matches) == 1:
+                return work_matches[0], pending
+    record_id = stable('acquisition', identity, supplied['provider'], supplied.get('provider_id') or '')
+    record_path = lib.state / 'acquisitions' / (record_id + '.json')
+    existing = read_json(record_path)
+    if existing:
+        changed = any(existing.get('supplied_metadata', existing.get('metadata', {})).get(key) != value for key, value in supplied['metadata'].items())
+        changed = changed or any(value and value != existing.get(key) for key, value in
+                                ((key, supplied[key]) for key in ('inspection_evidence', 'discrepancies')))
+        changed = changed or any(existing.get('provenance', {}).get(key) != value for key, value in supplied['provenance'].items())
+        if changed:
+            raise ValueError('These files already have intake context with different information. The existing record is preserved; use its guided review to add or correct evidence instead of silently replacing the acquisition context.')
+        if 'ai_processing_permission' in supplied and supplied['ai_processing_permission'] != existing.get('ai_processing_permission'):
+            raise ValueError(
+                'These files already have an intake record with a different AI processing permission context. '
+                'The existing acquisition record is preserved; use `library ai-permission set` or the Book/Intake view to change the source permission.'
+            )
+        return existing, pending
+    title = supplied['metadata'].get('title') or (catalog['works'][next(iter(work_ids))]['title'] if work_ids else path.stem if path.is_file() else path.name)
+    candidates = [w['id'] for w in catalog['works'].values() if w['id'] not in work_ids and
+                  (re.sub(r'\W', '', str(w.get('title', '')).casefold()) == re.sub(r'\W', '', str(title).casefold()) or
+                   supplied['metadata'].get('isbn') and supplied['metadata']['isbn'] == w.get('metadata', {}).get('isbn'))]
+    record = {'schema_version': 1, 'id': record_id, 'identity': identity, 'path': folder, 'folder': folder,
+              'provider': supplied['provider'], 'provider_id': supplied['provider_id'], 'source_label': supplied['source_label'],
+              'metadata': {**supplied['metadata'], 'title': title}, 'supplied_metadata': copy.deepcopy(supplied['metadata']),
+              'files': files, 'requested_files': requested_files,
+              'provenance': supplied['provenance'], 'inspection_evidence': supplied['inspection_evidence'],
+              'discrepancies': supplied['discrepancies'], 'validation': validation, 'existing_work_ids': sorted(work_ids),
+              'duplicate_candidates': candidates, 'created_at': now(),
+              **({'ai_processing_permission': copy.deepcopy(supplied['ai_processing_permission'])}
+                 if 'ai_processing_permission' in supplied else {})}
+    pending['record_path'] = record_path
+    pending['record'] = record
+    return record, pending
+
+
+def commit_intake_registration(lib, pending):
+    if pending.get('aliases') is not None:
+        atomic_json(lib.state / 'source-aliases.json', pending['aliases'])
+    if pending.get('record_path') is not None and pending.get('record') is not None:
+        atomic_json(pending['record_path'], pending['record'])
+
+
+def register_intake(lib, path, context=None):
+    prepared = _prepare_intake_files(lib, path, context)
+    with writer(lib.state):
+        record, pending = resolve_intake_registration(lib, prepared)
+        commit_intake_registration(lib, pending)
         return record
 
 
@@ -286,6 +367,8 @@ def acquisition_books(lib):
                         acquisition_context={'inspection_evidence': record.get('inspection_evidence', []),
                                              'discrepancies': record.get('discrepancies', [])},
                         _intake_acquisition_id=record['id'], _provider=record['provider'], _provider_id=record.get('provider_id'))
+        if isinstance(record.get('provenance'), dict) and record['provenance']:
+            metadata['_provenance'] = copy.deepcopy(record['provenance'])
         if record['provider'] == 'bookshare' and record.get('provider_id'):
             metadata['bookshare_id'] = record['provider_id']
         result.append(metadata)

@@ -55,6 +55,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/books/{work_id}/ai-permission": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Update Book Ai Permission */
+        post: operations["update_book_ai_permission_books__work_id__ai_permission_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/image/{file_id}": {
         parameters: {
             query?: never;
@@ -1420,6 +1437,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/books/{work_id}/ai-permission": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Ui Update Book Ai Permission */
+        post: operations["ui_update_book_ai_permission_post_books_work_id_ai_permission"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/read/{passage_id}": {
         parameters: {
             query?: never;
@@ -2578,6 +2612,38 @@ export interface components {
             outline: {
                 [key: string]: components["schemas"]["JsonValue"];
             } | null;
+            /**
+             * Ai Permission
+             * @default null
+             */
+            ai_permission: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
+            /**
+             * Message
+             * @default
+             */
+            message: string;
+            /**
+             * Error
+             * @default
+             */
+            error: string;
+            /**
+             * Permission Message
+             * @default
+             */
+            permission_message: string;
+            /**
+             * Permission Error
+             * @default
+             */
+            permission_error: string;
+            /**
+             * Refresh Failed
+             * @default false
+             */
+            refresh_failed: boolean;
         } & {
             [key: string]: components["schemas"]["JsonValue"];
         };
@@ -2981,6 +3047,13 @@ export interface components {
             job: {
                 [key: string]: components["schemas"]["JsonValue"];
             };
+            /**
+             * Ai Permission
+             * @default null
+             */
+            ai_permission: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
             /** Counts */
             counts: {
                 [key: string]: number;
@@ -3010,6 +3083,21 @@ export interface components {
             message: string;
             /** Error */
             error: string;
+            /**
+             * Permission Message
+             * @default
+             */
+            permission_message: string;
+            /**
+             * Permission Error
+             * @default
+             */
+            permission_error: string;
+            /**
+             * Refresh Failed
+             * @default false
+             */
+            refresh_failed: boolean;
         } & {
             [key: string]: components["schemas"]["JsonValue"];
         };
@@ -3266,6 +3354,13 @@ export interface components {
             field_map: {
                 [key: string]: components["schemas"]["ReviewField"];
             };
+            /**
+             * Ai Permission
+             * @default null
+             */
+            ai_permission: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
             /** Guidance */
             guidance: {
                 [key: string]: components["schemas"]["JsonValue"];
@@ -3890,6 +3985,37 @@ export interface operations {
             header?: never;
             path: {
                 term_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_book_ai_permission_books__work_id__ai_permission_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                work_id: string;
             };
             cookie?: never;
         };
@@ -6947,6 +7073,84 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": (components["schemas"]["SearchPage"] | components["schemas"]["BooksPage"] | components["schemas"]["BookPage"] | components["schemas"]["ReadPage"] | components["schemas"]["UnitPage"] | components["schemas"]["SelectionPage"] | components["schemas"]["CitationPage"] | components["schemas"]["UnitCitationPage"] | components["schemas"]["BibliographyPage"] | components["schemas"]["ReviewPage"] | components["schemas"]["IntakeListPage"] | components["schemas"]["IntakeDetailPage"] | components["schemas"]["TaxonomyPage"] | components["schemas"]["TaxonomyBooksPage"] | components["schemas"]["TaxonomyTermPage"] | components["schemas"]["FocusesPage"] | components["schemas"]["FocusPage"] | components["schemas"]["FocusBooksPage"] | components["schemas"]["MetadataPage"] | components["schemas"]["HistoryPage"] | components["schemas"]["ProjectsPage"] | components["schemas"]["CoursePage"] | components["schemas"]["SeriesPage"] | components["schemas"]["ProjectPage"] | components["schemas"]["StatusPage"] | components["schemas"]["IllustrationPage"] | components["schemas"]["ErrorPage"]) | components["schemas"]["UiRedirect"] | components["schemas"]["UiError"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ui_update_book_ai_permission_post_books_work_id_ai_permission: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path: {
+                work_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Fields */
+                    fields?: {
+                        [key: string]: string | string[];
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": (components["schemas"]["SearchPage"] | components["schemas"]["BooksPage"] | components["schemas"]["BookPage"] | components["schemas"]["ReadPage"] | components["schemas"]["UnitPage"] | components["schemas"]["SelectionPage"] | components["schemas"]["CitationPage"] | components["schemas"]["UnitCitationPage"] | components["schemas"]["BibliographyPage"] | components["schemas"]["ReviewPage"] | components["schemas"]["IntakeListPage"] | components["schemas"]["IntakeDetailPage"] | components["schemas"]["TaxonomyPage"] | components["schemas"]["TaxonomyBooksPage"] | components["schemas"]["TaxonomyTermPage"] | components["schemas"]["FocusesPage"] | components["schemas"]["FocusPage"] | components["schemas"]["FocusBooksPage"] | components["schemas"]["MetadataPage"] | components["schemas"]["HistoryPage"] | components["schemas"]["ProjectsPage"] | components["schemas"]["CoursePage"] | components["schemas"]["SeriesPage"] | components["schemas"]["ProjectPage"] | components["schemas"]["StatusPage"] | components["schemas"]["IllustrationPage"] | components["schemas"]["ErrorPage"]) | components["schemas"]["UiRedirect"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BookPage"] | components["schemas"]["UiError"];
                 };
             };
             /** @description Forbidden */
@@ -10158,7 +10362,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiError"];
+                    "application/json": components["schemas"]["IntakeDetailPage"] | components["schemas"]["UiError"];
                 };
             };
             /** @description Forbidden */
