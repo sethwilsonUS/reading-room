@@ -10,6 +10,8 @@ import sys
 import tempfile
 from typing import Any
 
+from .agent_checkpoint import assert_author_only_cli, resolve_agent_cli_checkpoint
+from .ai_policy import read_strict_text, validate_json_depth
 from .work_record import ACTOR_KINDS, Actor, CATEGORIES
 
 MAX_TEXT_FILE_BYTES = 200_000
@@ -56,14 +58,10 @@ def _reject_json_constant(token: str) -> Any:
 
 
 def _read_text_file(path: Path, *, label: str) -> str:
-    if not path.is_file():
+    content = read_strict_text(path, label, max_bytes=MAX_TEXT_FILE_BYTES)
+    if content is None:
         raise ValueError(f'{label} must be an existing readable file.')
-    if path.stat().st_size > MAX_TEXT_FILE_BYTES:
-        raise ValueError(f'{label} must be at most {MAX_TEXT_FILE_BYTES:,} bytes.')
-    try:
-        return path.read_text(encoding='utf-8')
-    except UnicodeDecodeError:
-        raise ValueError(f'{label} must be UTF-8 text.') from None
+    return content
 
 
 def _write_export_file(path: Path, content: str) -> int:
@@ -206,6 +204,10 @@ def run(lib, args) -> dict[str, Any]:
             )
 
     if action == 'import-conversation':
+        assert_author_only_cli(
+            'work-record import-conversation',
+            action_label='importing or linking agent conversations',
+        )
         if args.conversation_file is None:
             raise ValueError('Provide --file with the path to an Antigravity transcript or Codex session log.')
         fmt = args.format_arg or 'auto'
@@ -222,6 +224,10 @@ def run(lib, args) -> dict[str, Any]:
         )
 
     if action == 'link-conversation':
+        assert_author_only_cli(
+            'work-record link-conversation',
+            action_label='linking archived conversations to projects',
+        )
         if not args.conversation_id:
             raise ValueError('Provide --conversation with an archived conversation ID.')
         target_projects = _collect_project_ids(args)
@@ -237,6 +243,10 @@ def run(lib, args) -> dict[str, Any]:
         )
 
     if action == 'unlink-conversation':
+        assert_author_only_cli(
+            'work-record unlink-conversation',
+            action_label='unlinking archived conversations from projects',
+        )
         if not args.conversation_id:
             raise ValueError('Provide --conversation with an archived conversation ID.')
         target_projects = _collect_project_ids(args)
@@ -255,25 +265,41 @@ def run(lib, args) -> dict[str, Any]:
         target_projects = _collect_project_ids(args)
         if len(target_projects) > 1:
             raise ValueError('Provide at most one project ID when listing project conversations.')
+        target_project = target_projects[0] if target_projects else None
+        checkpoint = resolve_agent_cli_checkpoint(
+            lib,
+            project_id=target_project,
+            command_name='work-record list-conversations',
+        )
+        if checkpoint is not None:
+            checkpoint.enforce_project_policy('work-record list-conversations')
         return lib.list_work_record_conversations(
-            project_id=target_projects[0] if target_projects else None,
+            project_id=target_project,
         )
 
     if not project_id:
         raise ValueError(f'Provide a project_id for work-record {action}.')
 
     if action == 'show':
+        checkpoint = resolve_agent_cli_checkpoint(lib, project_id=project_id, command_name='work-record show')
+        if checkpoint is not None:
+            checkpoint.enforce_project_policy('work-record show')
+            return checkpoint.apply_work_record_bounds(lib.project_work_record(project_id))
         return lib.project_work_record(project_id)
     if action == 'enable':
+        assert_author_only_cli('work-record enable', action_label='changing Project work record recording state')
         return lib.set_project_work_record(project_id, enabled=True, producer=args.producer)
     if action == 'disable':
+        assert_author_only_cli('work-record disable', action_label='changing Project work record recording state')
         return lib.set_project_work_record(project_id, enabled=False, producer=args.producer)
     if action == 'default':
+        assert_author_only_cli('work-record default', action_label='changing Project work record recording state')
         return lib.set_project_work_record(project_id, enabled=None, producer=args.producer)
     if action == 'verify':
         return lib.verify_work_record(project_id)
 
     if action == 'mark-read':
+        assert_author_only_cli('work-record mark-read', action_label='marking a source as read by the author')
         if args.selection_id is not None:
             raise ValueError('--selection is not supported for mark-read; specify --unit or --passage.')
         if args.segment_id is not None:
@@ -289,11 +315,16 @@ def run(lib, args) -> dict[str, Any]:
         )
 
     if action == 'verify-quotation':
+        assert_author_only_cli(
+            'work-record verify-quotation',
+            action_label='recording author quotation or citation verification',
+        )
         locator: dict[str, Any] | None = None
         if args.locator is not None:
             try:
                 parsed_locator = json.loads(args.locator, parse_constant=_reject_json_constant)
-            except ValueError:
+                validate_json_depth(parsed_locator, '--locator')
+            except (ValueError, RecursionError):
                 raise ValueError('--locator must be a valid JSON object.') from None
             if not isinstance(parsed_locator, dict):
                 raise ValueError('--locator must be a valid JSON object.')
@@ -311,6 +342,7 @@ def run(lib, args) -> dict[str, Any]:
         )
 
     if action == 'add-manual':
+        assert_author_only_cli('work-record add-manual', action_label='recording an author-attested Manual AI entry')
         if args.description is not None and args.description_file is not None:
             raise ValueError('Use either --description or --description-file, not both.')
         if args.event_date is None:
@@ -333,6 +365,7 @@ def run(lib, args) -> dict[str, Any]:
         )
 
     if action == 'add-entry':
+        assert_author_only_cli('work-record add-entry', action_label='writing manual work-record entries')
         if args.details is not None and args.details_file is not None:
             raise ValueError('Use either --details or --details-file, not both.')
         if not args.entry_type:
@@ -345,7 +378,8 @@ def run(lib, args) -> dict[str, Any]:
             raw_details = _read_text_file(args.details_file, label='Details file')
             try:
                 parsed_details = json.loads(raw_details, parse_constant=_reject_json_constant)
-            except ValueError:
+                validate_json_depth(parsed_details, 'Details file')
+            except (ValueError, RecursionError):
                 raise ValueError('Details file must contain valid JSON.') from None
             if not isinstance(parsed_details, dict):
                 raise ValueError('Details file must contain a JSON object.')
@@ -353,7 +387,8 @@ def run(lib, args) -> dict[str, Any]:
         elif args.details is not None:
             try:
                 parsed_details = json.loads(args.details, parse_constant=_reject_json_constant)
-            except ValueError:
+                validate_json_depth(parsed_details, '--details')
+            except (ValueError, RecursionError):
                 raise ValueError('--details must be a valid JSON object.') from None
             if not isinstance(parsed_details, dict):
                 raise ValueError('--details must be a valid JSON object.')
@@ -369,6 +404,7 @@ def run(lib, args) -> dict[str, Any]:
         )
 
     if action == 'export':
+        assert_author_only_cli('work-record export', action_label='exporting a Project work record')
         export_fmt = args.format_arg or 'html'
         exported = lib.export_work_record(project_id, fmt=export_fmt)
         if args.output is not None:

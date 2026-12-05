@@ -382,7 +382,7 @@ def _cite_scripture(lib, passage_id, row, block_rows, section, work, cat,
             'schema': SCHEMA}
 
 
-def cite_passage(lib, passage_id, locator=None, segment_id=None):
+def cite_passage(lib, passage_id, locator=None, segment_id=None, *, _include_warning_provenance=False):
     """Select a complete passage, or one explicitly bounded source component."""
     from .passage_segments import segments_for_passage, segment_conflict
     _, edits = lib._effective(lib._catalog())
@@ -390,7 +390,10 @@ def cite_passage(lib, passage_id, locator=None, segment_id=None):
     if not event:
         if segment_id:
             raise ValueError('This passage has no recorded source components.')
-        return _cite_passage(lib, passage_id, locator)
+        result = _cite_passage(lib, passage_id, locator)
+        if _include_warning_provenance:
+            result['_segment_warning_notes'] = []
+        return result
     # read() performs source freshness checks before any component is cited.
     lib.read(passage_id, context=0, max_chars=500)
     with lib._db() as db:
@@ -405,13 +408,24 @@ def cite_passage(lib, passage_id, locator=None, segment_id=None):
         result['warnings'] = list(dict.fromkeys([*result['warnings'], warning]))
         result['review_fields'] = list(dict.fromkeys([*result['review_fields'], 'component.user_correction']))
         result.update(ready=False, needs_review=True)
+        if _include_warning_provenance:
+            result['_segment_warning_notes'] = []
         return result
     if segment_id:
         segment = next((item for item in segments if item['segment_id'] == segment_id), None)
         if segment is None:
             raise ValueError('Unknown source component for this passage.')
-        return _component_citation(lib, passage_id, segment, locator)
-    components = [_component_citation(lib, passage_id, segment) for segment in segments]
+        return _component_citation(
+            lib,
+            passage_id,
+            segment,
+            locator,
+            _include_warning_provenance=_include_warning_provenance,
+        )
+    components = [
+        _component_citation(lib, passage_id, segment, _include_warning_provenance=_include_warning_provenance)
+        for segment in segments
+    ]
     if len(components) == 1:
         return components[0]
     result = copy.deepcopy(components[0])
@@ -426,6 +440,8 @@ def cite_passage(lib, passage_id, locator=None, segment_id=None):
                   warnings=['This passage contains separately credited material. Choose the Scripture, commentary, or other component you actually used; there is no single citation for all of it.'],
                   locator={'type':None,'value':None,'display':'','verified':False},
                   bibliography_required=False)
+    if _include_warning_provenance:
+        result['_segment_warning_notes'] = []
     result.pop('segment_id', None); result.pop('text_type', None)
     result['source_identity'].pop('segment_id', None)
     result['source_identity'].pop('source_block_ids', None)
@@ -434,7 +450,7 @@ def cite_passage(lib, passage_id, locator=None, segment_id=None):
     return result
 
 
-def _component_citation(lib, passage_id, segment, locator=None):
+def _component_citation(lib, passage_id, segment, locator=None, *, _include_warning_provenance=False):
     result = _cite_passage(lib, passage_id, locator, _segment=segment)
     result.update(segment_id=segment['segment_id'], text_type=segment['text_type'], metadata_scope='segment')
     result['excerpt'] = '\n'.join(block.get('text','') for block in segment['blocks'])[:500]
@@ -448,6 +464,10 @@ def _component_citation(lib, passage_id, segment, locator=None):
     result['links']['local_citation'] += '?segment=' + segment['segment_id']
     if segment.get('notes'):
         result['warnings'].append(segment['notes'])
+        if _include_warning_provenance:
+            result['_segment_warning_notes'] = [segment['notes']]
+    elif _include_warning_provenance:
+        result['_segment_warning_notes'] = []
     return result
 
 

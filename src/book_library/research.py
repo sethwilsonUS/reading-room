@@ -47,7 +47,18 @@ def source_context(lib, passage_id: str, *, context: int, max_chars: int, offset
             'next_passage': reading.get('next'), 'warnings': reading.get('warnings', [])}
 
 
-def citation_summary(lib, passage_id: str) -> dict[str, Any]:
+def citation_summary(lib, passage_id: str, *, _include_warning_provenance: bool = False) -> dict[str, Any]:
+    if _include_warning_provenance:
+        try:
+            citation = lib.cite(passage_id, _include_warning_provenance=True)
+        except TypeError as exc:
+            if '_include_warning_provenance' not in str(exc):
+                raise
+            citation = lib.cite(passage_id)
+        summary = {key: citation[key] for key in CITATION_FIELDS if key in citation}
+        if '_segment_warning_notes' in citation:
+            summary['_segment_warning_notes'] = citation['_segment_warning_notes']
+        return summary
     citation = lib.cite(passage_id)
     return {key: citation[key] for key in CITATION_FIELDS if key in citation}
 

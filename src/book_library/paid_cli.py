@@ -75,6 +75,8 @@ def run(lib, args):
             }
         if not args.target_id:
             raise ValueError('Provide a book (work) ID or intake ID.')
+        from .agent_checkpoint import assert_author_only_cli
+        assert_author_only_cli('ai-permission set', action_label='changing source AI processing permissions')
         if not args.permission:
             raise ValueError('Provide --permission local-only or --permission external-allowed.')
         if not args.reason or not args.reason.strip():
@@ -103,6 +105,8 @@ def run(lib, args):
         raise ValueError('Use budget configure or an enable command to accept spending limits.')
     if args.command == 'budget':
         if action == 'configure':
+            from .agent_checkpoint import assert_author_only_cli
+            assert_author_only_cli('budget configure', action_label='configuring paid spending limits')
             if not (args.accept_budget or args.initial_usd is not None or args.monthly_usd is not None):
                 raise ValueError('Accept the suggested limits with --accept-budget or supply dollar limits.')
             public_config.ensure_budget(lib, accept=args.accept_budget,
@@ -110,6 +114,11 @@ def run(lib, args):
                 approval_evidence=args.approval_evidence)
         return {**Budget(lib.state).report(), 'settings': public_config.settings_status(lib)}
     if action == 'enable':
+        from .agent_checkpoint import assert_author_only_cli
+        assert_author_only_cli(
+            f'{args.command} enable',
+            action_label='authorizing paid AI features or spending limits',
+        )
         public_config.ensure_budget(lib, accept=args.accept_budget,
             initial_usd=args.initial_usd, monthly_usd=args.monthly_usd, timezone=args.timezone,
             approval_evidence=args.approval_evidence)
@@ -118,9 +127,13 @@ def run(lib, args):
         return public_config.set_review_default(lib, True, approval_evidence=args.approval_evidence)
     if args.command == 'review':
         if action == 'disable':
+            from .agent_checkpoint import assert_author_only_cli
+            assert_author_only_cli('review disable', action_label='changing automatic AI review authorization')
             return public_config.set_review_default(lib, False, approval_evidence=args.approval_evidence)
         return public_config.settings_status(lib)
     if action == 'disable':
+        from .agent_checkpoint import assert_author_only_cli
+        assert_author_only_cli('semantic disable', action_label='changing paid semantic search authorization')
         return semantic_library.disable_engine(lib)
     if action == 'estimate':
         return semantic_library.estimate_index(lib, engine='openai')

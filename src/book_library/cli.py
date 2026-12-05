@@ -1,19 +1,25 @@
 from __future__ import annotations
-import argparse,json,sys
+import argparse,json,os,sys
 from pathlib import Path
 from .service import Library
 from .local_server import DEFAULT_PORT, server_address
 
 
+def _add_project_tracking_args(cmd):
+    cmd.add_argument('--project',dest='project_id',default=None,help='Active Project ID for Project work-record logging and Project AI policy (overrides LIBRARY_PROJECT)')
+    cmd.add_argument('--agent-name',default=None,help='Agent identity name enabling Agent CLI safeguards and attribution (overrides LIBRARY_AGENT_NAME)')
+
+
 def parser():
     p=argparse.ArgumentParser(prog='library',description='Local book research: exact sources, explicit connections.')
     p.add_argument('--root',type=Path); sub=p.add_subparsers(dest='command',required=True)
-    from . import correction_cli, onboarding, paid_cli, project_cli, work_record_cli
+    from . import agent_cli, correction_cli, onboarding, paid_cli, project_cli, work_record_cli
     onboarding.add_parsers(sub)
     paid_cli.add_parsers(sub)
     correction_cli.add_parser(sub)
     project_cli.add_parsers(sub)
     work_record_cli.add_parsers(sub)
+    agent_cli.add_parsers(sub)
     sync=sub.add_parser('sync'); sync.add_argument('--path'); sync.add_argument('--rebuild',action='store_true'); sync.add_argument('--exact',action='store_true',help='Update exact index only; leave semantic work pending')
     intake=sub.add_parser('intake',help='Prepare a book using your saved optional AI choices')
     intake.add_argument('action',nargs='?',choices=['add','status','pause','resume','undo','review'],default='add')
@@ -28,20 +34,22 @@ def parser():
     intake.add_argument('--ai-permission-reason',default=None,help='Reason recorded with the source AI processing permission')
     intake.add_argument('--ai-permission-origin',choices=['institutional_license','publisher_terms','user_choice','intake_default'],default=None,help='Origin recorded with the source AI processing permission')
     intake.add_argument('--confirm-less-restrictive',action='store_true',help='Explicitly confirm changing a local-only default or source to external-allowed')
-    search=sub.add_parser('search'); search.add_argument('query'); search.add_argument('--focus'); search.add_argument('--mode',choices=['focused','balanced','exploratory'],default=None); search.add_argument('--filter',action='append',default=[]); search.add_argument('--limit',type=int,default=12); search.add_argument('--connections',type=int,default=5); engine=search.add_mutually_exclusive_group(); engine.add_argument('--engine',choices=['local','openai']); engine.add_argument('--exact',action='store_true',help='Wholly local exact-text search')
+    search=sub.add_parser('search'); search.add_argument('query'); search.add_argument('--focus'); search.add_argument('--mode',choices=['focused','balanced','exploratory'],default=None); search.add_argument('--filter',action='append',default=[]); search.add_argument('--limit',type=int,default=12); search.add_argument('--connections',type=int,default=5); engine=search.add_mutually_exclusive_group(); engine.add_argument('--engine',choices=['local','openai']); engine.add_argument('--exact',action='store_true',help='Wholly local exact-text search'); engine.add_argument('--semantic',action='store_true',help='Explicitly opt into authorized semantic search in agent mode')
     search.add_argument('--with-context',action='store_true',help='Attach surrounding source text and a citation draft to every hit (for agents; pair with --json)')
     search.add_argument('--context',type=int,default=2,help='With --with-context: neighboring passages on each side (0-8, default 2)')
     search.add_argument('--max-chars',type=int,default=6000,help='With --with-context: source characters per hit (default 6000)')
     search.add_argument('--total-chars',type=int,default=60000,help='With --with-context: source characters across all hits (default 60000)')
-    read=sub.add_parser('read'); read.add_argument('passage_id'); read.add_argument('--context',type=int,default=3); read.add_argument('--offset',type=int,default=0); read.add_argument('--max-chars',type=int,default=20000)
-    contents=sub.add_parser('contents'); contents.add_argument('work_id'); contents.add_argument('--offset',type=int,default=0); contents.add_argument('--limit',type=int,default=100)
-    unit=sub.add_parser('read-unit'); unit.add_argument('unit_id'); unit.add_argument('--anchor'); unit.add_argument('--cursor',type=int,default=0); unit.add_argument('--max-chars',type=int,default=200000)
-    cite_unit=sub.add_parser('cite-unit'); cite_unit.add_argument('unit_id'); cite_unit.add_argument('--locator',help='JSON source-verified locator'); cite_unit.add_argument('--project',dest='project_id',help='Project ID to record a verified locator check in its Project work record')
-    select=sub.add_parser('create-selection'); select.add_argument('unit_id'); select.add_argument('--ranges',help='JSON list of block_id/start/end source ranges'); select.add_argument('--file',type=Path); select.add_argument('--project',dest='project_id',help='Project ID to record this selection in its Project work record')
-    selection=sub.add_parser('selection'); selection.add_argument('selection_id')
-    cite_selection=sub.add_parser('cite-selection'); cite_selection.add_argument('selection_id'); cite_selection.add_argument('--locator',help='JSON source-verified locator'); cite_selection.add_argument('--project',dest='project_id',help='Project ID to record a verified locator check in its Project work record')
-    cite=sub.add_parser('cite'); cite.add_argument('passage_id'); cite.add_argument('--locator',help='JSON locator with type, value, verified and evidence'); cite.add_argument('--format',choices=['all','note','short','bibliography','markdown'],default='all'); cite.add_argument('--project',dest='project_id',help='Project ID to record a verified locator check in its Project work record')
+    _add_project_tracking_args(search)
+    read=sub.add_parser('read'); read.add_argument('passage_id'); read.add_argument('--context',type=int,default=3); read.add_argument('--offset',type=int,default=0); read.add_argument('--max-chars',type=int,default=20000); _add_project_tracking_args(read)
+    contents=sub.add_parser('contents'); contents.add_argument('work_id'); contents.add_argument('--offset',type=int,default=0); contents.add_argument('--limit',type=int,default=100); _add_project_tracking_args(contents)
+    unit=sub.add_parser('read-unit'); unit.add_argument('unit_id'); unit.add_argument('--anchor'); unit.add_argument('--cursor',type=int,default=0); unit.add_argument('--max-chars',type=int,default=200000); _add_project_tracking_args(unit)
+    cite_unit=sub.add_parser('cite-unit'); cite_unit.add_argument('unit_id'); cite_unit.add_argument('--locator',help='JSON source-verified locator'); _add_project_tracking_args(cite_unit)
+    select=sub.add_parser('create-selection'); select.add_argument('unit_id'); select.add_argument('--ranges',help='JSON list of block_id/start/end source ranges'); select.add_argument('--file',type=Path); _add_project_tracking_args(select)
+    selection=sub.add_parser('selection'); selection.add_argument('selection_id'); _add_project_tracking_args(selection)
+    cite_selection=sub.add_parser('cite-selection'); cite_selection.add_argument('selection_id'); cite_selection.add_argument('--locator',help='JSON source-verified locator'); _add_project_tracking_args(cite_selection)
+    cite=sub.add_parser('cite'); cite.add_argument('passage_id'); cite.add_argument('--locator',help='JSON locator with type, value, verified and evidence'); cite.add_argument('--format',choices=['all','note','short','bibliography','markdown'],default='all')
     cite.add_argument('--segment',help='First source block ID of a separately credited portion; see component_citations')
+    _add_project_tracking_args(cite)
     sub.add_parser('status')
     storage=sub.add_parser('storage',help='Inspect disk usage or compact recognized derived caches without indexing or paid work')
     storage.add_argument('action',nargs='?',choices=['report','compact'],default='report')
@@ -53,8 +61,8 @@ def parser():
     browse.add_argument('--sort',choices=['title','creator'],default='title'); browse.add_argument('--limit',type=int,default=50); browse.add_argument('--offset',type=int,default=0)
     book=sub.add_parser('book'); book.add_argument('id'); book.add_argument('--section-offset',type=int,default=0); book.add_argument('--section-limit',type=int,default=100)
     focus=sub.add_parser('focus'); focus.add_argument('action',choices=['list','show','set']); focus.add_argument('id',nargs='?'); focus.add_argument('--value'); focus.add_argument('--file',type=Path)
-    annotate=sub.add_parser('annotate'); annotate.add_argument('target'); annotate.add_argument('--field',required=True); annotate.add_argument('--value',required=True); annotate.add_argument('--evidence',required=True); annotate.add_argument('--origin',choices=['user','codex','import'],default='user'); annotate.add_argument('--status',choices=['provisional','confirmed','disputed'],default='confirmed'); annotate.add_argument('--project',dest='project_id',help='Project ID to record this note or verification in its Project work record')
-    usage=sub.add_parser('usage',help='List, record, or import research-use events'); usage.add_argument('action',choices=['list','record','import'],default='list',nargs='?'); usage.add_argument('path',type=Path,nargs='?'); usage.add_argument('--event'); usage.add_argument('--project',dest='project_id',help='Project ID to attach when recording or filter when listing'); usage.add_argument('--limit',type=int,default=50)
+    annotate=sub.add_parser('annotate'); annotate.add_argument('target'); annotate.add_argument('--field',required=True); annotate.add_argument('--value',required=True); annotate.add_argument('--evidence',required=True); annotate.add_argument('--origin',choices=['user','codex','import'],default='user'); annotate.add_argument('--status',choices=['provisional','confirmed','disputed'],default='confirmed'); _add_project_tracking_args(annotate)
+    usage=sub.add_parser('usage',help='List, record, or import research-use events'); usage.add_argument('action',choices=['list','record','import'],default='list',nargs='?'); usage.add_argument('path',type=Path,nargs='?'); usage.add_argument('--event'); usage.add_argument('--project',dest='project_id',help='Project ID to attach when recording (overrides LIBRARY_PROJECT) or filter when listing'); usage.add_argument('--agent-name',default=None,help='Agent identity name enabling Agent CLI safeguards and attribution when recording (overrides LIBRARY_AGENT_NAME)'); usage.add_argument('--limit',type=int,default=50)
     taxonomy=sub.add_parser('taxonomy'); taxonomy.add_argument('action',choices=['list','set']); taxonomy.add_argument('id',nargs='?'); taxonomy.add_argument('--value'); taxonomy.add_argument('--file',type=Path); taxonomy.add_argument('--query',default=''); taxonomy.add_argument('--offset',type=int,default=0)
     serve=sub.add_parser('serve'); serve.add_argument('--port',type=int,default=None,help=f'Override the configured local port (default {DEFAULT_PORT})')
     app=sub.add_parser('app',help='Open the Reading Room in its own window; reuses a running server for this library'); app.add_argument('--port',type=int,default=None,help=f'Override the configured local port (default {DEFAULT_PORT})')
@@ -86,6 +94,108 @@ def browse(lib,args):
     return lib.browse_books(args.query,facet=filters or None,sort=args.sort,limit=args.limit,offset=args.offset)
 
 
+def _parse_cli_json(raw: str, label: str):
+    from .ai_policy import PolicyConfigurationError, reject_json_constant, validate_json_depth
+    try:
+        parsed = json.loads(raw, parse_constant=reject_json_constant)
+    except PolicyConfigurationError:
+        raise
+    except (ValueError, RecursionError):
+        raise ValueError(f'{label} must contain valid JSON.') from None
+    validate_json_depth(parsed, label)
+    return parsed
+
+
+def _resolve_cli_agent_actor(args):
+    from .work_record import Actor
+    explicit = getattr(args, 'agent_name', None)
+    if explicit is not None:
+        return Actor.agent(explicit)
+    env_agent = os.environ.get('LIBRARY_AGENT_NAME')
+    if env_agent is not None and env_agent != '':
+        return Actor.agent(env_agent)
+    return None
+
+
+def _resolve_cli_project_id(args, *, event_project_id=None, has_event_project_id: bool = False) -> str | None:
+    cli_project = getattr(args, 'project_id', None)
+    if cli_project is not None:
+        if not isinstance(cli_project, str) or not cli_project.strip():
+            raise ValueError('Provide a valid project ID for --project.')
+        if has_event_project_id and event_project_id is not None:
+            if not isinstance(event_project_id, str) or not event_project_id.strip():
+                raise ValueError('Invalid project_id in --event.')
+            if event_project_id != cli_project:
+                raise ValueError('Conflicting project_id values between --project and --event.')
+        return cli_project
+    env_project = os.environ.get('LIBRARY_PROJECT')
+    if env_project is not None and env_project != '':
+        if not env_project.strip():
+            raise ValueError('LIBRARY_PROJECT must be a valid project ID.')
+        if has_event_project_id and event_project_id is not None:
+            if not isinstance(event_project_id, str) or not event_project_id.strip():
+                raise ValueError('Invalid project_id in --event.')
+            if event_project_id != env_project:
+                raise ValueError(
+                    'Conflicting project_id values between LIBRARY_PROJECT and --event. '
+                    'Pass --project to override LIBRARY_PROJECT.'
+                )
+        return env_project
+    if has_event_project_id and event_project_id is not None:
+        if not isinstance(event_project_id, str) or not event_project_id.strip():
+            raise ValueError('Invalid project_id in --event.')
+        return event_project_id
+    return None
+
+
+def _prepare_cli_context(lib, args, *, event_project_id=None, has_event_project_id: bool = False):
+    from .agent_checkpoint import AgentCheckpoint
+    from .work_record import Actor
+    from .work_records import CLI_PRODUCER, preflight_project_activity
+
+    project_id = _resolve_cli_project_id(
+        args,
+        event_project_id=event_project_id,
+        has_event_project_id=has_event_project_id,
+    )
+    agent_actor = _resolve_cli_agent_actor(args)
+    if agent_actor is not None:
+        env_project = os.environ.get('LIBRARY_PROJECT')
+        if env_project is not None and env_project != '':
+            if not env_project.strip():
+                raise ValueError('LIBRARY_PROJECT must be a valid project ID.')
+            if project_id != env_project:
+                active_env_project = preflight_project_activity(
+                    lib,
+                    env_project,
+                    actor=agent_actor,
+                    producer=CLI_PRODUCER,
+                    require_enabled=False,
+                    return_disabled=True,
+                )
+                active_cp = AgentCheckpoint(lib, actor=agent_actor, project=active_env_project, producer=CLI_PRODUCER)
+                if active_cp.effective_restrictions.get('forbid_all_ai'):
+                    active_cp._refuse_project_rule(getattr(args, 'command', 'agent'), 'forbid_all_ai')
+    actor = agent_actor if agent_actor is not None else (Actor.user() if project_id is not None else None)
+    project = None
+    if project_id is not None:
+        assert actor is not None
+        project = preflight_project_activity(
+            lib,
+            project_id,
+            actor=actor,
+            producer=CLI_PRODUCER,
+            require_enabled=False,
+            return_disabled=True,
+        )
+    checkpoint = (
+        AgentCheckpoint(lib, actor=agent_actor, project=project, producer=CLI_PRODUCER)
+        if agent_actor is not None
+        else None
+    )
+    return project_id, actor, checkpoint
+
+
 def run(args):
     lib=Library(args.root)
     if args.command in {'init','doctor','demo','autostart'}:
@@ -103,110 +213,449 @@ def run(args):
     if args.command=='work-record':
         from . import work_record_cli
         return work_record_cli.run(lib,args)
+    if args.command=='agent':
+        from . import agent_cli
+        return agent_cli.run(lib,args)
     match args.command:
-        case 'sync': return lib.sync(args.path,args.rebuild,semantic=not args.exact)
+        case 'sync':
+            if not args.exact:
+                from .agent_checkpoint import assert_author_only_cli
+                assert_author_only_cli('sync', action_label='running paid semantic indexing during sync')
+            return lib.sync(args.path,args.rebuild,semantic=not args.exact)
         case 'intake':
+            if args.action!='add' and any((args.ai_permission is not None,args.ai_permission_reason is not None,args.ai_permission_origin is not None,args.confirm_less_restrictive)):
+                raise ValueError('AI permission flags apply only to `intake add`; use `library ai-permission set` to change an existing intake or book.')
+            if args.action=='status': return lib.intake_status(args.intake_id)
+            from .agent_checkpoint import assert_author_only_cli
+            assert_author_only_cli(
+                f'intake {args.action}',
+                action_label='modifying intake authorization or source AI processing permissions',
+            )
             if args.action=='add':
                 if not args.path: raise ValueError('Provide --path for one book file or folder.')
                 if args.context and args.context.stat().st_size>1_000_000: raise ValueError('Intake context must be at most one million bytes.')
                 return lib.intake(args.path,json.loads(args.context.read_text()) if args.context else None,review_metadata=args.review_metadata,local_only=args.local_only,ai_permission=args.ai_permission,ai_permission_reason=args.ai_permission_reason,ai_permission_origin=args.ai_permission_origin,confirm_less_restrictive=args.confirm_less_restrictive)
-            if any((args.ai_permission is not None,args.ai_permission_reason is not None,args.ai_permission_origin is not None,args.confirm_less_restrictive)):
-                raise ValueError('AI permission flags apply only to `intake add`; use `library ai-permission set` to change an existing intake or book.')
-            if args.action=='status': return lib.intake_status(args.intake_id)
             if not args.intake_id: raise ValueError('Provide the intake identifier from intake status.')
             if args.action=='review': return lib.review_intake(args.intake_id,expected_version=args.version)
             if args.action=='pause': return lib.pause_intake(args.intake_id,expected_version=args.version)
             if args.action=='resume': return lib.resume_intake(args.intake_id,expected_version=args.version)
             return lib.undo_intake(args.intake_id,event_id=args.event,expected_version=args.version)
-        case 'status': return lib.status()
+        case 'status':
+            from .agent_checkpoint import resolve_agent_cli_checkpoint
+            checkpoint=resolve_agent_cli_checkpoint(lib,command_name='status')
+            if checkpoint is not None:
+                checkpoint.enforce_project_policy('status')
+                return checkpoint.apply_status_bounds(lib.status())
+            return lib.status()
         case 'storage':
             from .storage_maintenance import storage
             return storage(lib,compact=args.action=='compact')
         case 'search':
+            from .work_records import CLI_PRODUCER, record_cli_project_activity
             filters={}
             for f in args.filter:
                 if '=' not in f: raise ValueError('Filter syntax: subject=value, form=value, book=value, author=value, scripture=value, text_type=value')
                 k,v=f.split('=',1);filters[k]=v
-            options=dict(focus=args.focus,mode=args.mode,filters=filters,limit=args.limit,connections=args.connections,engine='exact' if args.exact else args.engine)
-            if args.with_context:
-                from .research import search_with_context
-                return search_with_context(lib,args.query,context=args.context,max_chars=args.max_chars,total_chars=args.total_chars,**options)
-            return lib.search(args.query,**options)
-        case 'read': return lib.read(args.passage_id,args.context,offset=args.offset,max_chars=args.max_chars)
-        case 'contents': return lib.contents(args.work_id,offset=args.offset,limit=args.limit)
-        case 'read-unit': return lib.read_unit(args.unit_id,anchor=args.anchor,cursor=args.cursor,max_chars=args.max_chars)
+            project_id,actor,checkpoint=_prepare_cli_context(lib,args)
+            if checkpoint is not None:
+                effective_engine,is_exact=checkpoint.resolve_search_engine(
+                    exact_flag=bool(args.exact),
+                    semantic_flag=bool(args.semantic),
+                    engine_arg=args.engine,
+                    with_context=bool(args.with_context),
+                )
+                options=dict(focus=args.focus,mode=args.mode,filters=filters,limit=args.limit,connections=args.connections,engine=effective_engine)
+                raw=lib.search(args.query,**options)
+                result=checkpoint.apply_search_bounds(
+                    raw,
+                    query=args.query,
+                    with_context=bool(args.with_context),
+                    context_passages=args.context,
+                    hit_max_chars=args.max_chars,
+                    total_chars=args.total_chars,
+                )
+                log_context={
+                    'query': args.query,
+                    'focus': args.focus,
+                    'mode': args.mode,
+                    'filters': filters,
+                    'exact': is_exact,
+                    'engine': effective_engine,
+                    'with_context': bool(args.with_context),
+                }
+            else:
+                engine_val='exact' if args.exact else (None if args.semantic else args.engine)
+                options=dict(focus=args.focus,mode=args.mode,filters=filters,limit=args.limit,connections=args.connections,engine=engine_val)
+                if args.with_context:
+                    from .research import search_with_context
+                    result=search_with_context(lib,args.query,context=args.context,max_chars=args.max_chars,total_chars=args.total_chars,**options)
+                else:
+                    result=lib.search(args.query,**options)
+                log_context={
+                    'query': args.query,
+                    'focus': args.focus,
+                    'mode': args.mode,
+                    'filters': filters,
+                    'exact': bool(args.exact),
+                    'engine': engine_val,
+                    'with_context': bool(args.with_context),
+                }
+            if project_id is not None:
+                assert actor is not None
+                record_cli_project_activity(
+                    lib,
+                    project_id,
+                    action='search',
+                    result=result,
+                    actor=actor,
+                    context=log_context,
+                    producer=CLI_PRODUCER,
+                )
+            return result
+        case 'read':
+            from .agent_checkpoint import lookup_passage_work_id
+            from .work_records import CLI_PRODUCER, record_cli_project_activity
+            project_id,actor,checkpoint=_prepare_cli_context(lib,args)
+            if checkpoint is not None:
+                checkpoint.enforce_project_policy('read')
+                work_id=lookup_passage_work_id(lib,args.passage_id)
+                source_policy=checkpoint.resolve_source_policy(work_id) if work_id is not None else None
+                if source_policy is not None:
+                    checkpoint.enforce_read_navigation('read',source_policy,offset=args.offset)
+                read_context=0 if (source_policy is not None and source_policy.excerpt_bounded) else args.context
+                raw=lib.read(args.passage_id,read_context,offset=args.offset,max_chars=args.max_chars)
+                if source_policy is None:
+                    resolved_wid=str((raw.get('passage') or {}).get('work_id') or (raw.get('work') or {}).get('id') or '')
+                    source_policy=checkpoint.resolve_source_policy(resolved_wid)
+                    checkpoint.enforce_read_navigation('read',source_policy,offset=args.offset)
+                max_override=args.max_chars if isinstance(args.max_chars,int) and args.max_chars>=1 else None
+                result=checkpoint.apply_read_bounds(raw,source_policy,max_chars_override=max_override)
+            else:
+                result=lib.read(args.passage_id,args.context,offset=args.offset,max_chars=args.max_chars)
+            if project_id is not None:
+                assert actor is not None
+                record_cli_project_activity(
+                    lib,
+                    project_id,
+                    action='read',
+                    result=result,
+                    actor=actor,
+                    context={'passage_id': args.passage_id, 'context': args.context, 'offset': args.offset, 'max_chars': args.max_chars},
+                    producer=CLI_PRODUCER,
+                )
+            return result
+        case 'contents':
+            from .work_records import CLI_PRODUCER, record_cli_project_activity
+            project_id,actor,checkpoint=_prepare_cli_context(lib,args)
+            if checkpoint is not None:
+                checkpoint.enforce_project_policy('contents')
+                raw=lib.contents(args.work_id,offset=args.offset,limit=args.limit)
+                resolved_wid=str((raw.get('work') or {}).get('id') or args.work_id)
+                source_policy=checkpoint.resolve_source_policy(resolved_wid)
+                result=checkpoint.apply_contents_bounds(raw,source_policy)
+            else:
+                result=lib.contents(args.work_id,offset=args.offset,limit=args.limit)
+            if project_id is not None:
+                assert actor is not None
+                record_cli_project_activity(
+                    lib,
+                    project_id,
+                    action='contents',
+                    result=result,
+                    actor=actor,
+                    context={'work_id': args.work_id, 'offset': args.offset, 'limit': args.limit},
+                    producer=CLI_PRODUCER,
+                )
+            return result
+        case 'read-unit':
+            from .agent_checkpoint import lookup_unit_work_id
+            from .work_records import CLI_PRODUCER, record_cli_project_activity
+            project_id,actor,checkpoint=_prepare_cli_context(lib,args)
+            if checkpoint is not None:
+                checkpoint.enforce_project_policy('read-unit')
+                work_id=lookup_unit_work_id(lib,args.unit_id)
+                source_policy=checkpoint.resolve_source_policy(work_id) if work_id is not None else None
+                if source_policy is not None:
+                    checkpoint.enforce_read_navigation('read-unit',source_policy,cursor=args.cursor,anchor=args.anchor)
+                raw=lib.read_unit(args.unit_id,anchor=args.anchor,cursor=args.cursor,max_chars=args.max_chars)
+                if source_policy is None:
+                    resolved_wid=str((raw.get('unit') or {}).get('work_id') or (raw.get('work') or {}).get('id') or '')
+                    source_policy=checkpoint.resolve_source_policy(resolved_wid)
+                    checkpoint.enforce_read_navigation('read-unit',source_policy,cursor=args.cursor,anchor=args.anchor)
+                max_override=args.max_chars if isinstance(args.max_chars,int) and args.max_chars>=1 else None
+                result=checkpoint.apply_read_unit_bounds(raw,source_policy,max_chars_override=max_override)
+            else:
+                result=lib.read_unit(args.unit_id,anchor=args.anchor,cursor=args.cursor,max_chars=args.max_chars)
+            if project_id is not None:
+                assert actor is not None
+                record_cli_project_activity(
+                    lib,
+                    project_id,
+                    action='read-unit',
+                    result=result,
+                    actor=actor,
+                    context={'unit_id': args.unit_id, 'anchor': args.anchor, 'cursor': args.cursor, 'max_chars': args.max_chars},
+                    producer=CLI_PRODUCER,
+                )
+            return result
         case 'cite-unit':
-            locator=json.loads(args.locator) if args.locator else None
-            if args.project_id:
-                if not isinstance(locator,dict) or locator.get('verified') is not True:
+            from .agent_checkpoint import lookup_unit_work_id
+            from .work_records import CLI_PRODUCER, record_cli_project_activity
+            project_id,actor,checkpoint=_prepare_cli_context(lib,args)
+            locator_payload=_parse_cli_json(args.locator,'--locator') if args.locator else None
+            if checkpoint is not None:
+                checkpoint.enforce_project_policy('cite-unit')
+                work_id=lookup_unit_work_id(lib,args.unit_id)
+                raw=lib.cite_unit(args.unit_id,locator=locator_payload)
+                resolved_wid=work_id or str((raw.get('source_identity') or {}).get('work_id') or '')
+                source_policy=checkpoint.resolve_source_policy(resolved_wid)
+                result=checkpoint.apply_cite_bounds(raw,source_policy)
+                if project_id is not None:
+                    assert actor is not None
+                    record_cli_project_activity(
+                        lib,
+                        project_id,
+                        action='cite-unit',
+                        result=result,
+                        actor=actor,
+                        context={'target_id': args.unit_id},
+                        producer=CLI_PRODUCER,
+                    )
+                return result
+            if project_id is not None:
+                if not isinstance(locator_payload,dict) or locator_payload.get('verified') is not True:
                     raise ValueError('Provide a verified --locator (with "verified": true and "evidence") to record a citation verification with --project, or use `library work-record verify-quotation`.')
-                result=lib.cite_unit(args.unit_id,locator=locator)
-                recorded=lib.record_quotation_verification(args.project_id,unit_id=args.unit_id,locator=locator,evidence=locator.get('evidence','') if isinstance(locator.get('evidence'),str) else '',producer='reading_room_cli')
+                result=lib.cite_unit(args.unit_id,locator=locator_payload)
+                recorded=lib.record_quotation_verification(project_id,unit_id=args.unit_id,locator=locator_payload,evidence=locator_payload.get('evidence','') if isinstance(locator_payload.get('evidence'),str) else '',producer=CLI_PRODUCER)
                 if recorded.get('entry') is not None: result={**result,'work_record_entry':recorded['entry']}
                 return result
-            return lib.cite_unit(args.unit_id,locator=locator)
+            return lib.cite_unit(args.unit_id,locator=locator_payload)
         case 'create-selection':
-            return lib.create_selection(
-                args.unit_id,
-                json.loads(args.file.read_text() if args.file else args.ranges or '[]'),
-                project_id=args.project_id,
-                producer='reading_room_cli',
-            )
-        case 'selection': return lib.selection(args.selection_id)
+            from .agent_checkpoint import lookup_unit_work_id
+            from .ai_policy import read_strict_text
+            from .work_records import CLI_PRODUCER
+            project_id,actor,checkpoint=_prepare_cli_context(lib,args)
+            if checkpoint is not None:
+                checkpoint.enforce_project_policy('create-selection')
+            if args.file is not None:
+                raw_ranges_text=read_strict_text(args.file,'Selection ranges file',max_bytes=1_000_000)
+                if raw_ranges_text is None:
+                    raise ValueError('Selection ranges file must be an existing readable file.')
+            else:
+                raw_ranges_text=args.ranges or '[]'
+            ranges_payload=_parse_cli_json(raw_ranges_text,'Selection ranges')
+            if checkpoint is not None:
+                work_id=lookup_unit_work_id(lib,args.unit_id)
+                source_policy=checkpoint.resolve_source_policy(work_id) if work_id is not None else None
+                if source_policy is not None:
+                    checkpoint.enforce_selection_creation_bounds(source_policy,ranges_payload,unit_id=args.unit_id)
+                raw=lib.create_selection(args.unit_id,ranges_payload,project_id=project_id,actor=actor,producer=CLI_PRODUCER)
+                if source_policy is None:
+                    source_policy=checkpoint.resolve_source_policy(str(raw.get('work_id') or ''))
+                    checkpoint.enforce_selection_creation_bounds(source_policy,ranges_payload,unit_id=args.unit_id)
+                return checkpoint.apply_selection_bounds(raw,source_policy)
+            return lib.create_selection(args.unit_id,ranges_payload,project_id=project_id,producer=CLI_PRODUCER)
+        case 'selection':
+            from .agent_checkpoint import lookup_selection_work_id
+            from .work_records import CLI_PRODUCER, record_cli_project_activity
+            project_id,actor,checkpoint=_prepare_cli_context(lib,args)
+            if checkpoint is not None:
+                checkpoint.enforce_project_policy('selection')
+                work_id=lookup_selection_work_id(lib,args.selection_id)
+                raw=lib.selection(args.selection_id)
+                resolved_wid=work_id or str(raw.get('work_id') or '')
+                source_policy=checkpoint.resolve_source_policy(resolved_wid)
+                result=checkpoint.apply_selection_bounds(raw,source_policy)
+            else:
+                result=lib.selection(args.selection_id)
+            if project_id is not None:
+                assert actor is not None
+                record_cli_project_activity(
+                    lib,
+                    project_id,
+                    action='selection',
+                    result=result,
+                    actor=actor,
+                    context={'selection_id': args.selection_id},
+                    producer=CLI_PRODUCER,
+                )
+            return result
         case 'cite-selection':
-            locator=json.loads(args.locator) if args.locator else None
-            if args.project_id:
-                if not isinstance(locator,dict) or locator.get('verified') is not True:
+            from .agent_checkpoint import lookup_selection_work_id
+            from .work_records import CLI_PRODUCER, record_cli_project_activity
+            project_id,actor,checkpoint=_prepare_cli_context(lib,args)
+            locator_payload=_parse_cli_json(args.locator,'--locator') if args.locator else None
+            if checkpoint is not None:
+                checkpoint.enforce_project_policy('cite-selection')
+                work_id=lookup_selection_work_id(lib,args.selection_id)
+                raw=lib.cite_selection(args.selection_id,locator=locator_payload)
+                resolved_wid=work_id or str((raw.get('source_identity') or {}).get('work_id') or '')
+                source_policy=checkpoint.resolve_source_policy(resolved_wid)
+                result=checkpoint.apply_cite_bounds(raw,source_policy)
+                if project_id is not None:
+                    assert actor is not None
+                    record_cli_project_activity(
+                        lib,
+                        project_id,
+                        action='cite-selection',
+                        result=result,
+                        actor=actor,
+                        context={'target_id': args.selection_id},
+                        producer=CLI_PRODUCER,
+                    )
+                return result
+            if project_id is not None:
+                if not isinstance(locator_payload,dict) or locator_payload.get('verified') is not True:
                     raise ValueError('Provide a verified --locator (with "verified": true and "evidence") to record a citation verification with --project, or use `library work-record verify-quotation`.')
-                result=lib.cite_selection(args.selection_id,locator=locator)
-                recorded=lib.record_quotation_verification(args.project_id,selection_id=args.selection_id,locator=locator,evidence=locator.get('evidence','') if isinstance(locator.get('evidence'),str) else '',producer='reading_room_cli')
+                result=lib.cite_selection(args.selection_id,locator=locator_payload)
+                recorded=lib.record_quotation_verification(project_id,selection_id=args.selection_id,locator=locator_payload,evidence=locator_payload.get('evidence','') if isinstance(locator_payload.get('evidence'),str) else '',producer=CLI_PRODUCER)
                 if recorded.get('entry') is not None: result={**result,'work_record_entry':recorded['entry']}
                 return result
-            return lib.cite_selection(args.selection_id,locator=locator)
+            return lib.cite_selection(args.selection_id,locator=locator_payload)
         case 'cite':
-            locator=json.loads(args.locator) if args.locator else None
-            if args.project_id:
-                if not isinstance(locator,dict) or locator.get('verified') is not True:
+            from .agent_checkpoint import lookup_passage_work_id
+            from .work_records import CLI_PRODUCER, record_cli_project_activity
+            project_id,actor,checkpoint=_prepare_cli_context(lib,args)
+            locator_payload=_parse_cli_json(args.locator,'--locator') if args.locator else None
+            if checkpoint is not None:
+                checkpoint.enforce_project_policy('cite')
+                work_id=lookup_passage_work_id(lib,args.passage_id)
+                try:
+                    raw=lib.cite(args.passage_id,locator=locator_payload,segment_id=args.segment,_include_warning_provenance=True)
+                except TypeError as exc:
+                    if '_include_warning_provenance' not in str(exc): raise
+                    raw=lib.cite(args.passage_id,locator=locator_payload,segment_id=args.segment)
+                resolved_wid=work_id or str((raw.get('source_identity') or {}).get('work_id') or '')
+                source_policy=checkpoint.resolve_source_policy(resolved_wid)
+                result=checkpoint.apply_cite_bounds(raw,source_policy,segment_requested=bool(args.segment),passage_id=args.passage_id)
+                if project_id is not None:
+                    assert actor is not None
+                    record_cli_project_activity(
+                        lib,
+                        project_id,
+                        action='cite',
+                        result=result,
+                        actor=actor,
+                        context={'target_id': args.passage_id, 'segment_id': args.segment},
+                        producer=CLI_PRODUCER,
+                    )
+                return result
+            if project_id is not None:
+                if not isinstance(locator_payload,dict) or locator_payload.get('verified') is not True:
                     raise ValueError('Provide a verified --locator (with "verified": true and "evidence") to record a citation verification with --project, or use `library work-record verify-quotation`.')
-                result=lib.cite(args.passage_id,locator=locator,segment_id=args.segment)
-                recorded=lib.record_quotation_verification(args.project_id,passage_id=args.passage_id,segment_id=args.segment,locator=locator,evidence=locator.get('evidence','') if isinstance(locator.get('evidence'),str) else '',producer='reading_room_cli')
+                result=lib.cite(args.passage_id,locator=locator_payload,segment_id=args.segment)
+                recorded=lib.record_quotation_verification(project_id,passage_id=args.passage_id,segment_id=args.segment,locator=locator_payload,evidence=locator_payload.get('evidence','') if isinstance(locator_payload.get('evidence'),str) else '',producer=CLI_PRODUCER)
                 if recorded.get('entry') is not None: result={**result,'work_record_entry':recorded['entry']}
                 return result
-            return lib.cite(args.passage_id,locator=locator,segment_id=args.segment)
-        case 'books': return lib.books(args.query,limit=args.limit,offset=args.offset)
-        case 'browse': return browse(lib,args)
-        case 'book': return lib.book(args.id,args.section_offset,args.section_limit)
+            return lib.cite(args.passage_id,locator=locator_payload,segment_id=args.segment)
+        case 'books':
+            agent_actor=_resolve_cli_agent_actor(args)
+            if agent_actor is not None:
+                _, _, checkpoint=_prepare_cli_context(lib,args)
+                assert checkpoint is not None
+                checkpoint.enforce_project_policy('books')
+                return [checkpoint.apply_book_structure_bounds(b) for b in lib.books(args.query,limit=args.limit,offset=args.offset)]
+            return lib.books(args.query,limit=args.limit,offset=args.offset)
+        case 'browse':
+            agent_actor=_resolve_cli_agent_actor(args)
+            if agent_actor is not None:
+                _, _, checkpoint=_prepare_cli_context(lib,args)
+                assert checkpoint is not None
+                checkpoint.enforce_project_policy('browse')
+                out=dict(browse(lib,args))
+                out['books']=[checkpoint.apply_book_structure_bounds(b) for b in out.get('books',[])]
+                return out
+            return browse(lib,args)
+        case 'book':
+            agent_actor=_resolve_cli_agent_actor(args)
+            if agent_actor is not None:
+                _, _, checkpoint=_prepare_cli_context(lib,args)
+                assert checkpoint is not None
+                checkpoint.enforce_project_policy('book')
+                return checkpoint.apply_book_structure_bounds(lib.book(args.id,args.section_offset,args.section_limit))
+            return lib.book(args.id,args.section_offset,args.section_limit)
         case 'focus':
             if args.action=='list': return lib.focuses()
             if args.action=='show': return next((f for f in lib.focuses() if f['id']==args.id),None)
+            from .agent_checkpoint import assert_author_only_cli
+            assert_author_only_cli('focus set',action_label='modifying saved research focuses')
             if not args.id: raise ValueError('Provide a focus ID.')
             data=json.loads(args.file.read_text() if args.file else args.value or '{}')
             return lib.save_focus(args.id,data)
         case 'annotate':
+            from .agent_checkpoint import assert_author_only_cli
+            from .work_records import CLI_PRODUCER
+            project_id,actor,checkpoint=_prepare_cli_context(lib,args)
+            if checkpoint is not None:
+                if args.origin!='codex':
+                    assert_author_only_cli(
+                        f'annotate --origin {args.origin}',
+                        action_label='recording non-agent metadata annotations',
+                        agent_name=checkpoint.actor.name,
+                    )
+                if args.status!='provisional':
+                    assert_author_only_cli(
+                        f'annotate --status {args.status}',
+                        action_label='marking metadata annotations as author-confirmed or disputed',
+                        agent_name=checkpoint.actor.name,
+                    )
+                checkpoint.enforce_project_policy('annotate')
             return lib.annotate(
                 args.target,
-                {'field':args.field,'value':json.loads(args.value),'evidence':args.evidence,'origin':args.origin,'status':args.status},
-                project_id=args.project_id,
-                producer='reading_room_cli',
+                {'field':args.field,'value':_parse_cli_json(args.value,'--value'),'evidence':args.evidence,'origin':args.origin,'status':args.status},
+                project_id=project_id,
+                actor=actor if checkpoint is not None else None,
+                producer=CLI_PRODUCER,
             )
         case 'usage':
             if args.action=='record':
-                event=json.loads(args.event or '{}')
+                from .agent_checkpoint import resolve_usage_work_id
+                from .work_records import CLI_PRODUCER
+                event=_parse_cli_json(args.event or '{}','Usage --event')
                 if not isinstance(event,dict): raise ValueError('Usage --event must be a JSON object.')
-                if args.project_id:
-                    if event.get('project_id') and event['project_id']!=args.project_id:
-                        raise ValueError('Conflicting project_id values between --project and --event.')
-                    event['project_id']=args.project_id
+                project_id,actor,checkpoint=_prepare_cli_context(
+                    lib,
+                    args,
+                    event_project_id=event.get('project_id'),
+                    has_event_project_id='project_id' in event,
+                )
+                if checkpoint is not None:
+                    checkpoint.enforce_project_policy('usage_record')
+                    pre_wid=resolve_usage_work_id(lib,event)
+                    if pre_wid is not None:
+                        checkpoint.resolve_source_policy(pre_wid)
+                if project_id is not None:
+                    event['project_id']=project_id
                 if event.get('target_scope') in ('unit','selection'):
-                    return lib.record_target_usage(event['target_scope'],event.get('target_id',''),event,producer='reading_room_cli')
-                return lib.record_usage(event,producer='reading_room_cli')
+                    raw_result=lib.record_target_usage(event['target_scope'],event.get('target_id',''),event,actor=actor,producer=CLI_PRODUCER)
+                else:
+                    raw_result=lib.record_usage(event,actor=actor,producer=CLI_PRODUCER)
+                if checkpoint is not None:
+                    resolved_wid=resolve_usage_work_id(lib,raw_result)
+                    return checkpoint.apply_usage_record_bounds(raw_result,work_id=resolved_wid)
+                return raw_result
             if args.action=='import':
+                from .agent_checkpoint import assert_author_only_cli
+                agent_actor=_resolve_cli_agent_actor(args)
+                assert_author_only_cli(
+                    'usage import',
+                    action_label='importing bulk research-use events',
+                    agent_name=agent_actor.name if agent_actor is not None else None,
+                )
                 from .usage_import import import_usage
                 return import_usage(lib,args.path)
+            agent_actor=_resolve_cli_agent_actor(args)
+            if agent_actor is not None:
+                project_id, _, checkpoint=_prepare_cli_context(lib,args)
+                assert checkpoint is not None
+                checkpoint.enforce_project_policy('usage_list')
+                return checkpoint.apply_usage_list_bounds(lib.usage(args.limit,project_id=project_id))
             return lib.usage(args.limit,project_id=args.project_id)
         case 'taxonomy':
             from .taxonomy import list_taxonomy,save_term
             if args.action=='list': return list_taxonomy(lib,query=args.query,offset=args.offset)
+            from .agent_checkpoint import assert_author_only_cli
+            assert_author_only_cli('taxonomy set',action_label='modifying library taxonomy settings')
             if not args.id: raise ValueError('Provide a term ID.')
             return save_term(lib,args.id,json.loads(args.file.read_text() if args.file else args.value or '{}'))
         case 'serve':
@@ -221,16 +670,28 @@ def run(args):
 
 
 def main():
+    from .agent_checkpoint import PolicyRefusalError, PolicyStateError
+    from .ai_policy import PolicyConfigurationError
+    from .disk_guard import InsufficientDiskSpace
     from .work_record import WorkRecordIntegrityError
     args=parser().parse_args()
-    from .disk_guard import InsufficientDiskSpace
+    as_json=bool(getattr(args,'json',False))
     try: result=run(args)
+    except PolicyRefusalError as exc:
+        if as_json:
+            print(json.dumps(exc.to_error_payload(),ensure_ascii=False),file=sys.stderr)
+        else:
+            print('Policy refused: '+str(exc)+'\n'+exc.refusal['override_instructions'],file=sys.stderr)
+        return 1
+    except (PolicyStateError,PolicyConfigurationError) as exc:
+        payload=exc.to_error_payload() if isinstance(exc,PolicyStateError) else {'error':str(exc),'code':'policy_state_error'}
+        print(json.dumps(payload,ensure_ascii=False) if as_json else 'Error: '+str(exc),file=sys.stderr); return 1
     except InsufficientDiskSpace as exc:
-        print(json.dumps({'error':str(exc),'code':'insufficient_disk_space','disk':exc.details},ensure_ascii=False) if args.json else 'Error: '+str(exc),file=sys.stderr); return 1
+        print(json.dumps({'error':str(exc),'code':'insufficient_disk_space','disk':exc.details},ensure_ascii=False) if as_json else 'Error: '+str(exc),file=sys.stderr); return 1
     except (ValueError,OSError,LookupError,WorkRecordIntegrityError) as exc:
-        print(json.dumps({'error':str(exc)}) if args.json else 'Error: '+str(exc),file=sys.stderr); return 1
+        print(json.dumps({'error':str(exc)},ensure_ascii=False) if as_json else 'Error: '+str(exc),file=sys.stderr); return 1
     if result is None: return 0
-    if args.json: print(json.dumps(result,ensure_ascii=False,indent=2))
+    if as_json: print(json.dumps(result,ensure_ascii=False,indent=2))
     elif args.command=='work-record' and args.action=='export' and 'content' in result:
         sys.stdout.write(result['content'])
     elif args.command=='cite':

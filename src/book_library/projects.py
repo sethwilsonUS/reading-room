@@ -17,7 +17,21 @@ import copy
 import re
 from typing import Any
 
-from .storage import atomic_json, now, read_json, uid, writer
+from .ai_policy import (
+    MAX_OVERRIDES_PER_PROJECT,
+    MAX_OVERRIDE_REASON,
+    PolicyConfigurationError,
+    _ensure_valid_utf8,
+    assert_ordinary_path,
+    new_override_record,
+    read_strict_json_object,
+    resolve_effective_project_policy,
+    validate_override_record,
+    validate_restrictions,
+)
+from .storage import atomic_json, now, stable, uid, writer
+from .work_record import Actor, WorkRecordIntegrityError, validate_producer
+from .work_record.models import is_strict_int, validate_multiline
 
 SCHEMA_VERSION = 1
 STORE_FILENAME = 'projects.json'
@@ -53,6 +67,7 @@ def _clean_id(value: Any, label: str) -> str:
 def _clean_line(value: Any, label: str, *, maximum: int, required: bool = False) -> str:
     if not isinstance(value, str):
         raise ValueError(f'{label} must be text.')
+    _ensure_valid_utf8(value, label)
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise ValueError(f'{label} cannot contain control characters or line breaks.')
     cleaned = value.strip()
@@ -66,6 +81,7 @@ def _clean_line(value: Any, label: str, *, maximum: int, required: bool = False)
 def _clean_multiline(value: Any, label: str, *, maximum: int) -> str:
     if not isinstance(value, str):
         raise ValueError(f'{label} must be text.')
+    _ensure_valid_utf8(value, label)
     normalized = value.replace('\r\n', '\n').replace('\r', '\n')
     if any((ord(ch) < 32 and ch not in ('\n', '\t')) or ord(ch) == 127 for ch in normalized):
         raise ValueError(f'{label} cannot contain control characters.')
@@ -127,41 +143,74 @@ def _validate_optional_str(record: dict[str, Any], field: str, label: str, *, al
     if allow_none and value is None:
         return
     if not isinstance(value, str):
-        raise ValueError(f'{label} field {field!r} in private projects store must be text.')
+        raise PolicyConfigurationError(f'{label} field {field!r} in private projects store must be text.')
 
 
 def _validate_mapping(container: Any, key: str) -> dict[str, dict[str, Any]]:
-    section = container.get(key)
-    if section is None:
+    if key not in container:
         return {}
+    section = container[key]
     if not isinstance(section, dict):
-        raise ValueError(f'Private projects store section {key!r} must be a JSON object.')
+        raise PolicyConfigurationError(f'Private projects store section {key!r} must be a JSON object.')
     result: dict[str, dict[str, Any]] = {}
     for item_id, record in section.items():
         if not isinstance(item_id, str) or not isinstance(record, dict):
-            raise ValueError(f'Private projects store section {key!r} contains an invalid record.')
+            raise PolicyConfigurationError(f'Private projects store section {key!r} contains an invalid record.')
         if record.get('id') != item_id or not isinstance(record.get('title'), str):
-            raise ValueError(f'Private projects store section {key!r} record {item_id!r} is missing required fields.')
+            raise PolicyConfigurationError(
+                f'Private projects store section {key!r} record {item_id!r} is missing required fields.'
+            )
         if 'archived' in record and not isinstance(record['archived'], bool):
-            raise ValueError(f'Private projects store record {item_id!r} has a non-boolean archived flag.')
+            raise PolicyConfigurationError(
+                f'Private projects store record {item_id!r} has a non-boolean archived flag.'
+            )
         _validate_optional_str(record, 'archived_at', f'Record {item_id!r}', allow_none=True)
         _validate_optional_str(record, 'created_at', f'Record {item_id!r}', allow_none=True)
         _validate_optional_str(record, 'updated_at', f'Record {item_id!r}', allow_none=True)
         if key == 'courses':
             if not isinstance(record.get('term'), str):
-                raise ValueError(f'Course {item_id!r} in private projects store is missing a valid term.')
+                raise PolicyConfigurationError(
+                    f'Course {item_id!r} in private projects store is missing a valid term.'
+                )
             _validate_optional_str(record, 'ai_policy', f'Course {item_id!r}')
+            if 'ai_policy_restrictions' in record:
+                try:
+                    validate_restrictions(record['ai_policy_restrictions'])
+                except ValueError as exc:
+                    raise PolicyConfigurationError(str(exc)) from None
         elif key == 'series':
             _validate_optional_str(record, 'description', f'Series {item_id!r}')
             if 'work_record_enabled' in record and not isinstance(record['work_record_enabled'], bool):
-                raise ValueError(f'Series {item_id!r} in private projects store has a non-boolean work_record_enabled flag.')
+                raise PolicyConfigurationError(
+                    f'Series {item_id!r} in private projects store has a non-boolean work_record_enabled flag.'
+                )
         elif key == 'projects':
             _validate_optional_str(record, 'description', f'Project {item_id!r}')
             _validate_optional_str(record, 'ai_policy', f'Project {item_id!r}')
             _validate_optional_str(record, 'course_id', f'Project {item_id!r}', allow_none=True)
             _validate_optional_str(record, 'series_id', f'Project {item_id!r}', allow_none=True)
+            if 'ai_policy_restrictions' in record:
+                try:
+                    validate_restrictions(record['ai_policy_restrictions'])
+                except ValueError as exc:
+                    raise PolicyConfigurationError(str(exc)) from None
+            if 'ai_policy_overrides' in record:
+                raw_overrides = record['ai_policy_overrides']
+                if not isinstance(raw_overrides, list) or len(raw_overrides) > MAX_OVERRIDES_PER_PROJECT:
+                    raise PolicyConfigurationError(
+                        f'Project {item_id!r} in private projects store has invalid ai_policy_overrides.'
+                    )
+                for item in raw_overrides:
+                    try:
+                        validate_override_record(item)
+                    except PolicyConfigurationError:
+                        raise
+                    except ValueError as exc:
+                        raise PolicyConfigurationError(str(exc)) from None
             if 'work_record_enabled' in record and record['work_record_enabled'] is not None and not isinstance(record['work_record_enabled'], bool):
-                raise ValueError(f'Project {item_id!r} in private projects store has an invalid work_record_enabled flag.')
+                raise PolicyConfigurationError(
+                    f'Project {item_id!r} in private projects store has an invalid work_record_enabled flag.'
+                )
             if 'work_record_pending_event' in record and record['work_record_pending_event'] is not None:
                 pending_ev = record['work_record_pending_event']
                 target_updates = pending_ev.get('target_updates') if isinstance(pending_ev, dict) else None
@@ -173,43 +222,99 @@ def _validate_mapping(container: Any, key: str) -> dict[str, dict[str, Any]]:
                     or not isinstance(pending_ev.get('producer'), str)
                     or not isinstance(pending_ev.get('details'), dict)
                     or (target_updates is not None and not isinstance(target_updates, dict))
+                    or (
+                        'category' in pending_ev
+                        and pending_ev['category'] is not None
+                        and not isinstance(pending_ev['category'], str)
+                    )
+                    or (
+                        'attestation' in pending_ev
+                        and pending_ev['attestation'] is not None
+                        and not isinstance(pending_ev['attestation'], str)
+                    )
                 ):
-                    raise ValueError(f'Project {item_id!r} in private projects store has an invalid work_record_pending_event.')
+                    raise PolicyConfigurationError(
+                        f'Project {item_id!r} in private projects store has an invalid work_record_pending_event.'
+                    )
+                if 'actor' in pending_ev and pending_ev['actor'] is not None:
+                    try:
+                        Actor.from_dict(pending_ev['actor'])
+                    except ValueError as exc:
+                        raise PolicyConfigurationError(str(exc)) from None
+                if isinstance(target_updates, dict) and 'ai_policy_overrides' in target_updates:
+                    staged_overrides = target_updates['ai_policy_overrides']
+                    if not isinstance(staged_overrides, list) or len(staged_overrides) > MAX_OVERRIDES_PER_PROJECT:
+                        raise PolicyConfigurationError(
+                            f'Project {item_id!r} in private projects store has invalid pending ai_policy_overrides.'
+                        )
+                    for staged_item in staged_overrides:
+                        try:
+                            validate_override_record(staged_item)
+                        except PolicyConfigurationError:
+                            raise
+                        except ValueError as exc:
+                            raise PolicyConfigurationError(str(exc)) from None
             if record.get('course_id') and record.get('series_id'):
-                raise ValueError(f'Project {item_id!r} in private projects store cannot reference both a course and a series.')
+                raise PolicyConfigurationError(
+                    f'Project {item_id!r} in private projects store cannot reference both a course and a series.'
+                )
         result[item_id] = copy.deepcopy(record)
     return result
 
 
 def load_store(lib) -> dict[str, Any]:
     """Read and validate the private projects store without creating files on disk."""
-    raw = read_json(_store_path(lib), None)
+    assert_ordinary_path(lib.state, 'Library state directory', expect_dir=True)
+    raw = read_strict_json_object(_store_path(lib), 'The private projects store')
     if raw is None:
         return _empty_store()
-    if not isinstance(raw, dict):
-        raise ValueError('The private projects store must be a JSON object.')
+    if 'schema_version' in raw:
+        schema_version = raw['schema_version']
+        if not is_strict_int(schema_version) or schema_version != SCHEMA_VERSION:
+            raise PolicyConfigurationError(
+                f'Unsupported schema_version in private projects store: {schema_version!r}.'
+            )
     courses = _validate_mapping(raw, 'courses')
     for course in courses.values():
-        readings = course.get('reading_list', [])
+        readings = course['reading_list'] if 'reading_list' in course else []
         if not isinstance(readings, list):
-            raise ValueError('Course reading_list in private projects store must contain valid reading objects.')
+            raise PolicyConfigurationError(
+                'Course reading_list in private projects store must contain valid reading objects.'
+            )
         for entry in readings:
             if (
                 not isinstance(entry, dict)
                 or not isinstance(entry.get('id'), str)
                 or not isinstance(entry.get('title'), str)
             ):
-                raise ValueError('Course reading_list in private projects store must contain valid reading objects.')
+                raise PolicyConfigurationError(
+                    'Course reading_list in private projects store must contain valid reading objects.'
+                )
             for field in ('author', 'edition', 'isbn'):
                 _validate_optional_str(entry, field, f"Reading {entry['id']!r}")
             if 'requirement' in entry:
                 if not isinstance(entry['requirement'], str) or entry['requirement'] not in REQUIREMENT_LEVELS:
-                    raise ValueError(f"Reading {entry['id']!r} in private projects store has an invalid requirement.")
+                    raise PolicyConfigurationError(
+                        f"Reading {entry['id']!r} in private projects store has an invalid requirement."
+                    )
+    series = _validate_mapping(raw, 'series')
+    projects_map = _validate_mapping(raw, 'projects')
+    for project_id, project in projects_map.items():
+        course_id = project.get('course_id')
+        if course_id and course_id not in courses:
+            raise PolicyConfigurationError(
+                f'Project {project_id!r} references missing course {course_id!r} in private projects store.'
+            )
+        series_id = project.get('series_id')
+        if series_id and series_id not in series:
+            raise PolicyConfigurationError(
+                f'Project {project_id!r} references missing series {series_id!r} in private projects store.'
+            )
     return {
         'schema_version': raw.get('schema_version', SCHEMA_VERSION),
         'courses': courses,
-        'series': _validate_mapping(raw, 'series'),
-        'projects': _validate_mapping(raw, 'projects'),
+        'series': series,
+        'projects': projects_map,
         'updated_at': raw.get('updated_at'),
     }
 
@@ -235,6 +340,10 @@ def _project_counts(store: dict[str, Any], field: str, parent_id: str) -> tuple[
 def _decorate_course(store: dict[str, Any], course: dict[str, Any]) -> dict[str, Any]:
     item = copy.deepcopy(course)
     item.setdefault('ai_policy', '')
+    item['ai_policy_restrictions'] = validate_restrictions(
+        item['ai_policy_restrictions'] if 'ai_policy_restrictions' in item else None,
+        allow_none='ai_policy_restrictions' not in item,
+    )
     item.setdefault('reading_list', [])
     item['archived'] = bool(item.get('archived', False))
     active_count, archived_count = _project_counts(store, 'course_id', item['id'])
@@ -264,8 +373,10 @@ def _decorate_project(store: dict[str, Any], project: dict[str, Any]) -> dict[st
     course_id = item.get('course_id')
     series_id = item.get('series_id')
     series_work_record = False
+    parent_course: dict[str, Any] | None = None
     if course_id:
         course = store['courses'].get(course_id)
+        parent_course = course
         item['parent_type'] = 'course'
         item['parent_id'] = course_id
         item['parent_title'] = course.get('title', '') if course else ''
@@ -288,6 +399,14 @@ def _decorate_project(store: dict[str, Any], project: dict[str, Any]) -> dict[st
         item['parent_term'] = ''
         item['parent_archived'] = False
         item['course_ai_policy'] = ''
+    resolved_policy = resolve_effective_project_policy(parent_course, item)
+    item['ai_policy_restrictions'] = resolved_policy['project_restrictions']
+    item['course_ai_policy_restrictions'] = resolved_policy['course_restrictions']
+    item['inherited_ai_policy_restrictions'] = resolved_policy['inherited_restrictions']
+    item['effective_ai_policy_restrictions'] = resolved_policy['effective_restrictions']
+    item['ai_policy_restriction_sources'] = resolved_policy['restriction_sources']
+    item['ai_policy_overrides'] = resolved_policy['all_overrides']
+    item['active_ai_policy_overrides'] = resolved_policy['active_overrides']
     explicit_work_record = item.get('work_record_enabled')
     if explicit_work_record is True or explicit_work_record is False:
         item['work_record_enabled'] = explicit_work_record
@@ -378,11 +497,13 @@ def create_course(
     term: str,
     title: str,
     ai_policy: str = '',
+    ai_policy_restrictions: dict[str, Any] | None = None,
     reading_list: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     cleaned_term = _clean_line(term, 'Course term', maximum=MAX_TERM, required=True)
     cleaned_title = _clean_line(title, 'Course title', maximum=MAX_TITLE, required=True)
     cleaned_policy = _clean_multiline(ai_policy, 'Course AI policy', maximum=MAX_AI_POLICY)
+    cleaned_restrictions = validate_restrictions(ai_policy_restrictions, allow_none=True)
     stamp = now()
     readings: list[dict[str, Any]] = []
     if reading_list is not None:
@@ -397,6 +518,7 @@ def create_course(
         'term': cleaned_term,
         'title': cleaned_title,
         'ai_policy': cleaned_policy,
+        'ai_policy_restrictions': cleaned_restrictions,
         'reading_list': readings,
         'archived': False,
         'archived_at': None,
@@ -417,11 +539,17 @@ def update_course(
     title: Any = _UNSET,
     term: Any = _UNSET,
     ai_policy: Any = _UNSET,
+    ai_policy_restrictions: Any = _UNSET,
 ) -> dict[str, Any]:
     cleaned_id = _clean_id(course_id, 'course')
     cleaned_title = _clean_line(title, 'Course title', maximum=MAX_TITLE, required=True) if title is not _UNSET else _UNSET
     cleaned_term = _clean_line(term, 'Course term', maximum=MAX_TERM, required=True) if term is not _UNSET else _UNSET
     cleaned_policy = _clean_multiline(ai_policy, 'Course AI policy', maximum=MAX_AI_POLICY) if ai_policy is not _UNSET else _UNSET
+    cleaned_restrictions = (
+        validate_restrictions(ai_policy_restrictions, allow_none=False)
+        if ai_policy_restrictions is not _UNSET
+        else _UNSET
+    )
     with writer(lib.state):
         store = load_store(lib)
         course = _require_course(store, cleaned_id)
@@ -431,6 +559,8 @@ def update_course(
             course['term'] = cleaned_term
         if cleaned_policy is not _UNSET:
             course['ai_policy'] = cleaned_policy
+        if cleaned_restrictions is not _UNSET:
+            course['ai_policy_restrictions'] = cleaned_restrictions
         course['updated_at'] = now()
         _save_store(lib, store)
         return _decorate_course(store, course)
@@ -755,6 +885,7 @@ def _build_project_record_locked(
     series_id: str | None = None,
     description: str = '',
     ai_policy: str = '',
+    ai_policy_restrictions: dict[str, Any] | None = None,
     work_record_enabled: bool | None = None,
     project_id: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -764,6 +895,7 @@ def _build_project_record_locked(
     cleaned_title = _clean_line(title, 'Project title', maximum=MAX_TITLE, required=True)
     cleaned_description = _clean_multiline(description, 'Project description', maximum=MAX_DESCRIPTION)
     cleaned_policy = _clean_multiline(ai_policy, 'Project AI policy', maximum=MAX_AI_POLICY)
+    cleaned_restrictions = validate_restrictions(ai_policy_restrictions, allow_none=True)
     resolved_course, resolved_series = _resolve_parent(store, course_id=course_id, series_id=series_id)
     stamp = now()
     resolved_id = _clean_id(project_id, 'project') if project_id is not None else uid('project')
@@ -774,6 +906,8 @@ def _build_project_record_locked(
         'course_id': resolved_course,
         'series_id': resolved_series,
         'ai_policy': cleaned_policy,
+        'ai_policy_restrictions': cleaned_restrictions,
+        'ai_policy_overrides': [],
         'work_record_enabled': work_record_enabled,
         'archived': False,
         'archived_at': None,
@@ -790,6 +924,7 @@ def _apply_project_update_locked(
     title: Any = _UNSET,
     description: Any = _UNSET,
     ai_policy: Any = _UNSET,
+    ai_policy_restrictions: Any = _UNSET,
     course_id: Any = _UNSET,
     series_id: Any = _UNSET,
     work_record_enabled: Any = _UNSET,
@@ -798,6 +933,11 @@ def _apply_project_update_locked(
     cleaned_title = _clean_line(title, 'Project title', maximum=MAX_TITLE, required=True) if title is not _UNSET else _UNSET
     cleaned_description = _clean_multiline(description, 'Project description', maximum=MAX_DESCRIPTION) if description is not _UNSET else _UNSET
     cleaned_policy = _clean_multiline(ai_policy, 'Project AI policy', maximum=MAX_AI_POLICY) if ai_policy is not _UNSET else _UNSET
+    cleaned_restrictions = (
+        validate_restrictions(ai_policy_restrictions, allow_none=False)
+        if ai_policy_restrictions is not _UNSET
+        else _UNSET
+    )
     if work_record_enabled is not _UNSET and work_record_enabled is not None and not isinstance(work_record_enabled, bool):
         raise ValueError('Project work_record_enabled must be true, false, or null (default).')
     if course_id is not _UNSET or series_id is not _UNSET:
@@ -818,6 +958,8 @@ def _apply_project_update_locked(
         project['description'] = cleaned_description
     if cleaned_policy is not _UNSET:
         project['ai_policy'] = cleaned_policy
+    if cleaned_restrictions is not _UNSET:
+        project['ai_policy_restrictions'] = cleaned_restrictions
     if work_record_enabled is not _UNSET:
         project['work_record_enabled'] = work_record_enabled
     project['updated_at'] = now()
@@ -832,6 +974,7 @@ def create_project(
     series_id: str | None = None,
     description: str = '',
     ai_policy: str = '',
+    ai_policy_restrictions: dict[str, Any] | None = None,
     work_record_enabled: bool | None = None,
 ) -> dict[str, Any]:
     with writer(lib.state):
@@ -843,6 +986,7 @@ def create_project(
             series_id=series_id,
             description=description,
             ai_policy=ai_policy,
+            ai_policy_restrictions=ai_policy_restrictions,
             work_record_enabled=work_record_enabled,
         )
         store['projects'][record['id']] = record
@@ -857,6 +1001,7 @@ def update_project(
     title: Any = _UNSET,
     description: Any = _UNSET,
     ai_policy: Any = _UNSET,
+    ai_policy_restrictions: Any = _UNSET,
     course_id: Any = _UNSET,
     series_id: Any = _UNSET,
     work_record_enabled: Any = _UNSET,
@@ -870,6 +1015,7 @@ def update_project(
             title=title,
             description=description,
             ai_policy=ai_policy,
+            ai_policy_restrictions=ai_policy_restrictions,
             course_id=course_id,
             series_id=series_id,
             work_record_enabled=work_record_enabled,
@@ -894,11 +1040,212 @@ def update_project(
             title=title,
             description=description,
             ai_policy=ai_policy,
+            ai_policy_restrictions=ai_policy_restrictions,
             course_id=course_id,
             series_id=series_id,
         )
         _save_store(lib, store)
         return decorated
+
+
+def _single_line_summary(text: str, *, limit: int = 800) -> str:
+    compact = ' '.join(text.replace('\r', ' ').replace('\n', ' ').split())
+    if len(compact) <= limit:
+        return compact
+    return compact[: max(1, limit - 1)].rstrip() + '…'
+
+
+def record_project_ai_override(
+    lib,
+    project_id: str,
+    *,
+    rule: str,
+    reason: str,
+    actor_name: str = 'Author',
+    producer: str = 'reading_room',
+) -> dict[str, Any]:
+    """Record an explicit author-attested Project AI policy override with a mandatory reason.
+
+    Overrides may only relax project/course-level restrictions; they can never
+    broaden a source's local-only AI processing permission and can never be
+    granted by an agent call.
+    """
+    cleaned_id = _clean_id(project_id, 'project')
+    cleaned_producer = validate_producer(producer)
+    override = new_override_record(rule=rule, reason=reason, actor_name=actor_name)
+
+    from .work_records import (
+        _flush_pending_activities_locked,
+        _flush_pending_governance_locked,
+        work_record_store,
+    )
+
+    assert_ordinary_path(lib.state, 'Library state directory', expect_dir=True)
+    assert_ordinary_path(lib.state / 'writer.lock', 'Library writer lock', expect_dir=False)
+    wr_store = work_record_store(lib)
+    with writer(lib.state):
+        store = load_store(lib)
+        project = _require_project(store, cleaned_id)
+        if project.get('archived'):
+            raise ValueError('Restore this archived project before recording a Project AI policy override.')
+        if project.get('work_record_pending_event'):
+            _flush_pending_governance_locked(lib, store, project, wr_store)
+        _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
+        existing_overrides = list(project.get('ai_policy_overrides') or [])
+        if len(existing_overrides) >= MAX_OVERRIDES_PER_PROJECT:
+            raise ValueError(f'A project may record at most {MAX_OVERRIDES_PER_PROJECT} AI policy overrides.')
+        updated_overrides = [*copy.deepcopy(existing_overrides), override]
+        decorated_current = _decorate_project(store, project)
+
+        work_record_entry_id: str | None = None
+        if decorated_current.get('work_record_enabled'):
+            # Pre-verify chain integrity BEFORE staging anything in projects.json so a
+            # tampered work record fails closed without mutating private project state.
+            verification = wr_store.verify(decorated_current['id'])
+            if not verification.valid:
+                first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
+                raise WorkRecordIntegrityError(
+                    f"Cannot record Project AI policy override on a tampered Project work record for “{decorated_current['title']}”: {first_msg}",
+                    verification=verification,
+                )
+            entry_id = stable('wre_ovr_add', decorated_current['id'], override['id'])
+            project['work_record_pending_event'] = {
+                'entry_id': entry_id,
+                'entry_type': 'policy_override_recorded',
+                'actor': Actor.user(name=actor_name).to_dict(),
+                'category': 'author_work',
+                'attestation': 'user_attested',
+                'producer': cleaned_producer,
+                'summary': _single_line_summary(
+                    f"Recorded Project AI policy override for {override['rule']}: {override['reason']}"
+                ),
+                'details': {
+                    'override_id': override['id'],
+                    'rule': override['rule'],
+                    'reason': override['reason'],
+                    'recorded_by': 'user',
+                },
+                'target_updates': {
+                    'ai_policy_overrides': updated_overrides,
+                    'updated_at': override['created_at'],
+                },
+            }
+            _save_store(lib, store)
+            _flush_pending_governance_locked(lib, store, project, wr_store)
+            work_record_entry_id = entry_id
+        else:
+            project['ai_policy_overrides'] = updated_overrides
+            project['updated_at'] = override['created_at']
+            _save_store(lib, store)
+        decorated = _decorate_project(store, project)
+
+    return {
+        'project': decorated,
+        'override': copy.deepcopy(override),
+        'work_record_recorded': work_record_entry_id is not None,
+        'work_record_entry_id': work_record_entry_id,
+    }
+
+
+def revoke_project_ai_override(
+    lib,
+    project_id: str,
+    override_id: str,
+    *,
+    reason: str = '',
+    actor_name: str = 'Author',
+    producer: str = 'reading_room',
+) -> dict[str, Any]:
+    """Revoke an active author-recorded Project AI policy override."""
+    cleaned_project_id = _clean_id(project_id, 'project')
+    cleaned_override_id = _clean_id(override_id, 'policy override')
+    cleaned_producer = validate_producer(producer)
+    cleaned_reason = validate_multiline(
+        reason,
+        'Override revocation reason',
+        maximum=MAX_OVERRIDE_REASON,
+        required=False,
+    )
+    actor = Actor.user(name=actor_name)
+
+    from .work_records import (
+        _flush_pending_activities_locked,
+        _flush_pending_governance_locked,
+        work_record_store,
+    )
+
+    assert_ordinary_path(lib.state, 'Library state directory', expect_dir=True)
+    assert_ordinary_path(lib.state / 'writer.lock', 'Library writer lock', expect_dir=False)
+    wr_store = work_record_store(lib)
+    with writer(lib.state):
+        store = load_store(lib)
+        project = _require_project(store, cleaned_project_id)
+        if project.get('archived'):
+            raise ValueError('Restore this archived project before revoking a Project AI policy override.')
+        if project.get('work_record_pending_event'):
+            _flush_pending_governance_locked(lib, store, project, wr_store)
+        _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_project_id)
+        updated_overrides = copy.deepcopy(list(project.get('ai_policy_overrides') or []))
+        target = next((item for item in updated_overrides if item.get('id') == cleaned_override_id), None)
+        if target is None:
+            raise ProjectNotFoundError('That Project AI policy override is not in this project.')
+        if not target.get('active'):
+            raise ValueError('That Project AI policy override is already revoked.')
+        stamp = now()
+        target['active'] = False
+        target['revoked_at'] = stamp
+        target['revoked_reason'] = cleaned_reason or None
+        revoked_copy = copy.deepcopy(target)
+        decorated_current = _decorate_project(store, project)
+
+        work_record_entry_id: str | None = None
+        if decorated_current.get('work_record_enabled'):
+            # Pre-verify chain integrity BEFORE staging anything in projects.json so a
+            # tampered work record fails closed without mutating private project state.
+            verification = wr_store.verify(decorated_current['id'])
+            if not verification.valid:
+                first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
+                raise WorkRecordIntegrityError(
+                    f"Cannot revoke Project AI policy override on a tampered Project work record for “{decorated_current['title']}”: {first_msg}",
+                    verification=verification,
+                )
+            reason_suffix = f': {cleaned_reason}' if cleaned_reason else '.'
+            entry_id = stable('wre_ovr_rev', decorated_current['id'], cleaned_override_id)
+            project['work_record_pending_event'] = {
+                'entry_id': entry_id,
+                'entry_type': 'policy_override_revoked',
+                'actor': actor.to_dict(),
+                'category': 'author_work',
+                'attestation': 'user_attested',
+                'producer': cleaned_producer,
+                'summary': _single_line_summary(
+                    f"Revoked Project AI policy override {cleaned_override_id} ({revoked_copy['rule']}){reason_suffix}"
+                ),
+                'details': {
+                    'override_id': cleaned_override_id,
+                    'rule': revoked_copy['rule'],
+                    'revoked_reason': cleaned_reason or None,
+                },
+                'target_updates': {
+                    'ai_policy_overrides': updated_overrides,
+                    'updated_at': stamp,
+                },
+            }
+            _save_store(lib, store)
+            _flush_pending_governance_locked(lib, store, project, wr_store)
+            work_record_entry_id = entry_id
+        else:
+            project['ai_policy_overrides'] = updated_overrides
+            project['updated_at'] = stamp
+            _save_store(lib, store)
+        decorated = _decorate_project(store, project)
+
+    return {
+        'project': decorated,
+        'override': revoked_copy,
+        'work_record_recorded': work_record_entry_id is not None,
+        'work_record_entry_id': work_record_entry_id,
+    }
 
 
 def rename_project(lib, project_id: str, title: str) -> dict[str, Any]:

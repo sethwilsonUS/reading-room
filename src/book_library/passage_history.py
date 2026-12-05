@@ -268,9 +268,15 @@ def historical_read(lib, passage_id, context=3, offset=0, max_chars=20000):
     return result
 
 
-def historical_cite(lib, passage_id, locator=None, segment_id=None):
+def historical_cite(lib, passage_id, locator=None, segment_id=None, *, _include_warning_provenance=False):
     record = resolve(lib, passage_id, verify_bytes=True)
     if record is None:
         raise ValueError('Saved citation is unavailable in this source version; its history is preserved and requires review.')
     from .citations import cite_passage
-    return cite_passage(HistoricalLibrary(lib, record), passage_id, locator=locator, segment_id=segment_id)
+    return cite_passage(
+        HistoricalLibrary(lib, record),
+        passage_id,
+        locator=locator,
+        segment_id=segment_id,
+        _include_warning_provenance=_include_warning_provenance,
+    )
