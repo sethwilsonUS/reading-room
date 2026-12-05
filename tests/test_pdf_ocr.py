@@ -1050,13 +1050,17 @@ def test_timed_out_partial_ocr_not_cached_and_recovers_on_resume_and_rebuild(tmp
     assert partial["reason_code"] == "partial_ocr"
     assert partial["ocr_coverage"]["pages_recognized"] == 1
     assert partial["ocr_coverage"]["pages_needing_ocr"] == 1
-    # Timed-out OCR outcome must NOT be cached in .library/ocr/.
-    assert list((root / ".library" / "ocr").glob("*.json.gz")) == []
+    # Timed-out OCR outcome must NOT be saved as a settled cache, while already-completed page 1
+    # IS preserved in a private partial checkpoint so retries only OCR remaining page 2.
+    ocr_files = sorted(p.name for p in (root / ".library" / "ocr").glob("*.json.gz"))
+    assert len(ocr_files) == 1
+    assert ocr_files[0].endswith(".partial.json.gz")
+    if os.name == "posix":
+        assert stat.S_IMODE((root / ".library" / "ocr" / ocr_files[0]).stat().st_mode) == 0o600
 
-    # Resuming with a healthy backend retries OCR and recovers page 2.
+    # Resuming with a healthy backend reuses cached page 1 and invokes Vision ONLY for page 2.
     healthy_backend = FakeLocalOcrBackend(
         {
-            1: [OcrObservation("Page one recognized cleanly.", 0.94, 0.12, 0.82, 0.60, 0.016)],
             2: [OcrObservation("Page two recovered after timeout.", 0.93, 0.12, 0.82, 0.60, 0.016)],
         },
         duration_ms=220,
@@ -1070,10 +1074,14 @@ def test_timed_out_partial_ocr_not_cached_and_recovers_on_resume_and_rebuild(tmp
     assert recovered["ocr_coverage"]["pages_recognized"] == 2
     assert recovered["ocr_coverage"]["pages_needing_ocr"] == 0
     assert len(healthy_backend.calls) == 1
-    assert len(list((root / ".library" / "ocr").glob("*.json.gz"))) == 1
+    assert healthy_backend.calls[0][1] == [2]
+    settled_files = sorted(p.name for p in (root / ".library" / "ocr").glob("*.json.gz"))
+    assert len(settled_files) == 1
+    assert not settled_files[0].endswith(".partial.json.gz")
+    assert len(lib_healthy.search("Page one recognized cleanly", engine="exact")["direct"]) == 1
     assert len(lib_healthy.search("recovered after timeout", engine="exact")["direct"]) == 1
 
-    # Also verify direct sync(rebuild=True) recovers after an initial timeout without manual cache deletion.
+    # Also verify direct sync(rebuild=True) recovers after an initial timeout without repeating page 1.
     root2 = tmp_path / "books2"
     scan_pdf2 = make_synthetic_scanned_pdf(
         root2 / "Rebuild Scan" / "RebuildScan.pdf",
@@ -1081,10 +1089,10 @@ def test_timed_out_partial_ocr_not_cached_and_recovers_on_resume_and_rebuild(tmp
     )
     lib_t2 = Library(root2, ocr_backend=timeout_backend)
     lib_t2.sync(semantic=False)
-    assert list((root2 / ".library" / "ocr").glob("*.json.gz")) == []
+    t2_files = sorted(p.name for p in (root2 / ".library" / "ocr").glob("*.json.gz"))
+    assert len(t2_files) == 1 and t2_files[0].endswith(".partial.json.gz")
     healthy_backend2 = FakeLocalOcrBackend(
         {
-            1: [OcrObservation("Page one recognized cleanly.", 0.94, 0.12, 0.82, 0.60, 0.016)],
             2: [OcrObservation("Page two recovered on rebuild.", 0.93, 0.12, 0.82, 0.60, 0.016)],
         },
         duration_ms=200,
@@ -1092,6 +1100,8 @@ def test_timed_out_partial_ocr_not_cached_and_recovers_on_resume_and_rebuild(tmp
     lib_h2 = Library(root2, ocr_backend=healthy_backend2)
     lib_h2.sync(semantic=False, rebuild=True)
     assert len(healthy_backend2.calls) == 1
+    assert healthy_backend2.calls[0][1] == [2]
+    assert len(lib_h2.search("Page one recognized cleanly", engine="exact")["direct"]) == 1
     assert len(lib_h2.search("recovered on rebuild", engine="exact")["direct"]) == 1
 
 
@@ -2691,3 +2701,438 @@ def test_agent_checkpoint_bounds_local_only_ocr_blocks_and_preserves_ocr_citatio
     preview_out = cp.apply_correction_preview_bounds(preview_in, target_id=pid)
     assert len(preview_out["citation"]["warnings"]) == 1
     assert "low-confidence OCR text (lowest confidence 51%)" in preview_out["citation"]["warnings"][0]
+
+
+def test_native_block_passage_and_selection_anchors_survive_earlier_page_ocr(tmp_path, monkeypatch):
+    """Filling an earlier scanned page via OCR preserves unchanged native block IDs, passage IDs, and selections."""
+    _block_all_network(monkeypatch)
+    root = tmp_path / "books"
+    mixed_pdf = make_synthetic_scanned_pdf(
+        root / "Anchored Mixed" / "AnchoredMixed.pdf",
+        pages=[
+            {"blank_image": True},
+            {
+                "text_lines": [
+                    (72, 720, "Chapter Two: Native Anchor", 18),
+                    (72, 680, "Native paragraph two must keep its durable block and selection anchor.", 11),
+                    (72, 660, "Second native paragraph confirming passage stability.", 11),
+                ]
+            },
+        ],
+        page_labels=[(0, {"/S": "/D", "/St": 1})],
+    )
+
+    # Pure-native PDF emits zero stable_anchor_key overrides (byte-identical to native extraction).
+    pure_native = make_synthetic_scanned_pdf(
+        tmp_path / "PureNative.pdf",
+        pages=[{"text_lines": [(72, 700, "Native-only line.", 11)]}],
+    )
+    pure_ext = extract_pdf(pure_native, ocr_backend=UnavailableOcrBackend("Unavailable."))
+    assert all("stable_anchor_key" not in b for b in pure_ext["blocks"])
+
+    # Pass 1: Sync on Linux / unavailable OCR -> Page 1 is unreadable, Page 2 is indexed natively.
+    lib_before = Library(root, ocr_backend=UnavailableOcrBackend("Unavailable on Linux."))
+    lib_before.sync(semantic=False)
+    hits_before = lib_before.search("durable block and selection anchor", engine="exact")["direct"]
+    assert len(hits_before) == 1
+    pid_before = hits_before[0]["id"]
+    wid = hits_before[0]["work_id"]
+    read_before = lib_before.read(pid_before, context=0)
+    native_block_before = next(b for b in read_before["blocks"] if "durable block" in b["text"])
+    block_id_before = native_block_before["id"]
+
+    # Record a passage annotation AND a saved selection on the native Page 2 block.
+    lib_before.annotate(
+        pid_before,
+        {"field": "notes", "value": "Preserved passage note.", "status": "confirmed", "origin": "user", "evidence": "Test."},
+    )
+    unit_node_before = next(n for n in lib_before.contents(wid)["nodes"] if "Chapter Two" in n["title"])
+    unit_id_before = unit_node_before["unit_id"]
+    sel = create_selection(
+        lib_before,
+        unit_id_before,
+        [{"block_id": block_id_before, "start": 0, "end": 35}],
+    )
+    assert sel["available"] is True
+
+    # Pass 2: Reopen with macOS Vision OCR filling Page 1 with multiple OCR blocks.
+    ocr_backend = FakeLocalOcrBackend(
+        {
+            1: [
+                OcrObservation("Chapter One: Recovered Scan", 0.95, 0.12, 0.86, 0.55, 0.030),
+                OcrObservation("First OCR paragraph inserted before native page two.", 0.94, 0.12, 0.78, 0.65, 0.016),
+                OcrObservation("Second OCR paragraph shifting raw ordinals.", 0.92, 0.12, 0.70, 0.65, 0.016),
+            ]
+        }
+    )
+    lib_after = Library(root, ocr_backend=ocr_backend)
+    lib_after.sync(semantic=False)
+    hits_after = lib_after.search("durable block and selection anchor", engine="exact")["direct"]
+    assert len(hits_after) == 1
+    assert hits_after[0]["id"] == pid_before
+    read_after = lib_after.read(pid_before, context=0)
+    native_block_after = next(b for b in read_after["blocks"] if "durable block" in b["text"])
+    assert native_block_after["id"] == block_id_before
+    assert read_after["passage"].get("notes") == "Preserved passage note."
+    from book_library.unit_citations import selection as load_selection
+
+    sel_after = load_selection(lib_after, sel["id"])
+    assert sel_after["available"] is True
+    assert sel_after["quotation"] == sel["quotation"]
+    # OCR page 1 text is also indexed and searchable without colliding with native block IDs.
+    assert len(lib_after.search("First OCR paragraph inserted", engine="exact")["direct"]) == 1
+
+
+def test_valid_extraction_cache_accepts_ocr_statuses_and_offline_reuse(tmp_path, monkeypatch):
+    """Extraction validation accepts 'ocr' & 'mixed_text_and_ocr', and rebuild/offline reuse preserves OCR."""
+    _block_all_network(monkeypatch)
+    root = tmp_path / "books"
+    scan_pdf = make_synthetic_scanned_pdf(
+        root / "Cached Scan" / "CachedScan.pdf",
+        pages=[{"blank_image": True}],
+        page_labels=[(0, {"/S": "/D", "/St": 7})],
+    )
+    mixed_pdf = make_synthetic_scanned_pdf(
+        root / "Mixed Scan" / "MixedScan.pdf",
+        pages=[
+            {"text_lines": [(72, 700, "Native opening sentence on page one.", 11)]},
+            {"blank_image": True},
+        ],
+    )
+
+    class CountingBackend(FakeLocalOcrBackend):
+        def recognize_pdf_pages(self, pdf_path: Path, pdf_pages: list[int], **kwargs) -> OcrDocumentResult:
+            name = Path(pdf_path).name
+            if name == "CachedScan.pdf":
+                self.pages_map = {1: [OcrObservation("PureScanToken7781 recognized archival text.", 0.94, 0.12, 0.80, 0.60, 0.016)]}
+            else:
+                self.pages_map = {2: [OcrObservation("MixedScanToken9912 recognized archival text.", 0.93, 0.12, 0.80, 0.60, 0.016)]}
+            return super().recognize_pdf_pages(pdf_path, pdf_pages, **kwargs)
+
+    backend = CountingBackend({})
+    lib_mac = Library(root, ocr_backend=backend)
+    first_sync = lib_mac.sync(semantic=False)
+    # Each PDF extracted ONCE (not re-extracted during shard indexing!).
+    assert first_sync["extracted"] == 2
+    assert len(backend.calls) == 2
+
+    from book_library.service import _valid_extraction_payload
+
+    for f in lib_mac._catalog()["files"].values():
+        with gzip.open(root / ".library" / "extractions" / f["cache"], "rt", encoding="utf-8") as inp:
+            payload = json.load(inp)
+        assert _valid_extraction_payload(payload, f["path"]) is True
+        assert payload["metadata"]["pdf"]["text_layer_status"] in {"ocr", "mixed_text_and_ocr"}
+
+    # Rebuilding with UnavailableOcrBackend preserves the intact OCR extraction cache (0 re-extractions).
+    lib_linux = Library(root, ocr_backend=UnavailableOcrBackend("Unavailable on Linux."))
+    rebuild_sync = lib_linux.sync(semantic=False, rebuild=True)
+    assert rebuild_sync["extracted"] == 0
+    assert len(lib_linux.search("PureScanToken7781", engine="exact")["direct"]) == 1
+    assert len(lib_linux.search("MixedScanToken9912", engine="exact")["direct"]) == 1
+
+    # Even if extraction caches are deleted, run_pdf_ocr reuses the validated local .library/ocr/
+    # artifact BEFORE requiring a live recognizer!
+    for ext_file in (root / ".library" / "extractions").glob("*.json.gz"):
+        ext_file.unlink()
+    reextract_sync = lib_linux.sync(semantic=False, rebuild=True)
+    assert reextract_sync["extracted"] == 2
+    assert len(lib_linux.search("PureScanToken7781", engine="exact")["direct"]) == 1
+    assert len(lib_linux.search("MixedScanToken9912", engine="exact")["direct"]) == 1
+
+
+def test_partial_ocr_checkpoint_multi_step_recovery_and_no_coverage_regression(tmp_path, monkeypatch):
+    """Multi-step timeouts accumulate completed pages in partial cache and never lose prior pages on worse retry."""
+    _block_all_network(monkeypatch)
+    pdf_path = make_synthetic_scanned_pdf(
+        tmp_path / "three_page_scan.pdf",
+        pages=[{"blank_image": True}, {"blank_image": True}, {"blank_image": True}],
+    )
+    cache_dir = tmp_path / "ocr-cache"
+
+    # Attempt 1: Page 1 succeeds, pages 2 & 3 time out.
+    b1 = FakeLocalOcrBackend(
+        {1: [OcrObservation("First page done.", 0.94, 0.12, 0.80, 0.60, 0.016)]},
+        timed_out_pages={2, 3},
+    )
+    r1 = run_pdf_ocr(pdf_path, [1, 2, 3], backend=b1, cache_dir=cache_dir)
+    assert r1.status == "partial"
+    assert r1.recognized_pages == [1]
+    assert r1.timed_out_pages == [2, 3]
+    assert b1.calls[0][1] == [1, 2, 3]
+
+    # Attempt 2: Worse retry fails completely on remaining pages 2 & 3 -> Page 1 MUST NOT regress!
+    b2 = FakeLocalOcrBackend({}, failed_pages={2, 3})
+    r2 = run_pdf_ocr(pdf_path, [1, 2, 3], backend=b2, cache_dir=cache_dir)
+    assert b2.calls[0][1] == [2, 3]
+    assert r2.status == "partial"
+    assert r2.recognized_pages == [1]
+    assert r2.failed_pages == [2, 3]
+
+    # Attempt 3: Page 2 succeeds, page 3 times out -> Pages 1 & 2 accumulated.
+    b3 = FakeLocalOcrBackend(
+        {2: [OcrObservation("Second page done.", 0.93, 0.12, 0.80, 0.60, 0.016)]},
+        timed_out_pages={3},
+    )
+    r3 = run_pdf_ocr(pdf_path, [1, 2, 3], backend=b3, cache_dir=cache_dir)
+    assert b3.calls[0][1] == [2, 3]
+    assert r3.recognized_pages == [1, 2]
+    assert r3.timed_out_pages == [3]
+
+    # Offline/Linux check while partial: UnavailableOcrBackend still preserves completed pages 1 & 2.
+    r_offline = run_pdf_ocr(pdf_path, [1, 2, 3], backend=UnavailableOcrBackend("Linux"), cache_dir=cache_dir)
+    assert r_offline.status == "partial"
+    assert r_offline.recognized_pages == [1, 2]
+    assert "platform_unavailable" in r_offline.limits_hit
+
+    # Attempt 4: Page 3 succeeds -> ONLY page 3 runs, all 3 pages settled, partial file removed.
+    b4 = FakeLocalOcrBackend({3: [OcrObservation("Third page done.", 0.95, 0.12, 0.80, 0.60, 0.016)]})
+    r4 = run_pdf_ocr(pdf_path, [1, 2, 3], backend=b4, cache_dir=cache_dir)
+    assert b4.calls[0][1] == [3]
+    assert r4.status == "completed"
+    assert r4.recognized_pages == [1, 2, 3]
+    assert list(cache_dir.glob("*.partial.json.gz")) == []
+    assert len(list(cache_dir.glob("*.json.gz"))) == 1
+
+
+def test_margin_only_native_folio_page_is_sent_to_ocr_and_preserves_native_folio(tmp_path, monkeypatch):
+    """A scanned page whose only native text is a margin folio runs Vision OCR and keeps crisp native folio evidence."""
+    _block_all_network(monkeypatch)
+    pdf_path = make_synthetic_scanned_pdf(
+        tmp_path / "margin_only_folio.pdf",
+        pages=[
+            {
+                "blank_image": True,
+                "text_lines": [(295, 36, "42", 10)],
+            }
+        ],
+    )
+    backend = FakeLocalOcrBackend(
+        {
+            1: [
+                OcrObservation("42", 0.55, 0.48, 0.04, 0.04, 0.015),
+                OcrObservation("Scanned body text beneath a native folio.", 0.94, 0.12, 0.72, 0.70, 0.016),
+            ]
+        }
+    )
+    ext = extract_pdf(pdf_path, ocr_backend=backend)
+    assert len(backend.calls) == 1
+    assert backend.calls[0][1] == [1]
+    assert ext["metadata"]["pdf"]["pages_recognized_by_ocr"] == 1
+    assert ext["metadata"]["pdf"]["pages_needing_ocr"] == 0
+    page_info = ext["metadata"]["pdf"]["page_map"][0]
+    ev = page_info["printed_page_evidence"]
+    assert ev["label"] == "42"
+    assert ev["source"] == "printed_folio"
+    assert ev.get("text_source") != "ocr"
+    assert not ev.get("ocr_low_confidence")
+    body = [b["text"] for b in ext["blocks"] if b["kind"] != "pagebreak"]
+    assert body == ["Scanned body text beneath a native folio."]
+
+
+def test_zero_exit_recognition_page_error_triggers_fast_fallback_and_popen_oserror_keeps_native_pages(
+    tmp_path, monkeypatch
+):
+    """Zero-exit Vision recognition page_error retries fast mode; render error does not; Popen OSError keeps native text."""
+    _block_all_network(monkeypatch)
+    pdf_path = make_synthetic_scanned_pdf(
+        tmp_path / "mixed_fallback.pdf",
+        pages=[
+            {"text_lines": [(72, 700, "Native page one survives OCR failure.", 11)]},
+            {"blank_image": True},
+        ],
+    )
+    fake_helper = tmp_path / "fake_vision.py"
+    fake_helper.write_text(
+        "import json, sys\n"
+        "args = sys.argv[1:]\n"
+        "level = args[args.index('--recognition-level') + 1]\n"
+        "if level == 'accurate':\n"
+        "    print(json.dumps({'type': 'page_error', 'pdf_page': 2, 'error': 'Vision recognition failed: Espresso error', 'error_kind': 'recognition', 'duration_ms': 5}), flush=True)\n"
+        "    print(json.dumps({'type': 'done', 'pages_processed': 0, 'total_duration_ms': 5, 'recognition_level': 'accurate', 'revision': 3}), flush=True)\n"
+        "else:\n"
+        "    print(json.dumps({'type': 'page', 'pdf_page': 2, 'width_pt': 612, 'height_pt': 792, 'duration_ms': 4, 'recognition_level': 'fast', 'revision': 3, 'observations': [{'text': 'Fast fallback succeeded.', 'confidence': 0.88, 'x': 0.12, 'y': 0.8, 'width': 0.5, 'height': 0.02}]}), flush=True)\n"
+        "    print(json.dumps({'type': 'done', 'pages_processed': 1, 'total_duration_ms': 4, 'recognition_level': 'fast', 'revision': 3}), flush=True)\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(pdf_ocr, "_resolve_macos_swift", lambda: (True, sys.executable, None))
+    orig_path = pdf_ocr.Path
+
+    class HelperRedirectPath(type(Path())):
+        def with_name(self, name: str):
+            if name == "macos_vision_ocr.swift":
+                return fake_helper
+            return super().with_name(name)
+
+    monkeypatch.setattr(pdf_ocr, "Path", HelperRedirectPath)
+    vision = MacOSVisionOcrBackend(recognition_level="auto")
+    res = vision.recognize_pdf_pages(pdf_path, [2])
+    assert res.status == "completed"
+    assert res.recognition_level_used == "fast"
+    assert res.fallback_reason == "accurate_error"
+    assert res.pages[2].observations[0].text == "Fast fallback succeeded."
+
+    # Non-recognition page_error (render failure) with exit code 0 must NOT trigger fast fallback.
+    render_helper = tmp_path / "render_fail.py"
+    render_helper.write_text(
+        "import json, sys\n"
+        "args = sys.argv[1:]\n"
+        "level = args[args.index('--recognition-level') + 1]\n"
+        "print(json.dumps({'type': 'page_error', 'pdf_page': 2, 'error': 'Failed to rasterize PDF page.', 'error_kind': 'render', 'duration_ms': 2}), flush=True)\n"
+        "print(json.dumps({'type': 'done', 'pages_processed': 0, 'total_duration_ms': 2, 'recognition_level': level, 'revision': 3}), flush=True)\n",
+        encoding="utf-8",
+    )
+    calls_seen: list[str] = []
+    real_run = MacOSVisionOcrBackend._run_swift_pass
+
+    def spy_run(self, swift_bin, helper_path, resolved_pdf, target_pages, **kwargs):
+        calls_seen.append(kwargs["level"])
+        return real_run(self, swift_bin, render_helper, resolved_pdf, target_pages, **kwargs)
+
+    monkeypatch.setattr(MacOSVisionOcrBackend, "_run_swift_pass", spy_run)
+    res_render = MacOSVisionOcrBackend(recognition_level="auto").recognize_pdf_pages(pdf_path, [2])
+    assert calls_seen == ["accurate"]
+    assert res_render.status == "failed"
+    assert res_render.fallback_reason is None
+    monkeypatch.setattr(MacOSVisionOcrBackend, "_run_swift_pass", real_run)
+    monkeypatch.setattr(pdf_ocr, "Path", orig_path)
+
+    # Subprocess Popen OSError invalidates _SWIFT_BIN_CACHE and keeps native pages readable in extract_pdf.
+    pdf_ocr._SWIFT_BIN_CACHE = (True, "/nonexistent/swift", None, None)
+    monkeypatch.setattr(
+        pdf_ocr.subprocess,
+        "Popen",
+        lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError(errno.ENOENT, "No such file or directory", "/nonexistent/swift")),
+    )
+    ext = extract_pdf(pdf_path, ocr_backend=MacOSVisionOcrBackend(recognition_level="auto"))
+    assert pdf_ocr._SWIFT_BIN_CACHE is None
+    assert ext["metadata"]["pdf"]["text_layer_status"] == "partial"
+    assert ext["metadata"]["pdf"]["pages_with_native_text"] == 1
+    assert ext["metadata"]["pdf"]["ocr"]["status"] == "failed"
+    assert any("Native page one survives OCR failure." in b["text"] for b in ext["blocks"])
+
+
+def test_same_baseline_merged_ocr_observations_and_clean_slice_confidence_bounds(tmp_path, monkeypatch):
+    """Merged same-baseline OCR observations keep per-word spans, and clean slices never inflate to block average."""
+    _block_all_network(monkeypatch)
+    pdf_path = make_synthetic_scanned_pdf(tmp_path / "inline_mixed.pdf", pages=[{"blank_image": True}])
+    backend = FakeLocalOcrBackend(
+        {
+            1: [
+                # Two adjacent observations on the SAME baseline separated by less than a column gutter.
+                OcrObservation("Clear opening phrase", 0.96, 0.12, 0.80, 0.25, 0.016),
+                OcrObservation("smudged", 0.52, 0.378, 0.80, 0.10, 0.016),
+                # Second line: moderate clean confidence (0.76) beneath a long 0.98 line.
+                OcrObservation("Moderate confidence archival clause.", 0.76, 0.12, 0.77, 0.45, 0.016),
+            ]
+        }
+    )
+    ext = extract_pdf(pdf_path, ocr_backend=backend)
+    para = next(b for b in ext["blocks"] if b["kind"] == "paragraph")
+    assert "Clear opening phrase smudged" in para["text"]
+    assert para["ocr"]["low_confidence"] is True
+    # Only "smudged" is in low_confidence_spans, NOT "Clear opening phrase".
+    low_spans = para["ocr"]["low_confidence_spans"]
+    assert len(low_spans) == 1
+    smudged_text = para["text"][low_spans[0]["start"] : low_spans[0]["end"]]
+    assert smudged_text == "smudged"
+
+    # Slicing ONLY "Clear opening phrase" is clean with exact confidence 0.96.
+    clear_end = para["text"].index("smudged") - 1
+    sliced_clear = slice_block_ocr(para["ocr"], 0, clear_end)
+    assert sliced_clear is not None
+    assert sliced_clear["low_confidence"] is False
+    assert sliced_clear["min_confidence"] == pytest.approx(0.96, abs=1e-3)
+
+    # Slicing ONLY "Moderate confidence archival clause." reports exact 0.76 (NOT inflated to block average!).
+    mod_start = para["text"].index("Moderate")
+    sliced_mod = slice_block_ocr(para["ocr"], mod_start, len(para["text"]))
+    assert sliced_mod is not None
+    assert sliced_mod["low_confidence"] is False
+    assert sliced_mod["min_confidence"] == pytest.approx(0.76, abs=1e-3)
+
+    # Without segment_spans, a clean slice with high parent block average (0.92) reports ONLY threshold (0.75).
+    no_seg_ocr = {
+        "engine": "macos_vision",
+        "recognition_level": "accurate",
+        "confidence": 0.92,
+        "min_confidence": 0.45,
+        "low_confidence": True,
+        "low_confidence_threshold": 0.75,
+        "segment_count": 3,
+        "low_confidence_segment_count": 1,
+        "low_confidence_spans": [{"start": 0, "end": 10, "confidence": 0.45}],
+        "low_confidence_spans_truncated": False,
+    }
+    sliced_lower_bound = slice_block_ocr(no_seg_ocr, 20, 45)
+    assert sliced_lower_bound is not None
+    assert sliced_lower_bound["low_confidence"] is False
+    assert sliced_lower_bound["min_confidence"] == 0.75
+
+
+def test_malformed_cache_status_write_cap_and_pure_scan_partial_intake_message(tmp_path, monkeypatch):
+    """Non-string cache status is a clean miss, save_ocr_cache enforces MAX_OCR_CACHE_BYTES, and pure scan partial wording is honest."""
+    _block_all_network(monkeypatch)
+    pdf_path = make_synthetic_scanned_pdf(
+        tmp_path / "cache_edge.pdf",
+        pages=[{"blank_image": True}],
+    )
+    sha = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
+    cache_dir = tmp_path / "ocr-cache"
+    backend = FakeLocalOcrBackend({1: [OcrObservation("Valid scan text.", 0.93, 0.12, 0.80, 0.50, 0.016)]})
+    res = backend.recognize_pdf_pages(pdf_path, [1])
+    saved = save_ocr_cache(cache_dir, pdf_sha256=sha, result=res)
+    assert saved is not None
+
+    # Non-string unhashable status (list / dict) in cache file returns None cleanly (no TypeError).
+    for bad_status in (["completed"], {"status": "completed"}, 123):
+        bad_payload = res.to_cache_dict(pdf_sha256=sha)
+        bad_payload["status"] = bad_status
+        with gzip.open(saved, "wt", encoding="utf-8") as out:
+            json.dump(bad_payload, out)
+        assert (
+            load_ocr_cache(
+                cache_dir,
+                pdf_sha256=sha,
+                engine="macos_vision",
+                requested_pages=[1],
+                max_pages=200,
+                low_confidence_threshold=DEFAULT_LOW_CONFIDENCE_THRESHOLD,
+            )
+            is None
+        )
+
+    # save_ocr_cache refuses payloads exceeding MAX_OCR_CACHE_BYTES without writing.
+    monkeypatch.setattr(pdf_ocr, "MAX_OCR_CACHE_BYTES", 64)
+    tiny_dir = tmp_path / "tiny-cache"
+    assert save_ocr_cache(tiny_dir, pdf_sha256=sha, result=res) is None
+    assert not tiny_dir.exists() or list(tiny_dir.iterdir()) == []
+    monkeypatch.undo()
+    _block_all_network(monkeypatch)
+
+    # Pure scan where page 1 recognizes OCR text and page 2 recognizes no text reports honest partial_ocr message.
+    root = tmp_path / "pure-partial-books"
+    pure_partial_pdf = make_synthetic_scanned_pdf(
+        root / "Pure Partial Scan" / "PurePartial.pdf",
+        pages=[{"blank_image": True}, {"blank_image": True}],
+    )
+    pure_partial_backend = FakeLocalOcrBackend(
+        {
+            1: [OcrObservation("Page one recognized cleanly on pure scan.", 0.94, 0.12, 0.80, 0.60, 0.016)],
+            2: [],
+        }
+    )
+    lib = Library(root, ocr_backend=pure_partial_backend)
+    job = lib.intake(
+        pure_partial_pdf.parent,
+        context={"provider": "local", "metadata": {"title": "Pure Partial Scan"}},
+        ai_permission="local-only",
+        local_only=True,
+    )
+    _drain_intake(lib)
+    status = lib.intake_status(job["id"])
+    assert status["status"] == "needs_attention"
+    assert status["reason_code"] == "partial_ocr"
+    assert "text-layer" not in status["reason"].lower()
+    assert "scanned pages" in status["reason"].lower()

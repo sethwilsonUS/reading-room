@@ -30,6 +30,7 @@ struct OcrPageErrorPayload: Encodable {
     let type: String = "page_error"
     let pdf_page: Int
     let error: String
+    let error_kind: String
     let duration_ms: Int
 }
 
@@ -196,13 +197,23 @@ func main() {
         let pageStart = Date()
         guard pdfPage >= 1 && pdfPage <= pageCount, let page = doc.page(at: pdfPage - 1) else {
             let elapsed = Int(round(Date().timeIntervalSince(pageStart) * 1000.0))
-            emitJSON(OcrPageErrorPayload(pdf_page: pdfPage, error: "Page index out of bounds.", duration_ms: elapsed))
+            emitJSON(OcrPageErrorPayload(
+                pdf_page: pdfPage,
+                error: "Page index out of bounds.",
+                error_kind: "bounds",
+                duration_ms: elapsed
+            ))
             continue
         }
         autoreleasepool {
             guard let (cgImage, wPt, hPt) = renderPageToCGImage(page, dpi: cfg.dpi, maxPixels: cfg.maxPixels) else {
                 let elapsed = Int(round(Date().timeIntervalSince(pageStart) * 1000.0))
-                emitJSON(OcrPageErrorPayload(pdf_page: pdfPage, error: "Failed to rasterize PDF page.", duration_ms: elapsed))
+                emitJSON(OcrPageErrorPayload(
+                    pdf_page: pdfPage,
+                    error: "Failed to rasterize PDF page.",
+                    error_kind: "render",
+                    duration_ms: elapsed
+                ))
                 return
             }
 
@@ -249,6 +260,7 @@ func main() {
                 emitJSON(OcrPageErrorPayload(
                     pdf_page: pdfPage,
                     error: "Vision recognition failed: \(error.localizedDescription)",
+                    error_kind: "recognition",
                     duration_ms: elapsed
                 ))
             }

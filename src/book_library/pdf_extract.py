@@ -114,6 +114,7 @@ class _Segment:
     text_source: str = "text_layer"
     ocr_confidence: float | None = None
     ocr_bbox: list[float] | None = None
+    ocr_subspans: list[tuple[int, int, float, list[float] | None]] | None = None
 
 
 @dataclass
@@ -948,10 +949,28 @@ def _build_ocr_segments(
             if len(group) == 1:
                 merged.append(group[0])
                 continue
+            parts: list[str] = []
+            subspans: list[tuple[int, int, float, list[float] | None]] = []
+            cursor = 0
+            for g in group:
+                part = g.text.strip()
+                if not part:
+                    continue
+                if parts:
+                    cursor += 1
+                part_start = cursor
+                parts.append(part)
+                cursor += len(part)
+                if g.ocr_confidence is not None:
+                    subspans.append((part_start, cursor, float(g.ocr_confidence), g.ocr_bbox))
+            if not parts:
+                continue
+            joined_parts = " ".join(parts)
             raw_joined = " ".join(g.raw_text or g.text for g in group).strip()
-            text = _normalized(raw_joined)
+            text = _normalized(joined_parts)
             if not text:
                 continue
+            valid_subspans = subspans if (text == joined_parts and subspans) else None
             dominant = max(group, key=lambda g: len(g.text))
             confs = [g.ocr_confidence for g in group if g.ocr_confidence is not None]
             min_conf = min(confs) if confs else None
@@ -972,6 +991,7 @@ def _build_ocr_segments(
                     text_source="ocr",
                     ocr_confidence=min_conf,
                     ocr_bbox=[round(bx0, 4), round(by0, 4), round(max(0.0, bx1 - bx0), 4), round(max(0.0, by1 - by0), 4)],
+                    ocr_subspans=valid_subspans,
                 )
             )
     merged.sort(key=lambda seg: (-seg.y, seg.x0))
@@ -1445,31 +1465,56 @@ def _summarize_block_ocr(
     ocr_items = [(seg, s, e) for seg, s, e in segs_with_spans if seg.text_source == "ocr"]
     if not ocr_items:
         return None
+    atomic_spans: list[tuple[int, int, float, list[float] | None]] = []
+    for seg, start, end in ocr_items:
+        if seg.ocr_subspans:
+            for rs, re_, conf, bbox in seg.ocr_subspans:
+                a_start = max(start, min(start + rs, end))
+                a_end = max(a_start, min(start + re_, end))
+                atomic_spans.append((a_start, a_end, float(conf), bbox))
+        else:
+            conf = float(seg.ocr_confidence) if seg.ocr_confidence is not None else 0.0
+            atomic_spans.append((start, end, conf, seg.ocr_bbox))
     weighted_sum = 0.0
     total_weight = 0
     confs: list[float] = []
     low_spans: list[dict[str, Any]] = []
+    segment_spans: list[dict[str, Any]] = []
     low_count = 0
     spans_truncated = False
-    for seg, start, end in ocr_items:
-        conf = float(seg.ocr_confidence) if seg.ocr_confidence is not None else 0.0
+    segment_spans_truncated = False
+    for start, end, conf, bbox in atomic_spans:
         confs.append(conf)
-        weight = max(1, end - start)
+        clamped_start = max(0, min(start, text_length))
+        clamped_end = max(clamped_start, min(end, text_length))
+        weight = max(1, clamped_end - clamped_start)
         weighted_sum += conf * weight
         total_weight += weight
+        rounded_conf = _round_confidence(conf, low_confidence_threshold)
+        if clamped_end > clamped_start:
+            if len(segment_spans) < MAX_LOW_CONFIDENCE_SPANS:
+                segment_spans.append(
+                    {
+                        "start": clamped_start,
+                        "end": clamped_end,
+                        "confidence": rounded_conf,
+                    }
+                )
+            else:
+                segment_spans_truncated = True
+        else:
+            segment_spans_truncated = True
         if conf < low_confidence_threshold:
             low_count += 1
-            clamped_start = max(0, min(start, text_length))
-            clamped_end = max(clamped_start, min(end, text_length))
             if clamped_end > clamped_start:
                 if len(low_spans) < MAX_LOW_CONFIDENCE_SPANS:
                     span_entry: dict[str, Any] = {
                         "start": clamped_start,
                         "end": clamped_end,
-                        "confidence": _round_confidence(conf, low_confidence_threshold),
+                        "confidence": rounded_conf,
                     }
-                    if seg.ocr_bbox:
-                        span_entry["bbox"] = list(seg.ocr_bbox)
+                    if bbox:
+                        span_entry["bbox"] = list(bbox)
                     low_spans.append(span_entry)
                 else:
                     spans_truncated = True
@@ -1489,10 +1534,12 @@ def _summarize_block_ocr(
         "min_confidence": min_conf,
         "low_confidence": is_low,
         "low_confidence_threshold": low_confidence_threshold,
-        "segment_count": len(ocr_items),
+        "segment_count": len(atomic_spans),
         "low_confidence_segment_count": low_count,
         "low_confidence_spans": low_spans,
         "low_confidence_spans_truncated": spans_truncated,
+        "segment_spans": segment_spans,
+        "segment_spans_truncated": segment_spans_truncated,
     }
 
 
@@ -1768,7 +1815,29 @@ def extract_pdf(
                     )
                 )
 
-            # Pass 1b: Strictly on-device OCR for image-only pages without a text layer.
+            # Pass 1a: Identify scanned pages whose native text consists solely of margin folios
+            # or repeated running headers/footers so they are sent to OCR while retaining crisp
+            # native folio evidence.
+            native_folios_pre, native_chrome_pre, native_trimmed_pre = _detect_folios_and_chrome(pages)
+            preserved_native_folios: dict[int, dict[str, Any]] = {}
+            for page_idx, page in enumerate(pages):
+                if page.needs_ocr or not page.segments or not (page.image_count > 0 or page.has_inline_image):
+                    continue
+                chrome_pre = native_chrome_pre.get(page_idx, set())
+                trims_pre = native_trimmed_pre.get(page_idx, {})
+                native_body_chars = 0
+                for seg_i, seg in enumerate(page.segments):
+                    if seg_i in chrome_pre:
+                        continue
+                    seg_text = _normalized(trims_pre.get(seg_i, seg.text))
+                    native_body_chars += len(seg_text.strip())
+                if native_body_chars == 0:
+                    page.needs_ocr = True
+                    page.has_text_layer = False
+                    if page_idx in native_folios_pre:
+                        preserved_native_folios[page_idx] = copy.deepcopy(native_folios_pre[page_idx])
+
+            # Pass 1b: Strictly on-device OCR for image-only pages without a native body text layer.
             initial_ocr_pages = [p.pdf_page for p in pages if p.needs_ocr]
             ocr_result: OcrDocumentResult | None = None
             if initial_ocr_pages:
@@ -1825,7 +1894,7 @@ def extract_pdf(
                         trimmed_text = _normalized(trimmed_raw)
                         if not trimmed_text:
                             continue
-                        seg = replace(seg, text=trimmed_text, raw_text=trimmed_raw)
+                        seg = replace(seg, text=trimmed_text, raw_text=trimmed_raw, ocr_subspans=None)
                     body_segs.append(seg)
                 body_segments_by_page.append(body_segs)
                 for seg in body_segs:
@@ -1881,6 +1950,10 @@ def extract_pdf(
             ocr_block_confs: list[float] = []
             ocr_block_min_confs: list[float] = []
             ocr_folio_confs: list[float] = []
+            # Track the 0-based ordinal timeline that native-only extraction would assign so
+            # unchanged native blocks keep durable IDs when OCR later fills an earlier page.
+            native_ordinal = 0
+            native_emitted_any = False
 
             for page_idx, page in enumerate(pages):
                 pdf_page = page.pdf_page
@@ -1891,7 +1964,7 @@ def extract_pdf(
                         "PDF index or layout position rather than a printed page; it was not used as printed page evidence."
                     )
                     pdf_label = None
-                folio = folios_by_page.get(page_idx)
+                folio = preserved_native_folios.get(page_idx) or folios_by_page.get(page_idx)
                 printed_evidence: dict[str, Any] | None = None
 
                 folio_is_ocr = bool(folio and folio.get("text_source") == "ocr")
@@ -2038,6 +2111,12 @@ def extract_pdf(
                         }
                         if printed_evidence is not None:
                             unreadable_locator["printed_page_evidence"] = copy.deepcopy(printed_evidence)
+                        cur_native = native_ordinal
+                        native_ordinal += 1
+                        native_emitted_any = True
+                        unreadable_extra: dict[str, Any] = {}
+                        if cur_native != len(output.blocks):
+                            unreadable_extra["stable_anchor_key"] = cur_native
                         output.emit(
                             "pagebreak",
                             "",
@@ -2046,28 +2125,83 @@ def extract_pdf(
                             unreadable_page=True,
                             needs_ocr=True,
                             page_evidence_pending=bool(printed_evidence),
+                            **unreadable_extra,
+                        )
+                    continue
+
+                if page_has_ocr_body:
+                    # Reserve the single unreadable-page slot this scanned page occupied pre-OCR.
+                    native_ordinal += 1
+                    native_emitted_any = True
+                    if output.blocks:
+                        break_locator: dict[str, Any] = {"pdf_page": pdf_page, "break_type": "pdf_page"}
+                        if printed_evidence is not None:
+                            break_locator["printed_page_evidence"] = copy.deepcopy(printed_evidence)
+                        output.emit(
+                            "pagebreak",
+                            "",
+                            break_locator,
+                            printed_page=False,
+                            page_evidence_pending=bool(printed_evidence),
+                            stable_anchor_key=f"ocr:p{pdf_page}:pagebreak",
+                        )
+                    for page_block_idx, item in enumerate(page_blocks, start=1):
+                        locator: dict[str, Any] = {"pdf_page": pdf_page, "block": page_block_idx}
+                        if item.get("column") is not None:
+                            locator["column"] = item["column"]
+                        if printed_evidence is not None:
+                            locator["printed_page_evidence"] = copy.deepcopy(printed_evidence)
+                        extra: dict[str, Any] = {
+                            "stable_anchor_key": f"ocr:p{pdf_page}:{page_block_idx}",
+                        }
+                        if "heading_evidence" in item:
+                            extra["heading_evidence"] = item["heading_evidence"]
+                        if item.get("text_source") == "ocr":
+                            extra["text_source"] = "ocr"
+                        if "ocr" in item:
+                            extra["ocr"] = item["ocr"]
+                        output.emit(
+                            item["kind"],
+                            item["text"],
+                            locator,
+                            level=item.get("level"),
+                            **extra,
                         )
                     continue
 
                 if output.blocks:
-                    break_locator: dict[str, Any] = {"pdf_page": pdf_page, "break_type": "pdf_page"}
+                    break_locator = {"pdf_page": pdf_page, "break_type": "pdf_page"}
                     if printed_evidence is not None:
                         break_locator["printed_page_evidence"] = copy.deepcopy(printed_evidence)
+                    pb_extra: dict[str, Any] = {}
+                    if native_emitted_any:
+                        cur_native = native_ordinal
+                        native_ordinal += 1
+                        if cur_native != len(output.blocks):
+                            pb_extra["stable_anchor_key"] = cur_native
+                    else:
+                        pb_extra["stable_anchor_key"] = f"native:p{pdf_page}:pagebreak"
                     output.emit(
                         "pagebreak",
                         "",
                         break_locator,
                         printed_page=False,
                         page_evidence_pending=bool(printed_evidence),
+                        **pb_extra,
                     )
 
                 for page_block_idx, item in enumerate(page_blocks, start=1):
-                    locator: dict[str, Any] = {"pdf_page": pdf_page, "block": page_block_idx}
+                    locator = {"pdf_page": pdf_page, "block": page_block_idx}
                     if item.get("column") is not None:
                         locator["column"] = item["column"]
                     if printed_evidence is not None:
                         locator["printed_page_evidence"] = copy.deepcopy(printed_evidence)
-                    extra: dict[str, Any] = {}
+                    cur_native = native_ordinal
+                    native_ordinal += 1
+                    native_emitted_any = True
+                    extra = {}
+                    if cur_native != len(output.blocks):
+                        extra["stable_anchor_key"] = cur_native
                     if "heading_evidence" in item:
                         extra["heading_evidence"] = item["heading_evidence"]
                     if item.get("text_source") == "ocr":

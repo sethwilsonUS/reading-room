@@ -2160,15 +2160,35 @@ def run_next(lib):
                 if job.get('needs_ocr') and job.get('readiness', {}).get('text') == 'partial':
                     ocr_cov = job.get('ocr_coverage') or {}
                     hits = ocr_cov.get('limits_hit') or []
+                    has_native = any(
+                        int((f.get('pdf_text_layer') or {}).get('pages_with_native_text', 0)) > 0
+                        for f in job.get('files', [])
+                    )
+                    has_ocr = int(ocr_cov.get('pages_recognized', 0)) > 0
                     if 'platform_unavailable' in hits:
                         partial_reason = (
                             'Readable text-layer pages were indexed, but one or more image-only PDF pages '
                             'require OCR and macOS Vision OCR is unavailable on this platform.'
+                            if has_native
+                            else (
+                                'Readable pages were indexed, but one or more image-only PDF pages '
+                                'require OCR and macOS Vision OCR is unavailable on this platform.'
+                            )
                         )
                     elif 'max_pages' in hits or 'timeout' in hits:
                         partial_reason = (
                             'Readable pages were indexed, but on-device OCR reached its page or timeout limit '
                             'before covering every image-only page.'
+                        )
+                    elif has_ocr and not has_native:
+                        partial_reason = (
+                            'Recognized scanned pages were indexed, but one or more image-only PDF pages '
+                            'yielded no readable text from on-device OCR and still require attention.'
+                        )
+                    elif has_ocr and has_native:
+                        partial_reason = (
+                            'Readable text-layer and OCR-recognized pages were indexed, but one or more PDF pages '
+                            'still lack recognized text and require OCR.'
                         )
                     else:
                         partial_reason = (

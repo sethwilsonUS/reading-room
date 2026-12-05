@@ -495,7 +495,7 @@ class OcrDocumentResult:
         if raw.get("local_only") is not True:
             return None
         status = raw.get("status")
-        if status not in {"completed", "partial", "no_text_recognized"}:
+        if not isinstance(status, str) or status not in {"completed", "partial", "no_text_recognized"}:
             return None
         raw_helper_sha = raw.get("helper_sha256")
         if raw_helper_sha is not None and not _is_sha256_hex(raw_helper_sha):
@@ -965,6 +965,7 @@ class MacOSVisionOcrBackend:
                 continue
             cleaned_langs.append(stripped)
         self.languages = tuple(cleaned_langs)
+        self._pass_state = threading.local()
 
     def availability(self) -> tuple[bool, str | None]:
         available, _swift_bin, reason = _resolve_macos_swift()
@@ -986,6 +987,9 @@ class MacOSVisionOcrBackend:
 
         Returns ``(pages, failed_pages, timed_out_pages, first_page_timed_out, returncode, stderr_tail)``.
         """
+        global _SWIFT_BIN_CACHE
+        self._pass_state.recognition_error_pages = []
+        self._pass_state.spawn_error = None
         cmd = [
             swift_bin,
             str(helper_path),
@@ -1003,18 +1007,26 @@ class MacOSVisionOcrBackend:
         if self.languages:
             cmd.extend(["--languages", ",".join(self.languages)])
 
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL,
-            bufsize=0,
-            start_new_session=(os.name == "posix"),
-        )
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
+                bufsize=0,
+                start_new_session=(os.name == "posix"),
+            )
+        except OSError as exc:
+            with _PROBE_LOCK:
+                _SWIFT_BIN_CACHE = None
+            detail = exc.strerror or type(exc).__name__
+            self._pass_state.spawn_error = detail
+            return {}, list(target_pages), [], False, None, f"Unable to launch macOS Vision OCR helper ({detail})."
         assert proc.stdout is not None and proc.stderr is not None
 
         pages: dict[int, OcrPageResult] = {}
         failed_pages: list[int] = []
+        recognition_error_pages: list[int] = []
         timed_out_pages: list[int] = []
         first_page_timed_out = False
         stdout_buf = bytearray()
@@ -1059,6 +1071,15 @@ class MacOSVisionOcrBackend:
                     if isinstance(pnum, int) and not isinstance(pnum, bool) and pnum in target_set:
                         if pnum not in failed_pages:
                             failed_pages.append(pnum)
+                        err_kind = event.get("error_kind")
+                        err_msg = event.get("error")
+                        if err_kind == "recognition" or (
+                            err_kind is None
+                            and isinstance(err_msg, str)
+                            and err_msg.startswith("Vision recognition failed:")
+                        ):
+                            if pnum not in recognition_error_pages:
+                                recognition_error_pages.append(pnum)
                         last_activity = time.monotonic()
                 elif etype == "done":
                     last_activity = time.monotonic()
@@ -1140,6 +1161,7 @@ class MacOSVisionOcrBackend:
                     finally:
                         _terminate_process(proc)
 
+        self._pass_state.recognition_error_pages = list(recognition_error_pages)
         stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
         if stdout_overflow:
             overflow_note = "Helper stdout exceeded safety byte limit."
@@ -1250,6 +1272,8 @@ class MacOSVisionOcrBackend:
             if (self.recognition_level == "auto" and use_level == "accurate")
             else page_timeout_s
         )
+        self._pass_state.recognition_error_pages = []
+        self._pass_state.spawn_error = None
         pages, failed_pages, timed_out_pages, first_timed_out, rc, stderr_text = self._run_swift_pass(
             swift_bin,
             helper_path,
@@ -1260,18 +1284,22 @@ class MacOSVisionOcrBackend:
             page_timeout_s=page_timeout_s,
             total_timeout_s=total_timeout_s,
         )
+        had_recognition_error = bool(getattr(self._pass_state, "recognition_error_pages", ()))
+        spawn_error = getattr(self._pass_state, "spawn_error", None)
 
-        # If auto mode stalled on the first page or hit a non-input Vision runtime error
-        # (exit code 2 denotes PDF open/encryption/argument errors, which must not retry),
-        # fall back strictly on-device to Vision fast mode within the remaining total budget.
+        # If auto mode stalled on the first page or hit a non-input Vision runtime/recognition error
+        # (exit code 2 denotes PDF open/encryption/argument errors, and spawn errors indicate a missing
+        # toolchain binary — neither should retry), fall back strictly on-device to Vision fast mode
+        # within the remaining total budget.
         elapsed_so_far = time.perf_counter() - t0
         remaining_total = total_timeout_s - elapsed_so_far
         should_fallback_fast = (
             self.recognition_level == "auto"
             and use_level == "accurate"
             and not pages
+            and spawn_error is None
             and remaining_total >= 0.5
-            and (first_timed_out or (rc not in (0, 2, None)))
+            and (first_timed_out or had_recognition_error or (rc not in (0, 2, None)))
         )
         if should_fallback_fast:
             reason = "accurate_timeout" if first_timed_out else "accurate_error"
@@ -1282,6 +1310,8 @@ class MacOSVisionOcrBackend:
                 "macOS Vision accurate mode timed out or encountered a runtime error in this execution environment; "
                 "fell back strictly on-device to Vision fast recognition (confidence scores are conservative)."
             )
+            self._pass_state.recognition_error_pages = []
+            self._pass_state.spawn_error = None
             pages, failed_pages, timed_out_pages, _ft2, rc, stderr_text = self._run_swift_pass(
                 swift_bin,
                 helper_path,
@@ -1292,6 +1322,7 @@ class MacOSVisionOcrBackend:
                 page_timeout_s=page_timeout_s,
                 total_timeout_s=remaining_total,
             )
+            spawn_error = getattr(self._pass_state, "spawn_error", None)
             # Only cache the fallback briefly when fast mode actually succeeded, so a transient
             # spike never permanently downgrades a long-running server session.
             if first_timed_out and pages and not timed_out_pages and rc == 0:
@@ -1316,7 +1347,12 @@ class MacOSVisionOcrBackend:
                 f"On-device OCR timed out before finishing {len(timed_out_pages)} image-only "
                 f"{'page' if len(timed_out_pages) == 1 else 'pages'}."
             )
-        if failed_pages:
+        if spawn_error is not None:
+            warnings.append(
+                f"Unable to launch the local macOS Vision OCR helper ({spawn_error}); "
+                "native PDF text remains readable."
+            )
+        elif failed_pages:
             msg = (
                 f"On-device OCR could not process {len(failed_pages)} "
                 f"{'page' if len(failed_pages) == 1 else 'pages'}."
@@ -1385,7 +1421,7 @@ def ocr_availability(backend: OcrBackend | None = None) -> dict[str, Any]:
     }
 
 
-def _safe_cache_path(cache_dir: Path, pdf_sha256: str) -> Path | None:
+def _safe_cache_path(cache_dir: Path, pdf_sha256: str, *, partial: bool = False) -> Path | None:
     if not _is_sha256_hex(pdf_sha256):
         return None
     # Verify cache_dir and its immediate parent when present (catching symlinked parents
@@ -1414,7 +1450,8 @@ def _safe_cache_path(cache_dir: Path, pdf_sha256: str) -> Path | None:
             cursor = parent
         except OSError:
             return None
-    target = cache_dir / f"{pdf_sha256}-v{OCR_CACHE_VERSION}.json.gz"
+    suffix = ".partial.json.gz" if partial else ".json.gz"
+    target = cache_dir / f"{pdf_sha256}-v{OCR_CACHE_VERSION}{suffix}"
     try:
         st = os.lstat(target)
     except FileNotFoundError:
@@ -1426,31 +1463,7 @@ def _safe_cache_path(cache_dir: Path, pdf_sha256: str) -> Path | None:
     return target
 
 
-def load_ocr_cache(
-    cache_dir: Path,
-    *,
-    pdf_sha256: str,
-    engine: str,
-    requested_pages: list[int],
-    max_pages: int,
-    low_confidence_threshold: float,
-    expected_helper_sha256: str | None = None,
-    expected_render_dpi: float | None = None,
-    expected_max_image_dimension: int | None = None,
-    expected_languages: tuple[str, ...] | None = None,
-    expected_recognition_level: str | None = None,
-) -> OcrDocumentResult | None:
-    """Load a validated private ``.library/ocr/`` artifact if intact and matching."""
-    max_pages = _require_strict_int(max_pages, "max_pages", minimum=1)
-    low_confidence_threshold = _require_finite_float(
-        low_confidence_threshold,
-        "low_confidence_threshold",
-        minimum=0.0,
-        maximum=1.0,
-    )
-    target = _safe_cache_path(cache_dir, pdf_sha256)
-    if target is None:
-        return None
+def _read_gzip_json(target: Path) -> Any | None:
     try:
         fd, _st = _open_regular_nofollow(target)
     except OSError:
@@ -1476,43 +1489,16 @@ def load_ocr_cache(
                     if total > MAX_OCR_CACHE_BYTES:
                         return None
                     chunks.append(piece)
-            raw = json.loads(
+            return json.loads(
                 b"".join(chunks).decode("utf-8"),
                 parse_constant=_reject_json_constant,
             )
     except (OSError, EOFError, ValueError, TypeError, RecursionError, zlib.error):
         return None
-    return OcrDocumentResult.from_cache_dict(
-        raw,
-        expected_sha256=pdf_sha256,
-        expected_engine=engine,
-        expected_pages=requested_pages,
-        expected_max_pages=max_pages,
-        expected_threshold=low_confidence_threshold,
-        expected_helper_sha256=expected_helper_sha256,
-        expected_render_dpi=expected_render_dpi,
-        expected_max_image_dimension=expected_max_image_dimension,
-        expected_languages=expected_languages,
-        expected_recognition_level=expected_recognition_level,
-    )
 
 
-def save_ocr_cache(cache_dir: Path, *, pdf_sha256: str, result: OcrDocumentResult) -> Path | None:
-    """Atomically save a derived OCR artifact into private ``.library/ocr/``."""
-    if result.status not in {"completed", "partial", "no_text_recognized"}:
-        return None
-    # Never cache transient timeout or page-failure outcomes; allow retries to recover.
-    if result.timed_out_pages or result.failed_pages:
-        return None
-    if not result.local_only:
-        raise ValueError("Refusing to cache non-local OCR result.")
-    target = _safe_cache_path(cache_dir, pdf_sha256)
-    if target is None:
-        return None
-    payload = result.to_cache_dict(pdf_sha256=pdf_sha256)
-    try:
-        encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
-    except (UnicodeEncodeError, ValueError, TypeError):
+def _write_gzip_cache_file(cache_dir: Path, target: Path, encoded: bytes) -> Path | None:
+    if len(encoded) > MAX_OCR_CACHE_BYTES:
         return None
     missing_dirs: list[Path] = []
     cursor = cache_dir
@@ -1576,6 +1562,236 @@ def save_ocr_cache(cache_dir: Path, *, pdf_sha256: str, result: OcrDocumentResul
             pass
 
 
+def load_ocr_cache(
+    cache_dir: Path,
+    *,
+    pdf_sha256: str,
+    engine: str,
+    requested_pages: list[int],
+    max_pages: int,
+    low_confidence_threshold: float,
+    expected_helper_sha256: str | None = None,
+    expected_render_dpi: float | None = None,
+    expected_max_image_dimension: int | None = None,
+    expected_languages: tuple[str, ...] | None = None,
+    expected_recognition_level: str | None = None,
+) -> OcrDocumentResult | None:
+    """Load a validated private ``.library/ocr/`` artifact if intact and matching."""
+    max_pages = _require_strict_int(max_pages, "max_pages", minimum=1)
+    low_confidence_threshold = _require_finite_float(
+        low_confidence_threshold,
+        "low_confidence_threshold",
+        minimum=0.0,
+        maximum=1.0,
+    )
+    target = _safe_cache_path(cache_dir, pdf_sha256)
+    if target is None:
+        return None
+    raw = _read_gzip_json(target)
+    if raw is None:
+        return None
+    try:
+        return OcrDocumentResult.from_cache_dict(
+            raw,
+            expected_sha256=pdf_sha256,
+            expected_engine=engine,
+            expected_pages=requested_pages,
+            expected_max_pages=max_pages,
+            expected_threshold=low_confidence_threshold,
+            expected_helper_sha256=expected_helper_sha256,
+            expected_render_dpi=expected_render_dpi,
+            expected_max_image_dimension=expected_max_image_dimension,
+            expected_languages=expected_languages,
+            expected_recognition_level=expected_recognition_level,
+        )
+    except (ValueError, TypeError):
+        return None
+
+
+def load_partial_ocr_cache(
+    cache_dir: Path,
+    *,
+    pdf_sha256: str,
+    engine: str,
+    allowed_pages: list[int],
+    low_confidence_threshold: float,
+    expected_helper_sha256: str | None = None,
+    expected_render_dpi: float | None = None,
+    expected_max_image_dimension: int | None = None,
+    expected_languages: tuple[str, ...] | None = None,
+    expected_recognition_level: str | None = None,
+) -> tuple[dict[int, OcrPageResult], dict[str, Any]] | None:
+    """Load validated per-page OCR checkpoint results saved before a partial timeout or failure."""
+    low_confidence_threshold = _require_finite_float(
+        low_confidence_threshold,
+        "low_confidence_threshold",
+        minimum=0.0,
+        maximum=1.0,
+    )
+    target = _safe_cache_path(cache_dir, pdf_sha256, partial=True)
+    if target is None:
+        return None
+    raw = _read_gzip_json(target)
+    if not isinstance(raw, dict):
+        return None
+    try:
+        if raw.get("schema_version") != OCR_CACHE_VERSION or raw.get("kind") != "partial_pages":
+            return None
+        if raw.get("pdf_sha256") != pdf_sha256 or raw.get("engine") != engine or raw.get("local_only") is not True:
+            return None
+        raw_helper_sha = raw.get("helper_sha256")
+        if raw_helper_sha is not None and not _is_sha256_hex(raw_helper_sha):
+            return None
+        if expected_helper_sha256 is not None and raw_helper_sha != expected_helper_sha256:
+            return None
+        raw_langs = raw.get("languages")
+        if raw_langs is None:
+            parsed_langs: tuple[str, ...] = ()
+            if expected_languages is not None and expected_languages:
+                return None
+        else:
+            if not isinstance(raw_langs, list) or any(not _is_valid_utf8_str(x) for x in raw_langs):
+                return None
+            parsed_langs = tuple(raw_langs)
+            if expected_languages is not None and parsed_langs != expected_languages:
+                return None
+        limits = raw.get("limits")
+        if not isinstance(limits, dict) or set(limits.keys()) != _ALLOWED_LIMIT_KEYS:
+            return None
+        if limits.get("cloud_fallback") is not False or limits.get("macos_vision_only") is not True:
+            return None
+        cached_dpi = _positive_finite(limits.get("render_dpi"))
+        max_dim = limits.get("max_image_dimension")
+        limit_threshold = _clamp01(limits.get("low_confidence_threshold"))
+        threshold = _clamp01(raw.get("low_confidence_threshold"))
+        if (
+            cached_dpi is None
+            or isinstance(max_dim, bool)
+            or not isinstance(max_dim, int)
+            or max_dim <= 0
+            or limit_threshold is None
+            or threshold is None
+            or abs(limit_threshold - low_confidence_threshold) > 1e-6
+            or abs(threshold - low_confidence_threshold) > 1e-6
+        ):
+            return None
+        if expected_render_dpi is not None and abs(cached_dpi - float(expected_render_dpi)) > 1e-3:
+            return None
+        if expected_max_image_dimension is not None and max_dim != int(expected_max_image_dimension):
+            return None
+        duration_ms = raw.get("duration_ms", 0)
+        if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or duration_ms < 0:
+            return None
+        rec_req = raw.get("recognition_level_requested", "accurate")
+        rec_used = raw.get("recognition_level_used")
+        fallback_reason = raw.get("fallback_reason")
+        if not _is_valid_utf8_str(rec_req):
+            return None
+        if rec_used is not None and not _is_valid_utf8_str(rec_used):
+            return None
+        if fallback_reason is not None and not _is_valid_utf8_str(fallback_reason):
+            return None
+        raw_pages = raw.get("pages")
+        if not isinstance(raw_pages, list) or not raw_pages:
+            return None
+        allowed_set = {p for p in allowed_pages if isinstance(p, int) and not isinstance(p, bool) and p >= 1}
+        all_seen: set[int] = set()
+        pages: dict[int, OcrPageResult] = {}
+        for item in raw_pages:
+            parsed = OcrPageResult.from_dict(item)
+            if parsed is None or parsed.pdf_page in all_seen:
+                return None
+            all_seen.add(parsed.pdf_page)
+            if parsed.pdf_page not in allowed_set:
+                continue
+            if expected_recognition_level in ("accurate", "fast") and parsed.recognition_level != expected_recognition_level:
+                continue
+            parsed.observations = [
+                obs for obs in parsed.observations if not is_non_text_graphic_artifact(obs)
+            ]
+            pages[parsed.pdf_page] = parsed
+        if not pages:
+            return None
+        meta = {
+            "duration_ms": duration_ms,
+            "recognition_level_requested": rec_req,
+            "recognition_level_used": rec_used,
+            "fallback_reason": fallback_reason,
+            "helper_sha256": raw_helper_sha,
+            "languages": parsed_langs,
+            "render_dpi": cached_dpi,
+            "max_image_dimension": max_dim,
+        }
+        return pages, meta
+    except (ValueError, TypeError):
+        return None
+
+
+def save_partial_ocr_cache(cache_dir: Path, *, pdf_sha256: str, result: OcrDocumentResult) -> Path | None:
+    """Atomically save already-completed OCR pages so retries resume without repeating finished work."""
+    if not result.pages or not (result.timed_out_pages or result.failed_pages):
+        return None
+    if not result.local_only:
+        raise ValueError("Refusing to cache non-local OCR result.")
+    target = _safe_cache_path(cache_dir, pdf_sha256, partial=True)
+    if target is None:
+        return None
+    payload = {
+        "schema_version": OCR_CACHE_VERSION,
+        "kind": "partial_pages",
+        "pdf_sha256": pdf_sha256,
+        "engine": result.engine,
+        "local_only": True,
+        "helper_sha256": result.helper_sha256,
+        "languages": list(result.languages),
+        "duration_ms": int(max(0, result.duration_ms)),
+        "recognition_level_requested": result.recognition_level_requested,
+        "recognition_level_used": result.recognition_level_used,
+        "fallback_reason": result.fallback_reason,
+        "low_confidence_threshold": result.low_confidence_threshold,
+        "limits": dict(result.limits),
+        "pages": [result.pages[p].to_dict() for p in sorted(result.pages)],
+    }
+    try:
+        encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (UnicodeEncodeError, ValueError, TypeError):
+        return None
+    return _write_gzip_cache_file(cache_dir, target, encoded)
+
+
+def save_ocr_cache(cache_dir: Path, *, pdf_sha256: str, result: OcrDocumentResult) -> Path | None:
+    """Atomically save a settled derived OCR artifact into private ``.library/ocr/``."""
+    if not isinstance(result.status, str) or result.status not in {"completed", "partial", "no_text_recognized"}:
+        return None
+    # Never cache transient timeout or page-failure outcomes as settled; partial progress uses save_partial_ocr_cache.
+    if result.timed_out_pages or result.failed_pages:
+        return None
+    if not result.local_only:
+        raise ValueError("Refusing to cache non-local OCR result.")
+    target = _safe_cache_path(cache_dir, pdf_sha256)
+    if target is None:
+        return None
+    payload = result.to_cache_dict(pdf_sha256=pdf_sha256)
+    try:
+        encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (UnicodeEncodeError, ValueError, TypeError):
+        return None
+    saved = _write_gzip_cache_file(cache_dir, target, encoded)
+    if saved is not None:
+        partial_path = _safe_cache_path(cache_dir, pdf_sha256, partial=True)
+        if partial_path is not None:
+            try:
+                p_st = os.lstat(partial_path)
+                if stat.S_ISREG(p_st.st_mode):
+                    os.unlink(partial_path)
+                    _fsync_dir(cache_dir)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+    return saved
+
+
 def run_pdf_ocr(
     pdf_path: Path,
     pdf_pages: list[int],
@@ -1605,9 +1821,97 @@ def run_pdf_ocr(
     sha = pdf_sha256 if pdf_sha256 is not None else computed_sha
 
     requested = sorted({int(p) for p in pdf_pages if isinstance(p, int) and not isinstance(p, bool) and p >= 1})
+    target_pages = requested[:max_pages]
+    skipped_limit_pages = requested[max_pages:]
 
     available, unavailable_reason = active.availability()
+    is_vision = isinstance(active, MacOSVisionOcrBackend)
+    cache_engine = "macos_vision" if active.engine == "unavailable" else active.engine
+    expected_helper_sha = (_macos_helper_sha256() if is_vision else None) if available else None
+    expected_dpi = active.dpi if is_vision else None
+    expected_max_dim = active.max_image_dimension if is_vision else None
+    expected_langs = active.languages if is_vision else None
+    expected_rec_level = active.recognition_level if is_vision else None
+
+    # Reuse validated local .library/ocr/ artifacts before requiring a live recognizer so
+    # offline or non-macOS rebuilds preserve already-recognized pages.
+    if requested and cache_dir is not None and sha is not None:
+        cached = load_ocr_cache(
+            cache_dir,
+            pdf_sha256=sha,
+            engine=cache_engine,
+            requested_pages=requested,
+            max_pages=max_pages,
+            low_confidence_threshold=low_confidence_threshold,
+            expected_helper_sha256=expected_helper_sha,
+            expected_render_dpi=expected_dpi,
+            expected_max_image_dimension=expected_max_dim,
+            expected_languages=expected_langs,
+            expected_recognition_level=expected_rec_level,
+        )
+        if cached is not None:
+            return cached
+
+    partial_hit: tuple[dict[int, OcrPageResult], dict[str, Any]] | None = None
+    if target_pages and cache_dir is not None and sha is not None:
+        partial_hit = load_partial_ocr_cache(
+            cache_dir,
+            pdf_sha256=sha,
+            engine=cache_engine,
+            allowed_pages=target_pages,
+            low_confidence_threshold=low_confidence_threshold,
+            expected_helper_sha256=expected_helper_sha,
+            expected_render_dpi=expected_dpi,
+            expected_max_image_dimension=expected_max_dim,
+            expected_languages=expected_langs,
+            expected_recognition_level=expected_rec_level,
+        )
+
     if not available:
+        if partial_hit is not None:
+            partial_pages, partial_meta = partial_hit
+            recognized_pages = sorted(p for p, res in partial_pages.items() if res.observations)
+            empty_ocr_pages = sorted(p for p, res in partial_pages.items() if not res.observations)
+            limits_hit = ["platform_unavailable"]
+            warnings = [unavailable_reason or "On-device PDF OCR is unavailable."]
+            if skipped_limit_pages:
+                limits_hit.append("max_pages")
+                warnings.append(
+                    f"On-device OCR capped at {max_pages} image-only pages per PDF; "
+                    f"{len(skipped_limit_pages)} remaining image-only "
+                    f"{'page was' if len(skipped_limit_pages) == 1 else 'pages were'} not OCRed."
+                )
+            return OcrDocumentResult(
+                status="partial" if recognized_pages else "unavailable",
+                engine=cache_engine,
+                local_only=True,
+                pages=partial_pages,
+                requested_pages=requested,
+                recognized_pages=recognized_pages,
+                empty_ocr_pages=empty_ocr_pages,
+                failed_pages=[],
+                timed_out_pages=[],
+                skipped_limit_pages=skipped_limit_pages,
+                duration_ms=partial_meta["duration_ms"],
+                recognition_level_requested=partial_meta["recognition_level_requested"],
+                recognition_level_used=partial_meta["recognition_level_used"],
+                fallback_reason=partial_meta["fallback_reason"],
+                low_confidence_threshold=low_confidence_threshold,
+                limits=_build_limits_dict(
+                    max_pages=max_pages,
+                    page_timeout_s=page_timeout_s,
+                    total_timeout_s=total_timeout_s,
+                    low_confidence_threshold=low_confidence_threshold,
+                    render_dpi=partial_meta["render_dpi"],
+                    max_image_dimension=partial_meta["max_image_dimension"],
+                ),
+                limits_hit=limits_hit,
+                warnings=warnings,
+                unavailable_reason=unavailable_reason or "On-device PDF OCR is unavailable.",
+                cached=True,
+                helper_sha256=partial_meta["helper_sha256"],
+                languages=partial_meta["languages"],
+            )
         return OcrDocumentResult(
             status="unavailable",
             engine=active.engine,
@@ -1628,44 +1932,140 @@ def run_pdf_ocr(
             unavailable_reason=unavailable_reason or "On-device PDF OCR is unavailable.",
         )
 
-    is_vision = isinstance(active, MacOSVisionOcrBackend)
-    expected_helper_sha = _macos_helper_sha256() if is_vision else None
-    expected_dpi = active.dpi if is_vision else None
-    expected_max_dim = active.max_image_dimension if is_vision else None
-    expected_langs = active.languages if is_vision else None
-    expected_rec_level = active.recognition_level if is_vision else None
-
-    if requested and cache_dir is not None and sha is not None:
-        cached = load_ocr_cache(
-            cache_dir,
-            pdf_sha256=sha,
-            engine=active.engine,
-            requested_pages=requested,
+    if partial_hit is not None:
+        partial_pages, partial_meta = partial_hit
+        remaining_target = [p for p in target_pages if p not in partial_pages]
+        if remaining_target:
+            fresh = active.recognize_pdf_pages(
+                Path(pdf_path),
+                remaining_target,
+                max_pages=max_pages,
+                page_timeout_s=page_timeout_s,
+                total_timeout_s=total_timeout_s,
+                low_confidence_threshold=low_confidence_threshold,
+            )
+            if fresh.local_only is not True:
+                raise ValueError("Cloud or external OCR backends are prohibited; OCR must run strictly on-device.")
+            merged_pages = {**partial_pages, **fresh.pages}
+            recognized_pages = sorted(p for p, res in merged_pages.items() if res.observations)
+            empty_ocr_pages = sorted(p for p, res in merged_pages.items() if not res.observations)
+            failed_pages = sorted({p for p in fresh.failed_pages if p in remaining_target and p not in merged_pages})
+            timed_out_pages = sorted(
+                {p for p in fresh.timed_out_pages if p in remaining_target and p not in merged_pages and p not in failed_pages}
+            )
+            accounted = set(merged_pages) | set(failed_pages) | set(timed_out_pages)
+            for p in target_pages:
+                if p not in accounted:
+                    failed_pages.append(p)
+            failed_pages = sorted(set(failed_pages))
+            limits_hit = list(fresh.limits_hit)
+            warnings = list(fresh.warnings)
+            if skipped_limit_pages and "max_pages" not in limits_hit:
+                limits_hit.append("max_pages")
+                warnings.append(
+                    f"On-device OCR capped at {max_pages} image-only pages per PDF; "
+                    f"{len(skipped_limit_pages)} remaining image-only "
+                    f"{'page was' if len(skipped_limit_pages) == 1 else 'pages were'} not OCRed."
+                )
+            if recognized_pages:
+                incomplete = bool(failed_pages or timed_out_pages or skipped_limit_pages or empty_ocr_pages)
+                status = "partial" if incomplete else "completed"
+            elif merged_pages and not failed_pages and not timed_out_pages and not skipped_limit_pages:
+                status = "no_text_recognized"
+            elif failed_pages or timed_out_pages:
+                status = "failed"
+            else:
+                status = "no_text_recognized"
+            result = OcrDocumentResult(
+                status=status,
+                engine=fresh.engine,
+                local_only=True,
+                pages=merged_pages,
+                requested_pages=requested,
+                recognized_pages=recognized_pages,
+                empty_ocr_pages=empty_ocr_pages,
+                failed_pages=failed_pages,
+                timed_out_pages=timed_out_pages,
+                skipped_limit_pages=skipped_limit_pages,
+                duration_ms=partial_meta["duration_ms"] + fresh.duration_ms,
+                recognition_level_requested=fresh.recognition_level_requested or partial_meta["recognition_level_requested"],
+                recognition_level_used=fresh.recognition_level_used or partial_meta["recognition_level_used"],
+                fallback_reason=fresh.fallback_reason or partial_meta["fallback_reason"],
+                low_confidence_threshold=low_confidence_threshold,
+                limits=dict(fresh.limits),
+                limits_hit=list(dict.fromkeys(limits_hit)),
+                warnings=list(dict.fromkeys(warnings)),
+                unavailable_reason=fresh.unavailable_reason,
+                cached=False,
+                helper_sha256=fresh.helper_sha256 or partial_meta["helper_sha256"],
+                languages=fresh.languages or partial_meta["languages"],
+            )
+        else:
+            recognized_pages = sorted(p for p, res in partial_pages.items() if res.observations)
+            empty_ocr_pages = sorted(p for p, res in partial_pages.items() if not res.observations)
+            limits_hit = ["max_pages"] if skipped_limit_pages else []
+            warnings = (
+                [
+                    f"On-device OCR capped at {max_pages} image-only pages per PDF; "
+                    f"{len(skipped_limit_pages)} remaining image-only "
+                    f"{'page was' if len(skipped_limit_pages) == 1 else 'pages were'} not OCRed."
+                ]
+                if skipped_limit_pages
+                else []
+            )
+            if recognized_pages:
+                status = "partial" if (empty_ocr_pages or skipped_limit_pages) else "completed"
+            else:
+                status = "no_text_recognized"
+            result = OcrDocumentResult(
+                status=status,
+                engine=cache_engine,
+                local_only=True,
+                pages=partial_pages,
+                requested_pages=requested,
+                recognized_pages=recognized_pages,
+                empty_ocr_pages=empty_ocr_pages,
+                failed_pages=[],
+                timed_out_pages=[],
+                skipped_limit_pages=skipped_limit_pages,
+                duration_ms=partial_meta["duration_ms"],
+                recognition_level_requested=partial_meta["recognition_level_requested"],
+                recognition_level_used=partial_meta["recognition_level_used"],
+                fallback_reason=partial_meta["fallback_reason"],
+                low_confidence_threshold=low_confidence_threshold,
+                limits=_build_limits_dict(
+                    max_pages=max_pages,
+                    page_timeout_s=page_timeout_s,
+                    total_timeout_s=total_timeout_s,
+                    low_confidence_threshold=low_confidence_threshold,
+                    render_dpi=partial_meta["render_dpi"],
+                    max_image_dimension=partial_meta["max_image_dimension"],
+                ),
+                limits_hit=limits_hit,
+                warnings=warnings,
+                cached=True,
+                helper_sha256=partial_meta["helper_sha256"],
+                languages=partial_meta["languages"],
+            )
+    else:
+        result = active.recognize_pdf_pages(
+            Path(pdf_path),
+            requested,
             max_pages=max_pages,
+            page_timeout_s=page_timeout_s,
+            total_timeout_s=total_timeout_s,
             low_confidence_threshold=low_confidence_threshold,
-            expected_helper_sha256=expected_helper_sha,
-            expected_render_dpi=expected_dpi,
-            expected_max_image_dimension=expected_max_dim,
-            expected_languages=expected_langs,
-            expected_recognition_level=expected_rec_level,
         )
-        if cached is not None:
-            return cached
-
-    result = active.recognize_pdf_pages(
-        Path(pdf_path),
-        requested,
-        max_pages=max_pages,
-        page_timeout_s=page_timeout_s,
-        total_timeout_s=total_timeout_s,
-        low_confidence_threshold=low_confidence_threshold,
-    )
-    if result.local_only is not True:
-        raise ValueError("Cloud or external OCR backends are prohibited; OCR must run strictly on-device.")
+        if result.local_only is not True:
+            raise ValueError("Cloud or external OCR backends are prohibited; OCR must run strictly on-device.")
 
     if requested and cache_dir is not None and sha is not None:
         try:
-            save_ocr_cache(cache_dir, pdf_sha256=sha, result=result)
+            if result.timed_out_pages or result.failed_pages:
+                if result.pages:
+                    save_partial_ocr_cache(cache_dir, pdf_sha256=sha, result=result)
+            else:
+                save_ocr_cache(cache_dir, pdf_sha256=sha, result=result)
         except (OSError, UnicodeEncodeError):
             pass
     return result
@@ -1676,6 +2076,64 @@ def slice_block_ocr(ocr: dict[str, Any] | None, start: int, end: int) -> dict[st
     if not isinstance(ocr, dict):
         return None
     updated = copy.deepcopy(ocr)
+    raw_thresh = ocr.get("low_confidence_threshold", DEFAULT_LOW_CONFIDENCE_THRESHOLD)
+    threshold = (
+        float(raw_thresh)
+        if isinstance(raw_thresh, (int, float))
+        and not isinstance(raw_thresh, bool)
+        and math.isfinite(float(raw_thresh))
+        and 0.0 <= float(raw_thresh) <= 1.0
+        else DEFAULT_LOW_CONFIDENCE_THRESHOLD
+    )
+
+    # Project per-observation spans when present and untruncated so slice confidence is exact.
+    raw_seg_spans = ocr.get("segment_spans")
+    seg_spans_truncated = bool(ocr.get("segment_spans_truncated"))
+    shifted_seg_spans: list[dict[str, Any]] = []
+    seg_confs: list[float] = []
+    seg_weighted_sum = 0.0
+    seg_total_weight = 0
+    seg_spans_valid = isinstance(raw_seg_spans, list) and bool(raw_seg_spans) and not seg_spans_truncated
+    if seg_spans_valid:
+        assert isinstance(raw_seg_spans, list)
+        for seg_span in raw_seg_spans:
+            if not isinstance(seg_span, dict):
+                seg_spans_valid = False
+                break
+            ss = seg_span.get("start")
+            se = seg_span.get("end")
+            sc = seg_span.get("confidence")
+            if (
+                isinstance(ss, bool)
+                or isinstance(se, bool)
+                or not isinstance(ss, int)
+                or not isinstance(se, int)
+                or ss < 0
+                or se <= ss
+                or isinstance(sc, bool)
+                or not isinstance(sc, (int, float))
+                or not math.isfinite(float(sc))
+            ):
+                seg_spans_valid = False
+                break
+            lo = max(start, ss)
+            hi = min(end, se)
+            if hi > lo:
+                sval = float(sc)
+                shifted_seg_spans.append(
+                    {"start": lo - start, "end": hi - start, "confidence": _round_confidence(sval, threshold)}
+                )
+                seg_confs.append(sval)
+                weight = hi - lo
+                seg_weighted_sum += sval * weight
+                seg_total_weight += weight
+        if seg_spans_valid:
+            updated["segment_spans"] = shifted_seg_spans
+            updated["segment_count"] = len(shifted_seg_spans)
+        else:
+            updated["segment_spans"] = []
+            updated["segment_spans_truncated"] = True
+
     raw_spans = ocr.get("low_confidence_spans")
     parent_low = bool(ocr.get("low_confidence"))
     low_seg_count = ocr.get("low_confidence_segment_count")
@@ -1726,17 +2184,15 @@ def slice_block_ocr(ocr: dict[str, Any] | None, start: int, end: int) -> dict[st
             if spans_incomplete and isinstance(parent_min, (int, float)) and not isinstance(parent_min, bool) and math.isfinite(float(parent_min)):
                 confs.append(float(parent_min))
             if confs:
-                raw_thresh = ocr.get("low_confidence_threshold", DEFAULT_LOW_CONFIDENCE_THRESHOLD)
-                threshold = (
-                    float(raw_thresh)
-                    if isinstance(raw_thresh, (int, float)) and not isinstance(raw_thresh, bool) and math.isfinite(float(raw_thresh))
-                    else DEFAULT_LOW_CONFIDENCE_THRESHOLD
-                )
                 slice_min = _round_confidence(min(confs), threshold)
                 updated["min_confidence"] = slice_min
-                base_conf = ocr.get("confidence")
-                if isinstance(base_conf, (int, float)) and not isinstance(base_conf, bool) and math.isfinite(float(base_conf)):
-                    updated["confidence"] = round(max(float(base_conf), slice_min), 3)
+                if seg_spans_valid and seg_total_weight > 0:
+                    slice_mean = _round_confidence(seg_weighted_sum / seg_total_weight, threshold)
+                    updated["confidence"] = max(slice_mean, slice_min)
+                else:
+                    base_conf = ocr.get("confidence")
+                    if isinstance(base_conf, (int, float)) and not isinstance(base_conf, bool) and math.isfinite(float(base_conf)):
+                        updated["confidence"] = round(max(float(base_conf), slice_min), 3)
         elif spans_incomplete and parent_low:
             # Fail closed: truncated/missing span coverage cannot prove this sub-range is clean.
             updated["low_confidence_spans"] = []
@@ -1747,19 +2203,26 @@ def slice_block_ocr(ocr: dict[str, Any] | None, start: int, end: int) -> dict[st
             updated["low_confidence_spans"] = []
             updated["low_confidence_segment_count"] = 0
             updated["low_confidence"] = False
-            raw_thresh = ocr.get("low_confidence_threshold", DEFAULT_LOW_CONFIDENCE_THRESHOLD)
-            threshold = (
-                float(raw_thresh)
-                if isinstance(raw_thresh, (int, float)) and not isinstance(raw_thresh, bool) and math.isfinite(float(raw_thresh))
-                else DEFAULT_LOW_CONFIDENCE_THRESHOLD
-            )
-            base_conf = ocr.get("confidence")
-            if isinstance(base_conf, (int, float)) and not isinstance(base_conf, bool) and math.isfinite(float(base_conf)):
-                clean_min = round(max(float(base_conf), threshold), 3)
+            if seg_spans_valid and seg_confs:
+                clean_min = max(round(threshold, 3), _round_confidence(min(seg_confs), threshold))
+                clean_mean = _round_confidence(seg_weighted_sum / seg_total_weight, threshold)
                 updated["min_confidence"] = clean_min
-                updated["confidence"] = round(max(float(base_conf), clean_min), 3)
+                updated["confidence"] = max(clean_mean, clean_min)
             else:
-                updated["min_confidence"] = round(threshold, 3)
+                # Without per-observation spans, report only the verified lower bound (threshold)
+                # rather than inflating min_confidence to the parent block's weighted average.
+                clean_min = round(threshold, 3)
+                updated["min_confidence"] = clean_min
+                base_conf = ocr.get("confidence")
+                if isinstance(base_conf, (int, float)) and not isinstance(base_conf, bool) and math.isfinite(float(base_conf)):
+                    updated["confidence"] = round(max(float(base_conf), clean_min), 3)
+                else:
+                    updated["confidence"] = clean_min
+    elif seg_spans_valid and seg_confs:
+        slice_min = _round_confidence(min(seg_confs), threshold)
+        slice_mean = _round_confidence(seg_weighted_sum / seg_total_weight, threshold)
+        updated["min_confidence"] = slice_min
+        updated["confidence"] = max(slice_mean, slice_min)
     return updated
 
 

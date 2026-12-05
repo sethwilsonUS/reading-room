@@ -61,7 +61,14 @@ def location(block, file):
     )
 
 
-_VALID_PDF_TEXT_LAYER_STATUSES = frozenset({'present', 'partial', 'missing_needs_ocr', 'empty'})
+_VALID_PDF_TEXT_LAYER_STATUSES = frozenset({
+    'present',
+    'partial',
+    'missing_needs_ocr',
+    'empty',
+    'ocr',
+    'mixed_text_and_ocr',
+})
 
 
 def _valid_extraction_payload(extraction, path):
@@ -888,7 +895,8 @@ class Library:
         if ambiguous:
             # Identical repeated headings and content cannot safely inherit an edit
             # after source bytes change. Retain their identity only within that version.
-            native=None;signature=stable('ambiguous_section',file['id'],file['sha256'],block['ordinal'])
+            anchor_key=block.get('stable_anchor_key')
+            native=None;signature=stable('ambiguous_section',file['id'],file['sha256'],anchor_key if anchor_key is not None else block['ordinal'])
         choices=[]
         for key in [native,signature]:
             if key:
@@ -1099,14 +1107,14 @@ class Library:
                         section=owner_section
                     b={**b,'kind':'note','source_heading_path':b.get('heading_path',[]),
                        'heading_path':section.get('heading_path',[]),'note_ownership':note}
-                ordinal+=1; bid=stable('block',f['id'],f['sha256'],b['ordinal'])
+                ordinal+=1; anchor_key=b.get('stable_anchor_key'); bid=stable('block',f['id'],f['sha256'],anchor_key if anchor_key is not None else b['ordinal'])
                 rec={**b,'id':bid,'file_id':f['id'],'path':f['path'],'location':location(b,f),'global_ordinal':ordinal,'attribution':b.get('attribution') or section['attribution']}
                 if extraction.get('warnings'): rec['extraction_warnings']=extraction['warnings']
                 block_writer.add_block(bid,section['id'],ordinal,f['id'],b['text'],rec)
                 if not b['text'].strip():
                     if note:section=normal_section
                     continue
-                if buffer and (buffer[-1].get('is_boilerplate')!=b.get('is_boilerplate') or b['kind']=='note'): flush()
+                if buffer and (buffer[-1].get('is_boilerplate')!=b.get('is_boilerplate') or buffer[-1].get('text_source')!=b.get('text_source') or b['kind']=='note'): flush()
                 buffer.append(rec)
                 if sum(len(x['text']) for x in buffer)>=1800 or b['kind'] in ('table','note'): flush()
                 if note:section=normal_section
