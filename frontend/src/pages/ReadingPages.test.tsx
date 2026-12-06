@@ -545,4 +545,51 @@ describe('reading page behavior carried forward from server-rendered markup', ()
       ),
     ).toBeVisible();
   });
+
+  it('displays per-book on-device local semantic coverage cleanly on the book page', () => {
+    view(
+      '/books/w1',
+      'book',
+      {
+        work,
+        outline: null,
+        semantic_coverage: {
+          work_id: 'w1',
+          ai_permission: 'local_only',
+          engine: 'local:qwen3-embedding-0.6b',
+          state: 'ready',
+          target_engine: 'local:qwen3-embedding-0.6b',
+          covered: true,
+        },
+      },
+      <BookPage />,
+    );
+    expect(screen.getByRole('heading', { level: 3, name: 'Semantic coverage' })).toBeVisible();
+    expect(
+      screen.getByText(
+        /Covered on-device by local:qwen3-embedding-0\.6b \(no external AI provider calls\)/i,
+      ),
+    ).toBeVisible();
+  });
+
+  it('preserves unknown semantic coverage engine labels honestly on the book page', () => {
+    view(
+      '/books/w1',
+      'book',
+      {
+        work,
+        outline: null,
+        semantic_coverage: {
+          work_id: 'w1',
+          ai_permission: 'external_allowed',
+          engine: 'custom_future_engine',
+          state: 'unknown',
+          covered: false,
+        },
+      },
+      <BookPage />,
+    );
+    expect(screen.getByText('Semantic coverage status: custom_future_engine.')).toBeVisible();
+    expect(screen.queryByText(/Exact-text search only/i)).toBeNull();
+  });
 });

@@ -62,6 +62,8 @@ class FusedCandidate:
     rerank_rank: int | None = None
     rerank_score: float | None = None
     reranker: str | None = None
+    semantic_engine: str | None = None
+    semantic_ranks: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -80,6 +82,8 @@ class FusionResult:
     rerank_model: str | None
     reranked_count: int
     rerank_top_n: int
+    semantic_engines: tuple[str, ...] = ()
+    semantic_counts_by_engine: tuple[tuple[str, int], ...] = ()
 
 
 def _is_real_int(value: Any) -> bool:
@@ -488,12 +492,57 @@ def _rank_map(ids: Sequence[str]) -> dict[str, int]:
     return ranks
 
 
+def merge_semantic_rankings(
+    semantic_lists: Mapping[str, Sequence[str]],
+    *,
+    rrf_k: int = DEFAULT_RRF_K,
+) -> list[dict[str, Any]]:
+    """Merge ranked passage lists from multiple semantic engines purely by ordinal rank (RRF).
+
+    Never compares or calibrates raw cosine distances across embedding models or dimensions.
+    Each engine's hits receive independent 1-based ordinal ranks (1, 2, 3, ...), and tie-breaking
+    is symmetric and deterministic by best engine rank and passage ID.
+    """
+    k = validate_rrf_k(rrf_k)
+    per_engine: dict[str, dict[str, int]] = {}
+    all_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for engine_name, ids in semantic_lists.items():
+        if not isinstance(engine_name, str) or not engine_name.strip():
+            raise ValueError('Semantic engine names must be non-empty strings.')
+        ranks = _rank_map(ids)
+        per_engine[engine_name] = ranks
+        for pid in ranks:
+            if pid not in seen_ids:
+                seen_ids.add(pid)
+                all_ids.append(pid)
+
+    rows: list[tuple[tuple[float, int, str], dict[str, Any]]] = []
+    for pid in all_ids:
+        eng_hits = [(eng, ranks[pid]) for eng, ranks in per_engine.items() if pid in ranks]
+        score = sum(1.0 / (k + r) for _, r in eng_hits)
+        best_engine, best_rank = min(eng_hits, key=lambda pair: (pair[1], pair[0]))
+        rows.append((
+            (-round(score, 12), best_rank, pid),
+            {
+                'passage_id': pid,
+                'rrf_score': round(score, 6),
+                'semantic_engine': best_engine,
+                'semantic_rank': best_rank,
+                'engine_ranks': dict(sorted(eng_hits)),
+            },
+        ))
+    rows.sort(key=lambda item: item[0])
+    return [info for _, info in rows]
+
+
 def reciprocal_rank_fusion(
     exact_ids: Sequence[str],
-    semantic_ids: Sequence[str],
+    semantic_ids: Sequence[str] = (),
     *,
     direct_ids: AbstractSet[str],
     vocab_ids: Sequence[str] = (),
+    semantic_lists: Mapping[str, Sequence[str]] | None = None,
     rrf_k: int = DEFAULT_RRF_K,
     exact_weight: float = DEFAULT_EXACT_WEIGHT,
     partial_exact_weight: float = DEFAULT_PARTIAL_EXACT_WEIGHT,
@@ -503,14 +552,20 @@ def reciprocal_rank_fusion(
     """Merge exact and semantic candidate lists purely by rank using Reciprocal Rank Fusion.
 
     Raw engine scores (FTS5 BM25 floats, cosine distances) are never calibrated
-    or compared across engines. Direct exact matches receive full `exact_weight`
-    while partial OR-matched exact hits receive `partial_exact_weight` so a
-    single stray word overlap does not overpower strong semantic consensus.
-    Every candidate keeps an honest `match_kind`: `'direct'` only when it is
-    present in both `exact_ids` and `direct_ids`, and `'connection'` for
-    semantic-only, partial-exact, or vocabulary leads.
+    or compared across engines. When `semantic_lists` maps multiple semantic
+    engines (e.g. `openai` and `local:<candidate_id>`) to their ranked passage
+    IDs, each engine contributes `semantic_weight / (k + rank)` using its own
+    1-based ordinal rank without comparing raw vector distances across models.
+    Direct exact matches receive full `exact_weight` while partial OR-matched
+    exact hits receive `partial_exact_weight` so a single stray word overlap
+    does not overpower strong semantic consensus. Every candidate keeps an honest
+    `match_kind`: `'direct'` only when it is present in both `exact_ids` and
+    `direct_ids`, and `'connection'` for semantic-only, partial-exact, or
+    vocabulary leads.
     """
     k = validate_rrf_k(rrf_k)
+    if semantic_lists is not None and len(semantic_ids) > 0:
+        raise ValueError('Provide either semantic_ids or semantic_lists, not both.')
     if not (
         _is_finite_nonneg(exact_weight)
         and _is_finite_nonneg(partial_exact_weight)
@@ -525,17 +580,39 @@ def reciprocal_rank_fusion(
 
     started = time.perf_counter()
     exact_ranks = _rank_map(exact_ids)
-    semantic_ranks = _rank_map(semantic_ids)
     vocab_ranks = _rank_map(vocab_ids)
 
-    all_ids: list[str] = list(dict.fromkeys([*exact_ranks, *semantic_ranks, *vocab_ranks]))
+    per_engine_ranks: dict[str, dict[str, int]] = {}
+    semantic_ordered_ids: list[str] = []
+    if semantic_lists is not None:
+        for engine_name, ids in semantic_lists.items():
+            if not isinstance(engine_name, str) or not engine_name.strip():
+                raise ValueError('Semantic engine names must be non-empty strings.')
+            ranks = _rank_map(ids)
+            per_engine_ranks[engine_name] = ranks
+            semantic_ordered_ids.extend(ranks)
+    else:
+        single_ranks = _rank_map(semantic_ids)
+        semantic_ordered_ids.extend(single_ranks)
+
+    all_ids: list[str] = list(dict.fromkeys([*exact_ranks, *semantic_ordered_ids, *vocab_ranks]))
     rows: list[tuple[tuple[float, int, int, int, str], dict[str, Any]]] = []
     inf_rank = len(all_ids) + 1
 
     for pid in all_ids:
         e_rank = exact_ranks.get(pid)
-        s_rank = semantic_ranks.get(pid)
         v_rank = vocab_ranks.get(pid)
+        sem_engine: str | None = None
+        sem_ranks_tuple: tuple[tuple[str, int], ...] = ()
+        if semantic_lists is not None:
+            eng_hits = [(eng, ranks[pid]) for eng, ranks in per_engine_ranks.items() if pid in ranks]
+            if eng_hits:
+                sem_engine, s_rank = min(eng_hits, key=lambda pair: (pair[1], pair[0]))
+                sem_ranks_tuple = tuple(sorted(eng_hits))
+            else:
+                s_rank = None
+        else:
+            s_rank = single_ranks.get(pid)
 
         # Match honesty: a semantic-only or vocabulary-only hit can NEVER become 'direct'.
         is_direct = (e_rank is not None) and (pid in direct_ids)
@@ -544,7 +621,10 @@ def reciprocal_rank_fusion(
         score = 0.0
         if e_rank is not None:
             score += (w_exact if is_direct else w_partial) / (k + e_rank)
-        if s_rank is not None:
+        if semantic_lists is not None:
+            for _, r in sem_ranks_tuple:
+                score += w_semantic / (k + r)
+        elif s_rank is not None:
             score += w_semantic / (k + s_rank)
         if v_rank is not None and e_rank is None:
             score += w_vocab / (k + v_rank)
@@ -578,6 +658,8 @@ def reciprocal_rank_fusion(
                 'semantic_rank': s_rank,
                 'vocab_rank': v_rank,
                 'sources': tuple(sources),
+                'semantic_engine': sem_engine,
+                'semantic_ranks': sem_ranks_tuple,
             },
         ))
 
@@ -592,6 +674,8 @@ def reciprocal_rank_fusion(
             vocab_rank=info['vocab_rank'],
             fused_rank=rank,
             sources=info['sources'],
+            semantic_engine=info['semantic_engine'],
+            semantic_ranks=info['semantic_ranks'],
         )
         for rank, (_, info) in enumerate(rows, start=1)
     ]
@@ -602,11 +686,12 @@ def reciprocal_rank_fusion(
 def fuse_and_rerank(
     query: str,
     exact_ids: Sequence[str],
-    semantic_ids: Sequence[str],
+    semantic_ids: Sequence[str] = (),
     *,
     direct_ids: AbstractSet[str],
     candidate_lookup: Mapping[str, Mapping[str, Any]],
     vocab_ids: Sequence[str] = (),
+    semantic_lists: Mapping[str, Sequence[str]] | None = None,
     rrf_k: int = DEFAULT_RRF_K,
     rerank: bool = False,
     reranker: str | rr.LocalReranker | None = None,
@@ -620,14 +705,23 @@ def fuse_and_rerank(
     """Run rank-based RRF fusion and optionally rerank the top fused candidates locally."""
     top_n = validate_rerank_top_n(rerank_top_n)
     exact_unique = _rank_map(exact_ids)
-    semantic_unique = _rank_map(semantic_ids)
     vocab_unique = _rank_map(vocab_ids)
+    if semantic_lists is not None:
+        per_engine_maps = {eng: _rank_map(ids) for eng, ids in semantic_lists.items()}
+        per_engine_counts = tuple((eng, len(ranks)) for eng, ranks in per_engine_maps.items())
+        semantic_unique_count = len({pid for ranks in per_engine_maps.values() for pid in ranks})
+        semantic_engines = tuple(semantic_lists.keys())
+    else:
+        per_engine_counts = ()
+        semantic_unique_count = len(_rank_map(semantic_ids))
+        semantic_engines = ()
 
     fused, fusion_ms = reciprocal_rank_fusion(
         exact_ids,
         semantic_ids,
         direct_ids=direct_ids,
         vocab_ids=vocab_ids,
+        semantic_lists=semantic_lists,
         rrf_k=rrf_k,
         exact_weight=exact_weight,
         partial_exact_weight=partial_exact_weight,
@@ -640,7 +734,7 @@ def fuse_and_rerank(
             candidates=fused,
             rrf_k=validate_rrf_k(rrf_k),
             exact_count=len(exact_unique),
-            semantic_count=len(semantic_unique),
+            semantic_count=semantic_unique_count,
             vocab_count=len(vocab_unique),
             fusion_ms=fusion_ms,
             rerank_enabled=False,
@@ -649,6 +743,8 @@ def fuse_and_rerank(
             rerank_model=None,
             reranked_count=0,
             rerank_top_n=top_n,
+            semantic_engines=semantic_engines,
+            semantic_counts_by_engine=per_engine_counts,
         )
 
     # Validate/resolve reranker even when candidate pool is empty so bad names fail fast.
@@ -660,7 +756,7 @@ def fuse_and_rerank(
             candidates=[],
             rrf_k=validate_rrf_k(rrf_k),
             exact_count=len(exact_unique),
-            semantic_count=len(semantic_unique),
+            semantic_count=semantic_unique_count,
             vocab_count=len(vocab_unique),
             fusion_ms=fusion_ms,
             rerank_enabled=True,
@@ -669,6 +765,8 @@ def fuse_and_rerank(
             rerank_model=str(backend.model),
             reranked_count=0,
             rerank_top_n=top_n,
+            semantic_engines=semantic_engines,
+            semantic_counts_by_engine=per_engine_counts,
         )
 
     head_by_id = {cand.passage_id: cand for cand in head}
@@ -704,7 +802,7 @@ def fuse_and_rerank(
         candidates=[*reranked_head, *tail],
         rrf_k=validate_rrf_k(rrf_k),
         exact_count=len(exact_unique),
-        semantic_count=len(semantic_unique),
+        semantic_count=semantic_unique_count,
         vocab_count=len(vocab_unique),
         fusion_ms=fusion_ms,
         rerank_enabled=True,
@@ -713,12 +811,14 @@ def fuse_and_rerank(
         rerank_model=rerank_res.model,
         reranked_count=rerank_res.candidates_scored,
         rerank_top_n=top_n,
+        semantic_engines=semantic_engines,
+        semantic_counts_by_engine=per_engine_counts,
     )
 
 
 def provenance_dict(candidate: FusedCandidate, *, rrf_k: int) -> dict[str, Any]:
     """Serialize rank-fusion and local-reranker provenance for one search hit."""
-    return {
+    out: dict[str, Any] = {
         'method': 'rrf',
         'rrf_k': rrf_k,
         'rrf_score': candidate.rrf_score,
@@ -731,3 +831,8 @@ def provenance_dict(candidate: FusedCandidate, *, rrf_k: int) -> dict[str, Any]:
         'rerank_score': candidate.rerank_score,
         'reranker': candidate.reranker,
     }
+    if candidate.semantic_engine is not None:
+        out['semantic_engine'] = candidate.semantic_engine
+    if len(candidate.semantic_ranks) > 1:
+        out['semantic_ranks'] = dict(candidate.semantic_ranks)
+    return out

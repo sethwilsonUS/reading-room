@@ -301,8 +301,10 @@ export function AiPermissionPanel({
                   work: {
                     ...prev.data.work,
                     ai_processing_permission: updatedPage.data.ai_permission,
+                    semantic_coverage: null,
                   },
                   ai_permission: updatedPage.data.ai_permission,
+                  semantic_coverage: null,
                   permission_message: updatedPage.data.permission_message,
                   permission_error: text(updatedPage.data.permission_error),
                   refresh_failed: true,

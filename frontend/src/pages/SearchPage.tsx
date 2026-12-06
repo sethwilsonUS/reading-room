@@ -295,8 +295,9 @@ function SearchEntry({ sessionKey }: { sessionKey: string }) {
                 <option value="exact">Exact text only — entirely local</option>
               </select>
               <p className="hint">
-                Text and meaning uses the configured OpenAI model to find related ideas. Exact
-                search, reading, and citations work without an API connection.
+                Text and meaning uses the configured semantic engine (and any enabled on-device
+                local engine for local-only sources) to find related ideas. Exact search, reading,
+                and citations work without an API connection.
               </p>
             </details>
             <details
@@ -415,6 +416,17 @@ function SearchEntry({ sessionKey }: { sessionKey: string }) {
   );
 }
 
+function formatSemanticEngineLabel(engine: string, targetEngine = ''): string {
+  if (engine === 'openai') return 'OpenAI (openai)';
+  if (engine === 'local' || engine.startsWith('local:')) return `On-device local (${engine})`;
+  if (engine === 'restricted_uncovered')
+    return 'Local only — exact search only (restricted_uncovered)';
+  if (engine === 'pending')
+    return targetEngine ? `Pending (${targetEngine})` : 'Pending semantic update (pending)';
+  if (engine === 'exact_only') return 'Exact search only (exact_only)';
+  return engine;
+}
+
 function formatFusionProvenance(value: unknown, isConnection = false): string {
   const fusion = object(value);
   if (typeof fusion.method !== 'string' || !fusion.method) return '';
@@ -434,7 +446,11 @@ function formatFusionProvenance(value: unknown, isConnection = false): string {
     Number.isFinite(fusion.semantic_rank) &&
     fusion.semantic_rank > 0
   ) {
-    parts.push(`semantic #${fusion.semantic_rank}`);
+    const semEngine =
+      typeof fusion.semantic_engine === 'string' && fusion.semantic_engine
+        ? ` (${fusion.semantic_engine})`
+        : '';
+    parts.push(`semantic #${fusion.semantic_rank}${semEngine}`);
   }
   if (
     typeof fusion.vocab_rank === 'number' &&
@@ -496,6 +512,9 @@ function SearchResults({ result, query }: { result: JsonObject; query: string })
   const direct = records(result.direct),
     connections = records(result.connections);
   const hybridSummary = formatHybridSummary(result.hybrid);
+  const coverageObj = object(result.coverage);
+  const semanticCoverage = object(coverageObj.semantic);
+  const sourceCoverage = records(semanticCoverage.sources);
   return (
     <>
       <div className="results-summary" id="search-results" tabIndex={-1}>
@@ -589,6 +608,17 @@ function SearchResults({ result, query }: { result: JsonObject; query: string })
                           </p>
                         )}
                         {fusionProvenance && <p className="hint">{fusionProvenance}</p>}
+                        {!fusionProvenance &&
+                          typeof item.semantic_engine === 'string' &&
+                          item.semantic_engine && (
+                            <p className="hint">
+                              Semantic engine: {formatSemanticEngineLabel(item.semantic_engine)}
+                              {typeof item.semantic_rank === 'number' &&
+                                Number.isFinite(item.semantic_rank) &&
+                                item.semantic_rank > 0 &&
+                                ` · rank #${item.semantic_rank}`}
+                            </p>
+                          )}
                         <Limitations items={item.limitations} />
                         <Link className="text-link" to={href}>
                           Read {text(item.title)} in context <span aria-hidden="true">→</span>
@@ -612,6 +642,25 @@ function SearchResults({ result, query }: { result: JsonObject; query: string })
         <details className="coverage">
           <summary>What this search covered</summary>
           {hybridSummary && <p className="hint">{hybridSummary}</p>}
+          {sourceCoverage.length > 0 && (
+            <div className="source-coverage">
+              <p className="hint">
+                <strong>Per-source semantic coverage:</strong>
+              </p>
+              <ul>
+                {sourceCoverage.map((src, i) => (
+                  <li key={text(src.work_id, String(i))}>
+                    <strong>{text(src.title, text(src.work_id))}</strong>:{' '}
+                    {formatSemanticEngineLabel(
+                      text(src.engine, 'exact_only'),
+                      text(src.target_engine),
+                    )}
+                    {src.ai_permission !== 'external_allowed' && ' · Local only'}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           <ObjectDetails value={result.coverage} />
         </details>
       )}

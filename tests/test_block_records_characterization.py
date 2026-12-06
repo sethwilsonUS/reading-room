@@ -22,9 +22,9 @@ from book_library.service import Library
 
 # Per-surface (utf8_byte_length, sha256) captured on the canonical synthetic library.
 # Updated for per-source `ai_processing_permission` (including `inferred_pdf_default`)
-# on read/review payloads and local-only coverage counts on semantic coverage;
-# all underlying block records, passages, citations, and evidence spans remain
-# byte-identical.
+# on read/review payloads and per-source local/provider engine coverage fields on
+# search semantic coverage; all underlying block records, passages, citations, and
+# evidence spans remain byte-identical.
 EXPECTED_SURFACE_DIGESTS: dict[str, tuple[int, str]] = {
     'cite_epub_passage': (5401, 'be42678e4f3c511ecb54cee87e3e07269462acc9ee7c8b9143bb6d43726af6ed'),
     'cite_psalm_commentary': (7047, 'f03a422a392b937910612cd257b453c838e3d29c97e5d85164f3682fb13fc68e'),
@@ -51,11 +51,11 @@ EXPECTED_SURFACE_DIGESTS: dict[str, tuple[int, str]] = {
     'review_passage': (24563, '1144d529e70bfb96535ddbff32bcda71e44887f5b4aab976d334bb380f879822'),
     'review_section': (40471, 'e24dbb1d542595143be17af30b5ade54fced0d7f965f83537c43f1b95b1e1c02'),
     'review_work': (37282, 'fa9383e796203f0292ab96cf4c49efcc22c1eb204188aae3a111ad9befb23f67'),
-    'search_harbor': (4809, 'cd2e959d584fb380d35e5b36a7e57a74126075164d812dfd770c0ff0120a7a13'),
-    'search_lantern': (3523, '0f6fdd8c9784f6f905ff3aa3f17b21d00dab8d2ab849df2a1b6a5df09756844c'),
-    'search_scripture': (2027, 'e2402696b074518243e6d7444a6d450268999ae3d5bc6e891dcf8f2da3e36cf1'),
-    'search_split': (3220, '4a7afa8f6fd9c6a2f9b2d49f5a2dd559ff492fb2b8907fe30121e040cd7e53c7'),
-    'search_table': (3950, 'a20835d7829d550ce2bdd10083c0218530ae49bef0ec5f0599c886562c53e581'),
+    'search_harbor': (5617, '86d086e71fc7603d11f27954c0464a3e4e5d9edc0a65363b1fc89126c9355e62'),
+    'search_lantern': (4331, 'b296998c35f900d751e75a280de77ef8f95cf610de661946783934cf44ea652b'),
+    'search_scripture': (2644, '8b7aae5fa39ad84e4c6dbc30c0b7399157573c389d857f9d171f972f61924c05'),
+    'search_split': (4028, '735a06eabcddf9b9902fb43129e4d4e7d46d6f35f39306da830f297b33706d71'),
+    'search_table': (4758, '910cab019396fb7f88b552637dfbdbd92364ad879a1a2fc49d4d61c8c2999230'),
     'selection_span': (2971, '76e9422884b07ec3666f52eff02bd40540378f2ece96c68f44a57ff7b34077de'),
 }
 

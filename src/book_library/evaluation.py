@@ -2471,12 +2471,20 @@ def _run_semantic_engine(lib, query: str, top_k: int, options: dict[str, Any]) -
 
 
 def _run_combined_engine(lib, query: str, top_k: int, options: dict[str, Any]) -> RetrievalResponse:
+    approved_engine, _ = semantic_library._approved(lib)
     allow_paid = bool(options.get('allow_paid', False)) and bool(semantic_library._ALLOW_PAID_QUERIES.get())
     limit = min(max(top_k, 12), 30)
     connections = min(max(top_k, 5), 10)
     started = time.perf_counter()
     with semantic_library.paid_queries_allowed(allow_paid):
-        result = lib.search(query, limit=limit, connections=connections, hybrid=False, rerank=False)
+        result = lib.search(
+            query,
+            limit=limit,
+            connections=connections,
+            engine=approved_engine,
+            hybrid=False,
+            rerank=False,
+        )
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     warnings = [str(w) for w in result.get('warnings', [])]
     # Combined evaluation must never silently score an exact-only fallback as a combined hit.
@@ -2491,15 +2499,24 @@ def _run_combined_engine(lib, query: str, top_k: int, options: dict[str, Any]) -
     # Guard early-return paths (such as punctuation-only queries where Library.search
     # returns before invoking semantic_library.search) so combined evaluation never
     # scores status='ok' without an approved, ready full-library semantic index.
-    approved_engine, _ = semantic_library._approved(lib)
     if result.get('holdings_gap') == 'No searchable words.' or not result.get('coverage'):
         if semantic_library.is_external_semantic_engine(approved_engine):
             semantic_library.local_only_work_ids(lib)
-        root = semantic_library._root(lib)
-        with semantic_library.semantic_reader(root, create=False):
-            active = semantic_library._current(lib)
-            if active.get('engine') != approved_engine or not semantic_library._generation_ready(root, active):
+        primary_cand = semantic_library._local_candidate_id(approved_engine)
+        if primary_cand is not None:
+            from . import local_embeddings as le
+
+            cov = le.local_candidate_coverage(lib, primary_cand, check_freshness=True)
+            if cov.get('state') not in ('ready', 'pending_update') or (
+                int(cov.get('windows') or 0) > 0 and not (cov.get('fresh_work_ids') or [])
+            ):
                 raise RuntimeError('Semantic index is not ready for combined retrieval evaluation.')
+        else:
+            root = semantic_library._root(lib)
+            with semantic_library.semantic_reader(root, create=False):
+                active = semantic_library._current(lib)
+                if active.get('engine') != approved_engine or not semantic_library._generation_ready(root, active):
+                    raise RuntimeError('Semantic index is not ready for combined retrieval evaluation.')
     hits, direct_count = _hits_from_search_result(result, top_k)
     return RetrievalResponse(
         hits=hits,
@@ -2518,12 +2535,14 @@ def _run_hybrid_search(lib, query: str, top_k: int, options: dict[str, Any], *, 
         raise ValueError('No full-library semantic engine is configured or enabled for hybrid evaluation.')
     if int(sem_info.get('windows') or 0) <= 0:
         raise ValueError('No eligible books are currently indexed for semantic search; hybrid evaluation requires active semantic coverage.')
+    approved_engine, _ = semantic_library._approved(lib)
     allow_paid = bool(options.get('allow_paid', False)) and bool(semantic_library._ALLOW_PAID_QUERIES.get()) and paid_requests_are_allowed()
     limit = min(max(top_k, 12), 30)
     connections = min(max(top_k, 5), 10)
     search_kwargs: dict[str, Any] = {
         'limit': limit,
         'connections': connections,
+        'engine': approved_engine,
         'hybrid': True,
         'rerank': rerank,
         '_require_semantic': True,
@@ -2796,11 +2815,10 @@ def _collect_engine_index_metrics(lib, spec: EngineSpec) -> dict[str, Any] | Non
     """Strictly read-only index size, indexing time, and build peak memory for one engine."""
     if not hasattr(lib, 'state'):
         return None
-    name = spec.name
-    if name.startswith(('local:', 'local_hybrid:', 'local_hybrid_rerank:')):
+
+    def _local_candidate_metrics(cid: str) -> dict[str, Any] | None:
         from . import local_embeddings as le
 
-        cid = name.split(':', 1)[1]
         try:
             st = le.local_candidate_status(lib, cid, include_disk_estimate=False, check_download=False)
         except (OSError, ValueError):
@@ -2808,6 +2826,7 @@ def _collect_engine_index_metrics(lib, spec: EngineSpec) -> dict[str, Any] | Non
         metrics = st.get('metrics') if isinstance(st.get('metrics'), dict) else {}
         return {
             'engine_kind': 'local_candidate',
+            'engine': f'local:{st["candidate_id"]}',
             'candidate_id': st['candidate_id'],
             'model_id': st['model_id'],
             'revision': st['revision'],
@@ -2840,8 +2859,21 @@ def _collect_engine_index_metrics(lib, spec: EngineSpec) -> dict[str, Any] | Non
             'device': metrics.get('device'),
         }
 
+    name = spec.name
+    if name.startswith(('local:', 'local_hybrid:', 'local_hybrid_rerank:')):
+        cid = name.split(':', 1)[1]
+        return _local_candidate_metrics(cid)
+
     if name in ('semantic', 'combined', 'hybrid', 'hybrid_rerank'):
         from . import local_embeddings as le
+
+        try:
+            sem_cfg = semantic_library._settings(lib)
+            primary_cand = semantic_library._local_candidate_id(sem_cfg.get('engine'))
+        except (OSError, ValueError):
+            primary_cand = None
+        if primary_cand is not None:
+            return _local_candidate_metrics(primary_cand)
 
         sem_root = Path(lib.state) / 'semantic'
         if not sem_root.is_dir() or sem_root.is_symlink():

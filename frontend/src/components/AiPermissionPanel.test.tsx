@@ -51,6 +51,7 @@ function renderPanel(
                 recorded: true,
                 version: Number(fields.version ?? 0) + 1,
               },
+              semantic_coverage: null,
               message: '',
               error: '',
               permission_message:
@@ -79,6 +80,7 @@ function renderPanel(
       section_offset: 0,
       outline: null,
       ai_permission: props.permission,
+      semantic_coverage: null,
       message: '',
       error: '',
       permission_message: '',
@@ -385,6 +387,7 @@ describe('AiPermissionPanel', () => {
               recorded: true,
               version: 1,
             },
+            semantic_coverage: null,
             message: '',
             error: '',
             permission_message:
@@ -404,6 +407,7 @@ describe('AiPermissionPanel', () => {
           title: 'Preserved Synthetic Book',
           author: 'Jane Doe',
           sections: initialSections,
+          semantic_coverage: { engine: 'openai', state: 'ready' },
         },
         section_offset: 0,
         outline: null,
@@ -412,6 +416,7 @@ describe('AiPermissionPanel', () => {
           is_local_only: false,
           version: 0,
         },
+        semantic_coverage: { engine: 'openai', state: 'ready' },
         message: '',
         error: '',
         permission_message: '',
@@ -436,6 +441,7 @@ describe('AiPermissionPanel', () => {
       expect(cached.data.work.author).toBe('Jane Doe');
       expect(cached.data.work.sections).toEqual(initialSections);
       expect(cached.data.ai_permission?.permission).toBe('local_only');
+      expect(cached.data.semantic_coverage).toBeNull();
       expect(cached.data.refresh_failed).toBe(true);
     }
   });
@@ -554,6 +560,7 @@ describe('AiPermissionPanel', () => {
               recorded: true,
               version: 1,
             },
+            semantic_coverage: null,
             message: '',
             error: '',
             permission_message: 'AI processing permission saved as Local only.',

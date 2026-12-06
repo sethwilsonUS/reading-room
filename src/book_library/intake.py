@@ -245,8 +245,8 @@ def _is_paid_blocker(
     has_paid_semantic = bool(
         not job.get('semantic_disarmed_by_permission_change')
         and is_external_semantic_engine(sem_engine)
-        and sem_cfg.get('enabled')
-        and sem_cfg.get('full_build_approved')
+        and sem_cfg.get('enabled') is True
+        and sem_cfg.get('full_build_approved') is True
         and (
             sem_status == 'pending'
             or (
@@ -548,7 +548,10 @@ def enqueue_intake(
                 config = read_settings(lib.state)
                 review_requested = False if local_only else (review_metadata if review_metadata is not None else (config.get('metadata_review') or {}).get('enabled') is True)
                 semantic_settings = config.get('semantic') if isinstance(config.get('semantic'), dict) else {}
-                semantic_requested = not local_only and bool(semantic_settings.get('enabled') and semantic_settings.get('full_build_approved'))
+                semantic_requested = not local_only and (
+                    semantic_settings.get('enabled') is True
+                    and semantic_settings.get('full_build_approved') is True
+                )
                 acquisition, pending_registration = resolve_intake_registration(lib, prepared)
                 is_repeat_acquisition = pending_registration.get('record') is None
                 perm_plan = plan_intake_initial_permission(
@@ -819,8 +822,8 @@ def resume_intake(lib, intake_id, expected_version=None):
                 and _semantic_authorized(job)
                 and not job.get('semantic_disarmed_by_permission_change')
                 and job.get('readiness', {}).get('semantic') != 'not_requested'
-                and sem_cfg.get('enabled')
-                and sem_cfg.get('full_build_approved')
+                and sem_cfg.get('enabled') is True
+                and sem_cfg.get('full_build_approved') is True
             ):
                 from .semantic_library import intake_source_bindings
                 try:
@@ -1386,8 +1389,8 @@ def _refresh(lib, intake_id):
             _semantic_authorized(job)
             and not job.get('semantic_disarmed_by_permission_change')
             and job.get('readiness', {}).get('semantic') != 'not_requested'
-            and settings.get('enabled')
-            and settings.get('full_build_approved')
+            and settings.get('enabled') is True
+            and settings.get('full_build_approved') is True
         ):
             job['readiness']['semantic'] = 'pending'
             job['semantic_refresh_pending'] = True
@@ -1558,7 +1561,7 @@ def _semantic(lib, intake_id):
             or job.get('semantic_disarmed_by_permission_change')
             or job.get('readiness', {}).get('semantic') == 'not_requested'
         )
-        if disarmed or not settings.get('enabled') or not settings.get('full_build_approved'):
+        if disarmed or settings.get('enabled') is not True or settings.get('full_build_approved') is not True:
             job['readiness']['semantic'] = 'not_requested' if disarmed else 'disabled'
             job['stage'] = 'reviewing'
             _save(lib, job)
@@ -2138,8 +2141,8 @@ def run_next(lib):
                     and _semantic_authorized(job)
                     and not job.get('semantic_disarmed_by_permission_change')
                     and job.get('readiness', {}).get('semantic') != 'not_requested'
-                    and configured.get('enabled')
-                    and configured.get('full_build_approved')
+                    and configured.get('enabled') is True
+                    and configured.get('full_build_approved') is True
                     and not _safe_job_permission(lib, job)['is_local_only']
                 ):
                     continue

@@ -40,6 +40,8 @@ class SearchHit(Record):
     location: str = ""
     reason: str = ""
     match_kind: str | None = None
+    semantic_engine: str | None = None
+    semantic_rank: int | None = None
     fusion: dict[str, JsonValue] | None = None
 
 
@@ -124,6 +126,7 @@ class BookData(Record):
     section_offset: int
     outline: dict[str, JsonValue] | None
     ai_permission: dict[str, JsonValue] | None = None
+    semantic_coverage: dict[str, JsonValue] | None = None
     message: str = ""
     error: str = ""
     permission_message: str = ""

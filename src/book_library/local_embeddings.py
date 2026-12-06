@@ -58,6 +58,7 @@ REGISTRY_PATH = Path(__file__).resolve().parent / 'local_embedding_candidates.js
 LOCAL_GENERATION_FORMAT = 'sharded_v1'
 LOCAL_SCHEMA_VERSION = 1
 LOCAL_CACHE_VERSION = 1
+RESTRICTED_LOCAL_SCOPE = 'local-only works'
 OFFLINE_TOKENIZER_REVISION = 'offline_unicode_v1'
 
 DEFAULT_ALLOW_PATTERNS: tuple[str, ...] = (
@@ -369,7 +370,9 @@ def _require_ordinary_file_or_missing(path: Path, message: str) -> bool:
     st = _lstat_or_none(path, context=message)
     if st is None:
         return False
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f'{message} (symbolic link not allowed)')
+    if not stat.S_ISREG(st.st_mode):
         raise ValueError(message)
     return True
 
@@ -1335,6 +1338,8 @@ def _read_json_strict_dict(path: Path) -> dict[str, Any] | None:
         fd = _open_regular_nofollow(path, os.O_RDONLY)
     except FileNotFoundError:
         return None
+    except OSError as exc:
+        raise ValueError(f'Local semantic metadata is unreadable ({path.name}): {_safe_os_error_message(exc)}') from None
     try:
         with os.fdopen(fd, 'rb') as stream:
             raw_text = stream.read().decode('utf-8')
@@ -1345,6 +1350,102 @@ def _read_json_strict_dict(path: Path) -> dict[str, Any] | None:
         raise ValueError(f'Local semantic metadata must be a JSON object ({path.name}).')
     _assert_no_surrogates(parsed, context=f'metadata ({path.name})')
     return parsed
+
+
+def parse_local_candidate_engine(engine: Any) -> str | None:
+    """Return validated candidate ID when engine is `local:<candidate_id>`, else None."""
+    if not isinstance(engine, str) or not engine.startswith('local:'):
+        return None
+    candidate_id = engine.split(':', 1)[1]
+    return get_candidate(candidate_id).id
+
+
+def restricted_local_settings(state: Path) -> dict[str, Any]:
+    """Read and strictly validate per-library restricted-source local semantic settings."""
+    state_path = Path(state)
+    if not _require_ordinary_dir_or_missing(state_path, 'Library state directory must be an ordinary directory.'):
+        return {'enabled': False, 'candidate_id': None, 'updated_at': None}
+    config = _read_json_strict_dict(state_path / 'config.json')
+    if config is None:
+        return {'enabled': False, 'candidate_id': None, 'updated_at': None}
+    if 'restricted_local_semantic' not in config:
+        return {'enabled': False, 'candidate_id': None, 'updated_at': None}
+    saved = config['restricted_local_semantic']
+    if not isinstance(saved, dict):
+        raise ValueError('Restricted local semantic settings must be a JSON object.')
+    enabled = saved.get('enabled', False)
+    if type(enabled) is not bool:
+        raise ValueError('Restricted local semantic enabled setting must be true or false.')
+    raw_cid = saved.get('candidate_id')
+    if raw_cid is None:
+        cid = None
+    else:
+        cid = get_candidate(raw_cid).id
+    if enabled and cid is None:
+        raise ValueError('Restricted local semantic settings require a valid candidate_id when enabled.')
+    updated_at = saved.get('updated_at')
+    if updated_at is not None:
+        if not isinstance(updated_at, str):
+            raise ValueError('Restricted local semantic updated_at must be a timestamp string or null.')
+        _assert_no_surrogates(updated_at, context='restricted local semantic updated_at')
+    return {
+        'enabled': enabled,
+        'candidate_id': cid,
+        'updated_at': updated_at,
+    }
+
+
+def configure_restricted_local(
+    lib,
+    candidate_id: str | None = None,
+    *,
+    enabled: bool = True,
+    locked: bool = False,
+) -> dict[str, Any]:
+    """Configure on-device local semantic search for local-only sources without touching paid consent."""
+    if type(enabled) is not bool:
+        raise ValueError('Restricted local semantic enabled flag must be true or false.')
+    spec = get_candidate(candidate_id) if candidate_id is not None else None
+    state_path = Path(lib.state)
+    _ensure_ordinary_hierarchy(lib)
+    _require_ordinary_file_or_missing(state_path / 'writer.lock', 'Library writer lock must be an ordinary regular file.')
+    with (contextlib.nullcontext() if locked else writer(lib.state)):
+        from .ai_permissions import local_only_work_ids
+        from .public_config import is_semantic_approved, validate_semantic_config
+        from .semantic_library import _validate_engine, refresh_acquisition_statuses
+        config = _read_json_strict_dict(state_path / 'config.json') or {}
+        if 'semantic' in config and not isinstance(config['semantic'], dict):
+            raise ValueError('Library semantic configuration must be a JSON object.')
+        sem_cfg = validate_semantic_config(config.get('semantic', {}))
+        if is_semantic_approved(sem_cfg):
+            _validate_engine(sem_cfg.get('engine'))
+        current = restricted_local_settings(state_path)
+        next_cid = spec.id if spec is not None else current['candidate_id']
+        if enabled and not next_cid:
+            raise ValueError(
+                'Provide a local embedding candidate ID to enable on-device semantic search for local-only sources.'
+            )
+        cat_path = state_path / 'catalog.json'
+        has_catalog = _require_ordinary_file_or_missing(cat_path, 'Library catalog must be an ordinary regular file.')
+        cat = lib._catalog() if has_catalog else None
+        # Validate AI permission store and catalog readability BEFORE mutating config.json.
+        local_only_work_ids(lib, catalog=cat)
+        config['restricted_local_semantic'] = {
+            'enabled': enabled,
+            'candidate_id': next_cid,
+            'updated_at': now(),
+        }
+        atomic_json(state_path / 'config.json', config)
+        if has_catalog and cat is not None:
+            if refresh_acquisition_statuses(lib, cat):
+                atomic_json(cat_path, cat)
+        _fsync_dir(state_path)
+    return restricted_local_status(lib)
+
+
+def disable_restricted_local(lib) -> dict[str, Any]:
+    """Disable on-device restricted-source semantic search while preserving shards and local cache."""
+    return configure_restricted_local(lib, enabled=False)
 
 
 @contextlib.contextmanager
@@ -1587,6 +1688,49 @@ def _normalize_work_ids(work_ids: Sequence[str] | set[str] | frozenset[str] | No
     return sorted(cleaned)
 
 
+def _normalize_allowed_file_ids(
+    allowed_file_ids: Sequence[str] | set[str] | frozenset[str] | None,
+) -> list[str] | None:
+    """Strictly validate and normalize an optional collection of authorized source file IDs."""
+    if allowed_file_ids is None:
+        return None
+    if isinstance(allowed_file_ids, (str, bytes, bytearray)) or not isinstance(
+        allowed_file_ids, (list, tuple, set, frozenset)
+    ):
+        raise ValueError('allowed_file_ids must be a list or sequence of file ID strings.')
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in allowed_file_ids:
+        _validate_text(raw, 'file_id', allow_newlines=False, require_nonempty=True)
+        fid = raw.strip()
+        if fid not in seen:
+            seen.add(fid)
+            cleaned.append(fid)
+    return sorted(cleaned)
+
+
+def _normalize_source_bindings(
+    source_bindings: dict[str, dict[str, Any]] | None,
+    allowed_file_ids: list[str] | None,
+) -> dict[str, dict[str, str]] | None:
+    """Strictly validate optional hash-bound file authorizations for scoped local indexing."""
+    if source_bindings is None:
+        return None
+    if allowed_file_ids is None:
+        raise ValueError('Hash-bound semantic sources require an explicit file scope.')
+    if not isinstance(source_bindings, dict) or set(source_bindings) != set(allowed_file_ids):
+        raise ValueError('Every authorized semantic source needs its original hash binding.')
+    normalized: dict[str, dict[str, str]] = {}
+    for fid in allowed_file_ids:
+        binding = source_bindings.get(fid)
+        if not isinstance(binding, dict):
+            raise ValueError('Every authorized semantic source needs its original hash binding.')
+        sha = binding.get('sha256')
+        _validate_text(sha, 'source binding sha256', allow_newlines=False, require_nonempty=True)
+        normalized[fid] = {'sha256': sha.strip()}
+    return normalized
+
+
 def _open_local_cache(cand_root: Path) -> sqlite3.Connection:
     folder = cand_root / 'cache'
     folder_exists = _require_ordinary_dir_or_missing(
@@ -1807,6 +1951,8 @@ def _stream_work_passages(
     db,
     work_id: str,
     files_cat: dict[str, Any],
+    *,
+    allowed_file_ids: set[str] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Stream eligible passages for one work directly from its shard without materializing the corpus."""
     if getattr(db, 'is_sharded', False):
@@ -1833,6 +1979,8 @@ def _stream_work_passages(
         fids = [str(fid) for fid in data.get('file_ids') or []]
         if not fids:
             continue
+        if allowed_file_ids is not None and any(fid not in allowed_file_ids for fid in fids):
+            continue
         if any(
             not files_cat.get(fid, {}).get('available')
             or files_cat.get(fid, {}).get('state') != 'ready'
@@ -1848,10 +1996,39 @@ def _stream_work_passages(
         }
 
 
+def _resolve_build_scope(
+    lib,
+    *,
+    work_ids: Sequence[str] | None = None,
+    local_only: bool = False,
+    allowed_file_ids: Sequence[str] | None = None,
+) -> tuple[str, list[str] | None, bool]:
+    """Resolve and validate build scope (`whole library`, `selected works`, `local-only works`, or `approved intake`)."""
+    if type(local_only) is not bool:
+        raise ValueError('local_only must be true or false.')
+    if allowed_file_ids is not None:
+        if local_only:
+            raise ValueError('Do not combine --local-only with an intake file scope; choose one scope.')
+        if work_ids is not None:
+            raise ValueError('Do not combine --work-id with an intake file scope; choose one scope.')
+        _normalize_allowed_file_ids(allowed_file_ids)
+        return 'approved intake', None, True
+    if local_only and work_ids is not None:
+        raise ValueError('Do not combine --local-only with --work-id; choose one scope.')
+    if local_only:
+        from .ai_permissions import local_only_work_ids
+        return RESTRICTED_LOCAL_SCOPE, sorted(local_only_work_ids(lib)), True
+    normalized = _normalize_work_ids(work_ids)
+    return ('whole library' if normalized is None else 'selected works'), normalized, False
+
+
 def _collect_work_inputs(
     lib,
     *,
     work_ids: Sequence[str] | None = None,
+    allow_empty_work_ids: bool = False,
+    allowed_file_ids: Sequence[str] | None = None,
+    source_bindings: dict[str, dict[str, Any]] | None = None,
     include_text: bool = True,
     window_max_tokens: int | None = None,
     window_overlap_tokens: int = 0,
@@ -1865,16 +2042,48 @@ def _collect_work_inputs(
     files_cat = catalog.get('files', {})
     works_cat = catalog.get('works', {})
 
-    normalized_work_ids = _normalize_work_ids(work_ids)
-    wanted_works: set[str] | None = None
-    if normalized_work_ids is not None:
-        unknown = [wid for wid in normalized_work_ids if wid not in works_cat]
-        if unknown:
-            raise ValueError(f'Unknown work ID for local semantic indexing: {", ".join(sorted(unknown))}.')
-        wanted_works = set(normalized_work_ids)
+    normalized_allowed = _normalize_allowed_file_ids(allowed_file_ids)
+    normalized_bindings = _normalize_source_bindings(source_bindings, normalized_allowed)
+    allowed_set: set[str] | None = None
+
+    if normalized_allowed is not None:
+        if work_ids is not None:
+            raise ValueError('Do not combine work_ids with allowed_file_ids; choose one scope.')
+        allowed_set = set(normalized_allowed)
+        wanted_works: set[str] | None = set()
+        for fid in normalized_allowed:
+            frec = files_cat.get(fid)
+            if not isinstance(frec, dict):
+                raise ValueError('An authorized semantic source is no longer in the catalog.')
+            if normalized_bindings is not None:
+                if (
+                    not frec.get('available')
+                    or frec.get('state') != 'ready'
+                    or str(frec.get('sha256') or '') != normalized_bindings[fid]['sha256']
+                ):
+                    raise ValueError(
+                        'An authorized semantic source changed after selection; no expanded source bytes were indexed.'
+                    )
+            if frec.get('available') and frec.get('state') == 'ready':
+                fwid = frec.get('work_id')
+                if isinstance(fwid, str) and fwid:
+                    wanted_works.add(fwid)
+    elif allow_empty_work_ids and isinstance(work_ids, (list, tuple, set, frozenset)) and len(work_ids) == 0:
+        normalized_work_ids: list[str] | None = []
+        wanted_works = set()
+    else:
+        normalized_work_ids = _normalize_work_ids(work_ids)
+        wanted_works = None
+        if normalized_work_ids is not None:
+            unknown = [wid for wid in normalized_work_ids if wid not in works_cat]
+            if unknown:
+                raise ValueError(f'Unknown work ID for local semantic indexing: {", ".join(sorted(unknown))}.')
+            wanted_works = set(normalized_work_ids)
 
     works_passages: dict[str, dict[str, Any]] = {}
     used_files: dict[str, dict[str, Any]] = {}
+    if wanted_works is not None and not wanted_works:
+        return exact_gen, works_passages, used_files
 
     def _consume_rows(rows_iter, *, exact_shard_id: str | None = None) -> None:
         for row in rows_iter:
@@ -1887,6 +2096,8 @@ def _collect_work_inputs(
                 raise ValueError('Exact index passage metadata is malformed.') from exc
             fids = [str(fid) for fid in data.get('file_ids') or []]
             if not fids:
+                continue
+            if allowed_set is not None and any(fid not in allowed_set for fid in fids):
                 continue
             if any(
                 not files_cat.get(fid, {}).get('available')
@@ -2191,6 +2402,9 @@ def _is_noop_build(
     force: bool,
     active_ops: dict[tuple[str, str], dict[str, Any]] | None = None,
     reusable_by_work: dict[str, bool] | None = None,
+    scope_label: str | None = None,
+    allowed_file_ids: list[str] | None = None,
+    authorized_files: dict[str, dict[str, str]] | None = None,
 ) -> bool:
     if force or not isinstance(prev, dict):
         return False
@@ -2201,6 +2415,17 @@ def _is_noop_build(
     if prev.get('exact_generation') != exact_gen or prev.get('config_hash') != config_hash:
         return False
     if prev.get('scoped_work_ids') != scope_work_ids:
+        return False
+    if scope_label is not None and prev.get('scope') != scope_label:
+        return False
+    if allowed_file_ids is not None:
+        if (
+            prev.get('source_scope') != 'intake'
+            or prev.get('allowed_file_ids') != allowed_file_ids
+            or prev.get('authorized_files') != authorized_files
+        ):
+            return False
+    elif prev.get('source_scope') == 'intake' or prev.get('allowed_file_ids') is not None:
         return False
     prev_works = prev['works']
     if set(prev_works) != set(works_passages):
@@ -2251,12 +2476,50 @@ def _estimate_work_windows(
     return total
 
 
+def _resolve_authorized_file_bindings(
+    lib,
+    allowed_file_ids: list[str] | None,
+    source_bindings: dict[str, dict[str, Any]] | None,
+) -> dict[str, dict[str, str]] | None:
+    """Build verified `{file_id: {'sha256': ...}}` bindings for an intake file scope."""
+    if allowed_file_ids is None:
+        if source_bindings is not None:
+            raise ValueError('Hash-bound semantic sources require an explicit file scope.')
+        return None
+    normalized_bindings = _normalize_source_bindings(source_bindings, allowed_file_ids)
+    files_cat = lib._catalog().get('files', {})
+    result: dict[str, dict[str, str]] = {}
+    for fid in allowed_file_ids:
+        frec = files_cat.get(fid)
+        if not isinstance(frec, dict):
+            raise ValueError('An authorized semantic source is no longer in the catalog.')
+        if normalized_bindings is not None:
+            if (
+                not frec.get('available')
+                or frec.get('state') != 'ready'
+                or str(frec.get('sha256') or '') != normalized_bindings[fid]['sha256']
+            ):
+                raise ValueError(
+                    'An authorized semantic source changed after selection; no expanded source bytes were indexed.'
+                )
+            result[fid] = {'sha256': normalized_bindings[fid]['sha256']}
+        elif frec.get('available') and frec.get('state') == 'ready':
+            sha = str(frec.get('sha256') or '')
+            if not sha:
+                raise ValueError('An authorized semantic source is missing its content digest.')
+            result[fid] = {'sha256': sha}
+    return result
+
+
 def estimate_local_candidate_disk(
     lib,
     candidate_id: str,
     *,
     force: bool = False,
     work_ids: Sequence[str] | None = None,
+    local_only: bool = False,
+    allowed_file_ids: Sequence[str] | None = None,
+    source_bindings: dict[str, dict[str, Any]] | None = None,
     margin_bytes: int | None = None,
     free_space=None,
     _collected: tuple[str, dict[str, dict[str, Any]], dict[str, dict[str, Any]]] | None = None,
@@ -2269,7 +2532,11 @@ def estimate_local_candidate_disk(
         raise ValueError('force must be true or false.')
     spec = get_candidate(candidate_id)
     margin = _validate_margin(margin_bytes)
-    scope_work_ids = _normalize_work_ids(work_ids)
+    scope_label, scope_work_ids, allow_empty = _resolve_build_scope(
+        lib, work_ids=work_ids, local_only=local_only, allowed_file_ids=allowed_file_ids
+    )
+    normalized_allowed = _normalize_allowed_file_ids(allowed_file_ids)
+    authorized_files = _resolve_authorized_file_bindings(lib, normalized_allowed, source_bindings)
     cand_root = _ensure_ordinary_hierarchy(lib, spec.id)
     if _collected is not None:
         exact_gen, works_passages, used_files = _collected
@@ -2277,6 +2544,9 @@ def estimate_local_candidate_disk(
         exact_gen, works_passages, used_files = _collect_work_inputs(
             lib,
             work_ids=scope_work_ids,
+            allow_empty_work_ids=allow_empty,
+            allowed_file_ids=normalized_allowed,
+            source_bindings=authorized_files,
             include_text=False,
             window_max_tokens=spec.window_max_tokens,
             window_overlap_tokens=spec.window_overlap_tokens,
@@ -2345,17 +2615,23 @@ def estimate_local_candidate_disk(
                 active_ops=active_ops,
             )
 
-    is_noop = _is_noop_build(
-        cand_root,
-        prev,
-        exact_gen=exact_gen,
-        config_hash=config_hash,
-        scope_work_ids=scope_work_ids,
-        works_passages=works_passages,
-        spec=spec,
-        force=force,
-        active_ops=active_ops,
-        reusable_by_work=reusable_by_work,
+    is_noop = (
+        ((local_only or normalized_allowed is not None) and prev is None and not works_passages and not force)
+        or _is_noop_build(
+            cand_root,
+            prev,
+            exact_gen=exact_gen,
+            config_hash=config_hash,
+            scope_work_ids=scope_work_ids,
+            works_passages=works_passages,
+            spec=spec,
+            force=force,
+            active_ops=active_ops,
+            reusable_by_work=reusable_by_work,
+            scope_label=scope_label,
+            allowed_file_ids=normalized_allowed,
+            authorized_files=authorized_files,
+        )
     )
 
     reused_works = 0
@@ -2414,8 +2690,9 @@ def estimate_local_candidate_disk(
         'revision': spec.revision,
         'dimensions': spec.dimensions,
         'exact_generation': exact_gen,
-        'scope': 'whole library' if scope_work_ids is None else 'selected works',
+        'scope': scope_label,
         'scoped_work_ids': scope_work_ids,
+        'restricted_only': local_only,
         'noop': is_noop,
         'total_works': len(works_passages),
         'reused_works': reused_works,
@@ -2448,6 +2725,9 @@ def check_local_candidate_space(
     *,
     force: bool = False,
     work_ids: Sequence[str] | None = None,
+    local_only: bool = False,
+    allowed_file_ids: Sequence[str] | None = None,
+    source_bindings: dict[str, dict[str, Any]] | None = None,
     margin_bytes: int | None = None,
     free_space=None,
     post_lock: bool = False,
@@ -2459,6 +2739,9 @@ def check_local_candidate_space(
         candidate_id,
         force=force,
         work_ids=work_ids,
+        local_only=local_only,
+        allowed_file_ids=allowed_file_ids,
+        source_bindings=source_bindings,
         margin_bytes=margin_bytes,
         free_space=free_space,
         _collected=_collected,
@@ -2687,6 +2970,10 @@ def build_local_candidate_index(
     force: bool = False,
     batch_size: int = 32,
     work_ids: Sequence[str] | None = None,
+    local_only: bool = False,
+    allowed_file_ids: Sequence[str] | None = None,
+    source_bindings: dict[str, dict[str, Any]] | None = None,
+    merge_existing_scope: bool = False,
     margin_bytes: int | None = None,
     free_space=None,
     should_continue: Callable[[], bool] | None = None,
@@ -2699,14 +2986,51 @@ def build_local_candidate_index(
     """
     if type(force) is not bool:
         raise ValueError('force must be true or false.')
+    if type(merge_existing_scope) is not bool:
+        raise ValueError('merge_existing_scope must be true or false.')
+    if merge_existing_scope and allowed_file_ids is None and source_bindings is None:
+        raise ValueError('merge_existing_scope requires an explicit intake file scope.')
     if not _is_strict_int(batch_size) or not 1 <= batch_size <= 512:
         raise ValueError('batch_size must be an integer between 1 and 512.')
     validated_device = _validate_device(device)
     validated_cache = _validate_cache_dir(cache_dir)
-    scope_work_ids = _normalize_work_ids(work_ids)
-
     spec = get_candidate(candidate_id)
     cand_root = _ensure_ordinary_hierarchy(lib, spec.id)
+
+    def _merge_with_prev_manifest(
+        prev_manifest: dict[str, Any] | None,
+    ) -> tuple[list[str] | None, dict[str, dict[str, str]] | None]:
+        from .semantic_library import _merge_intake_scope
+
+        eng = f'local:{spec.id}'
+        prior_current = (
+            {
+                'engine': eng,
+                'files': prev_manifest.get('files', {}),
+                'authorized_files': prev_manifest.get('authorized_files', prev_manifest.get('files', {})),
+            }
+            if prev_manifest is not None
+            else {}
+        )
+        return _merge_intake_scope(lib, allowed_file_ids, prior_current, eng, source_bindings)
+
+    if merge_existing_scope:
+        if local_only:
+            raise ValueError('Do not combine --local-only with an intake file scope; choose one scope.')
+        if work_ids is not None:
+            raise ValueError('Do not combine --work-id with an intake file scope; choose one scope.')
+        pre_prev = read_local_candidate_manifest(lib, spec.id)
+        normalized_allowed, authorized_files_pre = _merge_with_prev_manifest(pre_prev)
+        scope_label, scope_work_ids, allow_empty = _resolve_build_scope(
+            lib, work_ids=None, local_only=False, allowed_file_ids=normalized_allowed
+        )
+    else:
+        scope_label, scope_work_ids, allow_empty = _resolve_build_scope(
+            lib, work_ids=work_ids, local_only=local_only, allowed_file_ids=allowed_file_ids
+        )
+        normalized_allowed = _normalize_allowed_file_ids(allowed_file_ids)
+        authorized_files_pre = _resolve_authorized_file_bindings(lib, normalized_allowed, source_bindings)
+
     effective_cache = validated_cache
     if effective_cache is None:
         effective_cache = _read_saved_model_cache_dir(cand_root, strict=True)
@@ -2722,14 +3046,61 @@ def build_local_candidate_index(
         lib,
         spec.id,
         force=force,
-        work_ids=scope_work_ids,
+        work_ids=work_ids,
+        local_only=local_only,
+        allowed_file_ids=normalized_allowed,
+        source_bindings=authorized_files_pre,
         margin_bytes=margin_bytes,
         free_space=free_space,
         post_lock=False,
     )
+    if (
+        (local_only or normalized_allowed is not None)
+        and preflight['noop']
+        and preflight['total_works'] == 0
+        and _read_json_strict_dict(cand_root / 'current.json') is None
+    ):
+        source_scope_empty = 'intake' if normalized_allowed is not None else 'restricted_local'
+        return {
+            'schema_version': LOCAL_SCHEMA_VERSION,
+            'format': LOCAL_GENERATION_FORMAT,
+            'generation': None,
+            'previous_generation': None,
+            'exact_generation': preflight['exact_generation'],
+            'candidate_id': spec.id,
+            'candidate': spec.to_dict(),
+            'config': candidate_config(spec),
+            'config_hash': provider.canonical_hash(candidate_config(spec)),
+            'scope': scope_label,
+            'source_scope': source_scope_empty,
+            'scoped_work_ids': scope_work_ids,
+            **({'allowed_file_ids': list(normalized_allowed), 'authorized_files': dict(authorized_files_pre or {})} if normalized_allowed is not None else {}),
+            'restricted_only': local_only,
+            'work_ids': [],
+            'coverage_books': 0,
+            'total_books': len(lib._catalog().get('works', {})),
+            'windows': 0,
+            'shard_count': 0,
+            'works': {},
+            'files': {},
+            'reused_works': 0,
+            'rebuilt_works': 0,
+            'removed_works': 0,
+            'embedded_windows': 0,
+            'cached_windows': 0,
+            'written_bytes': 0,
+            'shared_bytes': 0,
+            'estimated_peak_disk_bytes': 0,
+            'built_at': None,
+            'local_only': True,
+            'paid_requests_made': 0,
+            'changed': False,
+        }
     # Step 2: If this is the default SentenceTransformers encoder, verify local weights exist
     # BEFORE creating `.library/semantic/local-candidates/<id>/` so missing weights write zero bytes.
-    if isinstance(resolved_encoder, SentenceTransformersLocalEncoder):
+    if isinstance(resolved_encoder, SentenceTransformersLocalEncoder) and (
+        preflight['rebuilt_works'] > 0 or (not local_only and normalized_allowed is None)
+    ):
         if not dependencies_available(spec):
             raise LocalModelDependencyError(
                 f'Local embedding candidate "{spec.id}" requires optional dependencies '
@@ -2752,9 +3123,37 @@ def build_local_candidate_index(
     shard_build_seconds = 0.0
 
     with _candidate_writer(cand_root):
+        prev = _read_json_strict_dict(cand_root / 'current.json')
+        if prev is not None:
+            if merge_existing_scope:
+                prev = _validate_generation_manifest(cand_root, prev, spec=spec)
+            elif not isinstance(prev.get('works'), dict):
+                raise ValueError(f'Corrupt local semantic manifest for "{spec.id}" (works must be a JSON object).')
+        prev_works = prev['works'] if prev is not None else {}
+        active_ops, skipped_ops = _read_local_ops(cand_root)
+        if skipped_ops:
+            raise ValueError(
+                f'Local semantic operations directory for "{spec.id}" contains invalid or unreadable journals; '
+                'inspect before rebuilding.'
+            )
+
+        if merge_existing_scope:
+            normalized_allowed, authorized_files = _merge_with_prev_manifest(prev)
+            scope_label, scope_work_ids, allow_empty = _resolve_build_scope(
+                lib, work_ids=None, local_only=False, allowed_file_ids=normalized_allowed
+            )
+        else:
+            scope_label, scope_work_ids, allow_empty = _resolve_build_scope(
+                lib, work_ids=work_ids, local_only=local_only, allowed_file_ids=normalized_allowed
+            )
+            authorized_files = _resolve_authorized_file_bindings(lib, normalized_allowed, source_bindings)
+        allowed_file_set = set(normalized_allowed) if normalized_allowed is not None else None
         exact_gen, works_passages, used_files = _collect_work_inputs(
             lib,
             work_ids=scope_work_ids,
+            allow_empty_work_ids=allow_empty,
+            allowed_file_ids=normalized_allowed,
+            source_bindings=authorized_files,
             include_text=False,
             window_max_tokens=spec.window_max_tokens,
             window_overlap_tokens=spec.window_overlap_tokens,
@@ -2764,25 +3163,20 @@ def build_local_candidate_index(
             lib,
             spec.id,
             force=force,
-            work_ids=scope_work_ids,
+            work_ids=work_ids,
+            local_only=local_only,
+            allowed_file_ids=normalized_allowed,
+            source_bindings=authorized_files,
             margin_bytes=margin_bytes,
             free_space=free_space,
             post_lock=True,
             _collected=(exact_gen, works_passages, used_files),
         )
-        _validate_work_source_files(lib, used_files)
+        validation_bindings = (
+            {**used_files, **authorized_files} if authorized_files is not None else used_files
+        )
+        _validate_work_source_files(lib, validation_bindings)
         files_cat = lib._catalog().get('files', {})
-
-        prev = _read_json_strict_dict(cand_root / 'current.json')
-        if prev is not None and not isinstance(prev.get('works'), dict):
-            raise ValueError(f'Corrupt local semantic manifest for "{spec.id}" (works must be a JSON object).')
-        prev_works = prev['works'] if prev is not None else {}
-        active_ops, skipped_ops = _read_local_ops(cand_root)
-        if skipped_ops:
-            raise ValueError(
-                f'Local semantic operations directory for "{spec.id}" contains invalid or unreadable journals; '
-                'inspect before rebuilding.'
-            )
 
         # Re-check saved model_cache_dir under the writer lock in case another build updated it concurrently.
         prev_cache_raw = prev.get('model_cache_dir') if isinstance(prev, dict) else None
@@ -2803,17 +3197,49 @@ def build_local_candidate_index(
                     device=validated_device,
                     cache_dir=effective_cache,
                 )
-                if isinstance(resolved_encoder, SentenceTransformersLocalEncoder):
-                    if _resolve_cached_snapshot(spec, cache_dir=effective_cache) is None:
-                        raise LocalModelNotDownloadedError(
-                            f'Local embedding model "{spec.model_id}" (pinned revision {spec.revision[:12]}) '
-                            f'is not downloaded locally. Nothing was downloaded automatically. '
-                            f'Run `library local-embed download {spec.id} --confirm-download` first.'
-                        )
+        if isinstance(resolved_encoder, SentenceTransformersLocalEncoder) and preflight['rebuilt_works'] > 0:
+            if not dependencies_available(spec):
+                raise LocalModelDependencyError(
+                    f'Local embedding candidate "{spec.id}" requires optional dependencies '
+                    '"sentence-transformers" and "huggingface-hub" (Python <3.15). '
+                    'Install with `pip install -e ".[local-embeddings]"`.'
+                )
+            if _resolve_cached_snapshot(spec, cache_dir=effective_cache) is None:
+                raise LocalModelNotDownloadedError(
+                    f'Local embedding model "{spec.model_id}" (pinned revision {spec.revision[:12]}) '
+                    f'is not downloaded locally. Nothing was downloaded automatically. '
+                    f'Run `library local-embed download {spec.id} --confirm-download` first.'
+                )
 
-        # Fast no-op return if generation, config, scope, cache binding, and every shard already match.
+        # Fast no-op return if generation, config, scope, cache binding, and every shard already match,
+        # or if a concurrent whole-library build already covers every authorized work cleanly.
         effective_cache_str = str(effective_cache) if effective_cache is not None else None
         cache_dir_unchanged = (prev_cache_raw == effective_cache_str)
+        if (
+            merge_existing_scope
+            and not force
+            and prev is not None
+            and cache_dir_unchanged
+            and prev.get('source_scope', 'whole_library') == 'whole_library'
+            and prev.get('exact_generation') == exact_gen
+            and prev.get('config_hash') == config_hash
+            and prev.get('scoped_work_ids') is None
+            and set(works_passages).issubset(set(prev_works))
+            and all(
+                _can_reuse_shard(
+                    cand_root,
+                    prev_works.get(wid),
+                    work_id=wid,
+                    spec=spec,
+                    expected_fingerprint=bucket['fingerprint'],
+                    expected_config_hash=config_hash,
+                    active_ops=active_ops,
+                )
+                for wid, bucket in works_passages.items()
+            )
+        ):
+            _ensure_readers_lock_file(cand_root)
+            return {**prev, 'changed': False}
         if cache_dir_unchanged and _is_noop_build(
             cand_root,
             prev,
@@ -2824,6 +3250,9 @@ def build_local_candidate_index(
             spec=spec,
             force=force,
             active_ops=active_ops,
+            scope_label=scope_label,
+            allowed_file_ids=normalized_allowed,
+            authorized_files=authorized_files,
         ):
             _ensure_readers_lock_file(cand_root)
             return {**prev, 'changed': False}
@@ -2852,7 +3281,8 @@ def build_local_candidate_index(
             with measure_memory() as mem, lib._db() as exact_db:
                 for wid, bucket in sorted(works_passages.items()):
                     if should_continue is not None and not should_continue():
-                        raise RuntimeError('Local semantic indexing paused before finishing; cached local vectors are retained.')
+                        from .semantic_library import SemanticPaused
+                        raise SemanticPaused('Local semantic indexing paused before finishing; cached local vectors are retained.')
                     prev_entry = prev_works.get(wid)
                     if not force and _can_reuse_shard(
                         cand_root,
@@ -2881,7 +3311,7 @@ def build_local_candidate_index(
                     work_windows: list[dict[str, Any]] = []
                     stream_hasher = hashlib.sha256()
                     stream_files: dict[str, str] = {}
-                    for p in _stream_work_passages(exact_db, wid, files_cat):
+                    for p in _stream_work_passages(exact_db, wid, files_cat, allowed_file_ids=allowed_file_set):
                         stream_hasher.update(
                             f'\0p:{p["id"]}:{p["section_id"]}:{p["heading"]}\0{p["text"]}'.encode('utf-8')
                         )
@@ -2951,7 +3381,8 @@ def build_local_candidate_index(
 
                     for offset in range(0, len(unique_pending), batch_size):
                         if should_continue is not None and not should_continue():
-                            raise RuntimeError('Local semantic indexing paused; cached local vectors are retained.')
+                            from .semantic_library import SemanticPaused
+                            raise SemanticPaused('Local semantic indexing paused; cached local vectors are retained.')
                         part = unique_pending[offset:offset + batch_size]
                         vecs = resolved_encoder.encode_passages([txt for _, txt in part], batch_size=batch_size)
                         _put_cached_vectors(cache, config_hash, [h for h, _ in part], vecs, spec.dimensions)
@@ -3004,6 +3435,10 @@ def build_local_candidate_index(
         raw_prev_gen = prev.get('generation') if isinstance(prev, dict) else None
         prev_gen = raw_prev_gen if (isinstance(raw_prev_gen, str) and _GEN_ID_RE.fullmatch(raw_prev_gen)) else None
 
+        source_scope_val = (
+            'intake' if normalized_allowed is not None
+            else ('restricted_local' if local_only else ('selected_works' if scope_work_ids is not None else 'whole_library'))
+        )
         info: dict[str, Any] = {
             'schema_version': LOCAL_SCHEMA_VERSION,
             'format': LOCAL_GENERATION_FORMAT,
@@ -3014,8 +3449,11 @@ def build_local_candidate_index(
             'candidate': spec.to_dict(),
             'config': config,
             'config_hash': config_hash,
-            'scope': 'whole library' if scope_work_ids is None else 'selected works',
+            'scope': scope_label,
+            'source_scope': source_scope_val,
             'scoped_work_ids': scope_work_ids,
+            **({'allowed_file_ids': list(normalized_allowed), 'authorized_files': dict(authorized_files or {})} if normalized_allowed is not None else {}),
+            'restricted_only': local_only,
             'work_ids': sorted(new_works),
             'coverage_books': len(new_works),
             'total_books': len(lib._catalog().get('works', {})),
@@ -3061,7 +3499,27 @@ def build_local_candidate_index(
                     'The exact index changed during local semantic indexing. '
                     'Cached local vectors and shards are safe; rerun build to publish.'
                 )
-            _validate_work_source_files(lib, used_files)
+            if local_only:
+                from .ai_permissions import is_external_semantic_engine, local_only_work_ids
+                from .public_config import is_semantic_approved, validate_semantic_config
+                from .semantic_library import _validate_engine
+                live_cfg = _read_json_strict_dict(lib.state / 'config.json') or {}
+                if 'semantic' in live_cfg and not isinstance(live_cfg['semantic'], dict):
+                    raise ValueError('Library semantic configuration must be a JSON object.')
+                live_sem = validate_semantic_config(live_cfg.get('semantic', {}))
+                if is_semantic_approved(live_sem):
+                    live_primary = _validate_engine(live_sem.get('engine'))
+                    if not is_external_semantic_engine(live_primary):
+                        raise ValueError(
+                            'Primary semantic engine changed to an on-device local default during restricted indexing. '
+                            'Cached local vectors and shards are safe; rerun build to preserve the whole-library index.'
+                        )
+                if sorted(local_only_work_ids(lib)) != scope_work_ids:
+                    raise ValueError(
+                        'AI processing permissions changed during local semantic indexing. '
+                        'Cached local vectors and shards are safe; rerun build to publish.'
+                    )
+            _validate_work_source_files(lib, validation_bindings)
             created_gens_dir = not _require_ordinary_dir_or_missing(
                 gens_dir, 'Local semantic generations directory must be an ordinary directory.'
             )
@@ -3112,7 +3570,351 @@ def build_local_candidate_index(
         return {**info, 'changed': True}
 
 
-def _single_work_live_fingerprint(lib, work_id: str, catalog: dict[str, Any]) -> str | None:
+def _resolve_local_only_plan(lib, candidate_id: str | None = None) -> dict[str, Any]:
+    """Resolve candidate, primary-engine interaction, and restricted work scope for local-only operations."""
+    from .ai_permissions import is_external_semantic_engine, local_only_work_ids
+    from .public_config import is_semantic_approved, validate_semantic_config
+    from .semantic_library import _validate_engine
+
+    saved_restricted = restricted_local_settings(lib.state)
+    resolved_id = candidate_id or saved_restricted.get('candidate_id')
+    if not resolved_id:
+        raise ValueError(
+            'Provide a local embedding candidate ID or enable one with '
+            '`library local-embed restricted <candidate_id>`.'
+        )
+    spec = get_candidate(resolved_id)
+    restricted_ids = sorted(local_only_work_ids(lib))
+
+    config = _read_json_strict_dict(lib.state / 'config.json') or {}
+    if 'semantic' in config and not isinstance(config['semantic'], dict):
+        raise ValueError('Library semantic configuration must be a JSON object.')
+    sem_cfg = validate_semantic_config(config.get('semantic', {}))
+    primary_approved = is_semantic_approved(sem_cfg)
+    primary_engine = _validate_engine(sem_cfg.get('engine')) if primary_approved else None
+
+    if primary_engine is not None and not is_external_semantic_engine(primary_engine):
+        mode = 'primary_same_local' if primary_engine == f'local:{spec.id}' else 'primary_other_local'
+    else:
+        mode = 'restricted_only'
+
+    return {
+        'mode': mode,
+        'spec': spec,
+        'primary_engine': primary_engine,
+        'restricted_ids': restricted_ids,
+        'saved_restricted': saved_restricted,
+    }
+
+
+def _primary_local_restricted_coverage(lib, restricted_ids: list[str]) -> dict[str, Any]:
+    """Inspect live fresh coverage of `restricted_ids` on the library's active local primary engine."""
+    from .semantic_library import source_coverage, status as semantic_status
+
+    primary_st = semantic_status(lib)
+    primary_state = str(primary_st.get('state') or 'unknown')
+    if restricted_ids:
+        cov = source_coverage(lib, work_ids=restricted_ids)
+        uncovered = sorted(
+            str(item['work_id'])
+            for item in cov.get('sources', [])
+            if not item.get('covered')
+        )
+        all_covered = len(uncovered) == 0
+        primary_build_needed = not all_covered
+    else:
+        uncovered = []
+        all_covered = (primary_state == 'ready')
+        primary_build_needed = not all_covered
+    return {
+        'primary_state': primary_state,
+        'already_covered': all_covered,
+        'primary_build_needed': primary_build_needed,
+        'uncovered_local_only_work_ids': uncovered,
+    }
+
+
+def estimate_local_only_disk(
+    lib,
+    candidate_id: str | None = None,
+    *,
+    force: bool = False,
+    margin_bytes: int | None = None,
+    free_space=None,
+) -> dict[str, Any]:
+    """Read-only disk estimate matching `build_local_only_index` scope and primary-engine behavior."""
+    if type(force) is not bool:
+        raise ValueError('force must be true or false.')
+    plan = _resolve_local_only_plan(lib, candidate_id)
+    spec = plan['spec']
+    restricted_ids = plan['restricted_ids']
+    primary_engine = plan['primary_engine']
+
+    if plan['mode'] == 'primary_same_local':
+        est = estimate_local_candidate_disk(
+            lib,
+            spec.id,
+            force=force,
+            local_only=False,
+            margin_bytes=margin_bytes,
+            free_space=free_space,
+        )
+        return {
+            **est,
+            'primary_engine': primary_engine,
+            'local_only_work_ids': restricted_ids,
+            'preserves_primary_whole_library_scope': True,
+        }
+
+    if plan['mode'] == 'primary_other_local':
+        margin = _validate_margin(margin_bytes)
+        cand_root = _ensure_ordinary_hierarchy(lib, spec.id)
+        exact_gen = lib._active().get('generation')
+        if not isinstance(exact_gen, str) or not exact_gen:
+            raise ValueError('Build the exact-text index first (`library sync --exact`) before local semantic indexing.')
+        cov_info = _primary_local_restricted_coverage(lib, restricted_ids)
+        free = free_space_bytes(lib, target=cand_root, free_space=free_space)
+        available = max(0, free - margin)
+        return {
+            'build': f'local_semantic:{spec.id}',
+            'candidate_id': spec.id,
+            'model_id': spec.model_id,
+            'revision': spec.revision,
+            'dimensions': spec.dimensions,
+            'exact_generation': exact_gen,
+            'scope': 'whole library',
+            'scoped_work_ids': None,
+            'restricted_only': False,
+            'noop': True,
+            'skipped_duplicate_indexing': True,
+            'primary_engine': primary_engine,
+            'primary_state': cov_info['primary_state'],
+            'already_covered_by_default_local_engine': cov_info['already_covered'],
+            'primary_build_needed': cov_info['primary_build_needed'],
+            'local_only_work_ids': restricted_ids,
+            'uncovered_local_only_work_ids': cov_info['uncovered_local_only_work_ids'],
+            'total_works': 0,
+            'reused_works': 0,
+            'rebuilt_works': 0,
+            'estimated_windows': 0,
+            'estimated_rebuilt_windows': 0,
+            'estimated_shard_bytes': 0,
+            'estimated_cache_growth_bytes': 0,
+            'estimated_peak_bytes': 0,
+            'free_bytes': free,
+            'safety_margin_bytes': margin,
+            'available_for_build_bytes': available,
+            'shortfall_bytes': 0,
+            'fits': True,
+            'readable': {
+                'free': format_bytes(free),
+                'safety_margin': format_bytes(margin),
+                'available_for_build': format_bytes(available),
+                'estimated_peak': format_bytes(0),
+                'shortfall': format_bytes(0),
+            },
+            'local_only': True,
+            'paid_requests_made': 0,
+        }
+
+    est = estimate_local_candidate_disk(
+        lib,
+        spec.id,
+        force=force,
+        local_only=True,
+        margin_bytes=margin_bytes,
+        free_space=free_space,
+    )
+    return {**est, 'local_only_work_ids': restricted_ids}
+
+
+def build_local_only_index(
+    lib,
+    candidate_id: str | None = None,
+    *,
+    activate: bool = True,
+    encoder: LocalEmbeddingEncoder | None = None,
+    device: str | None = None,
+    cache_dir: str | Path | None = None,
+    force: bool = False,
+    batch_size: int = 32,
+    margin_bytes: int | None = None,
+    free_space=None,
+    should_continue: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Build on-device local embeddings strictly for `local_only` works (zero external calls).
+
+    When the library's primary semantic engine is already an on-device local engine,
+    avoids duplicate indexing and never narrows a whole-library local default index.
+    Never modifies paid OpenAI caches, `.library/semantic/current.json`, `.library/costs.jsonl`,
+    `.library/pilot/`, or paid spending budgets.
+    """
+    if type(activate) is not bool:
+        raise ValueError('activate must be true or false.')
+    plan = _resolve_local_only_plan(lib, candidate_id)
+    spec = plan['spec']
+    restricted_ids = plan['restricted_ids']
+    primary_engine = plan['primary_engine']
+    saved_restricted = plan['saved_restricted']
+
+    if plan['mode'] == 'primary_same_local':
+        state_path = Path(lib.state)
+        sem_json_path = state_path / 'semantic.json'
+        cat_path = state_path / 'catalog.json'
+        _require_ordinary_file_or_missing(sem_json_path, 'Semantic status metadata must be an ordinary regular file.')
+        _require_ordinary_file_or_missing(cat_path, 'Library catalog must be an ordinary regular file.')
+        # Preserve the whole-library primary local index rather than narrowing it.
+        built = build_local_candidate_index(
+            lib,
+            spec.id,
+            encoder=encoder,
+            device=device,
+            cache_dir=cache_dir,
+            force=force,
+            batch_size=batch_size,
+            margin_bytes=margin_bytes,
+            free_space=free_space,
+            should_continue=should_continue,
+        )
+        has_sem_json = _require_ordinary_file_or_missing(
+            sem_json_path, 'Semantic status metadata must be an ordinary regular file.'
+        )
+        _require_ordinary_file_or_missing(cat_path, 'Library catalog must be an ordinary regular file.')
+        if built.get('changed') or (built.get('generation') is not None and not has_sem_json):
+            _require_ordinary_file_or_missing(
+                state_path / 'writer.lock', 'Library writer lock must be an ordinary regular file.'
+            )
+            with writer(lib.state):
+                from .semantic_library import _approved, refresh_acquisition_statuses
+                _approved(lib, primary_engine)
+                _require_ordinary_file_or_missing(
+                    sem_json_path, 'Semantic status metadata must be an ordinary regular file.'
+                )
+                has_cat = _require_ordinary_file_or_missing(
+                    cat_path, 'Library catalog must be an ordinary regular file.'
+                )
+                cat = lib._catalog() if has_cat else {'works': {}, 'files': {}, 'acquisitions': {}}
+                total_books = len(cat.get('works', {}))
+                if built.get('generation') is not None:
+                    atomic_json(sem_json_path, {
+                        'state': 'ready',
+                        'engine': primary_engine,
+                        'candidate_id': spec.id,
+                        'full_build_approved': True,
+                        'scope': built.get('scope', 'whole library'),
+                        'coverage_books': built['coverage_books'],
+                        'total_books': total_books,
+                        'eligible_books': total_books,
+                        'local_only_skipped_books': 0,
+                        'windows': built['windows'],
+                        'generation': built.get('generation'),
+                    })
+                if has_cat and refresh_acquisition_statuses(lib, cat):
+                    atomic_json(cat_path, cat)
+                _fsync_dir(state_path)
+        built_works = set(built.get('work_ids') or [])
+        uncovered = [wid for wid in restricted_ids if wid not in built_works]
+        return {
+            **built,
+            'already_covered_by_default_local_engine': len(uncovered) == 0,
+            'primary_build_needed': False,
+            'primary_engine': primary_engine,
+            'local_only_work_ids': restricted_ids,
+            'uncovered_local_only_work_ids': uncovered,
+            'restricted_local_enabled': bool(saved_restricted['enabled']),
+        }
+
+    if plan['mode'] == 'primary_other_local':
+        # Another local engine is the approved whole-library default; avoid duplicate indexing
+        # on this secondary candidate while reporting actual fresh coverage on the primary engine.
+        cov_info = _primary_local_restricted_coverage(lib, restricted_ids)
+        return {
+            'candidate_id': spec.id,
+            'primary_engine': primary_engine,
+            'primary_state': cov_info['primary_state'],
+            'already_covered_by_default_local_engine': cov_info['already_covered'],
+            'primary_build_needed': cov_info['primary_build_needed'],
+            'skipped_duplicate_indexing': True,
+            'scope': 'whole library',
+            'local_only_work_ids': restricted_ids,
+            'uncovered_local_only_work_ids': cov_info['uncovered_local_only_work_ids'],
+            'local_only': True,
+            'paid_requests_made': 0,
+            'changed': False,
+            'restricted_local_enabled': bool(saved_restricted['enabled']),
+        }
+
+    state_path = Path(lib.state)
+    _require_ordinary_file_or_missing(state_path / 'catalog.json', 'Library catalog must be an ordinary regular file.')
+    built = build_local_candidate_index(
+        lib,
+        spec.id,
+        encoder=encoder,
+        device=device,
+        cache_dir=cache_dir,
+        force=force,
+        batch_size=batch_size,
+        local_only=True,
+        margin_bytes=margin_bytes,
+        free_space=free_space,
+        should_continue=should_continue,
+    )
+    if activate:
+        configure_restricted_local(lib, spec.id, enabled=True)
+    else:
+        cat_path = state_path / 'catalog.json'
+        has_cat = _require_ordinary_file_or_missing(cat_path, 'Library catalog must be an ordinary regular file.')
+        if built.get('changed') and has_cat:
+            _require_ordinary_file_or_missing(
+                state_path / 'writer.lock', 'Library writer lock must be an ordinary regular file.'
+            )
+            with writer(lib.state):
+                from .semantic_library import refresh_acquisition_statuses
+                if _require_ordinary_file_or_missing(cat_path, 'Library catalog must be an ordinary regular file.'):
+                    cat = lib._catalog()
+                    if refresh_acquisition_statuses(lib, cat):
+                        atomic_json(cat_path, cat)
+                        _fsync_dir(state_path)
+    return {
+        **built,
+        'local_only_work_ids': list(built.get('scoped_work_ids') or []),
+        'restricted_local_enabled': True if activate else bool(saved_restricted['enabled']),
+    }
+
+
+def restricted_local_status(lib, *, cache_dir: str | Path | None = None) -> dict[str, Any]:
+    """Read-only status of on-device semantic search for local-only sources."""
+    from .semantic_library import source_coverage
+    validated_cache = _validate_cache_dir(cache_dir)
+    cfg = restricted_local_settings(lib.state)
+    coverage = source_coverage(lib)
+    cid = cfg['candidate_id']
+    candidate_info = (
+        local_candidate_status(lib, cid, cache_dir=validated_cache, include_disk_estimate=False)
+        if cid is not None
+        else None
+    )
+    return {
+        **cfg,
+        'restricted_local': coverage['restricted_local'],
+        'candidate': candidate_info,
+        'provider_covered_books': coverage['provider_covered_books'],
+        'local_covered_books': coverage['local_covered_books'],
+        'local_only_books': coverage['local_only_books'],
+        'local_only_covered_books': coverage['local_only_covered_books'],
+        'local_only_uncovered_books': coverage['local_only_uncovered_books'],
+        'by_engine': coverage['by_engine'],
+        'sources': coverage['sources'],
+    }
+
+
+def _single_work_live_fingerprint(
+    lib,
+    work_id: str,
+    catalog: dict[str, Any],
+    *,
+    allowed_file_ids: set[str] | None = None,
+) -> str | None:
     """Compute the live exact-index fingerprint for ONE work without scanning other works."""
     files_cat = catalog.get('files', {})
     works_cat = catalog.get('works', {})
@@ -3155,6 +3957,8 @@ def _single_work_live_fingerprint(lib, work_id: str, catalog: dict[str, Any]) ->
             fids = [str(fid) for fid in data.get('file_ids') or []]
             if not fids:
                 continue
+            if allowed_file_ids is not None and any(fid not in allowed_file_ids for fid in fids):
+                continue
             if any(
                 not files_cat.get(fid, {}).get('available')
                 or files_cat.get(fid, {}).get('state') != 'ready'
@@ -3176,6 +3980,8 @@ def _filter_fresh_search_works(
     lib,
     info: dict[str, Any],
     target_wids: list[str],
+    *,
+    require_all_work_files: bool = True,
 ) -> list[str]:
     """Return the subset of `target_wids` whose source files and exact index state are still fresh."""
     if not target_wids or not hasattr(lib, '_catalog') or not hasattr(lib, '_active'):
@@ -3188,6 +3994,11 @@ def _filter_fresh_search_works(
     gen_changed = (cur_exact_gen != info.get('exact_generation'))
     works_map = info['works']
     manifest_files = info.get('files') if isinstance(info.get('files'), dict) else {}
+    intake_allowed: set[str] | None = (
+        set(info['allowed_file_ids'])
+        if info.get('source_scope') == 'intake' and isinstance(info.get('allowed_file_ids'), list)
+        else None
+    )
 
     exact_manifest_works: dict[str, Any] | None = None
     if gen_changed and isinstance(active, dict):
@@ -3246,7 +4057,10 @@ def _filter_fresh_search_works(
                 break
         if not files_ok:
             continue
-        if entry_files and not ready_files_by_work.get(wid, set()).issubset(set(entry_files)):
+        expected_work_files = ready_files_by_work.get(wid, set())
+        if not require_all_work_files and intake_allowed is not None:
+            expected_work_files = expected_work_files & intake_allowed
+        if entry_files and not expected_work_files.issubset(set(entry_files)):
             continue
         if not gen_changed:
             fresh.append(wid)
@@ -3268,7 +4082,12 @@ def _filter_fresh_search_works(
             ):
                 fresh.append(wid)
                 continue
-        live_fp = _single_work_live_fingerprint(lib, wid, catalog)
+        live_fp = _single_work_live_fingerprint(
+            lib,
+            wid,
+            catalog,
+            allowed_file_ids=intake_allowed if (not require_all_work_files and intake_allowed is not None) else None,
+        )
         if live_fp is not None and live_fp == entry.get('work_fingerprint'):
             fresh.append(wid)
     return fresh
@@ -3288,6 +4107,7 @@ def search_local_candidate(
     device: str | None = None,
     cache_dir: str | Path | None = None,
     work_ids: Sequence[str] | None = None,
+    cached_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Query a published per-work sharded local candidate index strictly on-device."""
     if not isinstance(query, str) or not query.strip() or len(query) > _MAX_QUERY_LENGTH:
@@ -3295,6 +4115,8 @@ def search_local_candidate(
     _validate_text(query, 'search query', allow_newlines=True, require_nonempty=True)
     if not _is_strict_int(limit) or limit < 1:
         raise ValueError('Semantic search limit must be a positive integer.')
+    if type(cached_only) is not bool:
+        raise ValueError('cached_only must be true or false.')
     validated_device = _validate_device(device)
     validated_cache = _validate_cache_dir(cache_dir)
     spec = get_candidate(candidate_id)
@@ -3336,6 +4158,17 @@ def search_local_candidate(
             config_hash = provider.canonical_hash(config)
             filter_works = set(normalized_filter) if normalized_filter is not None else None
             target_wids = [wid for wid in sorted(works_map) if filter_works is None or wid in filter_works]
+            if not target_wids:
+                meta_out = _LOCAL_SEARCH_META.get()
+                if meta_out is not None:
+                    meta_out.update({
+                        'executed': False,
+                        'skipped': True,
+                        'skip_reason': 'no_matching_indexed_works',
+                        'usable_works': 0,
+                        'stale_excluded_works': 0,
+                    })
+                return []
 
             # Preflight shard integrity (stamp-cached SHA-256, USearch view, SQLite metadata & rows)
             # BEFORE encoding or caching the query vector.
@@ -3351,7 +4184,9 @@ def search_local_candidate(
                     raise ValueError(reason or f'Local semantic shard "{wid}" failed integrity verification; rebuild "{spec.id}".')
 
             # Exclude unavailable, changed, or retitled works when querying a pending_update index.
-            fresh_target_wids = _filter_fresh_search_works(lib, info, target_wids)
+            fresh_target_wids = _filter_fresh_search_works(
+                lib, info, target_wids, require_all_work_files=False
+            )
             stale_excluded = len(target_wids) - len(fresh_target_wids)
             meta_out = _LOCAL_SEARCH_META.get()
             if not fresh_target_wids:
@@ -3391,6 +4226,11 @@ def search_local_candidate(
                 except (OSError, ValueError, EOFError) as exc:
                     raise ValueError(f'Local semantic query cache is invalid ({q_path.name}); remove it and retry.') from exc
             else:
+                from .semantic_library import _CACHED_ONLY_QUERIES, CachedQueryMissing
+                if cached_only or _CACHED_ONLY_QUERIES.get():
+                    raise CachedQueryMissing(
+                        f'No cached local query vector exists for "{spec.id}"; omit cached_only to encode locally.'
+                    )
                 _, resolved_encoder = resolve_encoder(
                     spec.id,
                     encoder=encoder,
@@ -3587,6 +4427,27 @@ def _validate_generation_manifest(
             raise ValueError('Local semantic generation manifest scoped_work_ids must be a list of strings or null.')
         for w in scoped:
             _validate_text(w, 'local semantic generation scoped_work_id', allow_newlines=False, require_nonempty=True)
+    source_scope = meta.get('source_scope')
+    if source_scope is not None:
+        if source_scope not in ('whole_library', 'selected_works', 'restricted_local', 'intake'):
+            raise ValueError('Local semantic generation manifest has an unsupported source_scope.')
+    allowed_fids = meta.get('allowed_file_ids')
+    if allowed_fids is not None:
+        if not isinstance(allowed_fids, list):
+            raise ValueError('Local semantic generation manifest allowed_file_ids must be a list of strings or null.')
+        for fid in allowed_fids:
+            _validate_text(fid, 'local semantic generation allowed_file_id', allow_newlines=False, require_nonempty=True)
+    auth_files = meta.get('authorized_files')
+    if auth_files is not None:
+        if not isinstance(auth_files, dict):
+            raise ValueError('Local semantic generation manifest authorized_files must be a JSON object or null.')
+        for fid, binding in auth_files.items():
+            _validate_text(fid, 'local semantic generation authorized_file_id', allow_newlines=False, require_nonempty=True)
+            if not isinstance(binding, dict):
+                raise ValueError('Local semantic generation manifest authorized_files entry must be a JSON object.')
+            _validate_text(binding.get('sha256'), 'local semantic generation authorized_file sha256', allow_newlines=False, require_nonempty=True)
+    if source_scope == 'intake' and (allowed_fids is None or auth_files is None):
+        raise ValueError('Local semantic intake manifest requires allowed_file_ids and authorized_files.')
     counted_windows = 0
     for wid, entry in works.items():
         if not isinstance(wid, str) or not isinstance(entry, dict):
@@ -3626,13 +4487,46 @@ def _validate_generation_manifest(
     return meta
 
 
-def local_candidate_coverage(lib, candidate_id: str) -> dict[str, Any]:
+def read_local_candidate_manifest(lib, candidate_id: str) -> dict[str, Any] | None:
+    """Strictly read-only load and validation of a local candidate's `current.json` under `LOCK_SH`."""
+    spec = get_candidate(candidate_id)
+    cand_root = _ensure_ordinary_hierarchy(lib, spec.id)
+    for _attempt in range(3):
+        with _candidate_reader(cand_root, create=False) as locked:
+            if not locked:
+                if _lstat_or_none(cand_root, context=f'Local semantic storage for "{spec.id}"') is not None:
+                    cand_root = _ensure_ordinary_hierarchy(lib, spec.id)
+                    continue
+                return None
+            raw = _read_json_strict_dict(cand_root / 'current.json')
+            if raw is None:
+                return None
+            return _validate_generation_manifest(cand_root, raw, spec=spec)
+    return None
+
+
+def local_candidate_coverage(
+    lib,
+    candidate_id: str,
+    *,
+    work_ids: Sequence[str] | set[str] | frozenset[str] | None = None,
+    check_freshness: bool = False,
+) -> dict[str, Any]:
     """Strictly read-only coverage and shard-integrity check for one local embedding candidate.
 
-    Reads only `current.json`, exact generation, catalog work count, and candidate shards
-    under `LOCK_SH` when built (strictly zero-write when unbuilt). Never opens the exact
-    SQLite DB, never scans directories, and never imports `huggingface_hub`.
+    Reads `current.json`, exact generation, catalog work count, and candidate shards
+    under `LOCK_SH` when built (strictly zero-write when unbuilt). When `work_ids` is
+    provided, verifies shard integrity only for that requested subset. When
+    `check_freshness=False` (default), never opens the exact SQLite DB or scans directories.
     """
+    if type(check_freshness) is not bool:
+        raise ValueError('check_freshness must be true or false.')
+    scoped_check: set[str] | None = None
+    if work_ids is not None:
+        if isinstance(work_ids, (list, tuple, set, frozenset)) and len(work_ids) == 0:
+            scoped_check = set()
+        else:
+            scoped_check = set(_normalize_work_ids(work_ids) or [])
     spec = get_candidate(candidate_id)
     cand_root = _ensure_ordinary_hierarchy(lib, spec.id)
     active_gen = lib._active().get('generation') if hasattr(lib, '_active') else None
@@ -3642,6 +4536,8 @@ def local_candidate_coverage(lib, candidate_id: str) -> dict[str, Any]:
     info: dict[str, Any] | None = None
     corrupt_error: str | None = None
     ready = False
+    fresh_work_ids: list[str] | None = [] if check_freshness else None
+    stale_work_ids: list[str] | None = [] if check_freshness else None
 
     for _attempt in range(3):
         try:
@@ -3656,10 +4552,14 @@ def local_candidate_coverage(lib, candidate_id: str) -> dict[str, Any]:
                     info = _validate_generation_manifest(cand_root, raw, spec=spec)
                     cfg_hash = provider.canonical_hash(info['config'])
                     ready = True
-                    for wid, entry in info['works'].items():
+                    checked_wids = [
+                        wid for wid in sorted(info['works'])
+                        if scoped_check is None or wid in scoped_check
+                    ]
+                    for wid in checked_wids:
                         ok, reason = _verify_shard_integrity(
                             cand_root,
-                            entry,
+                            info['works'][wid],
                             work_id=wid,
                             spec=spec,
                             config_hash=cfg_hash,
@@ -3668,19 +4568,41 @@ def local_candidate_coverage(lib, candidate_id: str) -> dict[str, Any]:
                             ready = False
                             corrupt_error = reason or f'Local semantic shard "{wid}" failed integrity verification.'
                             break
+                    if ready and check_freshness:
+                        fresh_work_ids = _filter_fresh_search_works(
+                            lib, info, checked_wids, require_all_work_files=True
+                        )
+                        fresh_set = set(fresh_work_ids)
+                        stale_work_ids = [wid for wid in checked_wids if wid not in fresh_set]
         except (ValueError, OSError) as exc:
             ready = False
             corrupt_error = _safe_os_error_message(exc)
+            if check_freshness:
+                fresh_work_ids = []
+                stale_work_ids = []
         break
 
-    pending = (not ready) or (active_gen is not None and (info or {}).get('exact_generation') != active_gen)
+    has_stale_works = bool(check_freshness and stale_work_ids)
+    pending = (
+        (not ready)
+        or has_stale_works
+        or (active_gen is not None and (info or {}).get('exact_generation') != active_gen)
+    )
     state_label = (
         'error' if corrupt_error
         else ('ready' if (ready and not pending) else ('pending_update' if ready else 'not_built'))
     )
     scoped_work_ids = list(info['scoped_work_ids']) if (ready and info and info.get('scoped_work_ids') is not None) else None
     scope = str(info.get('scope') or ('selected works' if scoped_work_ids is not None else 'whole library')) if (ready and info) else None
+    source_scope = (
+        str(info.get('source_scope') or ('selected_works' if scoped_work_ids is not None else 'whole_library'))
+        if (ready and info)
+        else None
+    )
+    allowed_fids = list(info['allowed_file_ids']) if (ready and info and isinstance(info.get('allowed_file_ids'), list)) else None
+    auth_files = dict(info['authorized_files']) if (ready and info and isinstance(info.get('authorized_files'), dict)) else None
     raw_metrics = info.get('metrics') if (ready and info and isinstance(info.get('metrics'), dict)) else None
+    work_ids_out = sorted(info['works']) if (ready and info) else []
 
     return {
         'candidate_id': spec.id,
@@ -3693,7 +4615,13 @@ def local_candidate_coverage(lib, candidate_id: str) -> dict[str, Any]:
         'error': corrupt_error,
         'local_only': True,
         'scope': scope,
+        'source_scope': source_scope,
         'scoped_work_ids': scoped_work_ids,
+        'allowed_file_ids': allowed_fids,
+        'authorized_files': auth_files,
+        'work_ids': work_ids_out,
+        'fresh_work_ids': fresh_work_ids,
+        'stale_work_ids': stale_work_ids,
         'generation': info.get('generation') if (ready and info) else None,
         'exact_generation': active_gen,
         'indexed_generation': info.get('exact_generation') if (ready and info) else None,

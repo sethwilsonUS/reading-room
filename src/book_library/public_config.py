@@ -3,7 +3,11 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from decimal import Decimal, InvalidOperation
+import errno
+import json
+import os
 from pathlib import Path
+import stat
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .storage import atomic_json, jsonl, now, read_json, writer
@@ -11,10 +15,68 @@ from .storage import atomic_json, jsonl, now, read_json, writer
 SETTINGS_VERSION = 1
 
 
+def _reject_json_constant(token: str):
+    raise ValueError(f'Library configuration contains unsupported JSON constant {token!r}.')
+
+
+def _assert_no_surrogates(value) -> None:
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            try:
+                item.encode('utf-8')
+            except UnicodeEncodeError as exc:
+                raise ValueError('Library configuration contains unpaired Unicode surrogate characters.') from exc
+        elif isinstance(item, dict):
+            for k, v in item.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(item, list):
+            stack.extend(item)
+
+
 def read_settings(state):
-    value = read_json(state / 'config.json', {})
+    state_path = Path(state)
+    try:
+        state_info = state_path.lstat()
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise ValueError('Library configuration state directory is unreadable.') from exc
+    if stat.S_ISLNK(state_info.st_mode) or not stat.S_ISDIR(state_info.st_mode):
+        raise ValueError('Library configuration requires an ordinary library state directory.')
+    path = state_path / 'config.json'
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError('Library configuration must not be a symbolic link.') from exc
+        if exc.errno == errno.ENXIO:
+            raise ValueError('Library configuration must be an ordinary file.') from exc
+        raise ValueError('Library configuration is unreadable.') from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError('Library configuration must be an ordinary file.')
+        with os.fdopen(fd, 'rb') as fh:
+            fd = -1
+            raw_bytes = fh.read()
+    except OSError as exc:
+        raise ValueError('Library configuration is unreadable.') from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        value = json.loads(raw_bytes.decode('utf-8'), parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError('Library configuration is unreadable or corrupt.') from exc
     if not isinstance(value, dict):
         raise ValueError('Library configuration must be a JSON object.')
+    _assert_no_surrogates(value)
     return value
 
 
@@ -56,10 +118,29 @@ def _evidence(value):
     return value.strip()
 
 
+def validate_semantic_config(saved) -> dict:
+    """Validate `config['semantic']` strictly so non-bool flags never coerce to True."""
+    if not isinstance(saved, dict):
+        raise ValueError('Library semantic configuration must be a JSON object.')
+    for flag in ('enabled', 'full_build_approved'):
+        if flag in saved and type(saved[flag]) is not bool:
+            raise ValueError(f'Library semantic configuration "{flag}" must be true or false.')
+    return saved
+
+
+def is_semantic_approved(saved) -> bool:
+    """Return True strictly when `enabled` and `full_build_approved` are boolean True."""
+    cfg = validate_semantic_config(saved)
+    return cfg.get('enabled') is True and cfg.get('full_build_approved') is True
+
+
 def _legacy_paid_authorization(state, config=None):
     """Recognize historical paid consent, never ordinary catalog/text records."""
     config = read_settings(state) if config is None else config
-    semantic = config.get('semantic', {})
+    if 'semantic' in config:
+        semantic = validate_semantic_config(config['semantic'])
+    else:
+        semantic = {}
     if semantic.get('full_build_approved') is True and semantic.get('engine') == 'openai':
         return True
     if any(event.get('kind') == 'reserve' and event.get('scope') in ('initial', 'monthly')
@@ -155,6 +236,8 @@ def set_review_default(lib, enabled, *, approval_evidence='Explicit automatic-re
         require_budget(lib.state)
     with writer(lib.state):
         config = read_settings(lib.state)
+        if 'metadata_review' in config and not isinstance(config['metadata_review'], dict):
+            raise ValueError('Library metadata_review configuration must be a JSON object.')
         config['metadata_review'] = {**config.get('metadata_review', {}), 'enabled': enabled,
                                      'approval_evidence': evidence, 'approved_at': now()}
         atomic_json(lib.state / 'config.json', config)
@@ -163,13 +246,17 @@ def set_review_default(lib, enabled, *, approval_evidence='Explicit automatic-re
 
 def settings_status(lib):
     from .hybrid import hybrid_settings
+    from .local_embeddings import restricted_local_settings
     config = read_settings(lib.state)
-    semantic = config.get('semantic', {})
+    semantic = validate_semantic_config(config['semantic']) if 'semantic' in config else {}
+    if 'metadata_review' in config and not isinstance(config['metadata_review'], dict):
+        raise ValueError('Library metadata_review configuration must be a JSON object.')
     review = config.get('metadata_review', {})
     budget = budget_settings(lib.state)
     return {'settings_version': config.get('settings_version'),
-            'semantic_enabled': bool(semantic.get('enabled') and semantic.get('full_build_approved')),
+            'semantic_enabled': is_semantic_approved(semantic),
             'semantic_engine': semantic.get('engine'),
+            'restricted_local_semantic': restricted_local_settings(lib.state),
             'automatic_metadata_review': review.get('enabled') is True,
             'hybrid_search': hybrid_settings(lib.state, root_path=getattr(lib, 'root', None)),
             'budget': budget,

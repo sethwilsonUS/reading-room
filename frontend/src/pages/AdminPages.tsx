@@ -727,11 +727,24 @@ export function HistoryPage() {
   );
 }
 
+function formatEngineCoverage(engine: string, targetEngine = ''): string {
+  if (engine === 'openai') return 'OpenAI (openai)';
+  if (engine === 'local' || engine.startsWith('local:')) return `On-device local (${engine})`;
+  if (engine === 'restricted_uncovered')
+    return 'Local only — exact search only (restricted_uncovered)';
+  if (engine === 'pending')
+    return targetEngine ? `Pending (${targetEngine})` : 'Pending semantic update (pending)';
+  if (engine === 'exact_only') return 'Exact search only (exact_only)';
+  return engine;
+}
+
 export function StatusPage() {
   const s = useAdminPage();
   if (!s.page) return <PageLoading query={s.query} />;
   const status = object(s.data.status),
     semantic = object(status.semantic),
+    restrictedLocal = object(semantic.restricted_local),
+    semanticSources = records(semantic.sources),
     aiPermissions = object(status.ai_permissions),
     aiReview = object(status.ai_review),
     freshness = object(status.freshness),
@@ -749,6 +762,20 @@ export function StatusPage() {
   const statusAnnouncement = s.data.synced
     ? 'The library sync finished. Review the current coverage and any limitations below.'
     : text(s.data.message);
+  const localOnlyCovered = number(semantic.local_only_covered_books);
+  const localOnlyUncovered = number(semantic.local_only_uncovered_books);
+  const eligibleUnindexed = number(semantic.eligible_unindexed_books);
+  const providerCovered = number(semantic.provider_covered_books);
+  const localCovered = number(semantic.local_covered_books);
+  const restrictedLocalActive = restrictedLocal.active === true;
+  const semanticEngine = text(semantic.engine);
+  const primaryIsLocal = semanticEngine === 'local' || semanticEngine.startsWith('local:');
+  const primaryHasError = text(semantic.state) === 'error';
+  const localEngineLabel = restrictedLocalActive
+    ? text(restrictedLocal.engine)
+    : primaryIsLocal
+      ? semanticEngine
+      : '';
   return (
     <>
       <Intro eyebrow="A changing library" title="Library status.">
@@ -802,15 +829,65 @@ export function StatusPage() {
               meaning-based search.{' '}
               <span className="hint">{humanize(text(semantic.state, 'unknown'))}</span>
             </p>
-            {(number(semantic.eligible_unindexed_books) > 0 ||
-              number(semantic.local_only_skipped_books) > 0) && (
-              <p className="hint">
-                {number(semantic.eligible_unindexed_books)} eligible{' '}
-                {number(semantic.eligible_unindexed_books) === 1 ? 'book is' : 'books are'} not yet
-                semantically indexed; {number(semantic.local_only_skipped_books)} local-only{' '}
-                {number(semantic.local_only_skipped_books) === 1 ? 'source is' : 'sources are'}{' '}
-                skipped from external semantic indexing (exact search covers them locally).
+            {primaryHasError && (
+              <p className="notice">
+                Semantic index ({semanticEngine || 'configured engine'}) is unreadable or needs
+                repair; exact search covers the library locally.
               </p>
+            )}
+            {(localOnlyCovered > 0 || restrictedLocalActive) && (
+              <p className="hint">
+                {providerCovered} covered by external provider · {localCovered} covered on-device (
+                {localOnlyCovered} local-only {localOnlyCovered === 1 ? 'source' : 'sources'}
+                {localEngineLabel ? ` via ${localEngineLabel}` : ''}
+                {localOnlyUncovered > 0
+                  ? `; ${localOnlyUncovered} local-only ${localOnlyUncovered === 1 ? 'source' : 'sources'} still uncovered`
+                  : ''}
+                {restrictedLocal.state === 'error' ? '; on-device local index needs repair' : ''}
+                {eligibleUnindexed > 0
+                  ? `; ${eligibleUnindexed} eligible ${eligibleUnindexed === 1 ? 'book is' : 'books are'} not yet semantically indexed`
+                  : ''}
+                ).
+              </p>
+            )}
+            {!(localOnlyCovered > 0 || restrictedLocalActive) &&
+              !primaryHasError &&
+              primaryIsLocal &&
+              eligibleUnindexed > 0 && (
+                <p className="hint">
+                  {eligibleUnindexed} eligible {eligibleUnindexed === 1 ? 'book is' : 'books are'}{' '}
+                  not yet semantically indexed locally.
+                </p>
+              )}
+            {!(localOnlyCovered > 0 || restrictedLocalActive) &&
+              !primaryHasError &&
+              !primaryIsLocal &&
+              (number(semantic.eligible_unindexed_books) > 0 ||
+                number(semantic.local_only_skipped_books) > 0) && (
+                <p className="hint">
+                  {number(semantic.eligible_unindexed_books)} eligible{' '}
+                  {number(semantic.eligible_unindexed_books) === 1 ? 'book is' : 'books are'} not
+                  yet semantically indexed; {number(semantic.local_only_skipped_books)} local-only{' '}
+                  {number(semantic.local_only_skipped_books) === 1 ? 'source is' : 'sources are'}{' '}
+                  skipped from external semantic indexing (exact search covers them locally).
+                </p>
+              )}
+            {semanticSources.length > 0 && (
+              <details>
+                <summary>Per-source semantic coverage ({semanticSources.length})</summary>
+                <ul>
+                  {semanticSources.map((item, i) => (
+                    <li key={text(item.work_id, String(i))}>
+                      <strong>{text(item.title, text(item.work_id))}</strong>:{' '}
+                      {formatEngineCoverage(
+                        text(item.engine, 'exact_only'),
+                        text(item.target_engine),
+                      )}
+                      {item.ai_permission !== 'external_allowed' && ' · Local only'}
+                    </li>
+                  ))}
+                </ul>
+              </details>
             )}
             <details>
               <summary>Semantic index details</summary>

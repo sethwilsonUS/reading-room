@@ -1366,6 +1366,18 @@ def _scan_source_bytes(lib, catalog: dict) -> tuple[int, int]:
     return total, pending
 
 
+def _local_candidate_id_safe(engine: object) -> str | None:
+    """Return validated local candidate ID for `local:<id>`, or None for non-candidate/invalid engines."""
+    if not isinstance(engine, str) or not engine.startswith('local:'):
+        return None
+    from .local_embeddings import parse_local_candidate_engine
+
+    try:
+        return parse_local_candidate_engine(engine)
+    except ValueError:
+        return None
+
+
 def _estimate_artifacts_with_context(
     lib,
     *,
@@ -1376,16 +1388,19 @@ def _estimate_artifacts_with_context(
 ) -> tuple[dict, dict]:
     config = _safe_json_dict(lib.state / 'config.json')
     semantic_cfg = config.get('semantic', {}) if isinstance(config.get('semantic'), dict) else {}
-    semantic_enabled = bool(semantic_cfg.get('enabled') and semantic_cfg.get('full_build_approved'))
+    semantic_enabled = semantic_cfg.get('enabled') is True and semantic_cfg.get('full_build_approved') is True
     catalog = _safe_json_dict(lib.state / 'catalog.json')
 
     current_exact_bytes, _exact_current = _current_exact_generation_bytes(lib)
     current_index_bytes, current_snapshot_bytes, current_cache_bytes, sem_current, has_published_semantic = _current_semantic_artifact_bytes(lib)
     total_source_bytes, pending_source_bytes, stale_fids, pending_by_fid, pending_unready_count = _scan_sources(lib, catalog)
 
-    resolved_engine = engine or semantic_cfg.get('engine') or sem_current.get('engine') or 'openai'
-    if resolved_engine not in _INITIAL_SEMANTIC_RATIOS:
-        resolved_engine = 'openai'
+    raw_resolved_engine = engine or semantic_cfg.get('engine') or sem_current.get('engine') or 'openai'
+    local_cand_id = _local_candidate_id_safe(raw_resolved_engine)
+    if local_cand_id is not None:
+        resolved_engine = f'local:{local_cand_id}'
+    else:
+        resolved_engine = raw_resolved_engine if raw_resolved_engine in _INITIAL_SEMANTIC_RATIOS else 'openai'
 
     metadata_bytes = (
         _plain_file_size(lib.state / 'catalog.json')
@@ -1412,6 +1427,105 @@ def _estimate_artifacts_with_context(
         projected_exact_gen_bytes = EMPTY_EXACT_SCHEMA_BYTES
         exact_peak_bytes = EMPTY_EXACT_SCHEMA_BYTES
         basis_method = 'empty_library_schema'
+
+    if local_cand_id is not None:
+        from . import local_embeddings as le
+
+        spec = le.get_candidate(local_cand_id)
+        dim_scale = spec.dimensions / 384.0
+        local_ratio = (_INITIAL_SEMANTIC_RATIOS['local']['index'] + _INITIAL_SEMANTIC_RATIOS['local']['cache']) * dim_scale
+        cand_shards_bytes = 0
+        cand_cache_bytes = 0
+        cand_has_current = False
+        local_journal_error: str | None = None
+        try:
+            cand_root = le._ensure_ordinary_hierarchy(lib, spec.id)
+            if le._plain(cand_root, directory=True):
+                cand_shards_bytes = le._dir_logical_bytes(cand_root / 'shards')
+                cand_cache_bytes = le._dir_logical_bytes(cand_root / 'cache')
+                cand_has_current = le._plain(cand_root / 'current.json')
+                _, skipped_ops = le._read_local_ops(cand_root)
+                if skipped_ops:
+                    local_journal_error = (
+                        f'Local semantic operations directory for "{spec.id}" contains invalid or unreadable journals.'
+                    )
+        except (ValueError, OSError) as exc:
+            local_journal_error = str(exc)
+
+        effective_allowed = None
+        if allowed_file_ids is not None:
+            catalog_files_map = catalog.get('files', {}) if isinstance(catalog.get('files'), dict) else {}
+            try:
+                from .semantic_library import _merge_intake_scope
+
+                prev_manifest = le.read_local_candidate_manifest(lib, spec.id)
+                prior_current = (
+                    {
+                        'engine': resolved_engine,
+                        'files': prev_manifest.get('files', {}),
+                        'authorized_files': prev_manifest.get('authorized_files', prev_manifest.get('files', {})),
+                    }
+                    if prev_manifest is not None
+                    else {}
+                )
+                effective_allowed, _ = _merge_intake_scope(lib, allowed_file_ids, prior_current, resolved_engine)
+            except (ValueError, OSError):
+                effective_allowed = sorted(
+                    fid for fid in allowed_file_ids if isinstance(fid, str) and fid in catalog_files_map
+                )
+
+        if _exact_current.get('generation') and local_journal_error is None:
+            try:
+                local_est = le.estimate_local_candidate_disk(
+                    lib,
+                    spec.id,
+                    force=force,
+                    allowed_file_ids=effective_allowed,
+                )
+                base_local_peak = int(local_est['estimated_peak_bytes'])
+                local_basis_method = 'local_candidate_artifacts' if cand_has_current else 'local_candidate_estimate'
+            except (ValueError, OSError) as exc:
+                local_journal_error = str(exc)
+                base_local_peak = max(
+                    128 * 1024,
+                    math.ceil(projected_exact_gen_bytes * local_ratio * SEMANTIC_INDEX_PEAK_MULTIPLIER),
+                )
+                local_basis_method = basis_method
+            if pending_source_bytes > 0:
+                pending_exact_base = pending_source_bytes * EXACT_SOURCE_EXPANSION_FACTOR
+                pending_local_peak = math.ceil(pending_exact_base * local_ratio * SEMANTIC_INDEX_PEAK_MULTIPLIER)
+                local_semantic_peak = base_local_peak + pending_local_peak
+            else:
+                local_semantic_peak = base_local_peak
+        else:
+            local_semantic_peak = max(
+                128 * 1024,
+                math.ceil(projected_exact_gen_bytes * local_ratio * SEMANTIC_INDEX_PEAK_MULTIPLIER),
+            )
+            local_basis_method = basis_method
+
+        estimates = {
+            'exact_peak_bytes': int(exact_peak_bytes),
+            'semantic_peak_bytes': int(local_semantic_peak),
+            'semantic_snapshot_peak_bytes': 0,
+            'combined_peak_bytes': int(exact_peak_bytes + local_semantic_peak),
+            'semantic_engine': resolved_engine,
+            'semantic_enabled': semantic_enabled,
+            'basis': {
+                'current_exact_generation_bytes': int(current_exact_bytes),
+                'current_semantic_index_bytes': int(cand_shards_bytes),
+                'current_semantic_snapshot_bytes': 0,
+                'current_semantic_cache_bytes': int(cand_cache_bytes),
+                'pending_source_bytes': int(pending_source_bytes),
+                'total_source_bytes': int(total_source_bytes),
+                'metadata_bytes': int(metadata_bytes),
+                'method': local_basis_method,
+            },
+        }
+        return estimates, {
+            'exact_generation': _exact_current.get('generation'),
+            'semantic_journal_error': local_journal_error,
+        }
 
     from . import block_records, exact_index
 
@@ -2155,6 +2269,48 @@ def semantic_build_needed(lib, *, force: bool = False, allowed_file_ids=None, so
     )
 
     engine, _ = _approved(lib)
+    local_cand_id = _local_candidate_id_safe(engine)
+    if local_cand_id is not None:
+        if not lib._active().get('generation'):
+            return True
+        from .local_embeddings import (
+            estimate_local_candidate_disk,
+            local_candidate_coverage,
+            read_local_candidate_manifest,
+        )
+
+        merged_ids = None
+        merged_bindings = None
+        if allowed_file_ids is not None or source_bindings is not None:
+            prev_manifest = read_local_candidate_manifest(lib, local_cand_id)
+            prior_current = (
+                {
+                    'engine': engine,
+                    'files': prev_manifest.get('files', {}),
+                    'authorized_files': prev_manifest.get('authorized_files', prev_manifest.get('files', {})),
+                }
+                if prev_manifest is not None
+                else {}
+            )
+            merged_ids, merged_bindings = _merge_intake_scope(
+                lib, allowed_file_ids, prior_current, engine, source_bindings
+            )
+        try:
+            est = estimate_local_candidate_disk(
+                lib,
+                local_cand_id,
+                force=False,
+                allowed_file_ids=merged_ids,
+                source_bindings=merged_bindings,
+            )
+            if not est.get('noop'):
+                return True
+            if merged_ids is None:
+                cov = local_candidate_coverage(lib, local_cand_id, check_freshness=True)
+                return cov.get('state') != 'ready'
+            return False
+        except (ValueError, OSError):
+            return True
     current = _current(lib)
     merged_ids, merged_bindings = _merge_intake_scope(lib, allowed_file_ids, current, engine, source_bindings)
     try:
@@ -2337,11 +2493,12 @@ def check_sync_space(
     config = _safe_json_dict(lib.state / 'config.json')
     sem_cfg = config.get('semantic', {}) if isinstance(config.get('semantic'), dict) else {}
     sem_engine = sem_cfg.get('engine')
+    sem_engine_supported = sem_engine in ('local', 'openai') or _local_candidate_id_safe(sem_engine) is not None
     sem_enabled = bool(
         semantic
-        and sem_cfg.get('enabled')
-        and sem_cfg.get('full_build_approved')
-        and sem_engine in ('local', 'openai')
+        and sem_cfg.get('enabled') is True
+        and sem_cfg.get('full_build_approved') is True
+        and sem_engine_supported
     )
     need_semantic = False
     if sem_enabled:

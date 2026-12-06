@@ -392,7 +392,9 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
                 outline = await call("contents", work_id, offset=outline_offset, limit=100)
         return page(request, "book.html", status_code=status_code, title=work.get("title", "Book"), nav="books",
                     work=work, section_offset=section_offset, outline=outline,
-                    ai_permission=ai_permission, message=message, error=error,
+                    ai_permission=ai_permission,
+                    semantic_coverage=work.get("semantic_coverage"),
+                    message=message, error=error,
                     permission_message=permission_message, permission_error=permission_error,
                     **({"refresh_failed": True} if refresh_failed else {}))
 
@@ -515,6 +517,7 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
                 section_offset=section_offset,
                 outline=None,
                 ai_permission=fallback_permission,
+                semantic_coverage=None,
                 message="",
                 error="",
                 permission_message=fallback_message,

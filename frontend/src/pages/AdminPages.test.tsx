@@ -1191,6 +1191,228 @@ it('status page distinguishes skipped local-only sources from eligible unindexed
   expect(screen.getByRole('heading', { name: 'AI processing permissions' })).toBeVisible();
 });
 
+it('status page reports mixed provider and on-device local coverage per source', () => {
+  const page: UiPage = {
+    page: 'status',
+    title: 'Library status',
+    nav: 'status',
+    data: {
+      synced: false,
+      error: '',
+      status: {
+        books: 3,
+        ready_files: 3,
+        sections: 6,
+        passages: 12,
+        semantic: {
+          state: 'ready',
+          engine: 'openai',
+          coverage_books: 1,
+          total_books: 3,
+          eligible_books: 2,
+          eligible_unindexed_books: 1,
+          local_only_books: 1,
+          local_only_skipped_books: 1,
+          provider_covered_books: 1,
+          local_covered_books: 1,
+          local_only_covered_books: 1,
+          local_only_uncovered_books: 0,
+          restricted_local: {
+            enabled: true,
+            active: true,
+            candidate_id: 'qwen3-embedding-0.6b',
+            engine: 'local:qwen3-embedding-0.6b',
+            state: 'ready',
+          },
+          sources: [
+            {
+              work_id: 'w1',
+              title: 'Open Book',
+              ai_permission: 'external_allowed',
+              engine: 'openai',
+              target_engine: 'openai',
+            },
+            {
+              work_id: 'w2',
+              title: 'Queued Open Book',
+              ai_permission: 'external_allowed',
+              engine: 'pending',
+              target_engine: 'openai',
+            },
+            {
+              work_id: 'w3',
+              title: 'Licensed Book',
+              ai_permission: 'local_only',
+              engine: 'local:qwen3-embedding-0.6b',
+              target_engine: 'local:qwen3-embedding-0.6b',
+            },
+          ],
+        },
+        ai_permissions: {
+          total_books: 3,
+          local_only_books: 1,
+          external_allowed_books: 2,
+        },
+      },
+    },
+  };
+  renderPage(<StatusPage />, page, '/status');
+  expect(
+    screen.getByText(
+      /1 covered by external provider · 1 covered on-device \(1 local-only source via local:qwen3-embedding-0\.6b; 1 eligible book is not yet semantically indexed\)/i,
+    ),
+  ).toBeVisible();
+  expect(screen.getByText('Per-source semantic coverage (3)')).toBeVisible();
+  expect(
+    screen.getByText(/On-device local \(local:qwen3-embedding-0\.6b\) · Local only/i),
+  ).toBeInTheDocument();
+  expect(screen.getByText(/Pending \(openai\)/i)).toBeInTheDocument();
+});
+
+it('status page surfaces on-device local index repair warning when restricted_local is in error state', () => {
+  const page: UiPage = {
+    page: 'status',
+    title: 'Library status',
+    nav: 'status',
+    data: {
+      synced: false,
+      error: '',
+      status: {
+        books: 2,
+        ready_files: 2,
+        sections: 4,
+        passages: 8,
+        semantic: {
+          state: 'ready',
+          engine: 'openai',
+          coverage_books: 1,
+          total_books: 2,
+          eligible_books: 1,
+          eligible_unindexed_books: 0,
+          local_only_books: 1,
+          local_only_skipped_books: 1,
+          provider_covered_books: 1,
+          local_covered_books: 0,
+          local_only_covered_books: 0,
+          local_only_uncovered_books: 1,
+          restricted_local: {
+            enabled: true,
+            active: true,
+            candidate_id: 'qwen3-embedding-0.6b',
+            engine: 'local:qwen3-embedding-0.6b',
+            state: 'error',
+            error: 'Corrupt manifest',
+          },
+          sources: [],
+        },
+        ai_permissions: {
+          total_books: 2,
+          local_only_books: 1,
+          external_allowed_books: 1,
+        },
+      },
+    },
+  };
+  renderPage(<StatusPage />, page, '/status');
+  expect(screen.getByText(/on-device local index needs repair/i)).toBeVisible();
+});
+
+it('status page attributes local-only coverage to primary local default when restricted_local is superseded', () => {
+  const page: UiPage = {
+    page: 'status',
+    title: 'Library status',
+    nav: 'status',
+    data: {
+      synced: false,
+      error: '',
+      status: {
+        books: 4,
+        ready_files: 4,
+        sections: 8,
+        passages: 16,
+        semantic: {
+          state: 'ready',
+          engine: 'local:qwen3-embedding-0.6b',
+          coverage_books: 4,
+          total_books: 4,
+          eligible_books: 4,
+          eligible_unindexed_books: 0,
+          local_only_books: 2,
+          local_only_skipped_books: 0,
+          provider_covered_books: 0,
+          local_covered_books: 4,
+          local_only_covered_books: 2,
+          local_only_uncovered_books: 0,
+          restricted_local: {
+            enabled: true,
+            active: false,
+            candidate_id: 'arctic-embed-l-v2',
+            engine: 'local:arctic-embed-l-v2',
+            state: 'superseded_by_local_default',
+          },
+          sources: [],
+        },
+        ai_permissions: {
+          total_books: 4,
+          local_only_books: 2,
+          external_allowed_books: 2,
+        },
+      },
+    },
+  };
+  renderPage(<StatusPage />, page, '/status');
+  const summary = screen.getByText(/2 local-only sources via local:qwen3-embedding-0\.6b/i);
+  expect(summary).toBeVisible();
+  expect(summary.textContent).not.toMatch(/arctic-embed-l-v2/i);
+  expect(screen.queryByText(/via local:arctic-embed-l-v2/i)).toBeNull();
+});
+
+it('status page surfaces explicit repair notice when primary local engine is in error state', () => {
+  const page: UiPage = {
+    page: 'status',
+    title: 'Library status',
+    nav: 'status',
+    data: {
+      synced: false,
+      error: '',
+      status: {
+        books: 2,
+        ready_files: 2,
+        sections: 4,
+        passages: 8,
+        semantic: {
+          state: 'error',
+          engine: 'local:qwen3-embedding-0.6b',
+          coverage_books: 0,
+          total_books: 2,
+          eligible_books: 2,
+          eligible_unindexed_books: 2,
+          local_only_books: 1,
+          local_only_skipped_books: 0,
+          provider_covered_books: 0,
+          local_covered_books: 0,
+          local_only_covered_books: 0,
+          local_only_uncovered_books: 1,
+          restricted_local: { enabled: false, active: false, state: 'disabled' },
+          sources: [],
+        },
+        ai_permissions: {
+          total_books: 2,
+          local_only_books: 1,
+          external_allowed_books: 1,
+        },
+      },
+    },
+  };
+  renderPage(<StatusPage />, page, '/status');
+  expect(
+    screen.getByText(
+      /Semantic index \(local:qwen3-embedding-0\.6b\) is unreadable or needs repair/i,
+    ),
+  ).toBeVisible();
+  expect(screen.queryByText(/skipped from external semantic indexing/i)).toBeNull();
+});
+
 it('intake AI permission panel preserves query params and renders a single clearable alert on error', async () => {
   const baseData = {
     job: {
