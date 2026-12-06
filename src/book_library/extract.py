@@ -491,7 +491,13 @@ class _Epub:
             own_id = element.get("id") or element.get(XML_ID)
             if own_id and (member, own_id) in self.page_labels:
                 mapped_label = self.page_labels[(member, own_id)]
-                if len(element) == 0 and _normalized(element.text or "") in ("", mapped_label):
+                is_empty_target = (
+                    tag not in ("img", "image", "svg")
+                    and not (tag == "a" and element.get("href"))
+                    and len(element) == 0
+                    and _normalized(element.text or "") in ("", mapped_label)
+                )
+                if is_empty_target:
                     tokens.append({"page": mapped_label, "element_id": own_id})
                     return
                 tokens.append({"page_set": mapped_label, "element_id": own_id})
@@ -545,7 +551,11 @@ class _Epub:
                 continue
             text = "".join(segment)
             text = text.strip(" \t\r\n") if not preserve else text.strip("\r\n")
-            if text or (number == 0 and (images or refs)):
+            if not text and "page_set" in token:
+                self._apply_page_label(token["page_set"])
+                segment = []
+                continue
+            if text or ("end" in token and number == 0 and (images or refs)):
                 block = self.out.emit(kind if text else "image", text,
                                       dict(locator, segment=number) if number else locator,
                                       level=level, note_refs=refs, image_refs=images, links=links,
@@ -719,7 +729,17 @@ class _Epub:
                             if target and label:
                                 self.page_labels.setdefault((target["member"], target.get("element_id")), label)
         for ncx_member in ncx_members:
-            ncx_doc = self.package.xml(ncx_member)
+            try:
+                ncx_doc = self.package.xml(ncx_member)
+            except ExtractionError as exc:
+                msg = str(exc)
+                if "Invalid XML in" in msg or "Missing package member:" in msg:
+                    self.out.warn(
+                        f"Optional NCX page list in {ncx_member} could not be parsed ({msg}); "
+                        "continuing without NCX page markers."
+                    )
+                    continue
+                raise
             for page_list in (n for n in ncx_doc.iter() if _local(n.tag) == "pageList"):
                 for page_target in (n for n in page_list if _local(n.tag) == "pageTarget"):
                     label_text = ""

@@ -412,20 +412,17 @@ def _attach_locator_details(
         details['printed_page'] = printed_page
     if loc_origin == 'page_witness' and isinstance(loc, dict) and isinstance(loc.get('witness'), dict):
         w = loc['witness']
-        witness_detail: dict[str, Any] = {}
-        for key, maximum in (
-            ('witness_id', 160),
-            ('witness_identity', 300),
-            ('witness_kind', 40),
-            ('edition_evidence', 1000),
-            ('checked_by', 200),
-            ('checked_at', 64),
-            ('page', 200),
+        for src_key, detail_key, maximum in (
+            ('witness_id', 'page_witness_id', 160),
+            ('witness_identity', 'page_witness_identity', 300),
+            ('witness_kind', 'page_witness_kind', 40),
+            ('edition_evidence', 'page_witness_edition_evidence', 1000),
+            ('checked_by', 'page_witness_checked_by', 200),
+            ('checked_at', 'page_witness_checked_at', 64),
+            ('page', 'page_witness_page', 200),
         ):
-            if isinstance(w.get(key), str) and w[key].strip():
-                witness_detail[key] = _clip_line(w[key], maximum)
-        if witness_detail:
-            details['page_witness'] = witness_detail
+            if isinstance(w.get(src_key), str) and w[src_key].strip():
+                details[detail_key] = _clip_line(w[src_key], maximum)
 
 
 _ORDINARY_TYPE_ERRNOS = frozenset({

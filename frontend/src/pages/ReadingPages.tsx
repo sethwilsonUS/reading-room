@@ -2105,13 +2105,25 @@ function CitationContent({ data }: { data: DataRecord }) {
   const pageWitnessRecord = record(data.page_witness);
   const witnessData = Object.keys(activeWitnessData).length ? activeWitnessData : pageWitnessRecord;
   const activeWitnessId = text(witnessData.witness_id) || text(pageWitnessRecord.id);
+  const currentTargetId = text(data.target_id) || text(passage.id);
+  const witnessTargetScope = text(witnessData.target_scope) || text(pageWitnessRecord.target_scope);
+  const witnessTargetId = text(witnessData.target_id) || text(pageWitnessRecord.target_id);
+  const isInheritedWitness = Boolean(
+    activeWitnessId &&
+    witnessTargetScope &&
+    witnessTargetId &&
+    (witnessTargetScope !== citationScope || witnessTargetId !== currentTargetId),
+  );
+  const isSegmentView = passageScope && Boolean(text(data.segment_id));
   const witnessUrl = text(witnessData.witness_url);
   const safeWitnessUrl =
     witnessUrl.startsWith('https://') || witnessUrl.startsWith('http://') ? witnessUrl : '';
   const liveNotice =
     text(data.message) ||
     (data.witness_saved === true
-      ? 'Same-edition page witness recorded. Citation formats below use the witnessed printed page.'
+      ? citOrigin === 'page_witness'
+        ? 'Same-edition page witness recorded. Citation formats below use the witnessed printed page.'
+        : 'Same-edition page witness recorded. Citation formats below still use the higher-priority locator currently in effect.'
       : data.witness_revoked === true
         ? 'Page witness revoked. Citation formats below reflect the remaining source locator.'
         : '');
@@ -2416,8 +2428,18 @@ function CitationContent({ data }: { data: DataRecord }) {
                     <dt>Check date</dt>
                     <dd>{text(witnessData.checked_at)}</dd>
                   </div>
+                  {isInheritedWitness && (
+                    <div>
+                      <dt>Recorded target scope</dt>
+                      <dd>
+                        Inherited from {humanize(witnessTargetScope)} (revoke or replace it on the{' '}
+                        {humanize(witnessTargetScope)} review page rather than this {citationScope}{' '}
+                        view)
+                      </dd>
+                    </div>
+                  )}
                 </dl>
-                {activeWitnessId && (
+                {activeWitnessId && !isInheritedWitness && (
                   <LocalForm action={`${base}/page-witness/revoke`} requestIdPrefix="pwrev">
                     <input type="hidden" name="witness_id" value={activeWitnessId} />
                     <label htmlFor="witness-revoke-reason">
@@ -2489,7 +2511,14 @@ function CitationContent({ data }: { data: DataRecord }) {
                 Preview this location
               </button>
             </LocalForm>
-            {!needsComponentChoice && (
+            {!needsComponentChoice && isSegmentView && (
+              <p className="hint">
+                You are viewing an individual credited component segment of this passage. Create an
+                exact text selection (via <strong>Cite selected text</strong>) to record a
+                same-edition page witness for this excerpt, or switch to the full passage view.
+              </p>
+            )}
+            {!needsComponentChoice && !isSegmentView && (
               <details className="page-witness-form-panel">
                 <summary>
                   Record a same-edition page witness (Logos, search-inside, or print copy)

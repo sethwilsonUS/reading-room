@@ -2263,16 +2263,20 @@ export function WorkRecordSection({
                               <dd>{text(details.printed_page)}</dd>
                             </div>
                           )}
-                          {text(object(details.page_witness).witness_identity) && (
+                          {(text(details.page_witness_identity) ||
+                            text(object(details.page_witness).witness_identity)) && (
                             <div>
                               <dt>Page witness</dt>
                               <dd>
-                                {text(object(details.page_witness).witness_identity)}
-                                {text(object(details.page_witness).checked_by)
-                                  ? ` · Checked by ${text(object(details.page_witness).checked_by)}`
+                                {text(details.page_witness_identity) ||
+                                  text(object(details.page_witness).witness_identity)}
+                                {text(details.page_witness_checked_by) ||
+                                text(object(details.page_witness).checked_by)
+                                  ? ` · Checked by ${text(details.page_witness_checked_by) || text(object(details.page_witness).checked_by)}`
                                   : ''}
-                                {text(object(details.page_witness).checked_at)
-                                  ? ` on ${text(object(details.page_witness).checked_at)}`
+                                {text(details.page_witness_checked_at) ||
+                                text(object(details.page_witness).checked_at)
+                                  ? ` on ${text(details.page_witness_checked_at) || text(object(details.page_witness).checked_at)}`
                                   : ''}
                               </dd>
                             </div>

@@ -70,7 +70,12 @@ def _selected_target(args: argparse.Namespace) -> tuple[str, str]:
 
 def run(lib: Any, args: argparse.Namespace) -> Any:
     if args.action == 'list':
-        checkpoint = resolve_agent_cli_checkpoint(lib, command_name='page-witness list')
+        checkpoint = resolve_agent_cli_checkpoint(
+            lib,
+            project_id=args.project_id,
+            agent_name=args.agent_name,
+            command_name='page-witness list',
+        )
         if checkpoint is not None:
             checkpoint.enforce_project_policy('page-witness list')
         chosen = [
@@ -92,6 +97,8 @@ def run(lib: Any, args: argparse.Namespace) -> Any:
             target_id=target_id,
             include_revoked=bool(args.include_revoked),
         )
+        if checkpoint is not None:
+            return checkpoint.apply_witness_bounds(witnesses)
         return {'witnesses': witnesses, 'count': len(witnesses)}
 
     if args.action == 'record':

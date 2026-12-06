@@ -180,7 +180,7 @@ def register_citation_routes(app, library, page, form, call, identifier):
         data=await form(request)
         witness_id,reason,req_id=parse_witness_revoke_fields(data,identifier)
         try:
-            await call('revoke_page_witness',witness_id,reason=reason,request_id=req_id)
+            await call('revoke_page_witness',witness_id,reason=reason,request_id=req_id,target_scope='passage',target_id=clean_passage)
         except ValueError as exc:
             raise HTTPException(400,str(exc)) from None
         return RedirectResponse('/cite/'+quote(clean_passage,safe='')+'?witness_revoked=true#citation-location',status_code=303)

@@ -394,12 +394,16 @@ def resolve_locator_ladder(
     edition_id=None,
     source_hashes=None,
     witness_targets=None,
+    selection_extent=False,
+    work=None,
+    edits=None,
 ):
     """Resolve the best citation locator: printed page -> standard reference -> chapter/section."""
     if warnings is None:
         warnings = []
     pages = []
     epub_rejected_label = False
+    epub_partial = False
     pdf_labels = []
     pdf_sources = set()
     pdf_pages = []
@@ -426,9 +430,15 @@ def resolve_locator_ladder(
         if epub_page:
             if FORBIDDEN_PAGE_LABEL_RE.search(epub_page):
                 epub_rejected_label = True
+                epub_partial = True
                 non_pdf_unlabelled = True
             elif epub_page not in pages:
                 pages.append(epub_page)
+        elif suffix == '.epub':
+            has_substantive_content = bool(_text(block.get('text'))) or bool(block.get('image_refs'))
+            if has_substantive_content and (pages or block.get('kind') != 'heading'):
+                epub_partial = True
+            non_pdf_unlabelled = True
         elif suffix == '.pdf':
             has_pdf_blocks = True
             pdf_idx = loc.get('pdf_page')
@@ -471,10 +481,16 @@ def resolve_locator_ladder(
             edition_id=edition_id,
             source_hashes=source_hashes,
             targets=witness_targets,
+            work=work,
+            edits=edits,
         )
         if witness_warning == 'stale_witness':
             warnings.append(
                 'A previously recorded page witness for this target does not match the current source file version and was not applied.'
+            )
+        elif witness_warning == 'edition_mismatch':
+            warnings.append(
+                'A previously recorded page witness no longer matches the current edition metadata and was not applied.'
             )
         elif witness_warning == 'witness_store_unreadable':
             warnings.append(
@@ -495,8 +511,9 @@ def resolve_locator_ladder(
     if bib_locator is not None:
         parsed_bib_locator = _format_override_locator(bib_locator)
 
-    # Rung 1: Printed page (verified override -> source EPUB markers -> durable same-edition witness -> PDF page evidence -> unverified page override)
-    if parsed_bib_locator is not None and parsed_bib_locator['type'] == 'page' and parsed_bib_locator.get('verified') is True:
+    # For selections, exact source markers or selection-specific witnesses take precedence
+    # over an inherited section/passage bibliography locator range.
+    if not selection_extent and parsed_bib_locator is not None and parsed_bib_locator['type'] == 'page' and parsed_bib_locator.get('verified') is True:
         warnings.append(
             'Locator rung 1 (printed page): uses verified printed page curation checked against this edition.'
         )
@@ -529,6 +546,28 @@ def resolve_locator_ladder(
                 'pdf_pages': pdf_pages[:20],
                 'partial_coverage': True,
             }
+        if epub_partial:
+            warnings.append(
+                'This passage includes unlabelled text or an ignored layout marker alongside explicit EPUB page markers; '
+                'printed page coverage is incomplete and requires verification before submission.'
+            )
+            return {
+                'type': 'page',
+                'value': value,
+                'display': value,
+                'verified': False,
+                'status': 'pending_verification',
+                'origin': 'epub_page_markers_partial',
+                'origin_label': 'Partial source page markers',
+                'rung': 'printed_page',
+                'ladder_reason': 'Locator rung 1 (printed page, incomplete): explicit EPUB page markers cover only part of the selected passage.',
+                'evidence': (
+                    'Explicit EPUB page labels cover only part of this passage; unlabelled content or ignored '
+                    'layout markers require verification against the printed copy.'
+                ),
+                'source_labels': pages[:20],
+                'partial_coverage': True,
+            }
         warnings.append(
             'Locator rung 1 (printed page): uses explicit source page markers from this copy, rather than extraction ordinals or reflowed screen positions.'
         )
@@ -544,6 +583,17 @@ def resolve_locator_ladder(
             'evidence': 'Explicit EPUB page labels attached to the selected passage; not reflow or extraction ordinals.',
             'source_labels': pages[:20],
         }
+
+    witness_is_direct_selection = bool(
+        selection_extent and active_witness is not None and active_witness.get('target_scope') == 'selection'
+    )
+    if selection_extent and not witness_is_direct_selection and parsed_bib_locator is not None and parsed_bib_locator['type'] == 'page' and parsed_bib_locator.get('verified') is True:
+        warnings.append(
+            'Locator rung 1 (printed page): uses verified printed page curation checked against this edition.'
+        )
+        if pdf_pages and 'pdf_pages' not in parsed_bib_locator:
+            parsed_bib_locator['pdf_pages'] = pdf_pages[:20]
+        return parsed_bib_locator
 
     if active_witness is not None:
         from . import page_witness
@@ -571,6 +621,14 @@ def resolve_locator_ladder(
             'witness': witness_summary,
             **({'pdf_pages': pdf_pages[:20]} if pdf_pages else {}),
         }
+
+    if selection_extent and parsed_bib_locator is not None and parsed_bib_locator['type'] == 'page' and parsed_bib_locator.get('verified') is True:
+        warnings.append(
+            'Locator rung 1 (printed page): uses verified printed page curation checked against this edition.'
+        )
+        if pdf_pages and 'pdf_pages' not in parsed_bib_locator:
+            parsed_bib_locator['pdf_pages'] = pdf_pages[:20]
+        return parsed_bib_locator
 
     if pdf_labels:
         value = _format_page_labels(pdf_labels)
@@ -757,7 +815,7 @@ def resolve_locator_ladder(
     }
 
 
-def _locator(lib, row, block_rows, section, override, warnings, *, explicit_override=None, bib_standard_reference=None, bib_standard_reference_verified=False, bib_standard_reference_evidence='', work_id=None, edition_id=None, source_hashes=None, witness_targets=None):
+def _locator(lib, row, block_rows, section, override, warnings, *, explicit_override=None, bib_standard_reference=None, bib_standard_reference_verified=False, bib_standard_reference_evidence='', work_id=None, edition_id=None, source_hashes=None, witness_targets=None, selection_extent=False, work=None, edits=None):
     return resolve_locator_ladder(
         lib,
         block_rows,
@@ -772,6 +830,9 @@ def _locator(lib, row, block_rows, section, override, warnings, *, explicit_over
         edition_id=edition_id,
         source_hashes=source_hashes,
         witness_targets=witness_targets,
+        selection_extent=selection_extent,
+        work=work,
+        edits=edits,
     )
 
 
@@ -1161,6 +1222,9 @@ def _cite_passage(lib, passage_id, locator=None, _segment=None):
         edition_id=work.get('edition_id'),
         source_hashes=source_hashes,
         witness_targets=witness_targets,
+        selection_extent=bool(getattr(lib, '_selection_extent', False)),
+        work=work,
+        edits=edits,
     )
     if full_extent_blocks is None and len(block_rows) > 2000:
         warnings.append('The passage spans more than 2,000 source blocks; locator coverage is incomplete. Supply a verified pinpoint locator.')

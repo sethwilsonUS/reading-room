@@ -1274,13 +1274,14 @@ class _CitationContext:
     The private SQLite database contains only the actual chosen blocks, with
     temporary sequential ordinals. No source or published index is modified.
     """
-    def __init__(self, lib, work, section, blocks, passage_id, edits, *, db, attribution=None, witness_targets=None, full_extent_blocks=None):
+    def __init__(self, lib, work, section, blocks, passage_id, edits, *, db, attribution=None, witness_targets=None, full_extent_blocks=None, selection_extent=False):
         self.lib = lib
         self.edits = edits
         self.work = work
         self.db = db
         self._witness_targets = witness_targets
         self._full_extent_blocks = full_extent_blocks
+        self._selection_extent = selection_extent
         self.db.row_factory = sqlite3.Row
         self.db.executescript('''CREATE TABLE passages(id,work_id,section_id,first_ordinal,last_ordinal,data);
             CREATE TABLE sections(id,data);''')
@@ -1305,7 +1306,7 @@ class _CitationContext:
         return {'passage': self.passage}
 
 
-def _render_extent(lib, work, section, blocks, edits, *, passage_id=None, component=None, locator=None, witness_targets=None):
+def _render_extent(lib, work, section, blocks, edits, *, passage_id=None, component=None, locator=None, witness_targets=None, selection_extent=False):
     fake_id = passage_id or stable('extent', section['id'], *(b['id'] for b in blocks))
     with open_sqlite(':memory:') as db:
         context = _CitationContext(
@@ -1318,6 +1319,7 @@ def _render_extent(lib, work, section, blocks, edits, *, passage_id=None, compon
             db=db,
             witness_targets=witness_targets,
             full_extent_blocks=None if component is not None else blocks,
+            selection_extent=selection_extent,
         )
         result = citations._cite_passage(context, fake_id, locator, _segment=component)
     if component:
@@ -1467,7 +1469,8 @@ def _cite_selection_data(lib, saved, locator=None):
             component['blocks'] = group['blocks']
         result = _render_extent(lib, work, group['section'], group['blocks'], edits,
                                 passage_id=group['passage_id'], component=component, locator=locator,
-                                witness_targets=[('selection', selection_id)] if len(groups) == 1 and not component else [])
+                                witness_targets=[('selection', selection_id)] if len(groups) == 1 else [],
+                                selection_extent=True)
         if group['conflict']:
             _review(result, 'component.user_correction', group['conflict'])
         selected_ids = {b['id'] for b in group['blocks']}
@@ -1505,6 +1508,8 @@ def cite_unit(lib, unit_id, locator=None):
     _verify_files(lib, work, blocks)
     _, edits = lib._effective(lib._catalog())
     section = copy.deepcopy(sections[unit['root_section_id']])
+    all_in_root = bool(blocks) and all(b.get('section_id') == unit['root_section_id'] for b in blocks)
+    unit_witness_targets = [('unit', unit_id), ('section', unit['root_section_id'])] if all_in_root else [('unit', unit_id)]
     result = _render_extent(
         lib,
         work,
@@ -1512,8 +1517,31 @@ def cite_unit(lib, unit_id, locator=None):
         blocks,
         edits,
         locator=locator,
-        witness_targets=[('unit', unit_id), ('section', unit['root_section_id'])],
+        witness_targets=unit_witness_targets,
     )
+    if not all_in_root and result['locator'].get('rung') != 'printed_page':
+        from . import page_witness
+        root_hashes = {
+            f['file_id']: f['sha256']
+            for f in _verify_files(lib, work, blocks)
+            if f.get('file_id') and f.get('sha256')
+        }
+        root_witness, _ = page_witness.resolve_target_witness(
+            lib,
+            work_id=work['id'],
+            edition_id=work.get('edition_id'),
+            source_hashes=root_hashes,
+            targets=[('section', unit['root_section_id'])],
+            work=work,
+            edits=edits,
+        )
+        if root_witness is not None:
+            result['warnings'] = list(
+                dict.fromkeys([
+                    *result['warnings'],
+                    'An active page witness exists on the root section only and was not stretched across subordinate sections in this unit; record a unit-level page witness if one edition covers the whole unit.',
+                ])
+            )[:30]
     if unit.get('structure_status') != 'supported':
         _review(result, 'unit.boundaries', 'The reading unit’s complete boundaries require review; its source text remains available.')
     # Publication metadata can honestly cite the enclosing volume, but must not

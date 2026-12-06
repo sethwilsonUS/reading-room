@@ -288,7 +288,7 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
         data = await form(request)
         witness_id, reason, req_id = parse_witness_revoke_fields(data, identifier)
         try:
-            await call('revoke_page_witness', witness_id, reason=reason, request_id=req_id)
+            await call('revoke_page_witness', witness_id, reason=reason, request_id=req_id, target_scope=scope, target_id=clean_target)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
         return RedirectResponse(

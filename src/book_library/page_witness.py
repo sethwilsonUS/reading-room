@@ -111,9 +111,9 @@ def _validate_identifier(value: Any, label: str) -> str:
     return value
 
 
-def _validate_checked_at(value: Any) -> str:
+def _validate_checked_at(value: Any, *, apply_default: bool = True) -> str | None:
     if value is None or (isinstance(value, str) and not value.strip()):
-        return dt.datetime.now(dt.timezone.utc).date().isoformat()
+        return dt.datetime.now(dt.timezone.utc).date().isoformat() if apply_default else None
     cleaned = _validate_line(value, 'Check date', maximum=64, required=True)
     if not cleaned.isascii():
         raise ValueError('Check date must be an ISO-8601 date (YYYY-MM-DD) or timestamp.')
@@ -162,7 +162,7 @@ def _norm_year(value: Any) -> str:
     return match.group(1) if match else text
 
 
-def validate_witness_payload(payload: Any) -> dict[str, Any]:
+def validate_witness_payload(payload: Any, *, apply_default_checked_at: bool = True) -> dict[str, Any]:
     """Validate a page witness payload strictly before resolving or storing it."""
     if not isinstance(payload, dict):
         raise ValueError('Page witness payload must be a JSON object.')
@@ -217,7 +217,7 @@ def validate_witness_payload(payload: Any) -> dict[str, Any]:
         if not _ISBN_RE.fullmatch(witness_isbn) or len(compact_isbn) not in (10, 13):
             raise ValueError('Witness ISBN must be a 10- or 13-character ISBN.')
     checked_by = _validate_line(payload.get('checked_by'), 'Checked by', maximum=200, required=True)
-    checked_at = _validate_checked_at(payload.get('checked_at'))
+    checked_at = _validate_checked_at(payload.get('checked_at'), apply_default=apply_default_checked_at)
     notes = _validate_multiline(payload.get('notes'), 'Notes', maximum=4000)
 
     raw_request_id = payload.get('request_id')
@@ -234,7 +234,7 @@ def validate_witness_payload(payload: Any) -> dict[str, Any]:
         'edition_evidence': edition_evidence,
         'same_edition': True,
         'checked_by': checked_by,
-        'checked_at': checked_at,
+        **({'checked_at': checked_at} if checked_at is not None else {}),
     }
     if witness_url:
         cleaned['witness_url'] = witness_url
@@ -335,9 +335,15 @@ def _resolve_target(lib: Any, target_scope: str, target_id: str) -> dict[str, An
         work_id = row['work_id']
         work_row = db.execute('SELECT data FROM works WHERE id=?', (work_id,)).fetchone()
         indexed_work = json.loads(work_row['data']) if work_row is not None else effective[work_id]
-        blocks = block_records.blocks_for_section(db, target_id, limit=20)
+        section_file_ids = list(
+            dict.fromkeys(
+                b['file_id']
+                for b in block_records.blocks_for_section(db, target_id)
+                if b.get('file_id')
+            )
+        )
     work = effective[work_id]
-    file_ids = [b['file_id'] for b in blocks if b.get('file_id')] or [
+    file_ids = section_file_ids or [
         f['id'] for f in indexed_work.get('files', []) if isinstance(f, dict) and f.get('id')
     ]
     source_hashes = _verify_files_for_hashes(lib, cat, indexed_work, file_ids)
@@ -427,6 +433,8 @@ def _read_witness_events(lib: Any) -> list[dict[str, Any]]:
 
 def _request_fingerprint(cleaned: dict[str, Any]) -> str:
     canonical = {k: v for k, v in cleaned.items() if k != 'request_id'}
+    if 'checked_at' not in canonical:
+        canonical['checked_at'] = None
     return hashlib.sha256(
         json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     ).hexdigest()
@@ -434,7 +442,7 @@ def _request_fingerprint(cleaned: dict[str, Any]) -> str:
 
 def record_page_witness(lib: Any, payload: dict[str, Any]) -> dict[str, Any]:
     """Durably record a same-edition page witness; strictly rejects different editions."""
-    cleaned = validate_witness_payload(payload)
+    cleaned = validate_witness_payload(payload, apply_default_checked_at=False)
     fingerprint = _request_fingerprint(cleaned)
     request_id = cleaned.get('request_id')
     log_path = Path(lib.state) / 'page-witnesses.jsonl'
@@ -459,6 +467,8 @@ def record_page_witness(lib: Any, payload: dict[str, Any]) -> dict[str, Any]:
 
         target_info = _resolve_target(lib, cleaned['target_scope'], cleaned['target_id'])
         _check_work_edition_compatibility(cleaned, target_info)
+        if not cleaned.get('checked_at'):
+            cleaned['checked_at'] = dt.datetime.now(dt.timezone.utc).date().isoformat()
 
         record: dict[str, Any] = {
             'id': uid('witness'),
@@ -483,11 +493,16 @@ def revoke_page_witness(
     *,
     reason: str = '',
     request_id: str | None = None,
+    target_scope: str | None = None,
+    target_id: str | None = None,
 ) -> dict[str, Any]:
     """Append a durable revocation entry for a recorded page witness."""
     cleaned_id = _validate_identifier(witness_id, 'Witness ID')
     cleaned_reason = _validate_multiline(reason, 'Revocation reason', maximum=1000) or 'Revoked by author.'
     cleaned_req = _validate_identifier(request_id, 'Request ID') if request_id else None
+    if target_scope is not None and target_scope not in TARGET_SCOPES:
+        raise ValueError('Choose a passage, selection, reading unit, or section for the page witness.')
+    cleaned_target_id = _validate_identifier(target_id, 'Target ID') if target_id is not None else None
     log_path = Path(lib.state) / 'page-witnesses.jsonl'
 
     with writer(lib.state):
@@ -498,7 +513,12 @@ def revoke_page_witness(
                 None,
             )
             if existing_rev is not None:
-                if existing_rev.get('witness_id') != cleaned_id or existing_rev.get('reason') != cleaned_reason:
+                if (
+                    existing_rev.get('witness_id') != cleaned_id
+                    or existing_rev.get('reason') != cleaned_reason
+                    or (target_scope is not None and existing_rev.get('target_scope') != target_scope)
+                    or (cleaned_target_id is not None and existing_rev.get('target_id') != cleaned_target_id)
+                ):
                     raise ValueError('That request_id was already used for a different page witness revocation.')
                 result = copy.deepcopy(existing_rev)
                 result['idempotent'] = True
@@ -506,6 +526,10 @@ def revoke_page_witness(
         target_rec = next((e for e in events if e.get('action') == 'record' and e.get('id') == cleaned_id), None)
         if target_rec is None:
             raise ValueError('Unknown page witness ID.')
+        if (target_scope is not None and target_rec.get('target_scope') != target_scope) or (
+            cleaned_target_id is not None and target_rec.get('target_id') != cleaned_target_id
+        ):
+            raise ValueError('That page witness belongs to a different target and cannot be revoked from this route.')
         already_revoked = any(
             e.get('action') == 'revoke' and e.get('witness_id') == cleaned_id for e in events
         )
@@ -611,6 +635,8 @@ def resolve_target_witness(
     edition_id: str | None,
     source_hashes: dict[str, str] | list[str],
     targets: list[tuple[str, str]],
+    work: dict[str, Any] | None = None,
+    edits: dict[Any, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Return the active same-edition witness for the first matching target, or ``(None, reason)``."""
     if not targets:
@@ -625,6 +651,9 @@ def resolve_target_witness(
         if w.get('active') is True and w.get('same_edition') is True
     }
     saw_stale = False
+    saw_edition_mismatch = False
+    effective_work = work
+    effective_edits = edits
     for scope, tid in targets:
         if not tid:
             continue
@@ -637,7 +666,22 @@ def resolve_target_witness(
         if not _hashes_match(candidate.get('source_hashes'), source_hashes):
             saw_stale = True
             continue
+        if effective_work is None and hasattr(lib, '_effective') and hasattr(lib, '_catalog'):
+            works_map, loaded_edits = lib._effective(lib._catalog())
+            effective_work = works_map.get(work_id)
+            effective_edits = loaded_edits
+        if isinstance(effective_work, dict):
+            try:
+                _check_work_edition_compatibility(
+                    candidate,
+                    {'work': effective_work, 'edits': effective_edits or {}},
+                )
+            except ValueError:
+                saw_edition_mismatch = True
+                continue
         return candidate, None
+    if saw_edition_mismatch:
+        return None, 'edition_mismatch'
     if saw_stale:
         return None, 'stale_witness'
     return None, None

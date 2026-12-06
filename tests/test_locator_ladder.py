@@ -34,7 +34,7 @@ def _write_epub(
     documents: dict[str, str],
     spine: list[str],
     *,
-    extra_members: dict[str, str] | None = None,
+    extra_members: dict[str, str | bytes] | None = None,
     extra_manifest: str = '',
     spine_attrs: str = '',
 ) -> Path:
@@ -418,7 +418,8 @@ def test_page_witness_survives_rename_and_rebuild_but_rejects_changed_source_and
     assert details['locator_origin'] == 'page_witness'
     assert details['locator_rung'] == 'printed_page'
     assert details['printed_page'] == '114'
-    assert details['page_witness']['witness_identity'] == 'Publisher Search Inside'
+    assert details['page_witness_identity'] == 'Publisher Search Inside'
+    assert details['page_witness_checked_by'] == 'Jordan Reviewer'
     assert 'via page witness' in qv['entry']['summary']
 
     # Rename file and rebuild: same sha256 -> witness stays active!
@@ -632,3 +633,446 @@ def test_witness_jsonl_depth_limit_fails_closed(tmp_path: Path):
     cited = lib.cite(hit['id'])
     assert cited['locator']['origin'] == 'indexed_heading'
     assert any('could not be loaded' in w for w in cited['warnings'])
+
+
+def test_audit_regressions_extract_and_partial_epub_coverage(tmp_path: Path, monkeypatch):
+    # Finding #12: malformed optional NCX emits warning and still extracts spine XHTML; <!ENTITY still fails
+    malformed_ncx_epub = _write_epub(
+        tmp_path / 'bad_ncx.epub',
+        {'chapter1.xhtml': '<h1>Chapter One</h1><p>Readable spine paragraph despite bad NCX.</p>'},
+        ['chapter1.xhtml'],
+        extra_manifest='<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>',
+        spine_attrs=' toc="ncx"',
+        extra_members={'EPUB/toc.ncx': '<ncx><unclosed'},
+    )
+    bad_ncx_ext = extract_file(malformed_ncx_epub)
+    assert any('Readable spine paragraph' in b['text'] for b in bad_ncx_ext['blocks'])
+    assert any('Optional NCX page list' in w for w in bad_ncx_ext['warnings'])
+
+    entity_ncx_epub = _write_epub(
+        tmp_path / 'entity_ncx.epub',
+        {'chapter1.xhtml': '<h1>Chapter One</h1><p>Text.</p>'},
+        ['chapter1.xhtml'],
+        extra_manifest='<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>',
+        spine_attrs=' toc="ncx"',
+        extra_members={'EPUB/toc.ncx': '<!DOCTYPE ncx [<!ENTITY x "1">]><ncx/>'},
+    )
+    with pytest.raises(Exception, match='entity declarations'):
+        extract_file(entity_ncx_epub)
+
+    # Finding #13: <img id="p42"> targeted by page-list keeps image/alt and applies page '42'
+    tiny_png = (
+        b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01'
+        b'\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01'
+        b'\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82'
+    )
+    img_epub = _write_epub(
+        tmp_path / 'img_pagelist.epub',
+        {
+            'nav.xhtml': '<nav epub:type="page-list"><ol><li><a href="chapter1.xhtml#p42">42</a></li></ol></nav>',
+            'chapter1.xhtml': '<h1>Chapter One</h1><p><img id="p42" src="fig1.png" alt="Harbor Map"/></p>',
+        },
+        ['chapter1.xhtml'],
+        extra_manifest='<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="img1" href="fig1.png" media-type="image/png"/>',
+        extra_members={'EPUB/fig1.png': tiny_png},
+    )
+    img_ext = extract_file(img_epub)
+    img_block = next(b for b in img_ext['blocks'] if b.get('image_refs'))
+    assert img_block['image_refs'] == ['EPUB/fig1.png']
+    assert img_block['locator']['page'] == '42'
+    img_item = next(item for item in img_ext['images'] if item['member'] == 'EPUB/fig1.png')
+    assert 'Harbor Map' in img_item['alt_texts']
+
+    # Finding #10 & #6: partial EPUB coverage after rejected marker is unverified; exact selection wins over broader section curation
+    partial_epub = _write_epub(
+        tmp_path / 'partial.epub',
+        {
+            'chapter1.xhtml': (
+                '<h1>Chapter One</h1>'
+                '<span epub:type="pagebreak" title="42"/><p>First page sentence about harbor bells.</p>'
+                '<span epub:type="pagebreak" title="43"/><p>Second page sentence on page forty-three.</p>'
+                '<span epub:type="pagebreak" title="PDF page 9"/><p>Unverified post-rejection tail.</p>'
+            ),
+        },
+        ['chapter1.xhtml'],
+    )
+    root = tmp_path / 'books_partial'
+    epub_dest = root / 'Partial' / 'partial.epub'
+    epub_dest.parent.mkdir(parents=True, exist_ok=True)
+    epub_dest.write_bytes(partial_epub.read_bytes())
+    lib = Library(root)
+    lib.sync(semantic=False)
+    hit = lib.search('harbor bells', engine='exact')['direct'][0]
+    verified_book(lib, hit, title='Partial EPUB', edition='1st ed.', year='2024')
+    cit = lib.cite(hit['id'])
+    assert cit['locator']['rung'] == 'printed_page'
+    assert cit['locator']['origin'] == 'epub_page_markers_partial'
+    assert cit['locator']['partial_coverage'] is True
+    assert cit['locator']['verified'] is False
+    assert any('incomplete' in w for w in cit['warnings'])
+
+    # Complete selection on page 43 inside a section curated with '42–43' still cites '43'
+    clean_epub = _write_epub(
+        tmp_path / 'sel_vs_bib.epub',
+        {
+            'chapter1.xhtml': (
+                '<h1>Chapter One</h1>'
+                '<span epub:type="pagebreak" title="42"/><p>Opening sentence on page forty-two.</p>'
+                '<span epub:type="pagebreak" title="43"/><p>Narrower selection on page forty-three.</p>'
+            ),
+        },
+        ['chapter1.xhtml'],
+    )
+    root2 = tmp_path / 'books_sel'
+    dest2 = root2 / 'SelBook' / 'sel.epub'
+    dest2.parent.mkdir(parents=True, exist_ok=True)
+    dest2.write_bytes(clean_epub.read_bytes())
+    lib2 = Library(root2)
+    lib2.sync(semantic=False)
+    hit2 = lib2.search('forty-two', engine='exact')['direct'][0]
+    verified_book(lib2, hit2, title='Selection Priority', edition='1st ed.', year='2024')
+    lib2.annotate(
+        hit2['section_id'],
+        {
+            'field': 'bibliography',
+            'value': {'locator': {'type': 'page', 'value': '42–43', 'verified': True, 'evidence': 'Section page range.'}},
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Section page range.',
+        },
+    )
+    unit_id, unit_blocks = install_unit(lib2, hit2['work_id'], [hit2['section_id']], unit_id='unit_sel_43')
+    p43_block = next(b for b in unit_blocks if 'forty-three' in b['text'])
+    sel43 = create_selection(lib2, unit_id, [source_range(p43_block, 0, len(p43_block['text']))])
+    sel_cit = cite_selection(lib2, sel43['id'])
+    assert sel_cit['locator']['origin'] == 'source_page_markers'
+    assert sel_cit['locator']['value'] == '43'
+
+    # Finding #5: cached EXTRACT_VERSION='2' extraction upgrades automatically to v3
+    from book_library import service as service_mod
+    assert service_mod.EXTRACT_VERSION == '3'
+    upgrade_epub = _write_epub(
+        tmp_path / 'upgrade.epub',
+        {
+            'nav.xhtml': '<nav role="doc-pagelist"><ol><li><a href="chapter1.xhtml#p88">88</a></li></ol></nav>',
+            'chapter1.xhtml': '<h1>Chapter One</h1><p id="p88">Doc-pagelist target paragraph.</p>',
+        },
+        ['chapter1.xhtml'],
+        extra_manifest='<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>',
+    )
+    root3 = tmp_path / 'books_upgrade'
+    dest3 = root3 / 'Upgrade' / 'book.epub'
+    dest3.parent.mkdir(parents=True, exist_ok=True)
+    dest3.write_bytes(upgrade_epub.read_bytes())
+    monkeypatch.setattr(service_mod, 'EXTRACT_VERSION', '2')
+    lib_v2 = Library(root3)
+    lib_v2.sync(semantic=False)
+    monkeypatch.setattr(service_mod, 'EXTRACT_VERSION', '3')
+    lib_v3 = Library(root3)
+    lib_v3.sync(semantic=False)
+    hit3 = lib_v3.search('Doc-pagelist target', engine='exact')['direct'][0]
+    assert lib_v3.cite(hit3['id'])['locator']['value'] == '88'
+
+
+def test_audit_regressions_witness_scopes_edition_files_and_midnight_idempotency(tmp_path: Path, monkeypatch):
+    from book_library import page_witness as pw_mod
+
+    # 1. Findings #7 & #17: midnight UTC rollover idempotency + live edition mismatch recheck
+    root = tmp_path / 'books'
+    doc_a = docx(
+        root / 'Multi' / 'a_part1.docx',
+        [('Heading1', 'Chapter One'), *[f'Paragraph {i} in chapter one.' for i in range(25)]],
+    )
+    lib = seed(root, [{'title': 'Witness Scope Test', 'author': 'A. Writer', 'paths': [doc_a]}])
+    hit = lib.search('Paragraph 1 in chapter one', engine='exact')['direct'][0]
+    verified_book(lib, hit, title='Witness Scope Test', edition='1st ed.', year='2024')
+
+    real_dt = pw_mod.dt
+
+    class _MidnightDt:
+        dates = [real_dt.date(2026, 12, 5), real_dt.date(2026, 12, 6)]
+        idx = 0
+
+        class timezone:
+            utc = real_dt.timezone.utc
+
+        class date:
+            fromisoformat = real_dt.date.fromisoformat
+
+        class datetime:
+            fromisoformat = real_dt.datetime.fromisoformat
+
+            @classmethod
+            def now(cls, tz=None):
+                d = _MidnightDt.dates[min(_MidnightDt.idx, len(_MidnightDt.dates) - 1)]
+                _MidnightDt.idx += 1
+                return real_dt.datetime(d.year, d.month, d.day, 23, 59, tzinfo=tz)
+
+    monkeypatch.setattr(pw_mod, 'dt', _MidnightDt)
+    first_w = record_page_witness(
+        lib,
+        {
+            'target_scope': 'passage',
+            'target_id': hit['id'],
+            'page': '77',
+            'witness_identity': 'Logos Midnight Copy',
+            'witness_kind': 'logos',
+            'edition_evidence': 'Same 2024 1st edition.',
+            'witness_edition': '1st ed.',
+            'witness_year': '2024',
+            'same_edition': True,
+            'checked_by': 'Jordan Reviewer',
+            'request_id': 'req_midnight_1',
+        },
+    )
+    replay_w = record_page_witness(
+        lib,
+        {
+            'target_scope': 'passage',
+            'target_id': hit['id'],
+            'page': '77',
+            'witness_identity': 'Logos Midnight Copy',
+            'witness_kind': 'logos',
+            'edition_evidence': 'Same 2024 1st edition.',
+            'witness_edition': '1st ed.',
+            'witness_year': '2024',
+            'same_edition': True,
+            'checked_by': 'Jordan Reviewer',
+            'request_id': 'req_midnight_1',
+        },
+    )
+    assert replay_w['idempotent'] is True
+    assert replay_w['checked_at'] == '2026-12-05'
+
+    # Updating bibliography to 2nd ed. invalidates live resolution of 1st ed. witness
+    lib.annotate(
+        hit['work_id'],
+        {
+            'field': 'bibliography',
+            'value': {'edition': '2nd ed.'},
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Edition corrected to 2nd ed.',
+        },
+    )
+    mismatched_cite = lib.cite(hit['id'])
+    assert mismatched_cite['locator']['origin'] != 'page_witness'
+    assert any('no longer matches the current edition metadata' in w for w in mismatched_cite['warnings'])
+
+    # 2. Findings #8 & #14: multi-section unit does not stretch root-section witness; cross-scope HTTP revoke blocked
+    root2 = tmp_path / 'books_multi'
+    doc_multi = docx(
+        root2 / 'MultiSec' / 'book.docx',
+        [
+            ('Heading1', 'Chapter One'),
+            'Root section opening prose.',
+            ('Heading2', 'Subordinate Section'),
+            'Subordinate section continuation prose.',
+        ],
+    )
+    lib2 = seed(root2, [{'title': 'Multi Section Book', 'author': 'B. Writer', 'paths': [doc_multi]}])
+    hit_root = lib2.search('Root section opening', engine='exact')['direct'][0]
+    hit_sub = lib2.search('Subordinate section continuation', engine='exact')['direct'][0]
+    verified_book(lib2, hit_root, title='Multi Section Book', edition='1st ed.', year='2024')
+    sec_witness = lib2.record_page_witness({
+        'target_scope': 'section',
+        'target_id': hit_root['section_id'],
+        'page': '51',
+        'witness_identity': 'Logos Copy',
+        'witness_kind': 'logos',
+        'edition_evidence': 'Matched chapter one print edition.',
+        'same_edition': True,
+        'checked_by': 'Jordan Reviewer',
+        'checked_at': '2026-12-05',
+    })
+    unit_id, unit_blocks = install_unit(
+        lib2,
+        hit_root['work_id'],
+        [hit_root['section_id'], hit_sub['section_id']],
+        unit_id='unit_multi_sec',
+    )
+    assert hit_sub['section_id'] != hit_root['section_id']
+    unit_cit = cite_unit(lib2, unit_id)
+    assert unit_cit['locator']['origin'] != 'page_witness'
+    assert any('not stretched across subordinate sections' in w for w in unit_cit['warnings'])
+
+    with TestClient(create_app(lib2, enable_intake_worker=False), base_url=ORIGIN) as client:
+        wrong_scope = _csrf_post(
+            client,
+            f"/cite/{hit_root['id']}/page-witness/revoke",
+            {'witness_id': sec_witness['id'], 'reason': 'Cross-scope attempt'},
+        )
+        assert wrong_scope.status_code == 400
+        assert 'different target' in wrong_scope.json()['error']
+
+    # 3. Finding #9: single-component selection still applies selection-scoped witness
+    sel = create_selection(lib2, unit_id, [source_range(unit_blocks[1], 0, len(unit_blocks[1]['text']))])
+    lib2.annotate(
+        hit_root['id'],
+        {
+            'field': 'segments',
+            'value': [
+                {
+                    'first_block_id': unit_blocks[0]['id'],
+                    'last_block_id': unit_blocks[1]['id'],
+                    'text_type': 'commentary',
+                    'attribution': 'Segment Author',
+                    'bibliography': {'type': 'chapter', 'title': 'Component Essay'},
+                }
+            ],
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Confirmed component credit.',
+        },
+    )
+    lib2.record_page_witness({
+        'target_scope': 'selection',
+        'target_id': sel['id'],
+        'page': '89',
+        'witness_identity': 'Print Desk Copy',
+        'witness_kind': 'print_copy',
+        'edition_evidence': 'Verified 1st ed. page 89.',
+        'same_edition': True,
+        'checked_by': 'Jordan Reviewer',
+        'checked_at': '2026-12-05',
+    })
+    comp_sel_cit = cite_selection(lib2, sel['id'])
+    assert comp_sel_cit['locator']['origin'] == 'page_witness'
+    assert comp_sel_cit['locator']['value'] == '89'
+
+
+def test_audit_regressions_section_all_files_agent_bounds_and_redactions(tmp_path: Path, monkeypatch):
+    # Finding #11: section with >20 blocks spanning multiple files captures ALL contributing file hashes
+    root = tmp_path / 'books_sec_files'
+    f1 = docx(
+        root / 'SecFiles' / '01_part.docx',
+        [('Heading1', 'Chapter One'), *[f'Part one paragraph {i}.' for i in range(25)]],
+    )
+    f2 = docx(
+        root / 'SecFiles' / '02_part.docx',
+        ['Continuation paragraph in second file.'],
+    )
+    lib = seed(root, [{'title': 'Split Volume', 'author': 'C. Writer', 'paths': [f1, f2]}])
+    hit2 = lib.search('Continuation paragraph in second file', engine='exact')['direct'][0]
+    sec_w = lib.record_page_witness({
+        'target_scope': 'section',
+        'target_id': hit2['section_id'],
+        'page': '15–16',
+        'witness_identity': 'Logos Split Vol',
+        'witness_kind': 'logos',
+        'edition_evidence': 'Matched combined section.',
+        'same_edition': True,
+        'checked_by': 'Jordan Reviewer',
+        'checked_at': '2026-12-05',
+    })
+    assert len(sec_w['source_hashes']) == 2
+
+    # Findings #1, #2, #3, #4: work-record redactions + exports + agent bounds on list & cite & work-record
+    root_b = tmp_path / 'books_agent'
+    src = docx(
+        root_b / 'Bounded' / 'book.docx',
+        [('Heading1', 'Chapter One'), 'Confidential private volume passage wording for locator tests.'],
+    )
+    lib_b = seed(root_b, [{'title': 'Confidential Volume Title', 'author': 'D. Author', 'paths': [src]}])
+    hit_b = lib_b.search('Confidential private volume', engine='exact')['direct'][0]
+    verified_book(lib_b, hit_b, title='Confidential Volume Title', edition='1st ed.', year='2024')
+    lib_b.set_ai_permission(hit_b['work_id'], 'local_only', reason='Local only fixture.')
+    long_ev = 'EVIDENCE_' + ('X' * 500)
+    long_notes = 'NOTES_' + ('Y' * 500)
+    lib_b.record_page_witness({
+        'target_scope': 'passage',
+        'target_id': hit_b['id'],
+        'page': '64',
+        'witness_identity': 'Logos Restricted Copy',
+        'witness_kind': 'logos',
+        'edition_evidence': long_ev,
+        'notes': long_notes,
+        'same_edition': True,
+        'checked_by': 'Jordan Reviewer',
+        'checked_at': '2026-12-05',
+    })
+    proj = lib_b.create_project(
+        title='Agent Policy Witness Project',
+        work_record_enabled=True,
+        ai_policy_restrictions={'max_excerpt_chars': 100},
+    )
+
+    # #2: page-witness list enforces CLI --project/--agent-name bounds on edition_evidence and notes
+    list_args = cli.parser().parse_args([
+        '--root', str(root_b),
+        'page-witness', 'list',
+        '--passage', hit_b['id'],
+        '--project', proj['id'],
+        '--agent-name', 'bound-agent',
+        '--json',
+    ])
+    listed_bounded = cli.run(list_args)
+    assert listed_bounded['bounded'] is True
+    w_item = listed_bounded['witnesses'][0]
+    assert w_item['bounded'] is True
+    assert len(w_item['edition_evidence']) + len(w_item['notes']) <= 100
+
+    # #2 refusal under forbid_all_ai
+    proj_forbid = lib_b.create_project(
+        title='Forbidden Project',
+        ai_policy_restrictions={'forbid_all_ai': True},
+    )
+    forbid_args = cli.parser().parse_args([
+        '--root', str(root_b),
+        'page-witness', 'list',
+        '--passage', hit_b['id'],
+        '--project', proj_forbid['id'],
+        '--agent-name', 'bound-agent',
+        '--json',
+    ])
+    with pytest.raises(ValueError, match='forbids|prohibits|refused|forbid_all_ai'):
+        cli.run(forbid_args)
+
+    # #3: cite under agent bounds clips nested locator.witness.edition_evidence and notes across all 3 copies
+    cite_proc = subprocess.run(
+        [
+            sys.executable, '-m', 'book_library.cli',
+            '--root', str(root_b),
+            'cite', hit_b['id'],
+            '--project', proj['id'],
+            '--agent-name', 'bound-agent',
+            '--json',
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cite_proc.returncode == 0, cite_proc.stderr
+    bounded_cite = json.loads(cite_proc.stdout)
+    for loc_obj in (
+        bounded_cite['locator'],
+        bounded_cite['metadata']['locator'],
+        bounded_cite['source_identity']['locator'],
+    ):
+        assert len(loc_obj['witness']['edition_evidence']) <= 100
+        assert len(loc_obj['witness']['notes']) <= 100
+
+    # #1 & #4: witnessed quotation verification with redacted work_title & details.page_witness_edition_evidence
+    qv = lib_b.record_quotation_verification(proj['id'], passage_id=hit_b['id'])
+    eid = qv['entry']['entry_id']
+    lib_b.redact_work_record_entry(proj['id'], entry_id=eid, field='details.work_title', start=0, end=12, reason='Hide title')
+    lib_b.redact_work_record_entry(proj['id'], entry_id=eid, field='details.page_witness_edition_evidence', start=0, end=9, reason='Hide marker')
+    md_out = lib_b.export_work_record(proj['id'], fmt='markdown')['content']
+    html_out = lib_b.export_work_record(proj['id'], fmt='html')['content']
+    assert 'Verified quotation and citation for passage in Confidential Volume Title' not in md_out
+    assert 'Verified quotation and citation for passage in Confidential Volume Title' not in html_out
+    assert '(p. 64 via page witness)' in md_out
+    assert '(p. 64 via page witness)' in html_out
+    assert 'EVIDENCE_' not in md_out and 'EVIDENCE_' not in html_out
+    assert 'class="redaction-marker"' in html_out
+
+    # #4: Agent work-record CLI read bounds details.page_witness_edition_evidence within excerpt budget
+    monkeypatch.setenv('LIBRARY_AGENT_NAME', 'bound-agent')
+    wr_args = cli.parser().parse_args([
+        '--root', str(root_b),
+        'work-record', 'show', proj['id'],
+        '--json',
+    ])
+    wr_bounded = cli.run(wr_args)
+    qv_entry = next(e for e in wr_bounded['entries'] if e['entry_id'] == eid)
+    assert len(qv_entry['details']['page_witness_edition_evidence']) <= 100

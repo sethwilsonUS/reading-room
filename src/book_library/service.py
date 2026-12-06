@@ -8,7 +8,7 @@ from .install_defaults import default_library_root
 
 FACETS = {'subjects','disciplines','themes','motifs','questions','forms','people','places','works','artworks','biblical_references','periods','cultures','traditions','media','approaches'}
 STOP = set('a an the of for to in on with and or is are was were how what which who why when does do can about from by into as that this me find show passages passage book books discuss discussion'.split())
-EXTRACT_VERSION = '2'
+EXTRACT_VERSION = '3'
 INDEX_VERSION = '8'  # Per-book incremental exact shards.
 
 
@@ -2696,9 +2696,16 @@ class Library:
         from .page_witness import record_page_witness
         return record_page_witness(self,payload)
 
-    def revoke_page_witness(self,witness_id,*,reason='',request_id=None):
+    def revoke_page_witness(self,witness_id,*,reason='',request_id=None,target_scope=None,target_id=None):
         from .page_witness import revoke_page_witness
-        return revoke_page_witness(self,witness_id,reason=reason,request_id=request_id)
+        return revoke_page_witness(
+            self,
+            witness_id,
+            reason=reason,
+            request_id=request_id,
+            target_scope=target_scope,
+            target_id=target_id,
+        )
 
     def page_witnesses(self,*,work_id=None,target_scope=None,target_id=None,include_revoked=False):
         from .page_witness import list_page_witnesses
