@@ -1,96 +1,158 @@
 # ADR 0011: Complete, tamper-evident work records for projects
 
-Status: accepted
+Status: accepted (amended to reflect [ADR 0015](0015-local-snapshot-diff-proofreading-byo-agent.md) and [ADR 0016](0016-agent-ready-local-cli-instead-of-stdio-mcp.md))
 
-SMU's required syllabus statement directs students to keep timestamped records of
-AI chats and agentic AI work and warns that credit may be lost if they cannot be
-produced. SMU's honor-code guidance treats deleting AI histories to conceal use as
-impeding an investigation. A record of AI assistance alone, however, documents what
-the author did not do while leaving the author's own work implicit. The planned
-project work record (not yet implemented in this release) will therefore give the
-author's work and the AI assistance equal standing, and present the author's work
-first.
+## Context
 
-The same evidence is valuable outside coursework, for example when a church asks how
-a lesson was prepared or when a published article discloses AI assistance. The work
-record will therefore be built as a reusable component with its own interface rather
-than a course-only feature. It will be on by default for course projects and can be
-enabled for any other project or series. Google Docs is the intended writing surface
-throughout. The Reading Room will be the component's first producer, not its only
-one.
+Required course syllabus statements can direct students to keep timestamped records of
+AI chats and agentic AI work and warn that credit may be lost if those records cannot
+be produced, while honor-code guidance can treat deleting AI histories to conceal use
+as impeding an investigation. A record of AI assistance alone, however, documents what
+the author did not do while leaving the author's own work implicit. The **project work
+record** therefore gives the author's work and the AI assistance equal standing, and
+presents the author's work first.
+
+The same evidence is valuable outside coursework, for example when a congregation or
+editor asks how a lesson or article was prepared or when a published piece discloses AI
+assistance. The work record is built as a standalone, reusable component
+(`book_library.work_record`) with its own schema and interface rather than a
+course-only feature. It is on by default for course projects and can be enabled for any
+other project or series. Writing stays in the author's chosen editor (such as Google
+Docs or local Word/Markdown), with local `.docx`/`.md` exports checked and proofread
+before submission and the actually submitted `.docx` or `.pdf` export sealed locally
+([ADR 0015](0015-local-snapshot-diff-proofreading-byo-agent.md)).
+The Reading Room's CLI, web interface, and Agent CLI ([ADR 0016](0016-agent-ready-local-cli-instead-of-stdio-mcp.md))
+are its primary producers, while external tools and scripts can write to the same
+format.
+
+## Implementation status
+
+- **Delivered in this release:** standalone hash-chained `work_record` package,
+  course-default governance and configurable retention with explicit confirmed deletion,
+  explicit author library actions (`mark-read`, selections, quotation and citation
+  verifications, notes, and manual AI entries), attributed Agent CLI logging across
+  local agent hosts, whole byte-identical Antigravity and Codex conversation imports
+  linked across projects, visible chained export redactions (global or export-scoped),
+  and screen-reader-friendly HTML and Markdown timeline exports presenting the author's
+  work first.
+- **Planned (not yet implemented in this release):** structured **Work notes** (including
+  agent-dictated notes held in a pending-confirmation state), byte-identical **Evidence
+  attachments**, local `.docx`/`.md` snapshot-and-diff proofreading reconciliation
+  ([ADR 0015](0015-local-snapshot-diff-proofreading-byo-agent.md)), lean pre-submission
+  checks, local offline **Submission seals** on `.docx`/`.pdf` submission exports, and
+  paste-ready **Record fingerprints**.
 
 ## Decision
 
 The author's work:
 
-- Archive the document's available version history at each pre-submission check
-  (revision times, authors, and revision text where export is available) and derive a
-  drafting timeline: sessions, dates, and growth of the draft. Because the Google
-  Drive API can omit or merge older revisions on frequently edited documents, and
-  deleting the Google Doc before archiving makes its history unavailable, mark the
-  archived history and derived timeline as potentially incomplete rather than
-  complete authorship evidence.
-- Measure the origin of the final text by distinguishing the author's revisions from
-  accepted proofreader suggestions, labelled as a measure of textual origin, not of
-  ideas or argument.
-- Attribute every library action to its actor, the author or a named agent. Record
-  the author's own reading, read-aloud sessions, selections, verifications, and notes
-  for the project.
-- Record the author's editorial decisions: each AI suggestion accepted, rejected, or
-  rewritten, and each acknowledgment with its reason.
+- Attribute every library action to its actor, the author or a named agent. Record the
+  author's own reading, read-aloud sessions, selections, verifications, and notes for
+  the project.
+- Record human work outside the Reading Room—such as reading physical books, outlining,
+  or offline drafting—as explicit **Work notes** (planned). When a Work note is dictated
+  through an agent, store it in a **pending-confirmation** state until the author
+  explicitly confirms or dismisses it, so unconfirmed agent transcription is never
+  presented as confirmed author work.
+- Record pre-pass `.docx`/`.md` **draft snapshots** and compare final exported drafts
+  against structured proofreading proposals to record the author's **editorial
+  decisions**—each proposed AI edit accepted, rejected, or rewritten, and each
+  acknowledgment with its reason, keeping ambiguous diff matches provisional until
+  confirmed by the author ([ADR 0015](0015-local-snapshot-diff-proofreading-byo-agent.md),
+  planned).
+- Never classify assistive technology (such as screen readers, magnifiers,
+  text-to-speech, or accessibility dictation) as AI assistance.
 
 The AI assistance:
 
-- Capture agent library actions (searches, reads, selections, citation drafts) with
-  the declaring project at the time they occur.
-- Import linked conversations unchanged and whole, so the author's prompts and
+- Capture attributed Agent CLI actions (searches, reads, selections, citation drafts,
+  and policy refusals) with the declaring project at the time they occur
+  ([ADR 0016](0016-agent-ready-local-cli-instead-of-stdio-mcp.md)).
+- Import supported agent conversations unchanged and whole, so the author's prompts and
   direction are preserved alongside the responses. A conversation that also covers
   other work is retained entire and may be linked to several projects; it is never
   silently excerpted.
-- Record AI proofreading and copy-editing as AI revisions: the draft before and
-  after, the specific changes, and the author's decision on each, linked to the
-  conversation that produced them. Editing tools that leave no importable trace,
-  including Gemini editing inside Google Docs, whose version history does not
-  distinguish it from the author's typing, require a manual entry.
+- Preserve external chats, process logs, and receipts from platforms without a
+  dedicated importer as byte-identical **Evidence attachments** (planned), without
+  fragile per-vendor scraping or silent excerpting.
+- Record local bring-your-own-agent proofreading and copy-editing as **AI revisions**
+  ([ADR 0015](0015-local-snapshot-diff-proofreading-byo-agent.md), planned): the
+  `.docx`/`.md` draft snapshot before and after, the structured edit proposals, and the
+  author's decision on each, linked to the session or conversation that produced them.
+  Uncaptured editing tools that leave no importable record require a **Manual AI entry**
+  or an **Evidence attachment**.
 
 Integrity, retention, and export:
 
-- Chain entries so later alteration is detectable. Links, unlinks, manual entries,
-  and redactions are themselves recorded entries.
+- Chain entries with SHA-256 hashes so later alteration, deletion, or reordering is
+  detectable. Links, unlinks, confirmations, dismissals, manual entries, and redactions
+  are themselves recorded entries.
 - Permit redaction for export only as a visible, recorded redaction; the original
   remains in the record.
-- On submission, create a submission seal: a fingerprint of the submitted file and
-  the record's state at that moment.
+- On `.docx` or `.pdf` submission export, create a local offline **Submission seal**
+  (planned): a SHA-256 fingerprint of the actually submitted `.docx` or `.pdf` file
+  together with the work record's state at that moment.
+- Generate paste-ready **Record fingerprints** (planned) so the author can anchor the
+  record's state in external systems without network calls from the library.
 - Never delete records automatically. For course projects, retain them at least
   through the end of the term and any appeal period. Deletion is always an explicit
   user act.
-- Export in this order: a process summary of the author's work (drafting timeline,
-  textual origin, research, and decisions), then the AI assistance, then the complete
-  evidence appendix. The draft disclosure opens with an evidence-based authorship
+- Export in this order: a process summary of the author's work (research, work notes,
+  draft snapshots, and editorial decisions), then the AI assistance, then the complete
+  evidence appendix. Any draft disclosure opens with an evidence-based authorship
   statement and then describes the AI assistance; the author finalizes its wording.
   Exports are readable with a screen reader.
-- Keep the component's interface independent of library internals, so that writing
-  pipelines and agents outside the Reading Room can record into it.
+- Keep the component's interface independent of library internals so local writing tools,
+  scripts, and agents can record into the same format without coupling to Reading Room
+  storage internals.
+
+## Trust model
+
+- **Tamper-evident, not tamper-proof:** The work record uses an unkeyed SHA-256 hash
+  chain. Once a fingerprint or checkpoint is known, the chain detects altered, removed,
+  or reordered entries, but on its own it cannot prove when the record was created or
+  that the entire chain was not rebuilt from scratch.
+- **Evidence of diligence, not proof that no AI was used:** The record documents the
+  author's recorded work, decisions, and disclosed AI assistance; it cannot prove that
+  no unrecorded AI was used outside the record, nor can it establish where ideas
+  originated.
+- **Independent time via planned Record fingerprints:** Independent timing comes from
+  planned **Record fingerprints** that the author pastes into external systems with
+  their own clocks (such as a learning-management-system submission comment or an email).
+  This keeps sealing and verification wholly offline and avoids external timestamping
+  services unless needed later ([deferred work](../deferred.md)).
+- **Author-controlled disclosure:** The author keeps the work record's contents in
+  private local storage and reveals them only when asked. Sharing or pasting a
+  fingerprint reveals no record contents.
+- **Honest status scope:** **Record fingerprints**, **Work notes** (including
+  agent-dictated pending confirmation), **Evidence attachments**, local snapshot-and-diff
+  proofreading reconciliation, and local `.docx`/`.pdf` **Submission seals** remain
+  **planned** until implemented in subsequent releases.
 
 ## Considered options
 
 - An AI-only log: rejected because it documents assistance without documenting
-  authorship, which is what an instructor's question is ultimately about.
-- Summaries instead of transcripts: rejected because the requirement concerns the
-  chats themselves, and summaries are only as reliable as their summarizer.
-- Relying on each application's own history: rejected because those histories are
-  scattered, may be pruned by the application, and cannot show they are complete.
+  authorship, which is what process and authorship questions are ultimately about.
+- Summaries instead of transcripts or byte-identical attachments: rejected because
+  disclosures often concern the prompts and responses themselves, and summaries are
+  only as reliable as their summarizer.
+- Relying on each application's own history or scraping remote Drive revision lists:
+  rejected because external histories are scattered, may omit or merge older revisions,
+  and cannot show completeness on their own.
+- Networked cryptographic timestamping (RFC 3161 / OpenTimestamps) at launch: deferred
+  in favor of offline pasted Record fingerprints ([deferred work](../deferred.md)).
 
 ## Consequences
 
-Once implemented, records will consume storage and contain private material, including
-the author's reading activity for recorded projects, so they will stay in private
-state, be included in backups, and never enter public reports. Reading activity will
-be recorded only within projects that have the record enabled. Agents will have to
-declare the active project for automatic capture; unlinked work will need to be
-linked afterwards, and the linking will be visible in the record. Projects that have
-not enabled the record will keep the lighter research-use history. The record
-evidences process rather than complete authorship: Drive revision lists can omit or
-merge older revisions (and deleting a Google Doc before archiving removes its
-history), the record cannot prove the origin of ideas, and its drafting timeline and
-textual-origin measure will be presented with those limits.
+- Records consume private storage and contain sensitive process data (including reading
+  activity and notes for recorded projects), so they stay in private local state, are
+  included in backups, and never enter public repositories or reports.
+- Reading activity is recorded only within projects that have the work record enabled.
+- Agents must declare the active project (`--project` / `LIBRARY_PROJECT`) and agent
+  identity (`--agent-name` / `LIBRARY_AGENT_NAME`) for automatic capture; unlinked work
+  must be linked or recorded afterwards, and linking is visible in the record. Projects
+  without the work record enabled keep only the lighter research-use history.
+- The record evidences diligence and recorded process rather than complete authorship or
+  idea origin: external drafting and offline work are visible only to the extent the
+  author records them via **Work notes**, **draft snapshots**, **Evidence attachments**,
+  or **Manual AI entries**, and exports state those limits plainly.

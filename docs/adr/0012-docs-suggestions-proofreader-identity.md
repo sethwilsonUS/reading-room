@@ -1,6 +1,8 @@
 # ADR 0012: Google Docs suggestions from a dedicated proofreader identity
 
-Status: accepted
+Status: superseded by ADR-0015
+
+Superseded by [ADR 0015: Local snapshot-and-diff proofreading via bring-your-own agent](0015-local-snapshot-diff-proofreading-byo-agent.md).
 
 Course papers and other recorded writing, such as lessons and articles, are written in
 Google Docs, the author's preferred and most reliable editor. Writing stays there; the

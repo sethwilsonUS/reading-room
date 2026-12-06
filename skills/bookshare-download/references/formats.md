@@ -3,10 +3,12 @@
 The goal is reliable local retrieval of passages with context and locators.
 Token savings come from focused reading, not from a file extension by itself.
 
-- **EPUB:** Default when the available text editions appear comparable. Often a
-  single package with structured XHTML, metadata, navigation, chapter order,
-  notes, and images. Inspect the actual text and spine; do not assume every
-  export has good structure or all illustrations. Keep the EPUB as received.
+- **EPUB:** Default when the available text editions appear comparable, preferring an
+  EPUB edition carrying explicit print page markers when available and comparable
+  without downloading duplicate formats or queueing re-acquisitions solely for
+  pagination. Often a single package with structured XHTML, metadata, navigation,
+  chapter order, notes, and images. Inspect the actual text and spine; do not assume
+  every export has good structure or all illustrations. Keep the EPUB as received.
 - **Word/DOCX:** Strong choice when available and more useful for this title,
   especially for usable paragraphs, headings, notes, or tables. Bookshare may
   deliver a ZIP of numbered parts. Preserve every part, inspect boundaries,

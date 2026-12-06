@@ -1,6 +1,8 @@
 # ADR 0013: Local stdio MCP server as the agent interface
 
-Status: accepted
+Status: superseded by ADR-0016
+
+Superseded by [ADR 0016: Agent-ready local CLI instead of stdio MCP server](0016-agent-ready-local-cli-instead-of-stdio-mcp.md).
 
 Agents need one checkpoint through which project scope, work-record capture, source
 AI-processing permission, and quotation receipts are applied consistently. The

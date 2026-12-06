@@ -35,9 +35,11 @@ edition or existing file; keep distinct editions clearly labeled when requested.
 
 Read [format and acquisition guidance](references/formats.md). Prefer a usable
 text format that preserves useful structure, notes, and images. EPUB is the
-default when EPUB and Word appear comparable; Word is equally valid when it
-better preserves the needed content or is the available usable option. Avoid
-conversion and duplicate-format downloads without a concrete benefit.
+default when EPUB and Word appear comparable—preferring an EPUB edition that carries
+explicit print page markers when available and comparable; Word is equally valid when
+it better preserves the needed content or is the available usable option. Avoid
+conversion and duplicate-format downloads without a concrete benefit, and do not
+queue re-acquisitions solely to chase pagination.
 
 Prefer a suitable available Bookshare connector; otherwise use supported
 browser tools and the user's signed-in session, honoring the chosen browser.
