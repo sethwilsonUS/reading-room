@@ -5,7 +5,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const REPO_ROOT = path.resolve(process.cwd(), '..');
+const REPO_ROOT = fs.existsSync(path.join(process.cwd(), 'examples', 'work-record-verifier.html'))
+  ? process.cwd()
+  : path.resolve(process.cwd(), '..');
 const VERIFIER_HTML_PATH = path.join(REPO_ROOT, 'examples', 'work-record-verifier.html');
 const VECTORS_PATH = path.join(REPO_ROOT, 'tests', 'vectors', 'work_record_bundle_vectors.json');
 
@@ -385,6 +387,18 @@ test('file:// bundle verifier HTML passes CSP, accessibility, pure-JS SHA-256 fa
     const cliVec = runCliVerifyBundle(vecDir, vec.fingerprint || '');
     expect(cliVec.valid, `cli-parity-${vec.id}`).toBe(vec.expected_valid);
   }
+
+  // 6b. Selecting a corrupt/non-UTF-8 manifest after a valid bundle clears stale results and rejects verify button bypass.
+  await fpInput.fill('');
+  await folderInput.setInputFiles(bundles.validDir);
+  await expect(liveRegion).toContainText('PASS — Bundle verified intact');
+  const badUtf8Dir = path.join(workDir, 'bad-utf8-bundle');
+  fs.mkdirSync(badUtf8Dir, { recursive: true });
+  fs.writeFileSync(path.join(badUtf8Dir, 'manifest.json'), Buffer.from([0xff, 0xfe, 0x00]));
+  await folderInput.setInputFiles(badUtf8Dir);
+  await expect(liveRegion).toContainText('Verification error:');
+  await expect(page.locator('#results-root')).not.toContainText('PASS — Bundle verified intact');
+  await expect(page.locator('#files-hint')).toContainText('flat bundles');
 
   // 7. Pure-JS SHA-256 fallback in a second file:// page where crypto.subtle is withheld!
   const fallbackPage = await context.newPage();

@@ -139,6 +139,8 @@ _ISSUE_CAUSE_MAP: dict[str, str] = {
     'invalid_entry_payload': 'altered',
     'record_id_mismatch': 'altered',
     'entry_metadata_mismatch': 'altered',
+    'invalid_entry_id': 'altered',
+    'duplicate_entry_id': 'altered',
     'entry_hash_mismatch': 'altered',
     'head_count_mismatch': 'missing',
     'head_hash_mismatch': 'altered',
@@ -160,6 +162,8 @@ _ISSUE_CAUSE_MAP: dict[str, str] = {
     'invalid_export_scope': 'altered',
     'unjustified_redaction_gap': 'altered',
     'redaction_ids_mismatch': 'altered',
+    'unapplied_entry_redaction': 'altered',
+    'unreadable_bundle': 'altered',
     'invalid_attachments_list': 'altered',
     'invalid_attachment_entry': 'altered',
     'duplicate_attachment_metadata': 'altered',
@@ -213,6 +217,8 @@ _CHAIN_ISSUE_CODES: frozenset[str] = frozenset({
     'invalid_entry_payload',
     'record_id_mismatch',
     'entry_metadata_mismatch',
+    'invalid_entry_id',
+    'duplicate_entry_id',
     'entry_hash_mismatch',
     'head_count_mismatch',
     'head_hash_mismatch',
@@ -223,6 +229,7 @@ _CHAIN_ISSUE_CODES: frozenset[str] = frozenset({
     'invalid_export_scope',
     'unjustified_redaction_gap',
     'redaction_ids_mismatch',
+    'unapplied_entry_redaction',
 })
 
 _FILENAME_SLUG_RE = re.compile(r'[^a-z0-9]+')
@@ -2481,14 +2488,33 @@ def _attach_issue_causes(issues: Sequence[Mapping[str, Any]]) -> list[dict[str, 
     return out
 
 
-def _build_missing_manifest_result(message: str) -> dict[str, Any]:
-    issues = [{'code': 'missing_manifest', 'cause': 'missing', 'message': message}]
+def build_bundle_failure_result(
+    code: str,
+    cause: str,
+    message: str,
+    *,
+    not_checked_items: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build a structured 7-section FAIL verification result for missing or unreadable bundles."""
+    issues = [{'code': code, 'cause': cause, 'message': message}]
+    not_checked = (
+        [dict(item) for item in not_checked_items]
+        if not_checked_items is not None
+        else [
+            {
+                'kind': 'unreadable_bundle' if cause != 'missing' else 'missing_file',
+                'cause': cause,
+                'reason': message,
+            }
+        ]
+    )
     report = {
         'overall': {
             'verdict': 'FAIL',
-            'headline': f'FAIL — Verification failed (missing): {message}',
-            'causes': ['missing'],
+            'headline': f'FAIL — Verification failed ({cause}): {message}',
+            'causes': [cause],
             'has_redactions': False,
+            'files_checked': False,
         },
         'chain': {
             'valid': False,
@@ -2497,7 +2523,7 @@ def _build_missing_manifest_result(message: str) -> dict[str, Any]:
             'redacted_entry_count': 0,
             'head_seq': 0,
             'head_hash': GENESIS_HASH,
-            'summary': 'FAIL (missing) — manifest.json is missing; chain could not be checked.',
+            'summary': f'FAIL ({cause}) — {message}',
             'issues': list(issues),
         },
         'seals': [],
@@ -2507,17 +2533,12 @@ def _build_missing_manifest_result(message: str) -> dict[str, Any]:
             'valid': None,
             'append_only': None,
             'entries_added_since': None,
+            'crossed_redacted_gaps': None,
+            'crossed_redacted_count': None,
             'cause': None,
             'summary': 'No Record fingerprint was provided.',
         },
-        'not_checked': [
-            {
-                'kind': 'missing_file',
-                'path': BUNDLE_MANIFEST_FILENAME,
-                'cause': 'missing',
-                'reason': message,
-            }
-        ],
+        'not_checked': not_checked,
         'cannot_prove': FIXED_BUNDLE_LIMITATIONS_STATEMENT,
     }
     return {
@@ -2534,6 +2555,22 @@ def _build_missing_manifest_result(message: str) -> dict[str, Any]:
         'limitations_statement': FIXED_BUNDLE_LIMITATIONS_STATEMENT,
         'report': report,
     }
+
+
+def _build_missing_manifest_result(message: str) -> dict[str, Any]:
+    return build_bundle_failure_result(
+        'missing_manifest',
+        'missing',
+        message,
+        not_checked_items=[
+            {
+                'kind': 'missing_file',
+                'path': BUNDLE_MANIFEST_FILENAME,
+                'cause': 'missing',
+                'reason': message,
+            }
+        ],
+    )
 
 
 def format_bundle_verification_text(result: Mapping[str, Any]) -> str:
@@ -2657,6 +2694,8 @@ def verify_bundle_manifest(
 
     verified_by_seq: dict[int, str] = {}
     parsed_unredacted: list[WorkRecordEntry] = []
+    verified_unredacted_count = 0
+    seen_entry_ids: set[str] = set()
     redacted_chain_items: list[tuple[int, str, list[Any]]] = []
     redacted_chain_entry_ids: set[str] = set()
     redacted_seq_by_entry_id: dict[str, int] = {}
@@ -2670,9 +2709,11 @@ def verify_bundle_manifest(
         if not isinstance(item, dict):
             issues.append({'code': 'invalid_entry_item', 'message': f'Chain item #{idx} must be an object.'})
             continue
+        entry_verified = True
         seq = item.get('seq')
         if not is_strict_int(seq) or seq != idx:
             issues.append({'code': 'sequence_gap', 'message': f'Expected sequence #{idx}, got {seq!r}.', 'seq': idx})
+            entry_verified = False
         try:
             prev_hash = validate_hex64(item.get('prev_hash'), 'Entry prev_hash')
             content_hash = validate_hex64(item.get('content_hash'), 'Entry content_hash')
@@ -2686,6 +2727,7 @@ def verify_bundle_manifest(
                 'message': f'Entry #{idx} prev_hash does not match preceding content_hash.',
                 'seq': idx,
             })
+            entry_verified = False
 
         is_redacted = item.get('redacted')
         if is_redacted is True:
@@ -2701,7 +2743,22 @@ def verify_bundle_manifest(
                     'message': f'Redacted entry #{idx} is missing the required redaction notice label.',
                     'seq': idx,
                 })
-            red_eid = str(item.get('entry_id') or '')
+            raw_red_eid = item.get('entry_id')
+            red_eid = raw_red_eid if isinstance(raw_red_eid, str) and raw_red_eid.strip() else ''
+            if not red_eid:
+                issues.append({
+                    'code': 'invalid_entry_id',
+                    'message': f'Redacted entry #{idx} is missing a valid entry_id.',
+                    'seq': idx,
+                })
+            elif red_eid in seen_entry_ids:
+                issues.append({
+                    'code': 'duplicate_entry_id',
+                    'message': f'Redacted entry #{idx} repeats duplicate entry_id {red_eid!r}.',
+                    'seq': idx,
+                })
+            else:
+                seen_entry_ids.add(red_eid)
             claimed_rids = list(item.get('redaction_ids') or [])
             redacted_chain_items.append((idx, red_eid, claimed_rids))
             if red_eid:
@@ -2734,12 +2791,32 @@ def verify_bundle_manifest(
         except ValueError as exc:
             issues.append({'code': 'invalid_entry_payload', 'message': f'Entry #{idx}: {exc}', 'seq': idx})
             expected_prev = content_hash
+            last_entry_was_redacted = False
             continue
+
+        if item.get('entry_id') != parsed_entry.entry_id:
+            issues.append({
+                'code': 'entry_metadata_mismatch',
+                'message': f'Entry #{idx} wrapper entry_id disagrees with entry payload.',
+                'seq': idx,
+            })
+            entry_verified = False
+        if parsed_entry.entry_id in seen_entry_ids:
+            issues.append({
+                'code': 'duplicate_entry_id',
+                'message': f'Entry #{idx} repeats duplicate entry_id {parsed_entry.entry_id!r}.',
+                'seq': idx,
+            })
+            entry_verified = False
+        else:
+            seen_entry_ids.add(parsed_entry.entry_id)
 
         if parsed_entry.record_id != record_id:
             issues.append({'code': 'record_id_mismatch', 'message': f'Entry #{idx} belongs to another record.', 'seq': idx})
+            entry_verified = False
         if parsed_entry.seq != idx or parsed_entry.prev_hash != prev_hash or parsed_entry.content_hash != content_hash:
             issues.append({'code': 'entry_metadata_mismatch', 'message': f'Entry #{idx} header mismatch.', 'seq': idx})
+            entry_verified = False
         recomputed = compute_content_hash({k: v for k, v in raw_entry.items() if k != 'content_hash'})
         if recomputed != content_hash:
             issues.append({
@@ -2747,6 +2824,9 @@ def verify_bundle_manifest(
                 'message': f'Entry #{idx} content_hash failed SHA-256 recomputation.',
                 'seq': idx,
             })
+            entry_verified = False
+        if entry_verified:
+            verified_unredacted_count += 1
         parsed_unredacted.append(parsed_entry)
         if parsed_entry.entry_type == 'submission_seal':
             unredacted_seals.append(parsed_entry)
@@ -2901,6 +2981,13 @@ def verify_bundle_manifest(
                     'message': f'Redacted chain entry #{seq_idx} redaction_ids do not match active chain redactions.',
                     'seq': seq_idx,
                 })
+        for parsed_entry in parsed_unredacted:
+            if parsed_entry.entry_id in justified_entry_ids:
+                issues.append({
+                    'code': 'unapplied_entry_redaction',
+                    'message': f'Chain entry #{parsed_entry.seq} ({parsed_entry.entry_id!r}) has an active redaction but is not redacted.',
+                    'seq': parsed_entry.seq,
+                })
 
     # Attachments & redaction gaps checked against verified chain entries
     manifest_atts_by_id: dict[str, dict[str, Any]] = {}
@@ -2966,11 +3053,19 @@ def verify_bundle_manifest(
                     att.get('content_sha256') != cdet.get('content_sha256')
                     or att.get('byte_size') != cdet.get('byte_size')
                     or att.get('attached_seq') != chain_att.seq
+                    or att.get('kind') != cdet.get('kind')
+                    or att.get('raw_filename') != cdet.get('raw_filename')
+                    or str(att.get('source_label') or '') != str(cdet.get('source_label') or '')
+                    or str(att.get('event_date') or '') != str(cdet.get('event_date') or '')
+                    or att.get('extension') != cdet.get('extension')
+                    or str(att.get('archived_at') or '') != str(cdet.get('archived_at') or '')
                 ):
                     issues.append({'code': 'attachment_chain_mismatch', 'message': f'Attachment {aid!r} metadata disagrees with verified chain entry #{chain_att.seq}.'})
         bpath = att.get('bundle_path')
         if not isinstance(bpath, str) or not bpath:
             issues.append({'code': 'missing_attachment_in_files', 'message': f'Attachment {aid!r} has no bundled file path.'})
+        elif not bpath.startswith(f'{ATTACHMENTS_BUNDLE_DIR}/{aid}/'):
+            issues.append({'code': 'attachment_manifest_mismatch', 'message': f'Attachment {aid!r} bundle_path {bpath!r} must reside under {ATTACHMENTS_BUNDLE_DIR}/{aid}/.'})
         else:
             fmeta = files_by_path.get(bpath)
             if fmeta is None:
@@ -3003,18 +3098,18 @@ def verify_bundle_manifest(
             issues.append({'code': 'invalid_submission_seal', 'message': 'Manifest submission seal missing seal_entry_id.'})
             continue
         if seid in manifest_seals_by_entry_id:
-            issues.append({'code': 'duplicate_submission_seal', 'message': f'Duplicate submission seal {seid!r} in manifest.'})
+            issues.append({'code': 'duplicate_submission_seal', 'message': f'Duplicate submission seal {seid!r} in manifest.', 'seal_entry_id': seid})
             continue
         manifest_seals_by_entry_id[seid] = m_seal
         if m_seal.get('redacted') is True:
             if m_seal.get('bundle_path') is not None or m_seal.get('redaction_notice') != REDACTED_BUNDLE_NOTICE:
-                issues.append({'code': 'invalid_redacted_seal', 'message': f'Redacted submission seal {seid!r} must withhold bundle_path and carry notice.'})
+                issues.append({'code': 'invalid_redacted_seal', 'message': f'Redacted submission seal {seid!r} must withhold bundle_path and carry notice.', 'seal_entry_id': seid})
             if not content_withheld and (seid not in redacted_chain_entry_ids or seid not in justified_entry_ids):
-                issues.append({'code': 'unjustified_redaction_gap', 'message': f'Redacted submission seal {seid!r} has no active redaction in verified chain.'})
+                issues.append({'code': 'unjustified_redaction_gap', 'message': f'Redacted submission seal {seid!r} has no active redaction in verified chain.', 'seal_entry_id': seid})
         elif m_seal.get('redacted') is not False:
-            issues.append({'code': 'invalid_submission_seal', 'message': f'Submission seal {seid!r} must specify boolean redacted.'})
+            issues.append({'code': 'invalid_submission_seal', 'message': f'Submission seal {seid!r} must specify boolean redacted.', 'seal_entry_id': seid})
         elif seid not in unredacted_seal_entry_ids:
-            issues.append({'code': 'unexpected_submission_seal', 'message': f'Submission seal {seid!r} is not present as an unredacted entry in the verified chain.'})
+            issues.append({'code': 'unexpected_submission_seal', 'message': f'Submission seal {seid!r} is not present as an unredacted entry in the verified chain.', 'seal_entry_id': seid})
 
     expected_seals_by_entry_id = {
         item['entry_id']: item for item in derive_submission_seals(parsed_unredacted)['submissions']
@@ -3026,6 +3121,7 @@ def verify_bundle_manifest(
                 'code': 'missing_submission_seal_metadata',
                 'message': f'Submission seal #{seal_entry.seq} ({seal_entry.entry_id}) is missing from manifest submission_seals.',
                 'seq': seal_entry.seq,
+                'seal_entry_id': seal_entry.entry_id,
             })
             continue
         if m_seal.get('redacted') is True:
@@ -3033,6 +3129,7 @@ def verify_bundle_manifest(
                 'code': 'seal_redacted_mismatch',
                 'message': f'Unredacted submission seal #{seal_entry.seq} is marked redacted in submission_seals.',
                 'seq': seal_entry.seq,
+                'seal_entry_id': seal_entry.entry_id,
             })
             continue
         sdet = seal_entry.details
@@ -3042,6 +3139,24 @@ def verify_bundle_manifest(
                 'code': 'invalid_submission_seal_chain_entry',
                 'message': f'Submission seal #{seal_entry.seq} chain entry failed structural derivation.',
                 'seq': seal_entry.seq,
+                'seal_entry_id': seal_entry.entry_id,
+            })
+            continue
+        sealed_head_seq = expected_seal.get('sealed_head_seq')
+        if not is_strict_int(sealed_head_seq) or sealed_head_seq != seal_entry.seq - 1:
+            issues.append({
+                'code': 'submission_seal_chain_mismatch',
+                'message': f'Submission seal #{seal_entry.seq} sealed_head_seq does not match preceding chain sequence.',
+                'seq': seal_entry.seq,
+                'seal_entry_id': seal_entry.entry_id,
+            })
+            continue
+        if expected_seal.get('sealed_head_hash') != seal_entry.prev_hash:
+            issues.append({
+                'code': 'submission_seal_chain_mismatch',
+                'message': f'Submission seal #{seal_entry.seq} sealed_head_hash does not match preceding chain hash.',
+                'seq': seal_entry.seq,
+                'seal_entry_id': seal_entry.entry_id,
             })
             continue
         expected_has_file = bool(expected_seal.get('has_submitted_file'))
@@ -3062,6 +3177,7 @@ def verify_bundle_manifest(
                 'code': 'submission_seal_chain_mismatch',
                 'message': f'Submission seal #{seal_entry.seq} metadata disagrees with verified chain entry.',
                 'seq': seal_entry.seq,
+                'seal_entry_id': seal_entry.entry_id,
             })
             continue
         sub_id = str(expected_seal['submission_id'])
@@ -3076,6 +3192,7 @@ def verify_bundle_manifest(
                     'code': 'submission_seal_chain_mismatch',
                     'message': f'Submission seal #{seal_entry.seq} file metadata disagrees with verified chain entry.',
                     'seq': seal_entry.seq,
+                    'seal_entry_id': seal_entry.entry_id,
                 })
                 continue
             if m_seal.get('archive_verified') is not True:
@@ -3083,6 +3200,7 @@ def verify_bundle_manifest(
                     'code': 'unverified_submission_archive',
                     'message': str(m_seal.get('integrity_error') or f'Submitted file for seal #{seal_entry.seq} failed archive verification.'),
                     'seq': seal_entry.seq,
+                    'seal_entry_id': seal_entry.entry_id,
                 })
                 continue
             bpath = m_seal.get('bundle_path')
@@ -3091,11 +3209,21 @@ def verify_bundle_manifest(
                 or not bpath.startswith(f'{SUBMITTED_BUNDLE_DIR}/{sub_id}/')
                 or bpath not in files_by_path
             ):
-                issues.append({'code': 'missing_submitted_file_in_bundle', 'message': f'Sealed submitted file for seal #{seal_entry.seq} is missing from bundle files list.', 'seq': seal_entry.seq})
+                issues.append({
+                    'code': 'missing_submitted_file_in_bundle',
+                    'message': f'Sealed submitted file for seal #{seal_entry.seq} is missing from bundle files list.',
+                    'seq': seal_entry.seq,
+                    'seal_entry_id': seal_entry.entry_id,
+                })
                 continue
             fmeta = files_by_path[bpath]
             if fmeta.get('sha256') != sdet.get('file_sha256') or fmeta.get('byte_size') != sdet.get('byte_size'):
-                issues.append({'code': 'submitted_file_manifest_mismatch', 'message': f'Sealed submitted file SHA-256/size mismatch in files table for seal #{seal_entry.seq}.', 'seq': seal_entry.seq})
+                issues.append({
+                    'code': 'submitted_file_manifest_mismatch',
+                    'message': f'Sealed submitted file SHA-256/size mismatch in files table for seal #{seal_entry.seq}.',
+                    'seq': seal_entry.seq,
+                    'seal_entry_id': seal_entry.entry_id,
+                })
                 continue
         else:
             if (
@@ -3105,7 +3233,12 @@ def verify_bundle_manifest(
                 or m_seal.get('byte_size') is not None
                 or m_seal.get('bundle_path') is not None
             ):
-                issues.append({'code': 'unexpected_submitted_file_path', 'message': f'No-file submission seal #{seal_entry.seq} must not carry file metadata or bundle_path.', 'seq': seal_entry.seq})
+                issues.append({
+                    'code': 'unexpected_submitted_file_path',
+                    'message': f'No-file submission seal #{seal_entry.seq} must not carry file metadata or bundle_path.',
+                    'seq': seal_entry.seq,
+                    'seal_entry_id': seal_entry.entry_id,
+                })
                 continue
 
         expected_fp = expected_seal.get('post_seal_fingerprint')
@@ -3132,6 +3265,7 @@ def verify_bundle_manifest(
                     'code': 'post_seal_fingerprint_mismatch',
                     'message': f'Submission seal #{seal_entry.seq} post_seal_fingerprint disagrees with verified chain entry.',
                     'seq': seal_entry.seq,
+                    'seal_entry_id': seal_entry.entry_id,
                 })
         elif m_fp is not None:
             if not isinstance(m_fp, dict) or m_fp.get('redacted') is not True:
@@ -3139,6 +3273,7 @@ def verify_bundle_manifest(
                     'code': 'post_seal_fingerprint_mismatch',
                     'message': f'Submission seal #{seal_entry.seq} post_seal_fingerprint has no matching unredacted chain entry.',
                     'seq': seal_entry.seq,
+                    'seal_entry_id': seal_entry.entry_id,
                 })
             else:
                 fp_eid = m_fp.get('entry_id')
@@ -3155,6 +3290,7 @@ def verify_bundle_manifest(
                         'code': 'post_seal_fingerprint_mismatch',
                         'message': f'Redacted post_seal_fingerprint for seal #{seal_entry.seq} does not match a justified redacted chain entry.',
                         'seq': seal_entry.seq,
+                        'seal_entry_id': seal_entry.entry_id,
                     })
 
     top_seal = manifest.get('submission_seal')
@@ -3231,6 +3367,22 @@ def verify_bundle_manifest(
             else:
                 added_since = expected_count - parsed_fp.head_seq
                 unit = 'entry' if added_since == 1 else 'entries'
+                crossed_redacted_count = sum(
+                    1 for seq_idx, _eid, _rids in redacted_chain_items if seq_idx <= parsed_fp.head_seq
+                )
+                crossed_redacted = crossed_redacted_count > 0
+                if crossed_redacted:
+                    gap_entry_word = 'entry' if crossed_redacted_count == 1 else 'entries'
+                    fp_msg = (
+                        f'Hash links and recorded digest match sequence #{parsed_fp.head_seq} ({parsed_fp.utc_time}) '
+                        f'across {crossed_redacted_count} redacted {gap_entry_word} whose payloads were withheld; '
+                        f'{added_since} {unit} added since then.'
+                    )
+                else:
+                    fp_msg = (
+                        f'Append-only since sequence #{parsed_fp.head_seq} ({parsed_fp.utc_time}); '
+                        f'{added_since} {unit} added since then.'
+                    )
                 fp_result = {
                     'valid': True,
                     'append_only': True,
@@ -3241,10 +3393,9 @@ def verify_bundle_manifest(
                     'utc_time': parsed_fp.utc_time,
                     'spoken_summary': parsed_fp.spoken_summary,
                     'entries_added_since': added_since,
-                    'message': (
-                        f'Append-only since sequence #{parsed_fp.head_seq} ({parsed_fp.utc_time}); '
-                        f'{added_since} {unit} added since then.'
-                    ),
+                    'crossed_redacted_gaps': crossed_redacted,
+                    'crossed_redacted_count': crossed_redacted_count,
+                    'message': fp_msg,
                 }
         except ValueError as exc:
             fp_result = {
@@ -3285,9 +3436,10 @@ def verify_bundle_manifest(
         if expected_count == 0:
             chain_summary = 'PASS — Chain verified intact (0 entries).'
         elif redacted_chain_items:
+            u_count = verified_unredacted_count
             chain_summary = (
-                f'PASS (with redacted gaps) — Verified {len(parsed_unredacted)} unredacted '
-                f'{"entry" if len(parsed_unredacted) == 1 else "entries"} and hash links across '
+                f'PASS (with redacted gaps) — Verified {u_count} unredacted '
+                f'{"entry" if u_count == 1 else "entries"} and hash links across '
                 f'{len(redacted_chain_items)} redacted {"entry" if len(redacted_chain_items) == 1 else "entries"} '
                 f'(total {expected_count}, head #{expected_count}).'
             )
@@ -3304,13 +3456,26 @@ def verify_bundle_manifest(
         sub_id = str(m_seal.get('submission_id') or '')
         seal_seq = m_seal.get('seal_seq')
         seid = str(m_seal.get('seal_entry_id') or '')
+        seal_issues_for_item = [
+            iss for iss in issues
+            if iss.get('code') not in _CHAIN_ISSUE_CODES
+            and ((seid and iss.get('seal_entry_id') == seid) or (not seid and iss.get('seq') == seal_seq))
+        ]
         if m_seal.get('redacted') is True:
+            if seal_issues_for_item:
+                item_cause = str(seal_issues_for_item[0].get('cause') or 'altered')
+                item_status = 'fail'
+                item_msg = f'FAIL ({item_cause}) — {seal_issues_for_item[0]["message"]}'
+            else:
+                item_cause = 'not in this bundle'
+                item_status = 'withheld'
+                item_msg = f'WITHHELD (not in this bundle) — Submission seal {sub_id or seid} (#{seal_seq}): {REDACTED_BUNDLE_NOTICE}.'
             seal_reports.append({
                 'submission_id': sub_id,
                 'seal_seq': seal_seq,
                 'redacted': True,
-                'status': 'withheld',
-                'cause': 'not in this bundle',
+                'status': item_status,
+                'cause': item_cause,
                 'has_submitted_file': bool(m_seal.get('has_submitted_file')),
                 'submission_mode': m_seal.get('submission_mode'),
                 'raw_filename': None,
@@ -3319,15 +3484,11 @@ def verify_bundle_manifest(
                 'bundle_path': None,
                 'disclosure_text': '',
                 'post_seal_fingerprint': m_seal.get('post_seal_fingerprint'),
-                'summary': f'WITHHELD (not in this bundle) — Submission seal {sub_id or seid} (#{seal_seq}): {REDACTED_BUNDLE_NOTICE}.',
+                'summary': item_msg,
             })
             continue
         has_file = bool(m_seal.get('has_submitted_file'))
         bpath = m_seal.get('bundle_path')
-        seal_issues_for_item = [
-            iss for iss in issues
-            if iss.get('seq') == seal_seq and iss.get('code') not in _CHAIN_ISSUE_CODES
-        ]
         file_state = file_statuses.get(bpath) if isinstance(bpath, str) else None
         if isinstance(bpath, str) and file_state in ('missing', 'altered'):
             item_cause = file_state
@@ -3442,6 +3603,11 @@ def verify_bundle_manifest(
             'summary': 'No Record fingerprint was provided. Paste an RRFP1 fingerprint to verify append-only continuity.',
         }
     elif fp_result['valid']:
+        crossed_count = int(fp_result.get('crossed_redacted_count') or 0)
+        if crossed_count > 0:
+            fp_summary = f'PASS (across {crossed_count} redacted {"gap" if crossed_count == 1 else "gaps"}) — {fp_result["message"]}'
+        else:
+            fp_summary = f'PASS — {fp_result["message"]}'
         fp_report = {
             'provided': True,
             'valid': True,
@@ -3450,8 +3616,10 @@ def verify_bundle_manifest(
             'seq': fp_result['seq'],
             'utc_time': fp_result.get('utc_time'),
             'spoken_summary': fp_result.get('spoken_summary'),
+            'crossed_redacted_gaps': bool(fp_result.get('crossed_redacted_gaps')),
+            'crossed_redacted_count': crossed_count,
             'cause': None,
-            'summary': f'PASS — {fp_result["message"]}',
+            'summary': fp_summary,
         }
     else:
         fp_cause = str(fp_result.get('cause') or 'altered')
@@ -3505,14 +3673,29 @@ def verify_bundle_manifest(
             'reason': 'No pasted Record fingerprint was supplied, so append-only continuity against an externally shared timestamp was not checked.',
         })
 
+    files_checked = file_reader is not None and all(state == 'verified' for state in file_statuses.values())
     if not issues:
-        if redacted_gaps:
+        e_word = 'entry' if expected_count == 1 else 'entries'
+        if not files_checked:
+            if redacted_gaps:
+                headline = (
+                    f'PASS (manifest and chain only — bundled files not checked) — '
+                    f'Manifest and chain verified ({expected_count} {e_word}, '
+                    f'{len(redacted_gaps)} redacted {"item" if len(redacted_gaps) == 1 else "items"} '
+                    f'withheld and not checkable here; bundled file bytes were not supplied).'
+                )
+            else:
+                headline = (
+                    f'PASS (manifest and chain only — bundled files not checked) — '
+                    f'Manifest and chain verified ({expected_count} {e_word}; bundled file bytes were not supplied).'
+                )
+        elif redacted_gaps:
             headline = (
-                f'PASS — Bundle verified intact ({expected_count} {"entry" if expected_count == 1 else "entries"}, '
+                f'PASS — Bundle verified intact ({expected_count} {e_word}, '
                 f'{len(redacted_gaps)} redacted {"item" if len(redacted_gaps) == 1 else "items"} withheld and not checkable here).'
             )
         else:
-            headline = f'PASS — Bundle verified intact ({expected_count} {"entry" if expected_count == 1 else "entries"}).'
+            headline = f'PASS — Bundle verified intact ({expected_count} {e_word}).'
     else:
         headline = f'FAIL — Verification failed ({", ".join(all_causes)}): {issues[0]["message"]}'
 
@@ -3522,11 +3705,12 @@ def verify_bundle_manifest(
             'headline': headline,
             'causes': all_causes,
             'has_redactions': bool(redacted_gaps),
+            'files_checked': files_checked,
         },
         'chain': {
             'valid': chain_valid,
             'entry_count': expected_count,
-            'verified_unredacted_count': len(parsed_unredacted),
+            'verified_unredacted_count': verified_unredacted_count,
             'redacted_entry_count': len(redacted_chain_items),
             'head_seq': expected_count,
             'head_hash': expected_head_hash,

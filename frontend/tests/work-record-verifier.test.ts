@@ -17,6 +17,22 @@ interface VerifierApi {
     utc_time: string;
     spoken_summary: string;
   };
+  validateBundleHtml: (htmlText: string) => string | null;
+  verifyBundleManifest: (
+    manifest: unknown,
+    options?: {
+      fingerprint?: string | null;
+      hashOptions?: { forceFallback?: boolean };
+    },
+  ) => Promise<{
+    valid: boolean;
+    report: {
+      overall: { verdict: string; headline: string; causes: string[]; files_checked?: boolean };
+      chain: { verified_unredacted_count: number };
+      seals: Array<{ status: string }>;
+      cannot_prove: string;
+    } | null;
+  }>;
   verifyBundleFiles: (
     filesMap: Map<string, Uint8Array>,
     options?: { fingerprint?: string | null; hashOptions?: { forceFallback?: boolean } },
@@ -33,16 +49,25 @@ interface VerifierApi {
       valid: boolean;
       append_only: boolean;
       entries_added_since: number | null;
+      crossed_redacted_gaps?: boolean;
+      crossed_redacted_count?: number;
       cause: string | null;
       message: string;
     } | null;
     issues: Array<{ code: string; cause: string; message: string }>;
     limitations_statement: string;
     report: {
-      overall: { verdict: string; headline: string; causes: string[] };
+      overall: { verdict: string; headline: string; causes: string[]; files_checked?: boolean };
+      chain: { verified_unredacted_count: number };
+      seals: Array<{ status: string }>;
+      fingerprint: { summary: string; crossed_redacted_gaps?: boolean | null };
       cannot_prove: string;
     } | null;
   }>;
+  verifyBundleHandles: (
+    entriesMap: Map<string, { size: number; arrayBuffer: () => Promise<ArrayBuffer> }>,
+    options?: { fingerprint?: string | null; hashOptions?: { forceFallback?: boolean } },
+  ) => Promise<{ valid: boolean; issues: Array<{ code: string; cause: string }> }>;
   normalizeDroppedOrPickedEntries: (
     items: Array<{ rawPath: string; file: File }>,
   ) => Map<string, File>;
@@ -74,6 +99,7 @@ interface BundleVector {
   expected_source_record_valid: boolean;
   expected_fingerprint_valid: boolean | null;
   expected_entries_added_since: number | null;
+  expected_crossed_redacted_gaps?: boolean;
   expected_redacted_gap_count: number;
   expected_causes: string[];
 }
@@ -234,6 +260,19 @@ describe('standalone HTML verifier shared vectors and parity', () => {
             );
             expect(res.fingerprint_verification?.append_only).toBe(true);
           }
+          if (vec.expected_crossed_redacted_gaps) {
+            expect(res.fingerprint_verification?.crossed_redacted_gaps).toBe(true);
+            expect(res.fingerprint_verification?.crossed_redacted_count).toBeGreaterThanOrEqual(1);
+            expect(res.report?.fingerprint.summary).toContain('across');
+          } else if (res.fingerprint_verification?.valid) {
+            expect(res.fingerprint_verification.crossed_redacted_gaps).toBe(false);
+          }
+        }
+        if (vec.id === 'tampered_seal_seq_card_fail') {
+          expect(res.report?.seals[0]?.status).toBe('fail');
+        }
+        if (vec.id === 'tampered_entry_content') {
+          expect(res.report?.chain.verified_unredacted_count).toBe(4);
         }
 
         if (vec.expected_causes.length > 0) {
@@ -288,5 +327,59 @@ describe('standalone HTML verifier shared vectors and parity', () => {
     expect(verifier.sha256PureJs(encoder.encode('a'.repeat(56)))).toBe(
       'b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a',
     );
+  });
+
+  it('validates bundle HTML via offline tokenizer, distinguishes manifest-only runs, and reads handles on demand', async () => {
+    const validBaseHtml = new TextDecoder().decode(
+      Buffer.from(vectors.base_bundles.default['index.html'], 'base64'),
+    );
+    expect(verifier.validateBundleHtml(validBaseHtml)).toBeNull();
+
+    const safeGtHtml = validBaseHtml.replace(
+      '</body>',
+      '<p class="lead"><a href="#sec-1" aria-label="1 > 0">ok</a></p></body>',
+    );
+    expect(verifier.validateBundleHtml(safeGtHtml)).toBeNull();
+
+    const hiddenOnClickAfterGt = validBaseHtml.replace(
+      '</body>',
+      '<p aria-label="1 > 0" onclick="alert(1)">bad</p></body>',
+    );
+    expect(verifier.validateBundleHtml(hiddenOnClickAfterGt)).toContain('onclick');
+
+    const encodedColonUrl = validBaseHtml.replace(
+      '</body>',
+      '<p><a href="https&colon;//evil.example/payload">bad</a></p></body>',
+    );
+    expect(verifier.validateBundleHtml(encodedColonUrl)).toContain('disallowed href');
+
+    const defaultManifest = verifier.parseStrictJson(
+      new TextDecoder().decode(
+        Buffer.from(vectors.base_bundles.default['manifest.json'], 'base64'),
+      ),
+    );
+    const manifestOnly = await verifier.verifyBundleManifest(defaultManifest);
+    expect(manifestOnly.valid).toBe(true);
+    expect(manifestOnly.report?.overall.files_checked).toBe(false);
+    expect(manifestOnly.report?.overall.headline).toContain('manifest and chain only');
+
+    // verifyBundleHandles reads missing-manifest without touching any binary payload handles
+    let binaryReadCount = 0;
+    const handlesWithoutManifest = new Map([
+      [
+        'submitted/sub_000000000000000000000001/paper.pdf',
+        {
+          size: 51,
+          arrayBuffer: async () => {
+            binaryReadCount += 1;
+            return new ArrayBuffer(51);
+          },
+        },
+      ],
+    ]);
+    const noManifestRes = await verifier.verifyBundleHandles(handlesWithoutManifest);
+    expect(noManifestRes.valid).toBe(false);
+    expect(noManifestRes.issues[0].code).toBe('missing_manifest');
+    expect(binaryReadCount).toBe(0);
   });
 });

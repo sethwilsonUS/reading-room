@@ -13,6 +13,8 @@ import sys
 import tempfile
 from typing import Any
 import uuid
+import zipfile
+import zlib
 
 from .agent_checkpoint import assert_author_only_cli, resolve_agent_cli_checkpoint
 from .ai_policy import read_strict_text, validate_json_depth
@@ -23,6 +25,7 @@ from .work_record import (
     CATEGORIES,
     GLOBAL_EXPORT_SCOPE,
     WORK_NOTE_CATEGORIES,
+    build_bundle_failure_result,
     parse_proofread_payload_json,
     validate_work_note_category,
     verify_bundle_directory,
@@ -729,6 +732,57 @@ def run(lib, args) -> dict[str, Any]:
             producer=args.producer,
         )
 
+    if action == 'verify-bundle':
+        checkpoint = resolve_agent_cli_checkpoint(
+            lib,
+            project_id=None,
+            agent_name=explicit_agent,
+            command_name='work-record verify-bundle',
+            readonly=True,
+        )
+        if checkpoint is not None:
+            checkpoint.enforce_project_policy('work-record verify-bundle')
+        candidates: list[Path] = []
+        if getattr(args, 'bundle_path', None) is not None:
+            candidates.append(args.bundle_path)
+        if getattr(args, 'conversation_file', None) is not None:
+            candidates.append(args.conversation_file)
+        if project_id is not None:
+            candidates.append(Path(project_id))
+        if len(candidates) != 1:
+            raise ValueError('Provide exactly one bundle path (positional path, --bundle, or --file) for verify-bundle.')
+        target = candidates[0].expanduser()
+        raw_str = str(target)
+        if not raw_str.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str):
+            raise ValueError('Bundle path must be a valid file or directory path.')
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError:
+            raise ValueError(f'Bundle path does not exist: {target}') from None
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError('Bundle path cannot be a symbolic link.')
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                return verify_bundle_directory(target, fingerprint=args.against)
+            except (UnicodeDecodeError, ValueError, OSError) as exc:
+                return build_bundle_failure_result(
+                    'unreadable_bundle',
+                    'altered',
+                    f'Could not read bundle directory: {exc}',
+                )
+        if stat.S_ISREG(st.st_mode):
+            if target.suffix.lower() != '.zip':
+                raise ValueError('Bundle file must be an unzipped bundle directory or a .zip archive.')
+            try:
+                return verify_bundle_zip(target, fingerprint=args.against)
+            except (zipfile.BadZipFile, zlib.error, EOFError, UnicodeDecodeError, ValueError, OSError) as exc:
+                return build_bundle_failure_result(
+                    'unreadable_bundle',
+                    'altered',
+                    f'Could not read bundle archive: {exc}',
+                )
+        raise ValueError('Bundle path must be an ordinary directory or .zip file.')
+
     if not project_id:
         project_id = _resolve_single_project_id(args) if action in ('show', 'verify', 'list-evidence') else project_id
     if not project_id:
@@ -808,34 +862,6 @@ def run(lib, args) -> dict[str, Any]:
         if checkpoint is not None:
             checkpoint.enforce_project_policy('work-record verify')
         return lib.verify_work_record(project_id, against=args.against)
-
-    if action == 'verify-bundle':
-        candidates: list[Path] = []
-        if getattr(args, 'bundle_path', None) is not None:
-            candidates.append(args.bundle_path)
-        if getattr(args, 'conversation_file', None) is not None:
-            candidates.append(args.conversation_file)
-        if project_id is not None:
-            candidates.append(Path(project_id))
-        if len(candidates) != 1:
-            raise ValueError('Provide exactly one bundle path (positional path, --bundle, or --file) for verify-bundle.')
-        target = candidates[0].expanduser()
-        raw_str = str(target)
-        if not raw_str.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str):
-            raise ValueError('Bundle path must be a valid file or directory path.')
-        try:
-            st = os.lstat(target)
-        except FileNotFoundError:
-            raise ValueError(f'Bundle path does not exist: {target}') from None
-        if stat.S_ISLNK(st.st_mode):
-            raise ValueError('Bundle path cannot be a symbolic link.')
-        if stat.S_ISDIR(st.st_mode):
-            return verify_bundle_directory(target, fingerprint=args.against)
-        if stat.S_ISREG(st.st_mode):
-            if target.suffix.lower() != '.zip':
-                raise ValueError('Bundle file must be an unzipped bundle directory or a .zip archive.')
-            return verify_bundle_zip(target, fingerprint=args.against)
-        raise ValueError('Bundle path must be an ordinary directory or .zip file.')
 
     if action == 'confirm-note':
         assert_author_only_cli(

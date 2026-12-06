@@ -143,6 +143,18 @@ def test_shared_bundle_vectors_directory_and_cli_verify_bundle(
         if vec['expected_entries_added_since'] is not None:
             assert dir_res['fingerprint_verification']['entries_added_since'] == vec['expected_entries_added_since']
             assert dir_res['fingerprint_verification']['append_only'] is True
+        if vec.get('expected_crossed_redacted_gaps'):
+            assert dir_res['fingerprint_verification']['crossed_redacted_gaps'] is True
+            assert dir_res['fingerprint_verification']['crossed_redacted_count'] >= 1
+            assert 'withheld' in dir_res['fingerprint_verification']['message']
+            assert 'across' in dir_res['report']['fingerprint']['summary']
+        elif dir_res['fingerprint_verification'] is not None and dir_res['fingerprint_verification']['valid']:
+            assert not dir_res['fingerprint_verification'].get('crossed_redacted_gaps')
+
+    if vector_id == 'tampered_seal_seq_card_fail':
+        assert dir_res['report']['seals'][0]['status'] == 'fail'
+    if vector_id == 'tampered_entry_content':
+        assert dir_res['report']['chain']['verified_unredacted_count'] == 4
 
     if vec['expected_causes']:
         observed_causes = {iss['cause'] for iss in dir_res['issues']}
@@ -309,25 +321,91 @@ def test_real_synthetic_seal_and_export_bundle_verified_by_cli_and_excludes_veri
     assert '<script' not in bundle_html.lower()
 
     for target in (out_dir, out_zip):
-        code_v, out_v, err_v = _cli_main(
-            monkeypatch,
-            capsys,
-            '--root',
-            str(root),
-            'work-record',
-            'verify-bundle',
-            str(target),
-            '--against',
-            fp,
-            '--json',
-        )
-        assert code_v == 0, err_v
-        ver = json.loads(out_v)
-        assert ver['valid'] is True
-        assert ver['fingerprint_verification']['valid'] is True
-        assert ver['fingerprint_verification']['entries_added_since'] == 1
-        assert ver['report']['overall']['verdict'] == 'PASS'
-        assert '7. What this bundle cannot prove' in format_bundle_verification_text(ver)
+        for flag_args in ([str(target)], ['--bundle', str(target)], ['--file', str(target)]):
+            code_v, out_v, err_v = _cli_main(
+                monkeypatch,
+                capsys,
+                '--root',
+                str(root),
+                'work-record',
+                'verify-bundle',
+                *flag_args,
+                '--against',
+                fp,
+                '--json',
+            )
+            assert code_v == 0, err_v
+            ver = json.loads(out_v)
+            assert ver['valid'] is True
+            assert ver['fingerprint_verification']['valid'] is True
+            assert ver['fingerprint_verification']['entries_added_since'] == 1
+            assert ver['report']['overall']['verdict'] == 'PASS'
+            assert ver['report']['overall']['files_checked'] is True
+            assert '7. What this bundle cannot prove' in format_bundle_verification_text(ver)
+
+    manifest_only = verify_bundle_manifest(json.loads((out_dir / BUNDLE_MANIFEST_FILENAME).read_text(encoding='utf-8')))
+    assert manifest_only['valid'] is True
+    assert manifest_only['report']['overall']['files_checked'] is False
+    assert 'manifest and chain only' in manifest_only['report']['overall']['headline']
+
+
+def test_verify_bundle_cli_enforces_agent_policy_and_handles_corrupt_zip_structurally(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+):
+    root = tmp_path / 'books'
+    src_docx = docx(root / 'Fixture' / 'Source.docx', [('Heading1', 'Chapter 1'), 'Copper birds by the river.'])
+    lib = seed(root, [{'title': 'River Notes', 'author': 'J. Author', 'paths': [src_docx]}])
+    course = lib.create_course(term='Spring 2027', title='Ethics Seminar', ai_policy='Disclose AI assistance.')
+    proj = lib.create_project(
+        title='Policy Test Paper',
+        course_id=course['id'],
+        ai_policy_restrictions={'forbid_all_ai': True},
+    )
+    bundle = lib.export_submission_bundle(proj['id'], fmt='zip')
+    ok_zip = tmp_path / 'ok.zip'
+    ok_zip.write_bytes(build_bundle_zip_bytes(bundle['files']))
+
+    monkeypatch.setenv('LIBRARY_PROJECT', proj['id'])
+    code_refused, _out_ref, err_ref = _cli_main(
+        monkeypatch,
+        capsys,
+        '--root',
+        str(root),
+        'work-record',
+        'verify-bundle',
+        '--bundle',
+        str(ok_zip),
+        '--agent-name',
+        'codex-agent',
+        '--json',
+    )
+    monkeypatch.delenv('LIBRARY_PROJECT', raising=False)
+    assert code_refused == 1
+    ref_payload = json.loads(err_ref)
+    assert ref_payload['code'] == 'policy_refused'
+    assert 'forbid_all_ai' in json.dumps(ref_payload)
+
+    corrupt_zip = tmp_path / 'corrupt.zip'
+    corrupt_zip.write_bytes(b'PK-NOT-A-VALID-ZIP-ARCHIVE')
+    code_corrupt, out_corrupt, err_corrupt = _cli_main(
+        monkeypatch,
+        capsys,
+        '--root',
+        str(root),
+        'work-record',
+        'verify-bundle',
+        str(corrupt_zip),
+        '--json',
+    )
+    assert code_corrupt == 1, err_corrupt
+    parsed_corrupt = json.loads(out_corrupt)
+    assert parsed_corrupt['valid'] is False
+    assert parsed_corrupt['issues'][0]['code'] == 'unreadable_bundle'
+    assert parsed_corrupt['issues'][0]['cause'] == 'altered'
+    assert parsed_corrupt['report']['overall']['verdict'] == 'FAIL'
+    assert parsed_corrupt['limitations_statement'] == FIXED_BUNDLE_LIMITATIONS_STATEMENT
 
 
 def test_verify_bundle_cli_rejects_symlinks_missing_and_non_zip(tmp_path: Path, monkeypatch, capsys):

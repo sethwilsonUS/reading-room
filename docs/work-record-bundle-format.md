@@ -100,6 +100,7 @@ Verification against a chain or bundle checks:
 2. The chain itself is intact (`valid`).
 3. `seq <= entry_count` (otherwise *missing* / truncated) and `entry[seq].content_hash == sha256` (otherwise *rebuilt* / altered).
 4. `entries_added_since = entry_count - seq`, proving the current chain extends the fingerprinted prefix append-only.
+5. **Redacted chain gaps at or before `seq`:** when any redacted chain entry has sequence `<= seq`, the match verifies the recorded digest and hash links across withheld payloads rather than recomputing those redacted entry payloads inside the bundle. Verifiers qualify that match (`crossed_redacted_gaps = true`, reporting how many redacted gaps sit at or before `seq`) instead of giving an unqualified `Append-only since sequence #N` statement.
 
 ## 5. Bundle directory layout and `manifest.json` (`bundle_format_version = 1`)
 
@@ -124,6 +125,7 @@ Bundle safety invariants:
 
 Visible export redactions never modify the underlying work record, and redacted items in an exported bundle preserve hash visibility without leaking withheld plaintext or files:
 
+- **Wrapper and entry invariants:** every chain entry wrapper `entry_id` must be non-empty and unique across the bundle, and unredacted entries must match their payload `entry.entry_id`, `record_id`, `seq`, `prev_hash`, `content_hash`, and Unicode code-point length limits (`[...str].length` in JS, `len(str)` in Python). Unredacted `submission_seal` entries must also match their chain predecessor (`sealed_head_seq == seq - 1` and `sealed_head_hash == prev_hash`), and unredacted `manifest.attachments` metadata (`kind`, `raw_filename`, `source_label`, `event_date`, `extension`, `archived_at`, `content_sha256`, `byte_size`, `attached_seq`, and `attachments/<attachment_id>/...` path) must match its chained `evidence_attached` entry.
 - **Redacted chain entry** in `manifest.chain.entries`:
   ```json
   {
@@ -136,7 +138,7 @@ Visible export redactions never modify the underlying work record, and redacted 
     "redaction_ids": ["wre_..."]
   }
   ```
-  The `entry` field is omitted. Verifiers confirm `prev_hash` -> `content_hash` link continuity across the gap and (when `content_withheld` is `false`) verify that `redaction_ids` correspond to active in-scope `redaction` entries in the verified chain.
+  The `entry` field is omitted. Verifiers confirm `prev_hash` -> `content_hash` link continuity across the gap and (when `content_withheld` is `false`) verify that `redaction_ids` correspond to active in-scope `redaction` entries in the verified chain—and that no unredacted chain entry or attachment remains exposed when covered by an active in-scope redaction.
 - **Redacted attachment** in `manifest.attachments`: carries `attachment_id`, `kind`, `content_sha256`, `byte_size`, `"bundle_path": null`, `"redacted": true`, `"redaction_notice": "present in the record; content withheld in this bundle; not checkable here"`, and `redaction_ids`. Its file is omitted from `attachments/`.
 - **Redacted submission seal / post-seal fingerprint**: carries `"redacted": true`, `"bundle_path": null`, `"redaction_notice"`, `redaction_ids`, and hashes only; disclosure text, note, and submitted file copy are omitted.
 - **Tampered source chain at export (`content_withheld = true`)**: when the source work record fails verification during export, active redactions cannot be cryptographically trusted, so all entries, attachments, and seals are withheld as hash-only gaps, `chain.head` is `null`, and verification reports `source_record_tampered`.

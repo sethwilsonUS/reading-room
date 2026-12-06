@@ -282,9 +282,9 @@ footer {
         <p id="folder-hint" class="field-hint">Unzip the <code>.zip</code> bundle first, then select the unzipped folder containing <code>manifest.json</code>.</p>
       </div>
       <div class="field-group">
-        <label for="bundle-files-input">Or select all files from the bundle folder</label>
+        <label for="bundle-files-input">Or select files from a flat bundle (no <code>attachments/</code> or <code>submitted/</code> subfolders)</label>
         <input id="bundle-files-input" type="file" multiple aria-describedby="files-hint">
-        <p id="files-hint" class="field-hint">Fallback if your browser or assistive tool prefers selecting individual files instead of a folder.</p>
+        <p id="files-hint" class="field-hint">Fallback for flat bundles containing only top-level files (<code>manifest.json</code>, <code>index.html</code>, <code>index.md</code>). Bundles with <code>submitted/</code> or <code>attachments/</code> subfolders must use folder selection above or drag-and-drop so subfolder paths stay intact.</p>
       </div>
       <div id="bundle-dropzone" class="dropzone" aria-label="Drop an unzipped bundle folder here">
         <p><strong>Drag and drop option:</strong> drop an unzipped bundle folder (or its files) here.</p>
@@ -351,6 +351,7 @@ const WorkRecordVerifier = (() => {
   const BUNDLE_MANIFEST_FILENAME = 'manifest.json';
   const BUNDLE_HTML_FILENAME = 'index.html';
   const BUNDLE_MARKDOWN_FILENAME = 'index.md';
+  const ATTACHMENTS_BUNDLE_DIR = 'attachments';
   const SUBMITTED_BUNDLE_DIR = 'submitted';
 
   const ACTOR_KINDS = new Set(['user', 'agent']);
@@ -417,6 +418,8 @@ const WorkRecordVerifier = (() => {
     ['invalid_entry_payload', 'altered'],
     ['record_id_mismatch', 'altered'],
     ['entry_metadata_mismatch', 'altered'],
+    ['invalid_entry_id', 'altered'],
+    ['duplicate_entry_id', 'altered'],
     ['entry_hash_mismatch', 'altered'],
     ['head_count_mismatch', 'missing'],
     ['head_hash_mismatch', 'altered'],
@@ -438,6 +441,8 @@ const WorkRecordVerifier = (() => {
     ['invalid_export_scope', 'altered'],
     ['unjustified_redaction_gap', 'altered'],
     ['redaction_ids_mismatch', 'altered'],
+    ['unapplied_entry_redaction', 'altered'],
+    ['unreadable_bundle', 'altered'],
     ['invalid_attachments_list', 'altered'],
     ['invalid_attachment_entry', 'altered'],
     ['duplicate_attachment_metadata', 'altered'],
@@ -478,10 +483,12 @@ const WorkRecordVerifier = (() => {
     'invalid_chain_entries', 'invalid_genesis_hash', 'invalid_entry_item',
     'sequence_gap', 'invalid_hash', 'chain_link_broken', 'redacted_content_leaked',
     'missing_redaction_notice', 'invalid_redacted_flag', 'invalid_entry_payload',
-    'record_id_mismatch', 'entry_metadata_mismatch', 'entry_hash_mismatch',
-    'head_count_mismatch', 'head_hash_mismatch', 'missing_head',
-    'checkpoint_hash_mismatch', 'head_timestamp_mismatch', 'invalid_head',
-    'invalid_export_scope', 'unjustified_redaction_gap', 'redaction_ids_mismatch',
+    'record_id_mismatch', 'entry_metadata_mismatch', 'invalid_entry_id',
+    'duplicate_entry_id', 'entry_hash_mismatch', 'head_count_mismatch',
+    'head_hash_mismatch', 'missing_head', 'checkpoint_hash_mismatch',
+    'head_timestamp_mismatch', 'invalid_head', 'invalid_export_scope',
+    'unjustified_redaction_gap', 'redaction_ids_mismatch',
+    'unapplied_entry_redaction',
   ]);
 
   const MONTH_NAMES = [
@@ -1039,6 +1046,21 @@ const WorkRecordVerifier = (() => {
     return value;
   }
 
+  function codePointLength(str) {
+    let count = 0;
+    for (let i = 0; i < str.length; i += 1) {
+      const code = str.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i += 1;
+        }
+      }
+      count += 1;
+    }
+    return count;
+  }
+
   function validateLine(value, label, maximum, required) {
     if (typeof value !== 'string') throw new Error(`${label} must be text.`);
     assertNoUnpairedSurrogates(value, label);
@@ -1050,7 +1072,7 @@ const WorkRecordVerifier = (() => {
     }
     const cleaned = value.trim();
     if (required && !cleaned) throw new Error(`${label} is required.`);
-    if (cleaned.length > maximum) throw new Error(`${label} exceeds maximum length.`);
+    if (codePointLength(cleaned) > maximum) throw new Error(`${label} exceeds maximum length.`);
     return cleaned;
   }
 
@@ -1133,7 +1155,7 @@ const WorkRecordVerifier = (() => {
     }
     if (field.startsWith('details.')) {
       const key = field.slice('details.'.length);
-      if (!key || !key.trim() || key.length > MAX_DETAIL_KEY) {
+      if (!key || !key.trim() || codePointLength(key) > MAX_DETAIL_KEY) {
         throw new Error('Invalid entry redaction field.');
       }
       return field;
@@ -1186,7 +1208,7 @@ const WorkRecordVerifier = (() => {
     if (isPlainObject(value)) {
       const result = {};
       for (const key of Object.keys(value)) {
-        if (!key.trim() || key.length > MAX_DETAIL_KEY) {
+        if (!key.trim() || codePointLength(key) > MAX_DETAIL_KEY) {
           throw new Error('Entry details keys must be non-empty strings.');
         }
         assertNoUnpairedSurrogates(key, 'Entry details keys');
@@ -1405,6 +1427,62 @@ const WorkRecordVerifier = (() => {
     );
   }
 
+  const HTML_NAMED_ENTITIES = new Map([
+    ['amp', '&'], ['lt', '<'], ['gt', '>'], ['quot', '"'], ['apos', "'"],
+    ['nbsp', '\u00a0'], ['colon', ':'], ['tab', '\t'], ['newline', '\n'],
+    ['sol', '/'], ['bsol', '\\'], ['lpar', '('], ['rpar', ')'],
+    ['equals', '='], ['semi', ';'], ['num', '#'], ['commat', '@'],
+    ['quest', '?'], ['excl', '!'], ['period', '.'], ['comma', ','],
+    ['hyphen', '-'], ['lowbar', '_'], ['plus', '+'], ['ast', '*'],
+    ['percnt', '%'], ['dollar', '$'], ['hat', '^'], ['grave', '`'],
+    ['tilde', '~'], ['vert', '|'], ['lcub', '{'], ['rcub', '}'],
+    ['lsqb', '['], ['rsqb', ']'], ['laquo', '\u00ab'], ['raquo', '\u00bb'],
+    ['mdash', '\u2014'], ['ndash', '\u2013'],
+  ]);
+
+  function decodeHtmlEntities(raw) {
+    if (!raw || !raw.includes('&')) return raw;
+    return raw.replace(/&(?:#x([0-9a-fA-F]+);?|#(\d+);?|([A-Za-z][A-Za-z0-9]*);?)/g, (full, hex, dec, named) => {
+      if (hex !== undefined || dec !== undefined) {
+        const cp = hex !== undefined ? Number.parseInt(hex, 16) : Number.parseInt(dec, 10);
+        if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+          return '\ufffd';
+        }
+        return String.fromCodePoint(cp);
+      }
+      if (named) {
+        const lower = named.toLowerCase();
+        if (HTML_NAMED_ENTITIES.has(lower)) {
+          return HTML_NAMED_ENTITIES.get(lower);
+        }
+      }
+      return full;
+    });
+  }
+
+  function isHtmlWs(ch) {
+    return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
+  }
+
+  function isAsciiAlpha(ch) {
+    const code = ch.charCodeAt(0);
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+  }
+
+  function isTagNameChar(ch) {
+    const code = ch.charCodeAt(0);
+    return (
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      (code >= 48 && code <= 57) ||
+      ch === '-'
+    );
+  }
+
+  function isAttrNameChar(ch) {
+    return Boolean(ch) && !isHtmlWs(ch) && ch !== '=' && ch !== '>' && ch !== '/' && ch !== '<';
+  }
+
   function validateBundleHtml(htmlText) {
     if (SCRIPT_TAG_RE.test(htmlText)) {
       return 'Bundle index.html contains a disallowed <script> tag.';
@@ -1415,51 +1493,175 @@ const WorkRecordVerifier = (() => {
     const cspValues = [];
     let inStyle = false;
     let styleStart = 0;
-    const tagRe = /<!--[\s\S]*?-->|<![^>]*>|<(\/?)([A-Za-z][A-Za-z0-9-]*)((?:\s+[^<>]*?)?)(\/?)>/g;
-    let match;
-    while ((match = tagRe.exec(htmlText)) !== null) {
-      const full = match[0];
-      if (full.startsWith('<!')) continue;
-      const isClose = match[1] === '/';
-      const tag = match[2].toLowerCase();
-      const attrRaw = match[3] || '';
-      if (isClose) {
-        if (inStyle && tag === 'style') {
-          inStyle = false;
-          const cssRaw = htmlText.slice(styleStart, match.index);
-          const cssNoComments = cssRaw.replace(/\/\*[\s\S]*?\*\//g, '');
-          if (UNSAFE_CSS_RE.test(cssNoComments)) {
-            return 'Bundle index.html stylesheet contains disallowed url(), @import, or expression rules.';
+    let pos = 0;
+    const len = htmlText.length;
+
+    while (pos < len) {
+      if (inStyle) {
+        const nextLt = htmlText.indexOf('<', pos);
+        if (nextLt === -1) {
+          return 'Bundle index.html has an unclosed <style> block.';
+        }
+        if (htmlText[nextLt + 1] === '/') {
+          let nameEnd = nextLt + 2;
+          while (nameEnd < len && isTagNameChar(htmlText[nameEnd])) {
+            nameEnd += 1;
+          }
+          const closeName = htmlText.slice(nextLt + 2, nameEnd).toLowerCase();
+          if (closeName === 'style' && (nameEnd === len || isHtmlWs(htmlText[nameEnd]) || htmlText[nameEnd] === '>' || htmlText[nameEnd] === '/')) {
+            const cssRaw = htmlText.slice(styleStart, nextLt);
+            const cssNoComments = cssRaw.replace(/\/\*[\s\S]*?\*\//g, '');
+            if (UNSAFE_CSS_RE.test(cssNoComments)) {
+              return 'Bundle index.html stylesheet contains disallowed url(), @import, or expression rules.';
+            }
+            let closeEnd = nameEnd;
+            while (closeEnd < len && htmlText[closeEnd] !== '>') {
+              closeEnd += 1;
+            }
+            if (closeEnd >= len) {
+              return 'Bundle index.html has an unclosed </style> tag.';
+            }
+            inStyle = false;
+            pos = closeEnd + 1;
+            continue;
           }
         }
+        pos = nextLt + 1;
         continue;
       }
-      if (inStyle) {
-        return 'Bundle index.html contains nested markup inside <style>.';
+
+      const lt = htmlText.indexOf('<', pos);
+      if (lt === -1) break;
+      if (lt + 1 >= len) break;
+
+      if (htmlText.startsWith('<!--', lt)) {
+        const endComment = htmlText.indexOf('-->', lt + 4);
+        pos = endComment === -1 ? len : endComment + 3;
+        continue;
+      }
+      if (htmlText[lt + 1] === '!' || htmlText[lt + 1] === '?') {
+        const gt = htmlText.indexOf('>', lt + 2);
+        pos = gt === -1 ? len : gt + 1;
+        continue;
+      }
+
+      if (htmlText[lt + 1] === '/') {
+        let nameEnd = lt + 2;
+        if (nameEnd >= len || !isAsciiAlpha(htmlText[nameEnd])) {
+          pos = lt + 2;
+          continue;
+        }
+        while (nameEnd < len && isTagNameChar(htmlText[nameEnd])) {
+          nameEnd += 1;
+        }
+        const closeGt = htmlText.indexOf('>', nameEnd);
+        if (closeGt === -1) {
+          return 'Bundle index.html contains an unclosed end tag.';
+        }
+        pos = closeGt + 1;
+        continue;
+      }
+
+      if (!isAsciiAlpha(htmlText[lt + 1])) {
+        pos = lt + 1;
+        continue;
+      }
+
+      let cursor = lt + 1;
+      while (cursor < len && isTagNameChar(htmlText[cursor])) {
+        cursor += 1;
+      }
+      const tag = htmlText.slice(lt + 1, cursor).toLowerCase();
+      if (tag === 'script') {
+        return 'Bundle index.html contains a disallowed <script> tag.';
       }
       if (!ALLOWED_BUNDLE_HTML_TAGS.has(tag)) {
         return `Bundle index.html contains disallowed HTML tag <${tag}>.`;
       }
-      if (tag === 'style') {
-        inStyle = true;
-        styleStart = tagRe.lastIndex;
-      }
+
       const attrMap = {};
-      const attrTokenRe = /([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
-      let am;
-      while ((am = attrTokenRe.exec(attrRaw)) !== null) {
-        const key = am[1].toLowerCase();
+      let closedTag = false;
+      while (cursor < len) {
+        while (cursor < len && isHtmlWs(htmlText[cursor])) {
+          cursor += 1;
+        }
+        if (cursor >= len) break;
+        const ch = htmlText[cursor];
+        if (ch === '>') {
+          cursor += 1;
+          closedTag = true;
+          break;
+        }
+        if (ch === '/') {
+          cursor += 1;
+          while (cursor < len && isHtmlWs(htmlText[cursor])) {
+            cursor += 1;
+          }
+          if (cursor < len && htmlText[cursor] === '>') {
+            cursor += 1;
+            closedTag = true;
+            break;
+          }
+          continue;
+        }
+
+        const nameStart = cursor;
+        while (cursor < len && isAttrNameChar(htmlText[cursor])) {
+          cursor += 1;
+        }
+        if (cursor === nameStart) {
+          cursor += 1;
+          continue;
+        }
+        const key = htmlText.slice(nameStart, cursor).toLowerCase();
         if (key.startsWith('on') || !ALLOWED_BUNDLE_HTML_ATTRS.has(key)) {
           return `Bundle index.html contains disallowed HTML attribute '${key}' on <${tag}>.`;
         }
-        const val = am[2] !== undefined ? am[2] : am[3] !== undefined ? am[3] : am[4] !== undefined ? am[4] : '';
-        Object.defineProperty(attrMap, key, {
-          value: val,
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        });
+
+        while (cursor < len && isHtmlWs(htmlText[cursor])) {
+          cursor += 1;
+        }
+        let rawVal = '';
+        if (cursor < len && htmlText[cursor] === '=') {
+          cursor += 1;
+          while (cursor < len && isHtmlWs(htmlText[cursor])) {
+            cursor += 1;
+          }
+          if (cursor < len && (htmlText[cursor] === '"' || htmlText[cursor] === "'")) {
+            const quote = htmlText[cursor];
+            cursor += 1;
+            const valStart = cursor;
+            while (cursor < len && htmlText[cursor] !== quote) {
+              cursor += 1;
+            }
+            if (cursor >= len) {
+              return `Bundle index.html has an unclosed attribute quote on <${tag}>.`;
+            }
+            rawVal = htmlText.slice(valStart, cursor);
+            cursor += 1;
+          } else {
+            const valStart = cursor;
+            while (cursor < len && !isHtmlWs(htmlText[cursor]) && htmlText[cursor] !== '>') {
+              cursor += 1;
+            }
+            rawVal = htmlText.slice(valStart, cursor);
+          }
+        }
+        const decodedVal = decodeHtmlEntities(rawVal);
+        if (!Object.prototype.hasOwnProperty.call(attrMap, key)) {
+          Object.defineProperty(attrMap, key, {
+            value: decodedVal,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
       }
+
+      if (!closedTag) {
+        return `Bundle index.html contains an unclosed <${tag}> tag.`;
+      }
+
       if (Object.prototype.hasOwnProperty.call(attrMap, 'href')) {
         if (tag !== 'a') {
           return `Bundle index.html allows href only on <a>, not <${tag}>.`;
@@ -1480,7 +1682,13 @@ const WorkRecordVerifier = (() => {
           return 'Bundle index.html contains a disallowed <meta> tag.';
         }
       }
+      if (tag === 'style') {
+        inStyle = true;
+        styleStart = cursor;
+      }
+      pos = cursor;
     }
+
     if (inStyle) return 'Bundle index.html has an unclosed <style> block.';
     if (!cspValues.some((val) => hasRequiredCspDirectives(val))) {
       return 'Bundle index.html is missing the required offline Content-Security-Policy <meta> tag.';
@@ -1762,6 +1970,7 @@ const WorkRecordVerifier = (() => {
           headline: `FAIL — Verification failed (missing): ${message}`,
           causes: ['missing'],
           has_redactions: false,
+          files_checked: false,
         },
         chain: {
           valid: false,
@@ -1780,6 +1989,8 @@ const WorkRecordVerifier = (() => {
           valid: null,
           append_only: null,
           entries_added_since: null,
+          crossed_redacted_gaps: null,
+          crossed_redacted_count: null,
           cause: null,
           summary: 'No Record fingerprint was provided.',
         },
@@ -1867,6 +2078,8 @@ const WorkRecordVerifier = (() => {
 
     const verifiedBySeq = new Map();
     const parsedUnredacted = [];
+    let verifiedUnredactedCount = 0;
+    const seenEntryIds = new Set();
     const redactedChainItems = [];
     const redactedChainEntryIds = new Set();
     const redactedSeqByEntryId = new Map();
@@ -1884,9 +2097,11 @@ const WorkRecordVerifier = (() => {
         issues.push({ code: 'invalid_entry_item', message: `Chain item #${idx} must be an object.` });
         continue;
       }
+      let entryVerified = true;
       const seqVal = toSafeNumberInt(item.seq);
       if (seqVal === null || seqVal !== idx) {
         issues.push({ code: 'sequence_gap', message: `Expected sequence #${idx}, got ${String(item.seq)}.`, seq: idx });
+        entryVerified = false;
       }
       let prevHash;
       let contentHash;
@@ -1904,6 +2119,7 @@ const WorkRecordVerifier = (() => {
           message: `Entry #${idx} prev_hash does not match preceding content_hash.`,
           seq: idx,
         });
+        entryVerified = false;
       }
 
       if (item.redacted === true) {
@@ -1921,7 +2137,22 @@ const WorkRecordVerifier = (() => {
             seq: idx,
           });
         }
-        const redEid = String(item.entry_id || '');
+        const redEid = typeof item.entry_id === 'string' && item.entry_id.trim() ? item.entry_id : '';
+        if (!redEid) {
+          issues.push({
+            code: 'invalid_entry_id',
+            message: `Redacted entry #${idx} is missing a valid entry_id.`,
+            seq: idx,
+          });
+        } else if (seenEntryIds.has(redEid)) {
+          issues.push({
+            code: 'duplicate_entry_id',
+            message: `Redacted entry #${idx} repeats duplicate entry_id '${redEid}'.`,
+            seq: idx,
+          });
+        } else {
+          seenEntryIds.add(redEid);
+        }
         const claimedRids = Array.isArray(item.redaction_ids) ? [...item.redaction_ids] : [];
         redactedChainItems.push([idx, redEid, claimedRids]);
         if (redEid) {
@@ -1962,11 +2193,32 @@ const WorkRecordVerifier = (() => {
         continue;
       }
 
+      if (item.entry_id !== parsedEntry.entry_id) {
+        issues.push({
+          code: 'entry_metadata_mismatch',
+          message: `Entry #${idx} wrapper entry_id disagrees with entry payload.`,
+          seq: idx,
+        });
+        entryVerified = false;
+      }
+      if (seenEntryIds.has(parsedEntry.entry_id)) {
+        issues.push({
+          code: 'duplicate_entry_id',
+          message: `Entry #${idx} repeats duplicate entry_id '${parsedEntry.entry_id}'.`,
+          seq: idx,
+        });
+        entryVerified = false;
+      } else {
+        seenEntryIds.add(parsedEntry.entry_id);
+      }
+
       if (parsedEntry.record_id !== recordId) {
         issues.push({ code: 'record_id_mismatch', message: `Entry #${idx} belongs to another record.`, seq: idx });
+        entryVerified = false;
       }
       if (parsedEntry.seq !== idx || parsedEntry.prev_hash !== prevHash || parsedEntry.content_hash !== contentHash) {
         issues.push({ code: 'entry_metadata_mismatch', message: `Entry #${idx} header mismatch.`, seq: idx });
+        entryVerified = false;
       }
       const bodyWithoutHash = {};
       for (const k of Object.keys(rawEntry)) {
@@ -1986,8 +2238,12 @@ const WorkRecordVerifier = (() => {
           message: `Entry #${idx} content_hash failed SHA-256 recomputation.`,
           seq: idx,
         });
+        entryVerified = false;
       }
 
+      if (entryVerified) {
+        verifiedUnredactedCount += 1;
+      }
       parsedUnredacted.push(parsedEntry);
       if (parsedEntry.entry_type === 'submission_seal') {
         unredactedSeals.push(parsedEntry);
@@ -2194,13 +2450,22 @@ const WorkRecordVerifier = (() => {
           const allStr = claimedRids.every((r) => typeof r === 'string');
           const cSet = new Set(claimedRids);
           const eSet = new Set(expectedRids);
-          if (!allStr || cSet.size !== eSet.size || ![...eSet].every((r) => cSet.has(r))) {
-            issues.push({
-              code: 'redaction_ids_mismatch',
-              message: `Redacted chain entry #${seqIdx} redaction_ids do not match active chain redactions.`,
-              seq: seqIdx,
-            });
+            if (!allStr || cSet.size !== eSet.size || ![...eSet].every((r) => cSet.has(r))) {
+              issues.push({
+                code: 'redaction_ids_mismatch',
+                message: `Redacted chain entry #${seqIdx} redaction_ids do not match active chain redactions.`,
+                seq: seqIdx,
+              });
+            }
           }
+        }
+      for (const parsedEntry of parsedUnredacted) {
+        if (justifiedEntryIds.has(parsedEntry.entry_id)) {
+          issues.push({
+            code: 'unapplied_entry_redaction',
+            message: `Chain entry #${parsedEntry.seq} ('${parsedEntry.entry_id}') has an active redaction but is not redacted.`,
+            seq: parsedEntry.seq,
+          });
         }
       }
     }
@@ -2276,8 +2541,14 @@ const WorkRecordVerifier = (() => {
           const cdet = chainAtt.details;
           if (
             att.content_sha256 !== cdet.content_sha256 ||
-            att.byte_size !== cdet.byte_size ||
-            att.attached_seq !== BigInt(chainAtt.seq)
+            !valuesEqualStrict(att.byte_size, cdet.byte_size) ||
+            att.attached_seq !== BigInt(chainAtt.seq) ||
+            att.kind !== cdet.kind ||
+            att.raw_filename !== cdet.raw_filename ||
+            String(att.source_label || '') !== String(cdet.source_label || '') ||
+            String(att.event_date || '') !== String(cdet.event_date || '') ||
+            att.extension !== cdet.extension ||
+            String(att.archived_at || '') !== String(cdet.archived_at || '')
           ) {
             issues.push({
               code: 'attachment_chain_mismatch',
@@ -2289,6 +2560,11 @@ const WorkRecordVerifier = (() => {
       const bpath = att.bundle_path;
       if (typeof bpath !== 'string' || !bpath) {
         issues.push({ code: 'missing_attachment_in_files', message: `Attachment '${aid}' has no bundled file path.` });
+      } else if (!bpath.startsWith(`${ATTACHMENTS_BUNDLE_DIR}/${aid}/`)) {
+        issues.push({
+          code: 'attachment_manifest_mismatch',
+          message: `Attachment '${aid}' bundle_path '${bpath}' must reside under ${ATTACHMENTS_BUNDLE_DIR}/${aid}/.`,
+        });
       } else {
         const fmeta = filesByPath.get(bpath);
         if (!fmeta) {
@@ -2330,21 +2606,21 @@ const WorkRecordVerifier = (() => {
         continue;
       }
       if (manifestSealsByEntryId.has(seid)) {
-        issues.push({ code: 'duplicate_submission_seal', message: `Duplicate submission seal '${seid}' in manifest.` });
+        issues.push({ code: 'duplicate_submission_seal', message: `Duplicate submission seal '${seid}' in manifest.`, seal_entry_id: seid });
         continue;
       }
       manifestSealsByEntryId.set(seid, mSeal);
       if (mSeal.redacted === true) {
         if ((mSeal.bundle_path !== null && mSeal.bundle_path !== undefined) || mSeal.redaction_notice !== REDACTED_BUNDLE_NOTICE) {
-          issues.push({ code: 'invalid_redacted_seal', message: `Redacted submission seal '${seid}' must withhold bundle_path and carry notice.` });
+          issues.push({ code: 'invalid_redacted_seal', message: `Redacted submission seal '${seid}' must withhold bundle_path and carry notice.`, seal_entry_id: seid });
         }
         if (!contentWithheld && (!redactedChainEntryIds.has(seid) || !justifiedEntryIds.has(seid))) {
-          issues.push({ code: 'unjustified_redaction_gap', message: `Redacted submission seal '${seid}' has no active redaction in verified chain.` });
+          issues.push({ code: 'unjustified_redaction_gap', message: `Redacted submission seal '${seid}' has no active redaction in verified chain.`, seal_entry_id: seid });
         }
       } else if (mSeal.redacted !== false) {
-        issues.push({ code: 'invalid_submission_seal', message: `Submission seal '${seid}' must specify boolean redacted.` });
+        issues.push({ code: 'invalid_submission_seal', message: `Submission seal '${seid}' must specify boolean redacted.`, seal_entry_id: seid });
       } else if (!unredactedSealEntryIds.has(seid)) {
-        issues.push({ code: 'unexpected_submission_seal', message: `Submission seal '${seid}' is not present as an unredacted entry in the verified chain.` });
+        issues.push({ code: 'unexpected_submission_seal', message: `Submission seal '${seid}' is not present as an unredacted entry in the verified chain.`, seal_entry_id: seid });
       }
     }
 
@@ -2356,6 +2632,7 @@ const WorkRecordVerifier = (() => {
           code: 'missing_submission_seal_metadata',
           message: `Submission seal #${sealEntry.seq} (${sealEntry.entry_id}) is missing from manifest submission_seals.`,
           seq: sealEntry.seq,
+          seal_entry_id: sealEntry.entry_id,
         });
         continue;
       }
@@ -2364,6 +2641,7 @@ const WorkRecordVerifier = (() => {
           code: 'seal_redacted_mismatch',
           message: `Unredacted submission seal #${sealEntry.seq} is marked redacted in submission_seals.`,
           seq: sealEntry.seq,
+          seal_entry_id: sealEntry.entry_id,
         });
         continue;
       }
@@ -2374,6 +2652,26 @@ const WorkRecordVerifier = (() => {
           code: 'invalid_submission_seal_chain_entry',
           message: `Submission seal #${sealEntry.seq} chain entry failed structural derivation.`,
           seq: sealEntry.seq,
+          seal_entry_id: sealEntry.entry_id,
+        });
+        continue;
+      }
+      const sealedHeadSeqVal = toSafeNumberInt(expectedSeal.sealed_head_seq);
+      if (sealedHeadSeqVal === null || sealedHeadSeqVal !== sealEntry.seq - 1) {
+        issues.push({
+          code: 'submission_seal_chain_mismatch',
+          message: `Submission seal #${sealEntry.seq} sealed_head_seq does not match preceding chain sequence.`,
+          seq: sealEntry.seq,
+          seal_entry_id: sealEntry.entry_id,
+        });
+        continue;
+      }
+      if (expectedSeal.sealed_head_hash !== sealEntry.prev_hash) {
+        issues.push({
+          code: 'submission_seal_chain_mismatch',
+          message: `Submission seal #${sealEntry.seq} sealed_head_hash does not match preceding chain hash.`,
+          seq: sealEntry.seq,
+          seal_entry_id: sealEntry.entry_id,
         });
         continue;
       }
@@ -2395,6 +2693,7 @@ const WorkRecordVerifier = (() => {
           code: 'submission_seal_chain_mismatch',
           message: `Submission seal #${sealEntry.seq} metadata disagrees with verified chain entry.`,
           seq: sealEntry.seq,
+          seal_entry_id: sealEntry.entry_id,
         });
         continue;
       }
@@ -2410,6 +2709,7 @@ const WorkRecordVerifier = (() => {
             code: 'submission_seal_chain_mismatch',
             message: `Submission seal #${sealEntry.seq} file metadata disagrees with verified chain entry.`,
             seq: sealEntry.seq,
+            seal_entry_id: sealEntry.entry_id,
           });
           continue;
         }
@@ -2418,6 +2718,7 @@ const WorkRecordVerifier = (() => {
             code: 'unverified_submission_archive',
             message: String(mSeal.integrity_error || `Submitted file for seal #${sealEntry.seq} failed archive verification.`),
             seq: sealEntry.seq,
+            seal_entry_id: sealEntry.entry_id,
           });
           continue;
         }
@@ -2431,6 +2732,7 @@ const WorkRecordVerifier = (() => {
             code: 'missing_submitted_file_in_bundle',
             message: `Sealed submitted file for seal #${sealEntry.seq} is missing from bundle files list.`,
             seq: sealEntry.seq,
+            seal_entry_id: sealEntry.entry_id,
           });
           continue;
         }
@@ -2440,6 +2742,7 @@ const WorkRecordVerifier = (() => {
             code: 'submitted_file_manifest_mismatch',
             message: `Sealed submitted file SHA-256/size mismatch in files table for seal #${sealEntry.seq}.`,
             seq: sealEntry.seq,
+            seal_entry_id: sealEntry.entry_id,
           });
           continue;
         }
@@ -2455,6 +2758,7 @@ const WorkRecordVerifier = (() => {
             code: 'unexpected_submitted_file_path',
             message: `No-file submission seal #${sealEntry.seq} must not carry file metadata or bundle_path.`,
             seq: sealEntry.seq,
+            seal_entry_id: sealEntry.entry_id,
           });
           continue;
         }
@@ -2480,6 +2784,7 @@ const WorkRecordVerifier = (() => {
             code: 'post_seal_fingerprint_mismatch',
             message: `Submission seal #${sealEntry.seq} post_seal_fingerprint disagrees with verified chain entry.`,
             seq: sealEntry.seq,
+            seal_entry_id: sealEntry.entry_id,
           });
         }
       } else if (mFp !== null && mFp !== undefined) {
@@ -2488,6 +2793,7 @@ const WorkRecordVerifier = (() => {
             code: 'post_seal_fingerprint_mismatch',
             message: `Submission seal #${sealEntry.seq} post_seal_fingerprint has no matching unredacted chain entry.`,
             seq: sealEntry.seq,
+            seal_entry_id: sealEntry.entry_id,
           });
         } else {
           const fpEid = mFp.entry_id;
@@ -2504,6 +2810,7 @@ const WorkRecordVerifier = (() => {
               code: 'post_seal_fingerprint_mismatch',
               message: `Redacted post_seal_fingerprint for seal #${sealEntry.seq} does not match a justified redacted chain entry.`,
               seq: sealEntry.seq,
+              seal_entry_id: sealEntry.entry_id,
             });
           }
         }
@@ -2593,6 +2900,18 @@ const WorkRecordVerifier = (() => {
         } else {
           const addedSince = expectedCount - parsedFp.head_seq;
           const unit = addedSince === 1 ? 'entry' : 'entries';
+          const crossedRedactedCount = redactedChainItems.reduce(
+            (acc, [seqIdx]) => (seqIdx <= parsedFp.head_seq ? acc + 1 : acc),
+            0,
+          );
+          const crossedRedacted = crossedRedactedCount > 0;
+          let fpMsg;
+          if (crossedRedacted) {
+            const gapEntryWord = crossedRedactedCount === 1 ? 'entry' : 'entries';
+            fpMsg = `Hash links and recorded digest match sequence #${parsedFp.head_seq} (${parsedFp.utc_time}) across ${crossedRedactedCount} redacted ${gapEntryWord} whose payloads were withheld; ${addedSince} ${unit} added since then.`;
+          } else {
+            fpMsg = `Append-only since sequence #${parsedFp.head_seq} (${parsedFp.utc_time}); ${addedSince} ${unit} added since then.`;
+          }
           fpResult = {
             valid: true,
             append_only: true,
@@ -2603,7 +2922,9 @@ const WorkRecordVerifier = (() => {
             utc_time: parsedFp.utc_time,
             spoken_summary: parsedFp.spoken_summary,
             entries_added_since: addedSince,
-            message: `Append-only since sequence #${parsedFp.head_seq} (${parsedFp.utc_time}); ${addedSince} ${unit} added since then.`,
+            crossed_redacted_gaps: crossedRedacted,
+            crossed_redacted_count: crossedRedactedCount,
+            message: fpMsg,
           };
         }
       } catch (err) {
@@ -2649,9 +2970,9 @@ const WorkRecordVerifier = (() => {
       if (expectedCount === 0) {
         chainSummary = 'PASS — Chain verified intact (0 entries).';
       } else if (redactedChainItems.length > 0) {
-        const uWord = parsedUnredacted.length === 1 ? 'entry' : 'entries';
+        const uWord = verifiedUnredactedCount === 1 ? 'entry' : 'entries';
         const rWord = redactedChainItems.length === 1 ? 'entry' : 'entries';
-        chainSummary = `PASS (with redacted gaps) — Verified ${parsedUnredacted.length} unredacted ${uWord} and hash links across ${redactedChainItems.length} redacted ${rWord} (total ${expectedCount}, head #${expectedCount}).`;
+        chainSummary = `PASS (with redacted gaps) — Verified ${verifiedUnredactedCount} unredacted ${uWord} and hash links across ${redactedChainItems.length} redacted ${rWord} (total ${expectedCount}, head #${expectedCount}).`;
       } else {
         const eWord = expectedCount === 1 ? 'entry' : 'entries';
         chainSummary = `PASS — Verified all ${expectedCount} ${eWord} from genesis to head #${expectedCount}.`;
@@ -2667,13 +2988,24 @@ const WorkRecordVerifier = (() => {
       const subId = String(mSeal.submission_id || '');
       const sealSeqNum = toSafeNumberInt(mSeal.seal_seq);
       const seid = String(mSeal.seal_entry_id || '');
+      const sealIssuesForItem = finalIssues.filter(
+        (iss) =>
+          !CHAIN_ISSUE_CODES.has(iss.code) &&
+          ((seid && iss.seal_entry_id === seid) || (!seid && iss.seq === sealSeqNum)),
+      );
       if (mSeal.redacted === true) {
+        const itemStatus = sealIssuesForItem.length > 0 ? 'fail' : 'withheld';
+        const itemCause = sealIssuesForItem.length > 0 ? sealIssuesForItem[0].cause : 'not in this bundle';
+        const itemSummary =
+          sealIssuesForItem.length > 0
+            ? `FAIL (${itemCause}) — ${sealIssuesForItem[0].message}`
+            : `WITHHELD (not in this bundle) — Submission seal ${subId || seid} (#${sealSeqNum ?? '?'}): ${REDACTED_BUNDLE_NOTICE}.`;
         sealReports.push({
           submission_id: subId,
           seal_seq: sealSeqNum,
           redacted: true,
-          status: 'withheld',
-          cause: 'not in this bundle',
+          status: itemStatus,
+          cause: itemCause,
           has_submitted_file: Boolean(mSeal.has_submitted_file),
           submission_mode: mSeal.submission_mode || null,
           raw_filename: null,
@@ -2682,15 +3014,12 @@ const WorkRecordVerifier = (() => {
           bundle_path: null,
           disclosure_text: '',
           post_seal_fingerprint: isPlainObject(mSeal.post_seal_fingerprint) ? mSeal.post_seal_fingerprint : null,
-          summary: `WITHHELD (not in this bundle) — Submission seal ${subId || seid} (#${sealSeqNum ?? '?'}): ${REDACTED_BUNDLE_NOTICE}.`,
+          summary: itemSummary,
         });
         continue;
       }
       const hasFile = Boolean(mSeal.has_submitted_file);
       const bpath = typeof mSeal.bundle_path === 'string' ? mSeal.bundle_path : null;
-      const sealIssuesForItem = finalIssues.filter(
-        (iss) => iss.seq === sealSeqNum && !CHAIN_ISSUE_CODES.has(iss.code),
-      );
       const fileState = bpath ? fileStatuses.get(bpath) : null;
       let itemStatus;
       let itemCause = null;
@@ -2800,6 +3129,11 @@ const WorkRecordVerifier = (() => {
         summary: 'No Record fingerprint was provided. Paste an RRFP1 fingerprint to verify append-only continuity.',
       };
     } else if (fpResult.valid) {
+      const crossedCount = Number(fpResult.crossed_redacted_count || 0);
+      const fpSummary =
+        crossedCount > 0
+          ? `PASS (across ${crossedCount} redacted ${crossedCount === 1 ? 'gap' : 'gaps'}) — ${fpResult.message}`
+          : `PASS — ${fpResult.message}`;
       fpReport = {
         provided: true,
         valid: true,
@@ -2808,8 +3142,10 @@ const WorkRecordVerifier = (() => {
         seq: fpResult.seq,
         utc_time: fpResult.utc_time,
         spoken_summary: fpResult.spoken_summary,
+        crossed_redacted_gaps: Boolean(fpResult.crossed_redacted_gaps),
+        crossed_redacted_count: crossedCount,
         cause: null,
-        summary: `PASS — ${fpResult.message}`,
+        summary: fpSummary,
       };
     } else {
       fpReport = {
@@ -2868,11 +3204,26 @@ const WorkRecordVerifier = (() => {
       });
     }
 
+    let allFilesVerified = Boolean(fileReader);
+    for (const state of fileStatuses.values()) {
+      if (state !== 'verified') {
+        allFilesVerified = false;
+        break;
+      }
+    }
+    const filesChecked = Boolean(fileReader) && allFilesVerified;
+
     let headline;
     if (finalIssues.length === 0) {
       const eWord = expectedCount === 1 ? 'entry' : 'entries';
-      if (redactedGaps.length > 0) {
-        const gWord = redactedGaps.length === 1 ? 'item' : 'items';
+      const gWord = redactedGaps.length === 1 ? 'item' : 'items';
+      if (!filesChecked) {
+        if (redactedGaps.length > 0) {
+          headline = `PASS (manifest and chain only — bundled files not checked) — Manifest and chain verified (${expectedCount} ${eWord}, ${redactedGaps.length} redacted ${gWord} withheld and not checkable here; bundled file bytes were not supplied).`;
+        } else {
+          headline = `PASS (manifest and chain only — bundled files not checked) — Manifest and chain verified (${expectedCount} ${eWord}; bundled file bytes were not supplied).`;
+        }
+      } else if (redactedGaps.length > 0) {
         headline = `PASS — Bundle verified intact (${expectedCount} ${eWord}, ${redactedGaps.length} redacted ${gWord} withheld and not checkable here).`;
       } else {
         headline = `PASS — Bundle verified intact (${expectedCount} ${eWord}).`;
@@ -2887,11 +3238,12 @@ const WorkRecordVerifier = (() => {
         headline,
         causes: allCauses,
         has_redactions: redactedGaps.length > 0,
+        files_checked: filesChecked,
       },
       chain: {
         valid: chainValid,
         entry_count: expectedCount,
-        verified_unredacted_count: parsedUnredacted.length,
+        verified_unredacted_count: verifiedUnredactedCount,
         redacted_entry_count: redactedChainItems.length,
         head_seq: expectedCount,
         head_hash: expectedHeadHash,
@@ -2980,26 +3332,49 @@ const WorkRecordVerifier = (() => {
     return dedup;
   }
 
-  async function readFileMapFromEntries(entriesMap) {
-    const byteMap = new Map();
-    for (const [rel, file] of entriesMap.entries()) {
-      const maxCap = rel === BUNDLE_MANIFEST_FILENAME ? MAX_MANIFEST_BYTES : MAX_BUNDLE_FILE_BYTES;
-      if (typeof file.size === 'number' && file.size > maxCap) {
-        throw new Error(`Bundle file '${rel}' exceeds maximum supported size (${maxCap} bytes).`);
-      }
-      let buf;
-      try {
-        buf = await file.arrayBuffer();
-      } catch (_err) {
-        throw new Error(`Could not read bundle file '${rel}'. Symbolic links and unreadable files are rejected.`);
-      }
-      const bytes = new Uint8Array(buf);
-      if (bytes.length > maxCap) {
-        throw new Error(`Bundle file '${rel}' exceeds maximum supported size (${maxCap} bytes).`);
-      }
-      byteMap.set(rel, bytes);
+  async function readSingleBundleFile(rel, file) {
+    const maxCap = rel === BUNDLE_MANIFEST_FILENAME ? MAX_MANIFEST_BYTES : MAX_BUNDLE_FILE_BYTES;
+    if (typeof file.size === 'number' && file.size > maxCap) {
+      throw new Error(`Bundle file '${rel}' exceeds maximum supported size (${maxCap} bytes).`);
     }
-    return byteMap;
+    let buf;
+    try {
+      buf = await file.arrayBuffer();
+    } catch (_err) {
+      throw new Error(`Could not read bundle file '${rel}'. Symbolic links and unreadable files are rejected.`);
+    }
+    const bytes = new Uint8Array(buf);
+    if (bytes.length > maxCap) {
+      throw new Error(`Bundle file '${rel}' exceeds maximum supported size (${maxCap} bytes).`);
+    }
+    return bytes;
+  }
+
+  async function verifyBundleHandles(entriesMap, options) {
+    const opts = options || {};
+    const fingerprint = opts.fingerprint !== undefined ? opts.fingerprint : null;
+    const hashOpts = opts.hashOptions || undefined;
+
+    if (!entriesMap || typeof entriesMap.get !== 'function') {
+      throw new Error('Bundle file handles must be provided as a Map.');
+    }
+    const manifestHandle = entriesMap.get(BUNDLE_MANIFEST_FILENAME);
+    if (!manifestHandle) {
+      return buildMissingManifestResult('Bundle directory is missing manifest.json.');
+    }
+    const rawManifestBytes = await readSingleBundleFile(BUNDLE_MANIFEST_FILENAME, manifestHandle);
+    const manifestText = decodeUtf8Strict(rawManifestBytes, 'Bundle manifest');
+    const manifestObj = parseStrictJson(manifestText);
+    return verifyBundleManifest(manifestObj, {
+      fileReader: async (rel) => {
+        const handle = entriesMap.get(rel);
+        if (!handle) return null;
+        return readSingleBundleFile(rel, handle);
+      },
+      presentPaths: Array.from(entriesMap.keys()).sort(),
+      fingerprint,
+      hashOptions: hashOpts,
+    });
   }
 
   async function collectDroppedItems(dataTransfer) {
@@ -3265,14 +3640,20 @@ const WorkRecordVerifier = (() => {
     const filesInput = document.getElementById('bundle-files-input');
     const dropzone = document.getElementById('bundle-dropzone');
     const fpInput = document.getElementById('fingerprint-input');
+    const verifyBtn = document.getElementById('verify-button');
     const clearBtn = document.getElementById('clear-button');
     const statusBanner = document.getElementById('status-banner');
     const resultsRoot = document.getElementById('results-root');
-    if (!form || !folderInput || !filesInput || !dropzone || !fpInput || !clearBtn || !statusBanner || !resultsRoot) {
+    if (
+      !form || !folderInput || !filesInput || !dropzone ||
+      !fpInput || !verifyBtn || !clearBtn || !statusBanner || !resultsRoot
+    ) {
       return;
     }
 
-    let loadedByteMap = null;
+    let loadedHandleMap = null;
+    let loadedSourceKind = 'folder';
+    let isBusy = false;
     let activeRunId = 0;
 
     function announceStatus(message, toneClass) {
@@ -3280,46 +3661,77 @@ const WorkRecordVerifier = (() => {
       statusBanner.textContent = message;
     }
 
+    function resetResultsRoot() {
+      resultsRoot.textContent = '';
+      const sec7 = document.createElement('section');
+      const h7 = el('h2', null, 'What this bundle cannot prove');
+      sec7.appendChild(h7);
+      sec7.appendChild(el('div', 'result-card', FIXED_CANNOT_PROVE_STATEMENT));
+      resultsRoot.appendChild(sec7);
+    }
+
+    function setBusy(busy) {
+      isBusy = busy;
+      verifyBtn.disabled = busy;
+    }
+
     async function runVerification() {
       const myRun = ++activeRunId;
-      if (!loadedByteMap) {
+      if (!loadedHandleMap) {
+        resetResultsRoot();
         announceStatus('Choose an unzipped bundle folder first.', 'is-fail');
         return;
       }
       const rawFp = fpInput.value.trim();
       const fpArg = rawFp ? rawFp : null;
+      setBusy(true);
       announceStatus('Verifying bundle locally…', '');
       try {
-        const result = await verifyBundleFiles(loadedByteMap, { fingerprint: fpArg });
+        const result = await verifyBundleHandles(loadedHandleMap, { fingerprint: fpArg });
         if (myRun !== activeRunId) return;
         renderReportDom(resultsRoot, result);
-        const headline = result.report && result.report.overall ? result.report.overall.headline : 'Verification finished.';
+        let headline = result.report && result.report.overall ? result.report.overall.headline : 'Verification finished.';
+        if (
+          loadedSourceKind === 'flat-files' &&
+          !result.valid &&
+          Array.isArray(result.issues) &&
+          result.issues.some((iss) => {
+            const msg = String((iss && iss.message) || '');
+            return iss && iss.code === 'missing_bundled_file' && (msg.includes('submitted/') || msg.includes('attachments/'));
+          })
+        ) {
+          headline += ' Flat file selection cannot include files inside attachments/ or submitted/ subfolders; use folder selection or drag-and-drop.';
+        }
         const tone = result.valid ? (result.redacted_gaps.length > 0 ? 'is-withheld' : 'is-pass') : 'is-fail';
         announceStatus(headline, tone);
       } catch (err) {
         if (myRun !== activeRunId) return;
-        resultsRoot.textContent = '';
-        const sec7 = document.createElement('section');
-        const h7 = el('h2', null, 'What this bundle cannot prove');
-        sec7.appendChild(h7);
-        sec7.appendChild(el('div', 'result-card', FIXED_CANNOT_PROVE_STATEMENT));
-        resultsRoot.appendChild(sec7);
+        resetResultsRoot();
         announceStatus(`Verification error: ${err && err.message ? err.message : String(err)}`, 'is-fail');
+      } finally {
+        if (myRun === activeRunId) {
+          setBusy(false);
+        }
       }
     }
 
-    async function loadItemsAndVerify(items) {
+    async function loadItemsAndVerify(items, sourceKind) {
       const myRun = ++activeRunId;
-      announceStatus('Reading selected bundle files locally…', '');
+      loadedHandleMap = null;
+      loadedSourceKind = sourceKind || 'folder';
+      resetResultsRoot();
+      setBusy(true);
+      announceStatus('Inspecting selected bundle files locally…', '');
       try {
         const normalizedMap = normalizeDroppedOrPickedEntries(items);
-        const byteMap = await readFileMapFromEntries(normalizedMap);
         if (myRun !== activeRunId) return;
-        loadedByteMap = byteMap;
+        loadedHandleMap = normalizedMap;
         await runVerification();
       } catch (err) {
         if (myRun !== activeRunId) return;
-        loadedByteMap = null;
+        loadedHandleMap = null;
+        resetResultsRoot();
+        setBusy(false);
         announceStatus(`Could not load bundle: ${err && err.message ? err.message : String(err)}`, 'is-fail');
       }
     }
@@ -3328,14 +3740,20 @@ const WorkRecordVerifier = (() => {
       const files = Array.from(folderInput.files || []);
       if (files.length === 0) return;
       filesInput.value = '';
-      await loadItemsAndVerify(files.map((f) => ({ rawPath: f.webkitRelativePath || f.name, file: f })));
+      await loadItemsAndVerify(
+        files.map((f) => ({ rawPath: f.webkitRelativePath || f.name, file: f })),
+        'folder',
+      );
     });
 
     filesInput.addEventListener('change', async () => {
       const files = Array.from(filesInput.files || []);
       if (files.length === 0) return;
       folderInput.value = '';
-      await loadItemsAndVerify(files.map((f) => ({ rawPath: f.webkitRelativePath || f.name, file: f })));
+      await loadItemsAndVerify(
+        files.map((f) => ({ rawPath: f.webkitRelativePath || f.name, file: f })),
+        'flat-files',
+      );
     });
 
     dropzone.addEventListener('dragover', (event) => {
@@ -3348,38 +3766,44 @@ const WorkRecordVerifier = (() => {
     dropzone.addEventListener('drop', async (event) => {
       event.preventDefault();
       dropzone.classList.remove('is-dragover');
+      activeRunId += 1;
+      loadedHandleMap = null;
+      resetResultsRoot();
+      setBusy(true);
       try {
         const items = await collectDroppedItems(event.dataTransfer);
         if (items.length === 0) {
+          loadedHandleMap = null;
+          setBusy(false);
           announceStatus('No files found in dropped item.', 'is-fail');
           return;
         }
         folderInput.value = '';
         filesInput.value = '';
-        await loadItemsAndVerify(items);
+        await loadItemsAndVerify(items, 'drop');
       } catch (err) {
-        loadedByteMap = null;
+        loadedHandleMap = null;
+        resetResultsRoot();
+        setBusy(false);
         announceStatus(`Could not read dropped bundle: ${err && err.message ? err.message : String(err)}`, 'is-fail');
       }
     });
 
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
+      if (isBusy) return;
       await runVerification();
     });
 
     clearBtn.addEventListener('click', () => {
       activeRunId += 1;
-      loadedByteMap = null;
+      loadedHandleMap = null;
+      loadedSourceKind = 'folder';
+      setBusy(false);
       folderInput.value = '';
       filesInput.value = '';
       fpInput.value = '';
-      resultsRoot.textContent = '';
-      const sec7 = document.createElement('section');
-      const h7 = el('h2', null, 'What this bundle cannot prove');
-      sec7.appendChild(h7);
-      sec7.appendChild(el('div', 'result-card', FIXED_CANNOT_PROVE_STATEMENT));
-      resultsRoot.appendChild(sec7);
+      resetResultsRoot();
       announceStatus('Cleared. Choose an unzipped bundle folder to verify it offline.', '');
     });
   }
@@ -3398,6 +3822,7 @@ const WorkRecordVerifier = (() => {
     validateBundleHtml,
     verifyBundleManifest,
     verifyBundleFiles,
+    verifyBundleHandles,
     normalizeDroppedOrPickedEntries,
   };
 })();
