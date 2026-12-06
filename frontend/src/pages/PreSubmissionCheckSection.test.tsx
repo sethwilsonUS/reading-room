@@ -160,8 +160,8 @@ function buildSampleReport(overrides: Partial<JsonObject> = {}): JsonObject {
       },
     },
     disclosure_draft: {
-      text: 'I authored the thesis, structure, and final wording while using recorded Agent CLI assistance. The course syllabus AI policy notes "AI Assessment Scale Level 2" (confirm or edit this wording as needed).',
-      sentence_count: 2,
+      text: 'Recorded AI-assisted activity for this project included 2 Agent CLI actions; 1 local proofreading pass (1 adopted, 1 rejected, 0 rewritten, 1 ambiguous). Recorded tool actions and proofreading decisions appear in the project work record; no linked chat transcripts or external chat attachments are recorded. The course AI policy notes "AI Assessment Scale Level 2" (confirm or edit this wording as needed).',
+      sentence_count: 3,
       has_ai_assistance: true,
       course_ai_level: 'AI Assessment Scale Level 2',
       include_assistive_technology_disclosure: false,
@@ -305,13 +305,17 @@ describe('PreSubmissionCheckSection', () => {
     }
     expect(disclosureBox.value).toContain(ASSISTIVE_SENTENCE);
 
-    // Custom edit + copy + reset.
+    // Custom edit + copy + reset + assistive-tech sync even when disclosureEdited is true (#13).
     fireEvent.change(disclosureBox, { target: { value: 'Edited disclosure paragraph.' } });
     fireEvent.click(screen.getByRole('button', { name: 'Copy AI disclosure' }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('Edited disclosure paragraph.'));
 
+    // Toggling assistive-tech OFF removes sentence from custom-edited disclosure too.
+    fireEvent.click(toggle);
+    await waitFor(() => expect(runAction).toHaveBeenCalledTimes(3));
+
     fireEvent.click(screen.getByRole('button', { name: 'Reset to generated draft' }));
-    expect(disclosureBox.value).toContain('I authored the thesis');
+    expect(disclosureBox.value).toContain('Recorded AI-assisted activity');
   });
 
   it('remediates findings (work note confirm, proofread confirm, quotation/pre-sub ack & reopen) to ready state', async () => {
@@ -377,7 +381,7 @@ describe('PreSubmissionCheckSection', () => {
       ),
     );
 
-    // 2. Confirm ambiguous proofreading edit as rewritten.
+    // 2. Confirm ambiguous proofreading edit as rewritten (with checked_draft_sha256 bound).
     fireEvent.click(screen.getByRole('button', { name: 'Confirm rewritten' }));
     await waitFor(() =>
       expect(runAction).toHaveBeenCalledWith(
@@ -385,17 +389,24 @@ describe('PreSubmissionCheckSection', () => {
         expect.objectContaining({
           pass_id: 'pass_1',
           decisions_json: JSON.stringify({ ed_1: 'rewritten' }),
+          checked_draft_sha256: 'a'.repeat(64),
         }),
         expect.any(Object),
       ),
     );
+    // Recomputed pass summary & spoken_summary stay up-to-date (#10).
+    expect(
+      screen.getByText(/1 adopted, 1 rejected, 1 rewritten, 0 ambiguous\./),
+    ).toBeInTheDocument();
 
-    // 3. Acknowledge both ackable findings (quotation mismatch + missing chat evidence).
+    // 3. Acknowledge both ackable findings (quotation mismatch + missing chat evidence) and verify focus lands on reason input (#16).
     const ackTriggers = screen.getAllByRole('button', { name: 'Acknowledge with reason' });
     expect(ackTriggers.length).toBe(2);
 
     fireEvent.click(ackTriggers[0]);
-    fireEvent.change(screen.getByLabelText(/Reason for acknowledging/i), {
+    const reasonInput = screen.getByLabelText(/Reason for acknowledging/i);
+    expect(reasonInput).toHaveFocus();
+    fireEvent.change(reasonInput, {
       target: { value: 'Intentional test paraphrase' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Save acknowledgment' }));
@@ -410,13 +421,15 @@ describe('PreSubmissionCheckSection', () => {
     await waitFor(() => expect(ackSpy).toHaveBeenCalledTimes(2));
 
     // All blocking items resolved -> Ready (soft gate)!
-    expect(screen.getByText('Ready (soft gate)')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText('Ready (soft gate)')).toBeInTheDocument());
 
     // Reopening one acknowledged finding flips ready back to review recommended.
     const reopenButtons = screen.getAllByRole('button', { name: 'Reopen finding' });
     fireEvent.click(reopenButtons[0]);
     await waitFor(() => expect(ackSpy).toHaveBeenCalledTimes(3));
-    expect(screen.getByText('Review recommended (soft gate)')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByText('Review recommended (soft gate)')).toBeInTheDocument(),
+    );
   });
 
   it('hides draft upload controls when project is archived', () => {

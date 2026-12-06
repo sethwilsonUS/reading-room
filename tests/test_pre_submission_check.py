@@ -261,7 +261,7 @@ def test_assistive_technology_never_counted_as_ai_and_opt_in_sentence(tmp_path):
     assert completeness['read_aloud_count'] == 2
 
     draft_text = report_default['disclosure_draft']['text']
-    assert 'no generative AI' in draft_text
+    assert 'no generative ai' in draft_text.lower()
     assert 'AI permitted for brainstorming only' in draft_text
     assert ASSISTIVE_TECHNOLOGY_DISCLOSURE_SENTENCE not in draft_text
     assert 'assistive technology' not in draft_text.lower()
@@ -279,7 +279,7 @@ def test_assistive_technology_never_counted_as_ai_and_opt_in_sentence(tmp_path):
     opted_text = report_opted_in['disclosure_draft']['text']
     assert report_opted_in['disclosure_draft']['include_assistive_technology_disclosure'] is True
     assert ASSISTIVE_TECHNOLOGY_DISCLOSURE_SENTENCE in opted_text
-    assert 'no generative AI' in opted_text
+    assert 'no generative ai' in opted_text.lower()
     assert report_opted_in['disclosure_draft']['sentence_count'] <= 4
     for forbidden in ('disability', 'diagnosis', 'accommodation', 'mcp'):
         assert forbidden not in opted_text.lower()
@@ -317,7 +317,7 @@ def test_course_ai_level_echoed_verbatim_without_taxonomy_inference():
     )
     assert draft['course_ai_level'] is None
     assert 'AI Assessment Scale' not in draft['text']
-    assert 'no generative AI' in draft['text']
+    assert 'no generative ai' in draft['text'].lower()
     assert 2 <= draft['sentence_count'] <= 4
 
 
@@ -849,3 +849,165 @@ def test_cli_agent_cli_and_web_api_parity_and_csrf_guards(
     exported_html = lib.export_work_record(pid, fmt='html')['content']
     assert 'Pre-submission check' in exported_html
     assert '<script>alert(1)</script>' not in exported_html
+
+
+def test_audit_regressions_negation_bounds_sha_binding_recovery_and_hydration(tmp_path):
+    """Regression coverage for negation parsing, disclosure grounding, bounds, SHA binding, recovery, and hydration."""
+    # #3 Negation precedence & scope preservation in extract_course_ai_level.
+    assert extract_course_ai_level('No AI is permitted for writing.') == 'No AI is permitted for writing'
+    assert extract_course_ai_level('AI is not permitted for drafting.') == 'AI is not permitted for drafting'
+    assert extract_course_ai_level('AI permitted for brainstorming only; no prose.') == 'AI permitted for brainstorming only'
+
+    # #4 & #14 Grounded disclosure honesty (no overclaims) & 4000-char cap on long tool lists.
+    many_tools = [f'SyntheticTool_{i:02d}_' + ('x' * 55) for i in range(60)]
+    long_tallies = {
+        'has_ai_assistance': True,
+        'agent_cli_action_count': 2,
+        'proofread_pass_count': 0,
+        'manual_ai_count': 60,
+        'linked_conversation_count': 0,
+        'external_chat_attachment_count': 0,
+        'named_agents': ['codex-cli'],
+        'manual_tools': many_tools,
+    }
+    honest_draft = build_ai_disclosure_draft(
+        tallies=long_tallies,
+        proofread_summaries=[],
+        course_ai_level=None,
+        course_ai_level_source=None,
+        include_assistive_technology_disclosure=False,
+    )
+    assert 'I authored the thesis' not in honest_draft['text']
+    assert 'Complete prompts' not in honest_draft['text']
+    assert 'no linked chat transcripts or external chat attachments are recorded' in honest_draft['text']
+    assert len(honest_draft['text']) <= 4000
+
+    # #17 Strict severity order: high (proofread_incomplete_batch) precedes medium (wording_drift).
+    assert PRE_SUBMISSION_SEVERITY_ORDER.index('proofread_incomplete_batch') < PRE_SUBMISSION_SEVERITY_ORDER.index('wording_drift')
+
+    lib = _seed_library(tmp_path)
+    proj = lib.create_project(title='Audit Hardening Project')
+    pid = proj['id']
+    lib.set_project_work_record(pid, enabled=True)
+
+    # #1 & #2 Excerpt bounds across full report + forbid_proofreading enforcement.
+    lib.configure_agent_policy(local_only_max_excerpt_chars=100)
+    lib.update_project(pid, ai_policy_restrictions={'max_excerpt_chars': 100})
+    lib.add_work_note(
+        pid,
+        note_category='drafting',
+        text='Very long provisional agent note ' + ('z' * 200),
+        actor={'kind': 'agent', 'id': 'codex-cli', 'name': 'codex-cli'},
+        producer='agent_cli',
+    )
+    bounded_draft = tmp_path / 'bounded_draft.md'
+    bounded_draft.write_text(
+        '"Silver birds gather beside the river." (Harbor Guide, Chapter 1)\n',
+        encoding='utf-8',
+    )
+    bounded_report = lib.pre_submission_check(pid, file_path=bounded_draft, agent_name='codex-cli', producer='agent_cli')
+    assert bounded_report.get('bounded') is True
+    wn_finding = next(f for f in bounded_report['findings'] if f['kind'] == 'pending_work_note')
+    assert len(wn_finding['target']['text']) <= 100
+    assert len(bounded_report['spoken_summary']) <= 100
+
+    # forbid_proofreading blocks Agent CLI pre-submission-check cleanly.
+    lib.update_project(pid, ai_policy_restrictions={'forbid_proofreading': True})
+    with pytest.raises(PolicyRefusalError) as exc_info:
+        lib.pre_submission_check(pid, file_path=bounded_draft, agent_name='codex-cli', producer='agent_cli')
+    assert 'forbid_proofreading' in str(exc_info.value)
+    lib.update_project(pid, ai_policy_restrictions={})
+
+    # #6 Citation-only quotation target uses cited_locator == '' matching locator_sha256.
+    cit_only = tmp_path / 'cit_only.md'
+    cit_only.write_text('"Silver birds gather beside the river." (Jane Doe, 2024)\n', encoding='utf-8')
+    cit_rep = lib.pre_submission_check(pid, file_path=cit_only)
+    q_finding = next(f for f in cit_rep['findings'] if f.get('remediation_kind') == 'quotation')
+    assert q_finding['target']['cited_locator'] == ''
+    ack_q = lib.acknowledge_quotation_discrepancy(
+        pid,
+        quote_text=q_finding['target']['quote_text'],
+        quote_sha256=q_finding['target']['quote_sha256'],
+        cited_locator=q_finding['target']['cited_locator'],
+        locator_sha256=q_finding['target']['locator_sha256'],
+        issue_status=q_finding['target']['issue_status'],
+        reason='Citation-only synthetic test',
+    )
+    assert ack_q['acknowledgment']['acknowledgment_id']
+
+    # #5 Bind proofreading confirmations strictly to checked draft SHA-256.
+    p5 = lib.create_project(title='SHA Bound Proofread')
+    p5_id = p5['id']
+    lib.set_project_work_record(p5_id, enabled=True)
+    base = tmp_path / 'p5_base.md'
+    base.write_text('Repeated token here and Repeated token there.\n', encoding='utf-8')
+    snap = lib.snapshot_proofread_draft(p5_id, draft_path=base, agent_name='codex-cli')
+    pp = lib.record_proofread_pass(
+        p5_id,
+        agent_name='codex-cli',
+        snapshot_id=snap['snapshot']['snapshot_id'],
+        edits_payload={
+            'edits': [
+                {
+                    'edit_id': 'ed_rep',
+                    'anchor': 'Line 1',
+                    'category': 'grammar',
+                    'before': 'Repeated token',
+                    'after': 'Updated token',
+                    'note': 'Clarity',
+                }
+            ]
+        },
+        producer='agent_cli',
+    )
+    v1 = tmp_path / 'p5_v1.md'
+    v1.write_text('Repeated token here and Updated token there.\n', encoding='utf-8')
+    v2 = tmp_path / 'p5_v2.md'
+    v2.write_text('Opening note: Repeated token here and Updated token there.\n', encoding='utf-8')
+    r_v1 = lib.pre_submission_check(p5_id, file_path=v1)
+    assert r_v1['sections']['proofreading']['passes'][0]['ambiguous_count'] == 1
+    lib.confirm_proofread_decisions(
+        p5_id,
+        pass_id=pp['pass_id'],
+        decisions={'ed_rep': 'rewritten'},
+        checked_draft_sha256=r_v1['draft']['sha256'],
+    )
+    assert lib.pre_submission_check(p5_id, file_path=v1)['sections']['proofreading']['passes'][0]['ambiguous_count'] == 0
+    # Moving to a modified draft v2 invalidates v1 confirmation cleanly!
+    r_v2 = lib.pre_submission_check(p5_id, file_path=v2)
+    assert r_v2['sections']['proofreading']['passes'][0]['ambiguous_count'] == 1
+
+    # #7 work_record_enabled_at_event blocks replay after pause -> ack -> enable -> retry.
+    p7 = lib.create_project(title='Pause Replay Guard')
+    p7_id = p7['id']
+    lib.set_project_work_record(p7_id, enabled=False)
+    sample_sha = 'a' * 64
+    paused_ack = lib.acknowledge_pre_submission_finding(
+        p7_id,
+        finding_kind='missing_ai_chat_evidence',
+        target_key='record:missing_ai_chat_evidence',
+        target_sha256=sample_sha,
+        reason='Paused ack',
+        request_id='req_paused_1',
+    )
+    assert paused_ack['work_record_entry'] is None
+    lib.set_project_work_record(p7_id, enabled=True)
+    replayed_ack = lib.acknowledge_pre_submission_finding(
+        p7_id,
+        finding_kind='missing_ai_chat_evidence',
+        target_key='record:missing_ai_chat_evidence',
+        target_sha256=sample_sha,
+        reason='Paused ack',
+        request_id='req_paused_1',
+    )
+    assert replayed_ack['work_record_entry'] is None
+
+    # #15 Project page navigation stays decoupled from pre-submission-acknowledgments.jsonl.
+    from book_library.pre_submission_check import pre_submission_acknowledgments_path
+    ack_file = pre_submission_acknowledgments_path(lib)
+    ack_file.write_bytes(b'\xff\xfe{bad utf8 and corrupt json\n')
+    app = create_app(lib)
+    with TestClient(app, base_url=ORIGIN) as client:
+        res_page = client.get(f'/api/ui/projects/{pid}')
+        assert res_page.status_code == 200
+        assert 'pre_submission_acknowledgments' not in res_page.json()['data']

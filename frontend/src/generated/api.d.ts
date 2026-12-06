@@ -4764,10 +4764,6 @@ export interface components {
             quotation_acknowledgments?: {
                 [key: string]: components["schemas"]["JsonValue"];
             }[];
-            /** Pre Submission Acknowledgments */
-            pre_submission_acknowledgments?: {
-                [key: string]: components["schemas"]["JsonValue"];
-            }[];
             /**
              * Pre Submission Report
              * @default null

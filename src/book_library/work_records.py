@@ -78,6 +78,7 @@ from .work_record import (
     validate_timestamp,
 )
 from .work_record.conversations import validate_conversation_title, validate_link_note
+from .work_record.models import validate_hex64
 
 WORK_RECORDS_DIRNAME = 'work-records'
 PENDING_ACTIVITIES_PREFIX = '.pending-activities.'
@@ -5491,12 +5492,18 @@ def confirm_proofread_decisions(
     decisions: dict[str, str],
     note: str = '',
     producer: str = 'reading_room',
+    checked_draft_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Record explicit author confirmation for ambiguous or provisional proofreading outcomes."""
     cleaned_pid = _clean_id(project_id, 'project')
     cleaned_pass_id = validate_identifier(pass_id, 'proofread pass')
     cleaned_producer = validate_producer(producer)
     cleaned_note = validate_multiline(note, 'Editorial decision note', maximum=MAX_NOTE, required=False)
+    cleaned_draft_sha256 = (
+        validate_hex64(checked_draft_sha256.strip().lower(), 'Checked draft SHA-256')
+        if checked_draft_sha256 is not None and str(checked_draft_sha256).strip()
+        else None
+    )
     if not isinstance(decisions, dict) or not decisions:
         raise ValueError('Provide one or more edit_id -> classification decisions to confirm.')
 
@@ -5523,7 +5530,8 @@ def confirm_proofread_decisions(
             require_enabled=True,
         )
         assert project is not None
-        passes = derive_proofreading_passes(wr_store.entries(project['id']))
+        entries_snapshot = wr_store.entries(project['id'])
+        passes = derive_proofreading_passes(entries_snapshot)
         target_pass = next((p for p in passes if p['pass_id'] == cleaned_pass_id), None)
         if target_pass is None:
             raise ValueError(f'Proofreading pass {cleaned_pass_id!r} was not found in this project work record.')
@@ -5594,6 +5602,26 @@ def confirm_proofread_decisions(
                 details['current_sha256'] = str(prior_rec['current_sha256'])
             if prior_rec.get('entry_id'):
                 details['reconciled_entry_id'] = str(prior_rec['entry_id'])
+        if cleaned_draft_sha256 is not None:
+            details['current_sha256'] = cleaned_draft_sha256
+        elif not details.get('current_sha256'):
+            latest_psc = next(
+                (
+                    e
+                    for e in reversed(entries_snapshot)
+                    if e.entry_type == 'pre_submission_check'
+                    and isinstance(e.details, dict)
+                    and isinstance(e.details.get('draft_sha256'), str)
+                    and e.details.get('draft_sha256')
+                ),
+                None,
+            )
+            if latest_psc is not None and isinstance(latest_psc.details, dict):
+                details['current_sha256'] = str(latest_psc.details['draft_sha256'])
+                if not details.get('current_filename') and latest_psc.details.get('draft_filename'):
+                    details['current_filename'] = str(latest_psc.details['draft_filename'])
+                if not details.get('current_format') and latest_psc.details.get('draft_format'):
+                    details['current_format'] = str(latest_psc.details['draft_format'])
         if cleaned_note:
             details['note'] = cleaned_note
 

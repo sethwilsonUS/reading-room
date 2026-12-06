@@ -980,11 +980,45 @@ class AgentCheckpoint:
         elif command_name == 'usage_record':
             if eff['forbid_record_use']:
                 self._refuse_project_rule(command_name, 'forbid_record_use')
-        elif command_name in ('quotation-check', 'quotation-check check', 'work-record pre-submission-check'):
+        elif command_name in ('quotation-check', 'quotation-check check'):
             if eff['forbid_search']:
                 self._refuse_project_rule(command_name, 'forbid_search')
             if eff['forbid_reading']:
                 self._refuse_project_rule(command_name, 'forbid_reading')
+        elif command_name == 'work-record pre-submission-check':
+            self._enforce_pre_submission_rules(command_name, eff)
+
+    def _enforce_pre_submission_rules(self, command_name: str, eff: dict[str, bool]) -> None:
+        if eff.get('forbid_search'):
+            self._refuse_project_rule(command_name, 'forbid_search')
+        if eff.get('forbid_reading'):
+            self._refuse_project_rule(command_name, 'forbid_reading')
+        if eff.get('forbid_proofreading'):
+            self._refuse_project_rule(command_name, 'forbid_proofreading')
+
+    def recheck_pre_submission_policy_locked(self, live_project: dict[str, Any]) -> None:
+        """Recheck Project AI policy inside writer lock without nested locking."""
+        raw_eff = live_project.get('effective_ai_policy_restrictions')
+        eff = dict(raw_eff) if isinstance(raw_eff, dict) else dict(self.restrictions)
+        if eff.get('forbid_all_ai'):
+            raise PolicyRefusalError(
+                command='work-record pre-submission-check',
+                rule='forbid_all_ai',
+                scope='project_policy',
+                policy_source=self.restriction_sources.get('forbid_all_ai', 'project'),
+                explanation="Refused agent command 'work-record pre-submission-check' because 'forbid_all_ai' is enforced.",
+                override_allowed=False,
+            )
+        for rule in ('forbid_search', 'forbid_reading', 'forbid_proofreading'):
+            if eff.get(rule):
+                raise PolicyRefusalError(
+                    command='work-record pre-submission-check',
+                    rule=rule,
+                    scope='project_policy',
+                    policy_source=self.restriction_sources.get(rule, 'project'),
+                    explanation=f"Refused agent command 'work-record pre-submission-check' because '{rule}' is enforced.",
+                    override_allowed=True,
+                )
 
     def resolve_search_engine(
         self,
@@ -5430,3 +5464,89 @@ class AgentCheckpoint:
                 )
             ),
         }
+
+    def apply_pre_submission_bounds(self, raw_result: dict[str, Any]) -> dict[str, Any]:
+        """Apply source and Project AI policy excerpt bounds across the entire pre-submission response."""
+        result = copy.deepcopy(raw_result)
+        sections = result.get('sections')
+        quot_sec = sections.get('quotations') if isinstance(sections, dict) else None
+        q_bounded = bool(isinstance(quot_sec, dict) and quot_sec.get('bounded'))
+        q_reason = quot_sec.get('bound_reason') if isinstance(quot_sec, dict) else None
+
+        proj_cap = self._project_excerpt_cap()
+        any_bounded = q_bounded
+        reasons: list[str] = [str(q_reason)] if q_bounded and q_reason else []
+
+        if proj_cap is not None:
+            remaining = proj_cap
+            findings = result.get('findings')
+            if isinstance(findings, list):
+                for finding in findings:
+                    if not isinstance(finding, dict):
+                        continue
+                    _, used = _clip_text_fields_in_budget(finding, ('summary',), remaining)
+                    remaining = max(0, remaining - used)
+                    target = finding.get('target')
+                    if isinstance(target, dict):
+                        _, t_used = _clip_text_fields_in_budget(
+                            target,
+                            ('quote_text', 'cited_locator', 'citation_text', 'before', 'after', 'text', 'source'),
+                            remaining,
+                        )
+                        remaining = max(0, remaining - t_used)
+
+            if isinstance(result.get('spoken_summary'), str):
+                _, s_used = _clip_text_fields_in_budget(result, ('spoken_summary',), remaining)
+                remaining = max(0, remaining - s_used)
+
+            if isinstance(sections, dict):
+                pr_sec = sections.get('proofreading')
+                if isinstance(pr_sec, dict) and isinstance(pr_sec.get('passes'), list):
+                    for p in pr_sec['passes']:
+                        if not isinstance(p, dict):
+                            continue
+                        if isinstance(p.get('outcomes'), list):
+                            for outcome in p['outcomes']:
+                                if isinstance(outcome, dict):
+                                    _, o_used = _clip_text_fields_in_budget(
+                                        outcome,
+                                        ('observed_text', 'before', 'after', 'note'),
+                                        remaining,
+                                    )
+                                    remaining = max(0, remaining - o_used)
+                        if isinstance(p.get('comments'), list):
+                            for comment in p['comments']:
+                                if isinstance(comment, dict):
+                                    _, c_used = _clip_text_fields_in_budget(
+                                        comment,
+                                        ('text', 'note'),
+                                        remaining,
+                                    )
+                                    remaining = max(0, remaining - c_used)
+                wn_sec = sections.get('work_notes')
+                if isinstance(wn_sec, dict) and isinstance(wn_sec.get('pending'), list):
+                    for note_item in wn_sec['pending']:
+                        if isinstance(note_item, dict):
+                            _, n_used = _clip_text_fields_in_budget(
+                                note_item,
+                                ('text', 'source'),
+                                remaining,
+                            )
+                            remaining = max(0, remaining - n_used)
+
+            entry = result.get('work_record_entry')
+            if isinstance(entry, dict):
+                _, e_used = self._bound_work_record_entry_dict(entry, remaining)
+                remaining = max(0, remaining - e_used)
+
+            any_bounded = True
+            reasons.append(
+                f'Bounded excerpt enforced by Project AI policy: at most {proj_cap} characters per agent call.'
+            )
+
+        if any_bounded:
+            result['bounded'] = True
+            result['bound_reason'] = ' '.join(reasons) if reasons else (
+                'Returned excerpts were bounded per source or Project AI policy.'
+            )
+        return result

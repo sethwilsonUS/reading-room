@@ -497,11 +497,6 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             if hasattr(library, 'quotation_acknowledgments')
             else []
         )
-        pre_sub_acks = (
-            await call('pre_submission_acknowledgments', project_item['id'], include_revoked=False)
-            if hasattr(library, 'pre_submission_acknowledgments')
-            else []
-        )
         return page(
             request,
             'project.html',
@@ -512,7 +507,6 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             usage_entries=usage_entries,
             work_record=work_record,
             quotation_acknowledgments=quotation_acks,
-            pre_submission_acknowledgments=pre_sub_acks,
             pre_submission_report=pre_submission_report,
             produced_fingerprint=produced_fingerprint,
             fingerprint_verification=fingerprint_verification,
@@ -629,15 +623,6 @@ def register_work_record_routes(app, library, page, form, call, identifier):
         except Exception:
             quotation_acks = []
 
-        try:
-            pre_sub_acks = (
-                await call('pre_submission_acknowledgments', cleaned_id, include_revoked=False)
-                if hasattr(library, 'pre_submission_acknowledgments')
-                else []
-            )
-        except Exception:
-            pre_sub_acks = []
-
         refresh_warning = ''
         if refresh_errors:
             refresh_warning = (
@@ -656,7 +641,6 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             usage_entries=usage_entries,
             work_record=work_record,
             quotation_acknowledgments=quotation_acks,
-            pre_submission_acknowledgments=pre_sub_acks,
             produced_fingerprint=produced_fingerprint,
             message=message,
             error=refresh_warning,
@@ -1313,6 +1297,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
         if not isinstance(parsed_decisions, dict):
             raise HTTPException(400, 'Editorial decisions must be a JSON object mapping edit_id to classification.')
         note = clean(data.get('note', ''), MAX_NOTE)
+        checked_draft_sha256 = clean(data.get('checked_draft_sha256', ''), 64) or None
         cleaned_project_id = identifier(project_id)
         result = await run_mutation(
             'confirm_proofread_decisions',
@@ -1321,6 +1306,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             decisions=parsed_decisions,
             note=note,
             producer='reading_room_ui',
+            checked_draft_sha256=checked_draft_sha256,
         )
         return await render_after_saved(
             request,

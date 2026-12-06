@@ -3664,6 +3664,7 @@ class Library:
         decisions,
         note='',
         producer='reading_room',
+        checked_draft_sha256=None,
     ):
         from .work_records import confirm_proofread_decisions
         return confirm_proofread_decisions(
@@ -3673,6 +3674,7 @@ class Library:
             decisions=decisions,
             note=note,
             producer=producer,
+            checked_draft_sha256=checked_draft_sha256,
         )
 
     def pre_submission_check(

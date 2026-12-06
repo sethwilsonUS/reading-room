@@ -359,12 +359,12 @@ def _should_recover_ack_wr_locked(
 ) -> bool:
     if not project.get('work_record_enabled'):
         return False
+    if event_record.get('work_record_enabled_at_event') is not True:
+        return False
     saved_gen = event_record.get('work_record_generation')
-    if isinstance(saved_gen, int) and not isinstance(saved_gen, bool):
-        current_gen = project_work_record_generation_locked(lib, project['id'])
-        if current_gen != saved_gen:
-            return False
-    return True
+    if isinstance(saved_gen, bool) or not isinstance(saved_gen, int) or saved_gen < 0:
+        return False
+    return project_work_record_generation_locked(lib, project['id']) == saved_gen
 
 
 def _record_pre_sub_ack_wr_locked(
@@ -560,11 +560,33 @@ def acknowledge_pre_submission_finding(
             None,
         )
         if dup_active is not None:
+            wr_entry = None
+            prior_ev = next(
+                (
+                    ev for ev in reversed(events)
+                    if ev.get('event') == 'acknowledge'
+                    and ev.get('project_id') == cleaned_pid
+                    and ev.get('acknowledgment_id') == dup_active['acknowledgment_id']
+                ),
+                None,
+            )
+            if prior_ev is not None and _should_recover_ack_wr_locked(lib, project, event_record=prior_ev):
+                entry_id = stable('wre_psa', cleaned_pid, dup_active['acknowledgment_id'])
+                wr_entry = _find_committed_entry_locked(wr_store, cleaned_pid, entry_id)
+                if wr_entry is None and not project.get('archived'):
+                    wr_entry = _record_pre_sub_ack_wr_locked(
+                        lib,
+                        cleaned_pid,
+                        actor=resolved_actor,
+                        producer=cleaned_producer,
+                        ack_event=prior_ev,
+                        entry_id=entry_id,
+                    )
             return {
                 'ok': True,
                 'already_acknowledged': True,
                 'acknowledgment': dup_active,
-                'work_record_entry': None,
+                'work_record_entry': wr_entry,
                 'message': 'This pre-submission finding is already acknowledged for the current state.',
             }
 
@@ -573,6 +595,7 @@ def acknowledge_pre_submission_finding(
             if cleaned_request_id is not None
             else uid('psack')
         )
+        wr_enabled_at_event = bool(project.get('work_record_enabled'))
         wr_gen = project_work_record_generation_locked(lib, cleaned_pid)
         ack_event: dict[str, Any] = {
             'event': 'acknowledge',
@@ -586,6 +609,7 @@ def acknowledge_pre_submission_finding(
             'actor': resolved_actor.to_dict(),
             'producer': cleaned_producer,
             'created_at': now(),
+            'work_record_enabled_at_event': wr_enabled_at_event,
             'work_record_generation': wr_gen,
         }
         if cleaned_request_id is not None:
@@ -725,11 +749,33 @@ def revoke_pre_submission_acknowledgment(
         if target is None:
             raise ValueError(f'Unknown pre-submission acknowledgment {cleaned_ack_id!r} for this project.')
         if not target['active']:
+            wr_entry = None
+            prior_rev = next(
+                (
+                    ev for ev in reversed(events)
+                    if ev.get('event') == 'revoke'
+                    and ev.get('project_id') == cleaned_pid
+                    and ev.get('target_acknowledgment_id') == cleaned_ack_id
+                ),
+                None,
+            )
+            if prior_rev is not None and _should_recover_ack_wr_locked(lib, project, event_record=prior_rev):
+                entry_id = stable('wre_psr', cleaned_pid, prior_rev['acknowledgment_id'])
+                wr_entry = _find_committed_entry_locked(wr_store, cleaned_pid, entry_id)
+                if wr_entry is None and not project.get('archived'):
+                    wr_entry = _record_pre_sub_revoke_wr_locked(
+                        lib,
+                        cleaned_pid,
+                        actor=resolved_actor,
+                        producer=cleaned_producer,
+                        revoke_event=prior_rev,
+                        entry_id=entry_id,
+                    )
             return {
                 'ok': True,
                 'already_revoked': True,
                 'acknowledgment': target,
-                'work_record_entry': None,
+                'work_record_entry': wr_entry,
                 'message': 'This pre-submission acknowledgment was already reopened.',
             }
 
@@ -738,6 +784,7 @@ def revoke_pre_submission_acknowledgment(
             if cleaned_request_id is not None
             else uid('psrev')
         )
+        wr_enabled_at_event = bool(project.get('work_record_enabled'))
         wr_gen = project_work_record_generation_locked(lib, cleaned_pid)
         revoke_event: dict[str, Any] = {
             'event': 'revoke',
@@ -748,6 +795,7 @@ def revoke_pre_submission_acknowledgment(
             'actor': resolved_actor.to_dict(),
             'producer': cleaned_producer,
             'created_at': now(),
+            'work_record_enabled_at_event': wr_enabled_at_event,
             'work_record_generation': wr_gen,
         }
         if cleaned_request_id is not None:
@@ -880,14 +928,8 @@ def _reconcile_passes_against_draft(
         for outcome in reconciled['outcomes']:
             eid = str(outcome.get('edit_id') or '')
             prior_edit = edits_by_id.get(eid) or {}
-            confirmed_via_pre_sub = bool(
-                prior_edit.get('confirmed')
-                and not latest_sha
-                and outcome.get('classification') == 'ambiguous'
-            )
             is_confirmed = bool(prior_edit.get('confirmed')) and (
                 same_draft_as_rec
-                or confirmed_via_pre_sub
                 or prior_edit.get('classification') == outcome.get('classification')
             )
             if is_confirmed:
@@ -1061,8 +1103,12 @@ def run_pre_submission_check(
         filename=draft_filename,
         project_id=project['id'],
     )
+    if checkpoint is not None:
+        quotation_report = checkpoint.apply_quotation_check_bounds(quotation_report)
 
-    # 5. Update optional per-project assistive-tech preference if explicitly requested by author.
+    # 5. Update optional per-project assistive-tech preference if explicitly requested by author
+    #    (must happen outside _work_records_writer because set_project_assistive_technology_disclosure
+    #    acquires the shared writer lock).
     if include_assistive_tech is not None:
         project = set_project_assistive_technology_disclosure(
             lib,
@@ -1070,56 +1116,8 @@ def run_pre_submission_check(
             enabled=bool(include_assistive_tech),
         )
 
-    # 6. Load work record state, reconcile proofreading passes, and assemble report.
-    entries = wr_store.entries(project['id'])
-    passes = derive_proofreading_passes(entries)
-    proofread_summaries = _reconcile_passes_against_draft(
-        wr_store,
-        passes,
-        cur_extracted=cur_extracted,
-        cur_sha256=draft_sha256,
-    )
-    notes_state = derive_work_notes(entries)
-    conv_links = derive_conversation_links(entries)
-    att_state = derive_evidence_attachments(entries)
-    tallies = compute_ai_activity_tallies(entries)
-
-    linked_ids = {str(c.get('conversation_id') or '') for c in conv_links['linked']}
-    try:
-        all_convs = wr_store.list_conversations(verify_content=False)
-        available_conv_count = sum(
-            1
-            for item in all_convs
-            if item.get('conversation_id') not in linked_ids and item.get('integrity_valid') is not False
-        )
-    except (OSError, ValueError):
-        available_conv_count = 0
-
-    pre_sub_acks = list_pre_submission_acknowledgments(lib, project['id'], include_revoked=False)
-    include_assistive_pref = bool(project.get('include_assistive_technology_disclosure', False))
-
-    report = build_pre_submission_report(
-        project=project,
-        draft_info={
-            'filename': draft_filename,
-            'format': draft_format,
-            'sha256': draft_sha256,
-            'byte_size': len(loaded_bytes),
-        },
-        quotation_report=quotation_report,
-        proofread_summaries=proofread_summaries,
-        pending_work_notes=notes_state['pending'],
-        tallies=tallies,
-        linked_conversations=conv_links['linked'],
-        linked_attachments=att_state['linked'],
-        available_conversations_count=available_conv_count,
-        pre_submission_acks=pre_sub_acks,
-        work_record_enabled=bool(project.get('work_record_enabled')),
-        work_record_verification=pre_ver.to_dict(),
-        include_assistive_technology_disclosure=include_assistive_pref,
-    )
-
-    # 7. Append chained pre_submission_check entry under writer lock when recording is enabled.
+    # 6. Atomically load work-record state, verify chain/policy, build report, and append entry
+    #    inside _work_records_writer so snapshots cannot drift from pending flushes or writes.
     recorded_entry: dict[str, Any] | None = None
     with _work_records_writer(lib):
         live_project = _preflight_project_activity_locked(
@@ -1134,9 +1132,63 @@ def run_pre_submission_check(
         if not live_ver.valid:
             first_msg = live_ver.issues[0].message if live_ver.issues else 'Hash-chain verification failed.'
             raise WorkRecordIntegrityError(
-                f"Cannot record pre-submission check on a tampered Project work record for “{live_project['title']}”: {first_msg}",
+                f"Cannot run pre-submission check on a tampered Project work record for “{live_project['title']}”: {first_msg}",
                 verification=live_ver,
             )
+        if checkpoint is not None:
+            checkpoint.recheck_pre_submission_policy_locked(live_project)
+
+        entries = wr_store.entries(live_project['id'])
+        passes = derive_proofreading_passes(entries)
+        proofread_summaries = _reconcile_passes_against_draft(
+            wr_store,
+            passes,
+            cur_extracted=cur_extracted,
+            cur_sha256=draft_sha256,
+        )
+        notes_state = derive_work_notes(entries)
+        conv_links = derive_conversation_links(entries)
+        att_state = derive_evidence_attachments(entries)
+        tallies = compute_ai_activity_tallies(entries)
+
+        linked_ids = {str(c.get('conversation_id') or '') for c in conv_links['linked']}
+        try:
+            all_convs = wr_store.list_conversations(verify_content=False)
+            available_conv_count = sum(
+                1
+                for item in all_convs
+                if item.get('conversation_id') not in linked_ids and item.get('integrity_valid') is not False
+            )
+        except (OSError, ValueError):
+            available_conv_count = 0
+
+        ack_events = _load_ack_events_locked(lib)
+        pre_sub_acks = [
+            it for it in _materialize_acks(ack_events, project_id=live_project['id']) if it['active']
+        ]
+        include_assistive_pref = bool(live_project.get('include_assistive_technology_disclosure', False))
+
+        report = build_pre_submission_report(
+            project=live_project,
+            draft_info={
+                'filename': draft_filename,
+                'format': draft_format,
+                'sha256': draft_sha256,
+                'byte_size': len(loaded_bytes),
+            },
+            quotation_report=quotation_report,
+            proofread_summaries=proofread_summaries,
+            pending_work_notes=notes_state['pending'],
+            tallies=tallies,
+            linked_conversations=conv_links['linked'],
+            linked_attachments=att_state['linked'],
+            available_conversations_count=available_conv_count,
+            pre_submission_acks=pre_sub_acks,
+            work_record_enabled=bool(live_project.get('work_record_enabled')),
+            work_record_verification=live_ver.to_dict(),
+            include_assistive_technology_disclosure=include_assistive_pref,
+        )
+
         if live_project.get('work_record_enabled'):
             counts = report['counts']
             disclosure_info = report['disclosure_draft']
@@ -1187,15 +1239,7 @@ def run_pre_submission_check(
         'work_record_entry': recorded_entry,
     }
     if checkpoint is not None:
-        bounded_quotations = checkpoint.apply_quotation_check_bounds(result['sections']['quotations'])
-        result['sections'] = {**result['sections'], 'quotations': bounded_quotations}
-        if bounded_quotations.get('bounded'):
-            result['bounded'] = True
-            result['bound_reason'] = bounded_quotations.get('bound_reason', '')
-        proj_cap = checkpoint._project_excerpt_cap()
-        if proj_cap is not None and isinstance(result.get('work_record_entry'), dict):
-            result = copy.deepcopy(result)
-            checkpoint._bound_work_record_entry_dict(result['work_record_entry'], proj_cap)
+        result = checkpoint.apply_pre_submission_bounds(result)
     return result
 
 

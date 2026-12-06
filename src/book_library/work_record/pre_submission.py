@@ -27,6 +27,21 @@ _SEVERITY_RANK: dict[str, int] = {
     kind: idx for idx, kind in enumerate(PRE_SUBMISSION_SEVERITY_ORDER)
 }
 
+_SEVERITY_LEVEL_ORDER: dict[str, int] = {
+    'critical': 0,
+    'high': 1,
+    'medium': 2,
+    'warning': 3,
+    'info': 4,
+}
+
+
+def _finding_severity_rank(kind: str) -> int:
+    level = _SEVERITY_LEVEL.get(kind, 'medium')
+    level_idx = _SEVERITY_LEVEL_ORDER.get(level, 2)
+    kind_idx = _SEVERITY_RANK.get(kind, 50)
+    return level_idx * 100 + kind_idx
+
 _SEVERITY_LEVEL: dict[str, str] = {
     'not_in_library': 'critical',
     'embedded_quotation': 'high',
@@ -68,6 +83,8 @@ _AGENT_CLI_ACTION_ENTRY_TYPES: frozenset[str] = frozenset({
 })
 
 # Explicit course AI-use level/category phrases only; never infer a taxonomy or compute a score.
+# Negated/prohibition forms precede positive permission patterns so "No AI is permitted..."
+# never strips its leading negation.
 _COURSE_AI_LEVEL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r'\b((?:AI\s+Assessment\s+Scale|AIAS)\s*(?:[-:—–]\s*)?Level\s+[0-9A-Za-z]+'
@@ -85,17 +102,23 @@ _COURSE_AI_LEVEL_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r'\b((?:generative\s+)?AI\s+(?:is\s+)?(?:permitted|allowed|restricted|prohibited|forbidden|'
-        r'not\s+permitted|not\s+allowed)\s+(?:for|to|in)\s+[^.\n;]{2,120})',
+        r'\b(No\s+(?:generative\s+)?AI\s+(?:tools?\s+)?(?:(?:is|are)\s+)?'
+        r'(?:permitted|allowed|use(?:d)?)(?:\s+[^.\n;]{1,100})?)',
         re.IGNORECASE,
     ),
     re.compile(
-        r'\b(No\s+(?:generative\s+)?AI\s+(?:is\s+)?(?:permitted|allowed|use)(?:\s+[^.\n;]{1,80})?)',
+        r'\b((?:generative\s+)?AI\s+(?:tools?\s+)?(?:is|are)\s+(?:not\s+(?:permitted|allowed)|'
+        r'prohibited|forbidden)(?:\s+[^.\n;]{1,100})?)',
         re.IGNORECASE,
     ),
     re.compile(
-        r'\b((?:generative\s+)?AI\s+(?:is\s+)?(?:prohibited|forbidden|not\s+permitted|not\s+allowed)'
-        r'(?:\s+[^.\n;]{1,80})?)',
+        r'\b((?:generative\s+)?AI\s+(?:tools?\s+)?(?:prohibited|forbidden|not\s+permitted|not\s+allowed)'
+        r'(?:\s+[^.\n;]{1,100})?)',
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r'(?<!\bno\s)(?<!\bnot\s)\b((?:generative\s+)?AI\s+(?:tools?\s+)?(?:(?:is|are)\s+)?'
+        r'(?:permitted|allowed|restricted)\s+(?:only\s+)?(?:for|to|in)\s+[^.\n;]{2,120})',
         re.IGNORECASE,
     ),
 )
@@ -237,6 +260,20 @@ def compute_ai_activity_tallies(entries: Sequence[WorkRecordEntry]) -> dict[str,
     }
 
 
+def _summarize_tool_names(names: Sequence[str], *, max_items: int = 3, max_item_chars: int = 60) -> str:
+    cleaned = [
+        (n[: max_item_chars - 3].rstrip() + '...') if len(n) > max_item_chars else n
+        for n in names
+        if n
+    ]
+    if not cleaned:
+        return ''
+    if len(cleaned) <= max_items:
+        return ', '.join(cleaned)
+    extra = len(cleaned) - max_items
+    return f'{", ".join(cleaned[:max_items])}, and {extra} more'
+
+
 def _count_sentences(text: str) -> int:
     parts = [part.strip() for part in re.split(r'(?<=[.!?])\s+', text.strip()) if part.strip()]
     return len(parts)
@@ -264,19 +301,17 @@ def build_ai_disclosure_draft(
 
     if not has_ai:
         sentences.append(
-            'I researched, drafted, and revised this work myself with no generative AI assistance recorded in the project work record.'
+            'No generative AI assistance is recorded in the project work record.'
         )
         sentences.append(
             'Quotations and citations were checked locally against the project library and recorded source work.'
         )
     else:
-        sentences.append(
-            'I authored the thesis, structure, and final wording of this work while using recorded AI assistance within the scope preserved in the project work record.'
-        )
         clauses: list[str] = []
         if agent_cli_count > 0:
             action_word = 'action' if agent_cli_count == 1 else 'actions'
-            agent_note = f' via {", ".join(named_agents)}' if named_agents else ''
+            agent_summary = _summarize_tool_names(named_agents)
+            agent_note = f' via {agent_summary}' if agent_summary else ''
             clauses.append(f'{agent_cli_count} Agent CLI {action_word}{agent_note}')
         if proofread_count > 0:
             pass_word = 'pass' if proofread_count == 1 else 'passes'
@@ -294,7 +329,8 @@ def build_ai_disclosure_draft(
                 clauses.append(f'{proofread_count} local proofreading {pass_word} with no proposed edits')
         if manual_ai_count > 0:
             entry_word = 'entry' if manual_ai_count == 1 else 'entries'
-            tool_note = f' ({", ".join(manual_tools)})' if manual_tools else ''
+            tool_summary = _summarize_tool_names(manual_tools)
+            tool_note = f' ({tool_summary})' if tool_summary else ''
             clauses.append(f'{manual_ai_count} attested manual AI {entry_word}{tool_note}')
         if conv_count > 0:
             conv_word = 'conversation' if conv_count == 1 else 'conversations'
@@ -303,10 +339,16 @@ def build_ai_disclosure_draft(
             att_word = 'attachment' if ext_chat_count == 1 else 'attachments'
             clauses.append(f'{ext_chat_count} external chat evidence {att_word}')
 
-        sentences.append(f"Recorded AI assistance consisted of {'; '.join(clauses)}.")
-        if not course_ai_level and not include_assistive_technology_disclosure:
+        sentences.append(
+            f"Recorded AI-assisted activity for this project included {'; '.join(clauses)}."
+        )
+        if conv_count > 0 or ext_chat_count > 0:
             sentences.append(
-                'Complete prompts, Agent CLI actions, and editorial decisions remain preserved in the project work record.'
+                'Recorded tool actions, proofreading decisions, and linked chat evidence are preserved in the project work record.'
+            )
+        else:
+            sentences.append(
+                'Recorded tool actions and proofreading decisions appear in the project work record; no linked chat transcripts or external chat attachments are recorded.'
             )
 
     if course_ai_level:
@@ -320,6 +362,8 @@ def build_ai_disclosure_draft(
         sentences.append(ASSISTIVE_TECHNOLOGY_DISCLOSURE_SENTENCE)
 
     draft_text = ' '.join(sentences)
+    if len(draft_text) > 3800:
+        draft_text = draft_text[:3797].rstrip() + '...'
     return {
         'text': draft_text,
         'sentence_count': _count_sentences(draft_text),
@@ -437,7 +481,7 @@ def build_pre_submission_report(
             'section': 'quotations',
             'kind': q_status,
             'severity': _SEVERITY_LEVEL.get(q_status, 'medium'),
-            'severity_rank': _SEVERITY_RANK.get(q_status, 50),
+            'severity_rank': _finding_severity_rank(q_status),
             'blocking': not acknowledged,
             'acknowledged': acknowledged,
             'acknowledgment': q_item.get('acknowledgment'),
@@ -454,7 +498,8 @@ def build_pre_submission_report(
                 'draft_location': loc,
                 'quote_text': str(q_item.get('quote_text') or ''),
                 'quote_sha256': str(q_item.get('quote_sha256') or ''),
-                'cited_locator': str(q_item.get('cited_locator_display') or q_item.get('citation_text') or ''),
+                'cited_locator': str(q_item.get('cited_locator_display') or ''),
+                'citation_text': str(q_item.get('citation_text') or ''),
                 'locator_sha256': str(q_item.get('locator_sha256') or ''),
                 'issue_status': q_status,
                 'source_work_id': str(src_match.get('work_id') or ''),
@@ -470,7 +515,7 @@ def build_pre_submission_report(
             'section': 'quotations',
             'kind': 'quotation_coverage_truncated',
             'severity': 'warning',
-            'severity_rank': _SEVERITY_RANK['quotation_coverage_truncated'],
+            'severity_rank': _finding_severity_rank('quotation_coverage_truncated'),
             'blocking': False,
             'acknowledged': False,
             'acknowledgment': None,
@@ -492,14 +537,15 @@ def build_pre_submission_report(
             target_sha = compute_target_sha256({
                 'pass_id': pass_id,
                 'incomplete_batch': True,
-                'edit_count': len(pr.get('edits') or []),
+                'total_edits': int(pr.get('total_edits', 0)),
+                'comment_count': int(pr.get('comment_count', 0)),
             })
             finding: dict[str, Any] = {
                 'finding_id': f'pr_incomplete_{pass_id}',
                 'section': 'proofreading',
                 'kind': 'proofread_incomplete_batch',
                 'severity': 'high',
-                'severity_rank': _SEVERITY_RANK['proofread_incomplete_batch'],
+                'severity_rank': _finding_severity_rank('proofread_incomplete_batch'),
                 'blocking': True,
                 'acknowledged': False,
                 'acknowledgment': None,
@@ -538,7 +584,7 @@ def build_pre_submission_report(
                 'section': 'proofreading',
                 'kind': 'proofread_missing_snapshot',
                 'severity': 'high',
-                'severity_rank': _SEVERITY_RANK['proofread_missing_snapshot'],
+                'severity_rank': _finding_severity_rank('proofread_missing_snapshot'),
                 'blocking': True,
                 'acknowledged': False,
                 'acknowledgment': None,
@@ -585,7 +631,7 @@ def build_pre_submission_report(
                 'section': 'proofreading',
                 'kind': 'proofread_ambiguous_edit',
                 'severity': 'medium',
-                'severity_rank': _SEVERITY_RANK['proofread_ambiguous_edit'],
+                'severity_rank': _finding_severity_rank('proofread_ambiguous_edit'),
                 'blocking': True,
                 'acknowledged': False,
                 'acknowledgment': None,
@@ -627,7 +673,7 @@ def build_pre_submission_report(
                 'section': 'proofreading',
                 'kind': 'proofread_provisional_observation',
                 'severity': 'info',
-                'severity_rank': _SEVERITY_RANK['proofread_provisional_observation'],
+                'severity_rank': _finding_severity_rank('proofread_provisional_observation'),
                 'blocking': False,
                 'acknowledged': False,
                 'acknowledgment': None,
@@ -655,7 +701,7 @@ def build_pre_submission_report(
             'section': 'work_notes',
             'kind': 'pending_work_note',
             'severity': 'medium',
-            'severity_rank': _SEVERITY_RANK['pending_work_note'],
+            'severity_rank': _finding_severity_rank('pending_work_note'),
             'blocking': True,
             'acknowledged': False,
             'acknowledgment': None,
@@ -701,7 +747,7 @@ def build_pre_submission_report(
             'section': 'record_completeness',
             'kind': 'missing_ai_chat_evidence',
             'severity': 'warning',
-            'severity_rank': _SEVERITY_RANK['missing_ai_chat_evidence'],
+            'severity_rank': _finding_severity_rank('missing_ai_chat_evidence'),
             'blocking': True,
             'acknowledged': False,
             'acknowledgment': None,

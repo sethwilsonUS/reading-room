@@ -56101,16 +56101,6 @@
             "title": "Quotation Acknowledgments",
             "type": "array"
           },
-          "pre_submission_acknowledgments": {
-            "items": {
-              "additionalProperties": {
-                "$ref": "#/components/schemas/JsonValue"
-              },
-              "type": "object"
-            },
-            "title": "Pre Submission Acknowledgments",
-            "type": "array"
-          },
           "pre_submission_report": {
             "anyOf": [
               {

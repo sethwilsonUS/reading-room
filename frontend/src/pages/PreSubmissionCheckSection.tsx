@@ -63,12 +63,7 @@ function countSentences(draftText: string): number {
     .filter(Boolean).length;
 }
 
-function toggleAssistiveSentenceInDraft(
-  currentText: string,
-  enabled: boolean,
-  hasAi: boolean,
-  hasCourseLevel: boolean,
-): string {
+function toggleAssistiveSentenceInDraft(currentText: string, enabled: boolean): string {
   const withoutSentence = currentText
     .replace(
       new RegExp(`\\s*${ASSISTIVE_TECH_SENTENCE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'g'),
@@ -76,20 +71,9 @@ function toggleAssistiveSentenceInDraft(
     )
     .trim();
   if (enabled) {
-    let base = withoutSentence;
-    if (hasAi && !hasCourseLevel) {
-      const recordSentence =
-        'Complete prompts, Agent CLI actions, and editorial decisions remain preserved in the project work record.';
-      base = base.replace(recordSentence, '').trim();
-    }
-    return base ? `${base} ${ASSISTIVE_TECH_SENTENCE}` : ASSISTIVE_TECH_SENTENCE;
-  }
-  if (hasAi && !hasCourseLevel) {
-    const recordSentence =
-      'Complete prompts, Agent CLI actions, and editorial decisions remain preserved in the project work record.';
-    if (!withoutSentence.includes(recordSentence)) {
-      return `${withoutSentence} ${recordSentence}`.trim();
-    }
+    return withoutSentence
+      ? `${withoutSentence} ${ASSISTIVE_TECH_SENTENCE}`
+      : ASSISTIVE_TECH_SENTENCE;
   }
   return withoutSentence;
 }
@@ -97,7 +81,15 @@ function toggleAssistiveSentenceInDraft(
 function recomputeReportReadiness(
   report: JsonObject,
   nextFindings: JsonObject[],
-  pendingWorkNotesCount?: number,
+  options?: {
+    pendingWorkNotesCount?: number;
+    resolvedNote?: { noteId: string; kind: 'confirmed' | 'dismissed' };
+    proofreadDecision?: {
+      passId: string;
+      editId: string;
+      decision: 'adopted' | 'rejected' | 'rewritten';
+    };
+  },
 ): JsonObject {
   let blockingCount = 0;
   let ackCount = 0;
@@ -117,8 +109,8 @@ function recomputeReportReadiness(
     }
   }
   const pendingNotes =
-    pendingWorkNotesCount !== undefined
-      ? pendingWorkNotesCount
+    options?.pendingWorkNotesCount !== undefined
+      ? options.pendingWorkNotesCount
       : nextFindings.filter(
           (item) => text(item.kind) === 'pending_work_note' && item.blocking === true,
         ).length;
@@ -127,14 +119,102 @@ function recomputeReportReadiness(
   const softGateNotice = ready
     ? 'Ready (soft gate): no unacknowledged blocking findings or unconfirmed agent-dictated Work notes remain. Exporting and submission are never blocked.'
     : `Review recommended (soft gate): ${blockingCount} unacknowledged blocking ${blockingCount === 1 ? 'item remains' : 'items remain'}. Exporting and submission are never blocked.`;
+
+  const prevSections = object(report.sections);
+  let nextWorkNotesSection = object(prevSections.work_notes);
+  if (options?.resolvedNote) {
+    const prevPending = records(nextWorkNotesSection.pending).filter(
+      (n) => text(n.note_id) !== options.resolvedNote?.noteId,
+    );
+    const prevConfirmed = number(nextWorkNotesSection.confirmed_count);
+    const prevDismissed = number(nextWorkNotesSection.dismissed_count);
+    nextWorkNotesSection = {
+      ...nextWorkNotesSection,
+      pending_count: pendingNotes,
+      pending: prevPending,
+      confirmed_count:
+        options.resolvedNote.kind === 'confirmed' ? prevConfirmed + 1 : prevConfirmed,
+      dismissed_count:
+        options.resolvedNote.kind === 'dismissed' ? prevDismissed + 1 : prevDismissed,
+    };
+  }
+
+  let nextProofreadingSection = object(prevSections.proofreading);
+  let nextDisclosure = object(report.disclosure_draft);
+  let nextPasses = records(nextProofreadingSection.passes);
+  if (options?.proofreadDecision) {
+    const { passId, editId, decision } = options.proofreadDecision;
+    nextPasses = nextPasses.map((pass) => {
+      if (text(pass.pass_id) !== passId) return pass;
+      const nextOutcomes = records(pass.outcomes).map((o) =>
+        text(o.edit_id) === editId
+          ? { ...o, classification: decision, confirmed: true, needs_author_confirmation: false }
+          : o,
+      );
+      return {
+        ...pass,
+        adopted_count: number(pass.adopted_count) + (decision === 'adopted' ? 1 : 0),
+        rejected_count: number(pass.rejected_count) + (decision === 'rejected' ? 1 : 0),
+        rewritten_count: number(pass.rewritten_count) + (decision === 'rewritten' ? 1 : 0),
+        ambiguous_count: Math.max(0, number(pass.ambiguous_count) - 1),
+        outcomes: nextOutcomes,
+      };
+    });
+    nextProofreadingSection = {
+      ...nextProofreadingSection,
+      passes: nextPasses,
+    };
+    const adoptedSum = nextPasses.reduce((sum, p) => sum + number(p.adopted_count), 0);
+    const rejectedSum = nextPasses.reduce((sum, p) => sum + number(p.rejected_count), 0);
+    const rewrittenSum = nextPasses.reduce((sum, p) => sum + number(p.rewritten_count), 0);
+    const ambiguousSum = nextPasses.reduce((sum, p) => sum + number(p.ambiguous_count), 0);
+    const updatedText = text(nextDisclosure.text).replace(
+      /\(\d+ adopted, \d+ rejected, \d+ rewritten, \d+ ambiguous\)/,
+      `(${adoptedSum} adopted, ${rejectedSum} rejected, ${rewrittenSum} rewritten, ${ambiguousSum} ambiguous)`,
+    );
+    if (updatedText) {
+      nextDisclosure = {
+        ...nextDisclosure,
+        text: updatedText,
+        sentence_count: countSentences(updatedText),
+      };
+    }
+  }
+
+  const draftName = text(object(report.draft).filename, 'Draft');
+  const totalQuotations = number(prevCounts.total_quotations);
+  const discWord = openQuotationDisc === 1 ? 'discrepancy' : 'discrepancies';
+  const spokenParts: string[] = [
+    `Pre-submission check for ${draftName}: ${ready ? 'Ready' : 'Review recommended'} (soft gate; never blocks submission).`,
+    `Quotations: ${totalQuotations} checked, ${openQuotationDisc} open ${discWord}.`,
+  ];
+  if (nextPasses.length > 0) {
+    const prAdopted = nextPasses.reduce((sum, p) => sum + number(p.adopted_count), 0);
+    const prRejected = nextPasses.reduce((sum, p) => sum + number(p.rejected_count), 0);
+    const prRewritten = nextPasses.reduce((sum, p) => sum + number(p.rewritten_count), 0);
+    const prAmbig = nextPasses.reduce((sum, p) => sum + number(p.ambiguous_count), 0);
+    spokenParts.push(
+      `Proofreading: ${nextPasses.length} pass(es) (${prAdopted} adopted, ${prRejected} rejected, ${prRewritten} rewritten, ${prAmbig} ambiguous).`,
+    );
+  }
+  spokenParts.push(`Pending Work notes: ${pendingNotes}.`);
+
   return {
     ...report,
     ready,
     ready_status: ready ? 'ready' : 'needs_review',
     soft_gate_notice: softGateNotice,
+    spoken_summary: spokenParts.join(' '),
     findings: nextFindings,
+    sections: {
+      ...prevSections,
+      work_notes: nextWorkNotesSection,
+      proofreading: nextProofreadingSection,
+    },
+    disclosure_draft: nextDisclosure,
     counts: {
       ...prevCounts,
+      total_findings: nextFindings.length,
       blocking_count: blockingCount,
       acknowledged_count: ackCount,
       quotation_open_discrepancies: openQuotationDisc,
@@ -196,12 +276,15 @@ function FindingCard({
   const reqIdRef = useRef<string | null>(null);
   const restoreAckFocusRef = useRef(false);
   const ackTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const reasonInputRef = useRef<HTMLInputElement | null>(null);
   const reasonInputId = useId();
   const dismissInputId = useId();
   const headingId = `psc-finding-${findingId}`;
 
   useLayoutEffect(() => {
-    if (!ackOpen && restoreAckFocusRef.current) {
+    if (ackOpen) {
+      reasonInputRef.current?.focus({ preventScroll: false });
+    } else if (restoreAckFocusRef.current) {
       restoreAckFocusRef.current = false;
       ackTriggerRef.current?.focus({ preventScroll: false });
     }
@@ -377,6 +460,7 @@ function FindingCard({
               >
                 <label htmlFor={reasonInputId}>Reason for acknowledging</label>
                 <input
+                  ref={reasonInputRef}
                   id={reasonInputId}
                   type="text"
                   maxLength={2000}
@@ -476,6 +560,7 @@ export function PreSubmissionCheckSection({
   const [disclosureEdited, setDisclosureEdited] = useState(false);
 
   const [localBusy, setLocalBusy] = useState(false);
+  const [fileReading, setFileReading] = useState(false);
   const [localStatus, setLocalStatus] = useState('');
   const [localError, setLocalError] = useState('');
 
@@ -517,10 +602,13 @@ export function PreSubmissionCheckSection({
 
   async function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
+    const readId = ++fileReadIdRef.current;
+    setDraftBase64('');
+    setDraftFilename('');
     setLocalError('');
+    setLocalStatus('');
     if (!file) {
-      setDraftBase64('');
-      setDraftFilename('');
+      setFileReading(false);
       return;
     }
     const lower = file.name.toLowerCase();
@@ -529,6 +617,7 @@ export function PreSubmissionCheckSection({
     const isTxt = lower.endsWith('.txt');
     if (!isDocx && !isMd && !isTxt) {
       const msg = 'Choose a .docx, .md, or .txt exported draft file.';
+      setFileReading(false);
       setLocalError(msg);
       announceError(msg);
       event.target.value = '';
@@ -537,12 +626,13 @@ export function PreSubmissionCheckSection({
     const limit = isDocx ? MAX_DOCX_BYTES : MAX_TEXT_BYTES;
     if (file.size > limit) {
       const msg = `Selected file exceeds the ${limit.toLocaleString()} byte safety limit.`;
+      setFileReading(false);
       setLocalError(msg);
       announceError(msg);
       event.target.value = '';
       return;
     }
-    const readId = ++fileReadIdRef.current;
+    setFileReading(true);
     try {
       const buffer = await file.arrayBuffer();
       if (!mountedRef.current || fileReadIdRef.current !== readId) return;
@@ -558,6 +648,10 @@ export function PreSubmissionCheckSection({
       const msg = 'Could not read the selected draft file.';
       setLocalError(msg);
       announceError(msg);
+    } finally {
+      if (mountedRef.current && fileReadIdRef.current === readId) {
+        setFileReading(false);
+      }
     }
   }
 
@@ -587,7 +681,7 @@ export function PreSubmissionCheckSection({
 
   function handleRunSubmit(event: FormEvent) {
     event.preventDefault();
-    if (effectiveBusy || archived) return;
+    if (effectiveBusy || archived || fileReading) return;
     if (!draftBase64 && !draftText.trim()) {
       const msg = 'Choose a .docx, .md, or .txt file, or paste Markdown/plain-text draft content.';
       setLocalError(msg);
@@ -637,10 +731,21 @@ export function PreSubmissionCheckSection({
         controller.signal,
       );
       if (!mountedRef.current) return false;
+      const quoteSha = text(target.quote_sha256);
+      const locSha = text(target.locator_sha256);
+      const issueStatus = text(target.issue_status);
       setReport((cur) => {
         if (!cur) return cur;
-        const nextFindings = records(cur.findings).map((item) =>
-          text(item.finding_id) === findingId
+        const nextFindings = records(cur.findings).map((item) => {
+          if (text(item.section) !== 'quotations') return item;
+          const itemTarget = object(item.target);
+          const samePair =
+            text(item.finding_id) === findingId ||
+            (quoteSha !== '' &&
+              text(itemTarget.quote_sha256) === quoteSha &&
+              text(itemTarget.locator_sha256) === locSha &&
+              text(itemTarget.issue_status) === issueStatus);
+          return samePair
             ? {
                 ...item,
                 acknowledged: true,
@@ -648,8 +753,8 @@ export function PreSubmissionCheckSection({
                 acknowledgment: res.acknowledgment,
                 expired_acknowledgment: null,
               }
-            : item,
-        );
+            : item;
+        });
         return recomputeReportReadiness(cur, nextFindings);
       });
       announceStatus(res.message);
@@ -694,16 +799,17 @@ export function PreSubmissionCheckSection({
       if (!mountedRef.current) return;
       setReport((cur) => {
         if (!cur) return cur;
-        const nextFindings = records(cur.findings).map((item) =>
-          text(item.finding_id) === findingId
+        const nextFindings = records(cur.findings).map((item) => {
+          const itemAckId = text(object(item.acknowledgment).acknowledgment_id);
+          return text(item.finding_id) === findingId || (ackId !== '' && itemAckId === ackId)
             ? {
                 ...item,
                 acknowledged: false,
                 blocking: true,
                 acknowledgment: null,
               }
-            : item,
-        );
+            : item;
+        });
         return recomputeReportReadiness(cur, nextFindings);
       });
       announceStatus(res.message);
@@ -753,10 +859,18 @@ export function PreSubmissionCheckSection({
         controller.signal,
       );
       if (!mountedRef.current) return false;
+      const targetKey = text(target.target_key);
+      const targetSha = text(target.target_sha256);
       setReport((cur) => {
         if (!cur) return cur;
-        const nextFindings = records(cur.findings).map((item) =>
-          text(item.finding_id) === findingId
+        const nextFindings = records(cur.findings).map((item) => {
+          const itemTarget = object(item.target);
+          const sameTarget =
+            text(item.finding_id) === findingId ||
+            (targetKey !== '' &&
+              text(itemTarget.target_key) === targetKey &&
+              text(itemTarget.target_sha256) === targetSha);
+          return sameTarget
             ? {
                 ...item,
                 acknowledged: true,
@@ -764,8 +878,8 @@ export function PreSubmissionCheckSection({
                 acknowledgment: res.acknowledgment,
                 expired_acknowledgment: null,
               }
-            : item,
-        );
+            : item;
+        });
         return recomputeReportReadiness(cur, nextFindings);
       });
       announceStatus(res.message);
@@ -810,16 +924,17 @@ export function PreSubmissionCheckSection({
       if (!mountedRef.current) return;
       setReport((cur) => {
         if (!cur) return cur;
-        const nextFindings = records(cur.findings).map((item) =>
-          text(item.finding_id) === findingId
+        const nextFindings = records(cur.findings).map((item) => {
+          const itemAckId = text(object(item.acknowledgment).acknowledgment_id);
+          return text(item.finding_id) === findingId || (ackId !== '' && itemAckId === ackId)
             ? {
                 ...item,
                 acknowledged: false,
                 blocking: true,
                 acknowledgment: null,
               }
-            : item,
-        );
+            : item;
+        });
         return recomputeReportReadiness(cur, nextFindings);
       });
       announceStatus(res.message);
@@ -860,7 +975,10 @@ export function PreSubmissionCheckSection({
             const remainingNotes = nextFindings.filter(
               (item) => text(item.kind) === 'pending_work_note',
             ).length;
-            return recomputeReportReadiness(cur, nextFindings, remainingNotes);
+            return recomputeReportReadiness(cur, nextFindings, {
+              pendingWorkNotesCount: remainingNotes,
+              resolvedNote: { noteId, kind: 'confirmed' },
+            });
           });
         },
         focusFallback: () => findingsHeadingRef.current ?? reportHeadingRef.current,
@@ -886,7 +1004,10 @@ export function PreSubmissionCheckSection({
             const remainingNotes = nextFindings.filter(
               (item) => text(item.kind) === 'pending_work_note',
             ).length;
-            return recomputeReportReadiness(cur, nextFindings, remainingNotes);
+            return recomputeReportReadiness(cur, nextFindings, {
+              pendingWorkNotesCount: remainingNotes,
+              resolvedNote: { noteId, kind: 'dismissed' },
+            });
           });
         },
         focusFallback: () => findingsHeadingRef.current ?? reportHeadingRef.current,
@@ -899,27 +1020,36 @@ export function PreSubmissionCheckSection({
     editId: string,
     decision: 'adopted' | 'rejected' | 'rewritten',
   ): Promise<void> {
-    await runAction(
-      `/projects/${encodedId}/work-record/proofread/confirm`,
-      {
-        pass_id: passId,
-        decisions_json: JSON.stringify({ [editId]: decision }),
-      },
-      {
-        onSuccess: () => {
-          setReport((cur) => {
-            if (!cur) return cur;
-            const nextFindings = records(cur.findings).filter((item) => {
-              if (text(item.kind) !== 'proofread_ambiguous_edit') return true;
-              const t = object(item.target);
-              return !(text(t.pass_id) === passId && text(t.edit_id) === editId);
-            });
-            return recomputeReportReadiness(cur, nextFindings);
+    const checkedDraftSha256 = text(object(report?.draft).sha256);
+    const fields: Fields = {
+      pass_id: passId,
+      decisions_json: JSON.stringify({ [editId]: decision }),
+    };
+    if (checkedDraftSha256) {
+      fields.checked_draft_sha256 = checkedDraftSha256;
+    }
+    await runAction(`/projects/${encodedId}/work-record/proofread/confirm`, fields, {
+      onSuccess: () => {
+        let updatedGenerated = '';
+        setReport((cur) => {
+          if (!cur) return cur;
+          const nextFindings = records(cur.findings).filter((item) => {
+            if (text(item.kind) !== 'proofread_ambiguous_edit') return true;
+            const t = object(item.target);
+            return !(text(t.pass_id) === passId && text(t.edit_id) === editId);
           });
-        },
-        focusFallback: () => findingsHeadingRef.current ?? reportHeadingRef.current,
+          const next = recomputeReportReadiness(cur, nextFindings, {
+            proofreadDecision: { passId, editId, decision },
+          });
+          updatedGenerated = text(object(next.disclosure_draft).text);
+          return next;
+        });
+        if (!disclosureEdited && updatedGenerated) {
+          setDisclosureText(updatedGenerated);
+        }
       },
-    );
+      focusFallback: () => findingsHeadingRef.current ?? reportHeadingRef.current,
+    });
   }
 
   function handleToggleAssistiveTech(nextEnabled: boolean) {
@@ -931,14 +1061,7 @@ export function PreSubmissionCheckSection({
         onSuccess: () => {
           if (report) {
             const disc = object(report.disclosure_draft);
-            const hasAi = disc.has_ai_assistance === true;
-            const hasCourseLevel = Boolean(text(disc.course_ai_level));
-            const updatedGenerated = toggleAssistiveSentenceInDraft(
-              text(disc.text),
-              nextEnabled,
-              hasAi,
-              hasCourseLevel,
-            );
+            const updatedGenerated = toggleAssistiveSentenceInDraft(text(disc.text), nextEnabled);
             setReport((cur) => {
               if (!cur) return cur;
               return {
@@ -951,9 +1074,7 @@ export function PreSubmissionCheckSection({
                 },
               };
             });
-            if (!disclosureEdited) {
-              setDisclosureText(updatedGenerated);
-            }
+            setDisclosureText((prev) => toggleAssistiveSentenceInDraft(prev, nextEnabled));
           }
         },
       },
@@ -964,9 +1085,10 @@ export function PreSubmissionCheckSection({
     const textToCopy = disclosureText.trim();
     if (!textToCopy) return;
     if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
-      setLocalError(
-        'Clipboard copy is unavailable in this browser; select and copy the disclosure text directly.',
-      );
+      const msg =
+        'Clipboard copy is unavailable in this browser; select and copy the disclosure text directly.';
+      setLocalError(msg);
+      announceError(msg);
       return;
     }
     const reqId = ++copyReqIdRef.current;
@@ -982,9 +1104,9 @@ export function PreSubmissionCheckSection({
       },
       () => {
         if (!mountedRef.current || copyReqIdRef.current !== reqId) return;
-        setLocalError(
-          'Could not copy automatically; select and copy the disclosure text directly.',
-        );
+        const msg = 'Could not copy automatically; select and copy the disclosure text directly.';
+        setLocalError(msg);
+        announceError(msg);
       },
     );
   }
@@ -1084,16 +1206,20 @@ export function PreSubmissionCheckSection({
           />
 
           <div className="form-actions">
-            <button type="submit" aria-disabled={effectiveBusy}>
-              {effectiveBusy ? 'Checking draft…' : 'Run pre-submission check'}
+            <button type="submit" aria-disabled={effectiveBusy || fileReading}>
+              {fileReading
+                ? 'Reading file…'
+                : effectiveBusy
+                  ? 'Checking draft…'
+                  : 'Run pre-submission check'}
             </button>
             {lastSubmittedFields ? (
               <button
                 type="button"
                 className="secondary"
-                aria-disabled={effectiveBusy}
+                aria-disabled={effectiveBusy || fileReading}
                 onClick={() => {
-                  if (!effectiveBusy) submitCheck(lastSubmittedFields);
+                  if (!effectiveBusy && !fileReading) submitCheck(lastSubmittedFields);
                 }}
               >
                 Re-run check
