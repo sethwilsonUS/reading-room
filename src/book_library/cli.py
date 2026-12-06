@@ -1041,6 +1041,18 @@ def main():
         print(f"Exported submission bundle ({result.get('file_count', 0)} files) to {', '.join(targets)}")
         if result.get('active_redaction_count'):
             print(f"Visible redactions applied: {result['active_redaction_count']} (hashes only)")
+    elif args.command=='work-record' and args.action=='sample-bundle':
+        targets=[]
+        if result.get('output_dir'):
+            targets.append(f"directory {result['output_dir']} ({result.get('dir_bytes_written', 0):,} bytes)")
+        if result.get('output_zip'):
+            targets.append(f"zip {result['output_zip']} ({result.get('zip_bytes_written', 0):,} bytes)")
+        if result.get('tampered_dir'):
+            targets.append(f"tampered copy {result['tampered_dir']} ({result.get('tampered_bytes_written', 0):,} bytes)")
+        print(f"Generated 100% synthetic sample bundle ({result.get('file_count', 0)} files) to {', '.join(targets)}")
+        print(f"Visible redactions applied: {result.get('active_redaction_count', 0)} ({result.get('redacted_entry_count', 0)} entry, {result.get('redacted_attachment_count', 0)} attachment)")
+        print(f"Earlier Record fingerprint: {result['early_fingerprint']}")
+        print(f"Post-seal Record fingerprint: {result['post_seal_fingerprint']}")
     elif args.command=='work-record' and args.action=='verify-bundle':
         from .work_record import format_bundle_verification_text
         print(format_bundle_verification_text(result))

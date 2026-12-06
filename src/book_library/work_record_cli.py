@@ -279,6 +279,7 @@ def add_parsers(subparsers):
             'seal-submission',
             'export-bundle',
             'verify-bundle',
+            'sample-bundle',
         ],
         help='Work-record action to run',
     )
@@ -357,8 +358,9 @@ def add_parsers(subparsers):
     wr.add_argument('--disclosure-file', type=Path, default=None, help='UTF-8 text file containing finalized AI disclosure statement (seal-submission)')
     wr.add_argument('--no-file', action='store_true', help='Explicitly seal submission without attaching a .docx/.pdf file (seal-submission)')
     wr.add_argument('--format', dest='format_arg', default=None, help='Export format (html|markdown|md) or transcript format (auto|antigravity|codex)')
-    wr.add_argument('--output', type=Path, default=None, help='Write exported HTML/Markdown or submission bundle .zip to this file path (export / export-bundle)')
-    wr.add_argument('--output-dir', dest='output_dir', type=Path, default=None, help='Write unpacked submission bundle directory to this path (export-bundle)')
+    wr.add_argument('--output', type=Path, default=None, help='Write exported HTML/Markdown or submission bundle .zip to this file path (export / export-bundle / sample-bundle)')
+    wr.add_argument('--output-dir', dest='output_dir', type=Path, default=None, help='Write unpacked submission bundle directory to this path (export-bundle / sample-bundle)')
+    wr.add_argument('--tampered-dir', dest='tampered_dir', type=Path, default=None, help='Write a deliberately tampered copy of the synthetic sample bundle to this path (sample-bundle)')
     wr.add_argument('--confirm-delete', dest='confirm_delete', default=None, help='Explicit project ID confirmation required for non-interactive deletion (delete)')
     wr.add_argument('--acknowledge-retention-risk', dest='acknowledge_retention_risk', action='store_true', help='Explicitly acknowledge Course or retention-window risk when deleting a work record (delete)')
     return wr
@@ -392,6 +394,8 @@ def run(lib, args) -> dict[str, Any]:
 
     if getattr(args, 'against', None) is not None and action not in ('verify', 'verify-bundle'):
         raise ValueError('--against is only supported on work-record verify and verify-bundle.')
+    if getattr(args, 'tampered_dir', None) is not None and action != 'sample-bundle':
+        raise ValueError('--tampered-dir is only supported on work-record sample-bundle.')
 
     if getattr(args, 'resume', False):
         if action == 'import-conversation':
@@ -731,6 +735,72 @@ def run(lib, args) -> dict[str, Any]:
             actor=Actor.user(),
             producer=args.producer,
         )
+
+    if action == 'sample-bundle':
+        if args.output is None and args.output_dir is None and args.tampered_dir is None:
+            raise ValueError(
+                'Provide --output-dir <bundle_dir>, --output <bundle.zip>, and/or --tampered-dir <tampered_dir> for sample-bundle.'
+            )
+        targets_to_check: list[tuple[str, Path, bool]] = []
+        for flag_name, raw_target, is_dir in (
+            ('--output', args.output, False),
+            ('--output-dir', args.output_dir, True),
+            ('--tampered-dir', args.tampered_dir, True),
+        ):
+            if raw_target is None:
+                continue
+            expanded = raw_target.expanduser()
+            if expanded.is_symlink() or expanded.exists():
+                kind_word = 'directory' if is_dir else 'file'
+                raise ValueError(
+                    f'Sample bundle destination for {flag_name} already exists or is a symlink ({expanded}). '
+                    f'Choose a new {kind_word} path instead of overwriting an existing path.'
+                )
+            resolved = expanded.resolve(strict=False)
+            targets_to_check.append((flag_name, resolved, is_dir))
+        for idx, (flag_a, path_a, _is_dir_a) in enumerate(targets_to_check):
+            for flag_b, path_b, _is_dir_b in targets_to_check[idx + 1:]:
+                if path_a == path_b:
+                    raise ValueError(f'{flag_a} and {flag_b} must be distinct destination paths.')
+                if path_b.is_relative_to(path_a) or path_a.is_relative_to(path_b):
+                    raise ValueError(f'{flag_a} and {flag_b} cannot be nested inside each other.')
+        from .sample_bundle import generate_sample_bundle_artifacts
+        generated = generate_sample_bundle_artifacts()
+        out_summary: dict[str, Any] = {
+            'project_id': generated['project_id'],
+            'project_title': generated['project_title'],
+            'export_scope': generated['export_scope'],
+            'early_fingerprint': generated['early_fingerprint'],
+            'post_seal_fingerprint': generated['post_seal_fingerprint'],
+            'active_redaction_count': generated['active_redaction_count'],
+            'redacted_entry_count': generated['redacted_entry_count'],
+            'redacted_attachment_count': generated['redacted_attachment_count'],
+            'file_count': len(generated['files']),
+            'verification': {
+                'valid': generated['verification']['valid'],
+                'status': generated['verification']['status'],
+                'headline': generated['verification']['report']['overall']['headline'],
+            },
+            'tampered_verification': {
+                'valid': generated['tampered_verification']['valid'],
+                'status': generated['tampered_verification']['status'],
+                'headline': generated['tampered_verification']['report']['overall']['headline'],
+                'causes': generated['tampered_verification']['report']['overall']['causes'],
+            },
+        }
+        if args.output is not None:
+            zip_bytes_written = _write_export_bytes(args.output, generated['zip_bytes'])
+            out_summary['output_zip'] = str(args.output)
+            out_summary['zip_bytes_written'] = zip_bytes_written
+        if args.output_dir is not None:
+            dir_bytes_written = _write_export_directory(args.output_dir, generated['files'])
+            out_summary['output_dir'] = str(args.output_dir)
+            out_summary['dir_bytes_written'] = dir_bytes_written
+        if args.tampered_dir is not None:
+            tampered_bytes_written = _write_export_directory(args.tampered_dir, generated['tampered_files'])
+            out_summary['tampered_dir'] = str(args.tampered_dir)
+            out_summary['tampered_bytes_written'] = tampered_bytes_written
+        return out_summary
 
     if action == 'verify-bundle':
         checkpoint = resolve_agent_cli_checkpoint(

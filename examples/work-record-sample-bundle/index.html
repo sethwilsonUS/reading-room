@@ -1,0 +1,1182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Submission Process &amp; Evidence Bundle: Reading the River: Sample Seminar Paper</title>
+<style>
+:root {
+  --bg: #fbfaf7;
+  --surface: #ffffff;
+  --ink: #1b1a18;
+  --muted: #4b4740;
+  --line: #cfc8bc;
+  --accent: #0e5a63;
+  --warn-bg: #fff3f1;
+  --warn-border: #9f2d20;
+  --warn-ink: #6e1a11;
+  --badge-bg: #eef3f3;
+  --focus: #0a58ca;
+  --user-bg: #edf5f6;
+  --user-border: #0e5a63;
+  --user-badge-bg: #0e5a63;
+  --user-badge-ink: #ffffff;
+  --assistant-bg: #f7f4ee;
+  --assistant-border: #6b5335;
+  --assistant-badge-bg: #ebe3d5;
+  --assistant-badge-ink: #1b1a18;
+  --tool-bg: #f3f1f7;
+  --tool-border: #4f4668;
+  --tool-badge-bg: #e6e2f0;
+  --tool-badge-ink: #1b1a18;
+  --system-bg: #f3f3f1;
+  --system-border: #595954;
+  --system-badge-bg: #e6e6e1;
+  --system-badge-ink: #1b1a18;
+  --redact-bg: #f6e7c8;
+  --redact-border: #8a4b08;
+  --redact-ink: #4a2400;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #151618;
+    --surface: #1e2024;
+    --ink: #f3f1eb;
+    --muted: #c2bdb2;
+    --line: #444850;
+    --accent: #7fd4dd;
+    --warn-bg: #351816;
+    --warn-border: #f08a7e;
+    --warn-ink: #ffd8d4;
+    --badge-bg: #263135;
+    --focus: #8ac4ff;
+    --user-bg: #162a2e;
+    --user-border: #7fd4dd;
+    --user-badge-bg: #7fd4dd;
+    --user-badge-ink: #101618;
+    --assistant-bg: #24211c;
+    --assistant-border: #d7ba92;
+    --assistant-badge-bg: #383126;
+    --assistant-badge-ink: #f3f1eb;
+    --tool-bg: #22202b;
+    --tool-border: #c0b1eb;
+    --tool-badge-bg: #342f45;
+    --tool-badge-ink: #f3f1eb;
+    --system-bg: #222326;
+    --system-border: #a5a8ad;
+    --system-badge-bg: #323438;
+    --system-badge-ink: #f3f1eb;
+    --redact-bg: #3b2a0e;
+    --redact-border: #f0b860;
+    --redact-ink: #ffe7bf;
+  }
+}
+* { box-sizing: border-box; }
+html { font-size: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0.5rem;
+  background: var(--surface);
+  color: var(--ink);
+  border: 2px solid var(--focus);
+  padding: 0.5rem 0.9rem;
+  text-decoration: none;
+  font-weight: 600;
+}
+.skip-link:focus {
+  left: 0.5rem;
+  z-index: 100;
+}
+a { color: var(--accent); text-underline-offset: 0.18em; }
+a:focus-visible, main:focus-visible, h2:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 3px;
+}
+header, nav, main, footer {
+  max-width: 54rem;
+  margin: 0 auto;
+  padding: 1.25rem 1.25rem;
+}
+header { border-bottom: 2px solid var(--line); }
+nav { border-bottom: 1px solid var(--line); padding-top: 0.75rem; padding-bottom: 0.75rem; }
+nav ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.25rem;
+}
+main > section {
+  margin: 2rem 0;
+  padding-top: 1.25rem;
+  border-top: 2px solid var(--line);
+}
+main > section:first-child { border-top: 0; margin-top: 0.5rem; padding-top: 0; }
+h1 { font-size: 1.85rem; line-height: 1.25; margin: 0 0 0.75rem; }
+h2 { font-size: 1.45rem; line-height: 1.3; margin: 0 0 0.65rem; }
+h3 { font-size: 1.15rem; line-height: 1.35; margin: 1.1rem 0 0.45rem; }
+h4 { font-size: 1.02rem; line-height: 1.35; margin: 0.75rem 0 0.35rem; }
+.scope-note, .muted { color: var(--muted); }
+.alert-banner {
+  margin: 1rem 0;
+  padding: 0.9rem 1rem;
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+  border: 1px solid var(--warn-border);
+  border-left: 4px solid var(--warn-border);
+}
+.policy-box {
+  margin: 1rem 0;
+  padding: 0.85rem 1rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--accent);
+}
+.redaction-notice {
+  margin: 1rem 0;
+  padding: 0.9rem 1rem;
+  background: var(--redact-bg);
+  color: var(--redact-ink);
+  border: 1px solid var(--redact-border);
+  border-left: 4px solid var(--redact-border);
+}
+.redaction-notice h2 {
+  font-size: 1.08rem;
+  margin: 0 0 0.4rem;
+}
+.redaction-notice ul {
+  margin: 0.5rem 0 0;
+  padding-left: 1.25rem;
+}
+.redaction-marker {
+  display: inline;
+  padding: 0.04rem 0.3rem;
+  border: 1px solid var(--redact-border);
+  border-radius: 3px;
+  background: var(--redact-bg);
+  color: var(--redact-ink);
+  font-weight: 600;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+.multiline { white-space: pre-wrap; margin: 0.25rem 0 0; }
+dl.meta-list {
+  display: grid;
+  grid-template-columns: minmax(10rem, 15rem) minmax(0, 1fr);
+  gap: 0.35rem 1rem;
+  margin: 0.75rem 0;
+}
+dl.meta-list dt { font-weight: 600; }
+dl.meta-list dd { margin: 0; min-width: 0; }
+ol.entry-list,
+ol.conversation-list,
+ol.transcript-turns {
+  list-style: none;
+  padding: 0;
+  margin: 1rem 0;
+}
+ol.entry-list > li + li { margin-top: 1rem; }
+ol.conversation-list > li + li { margin-top: 1.75rem; }
+ol.transcript-turns > li + li { margin-top: 0.9rem; }
+article.entry-card,
+article.conversation-card {
+  padding: 0.95rem 1.1rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--accent);
+}
+article.transcript-turn {
+  padding: 0.85rem 1rem;
+  border-radius: 4px;
+}
+article.transcript-turn--user {
+  background: var(--user-bg);
+  border: 1px solid var(--user-border);
+  border-left: 6px solid var(--user-border);
+  margin-right: 1.5rem;
+}
+article.transcript-turn--assistant {
+  background: var(--assistant-bg);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--assistant-border);
+  margin-left: 1.5rem;
+}
+article.transcript-turn--tool {
+  background: var(--tool-bg);
+  border: 1px dashed var(--tool-border);
+  border-left: 4px solid var(--tool-border);
+  margin-left: 1.5rem;
+}
+article.transcript-turn--system {
+  background: var(--system-bg);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--system-border);
+}
+.turn-heading {
+  margin: 0 0 0.35rem;
+}
+.turn-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.75rem;
+  font-size: 0.88rem;
+  color: var(--muted);
+  margin-bottom: 0.55rem;
+}
+.speaker-badge {
+  display: inline-block;
+  padding: 0.12rem 0.55rem;
+  border-radius: 3px;
+  font-size: 0.84rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+.speaker-badge--user {
+  background: var(--user-badge-bg);
+  color: var(--user-badge-ink);
+  border: 1px solid var(--user-border);
+}
+.speaker-badge--assistant {
+  background: var(--assistant-badge-bg);
+  color: var(--assistant-badge-ink);
+  border: 1px solid var(--assistant-border);
+}
+.speaker-badge--tool {
+  background: var(--tool-badge-bg);
+  color: var(--tool-badge-ink);
+  border: 1px solid var(--tool-border);
+}
+.speaker-badge--system {
+  background: var(--system-badge-bg);
+  color: var(--system-badge-ink);
+  border: 1px solid var(--system-border);
+}
+.turn-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0.35rem 0 0;
+}
+.turn-subblock {
+  margin-top: 0.75rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid var(--line);
+}
+.turn-sublabel {
+  margin: 0 0 0.35rem;
+  font-size: 0.92rem;
+}
+.turn-tool-list {
+  margin: 0.35rem 0 0;
+  padding-left: 1.25rem;
+}
+.turn-tool-args,
+.attachment-content {
+  margin: 0.35rem 0 0.5rem;
+  padding: 0.55rem 0.7rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.86rem;
+  max-width: 100%;
+}
+.badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.65rem;
+  margin: 0.35rem 0 0.6rem;
+}
+.badge {
+  display: inline-block;
+  padding: 0.1rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: var(--badge-bg);
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.9em;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+footer {
+  border-top: 2px solid var(--line);
+  color: var(--muted);
+  font-size: 0.9rem;
+  margin-top: 2rem;
+}
+@media (max-width: 40rem) {
+  dl.meta-list { display: block; }
+  dl.meta-list dt { margin-top: 0.5rem; }
+  article.transcript-turn--user,
+  article.transcript-turn--assistant,
+  article.transcript-turn--tool {
+    margin-left: 0;
+    margin-right: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  * { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
+}
+@media (forced-colors: active) {
+  .badge,
+  .speaker-badge,
+  .redaction-marker,
+  .redaction-notice,
+  article.entry-card,
+  article.conversation-card,
+  article.transcript-turn,
+  .alert-banner,
+  .policy-box {
+    border: 1px solid CanvasText;
+  }
+  .redaction-marker,
+  .redaction-notice {
+    background: Canvas;
+    color: CanvasText;
+  }
+  article.transcript-turn--user {
+    border-left: 6px solid Highlight;
+  }
+}
+@media print {
+  :root {
+    color-scheme: light;
+    --bg: #ffffff;
+    --surface: #ffffff;
+    --ink: #000000;
+    --muted: #333333;
+    --line: #666666;
+    --accent: #000000;
+    --warn-bg: #ffffff;
+    --warn-border: #000000;
+    --warn-ink: #000000;
+    --badge-bg: #f2f2f2;
+    --focus: #000000;
+    --user-bg: #ffffff;
+    --user-border: #000000;
+    --user-badge-bg: #e6e6e6;
+    --user-badge-ink: #000000;
+    --assistant-bg: #ffffff;
+    --assistant-border: #444444;
+    --assistant-badge-bg: #eeeeee;
+    --assistant-badge-ink: #000000;
+    --tool-bg: #ffffff;
+    --tool-border: #555555;
+    --tool-badge-bg: #f2f2f2;
+    --tool-badge-ink: #000000;
+    --system-bg: #ffffff;
+    --system-border: #555555;
+    --system-badge-bg: #f2f2f2;
+    --system-badge-ink: #000000;
+    --redact-bg: #f2f2f2;
+    --redact-border: #000000;
+    --redact-ink: #000000;
+  }
+  .skip-link, nav { display: none !important; }
+  body { background: #ffffff; color: #000000; }
+  .speaker-badge--user {
+    border: 2px solid #000000;
+  }
+  dl.meta-list { display: block; }
+  dl.meta-list dt { margin-top: 0.35rem; }
+  article.transcript-turn--user,
+  article.transcript-turn--assistant,
+  article.transcript-turn--tool {
+    margin-left: 0;
+    margin-right: 0;
+  }
+  article.entry-card, .policy-box, .alert-banner, .redaction-notice {
+    background: #ffffff;
+    color: #000000;
+    border: 1px solid #666666;
+    break-inside: avoid;
+  }
+  .redaction-notice {
+    border: 1px solid #000000;
+    border-left: 4px solid #000000;
+  }
+  .redaction-marker {
+    background: #f2f2f2;
+    color: #000000;
+    border: 1px solid #000000;
+  }
+  article.conversation-card {
+    background: #ffffff;
+    border: 1px solid #666666;
+  }
+  article.transcript-turn {
+    background: #ffffff;
+    border: 1px solid #666666;
+  }
+  article.transcript-turn--user {
+    border-left: 6px solid #000000;
+  }
+  article.transcript-turn--assistant {
+    border-left: 4px solid #444444;
+  }
+}
+
+.summary-banner {
+  margin: 0.9rem 0;
+  padding: 0.9rem 1.05rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--accent);
+}
+.disclosure-box {
+  margin: 0.85rem 0;
+  padding: 0.95rem 1.1rem;
+  background: var(--user-bg);
+  border: 1px solid var(--user-border);
+  border-left: 5px solid var(--user-border);
+}
+.fingerprint-box {
+  margin: 0.85rem 0;
+  padding: 0.85rem 1rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--accent);
+}
+.summary-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.75rem 0;
+}
+.summary-table th,
+.summary-table td {
+  border: 1px solid var(--line);
+  padding: 0.45rem 0.65rem;
+  text-align: left;
+  vertical-align: top;
+}
+.summary-table th {
+  background: var(--badge-bg);
+  font-weight: 700;
+}
+.compact-list {
+  margin: 0.5rem 0 0.75rem;
+  padding-left: 1.25rem;
+}
+.compact-list li + li {
+  margin-top: 0.35rem;
+}
+.withheld-box {
+  margin: 0.6rem 0;
+  padding: 0.75rem 0.9rem;
+  background: var(--redact-bg);
+  color: var(--redact-ink);
+  border: 1px solid var(--redact-border);
+  border-left: 4px solid var(--redact-border);
+}
+@media print {
+  nav.bundle-toc { display: none; }
+  section.appendix-section { break-before: page; page-break-before: always; }
+  article.entry-card,
+  article.conversation-card,
+  .summary-banner,
+  .disclosure-box,
+  .fingerprint-box { break-inside: avoid; }
+}
+
+</style>
+</head>
+<body>
+<a class="skip-link" href="#main-content">Skip to main content</a>
+<header>
+<h1>Submission Process &amp; Evidence Bundle: Reading the River: Sample Seminar Paper</h1>
+<dl class="meta-list">
+<dt>Project ID</dt><dd><code>project_b2687a1b03444ed4b2e1</code></dd>
+<dt>Scope</dt><dd>Course: Civic Ethics Workshop (Spring 2027)</dd>
+<dt>Author</dt><dd>Author</dd>
+<dt>Generated (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.358165+00:00">2026-12-06T11:10:38.358165+00:00</time></dd>
+<dt>Integrity status</dt><dd>Verified intact (26 entries)</dd>
+<dt>Recorded entries</dt><dd>26</dd>
+<dt>Bundle format</dt><dd><code>v1</code></dd>
+<dt>Export scope</dt><dd>instructor-share (global + scope-specific redactions)</dd>
+<dt>Visible export redactions</dt><dd>2 active redactions applied (redacted entries/attachments carry hashes only)</dd>
+</dl>
+
+<div class="redaction-notice" role="region" aria-label="Visible export redactions"><strong>Visible export redactions (2):</strong> Withheld items are represented only by their hashes and labeled “present in the record; content withheld in this bundle; not checkable here”.<ul><li>Evidence attachment att_1494dd7fb54a4d28906916af, field content, characters 0–124</li><li>Entry #15 (wre_4e017f69131b42c08e30), field details.description, characters 48–98</li></ul></div>
+<div class="policy-box"><strong>Course or project AI policy:</strong><p class="multiline">AI Assessment Scale Level 2: AI permitted for local grammar and clarity checks with disclosure. Verify every quotation against the cited source.</p></div>
+</header>
+<nav class="bundle-toc" aria-label="Bundle sections">
+<ul>
+<li><a href="#part-1-summary">1. Hybrid Process Summary</a></li>
+<li><a href="#part-2-appendix">2. Full Evidence Appendix</a></li>
+<li><a href="#appendix-notes">Work notes</a></li>
+<li><a href="#appendix-attachments">Attachments</a></li>
+<li><a href="#appendix-conversations">Linked conversations</a></li>
+<li><a href="#appendix-timeline">Full timeline</a></li>
+<li><a href="#appendix-verification">Verification &amp; manifest</a></li>
+</ul>
+</nav>
+<main id="main-content" tabindex="-1">
+<section id="part-1-summary" aria-labelledby="part-1-heading">
+<h2 id="part-1-heading">1. Hybrid Process Summary</h2>
+<p class="scope-note">Author-attributed research, reading, notes, and editorial work appear first, followed by compact recorded AI tallies and the finalized AI disclosure statement.</p>
+<section id="summary-author-work" aria-labelledby="summary-author-heading">
+<h3 id="summary-author-heading">1.1 Author’s own work</h3>
+<p class="scope-note">Read-aloud and assistive-technology sessions are recorded as reading and accessibility activity, never as AI assistance.</p>
+<dl class="meta-list">
+<dt>Author-attributed entries</dt><dd>7</dd>
+<dt>Confirmed Work notes</dt><dd>2 (1 Drafting, 1 Reading; full text in Appendix 2.4)</dd>
+<dt>Library reading &amp; verifications</dt><dd>1 marked read, 0 opened, 1 selection(s), 1 quotation/citation verification(s)</dd>
+<dt>Process-evidence attachments</dt><dd>1</dd>
+<dt>Draft snapshots &amp; decisions</dt><dd>1 snapshot(s), 2 editorial decision(s)</dd>
+<dt>Assistive technology (read-aloud)</dt><dd>1 session(s) — never AI assistance</dd>
+</dl>
+<ul class="compact-list"><li><strong>Working outline</strong> — <a href="attachments/att_523a8669fac94749bc9c55fa/outline-notes.md">outline-notes.md</a> (<code>att_523a8669fac94749bc9c55fa</code>, SHA-256 <code>a1e38c9d690af99898917cb3f816d14df24f31e174b3c65af56d3e666dbab2b9</code>)</li></ul>
+</section>
+<section id="summary-ai-tallies" aria-labelledby="summary-ai-heading">
+<h3 id="summary-ai-heading">1.2 Recorded AI Assistance Tallies</h3>
+<table class="summary-table"><thead><tr><th scope="col">Recorded category</th><th scope="col">Summary</th></tr></thead><tbody><tr><th scope="row">Agent CLI source lookups &amp; actions</th><td>1 total (search: 1, read: 0, selection: 0, citation: 0, action: 0)</td></tr><tr><th scope="row">Pre-submission quotation check</th><td>draft-v2.docx: 1 quotation(s) checked, 0 open discrepancy/ies — Ready (soft gate)</td></tr><tr><th scope="row">Proofreading edits (proposed vs. adopted)</th><td>1 pass(es), 3 proposed (adopted: 1, rejected: 1, rewritten: 1, ambiguous: 0, pending: 0)</td></tr><tr><th scope="row">Linked conversations &amp; attached external chats</th><td>1 linked conversation(s), 1 external chat attachment(s)</td></tr><tr><th scope="row">Manual AI entries</th><td>1</td></tr><tr><th scope="row">Unconfirmed agent-dictated Work notes</th><td>0 pending</td></tr></tbody></table>
+</section>
+<section id="summary-disclosure" aria-labelledby="summary-disclosure-heading">
+<h3 id="summary-disclosure-heading">1.3 Finalized AI Disclosure Statement</h3>
+<dl class="meta-list">
+<dt>Submission seal ID</dt><dd><code>sub_d22848a1202041ea9a9644b7</code></dd>
+<dt>Sealed at (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.326590+00:00">2026-12-06T11:10:38.326590+00:00</time></dd>
+<dt>Pre-seal chain head</dt><dd>seq #24 (<code>22354c0c5f3e0fd5d43851a981c30077e47d77ae598ed5433366d33c1f7abddb</code>)</dd>
+<dt>Submitted file</dt><dd>Submitted without an attached file</dd>
+</dl><blockquote class="disclosure-box"><p><strong>Finalized AI disclosure statement:</strong></p><p class="multiline">Course AI policy level: Level 2 (AI permitted for local grammar and clarity checks with disclosure). All reading notes, selections, quotation checks, and final writing are my own. I used local Agent CLI lookups and a bring-your-own agent proofreading pass on mechanics (accepting one spelling edit, rewriting one phrasing edit, and rejecting one word-choice edit), plus a brief web assistant transition check recorded in the work record. Assistive read-aloud used while reviewing sources is excluded from generative AI counts.</p></blockquote><div class="fingerprint-box"><p><strong>Post-seal Record fingerprint (for LMS submission comment):</strong></p><p><code>RRFP1 rec=9a3afd9790810239 seq=25 sha256=630d127bd11c2b8e003de7f6e76f55fc7dcefa37d632b30ba884e7844836bb9f utc=2026-12-06T11:10:38Z</code></p></div>
+</section>
+</section>
+
+<section id="part-2-appendix" class="appendix-section" aria-labelledby="part-2-heading">
+<h2 id="part-2-heading">2. Full Evidence Appendix</h2>
+<section id="appendix-seals" aria-labelledby="appendix-seals-heading">
+<h3 id="appendix-seals-heading">2.1 Submission Seal &amp; Archived File Metadata</h3>
+<ol class="entry-list"><li><article class="entry-card"><h4>Submission seal #25</h4><dl class="meta-list">
+<dt>Submission seal ID</dt><dd><code>sub_d22848a1202041ea9a9644b7</code></dd>
+<dt>Sealed (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.326590+00:00">2026-12-06T11:10:38.326590+00:00</time></dd>
+<dt>Seal entry hash</dt><dd><code>630d127bd11c2b8e003de7f6e76f55fc7dcefa37d632b30ba884e7844836bb9f</code></dd>
+<dt>Sealed pre-seal head</dt><dd>seq #24 (<code>22354c0c5f3e0fd5d43851a981c30077e47d77ae598ed5433366d33c1f7abddb</code>)</dd>
+<dt>Submitted file</dt><dd>Submitted without an attached file</dd>
+<dt>Submission note</dt><dd>Sample bundle sealed without an attached submission file so the directory stays plain-text/HTML/Markdown/JSON.</dd>
+<dt>Post-seal Record fingerprint</dt><dd><code>RRFP1 rec=9a3afd9790810239 seq=25 sha256=630d127bd11c2b8e003de7f6e76f55fc7dcefa37d632b30ba884e7844836bb9f utc=2026-12-06T11:10:38Z</code></dd>
+<dt>Spoken verification summary</dt><dd>Sequence 25, December 6, 2026 at 11:10:38 UTC</dd>
+</dl></article></li></ol>
+</section>
+<section id="appendix-presub" aria-labelledby="appendix-presub-heading">
+<h3 id="appendix-presub-heading">2.2 Pre-Submission Check &amp; Quotation Report Details</h3>
+<ol class="entry-list"><li><article class="entry-card"><h4>Pre-submission check #24</h4><dl class="meta-list">
+<dt>Checked draft</dt><dd>draft-v2.docx</dd>
+<dt>Draft SHA-256</dt><dd><code>2e0c6e7bca97c1d02efa5ce320b02008c4e8a788c081fe06bc2946a370272908</code></dd>
+<dt>Timestamp (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.304666+00:00">2026-12-06T11:10:38.304666+00:00</time></dd>
+<dt>Quotations checked</dt><dd>1</dd>
+<dt>Open quotation discrepancies</dt><dd>0</dd>
+<dt>Unacknowledged blocking items</dt><dd>0</dd>
+<dt>Acknowledged items</dt><dd>0</dd>
+</dl></article></li><li><article class="entry-card"><h4>#4: Verified quotation and citation for selection in “A gathering” (The River and the Thread) (sec. “A gathering”).</h4><dl class="meta-list">
+<dt>Entry type</dt><dd><code>quotation_verified</code></dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:37.964089+00:00">2026-12-06T11:10:37.964089+00:00</time></dd>
+<dt>Actor</dt><dd>Author (user)</dd>
+</dl></article></li></ol>
+</section>
+<section id="appendix-proofreading" aria-labelledby="appendix-proofreading-heading">
+<h3 id="appendix-proofreading-heading">2.3 Proofreading Passes, Proposed Edits &amp; Editorial Decisions</h3>
+<ol class="entry-list"><li><article class="entry-card"><h4>Pass <code>prpass_5d5f8285d653408d8822</code> — draft-v1.docx</h4><dl class="meta-list">
+<dt>Snapshot ID</dt><dd><code>snap_b2074c8c56ff3bb93ccf2f4c</code></dd>
+<dt>Snapshot SHA-256</dt><dd><code>b2074c8c56ff3bb93ccf2f4c10fe6a93cacddedec1bdf63e707073c6b7b4a938</code></dd>
+<dt>Snapshot date</dt><dd>2026-12-06</dd>
+</dl><ul class="compact-list"><li><strong>spelling</strong> [adopted]: <del>across teh quiet</del> → <ins>across the quiet</ins></li><li><strong>grammar</strong> [rejected]: <del>turn passing acquaintances into neighbors</del> → <ins>transform passing strangers into neighbors</ins></li><li><strong>spelling</strong> [rewritten]: <del>seperate a quotation</del> → <ins>separate a quotation</ins></li></ul><ul class="compact-list"><li><strong>quotation:</strong> Quotation wording matches The River and the Thread, section A gathering.</li></ul></article></li></ol>
+</section>
+<section id="appendix-notes" aria-labelledby="appendix-notes-heading">
+<h3 id="appendix-notes-heading">2.4 Author Work Notes (Confirmed &amp; Pending)</h3>
+<ol class="entry-list"><li id="confirmed-work-note-1"><article class="entry-card"><h4>Work note (Reading — 2026-12-01)</h4><dl class="meta-list">
+<dt>Attribution</dt><dd>attested by author</dd>
+<dt>Category</dt><dd>Reading</dd>
+<dt>Date</dt><dd><time datetime="2026-12-01">2026-12-01</time></dd>
+<dt>Origin</dt><dd>Entered directly by author</dd>
+<dt>Source / surface</dt><dd>Bookshare Web Reader</dd>
+<dt>Note ID</dt><dd><code>wn_401ce6aa26cb4434b80f</code></dd>
+<dt>Note text</dt><dd>Compared the gathering scene with Harbor Guide chapter 2 on civic hospitality.</dd>
+</dl></article></li><li id="confirmed-work-note-2"><article class="entry-card"><h4>Work note (Drafting — 2026-12-01)</h4><dl class="meta-list">
+<dt>Attribution</dt><dd>attested by author</dd>
+<dt>Category</dt><dd>Drafting</dd>
+<dt>Date</dt><dd><time datetime="2026-12-01">2026-12-01</time></dd>
+<dt>Origin</dt><dd>Initially dictated by Agent: codex; confirmed by author</dd>
+<dt>Source / surface</dt><dd>Outline notebook</dd>
+<dt>Note ID</dt><dd><code>wn_0eae2696d55e42b5813d</code></dd>
+<dt>Note text</dt><dd>Opening thesis: shared hospitality connects careful reading with neighborhood trust.</dd>
+</dl></article></li></ol>
+</section>
+<section id="appendix-attachments" aria-labelledby="appendix-attachments-heading">
+<h3 id="appendix-attachments-heading">2.5 Evidence Attachments (Inline &amp; Bundled Files)</h3>
+<ol class="entry-list"><li><article class="entry-card"><h4>Evidence attachment: Working outline — outline-notes.md</h4><dl class="meta-list">
+<dt>Attachment ID</dt><dd><code>att_523a8669fac94749bc9c55fa</code></dd>
+<dt>Kind</dt><dd>Process evidence</dd>
+<dt>Byte size</dt><dd>265 bytes</dd>
+<dt>Content SHA-256</dt><dd><code>a1e38c9d690af99898917cb3f816d14df24f31e174b3c65af56d3e666dbab2b9</code></dd>
+<dt>Bundled file</dt><dd><a href="attachments/att_523a8669fac94749bc9c55fa/outline-notes.md">outline-notes.md</a> (<code>attachments/att_523a8669fac94749bc9c55fa/outline-notes.md</code>)</dd>
+</dl><div class="attachment-content"># Sample Outline Notes
+
+1. Opening scene: copper birds beside the river (*The River and the Thread*, A gathering).
+2. Second source: shared tables in *Harbor Guide* (Chapter 2: Civic Hospitality).
+3. Conclusion: distinguishing direct quotation from interpretation.
+</div></article></li><li><article class="entry-card"><h4>Evidence attachment <code>att_1494dd7fb54a4d28906916af</code></h4><p class="withheld-box">present in the record; content withheld in this bundle; not checkable here</p><dl class="meta-list">
+<dt>Attachment ID</dt><dd><code>att_1494dd7fb54a4d28906916af</code></dd>
+<dt>Content SHA-256</dt><dd><code>810eea95c2687f8a1976d4cd4450d3942b511e4ac148bd95690aa70fda32b08a</code></dd>
+<dt>Byte size</dt><dd>124 bytes</dd>
+</dl></article></li></ol>
+</section>
+<section id="appendix-conversations" aria-labelledby="appendix-conversations-heading">
+<h3 id="appendix-conversations-heading">2.6 Linked Agent Conversations (Complete Transcripts)</h3>
+<ol class="conversation-list"><li id="linked-conversation-1"><article class="conversation-card" aria-labelledby="linked-conversation-1-heading"><h4 id="linked-conversation-1-heading">Conversation 1: Chicago Punctuation Check (Codex session log)</h4><div class="badge-row"><span class="badge">Codex session log</span><span class="badge">1 author prompt</span><span class="badge">1 assistant response</span></div><dl class="meta-list">
+<dt>Conversation ID</dt><dd><code>conv_471a0e410c0f94332a23df3c</code></dd>
+<dt>Transcript format</dt><dd>Codex session log</dd>
+<dt>Original source path</dt><dd><code>sample-project/sample-codex-session.jsonl</code></dd>
+<dt>Content SHA-256</dt><dd><code>471a0e410c0f94332a23df3cbff587e44eb1a0d78b188529ec719f5d4442a5cc</code></dd>
+<dt>Byte size</dt><dd>773 bytes</dd>
+<dt>Imported (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.011214+00:00">2026-12-06T11:10:38.011214+00:00</time></dd>
+<dt>Linked in entry</dt><dd>#12 (<time datetime="2026-12-06T11:10:38.015695+00:00">2026-12-06T11:10:38.015695+00:00</time>, Author (author))</dd>
+<dt>Source session ID</dt><dd><code>sess_sample_demo_01</code></dd>
+<dt>Transcript records</dt><dd>3 total JSONL records (1 author prompts, 1 assistant responses, 0 tool events, 0 system events, 1 runtime metadata/telemetry or deduplicated mirror records preserved in archived copy)</dd>
+</dl><ol class="transcript-turns" aria-label="Full transcript for Chicago Punctuation Check"><li id="conv-1-turn-1"><article class="transcript-turn transcript-turn--user" data-speaker-role="user" aria-labelledby="conv-1-turn-1-heading"><h5 id="conv-1-turn-1-heading" class="turn-heading">Turn 1 — Author prompt</h5><div class="turn-meta"><span class="speaker-badge speaker-badge--user">Author prompt</span><span>Line 2</span><code>response_item.message</code><time datetime="2026-12-02T14:01:00Z">2026-12-02T14:01:00Z</time></div><div class="turn-body"><div class="turn-text">In a Chicago footnote for an invented source titled The River and the Thread, does the comma go inside the closing quotation mark before the citation?</div></div></article></li>
+<li id="conv-1-turn-2"><article class="transcript-turn transcript-turn--assistant" data-speaker-role="assistant" aria-labelledby="conv-1-turn-2-heading"><h5 id="conv-1-turn-2-heading" class="turn-heading">Turn 2 — Assistant response</h5><div class="turn-meta"><span class="speaker-badge speaker-badge--assistant">Assistant response</span><span>Line 3</span><code>response_item.message</code><time datetime="2026-12-02T14:01:08Z">2026-12-02T14:01:08Z</time></div><div class="turn-body"><div class="turn-text">Yes, in standard US Chicago notes-and-bibliography style, periods and commas precede the closing quotation mark unless you are following a variant house rule.</div></div></article></li></ol></article></li></ol>
+</section>
+<section id="appendix-timeline" aria-labelledby="appendix-timeline-heading">
+<h3 id="appendix-timeline-heading">2.7 Complete Chronological Work-Record Timeline</h3>
+<ol class="entry-list"><li id="entry-1"><article class="entry-card" aria-labelledby="entry-1-heading"><h4 id="entry-1-heading">Entry 1: Project work record enabled — Author (author)</h4><div class="badge-row"><span class="badge">Record event</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#1</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:37.922466+00:00">2026-12-06T11:10:37.922466+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Enabled Project work record.</dd>
+<dt>Recording enabled</dt><dd>Yes</dd>
+<dt>Source / setting</dt><dd>course_default</dd>
+<dt>Entry ID</dt><dd><code>wre_1233533c945e43ada7ed</code></dd>
+<dt>Previous hash</dt><dd><code>0000000000000000000000000000000000000000000000000000000000000000</code></dd>
+<dt>Content hash</dt><dd><code>69bdbab106f7fecd042f99c9751e0f665f296f509c1c76e54513ea7d48a5b2fe</code></dd>
+</dl></article></li><li id="entry-2"><article class="entry-card" aria-labelledby="entry-2-heading"><h4 id="entry-2-heading">Entry 2: Marked as read — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#2</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:37.935594+00:00">2026-12-06T11:10:37.935594+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Marked reading unit as read: “A gathering” in The River and the Thread (sec. “A gathering”).</dd>
+<dt>Verified by library</dt><dd>Yes</dd>
+<dt>Scope</dt><dd>unit</dd>
+<dt>Book</dt><dd>The River and the Thread</dd>
+<dt>Book ID</dt><dd>work_a162e6b444d04b08a295</dd>
+<dt>Reading unit</dt><dd>A gathering</dd>
+<dt>Reading unit ID</dt><dd>unit_29f54cb185dd0309038a8cd5</dd>
+<dt>Citation locator</dt><dd>sec. “A gathering”</dd>
+<dt>Locator type</dt><dd>section</dd>
+<dt>Locator source</dt><dd>indexed_heading</dd>
+<dt>Locator rung</dt><dd>chapter_or_section</dd>
+<dt>Attribution</dt><dd>Example Author</dd>
+<dt>Note</dt><dd>Read &quot;A gathering&quot; closely for opening imagery.</dd>
+<dt>Entry ID</dt><dd><code>wre_409415e71b5b496b923f</code></dd>
+<dt>Previous hash</dt><dd><code>69bdbab106f7fecd042f99c9751e0f665f296f509c1c76e54513ea7d48a5b2fe</code></dd>
+<dt>Content hash</dt><dd><code>07626639804fadcd0946e6e1e3800153b0dd18319b26cf444504c398826302d5</code></dd>
+</dl></article></li><li id="entry-3"><article class="entry-card" aria-labelledby="entry-3-heading"><h4 id="entry-3-heading">Entry 3: Selection created — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#3</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:37.949886+00:00">2026-12-06T11:10:37.949886+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Created exact source selection in “A gathering” (The River and the Thread) (sec. “A gathering”).</dd>
+<dt>Verified by library</dt><dd>Yes</dd>
+<dt>Scope</dt><dd>selection</dd>
+<dt>Book</dt><dd>The River and the Thread</dd>
+<dt>Book ID</dt><dd>work_a162e6b444d04b08a295</dd>
+<dt>Reading unit</dt><dd>A gathering</dd>
+<dt>Reading unit ID</dt><dd>unit_29f54cb185dd0309038a8cd5</dd>
+<dt>Selection ID</dt><dd>selection_9691546e71ab4e32b7db8d97</dd>
+<dt>Citation locator</dt><dd>sec. “A gathering”</dd>
+<dt>Locator type</dt><dd>section</dd>
+<dt>Locator source</dt><dd>indexed_heading</dd>
+<dt>Locator rung</dt><dd>chapter_or_section</dd>
+<dt>Quotation excerpt</dt><dd>Copper birds gather beside the river.</dd>
+<dt>Selected characters</dt><dd>37</dd>
+<dt>Locator verified</dt><dd>No</dd>
+<dt>Quotation sha256</dt><dd>159dd3ed4b09fc01749d3ed118decd8646141c50d064a9536958172d0d35e5a8</dd>
+<dt>Receipt id</dt><dd>receipt_4261b8079669614e948eb698</dd>
+<dt>Entry ID</dt><dd><code>wre_sel_179e390ba3a99d661fcd113b</code></dd>
+<dt>Previous hash</dt><dd><code>07626639804fadcd0946e6e1e3800153b0dd18319b26cf444504c398826302d5</code></dd>
+<dt>Content hash</dt><dd><code>49e39593e9a2cf4b512c0f314c9ba021583566b672e750cd39883eef3117d545</code></dd>
+</dl></article></li><li id="entry-4"><article class="entry-card" aria-labelledby="entry-4-heading"><h4 id="entry-4-heading">Entry 4: Quotation verified — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#4</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:37.964089+00:00">2026-12-06T11:10:37.964089+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Verified quotation and citation for selection in “A gathering” (The River and the Thread) (sec. “A gathering”).</dd>
+<dt>Verified by library</dt><dd>Yes</dd>
+<dt>Scope</dt><dd>selection</dd>
+<dt>Book</dt><dd>The River and the Thread</dd>
+<dt>Book ID</dt><dd>work_a162e6b444d04b08a295</dd>
+<dt>Reading unit</dt><dd>A gathering</dd>
+<dt>Reading unit ID</dt><dd>unit_29f54cb185dd0309038a8cd5</dd>
+<dt>Selection ID</dt><dd>selection_9691546e71ab4e32b7db8d97</dd>
+<dt>Citation locator</dt><dd>sec. “A gathering”</dd>
+<dt>Locator type</dt><dd>section</dd>
+<dt>Locator source</dt><dd>indexed_heading</dd>
+<dt>Locator rung</dt><dd>chapter_or_section</dd>
+<dt>Quotation excerpt</dt><dd>Copper birds gather beside the river.</dd>
+<dt>Source evidence</dt><dd>Checked exact wording in The River and the Thread, section &quot;A gathering&quot;.</dd>
+<dt>Note</dt><dd>Verified before drafting.</dd>
+<dt>Citation note</dt><dd>Example Author, The River and the Thread ([publisher unverified], [year unverified]), sec. “A gathering,” Microsoft Word document.</dd>
+<dt>Entry ID</dt><dd><code>wre_758d447e4ec74b0988aa</code></dd>
+<dt>Previous hash</dt><dd><code>49e39593e9a2cf4b512c0f314c9ba021583566b672e750cd39883eef3117d545</code></dd>
+<dt>Content hash</dt><dd><code>b6202ef56c104342eba2d2ff88ef83662329f10cae1afe5d5635db18785ecc13</code></dd>
+</dl></article></li><li id="entry-5"><article class="entry-card" aria-labelledby="entry-5-heading"><h4 id="entry-5-heading">Entry 5: Work note — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span><span class="badge">Attested by author</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#5</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:37.968584+00:00">2026-12-06T11:10:37.968584+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Attested by author (not verified by the library)</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>[reading] 2026-12-01 (Bookshare Web Reader): Compared the gathering scene with Harbor Guide chapter 2 on civic hospitality.</dd>
+<dt>Attested by</dt><dd>Author</dd>
+<dt>Attribution</dt><dd>attested by author</dd>
+<dt>Source / setting</dt><dd>Bookshare Web Reader</dd>
+<dt>Work note ID</dt><dd>wn_401ce6aa26cb4434b80f</dd>
+<dt>Work note date</dt><dd>2026-12-01</dd>
+<dt>Work note category</dt><dd>reading</dd>
+<dt>Work note text</dt><dd>Compared the gathering scene with Harbor Guide chapter 2 on civic hospitality.</dd>
+<dt>Confirmation status</dt><dd>confirmed</dd>
+<dt>Entry ID</dt><dd><code>wre_0e69a987c1c3458bb769</code></dd>
+<dt>Previous hash</dt><dd><code>b6202ef56c104342eba2d2ff88ef83662329f10cae1afe5d5635db18785ecc13</code></dd>
+<dt>Content hash</dt><dd><code>c78e13132e25043924596b9760937b5e8c9d7087f6c3b5aa4f274c398a022d7a</code></dd>
+</dl></article></li><li id="entry-6"><article class="entry-card" aria-labelledby="entry-6-heading"><h4 id="entry-6-heading">Entry 6: Work note — codex</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: codex</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#6</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:37.972271+00:00">2026-12-06T11:10:37.972271+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: codex</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>agent_cli</code></dd>
+<dt>Summary</dt><dd>[pending drafting] 2026-12-01 (Outline notebook): Opening thesis: shared hospitality connects careful reading with neighborhood trust.</dd>
+<dt>Attribution</dt><dd>recorded by agent, pending author confirmation</dd>
+<dt>Source / setting</dt><dd>Outline notebook</dd>
+<dt>Work note ID</dt><dd>wn_0eae2696d55e42b5813d</dd>
+<dt>Work note date</dt><dd>2026-12-01</dd>
+<dt>Work note category</dt><dd>drafting</dd>
+<dt>Work note text</dt><dd>Opening thesis: shared hospitality connects careful reading with neighborhood trust.</dd>
+<dt>Confirmation status</dt><dd>pending_confirmation</dd>
+<dt>Dictated by agent</dt><dd>codex</dd>
+<dt>Entry ID</dt><dd><code>wre_3de1d1050ded4445a7e0</code></dd>
+<dt>Previous hash</dt><dd><code>c78e13132e25043924596b9760937b5e8c9d7087f6c3b5aa4f274c398a022d7a</code></dd>
+<dt>Content hash</dt><dd><code>2b72cff32b5e51d8ac6f0725e888a40588af32582a2ff32ec3a526ca598004d5</code></dd>
+</dl></article></li><li id="entry-7"><article class="entry-card" aria-labelledby="entry-7-heading"><h4 id="entry-7-heading">Entry 7: Work note confirmed — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span><span class="badge">Attested by author</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#7</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:37.976286+00:00">2026-12-06T11:10:37.976286+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Attested by author (not verified by the library)</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Confirmed Work note [drafting] 2026-12-01: Opening thesis: shared hospitality connects careful reading with neighborhood trust.</dd>
+<dt>Attested by</dt><dd>Author</dd>
+<dt>Attribution</dt><dd>attested by author</dd>
+<dt>Note</dt><dd>Confirmed after reviewing outline.</dd>
+<dt>Source / setting</dt><dd>Outline notebook</dd>
+<dt>Work note ID</dt><dd>wn_0eae2696d55e42b5813d</dd>
+<dt>Work note date</dt><dd>2026-12-01</dd>
+<dt>Work note category</dt><dd>drafting</dd>
+<dt>Work note text</dt><dd>Opening thesis: shared hospitality connects careful reading with neighborhood trust.</dd>
+<dt>Confirmation status</dt><dd>confirmed</dd>
+<dt>Target entry sequence</dt><dd>6</dd>
+<dt>Target entry id</dt><dd>wre_3de1d1050ded4445a7e0</dd>
+<dt>Entry ID</dt><dd><code>wre_371bf550241d4017956f</code></dd>
+<dt>Previous hash</dt><dd><code>2b72cff32b5e51d8ac6f0725e888a40588af32582a2ff32ec3a526ca598004d5</code></dd>
+<dt>Content hash</dt><dd><code>8d50d2f2d7f0fa273f9632fa50a262553c3d92305ef281ed107b6dd3ed7974d8</code></dd>
+</dl></article></li><li id="entry-8"><article class="entry-card" aria-labelledby="entry-8-heading"><h4 id="entry-8-heading">Entry 8: Read-aloud session — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#8</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:37.981762+00:00">2026-12-06T11:10:37.981762+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Listened to &quot;A gathering&quot; using Read aloud while checking sentence rhythm.</dd>
+<dt>Entry ID</dt><dd><code>wre_78386af02a9f4dc38014</code></dd>
+<dt>Previous hash</dt><dd><code>8d50d2f2d7f0fa273f9632fa50a262553c3d92305ef281ed107b6dd3ed7974d8</code></dd>
+<dt>Content hash</dt><dd><code>e595af38ab2f9071629e21e5decead8cd7f483c14f2de5f1c49a0096d60dba71</code></dd>
+</dl></article></li><li id="entry-9"><article class="entry-card" aria-labelledby="entry-9-heading"><h4 id="entry-9-heading">Entry 9: Evidence attachment — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span><span class="badge">Attested by author</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#9</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:37.992839+00:00">2026-12-06T11:10:37.992839+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Attested by author (not verified by the library)</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Attached Process evidence: Working outline — outline-notes.md (2026-12-01)</dd>
+<dt>Date of AI use</dt><dd><time datetime="2026-12-01">2026-12-01</time></dd>
+<dt>Original source path</dt><dd><code>sample-project/outline-notes.md</code></dd>
+<dt>Content SHA-256</dt><dd><code>a1e38c9d690af99898917cb3f816d14df24f31e174b3c65af56d3e666dbab2b9</code></dd>
+<dt>Byte size</dt><dd>265</dd>
+<dt>Attachment ID</dt><dd><code>att_523a8669fac94749bc9c55fa</code></dd>
+<dt>Source label</dt><dd>Working outline</dd>
+<dt>File extension</dt><dd>.md</dd>
+<dt>Filename</dt><dd>outline-notes.md</dd>
+<dt>Archived (UTC)</dt><dd>2026-12-06T11:10:37.983892+00:00</dd>
+<dt>Kind</dt><dd>process_evidence</dd>
+<dt>Entry ID</dt><dd><code>wre_3e0c817c49314028bc28</code></dd>
+<dt>Previous hash</dt><dd><code>e595af38ab2f9071629e21e5decead8cd7f483c14f2de5f1c49a0096d60dba71</code></dd>
+<dt>Content hash</dt><dd><code>20516dcf1b81d453dac56145d541b4fef6e22ed69f24b4a7aab3cb827f4522c8</code></dd>
+</dl></article></li><li id="entry-10"><article class="entry-card" aria-labelledby="entry-10-heading"><h4 id="entry-10-heading">Entry 10: Record fingerprint — Author (author)</h4><div class="badge-row"><span class="badge">Record event</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#10</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:37.999116+00:00">2026-12-06T11:10:37.999116+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Produced Record fingerprint for sequence #9 (2026-12-06T11:10:37Z).</dd>
+<dt>Note</dt><dd>Milestone 1: reading notes and quotation verification complete</dd>
+<dt>Record fingerprint</dt><dd>RRFP1 rec=9a3afd9790810239 seq=9 sha256=20516dcf1b81d453dac56145d541b4fef6e22ed69f24b4a7aab3cb827f4522c8 utc=2026-12-06T11:10:37Z</dd>
+<dt>Fingerprint format</dt><dd>RRFP1</dd>
+<dt>Opaque record label</dt><dd>9a3afd9790810239</dd>
+<dt>Fingerprinted head sequence</dt><dd>9</dd>
+<dt>Fingerprinted head SHA-256</dt><dd>20516dcf1b81d453dac56145d541b4fef6e22ed69f24b4a7aab3cb827f4522c8</dd>
+<dt>Captured (UTC)</dt><dd><time datetime="2026-12-06T11:10:37Z">2026-12-06T11:10:37Z</time></dd>
+<dt>Spoken summary</dt><dd>Sequence 9, December 6, 2026 at 11:10:37 UTC</dd>
+<dt>Delivery claimed</dt><dd>No</dd>
+<dt>Entry ID</dt><dd><code>wre_6848ffb4fa8a4125bddb</code></dd>
+<dt>Previous hash</dt><dd><code>20516dcf1b81d453dac56145d541b4fef6e22ed69f24b4a7aab3cb827f4522c8</code></dd>
+<dt>Content hash</dt><dd><code>e4e697d1afc4e10d2b08783a265b07eb856c2c28faa2b9182db6b667548c7f1a</code></dd>
+</dl></article></li><li id="entry-11"><article class="entry-card" aria-labelledby="entry-11-heading"><h4 id="entry-11-heading">Entry 11: Agent search — codex</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: codex</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#11</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.005716+00:00">2026-12-06T11:10:38.005716+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: codex</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>agent_cli</code></dd>
+<dt>Summary</dt><dd>Agent CLI ran exact search for &quot;quiet channel&quot; in Harbor Guide.</dd>
+<dt>Engine</dt><dd>exact</dd>
+<dt>Hit count</dt><dd>1</dd>
+<dt>Query</dt><dd>quiet channel</dd>
+<dt>Entry ID</dt><dd><code>wre_dc378530c7ec4884a29b</code></dd>
+<dt>Previous hash</dt><dd><code>e4e697d1afc4e10d2b08783a265b07eb856c2c28faa2b9182db6b667548c7f1a</code></dd>
+<dt>Content hash</dt><dd><code>fa3a448bc6047c496df33b978dad4220ddb891fc09f1f7cecc6b65152c62c2df</code></dd>
+</dl></article></li><li id="entry-12"><article class="entry-card" aria-labelledby="entry-12-heading"><h4 id="entry-12-heading">Entry 12: Linked agent conversation — Author (author)</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#12</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.015695+00:00">2026-12-06T11:10:38.015695+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Linked Codex session log: Chicago Punctuation Check (conv_471a0e410c0f94332a23df3c)</dd>
+<dt>Conversation ID</dt><dd><code>conv_471a0e410c0f94332a23df3c</code></dd>
+<dt>Transcript format</dt><dd>codex</dd>
+<dt>Conversation title</dt><dd>Chicago Punctuation Check</dd>
+<dt>Original source path</dt><dd><code>sample-project/sample-codex-session.jsonl</code></dd>
+<dt>Content SHA-256</dt><dd><code>471a0e410c0f94332a23df3cbff587e44eb1a0d78b188529ec719f5d4442a5cc</code></dd>
+<dt>Byte size</dt><dd>773</dd>
+<dt>Imported (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.011214+00:00">2026-12-06T11:10:38.011214+00:00</time></dd>
+<dt>Source session ID</dt><dd><code>sess_sample_demo_01</code></dd>
+<dt>Rendered turns / events</dt><dd>2</dd>
+<dt>User-role messages</dt><dd>1</dd>
+<dt>Assistant responses</dt><dd>1</dd>
+<dt>Private archive path</dt><dd><code>_conversations/conv_471a0e410c0f94332a23df3c/transcript.jsonl</code></dd>
+<dt>Entry ID</dt><dd><code>wre_05baa53f85584b11a74c</code></dd>
+<dt>Previous hash</dt><dd><code>fa3a448bc6047c496df33b978dad4220ddb891fc09f1f7cecc6b65152c62c2df</code></dd>
+<dt>Content hash</dt><dd><code>238a6ca5bafe680fb07e30025f5f0e2ad5126abe2e06c9df7318fb29a48e331f</code></dd>
+</dl></article></li><li id="entry-13"><article class="entry-card" aria-labelledby="entry-13-heading"><h4 id="entry-13-heading">Entry 13: Evidence attachment — Author (author)</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Author (author)</span><span class="badge">Attested by author</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#13</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.042189+00:00">2026-12-06T11:10:38.042189+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Attested by author (not verified by the library)</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Attached External chat: External web assistant scratchpad — external-brainstorm-scratch.txt (2026-12-02)</dd>
+<dt>Date of AI use</dt><dd><time datetime="2026-12-02">2026-12-02</time></dd>
+<dt>Original source path</dt><dd><code>sample-project/external-brainstorm-scratch.txt</code></dd>
+<dt>Content SHA-256</dt><dd><code>810eea95c2687f8a1976d4cd4450d3942b511e4ac148bd95690aa70fda32b08a</code></dd>
+<dt>Byte size</dt><dd>124</dd>
+<dt>Attachment ID</dt><dd><code>att_1494dd7fb54a4d28906916af</code></dd>
+<dt>Source label</dt><dd>External web assistant scratchpad</dd>
+<dt>File extension</dt><dd>.txt</dd>
+<dt>Filename</dt><dd>external-brainstorm-scratch.txt</dd>
+<dt>Archived (UTC)</dt><dd>2026-12-06T11:10:38.027209+00:00</dd>
+<dt>Kind</dt><dd>external_chat</dd>
+<dt>Entry ID</dt><dd><code>wre_b038ed830b544e90969b</code></dd>
+<dt>Previous hash</dt><dd><code>238a6ca5bafe680fb07e30025f5f0e2ad5126abe2e06c9df7318fb29a48e331f</code></dd>
+<dt>Content hash</dt><dd><code>e25c0ccd3b17af049b1d10d07d9962f5fcdc0eacd495c12ce029218482bcb5a3</code></dd>
+</dl></article></li><li id="entry-14"><article class="entry-card" aria-labelledby="entry-14-heading"><h4 id="entry-14-heading">Entry 14: Visible export redaction — Author (author)</h4><div class="badge-row"><span class="badge">Record event</span><span class="badge">Author (author)</span><span class="badge">Attested by author</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#14</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.052958+00:00">2026-12-06T11:10:38.052958+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Attested by author (not verified by the library)</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Redacted span [0:124] of evidence attachment att_1494dd7fb54a4d28906916af (content) for export scope &#x27;instructor-share&#x27;. Reason: Scratchpad contains personal schedule unrelated to assignment</dd>
+<dt>Target field</dt><dd><code>content</code></dd>
+<dt>Reason</dt><dd>Scratchpad contains personal schedule unrelated to assignment</dd>
+<dt>Attachment ID</dt><dd><code>att_1494dd7fb54a4d28906916af</code></dd>
+<dt>Redaction target</dt><dd>attachment</dd>
+<dt>Character start</dt><dd>0</dd>
+<dt>Character end</dt><dd>124</dd>
+<dt>Redacted span length</dt><dd>124</dd>
+<dt>Export scope</dt><dd><code>instructor-share</code></dd>
+<dt>Entry ID</dt><dd><code>wre_5ef260b7967148efa9f7</code></dd>
+<dt>Previous hash</dt><dd><code>e25c0ccd3b17af049b1d10d07d9962f5fcdc0eacd495c12ce029218482bcb5a3</code></dd>
+<dt>Content hash</dt><dd><code>ea326fe91e677a655c5c4ba0d7a7373ee6120c64e46730b02d7321b2291d5528</code></dd>
+</dl></article></li><li id="entry-15"><article class="entry-card"><h4>Entry #15</h4><div class="withheld-box">present in the record; content withheld in this bundle; not checkable here</div><dl class="meta-list">
+<dt>Entry ID</dt><dd><code>wre_4e017f69131b42c08e30</code></dd>
+<dt>Previous hash</dt><dd><code>ea326fe91e677a655c5c4ba0d7a7373ee6120c64e46730b02d7321b2291d5528</code></dd>
+<dt>Entry hash</dt><dd><code>6556dc069496ad76d2099341af2b8721389b08438f67d6c77fc45935cd3a006e</code></dd>
+</dl></article></li><li id="entry-16"><article class="entry-card" aria-labelledby="entry-16-heading"><h4 id="entry-16-heading">Entry 16: Visible export redaction — Author (author)</h4><div class="badge-row"><span class="badge">Record event</span><span class="badge">Author (author)</span><span class="badge">Attested by author</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#16</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.073763+00:00">2026-12-06T11:10:38.073763+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Attested by author (not verified by the library)</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Redacted span [48:98] of entry #15 (wre_4e017f69131b42c08e30, details.description) for export scope &#x27;instructor-share&#x27;. Reason: Personal reminder unrelated to coursework</dd>
+<dt>Target field</dt><dd><code>details.description</code></dd>
+<dt>Reason</dt><dd>Personal reminder unrelated to coursework</dd>
+<dt>Redaction target</dt><dd>entry</dd>
+<dt>Target entry ID</dt><dd><code>wre_4e017f69131b42c08e30</code></dd>
+<dt>Target entry sequence</dt><dd>15</dd>
+<dt>Character start</dt><dd>48</dd>
+<dt>Character end</dt><dd>98</dd>
+<dt>Redacted span length</dt><dd>50</dd>
+<dt>Export scope</dt><dd><code>instructor-share</code></dd>
+<dt>Entry ID</dt><dd><code>wre_4176a41215244a9aa00d</code></dd>
+<dt>Previous hash</dt><dd><code>6556dc069496ad76d2099341af2b8721389b08438f67d6c77fc45935cd3a006e</code></dd>
+<dt>Content hash</dt><dd><code>d92ebbf75007e3ed7fd46344142777e982dbed365acc962238c95c28626bb401</code></dd>
+</dl></article></li><li id="entry-17"><article class="entry-card" aria-labelledby="entry-17-heading"><h4 id="entry-17-heading">Entry 17: Draft snapshot — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#17</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.144723+00:00">2026-12-06T11:10:38.144723+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>agent_cli</code></dd>
+<dt>Summary</dt><dd>Captured .docx draft snapshot (1,510 bytes) before proofreading pass prpass_5d5f8285d653408d8822.</dd>
+<dt>Selected characters</dt><dd>302</dd>
+<dt>Original source path</dt><dd><code>sample-project/draft-v1.docx</code></dd>
+<dt>Content SHA-256</dt><dd><code>b2074c8c56ff3bb93ccf2f4c10fe6a93cacddedec1bdf63e707073c6b7b4a938</code></dd>
+<dt>Byte size</dt><dd>1510</dd>
+<dt>Private archive path</dt><dd><code>_snapshots/snap_b2074c8c56ff3bb93ccf2f4c/draft.bin</code></dd>
+<dt>Captured (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.102674+00:00">2026-12-06T11:10:38.102674+00:00</time></dd>
+<dt>Proofreading pass ID</dt><dd><code>prpass_5d5f8285d653408d8822</code></dd>
+<dt>Draft snapshot ID</dt><dd><code>snap_b2074c8c56ff3bb93ccf2f4c</code></dd>
+<dt>Snapshot date</dt><dd><time datetime="2026-12-06">2026-12-06</time></dd>
+<dt>Draft format</dt><dd>docx</dd>
+<dt>Draft filename</dt><dd>draft-v1.docx</dd>
+<dt>Extracted text SHA-256</dt><dd><code>2a41f648e0de90b60055f87792422d4d51363caed0c91f9df47ac23f566e4517</code></dd>
+<dt>Body paragraphs</dt><dd>5</dd>
+<dt>Footnotes / endnotes</dt><dd>0</dd>
+<dt>Expected revision count</dt><dd>4</dd>
+<dt>Managed snapshot archive</dt><dd>Yes</dd>
+<dt>Entry ID</dt><dd><code>wre_6c01e936aaa54b2092de</code></dd>
+<dt>Previous hash</dt><dd><code>d92ebbf75007e3ed7fd46344142777e982dbed365acc962238c95c28626bb401</code></dd>
+<dt>Content hash</dt><dd><code>d7c374a880227809f29e5030e7bbd686ac2678a44f117f48ce276d44698f583e</code></dd>
+</dl></article></li><li id="entry-18"><article class="entry-card" aria-labelledby="entry-18-heading"><h4 id="entry-18-heading">Entry 18: AI revision — codex</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: codex</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#18</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.144786+00:00">2026-12-06T11:10:38.144786+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: codex</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>agent_cli</code></dd>
+<dt>Summary</dt><dd>Proposed spelling revision (edit_01) in pass prpass_5d5f8285d653408d8822.</dd>
+<dt>Note</dt><dd>Fix transposed letters.</dd>
+<dt>Proofreading pass ID</dt><dd><code>prpass_5d5f8285d653408d8822</code></dd>
+<dt>Draft snapshot ID</dt><dd><code>snap_b2074c8c56ff3bb93ccf2f4c</code></dd>
+<dt>Revision kind</dt><dd>mechanics_edit</dd>
+<dt>Edit ID</dt><dd><code>edit_01</code></dd>
+<dt>Mechanics category</dt><dd>spelling</dd>
+<dt>Before</dt><dd>across teh quiet</dd>
+<dt>After</dt><dd>across the quiet</dd>
+<dt>Anchor</dt><dd>Paragraph 2</dd>
+<dt>Entry ID</dt><dd><code>wre_d3aeffdf411b450d953a</code></dd>
+<dt>Previous hash</dt><dd><code>d7c374a880227809f29e5030e7bbd686ac2678a44f117f48ce276d44698f583e</code></dd>
+<dt>Content hash</dt><dd><code>8d3187742151384a324e8302a874930e3a224e72d00f08ec27dec4a2884dcbd9</code></dd>
+</dl></article></li><li id="entry-19"><article class="entry-card" aria-labelledby="entry-19-heading"><h4 id="entry-19-heading">Entry 19: AI revision — codex</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: codex</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#19</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.144829+00:00">2026-12-06T11:10:38.144829+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: codex</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>agent_cli</code></dd>
+<dt>Summary</dt><dd>Proposed grammar revision (edit_02) in pass prpass_5d5f8285d653408d8822.</dd>
+<dt>Note</dt><dd>Optional word choice.</dd>
+<dt>Proofreading pass ID</dt><dd><code>prpass_5d5f8285d653408d8822</code></dd>
+<dt>Draft snapshot ID</dt><dd><code>snap_b2074c8c56ff3bb93ccf2f4c</code></dd>
+<dt>Revision kind</dt><dd>mechanics_edit</dd>
+<dt>Edit ID</dt><dd><code>edit_02</code></dd>
+<dt>Mechanics category</dt><dd>grammar</dd>
+<dt>Before</dt><dd>turn passing acquaintances into neighbors</dd>
+<dt>After</dt><dd>transform passing strangers into neighbors</dd>
+<dt>Anchor</dt><dd>Paragraph 3</dd>
+<dt>Entry ID</dt><dd><code>wre_f22b47466a114d9eaab6</code></dd>
+<dt>Previous hash</dt><dd><code>8d3187742151384a324e8302a874930e3a224e72d00f08ec27dec4a2884dcbd9</code></dd>
+<dt>Content hash</dt><dd><code>d6f5c74baa9398e0d4331a067bb8bce580aa849093e8d2a5e45d7ea49caf4a28</code></dd>
+</dl></article></li><li id="entry-20"><article class="entry-card" aria-labelledby="entry-20-heading"><h4 id="entry-20-heading">Entry 20: AI revision — codex</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: codex</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#20</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.144869+00:00">2026-12-06T11:10:38.144869+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: codex</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>agent_cli</code></dd>
+<dt>Summary</dt><dd>Proposed spelling revision (edit_03) in pass prpass_5d5f8285d653408d8822.</dd>
+<dt>Note</dt><dd>Fix spelling and clarify sentence.</dd>
+<dt>Proofreading pass ID</dt><dd><code>prpass_5d5f8285d653408d8822</code></dd>
+<dt>Draft snapshot ID</dt><dd><code>snap_b2074c8c56ff3bb93ccf2f4c</code></dd>
+<dt>Revision kind</dt><dd>mechanics_edit</dd>
+<dt>Edit ID</dt><dd><code>edit_03</code></dd>
+<dt>Mechanics category</dt><dd>spelling</dd>
+<dt>Before</dt><dd>seperate a quotation</dd>
+<dt>After</dt><dd>separate a quotation</dd>
+<dt>Anchor</dt><dd>Paragraph 4</dd>
+<dt>Entry ID</dt><dd><code>wre_2dca7b217e054e77afcb</code></dd>
+<dt>Previous hash</dt><dd><code>d6f5c74baa9398e0d4331a067bb8bce580aa849093e8d2a5e45d7ea49caf4a28</code></dd>
+<dt>Content hash</dt><dd><code>4eb3d898e41e1dac1c66c9b578a0f0600b9aa0f1972ea203182a87306c4c0260</code></dd>
+</dl></article></li><li id="entry-21"><article class="entry-card" aria-labelledby="entry-21-heading"><h4 id="entry-21-heading">Entry 21: AI revision — codex</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: codex</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#21</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.144905+00:00">2026-12-06T11:10:38.144905+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: codex</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>agent_cli</code></dd>
+<dt>Summary</dt><dd>Substantive proofreading comment (comment_01) in pass prpass_5d5f8285d653408d8822.</dd>
+<dt>Proofreading pass ID</dt><dd><code>prpass_5d5f8285d653408d8822</code></dd>
+<dt>Draft snapshot ID</dt><dd><code>snap_b2074c8c56ff3bb93ccf2f4c</code></dd>
+<dt>Revision kind</dt><dd>substantive_comment</dd>
+<dt>Anchor</dt><dd>Paragraph 1</dd>
+<dt>Comment ID</dt><dd><code>comment_01</code></dd>
+<dt>Substantive comment</dt><dd>Quotation wording matches The River and the Thread, section A gathering.</dd>
+<dt>Topic</dt><dd>quotation</dd>
+<dt>Entry ID</dt><dd><code>wre_05a06163beaf48c9a1b4</code></dd>
+<dt>Previous hash</dt><dd><code>4eb3d898e41e1dac1c66c9b578a0f0600b9aa0f1972ea203182a87306c4c0260</code></dd>
+<dt>Content hash</dt><dd><code>445caa1fb8f581cd218431186c0ea55c48a5d334e2a796961d4928bb4830c44d</code></dd>
+</dl></article></li><li id="entry-22"><article class="entry-card" aria-labelledby="entry-22-heading"><h4 id="entry-22-heading">Entry 22: Editorial decision — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#22</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.204959+00:00">2026-12-06T11:10:38.204959+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Reconciled proofreading pass prpass_5d5f8285d653408d8822: 1 adopted, 1 rejected, 1 rewritten, 0 ambiguous.</dd>
+<dt>Proofreading pass ID</dt><dd><code>prpass_5d5f8285d653408d8822</code></dd>
+<dt>Draft snapshot ID</dt><dd><code>snap_b2074c8c56ff3bb93ccf2f4c</code></dd>
+<dt>Editorial decision kind</dt><dd>proofread_reconciliation</dd>
+<dt>Current draft filename</dt><dd>draft-v2.docx</dd>
+<dt>Current draft format</dt><dd>docx</dd>
+<dt>Current draft SHA-256</dt><dd><code>2e0c6e7bca97c1d02efa5ce320b02008c4e8a788c081fe06bc2946a370272908</code></dd>
+<dt>Current draft byte size</dt><dd>1520</dd>
+<dt>Total proposed edits</dt><dd>3</dd>
+<dt>Adopted count</dt><dd>1</dd>
+<dt>Rejected count</dt><dd>1</dd>
+<dt>Rewritten count</dt><dd>1</dd>
+<dt>Ambiguous count</dt><dd>0</dd>
+<dt>Unresolved count</dt><dd>0</dd>
+<dt>Provisional</dt><dd>No</dd>
+<dt>Author confirmed</dt><dd>No</dd>
+<dt>Reconciliation boundary notice</dt><dd>Diff reconciliation observes wording matches against the snapshot and cannot independently prove editorial intent; ambiguous matches remain provisional until the author confirms editorial decisions.</dd>
+<dt>Reconciled outcomes</dt><dd>[{&quot;category&quot;: &quot;spelling&quot;, &quot;classification&quot;: &quot;adopted&quot;, &quot;confirmed&quot;: false, &quot;edit_id&quot;: &quot;edit_01&quot;, &quot;needs_author_confirmation&quot;: false, &quot;observed_match_only&quot;: true, &quot;provisional&quot;: false, &quot;reason&quot;: &quot;exact_replacement_observed&quot;}, {&quot;category&quot;: &quot;grammar&quot;, &quot;classification&quot;: &quot;rejected&quot;, &quot;confirmed&quot;: false, &quot;edit_id&quot;: &quot;edit_02&quot;, &quot;needs_author_confirmation&quot;: false, &quot;observed_match_only&quot;: false, &quot;provisional&quot;: false, &quot;reason&quot;: &quot;unchanged_in_current_draft&quot;}, {&quot;category&quot;: &quot;spelling&quot;, &quot;classification&quot;: &quot;rewritten&quot;, &quot;confirmed&quot;: false, &quot;edit_id&quot;: &quot;edit_03&quot;, &quot;needs_author_confirmation&quot;: false, &quot;observed_match_only&quot;: false, &quot;provisional&quot;: false, &quot;reason&quot;: &quot;different_text_observed&quot;}]</dd>
+<dt>Entry ID</dt><dd><code>wre_bf65dd9687924270918a</code></dd>
+<dt>Previous hash</dt><dd><code>445caa1fb8f581cd218431186c0ea55c48a5d334e2a796961d4928bb4830c44d</code></dd>
+<dt>Content hash</dt><dd><code>d6a94b4dfbba60b95f5799389fa207db16475728c3619ce46bf13d5c2a5ed63e</code></dd>
+</dl></article></li><li id="entry-23"><article class="entry-card" aria-labelledby="entry-23-heading"><h4 id="entry-23-heading">Entry 23: Editorial decision — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#23</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.234258+00:00">2026-12-06T11:10:38.234258+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Confirmed author editorial decisions for pass prpass_5d5f8285d653408d8822 (3 edit(s) confirmed; 0 unresolved).</dd>
+<dt>Proofreading pass ID</dt><dd><code>prpass_5d5f8285d653408d8822</code></dd>
+<dt>Draft snapshot ID</dt><dd><code>snap_b2074c8c56ff3bb93ccf2f4c</code></dd>
+<dt>Editorial decision kind</dt><dd>proofread_confirmation</dd>
+<dt>Current draft filename</dt><dd>draft-v2.docx</dd>
+<dt>Current draft format</dt><dd>docx</dd>
+<dt>Current draft SHA-256</dt><dd><code>2e0c6e7bca97c1d02efa5ce320b02008c4e8a788c081fe06bc2946a370272908</code></dd>
+<dt>Total proposed edits</dt><dd>3</dd>
+<dt>Adopted count</dt><dd>1</dd>
+<dt>Rejected count</dt><dd>1</dd>
+<dt>Rewritten count</dt><dd>1</dd>
+<dt>Ambiguous count</dt><dd>0</dd>
+<dt>Unresolved count</dt><dd>0</dd>
+<dt>Provisional</dt><dd>No</dd>
+<dt>Author confirmed</dt><dd>Yes</dd>
+<dt>Reconciled outcomes</dt><dd>[{&quot;category&quot;: &quot;spelling&quot;, &quot;classification&quot;: &quot;adopted&quot;, &quot;confirmed&quot;: true, &quot;confirmed_draft_sha256&quot;: &quot;2e0c6e7bca97c1d02efa5ce320b02008c4e8a788c081fe06bc2946a370272908&quot;, &quot;edit_id&quot;: &quot;edit_01&quot;, &quot;needs_author_confirmation&quot;: false, &quot;observed_match_only&quot;: false, &quot;provisional&quot;: false, &quot;reason&quot;: &quot;author_confirmed&quot;}, {&quot;category&quot;: &quot;grammar&quot;, &quot;classification&quot;: &quot;rejected&quot;, &quot;confirmed&quot;: true, &quot;confirmed_draft_sha256&quot;: &quot;2e0c6e7bca97c1d02efa5ce320b02008c4e8a788c081fe06bc2946a370272908&quot;, &quot;edit_id&quot;: &quot;edit_02&quot;, &quot;needs_author_confirmation&quot;: false, &quot;observed_match_only&quot;: false, &quot;provisional&quot;: false, &quot;reason&quot;: &quot;author_confirmed&quot;}, {&quot;category&quot;: &quot;spelling&quot;, &quot;classification&quot;: &quot;rewritten&quot;, &quot;confirmed&quot;: true, &quot;confirmed_draft_sha256&quot;: &quot;2e0c6e7bca97c1d02efa5ce320b02008c4e8a788c081fe06bc2946a370272908&quot;, &quot;edit_id&quot;: &quot;edit_03&quot;, &quot;needs_author_confirmation&quot;: false, &quot;observed_match_only&quot;: false, &quot;provisional&quot;: false, &quot;reason&quot;: &quot;author_confirmed&quot;}]</dd>
+<dt>Reconciled entry id</dt><dd>wre_bf65dd9687924270918a</dd>
+<dt>Entry ID</dt><dd><code>wre_69aed30d322444b8abb4</code></dd>
+<dt>Previous hash</dt><dd><code>d6a94b4dfbba60b95f5799389fa207db16475728c3619ce46bf13d5c2a5ed63e</code></dd>
+<dt>Content hash</dt><dd><code>1593dfa6fa7e176553065f4838ee02f1fbd3c5d5124d27f1082669f6d712c11c</code></dd>
+</dl></article></li><li id="entry-24"><article class="entry-card" aria-labelledby="entry-24-heading"><h4 id="entry-24-heading">Entry 24: Pre-submission check — Author (author)</h4><div class="badge-row"><span class="badge">Record event</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#24</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.304666+00:00">2026-12-06T11:10:38.304666+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Ran pre-submission check on “draft-v2.docx”: ready (soft gate), 1 quotation(s) checked.</dd>
+<dt>Draft format</dt><dd>docx</dd>
+<dt>Checked draft filename</dt><dd>draft-v2.docx</dd>
+<dt>Checked draft SHA-256</dt><dd>2e0c6e7bca97c1d02efa5ce320b02008c4e8a788c081fe06bc2946a370272908</dd>
+<dt>Checked draft byte size</dt><dd>1520</dd>
+<dt>Pre-submission ready (soft gate)</dt><dd>Yes</dd>
+<dt>Unacknowledged blocking findings</dt><dd>0</dd>
+<dt>Acknowledged findings</dt><dd>0</dd>
+<dt>Total flagged findings</dt><dd>0</dd>
+<dt>Quotations checked</dt><dd>1</dd>
+<dt>Open quotation discrepancies</dt><dd>0</dd>
+<dt>Proofreading passes checked</dt><dd>1</dd>
+<dt>Unconfirmed agent-dictated Work notes</dt><dd>0</dd>
+<dt>Agent CLI actions</dt><dd>1</dd>
+<dt>Linked conversations</dt><dd>1</dd>
+<dt>External chat attachments</dt><dd>1</dd>
+<dt>Recorded AI assistance present</dt><dd>Yes</dd>
+<dt>Include assistive technology sentence</dt><dd>No</dd>
+<dt>Course AI policy level wording</dt><dd>AI Assessment Scale Level 2: AI permitted for local grammar and clarity checks with disclosure</dd>
+<dt>Generated AI disclosure draft</dt><dd>Recorded AI-assisted activity for this project included 1 Agent CLI action via codex; 1 local proofreading pass (1 adopted, 1 rejected, 1 rewritten, 0 ambiguous); 1 attested manual AI entry (Web assistant); 1 linked agent conversation; 1 external chat evidence attachment. Recorded tool actions, proofreading decisions, and linked chat evidence are preserved in the project work record. The course AI policy notes &quot;AI Assessment Scale Level 2: AI permitted for local grammar and clarity checks with disclosure&quot; (confirm or edit this wording as needed).</dd>
+<dt>Entry ID</dt><dd><code>wre_bdc525bd69624ffa93ba</code></dd>
+<dt>Previous hash</dt><dd><code>1593dfa6fa7e176553065f4838ee02f1fbd3c5d5124d27f1082669f6d712c11c</code></dd>
+<dt>Content hash</dt><dd><code>22354c0c5f3e0fd5d43851a981c30077e47d77ae598ed5433366d33c1f7abddb</code></dd>
+</dl></article></li><li id="entry-25"><article class="entry-card" aria-labelledby="entry-25-heading"><h4 id="entry-25-heading">Entry 25: Submission seal — Author (author)</h4><div class="badge-row"><span class="badge">Record event</span><span class="badge">Author (author)</span><span class="badge">Attested by author</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#25</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.326590+00:00">2026-12-06T11:10:38.326590+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Attested by author (not verified by the library)</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Sealed submission without an attached file at record sequence #24.</dd>
+<dt>Note</dt><dd>Sample bundle sealed without an attached submission file so the directory stays plain-text/HTML/Markdown/JSON.</dd>
+<dt>Submission seal ID</dt><dd>sub_d22848a1202041ea9a9644b7</dd>
+<dt>Sealed pre-seal head sequence</dt><dd>24</dd>
+<dt>Sealed pre-seal head SHA-256</dt><dd>22354c0c5f3e0fd5d43851a981c30077e47d77ae598ed5433366d33c1f7abddb</dd>
+<dt>Submitted file attached</dt><dd>No</dd>
+<dt>Submission mode</dt><dd>no_file_attached</dd>
+<dt>Finalized AI disclosure statement</dt><dd>Course AI policy level: Level 2 (AI permitted for local grammar and clarity checks with disclosure). All reading notes, selections, quotation checks, and final writing are my own. I used local Agent CLI lookups and a bring-your-own agent proofreading pass on mechanics (accepting one spelling edit, rewriting one phrasing edit, and rejecting one word-choice edit), plus a brief web assistant transition check recorded in the work record. Assistive read-aloud used while reviewing sources is excluded from generative AI counts.</dd>
+<dt>Entry ID</dt><dd><code>entry_9c0d7d939adc4480</code></dd>
+<dt>Previous hash</dt><dd><code>22354c0c5f3e0fd5d43851a981c30077e47d77ae598ed5433366d33c1f7abddb</code></dd>
+<dt>Content hash</dt><dd><code>630d127bd11c2b8e003de7f6e76f55fc7dcefa37d632b30ba884e7844836bb9f</code></dd>
+</dl></article></li><li id="entry-26"><article class="entry-card" aria-labelledby="entry-26-heading"><h4 id="entry-26-heading">Entry 26: Record fingerprint — Author (author)</h4><div class="badge-row"><span class="badge">Record event</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#26</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-06T11:10:38.336515+00:00">2026-12-06T11:10:38.336515+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Produced post-seal Record fingerprint for sequence #25 (2026-12-06T11:10:38Z).</dd>
+<dt>Record fingerprint</dt><dd>RRFP1 rec=9a3afd9790810239 seq=25 sha256=630d127bd11c2b8e003de7f6e76f55fc7dcefa37d632b30ba884e7844836bb9f utc=2026-12-06T11:10:38Z</dd>
+<dt>Fingerprint format</dt><dd>RRFP1</dd>
+<dt>Opaque record label</dt><dd>9a3afd9790810239</dd>
+<dt>Fingerprinted head sequence</dt><dd>25</dd>
+<dt>Fingerprinted head SHA-256</dt><dd>630d127bd11c2b8e003de7f6e76f55fc7dcefa37d632b30ba884e7844836bb9f</dd>
+<dt>Captured (UTC)</dt><dd><time datetime="2026-12-06T11:10:38Z">2026-12-06T11:10:38Z</time></dd>
+<dt>Spoken summary</dt><dd>Sequence 25, December 6, 2026 at 11:10:38 UTC</dd>
+<dt>Delivery claimed</dt><dd>No</dd>
+<dt>Submission seal ID</dt><dd>sub_d22848a1202041ea9a9644b7</dd>
+<dt>Submission seal sequence</dt><dd>25</dd>
+<dt>Entry ID</dt><dd><code>entry_c73a0da5739b49f7</code></dd>
+<dt>Previous hash</dt><dd><code>630d127bd11c2b8e003de7f6e76f55fc7dcefa37d632b30ba884e7844836bb9f</code></dd>
+<dt>Content hash</dt><dd><code>66bbf627afe5ac98f2c81d0e589cbc9e4e34b03443075f61d5da712bbc2b6d74</code></dd>
+</dl></article></li></ol>
+</section>
+<section id="appendix-verification" aria-labelledby="appendix-verification-heading">
+<h3 id="appendix-verification-heading">2.8 Chain, Redaction &amp; Bundle Verification Summary</h3>
+<dl class="meta-list">
+<dt>Verification status</dt><dd>Verified intact (26 entries)</dd>
+<dt>Entry count</dt><dd>26</dd>
+<dt>Head sequence</dt><dd>#26</dd>
+<dt>Head hash</dt><dd><code>66bbf627afe5ac98f2c81d0e589cbc9e4e34b03443075f61d5da712bbc2b6d74</code></dd>
+<dt>Manifest file</dt><dd><a href="manifest.json"><code>manifest.json</code></a></dd>
+</dl>
+<table class="summary-table"><thead><tr><th scope="col">Relative path</th><th scope="col">Role</th><th scope="col">Size</th><th scope="col">SHA-256</th></tr></thead><tbody><tr><td><code>attachments/att_523a8669fac94749bc9c55fa/outline-notes.md</code></td><td>evidence_attachment</td><td>265 bytes</td><td><code>a1e38c9d690af99898917cb3f816d14df24f31e174b3c65af56d3e666dbab2b9</code></td></tr></tbody></table>
+
+</section>
+</section>
+</main>
+<footer>
+<p>Generated locally and offline from private project work-record storage. Redacted items preserve hashes without disclosing withheld content.</p>
+</footer>
+</body>
+</html>
