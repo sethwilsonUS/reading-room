@@ -758,11 +758,11 @@ def run(lib, args) -> dict[str, Any]:
                 )
             resolved = expanded.resolve(strict=False)
             targets_to_check.append((flag_name, resolved, is_dir))
-        for idx, (flag_a, path_a, is_dir_a) in enumerate(targets_to_check):
-            for flag_b, path_b, is_dir_b in targets_to_check[idx + 1:]:
+        for idx, (flag_a, path_a, _is_dir_a) in enumerate(targets_to_check):
+            for flag_b, path_b, _is_dir_b in targets_to_check[idx + 1:]:
                 if path_a == path_b:
                     raise ValueError(f'{flag_a} and {flag_b} must be distinct destination paths.')
-                if (is_dir_a and path_b.is_relative_to(path_a)) or (is_dir_b and path_a.is_relative_to(path_b)):
+                if path_b.is_relative_to(path_a) or path_a.is_relative_to(path_b):
                     raise ValueError(f'{flag_a} and {flag_b} cannot be nested inside each other.')
         from .sample_bundle import generate_sample_bundle_artifacts
         generated = generate_sample_bundle_artifacts()

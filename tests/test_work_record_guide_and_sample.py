@@ -350,6 +350,45 @@ def test_sample_bundle_cli_command_and_no_clobber_and_launcher(
     assert 'distinct' in err_same
     assert not dup_dir.exists()
 
+    # Bidirectional nesting between --output (.zip) and --output-dir is rejected upfront with zero partial output.
+    zip_as_parent = tmp_path / 'sample.zip'
+    nested_under_zip = zip_as_parent / 'bundle'
+    code_zip_nested, _out_zn, err_zn = _cli_main(
+        monkeypatch,
+        capsys,
+        'work-record',
+        'sample-bundle',
+        '--output',
+        str(zip_as_parent),
+        '--output-dir',
+        str(nested_under_zip),
+        '--json',
+    )
+    assert code_zip_nested == 1
+    assert 'nested' in err_zn
+    assert not zip_as_parent.exists()
+
+    # Caller LIBRARY_PROJECT / LIBRARY_AGENT_NAME env vars never leak into or break synthetic generation.
+    monkeypatch.setenv('LIBRARY_PROJECT', 'some-real-project')
+    monkeypatch.setenv('LIBRARY_AGENT_NAME', 'external-agent')
+    isolated_dir = tmp_path / 'isolated-sample'
+    code_iso, out_iso, err_iso = _cli_main(
+        monkeypatch,
+        capsys,
+        'work-record',
+        'sample-bundle',
+        '--output-dir',
+        str(isolated_dir),
+        '--json',
+    )
+    assert code_iso == 0, err_iso
+    iso_payload = json.loads(out_iso)
+    assert iso_payload['verification']['valid'] is True
+    assert os.environ.get('LIBRARY_PROJECT') == 'some-real-project'
+    assert os.environ.get('LIBRARY_AGENT_NAME') == 'external-agent'
+    monkeypatch.delenv('LIBRARY_PROJECT', raising=False)
+    monkeypatch.delenv('LIBRARY_AGENT_NAME', raising=False)
+
     # Plain-text output mode prints clear human-readable summary.
     out_dir_2 = tmp_path / 'generated-sample-2'
     code_txt, out_txt, err_txt = _cli_main(

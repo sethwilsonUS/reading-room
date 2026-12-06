@@ -1,11 +1,13 @@
 """Generate a 100% synthetic Project work-record submission bundle (and tampered copy) for demonstrations."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import copy
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, Iterator
 from xml.sax.saxutils import escape
 from zipfile import ZipFile
 
@@ -132,9 +134,31 @@ def tamper_bundle_files(files: dict[str, bytes]) -> dict[str, bytes]:
     return tampered
 
 
+_ISOLATED_ENV_VARS: tuple[str, ...] = (
+    'LIBRARY_PROJECT',
+    'LIBRARY_AGENT_NAME',
+    'LIBRARY_ROOT',
+    'READING_ROOM_ROOT_SOURCE',
+    'OPENAI_API_KEY',
+    'LIBRARY_OPENAI_ENV',
+)
+
+
+@contextmanager
+def _isolated_sample_env() -> Iterator[None]:
+    """Temporarily clear caller library/agent/provider environment variables during synthetic generation."""
+    saved = {key: os.environ.pop(key) for key in _ISOLATED_ENV_VARS if key in os.environ}
+    try:
+        yield
+    finally:
+        for key in _ISOLATED_ENV_VARS:
+            os.environ.pop(key, None)
+        os.environ.update(saved)
+
+
 def generate_sample_bundle_artifacts() -> dict[str, Any]:
     """Build a 100% synthetic submission bundle and tampered copy inside a temporary directory."""
-    with TemporaryDirectory(prefix='reading-room-sample-bundle-') as tmp:
+    with _isolated_sample_env(), TemporaryDirectory(prefix='reading-room-sample-bundle-') as tmp:
         tmp_path = Path(tmp)
         lib_root = tmp_path / 'sample-library'
         lib_root.mkdir(parents=True, exist_ok=True)
