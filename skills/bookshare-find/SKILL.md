@@ -75,8 +75,11 @@ Use a concise numbered shortlist, with each item including:
 - Already-local status and material edition, coverage, or Logos differences.
 
 Suggest a likely format when useful: usable text EPUB and Word are both strong
-choices, with the actual package and research needs deciding. Do not initiate a
-download just to inspect a format, and do not download several formats by default.
+choices, with the actual package and research needs deciding. When comparable
+editions are available, prefer an EPUB edition carrying explicit print page markers
+if Bookshare's record indicates print pagination, without maintaining a re-acquisition
+queue. Do not initiate a download just to inspect a format, and do not download
+several formats by default.
 
 For a substantial comparison, save a concise dated shortlist in the current
 project's research area so a later request such as “download 2, 4, and 6” resolves

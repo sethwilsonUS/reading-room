@@ -76,12 +76,6 @@ a different edition or format pagination does not establish the page.
 research use. Its wording and source location remain distinct from the scope
 and provenance of its bibliographic credit.
 
-**Commonplace book**: A person's collection of favorite passages kept for
-enjoyment and reflection. An entry is not a selection: it carries no citation
-obligations, is not evidence for a claim, and becomes a selection only by an
-explicit action.
-_Avoid_: Highlights (ambiguous with selections), favorites list.
-
 **Quotation receipt**: A reference from a quotation in notes or a draft to the
 selection it reproduces. A quotation without a receipt is unverified, however
 plausible its wording.
@@ -104,11 +98,23 @@ a course syllabus statement or an approved accommodation. It can narrow, but nev
 broaden, what a source's AI processing permission allows.
 
 **Project work record**: The complete, timestamped account of how a project was
-produced. It covers the author's own work (drafting history, reading, verifications,
-and editorial decisions) and the AI assistance (agent actions, linked conversations
-in full, AI revisions, and manual entries), each attributed to its actor. Visible
-redaction for export does not remove the original from the record.
+produced. It covers the author's own work (drafting history, reading, work notes,
+verifications, and editorial decisions) and the AI assistance (agent actions, linked
+conversations in full, evidence attachments, AI revisions, and manual entries), each
+attributed to its actor. Visible redaction for export does not remove the original
+from the record.
 _Avoid_: AI log, AI record (both omit the author's work), chat history.
+
+**Work note**: A person's own record of research, reading, outlining, or drafting done
+outside the library for a project. A note dictated through an assistant stays
+provisional until the person explicitly confirms it.
+_Avoid_: reading log, journal entry.
+
+**Evidence attachment**: An unchanged external file—such as a chat export, process
+log, or receipt—attached to a project work record as preserved process evidence. It
+records what the attached file contained without automatically verifying or interpreting
+its contents.
+_Avoid_: external log, misc file.
 
 **Submission seal**: The fingerprint of the file actually submitted, together with
 the state of the project work record at that moment. It shows what was turned in and
