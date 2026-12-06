@@ -33,6 +33,7 @@ from .work_record_web import (
     CONVERSATION_UI_JSON_SCHEMAS,
     FINGERPRINT_UI_JSON_SCHEMAS,
     HYBRID_UI_JSON_SCHEMAS,
+    PRE_SUBMISSION_UI_JSON_SCHEMAS,
     REDACTION_UI_JSON_SCHEMAS,
 )
 
@@ -234,7 +235,10 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
                             name,
                             FINGERPRINT_UI_JSON_SCHEMAS.get(
                                 name,
-                                HYBRID_UI_JSON_SCHEMAS.get(name, _UI_ACTION_SCHEMA),
+                                HYBRID_UI_JSON_SCHEMAS.get(
+                                    name,
+                                    PRE_SUBMISSION_UI_JSON_SCHEMAS.get(name, _UI_ACTION_SCHEMA),
+                                ),
                             ),
                         ),
                     )
@@ -255,7 +259,12 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
                     "model": UiError,
                     "description": "Uncertain commit or partial work-record durability failure",
                 }
-            elif name in REDACTION_UI_JSON_SCHEMAS or name in FINGERPRINT_UI_JSON_SCHEMAS or name in HYBRID_UI_JSON_SCHEMAS:
+            elif (
+                name in REDACTION_UI_JSON_SCHEMAS
+                or name in FINGERPRINT_UI_JSON_SCHEMAS
+                or name in HYBRID_UI_JSON_SCHEMAS
+                or name in PRE_SUBMISSION_UI_JSON_SCHEMAS
+            ):
                 responses[413] = {"model": UiError, "description": "Request body too large"}
                 responses[415] = {"model": UiError, "description": "Unsupported request content type"}
             elif name == "ui_run_quotation_check":
@@ -329,6 +338,13 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             ("/projects/{project_id}/work-record/proofread/record", "post"),
             ("/projects/{project_id}/work-record/proofread/reconcile", "post"),
             ("/projects/{project_id}/work-record/proofread/confirm", "post"),
+            ("/projects/{project_id}/work-record/pre-submission-check", "post"),
+            ("/projects/{project_id}/work-record/pre-submission-check/assistive-tech", "post"),
+            ("/api/projects/{project_id}/work-record/pre-submission-check", "post"),
+            ("/api/projects/{project_id}/work-record/pre-submission-check/acknowledge", "post"),
+            ("/api/projects/{project_id}/work-record/pre-submission-check/revoke", "post"),
+            ("/api/ui/projects/{project_id}/work-record/pre-submission-check", "post"),
+            ("/api/ui/projects/{project_id}/work-record/pre-submission-check/assistive-tech", "post"),
             ("/api/projects/{project_id}/work-record/verify", "get"),
             ("/api/ui/projects/{project_id}/ai-policy/overrides", "post"),
             ("/api/ui/projects/{project_id}/ai-policy/overrides/revoke", "post"),

@@ -4269,21 +4269,130 @@
     .quotation-ack-actions,
     .quotation-ack-form,
     .quotation-ack-summary button,
-    .quotation-ack-history-item button {
+    .quotation-ack-history-item button,
+    .pre-submission-form,
+    .pre-submission-assistive-pref,
+    .pre-submission-remediation,
+    .pre-submission-disclosure button {
       display: none !important;
     }
     .quotation-summary-grid,
     .quotation-report-list,
-    .quotation-ack-history {
+    .quotation-ack-history,
+    .pre-submission-counts,
+    .pre-submission-finding-list {
       display: block;
     }
     .quotation-summary-grid,
     .quotation-check-item,
     .quotation-ack-history-item,
-    .quotation-status-badge {
+    .quotation-status-badge,
+    .pre-submission-gate-banner,
+    .pre-submission-finding {
       background: #ffffff;
       color: #000000;
       border: 1.5px solid #000000;
+    }
+  }
+  .pre-submission-section {
+    min-width: 0;
+  }
+  .pre-submission-assistive-pref {
+    margin: 0.75rem 0 1rem;
+    padding: 0.75rem 0.9rem;
+    border: 1px solid var(--soft-line);
+    background: var(--paper-light);
+  }
+  .pre-submission-form input,
+  .pre-submission-form select,
+  .pre-submission-form textarea,
+  .pre-submission-disclosure textarea,
+  .pre-submission-inline-dismiss input {
+    max-width: 100%;
+    min-width: 0;
+  }
+  .pre-submission-gate-banner {
+    margin: 1rem 0;
+    padding: 0.9rem 1rem;
+    border: 1px solid var(--line);
+    border-left: 5px solid var(--line);
+    background: var(--paper-light);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .pre-submission-gate-banner--ready {
+    border-left-color: var(--teal);
+  }
+  .pre-submission-gate-banner--review {
+    border-left-color: var(--focus);
+  }
+  .pre-submission-gate-banner h3 {
+    margin-top: 0;
+  }
+  .pre-submission-counts {
+    margin-bottom: 1rem;
+  }
+  .pre-submission-subsection {
+    margin-top: 1.15rem;
+    min-width: 0;
+  }
+  .pre-submission-finding-list {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    display: grid;
+    gap: 0.9rem;
+  }
+  .pre-submission-finding {
+    padding: 0.95rem 1.05rem;
+    border: 1px solid var(--line);
+    border-left: 5px solid var(--line);
+    background: var(--paper-light);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .pre-submission-finding--critical,
+  .pre-submission-finding--high {
+    border-left-color: var(--focus);
+  }
+  .pre-submission-finding--medium,
+  .pre-submission-finding--warning {
+    border-left-color: var(--binding);
+  }
+  .pre-submission-finding--acknowledged {
+    border-left-color: var(--teal);
+  }
+  .pre-submission-finding-header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 0.5rem 0.75rem;
+    margin-bottom: 0.5rem;
+  }
+  .pre-submission-finding-header h4 {
+    margin: 0;
+    min-width: 0;
+  }
+  .pre-submission-remediation {
+    margin-top: 0.65rem;
+  }
+  .pre-submission-inline-dismiss {
+    margin-top: 0.5rem;
+  }
+  @media screen {
+    :root[data-theme='high-contrast'] .pre-submission-assistive-pref,
+    :root[data-theme='high-contrast'] .pre-submission-gate-banner,
+    :root[data-theme='high-contrast'] .pre-submission-finding {
+      border: 2px solid var(--control-border);
+      box-shadow: none;
+    }
+  }
+  @media (forced-colors: active) {
+    .pre-submission-assistive-pref,
+    .pre-submission-gate-banner,
+    .pre-submission-finding {
+      border: 2px solid ButtonText;
     }
   }
 }

@@ -3664,6 +3664,7 @@ class Library:
         decisions,
         note='',
         producer='reading_room',
+        checked_draft_sha256=None,
     ):
         from .work_records import confirm_proofread_decisions
         return confirm_proofread_decisions(
@@ -3673,6 +3674,98 @@ class Library:
             decisions=decisions,
             note=note,
             producer=producer,
+            checked_draft_sha256=checked_draft_sha256,
+        )
+
+    def pre_submission_check(
+        self,
+        project_id,
+        *,
+        file_path=None,
+        raw_bytes=None,
+        text=None,
+        fmt=None,
+        filename='',
+        agent_name=None,
+        include_assistive_tech=None,
+        producer='reading_room',
+    ):
+        from .pre_submission_check import run_pre_submission_check
+        return run_pre_submission_check(
+            self,
+            project_id,
+            file_path=file_path,
+            raw_bytes=raw_bytes,
+            text=text,
+            fmt=fmt,
+            filename=filename,
+            agent_name=agent_name,
+            include_assistive_tech=include_assistive_tech,
+            producer=producer,
+        )
+
+    def pre_submission_acknowledgments(self, project_id, *, include_revoked=False):
+        from .pre_submission_check import list_pre_submission_acknowledgments
+        return list_pre_submission_acknowledgments(
+            self,
+            project_id,
+            include_revoked=include_revoked,
+        )
+
+    def acknowledge_pre_submission_finding(
+        self,
+        project_id,
+        *,
+        finding_kind,
+        target_key,
+        target_sha256,
+        reason,
+        finding_label='',
+        actor=None,
+        producer='reading_room',
+        request_id=None,
+    ):
+        from .pre_submission_check import acknowledge_pre_submission_finding
+        return acknowledge_pre_submission_finding(
+            self,
+            project_id,
+            finding_kind=finding_kind,
+            target_key=target_key,
+            target_sha256=target_sha256,
+            reason=reason,
+            finding_label=finding_label,
+            actor=actor,
+            producer=producer,
+            request_id=request_id,
+        )
+
+    def revoke_pre_submission_acknowledgment(
+        self,
+        project_id,
+        acknowledgment_id,
+        *,
+        reason='',
+        actor=None,
+        producer='reading_room',
+        request_id=None,
+    ):
+        from .pre_submission_check import revoke_pre_submission_acknowledgment
+        return revoke_pre_submission_acknowledgment(
+            self,
+            project_id,
+            acknowledgment_id,
+            reason=reason,
+            actor=actor,
+            producer=producer,
+            request_id=request_id,
+        )
+
+    def set_project_assistive_technology_disclosure(self, project_id, *, enabled):
+        from .projects import set_project_assistive_technology_disclosure
+        return set_project_assistive_technology_disclosure(
+            self,
+            project_id,
+            enabled=enabled,
         )
 
     def usage(self, limit=50, *, project_id=None):

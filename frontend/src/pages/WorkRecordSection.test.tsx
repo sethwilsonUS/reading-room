@@ -80,6 +80,7 @@ function makeProjectPage(overrides?: {
       project,
       usage_entries: [],
       work_record: workRecord,
+      pre_submission_report: null,
       produced_fingerprint: overrides?.produced_fingerprint ?? null,
       fingerprint_verification: overrides?.fingerprint_verification ?? null,
       message: overrides?.message ?? '',

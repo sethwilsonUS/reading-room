@@ -1,6 +1,8 @@
 """Local-only web and JSON routes for Project work records."""
 from __future__ import annotations
 
+import base64
+import binascii
 from copy import deepcopy
 import re
 from typing import Any
@@ -9,8 +11,24 @@ from fastapi import HTTPException, Query, Request
 from fastapi.responses import Response
 
 from .agent_checkpoint import PolicyRefusalError
+from .ai_policy import PolicyConfigurationError
 from .projects import ProjectNotFoundError
-from .ui_models import UiAction, UiError, WorkRecordActivityResponse
+from .quotation_check import (
+    MAX_DOCX_BYTES,
+    MAX_TEXT_DRAFT_BYTES,
+    QuotationCheckError,
+)
+from .quotation_check_web import (
+    MAX_QUOTATION_UPLOAD_BODY,
+    _parse_quotation_upload_form,
+)
+from .ui_models import (
+    PreSubmissionCheckResponse,
+    QuotationCheckAckResponse,
+    UiAction,
+    UiError,
+    WorkRecordActivityResponse,
+)
 from .work_record import (
     AttachmentNotFoundError,
     ConversationNotFoundError,
@@ -376,6 +394,53 @@ _ATTACH_EVIDENCE_OPENAPI = _conversation_form_openapi(
     required=['source_path', 'kind', 'source_label'],
 )
 _UNLINK_EVIDENCE_OPENAPI = _conversation_form_openapi(_UNLINK_EVIDENCE_FIELDS, required=['attachment_id'])
+_PRE_SUBMISSION_CHECK_FIELDS: dict[str, dict[str, Any]] = {
+    'draft_filename': {'type': 'string', 'maxLength': 300},
+    'draft_format': {'type': 'string', 'enum': ['auto', 'docx', 'markdown', 'md', 'txt'], 'default': 'auto'},
+    'draft_base64': {'type': 'string'},
+    'draft_text': {'type': 'string'},
+    'draft_path': {'type': 'string', 'maxLength': MAX_SOURCE_PATH},
+    'include_assistive_tech': {'type': 'string', 'maxLength': 16},
+}
+_PRE_SUBMISSION_ASSISTIVE_FIELDS: dict[str, dict[str, Any]] = {
+    'enabled': {'type': 'string', 'minLength': 1, 'maxLength': 16},
+}
+_PRE_SUBMISSION_ACK_FIELDS: dict[str, dict[str, Any]] = {
+    'finding_kind': {'type': 'string', 'minLength': 1, 'maxLength': 120},
+    'target_key': {'type': 'string', 'minLength': 1, 'maxLength': 300},
+    'target_sha256': {'type': 'string', 'minLength': 64, 'maxLength': 64},
+    'reason': {'type': 'string', 'minLength': 1, 'maxLength': 2000},
+    'finding_label': {'type': 'string', 'maxLength': 300},
+    'request_id': {'type': 'string', 'maxLength': 160},
+}
+_PRE_SUBMISSION_REVOKE_FIELDS: dict[str, dict[str, Any]] = {
+    'acknowledgment_id': {'type': 'string', 'minLength': 1, 'maxLength': 160},
+    'reason': {'type': 'string', 'maxLength': 2000},
+    'request_id': {'type': 'string', 'maxLength': 160},
+}
+_PRE_SUBMISSION_CHECK_OPENAPI = _conversation_form_openapi(_PRE_SUBMISSION_CHECK_FIELDS, required=[])
+_PRE_SUBMISSION_ASSISTIVE_OPENAPI = _conversation_form_openapi(
+    _PRE_SUBMISSION_ASSISTIVE_FIELDS,
+    required=['enabled'],
+)
+_PRE_SUBMISSION_ACK_OPENAPI = _conversation_form_openapi(
+    _PRE_SUBMISSION_ACK_FIELDS,
+    required=['finding_kind', 'target_key', 'target_sha256', 'reason'],
+)
+_PRE_SUBMISSION_REVOKE_OPENAPI = _conversation_form_openapi(
+    _PRE_SUBMISSION_REVOKE_FIELDS,
+    required=['acknowledgment_id'],
+)
+PRE_SUBMISSION_UI_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
+    'ui_run_pre_submission_check': _conversation_json_action_schema(
+        _PRE_SUBMISSION_CHECK_FIELDS,
+        required=[],
+    ),
+    'ui_set_assistive_tech_disclosure': _conversation_json_action_schema(
+        _PRE_SUBMISSION_ASSISTIVE_FIELDS,
+        required=['enabled'],
+    ),
+}
 HYBRID_UI_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
     'ui_add_work_note': _conversation_json_action_schema(_ADD_WORK_NOTE_FIELDS, required=['note_category', 'text']),
     'ui_confirm_work_note': _conversation_json_action_schema(_CONFIRM_WORK_NOTE_FIELDS, required=['note_id']),
@@ -419,6 +484,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
         status_code: int = 200,
         produced_fingerprint: dict[str, Any] | None = None,
         fingerprint_verification: dict[str, Any] | None = None,
+        pre_submission_report: dict[str, Any] | None = None,
     ):
         try:
             project_item = await call('project', identifier(project_id))
@@ -426,6 +492,11 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             raise HTTPException(404, str(exc)) from None
         usage_entries = await call('usage', limit=100, project_id=project_item['id'])
         work_record = await call('project_work_record', project_item['id'])
+        quotation_acks = (
+            await call('quotation_acknowledgments', project_item['id'], include_revoked=False)
+            if hasattr(library, 'quotation_acknowledgments')
+            else []
+        )
         return page(
             request,
             'project.html',
@@ -435,6 +506,8 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             project=project_item,
             usage_entries=usage_entries,
             work_record=work_record,
+            quotation_acknowledgments=quotation_acks,
+            pre_submission_report=pre_submission_report,
             produced_fingerprint=produced_fingerprint,
             fingerprint_verification=fingerprint_verification,
             message=message,
@@ -464,7 +537,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
                     'current linked conversations before retrying.'
                 )
             raise HTTPException(500, detail) from None
-        except ValueError as exc:
+        except (ValueError, PolicyConfigurationError, QuotationCheckError) as exc:
             raise HTTPException(400, str(exc)) from None
 
     async def build_export_response(project_id: str, fmt: str, export_scope: str = '') -> Response:
@@ -541,6 +614,15 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             usage_entries = []
             refresh_errors.append('research history')
 
+        try:
+            quotation_acks = (
+                await call('quotation_acknowledgments', cleaned_id, include_revoked=False)
+                if hasattr(library, 'quotation_acknowledgments')
+                else []
+            )
+        except Exception:
+            quotation_acks = []
+
         refresh_warning = ''
         if refresh_errors:
             refresh_warning = (
@@ -558,6 +640,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             project=project_item,
             usage_entries=usage_entries,
             work_record=work_record,
+            quotation_acknowledgments=quotation_acks,
             produced_fingerprint=produced_fingerprint,
             message=message,
             error=refresh_warning,
@@ -1209,11 +1292,12 @@ def register_work_record_routes(app, library, page, form, call, identifier):
         raw_decisions = data.get('decisions_json', '')
         try:
             parsed_decisions = parse_proofread_payload_json(raw_decisions, label='Editorial decisions JSON')
-        except ValueError as exc:
+        except (ValueError, PolicyConfigurationError, QuotationCheckError) as exc:
             raise HTTPException(400, str(exc)) from None
         if not isinstance(parsed_decisions, dict):
             raise HTTPException(400, 'Editorial decisions must be a JSON object mapping edit_id to classification.')
         note = clean(data.get('note', ''), MAX_NOTE)
+        checked_draft_sha256 = clean(data.get('checked_draft_sha256', ''), 64) or None
         cleaned_project_id = identifier(project_id)
         result = await run_mutation(
             'confirm_proofread_decisions',
@@ -1222,6 +1306,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             decisions=parsed_decisions,
             note=note,
             producer='reading_room_ui',
+            checked_draft_sha256=checked_draft_sha256,
         )
         return await render_after_saved(
             request,
@@ -1233,11 +1318,240 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             saved_entry=result['entry'],
         )
 
+    async def _parse_pre_submission_payload(request: Request) -> dict[str, Any]:
+        content_type = request.headers.get('content-type', '').split(';')[0].strip().lower()
+        if content_type == 'application/json':
+            data = await _parse_quotation_upload_form(request)
+        elif content_type == 'application/x-www-form-urlencoded':
+            data = await form(request)
+        else:
+            raise HTTPException(415, 'Submit this draft using the Reading Room controls.')
+
+        fmt = data.get('draft_format', 'auto').strip().lower() or 'auto'
+        if fmt not in ('auto', 'docx', 'markdown', 'md', 'txt'):
+            raise HTTPException(400, 'Choose a supported draft format (auto, docx, markdown, or txt).')
+        filename = data.get('draft_filename', '').strip()[:300]
+        raw_b64 = data.get('draft_base64', '')
+        draft_text = data.get('draft_text', '')
+        draft_path = data.get('draft_path', '').strip()
+
+        raw_include = data.get('include_assistive_tech', '').strip().lower()
+        include_assistive: bool | None = None
+        if raw_include in ('true', 'on', '1', 'yes'):
+            include_assistive = True
+        elif raw_include in ('false', 'off', '0', 'no'):
+            include_assistive = False
+        elif raw_include != '':
+            raise HTTPException(400, 'Invalid assistive-technology disclosure toggle value.')
+
+        raw_bytes: bytes | None = None
+        if raw_b64:
+            if len(raw_b64) > MAX_QUOTATION_UPLOAD_BODY:
+                raise HTTPException(413, 'The submitted draft file exceeds the safety size limit.')
+            try:
+                raw_bytes = base64.b64decode(raw_b64, validate=True)
+            except (binascii.Error, ValueError):
+                raise HTTPException(400, 'The uploaded draft file could not be decoded.') from None
+            limit = MAX_DOCX_BYTES if (fmt == 'docx' or filename.lower().endswith('.docx')) else MAX_TEXT_DRAFT_BYTES
+            if len(raw_bytes) > limit:
+                raise HTTPException(413, f'The submitted draft exceeds the {limit:,}-byte safety limit.')
+            return {
+                'raw_bytes': raw_bytes,
+                'text': None,
+                'file_path': None,
+                'fmt': fmt,
+                'filename': filename or 'Draft',
+                'include_assistive_tech': include_assistive,
+            }
+        if draft_text.strip():
+            if len(draft_text.encode('utf-8')) > MAX_TEXT_DRAFT_BYTES:
+                raise HTTPException(413, f'The submitted draft exceeds the {MAX_TEXT_DRAFT_BYTES:,}-byte safety limit.')
+            return {
+                'raw_bytes': None,
+                'text': draft_text,
+                'file_path': None,
+                'fmt': 'md' if fmt == 'auto' else fmt,
+                'filename': filename or 'Draft text',
+                'include_assistive_tech': include_assistive,
+            }
+        if draft_path:
+            return {
+                'raw_bytes': None,
+                'text': None,
+                'file_path': draft_path,
+                'fmt': fmt,
+                'filename': filename,
+                'include_assistive_tech': include_assistive,
+            }
+        raise HTTPException(400, 'Choose a .docx, Markdown, or plain-text file, or paste draft text to check.')
+
+    @app.post(
+        '/projects/{project_id}/work-record/pre-submission-check',
+        responses=deepcopy(_REDACTION_FORM_HTML_RESPONSES),
+        openapi_extra=deepcopy(_PRE_SUBMISSION_CHECK_OPENAPI),
+    )
+    async def run_pre_submission_check_ui(request: Request, project_id: str):
+        clean_pid = identifier(project_id)
+        parsed = await _parse_pre_submission_payload(request)
+        report = await run_mutation(
+            'pre_submission_check',
+            clean_pid,
+            file_path=parsed['file_path'],
+            raw_bytes=parsed['raw_bytes'],
+            text=parsed['text'],
+            fmt=parsed['fmt'],
+            filename=parsed['filename'],
+            include_assistive_tech=parsed['include_assistive_tech'],
+            producer='reading_room_ui',
+        )
+        counts = report.get('counts') or {}
+        blocking = int(counts.get('blocking_count', 0))
+        status_phrase = (
+            'Ready (soft gate — no blocking items remain)'
+            if report.get('ready')
+            else f'Review recommended ({blocking} blocking {"item" if blocking == 1 else "items"})'
+        )
+        return await render_project_view(
+            request,
+            clean_pid,
+            pre_submission_report=report,
+            message=(
+                f"Pre-submission check complete for {report['draft']['filename']}: "
+                f"{status_phrase}. Never blocks export or submission."
+            ),
+        )
+
+    @app.post(
+        '/api/projects/{project_id}/work-record/pre-submission-check',
+        response_model=PreSubmissionCheckResponse,
+        responses=deepcopy(_WORK_RECORD_ACTIVITY_RESPONSES),
+        openapi_extra=deepcopy(_PRE_SUBMISSION_CHECK_OPENAPI),
+    )
+    async def api_run_pre_submission_check(request: Request, project_id: str):
+        clean_pid = identifier(project_id)
+        parsed = await _parse_pre_submission_payload(request)
+        return await run_mutation(
+            'pre_submission_check',
+            clean_pid,
+            file_path=parsed['file_path'],
+            raw_bytes=parsed['raw_bytes'],
+            text=parsed['text'],
+            fmt=parsed['fmt'],
+            filename=parsed['filename'],
+            include_assistive_tech=parsed['include_assistive_tech'],
+            producer='reading_room_ui',
+        )
+
+    @app.post(
+        '/projects/{project_id}/work-record/pre-submission-check/assistive-tech',
+        responses=deepcopy(_REDACTION_FORM_HTML_RESPONSES),
+        openapi_extra=deepcopy(_PRE_SUBMISSION_ASSISTIVE_OPENAPI),
+    )
+    async def set_assistive_tech_disclosure(request: Request, project_id: str):
+        data = await form(request)
+        raw = data.get('enabled', '').strip().lower()
+        if raw in ('true', 'on', '1', 'yes'):
+            enabled = True
+        elif raw in ('false', 'off', '0', 'no'):
+            enabled = False
+        else:
+            raise HTTPException(400, 'Choose whether to include the optional assistive-technology disclosure sentence.')
+        clean_pid = identifier(project_id)
+        updated = await run_mutation(
+            'set_project_assistive_technology_disclosure',
+            clean_pid,
+            enabled=enabled,
+        )
+        return await render_after_saved(
+            request,
+            clean_pid,
+            fallback_project=updated,
+            message=(
+                'Included optional assistive-technology disclosure sentence for this Project (remembered).'
+                if enabled
+                else 'Omitted optional assistive-technology disclosure sentence for this Project (remembered).'
+            ),
+        )
+
+    @app.post(
+        '/api/projects/{project_id}/work-record/pre-submission-check/acknowledge',
+        response_model=QuotationCheckAckResponse,
+        responses=deepcopy(_WORK_RECORD_ACTIVITY_RESPONSES),
+        openapi_extra=deepcopy(_PRE_SUBMISSION_ACK_OPENAPI),
+    )
+    async def api_acknowledge_pre_submission(request: Request, project_id: str):
+        clean_pid = identifier(project_id)
+        data = await form(request)
+        finding_kind = clean(data.get('finding_kind', ''), 120)
+        target_key = clean(data.get('target_key', ''), 300)
+        target_sha256 = clean(data.get('target_sha256', ''), 64)
+        reason = data.get('reason', '')
+        finding_label = clean(data.get('finding_label', ''), 300)
+        raw_req_id = clean(data.get('request_id', ''), 160)
+        request_id = identifier(raw_req_id) if raw_req_id else None
+        result = await run_mutation(
+            'acknowledge_pre_submission_finding',
+            clean_pid,
+            finding_kind=finding_kind,
+            target_key=target_key,
+            target_sha256=target_sha256,
+            reason=reason,
+            finding_label=finding_label,
+            producer='reading_room_ui',
+            request_id=request_id,
+        )
+        acknowledgments = await run_mutation(
+            'pre_submission_acknowledgments',
+            clean_pid,
+            include_revoked=True,
+        )
+        return {
+            'ok': True,
+            'message': str(result.get('message') or 'Acknowledged pre-submission finding.'),
+            'acknowledgment': result.get('acknowledgment'),
+            'acknowledgments': acknowledgments,
+            'work_record_entry': result.get('work_record_entry'),
+        }
+
+    @app.post(
+        '/api/projects/{project_id}/work-record/pre-submission-check/revoke',
+        response_model=QuotationCheckAckResponse,
+        responses=deepcopy(_WORK_RECORD_ACTIVITY_RESPONSES),
+        openapi_extra=deepcopy(_PRE_SUBMISSION_REVOKE_OPENAPI),
+    )
+    async def api_revoke_pre_submission_ack(request: Request, project_id: str):
+        clean_pid = identifier(project_id)
+        data = await form(request)
+        ack_id = identifier(data.get('acknowledgment_id', '').strip())
+        reason = data.get('reason', '').strip()
+        raw_req_id = clean(data.get('request_id', ''), 160)
+        request_id = identifier(raw_req_id) if raw_req_id else None
+        result = await run_mutation(
+            'revoke_pre_submission_acknowledgment',
+            clean_pid,
+            ack_id,
+            reason=reason,
+            producer='reading_room_ui',
+            request_id=request_id,
+        )
+        acknowledgments = await run_mutation(
+            'pre_submission_acknowledgments',
+            clean_pid,
+            include_revoked=True,
+        )
+        return {
+            'ok': True,
+            'message': str(result.get('message') or 'Reopened pre-submission finding.'),
+            'acknowledgment': result.get('acknowledgment'),
+            'acknowledgments': acknowledgments,
+            'work_record_entry': result.get('work_record_entry'),
+        }
+
     @app.get('/api/work-record/conversations', responses=deepcopy(_CONVERSATION_LIST_RESPONSES))
     async def api_work_record_conversations() -> Any:
         try:
             return await call('list_work_record_conversations')
-        except ValueError as exc:
+        except (ValueError, PolicyConfigurationError, QuotationCheckError) as exc:
             raise HTTPException(400, str(exc)) from None
 
     @app.get('/api/projects/{project_id}/work-record')
@@ -1256,7 +1570,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             return await call('list_work_record_conversations', project_id=identifier(project_id))
         except ProjectNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
-        except ValueError as exc:
+        except (ValueError, PolicyConfigurationError, QuotationCheckError) as exc:
             raise HTTPException(400, str(exc)) from None
 
     @app.get(
@@ -1274,7 +1588,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             raise HTTPException(404, str(exc)) from None
         except WorkRecordIntegrityError as exc:
             raise HTTPException(409, str(exc)) from None
-        except ValueError as exc:
+        except (ValueError, PolicyConfigurationError, QuotationCheckError) as exc:
             raise HTTPException(400, str(exc)) from None
 
     @app.get(
@@ -1286,7 +1600,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             return await call('list_work_record_attachments', identifier(project_id))
         except ProjectNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
-        except ValueError as exc:
+        except (ValueError, PolicyConfigurationError, QuotationCheckError) as exc:
             raise HTTPException(400, str(exc)) from None
 
     @app.get(
@@ -1304,7 +1618,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             raise HTTPException(404, str(exc)) from None
         except WorkRecordIntegrityError as exc:
             raise HTTPException(409, str(exc)) from None
-        except ValueError as exc:
+        except (ValueError, PolicyConfigurationError, QuotationCheckError) as exc:
             raise HTTPException(400, str(exc)) from None
 
     @app.get(
@@ -1319,7 +1633,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             return await call('verify_work_record', identifier(project_id), against=against)
         except ProjectNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
-        except ValueError as exc:
+        except (ValueError, PolicyConfigurationError, QuotationCheckError) as exc:
             raise HTTPException(400, str(exc)) from None
 
     @app.post(

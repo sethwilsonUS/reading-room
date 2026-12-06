@@ -97,6 +97,12 @@ follows the source into every project.
 a course syllabus statement or an approved accommodation. It can narrow, but never
 broaden, what a source's AI processing permission allows.
 
+**Assistive technology**: Reading, access, or authoring-support tools—such as
+read-aloud, on-device text recognition, screen readers, magnification, and
+speech-to-text of a person's own words—that support reading or writing without
+generating content.
+_Avoid_: AI assistance (for these tools).
+
 **Project work record**: The complete, timestamped account of how a project was
 produced. It covers the author's own work (drafting history, reading, work notes,
 verifications, and editorial decisions) and the AI assistance (agent actions, linked

@@ -150,6 +150,20 @@ def add_parsers(subparsers):
     project_retain = project.add_mutually_exclusive_group()
     project_retain.add_argument('--retain-until', default=None, help='Optional YYYY-MM-DD end of this project work-record retention window (never auto-deletes)')
     project_retain.add_argument('--clear-retain-until', action='store_true', help='Clear this project work-record retention override (update only)')
+    project_assistive = project.add_mutually_exclusive_group()
+    project_assistive.add_argument(
+        '--include-assistive-tech',
+        dest='include_assistive_tech',
+        action='store_true',
+        default=None,
+        help='Include and remember the optional assistive-technology disclosure sentence (update only)',
+    )
+    project_assistive.add_argument(
+        '--no-include-assistive-tech',
+        dest='include_assistive_tech',
+        action='store_false',
+        help='Omit and remember omitting the optional assistive-technology disclosure sentence (update only)',
+    )
     project.add_argument('--include-archived', action='store_true', help='Include archived projects when listing')
 
     return subparsers
@@ -409,8 +423,10 @@ def _run_project(lib, args):
             desired: bool | None = True if args.work_record_mode == 'on' else (False if args.work_record_mode == 'off' else None)
             updates['work_record_enabled'] = desired
             updates['producer'] = 'reading_room_cli'
+        if getattr(args, 'include_assistive_tech', None) is not None:
+            updates['include_assistive_technology_disclosure'] = bool(args.include_assistive_tech)
         if not updates:
-            raise ValueError('Provide at least one field to update (--title, --description, --course, --series, --standalone, --ai-policy, --ai-policy-file, --ai-restrictions, --ai-restrictions-file, --retain-until, --clear-retain-until, --work-record, --no-work-record, or --work-record-default).')
+            raise ValueError('Provide at least one field to update (--title, --description, --course, --series, --standalone, --ai-policy, --ai-policy-file, --ai-restrictions, --ai-restrictions-file, --retain-until, --clear-retain-until, --work-record, --no-work-record, --work-record-default, --include-assistive-tech, or --no-include-assistive-tech).')
         return lib.update_project(project_id, **updates)
     if action == 'archive':
         return lib.archive_project(project_id)

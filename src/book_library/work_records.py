@@ -78,6 +78,7 @@ from .work_record import (
     validate_timestamp,
 )
 from .work_record.conversations import validate_conversation_title, validate_link_note
+from .work_record.models import validate_hex64
 
 WORK_RECORDS_DIRNAME = 'work-records'
 PENDING_ACTIVITIES_PREFIX = '.pending-activities.'
@@ -156,6 +157,7 @@ _ALLOWED_TARGET_UPDATE_KEYS = frozenset({
     'course_id',
     'series_id',
     'work_record_enabled',
+    'include_assistive_technology_disclosure',
     'retain_until',
     'updated_at',
 })
@@ -602,14 +604,15 @@ def _validate_pending_activity_item(raw: Any, *, expected_project_id: str | None
     resolved_actor = Actor.from_dict(payload['actor'])
     cleaned_entry_type = validate_entry_type(payload['entry_type'])
     cleaned_attestation = validate_attestation(payload['attestation'])
+    cleaned_details = validate_details(payload['details'])
     cleaned_category = _resolve_validated_category(
         actor=resolved_actor,
         entry_type=cleaned_entry_type,
         category=payload['category'],
         attestation=cleaned_attestation,
+        details=cleaned_details,
     )
     cleaned_summary = validate_line(payload['summary'], 'Entry summary', maximum=MAX_SUMMARY, required=True)
-    cleaned_details = validate_details(payload['details'])
     cleaned_producer = validate_producer(payload['producer'])
     raw_ts = payload['timestamp']
     cleaned_timestamp = validate_timestamp(raw_ts, 'Entry timestamp') if raw_ts is not None else None
@@ -1439,6 +1442,7 @@ def _toggle_and_update_project_locked(
     course_id: Any = _UNSET,
     series_id: Any = _UNSET,
     enabled: Any = _UNSET,
+    include_assistive_technology_disclosure: Any = _UNSET,
     retain_until: Any = _UNSET,
     producer: str = 'reading_room',
     include_work_record: bool = False,
@@ -1474,6 +1478,7 @@ def _toggle_and_update_project_locked(
             course_id=course_id,
             series_id=series_id,
             work_record_enabled=enabled,
+            include_assistive_technology_disclosure=include_assistive_technology_disclosure,
             retain_until=retain_until,
         )
         effective_after = bool(after_decorated['work_record_enabled'])
@@ -1514,6 +1519,10 @@ def _toggle_and_update_project_locked(
             target_updates['series_id'] = candidate_project['series_id']
         if enabled is not _UNSET:
             target_updates['work_record_enabled'] = candidate_project['work_record_enabled']
+        if include_assistive_technology_disclosure is not _UNSET:
+            target_updates['include_assistive_technology_disclosure'] = candidate_project[
+                'include_assistive_technology_disclosure'
+            ]
         if retain_until is not _UNSET:
             target_updates['retain_until'] = candidate_project['retain_until']
 
@@ -1731,6 +1740,7 @@ def update_project_with_work_record(
     course_id: Any = _UNSET,
     series_id: Any = _UNSET,
     work_record_enabled: Any = _UNSET,
+    include_assistive_technology_disclosure: Any = _UNSET,
     retain_until: Any = _UNSET,
     producer: str = 'reading_room',
 ) -> dict[str, Any]:
@@ -1745,6 +1755,7 @@ def update_project_with_work_record(
         course_id=course_id,
         series_id=series_id,
         enabled=work_record_enabled,
+        include_assistive_technology_disclosure=include_assistive_technology_disclosure,
         retain_until=retain_until,
         producer=producer,
     )
@@ -1880,6 +1891,7 @@ def _resolve_validated_category(
     entry_type: str,
     category: str | None,
     attestation: str,
+    details: dict[str, Any] | None = None,
 ) -> str:
     resolved_category = (
         validate_category(category)
@@ -1891,6 +1903,7 @@ def _resolve_validated_category(
         category=resolved_category,
         entry_type=entry_type,
         attestation=attestation,
+        details=details,
     )
     return resolved_category
 
@@ -2038,6 +2051,7 @@ def record_project_activity(
         entry_type=cleaned_entry_type,
         category=category,
         attestation=cleaned_attestation,
+        details=cleaned_details,
     )
     cleaned_timestamp = validate_timestamp(timestamp, 'Entry timestamp') if timestamp is not None else None
     cleaned_entry_id = validate_identifier(entry_id, 'work-record entry') if entry_id is not None else None
@@ -2145,6 +2159,15 @@ def record_project_entry(
         raise ValueError(
             f"Entry type {cleaned_type!r} cannot be added manually via add-entry; "
             'use attach-evidence or unlink-evidence instead.'
+        )
+    if cleaned_type in (
+        'pre_submission_check',
+        'pre_submission_acknowledged',
+        'pre_submission_acknowledgment_revoked',
+    ):
+        raise ValueError(
+            f"Entry type {cleaned_type!r} cannot be recorded via add-entry; "
+            'use work-record pre-submission-check instead.'
         )
     recorded = record_project_activity(
         lib,
@@ -2648,18 +2671,20 @@ def _validated_activity_payload(
     resolved_actor = Actor.from_dict(actor)
     cleaned_entry_type = validate_entry_type(entry_type)
     cleaned_attestation = validate_attestation(attestation)
+    cleaned_details = validate_details(details)
     resolved_category = _resolve_validated_category(
         actor=resolved_actor,
         entry_type=cleaned_entry_type,
         category=category,
         attestation=cleaned_attestation,
+        details=cleaned_details,
     )
     return {
         'actor': resolved_actor,
         'entry_type': cleaned_entry_type,
         'category': resolved_category,
         'summary': validate_line(summary, 'Entry summary', maximum=MAX_SUMMARY, required=True),
-        'details': validate_details(details),
+        'details': cleaned_details,
         'producer': validate_producer(producer),
         'attestation': cleaned_attestation,
         'require_enabled': require_enabled,
@@ -5467,12 +5492,18 @@ def confirm_proofread_decisions(
     decisions: dict[str, str],
     note: str = '',
     producer: str = 'reading_room',
+    checked_draft_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Record explicit author confirmation for ambiguous or provisional proofreading outcomes."""
     cleaned_pid = _clean_id(project_id, 'project')
     cleaned_pass_id = validate_identifier(pass_id, 'proofread pass')
     cleaned_producer = validate_producer(producer)
     cleaned_note = validate_multiline(note, 'Editorial decision note', maximum=MAX_NOTE, required=False)
+    cleaned_draft_sha256 = (
+        validate_hex64(checked_draft_sha256.strip().lower(), 'Checked draft SHA-256')
+        if checked_draft_sha256 is not None and str(checked_draft_sha256).strip()
+        else None
+    )
     if not isinstance(decisions, dict) or not decisions:
         raise ValueError('Provide one or more edit_id -> classification decisions to confirm.')
 
@@ -5499,7 +5530,8 @@ def confirm_proofread_decisions(
             require_enabled=True,
         )
         assert project is not None
-        passes = derive_proofreading_passes(wr_store.entries(project['id']))
+        entries_snapshot = wr_store.entries(project['id'])
+        passes = derive_proofreading_passes(entries_snapshot)
         target_pass = next((p for p in passes if p['pass_id'] == cleaned_pass_id), None)
         if target_pass is None:
             raise ValueError(f'Proofreading pass {cleaned_pass_id!r} was not found in this project work record.')
@@ -5512,6 +5544,24 @@ def confirm_proofread_decisions(
         if unknown:
             raise ValueError(f"Unknown edit ID(s) for pass {cleaned_pass_id!r}: {', '.join(unknown)}.")
 
+        prior_rec = target_pass.get('latest_reconciliation')
+        bound_draft_sha256 = cleaned_draft_sha256 or ''
+        if not bound_draft_sha256 and isinstance(prior_rec, dict) and prior_rec.get('current_sha256'):
+            bound_draft_sha256 = str(prior_rec['current_sha256'])
+        latest_psc = next(
+            (
+                e
+                for e in reversed(entries_snapshot)
+                if e.entry_type == 'pre_submission_check'
+                and isinstance(e.details, dict)
+                and isinstance(e.details.get('draft_sha256'), str)
+                and e.details.get('draft_sha256')
+            ),
+            None,
+        )
+        if not bound_draft_sha256 and latest_psc is not None and isinstance(latest_psc.details, dict):
+            bound_draft_sha256 = str(latest_psc.details['draft_sha256'])
+
         merged_outcomes: list[dict[str, Any]] = []
         counts: dict[str, int] = {cls: 0 for cls in PROOFREAD_CLASSIFICATIONS}
         for edit in target_pass['edits']:
@@ -5521,16 +5571,28 @@ def confirm_proofread_decisions(
                 confirmed = True
                 needs_conf = False
                 reason = 'author_confirmed'
+                edit_draft_sha = bound_draft_sha256
             else:
-                cls = str(edit.get('classification') or 'pending')
-                confirmed = bool(edit.get('confirmed', False))
-                needs_conf = (not confirmed) or (cls in ('ambiguous', 'pending', '')) or bool(
-                    edit.get('needs_author_confirmation', False)
+                prior_edit_sha = str(edit.get('confirmed_draft_sha256') or '')
+                stale_from_different_draft = bool(
+                    bound_draft_sha256 and prior_edit_sha and prior_edit_sha != bound_draft_sha256
                 )
-                reason = str(edit.get('reason') or ('awaiting_reconciliation' if cls == 'pending' else ''))
+                cls = str(edit.get('classification') or 'pending')
+                if stale_from_different_draft:
+                    confirmed = False
+                    needs_conf = True
+                    reason = 'draft_changed_since_confirmation'
+                    edit_draft_sha = ''
+                else:
+                    confirmed = bool(edit.get('confirmed', False))
+                    needs_conf = (not confirmed) or (cls in ('ambiguous', 'pending', '')) or bool(
+                        edit.get('needs_author_confirmation', False)
+                    )
+                    reason = str(edit.get('reason') or ('awaiting_reconciliation' if cls == 'pending' else ''))
+                    edit_draft_sha = prior_edit_sha if confirmed else ''
             if cls in counts:
                 counts[cls] += 1
-            merged_outcomes.append({
+            out_item: dict[str, Any] = {
                 'edit_id': eid,
                 'category': edit['category'],
                 'classification': cls,
@@ -5539,14 +5601,16 @@ def confirm_proofread_decisions(
                 'provisional': needs_conf,
                 'observed_match_only': False if confirmed else (cls == 'adopted'),
                 'confirmed': confirmed,
-            })
+            }
+            if edit_draft_sha:
+                out_item['confirmed_draft_sha256'] = edit_draft_sha
+            merged_outcomes.append(out_item)
 
         unresolved_count = sum(
             1
             for o in merged_outcomes
             if (not o['confirmed']) or o['classification'] in ('ambiguous', 'pending', '')
         )
-        prior_rec = target_pass.get('latest_reconciliation')
         details: dict[str, Any] = {
             'pass_id': cleaned_pass_id,
             'snapshot_id': target_pass.get('snapshot_id') or '',
@@ -5566,10 +5630,15 @@ def confirm_proofread_decisions(
                 details['current_filename'] = str(prior_rec['current_filename'])
             if prior_rec.get('current_format'):
                 details['current_format'] = str(prior_rec['current_format'])
-            if prior_rec.get('current_sha256'):
-                details['current_sha256'] = str(prior_rec['current_sha256'])
             if prior_rec.get('entry_id'):
                 details['reconciled_entry_id'] = str(prior_rec['entry_id'])
+        if bound_draft_sha256:
+            details['current_sha256'] = bound_draft_sha256
+        if not details.get('current_filename') and latest_psc is not None and isinstance(latest_psc.details, dict):
+            if latest_psc.details.get('draft_filename'):
+                details['current_filename'] = str(latest_psc.details['draft_filename'])
+            if not details.get('current_format') and latest_psc.details.get('draft_format'):
+                details['current_format'] = str(latest_psc.details['draft_format'])
         if cleaned_note:
             details['note'] = cleaned_note
 

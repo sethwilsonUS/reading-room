@@ -35,6 +35,9 @@ ENTRY_TYPES: dict[str, str] = {
     'quotation_verified': 'Quotation verified',
     'quotation_check_acknowledged': 'Quotation-check discrepancy acknowledged',
     'quotation_check_acknowledgment_revoked': 'Quotation-check acknowledgment reopened',
+    'pre_submission_check': 'Pre-submission check',
+    'pre_submission_acknowledged': 'Pre-submission finding acknowledged',
+    'pre_submission_acknowledgment_revoked': 'Pre-submission acknowledgment reopened',
     'citation_verified': 'Citation details verified',
     'draft_snapshot': 'Draft snapshot',
     'editorial_decision': 'Editorial decision',
@@ -78,6 +81,8 @@ AUTHOR_ONLY_ENTRY_TYPES: frozenset[str] = frozenset({
     'quotation_verified',
     'quotation_check_acknowledged',
     'quotation_check_acknowledgment_revoked',
+    'pre_submission_acknowledged',
+    'pre_submission_acknowledgment_revoked',
     'citation_verified',
     'draft_snapshot',
     'editorial_decision',
@@ -199,8 +204,32 @@ RECORD_EVENT_ENTRY_TYPES: frozenset[str] = frozenset({
     'redaction',
     'redaction_removed',
     'submission_seal',
+    'pre_submission_check',
     'record_event',
 })
+
+PRE_SUBMISSION_FINDING_KINDS: tuple[str, ...] = (
+    'proofread_ambiguous_edit',
+    'proofread_incomplete_batch',
+    'proofread_missing_snapshot',
+    'missing_ai_chat_evidence',
+)
+PRE_SUBMISSION_SEVERITY_ORDER: tuple[str, ...] = (
+    'not_in_library',
+    'embedded_quotation',
+    'locator_mismatch',
+    'proofread_incomplete_batch',
+    'proofread_missing_snapshot',
+    'wording_drift',
+    'proofread_ambiguous_edit',
+    'pending_work_note',
+    'missing_ai_chat_evidence',
+    'quotation_coverage_truncated',
+    'proofread_provisional_observation',
+)
+ASSISTIVE_TECHNOLOGY_DISCLOSURE_SENTENCE = (
+    'I used assistive technology to read and write; it did not generate content.'
+)
 
 
 class WorkRecordIntegrityError(RuntimeError):
@@ -594,6 +623,51 @@ def validate_entry_semantics(
             raise ValueError(
                 "An author-attributed record_fingerprint_shared entry must belong to category 'record_event'."
             )
+    elif strict_author_types and entry_type == 'pre_submission_check':
+        if attestation != 'system_recorded':
+            raise ValueError("A pre_submission_check entry must carry attestation 'system_recorded'.")
+        if actor.kind == 'agent':
+            if category != 'ai_assistance':
+                raise ValueError(
+                    "An agent-attributed pre_submission_check entry must belong to category 'ai_assistance'."
+                )
+        elif category != 'record_event':
+            raise ValueError(
+                "An author-attributed pre_submission_check entry must belong to category 'record_event'."
+            )
+        payload = details if isinstance(details, dict) else {}
+        validate_hex64(payload.get('draft_sha256'), 'Pre-submission draft SHA-256')
+        if payload.get('draft_format') not in DRAFT_FORMATS:
+            raise ValueError("Pre-submission draft_format must be 'docx', 'md', or 'txt'.")
+        if not isinstance(payload.get('ready'), bool):
+            raise ValueError('Pre-submission check entry requires a boolean ready flag.')
+        validate_multiline(
+            payload.get('disclosure_draft'),
+            'AI disclosure draft',
+            maximum=4_000,
+            required=True,
+        )
+    elif strict_author_types and entry_type == 'pre_submission_acknowledged':
+        if actor.kind != 'user':
+            raise ValueError('Acknowledging a pre-submission finding requires a user actor, not an agent.')
+        if category != 'author_work':
+            raise ValueError("A pre_submission_acknowledged entry must belong to category 'author_work'.")
+        if attestation != 'system_recorded':
+            raise ValueError("A pre_submission_acknowledged entry must carry attestation 'system_recorded'.")
+        payload = details if isinstance(details, dict) else {}
+        validate_identifier(payload.get('acknowledgment_id'), 'pre-submission acknowledgment')
+        validate_line(payload.get('finding_kind'), 'Finding kind', maximum=120, required=True)
+        validate_hex64(payload.get('target_sha256'), 'Pre-submission finding target SHA-256')
+        validate_multiline(payload.get('reason'), 'Acknowledgment reason', maximum=2_000, required=True)
+    elif strict_author_types and entry_type == 'pre_submission_acknowledgment_revoked':
+        if actor.kind != 'user':
+            raise ValueError('Reopening a pre-submission acknowledgment requires a user actor, not an agent.')
+        if category != 'author_work':
+            raise ValueError("A pre_submission_acknowledgment_revoked entry must belong to category 'author_work'.")
+        if attestation != 'system_recorded':
+            raise ValueError("A pre_submission_acknowledgment_revoked entry must carry attestation 'system_recorded'.")
+        payload = details if isinstance(details, dict) else {}
+        validate_identifier(payload.get('acknowledgment_id'), 'pre-submission acknowledgment')
 
 
 def validate_line(value: Any, label: str, *, maximum: int, required: bool = False) -> str:
