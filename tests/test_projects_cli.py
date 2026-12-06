@@ -121,6 +121,97 @@ def test_cli_usage_records_and_filters_by_project_id(tmp_path):
         )
 
 
+def test_cli_course_show_with_holdings_matches_isbn_and_title_author_read_only(tmp_path):
+    lib, work_id, _ = unit_book(tmp_path)
+    root = tmp_path / 'books'
+    lib.set_work_provenance(work_id, provider='bookshare', provider_id='246810')
+    lib.set_ai_permission(work_id, 'local_only', reason='Institutional reserve', origin='institutional_license')
+    lib.annotate(
+        work_id,
+        {
+            'field': 'bibliography',
+            'value': {'title': 'River Syntax: A Study', 'authors': [{'literal': 'Jordan Vale'}]},
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Synthetic copyright page',
+        },
+    )
+    # Seed catalog ISBN metadata as supplied during intake.
+    cat_path = lib.state / 'catalog.json'
+    cat_data = json.loads(cat_path.read_text(encoding='utf-8'))
+    cat_data['works'][work_id].setdefault('metadata', {})['isbn'] = '9780306406157'
+    cat_path.write_text(json.dumps(cat_data), encoding='utf-8')
+
+    course = _cmd(
+        root, 'course', 'create',
+        '--term', 'Spring 2027',
+        '--title', 'Holdings Seminar',
+    )
+    _cmd(
+        root, 'course', 'reading-add', course['id'],
+        '--title', 'River Syntax',
+        '--author', 'Vale, J.',
+        '--isbn', '0-306-40615-2',
+        '--requirement', 'required',
+    )
+    _cmd(
+        root, 'course', 'reading-add', course['id'],
+        '--title', 'River Syntax',
+        '--author', 'Jordan Vale',
+        '--requirement', 'recommended',
+    )
+    _cmd(
+        root, 'course', 'reading-add', course['id'],
+        '--title', 'River Syntax',
+        '--author', 'Different Author',
+        '--requirement', 'recommended',
+    )
+
+    shown = _cmd(root, 'course', 'show', course['id'], '--with-holdings')
+    holdings = shown['holdings']
+    assert holdings['read_only'] is True
+    assert holdings['summary']['total_readings'] == 3
+    assert holdings['summary']['matched_readings'] == 2
+    assert holdings['summary']['unmatched_readings'] == 1
+    assert holdings['summary']['local_only_matches'] == 2
+
+    isbn_match, title_match, non_match = holdings['readings']
+    assert isbn_match['match_basis'] == 'isbn'
+    assert isbn_match['matches'][0]['work_id'] == work_id
+    assert isbn_match['matches'][0]['bookshare_id'] == '246810'
+    assert isbn_match['matches'][0]['ai_processing_permission'] == 'local_only'
+    assert title_match['match_basis'] == 'title_author'
+    assert title_match['matches'][0]['work_id'] == work_id
+    assert non_match['matched'] is False
+
+    # --with-holdings is rejected on non-show actions.
+    with pytest.raises(ValueError, match='--with-holdings'):
+        _cmd(root, 'course', 'list', '--with-holdings')
+
+
+def test_cli_course_show_with_holdings_unindexed_library_is_strictly_read_only(tmp_path):
+    root = tmp_path / 'fresh-books'
+    root.mkdir()
+    course = _cmd(
+        root, 'course', 'create',
+        '--term', 'Spring 2027',
+        '--title', 'Fresh Course',
+    )
+    _cmd(
+        root, 'course', 'reading-add', course['id'],
+        '--title', 'Missing Volume',
+        '--author', 'Elena Vance',
+        '--isbn', '978-0-306-40615-7',
+    )
+    before = {str(p): p.read_bytes() for p in (root / '.library').rglob('*') if p.is_file()}
+    shown = _cmd(root, 'course', 'show', course['id'], '--with-holdings')
+    after = {str(p): p.read_bytes() for p in (root / '.library').rglob('*') if p.is_file()}
+    assert before == after
+    assert shown['holdings']['summary']['total_readings'] == 1
+    assert shown['holdings']['summary']['matched_readings'] == 0
+    assert shown['holdings']['summary']['unmatched_readings'] == 1
+
+
 def test_cli_main_json_outputs_and_clean_errors(tmp_path, monkeypatch, capsys):
     root = tmp_path / 'books'
     root.mkdir()

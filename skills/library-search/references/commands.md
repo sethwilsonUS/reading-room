@@ -37,6 +37,7 @@ library correction show TARGET_ID --json
 library focus list --json
 library focus show FOCUS_ID --json
 library course list --json
+library course show COURSE_ID --with-holdings --json
 library series list --json
 library project list --json
 library project ai-policy PROJECT_ID --json
@@ -447,6 +448,7 @@ Supported `--ai-restrictions` / `--ai-restrictions-file` keys are boolean flags 
 ```sh
 library course create --term 'Spring 2027' --title 'Ethics Seminar' --ai-policy 'Keep work records.' --ai-restrictions '{"forbid_semantic_search":true}' --json
 library course show COURSE_ID --json
+library course show COURSE_ID --with-holdings --json
 library course rename COURSE_ID --title 'Christian Ethics Seminar' --json
 library course reading-add COURSE_ID --title 'Moral Foundations' --author 'A. Scholar' --edition '2nd ed.' --isbn '978-0-00-000500-1' --requirement required --json
 library course reading-update COURSE_ID --reading-id READING_ID --requirement recommended --json
@@ -467,7 +469,7 @@ library project rename PROJECT_ID --title 'Final Ethics Essay' --json
 library project archive PROJECT_ID --json
 ```
 
-All `course`, `series`, and `project` mutations (`create`, `rename`, `update` including `--retain-until`/`--clear-retain-until`, `archive`, `unarchive`, `reading-*`, `override-add`, and `override-revoke`) are author-only and fail closed with `code: "policy_refused"` when `LIBRARY_AGENT_NAME` is set. `course list|show`, `series list|show`, `project list|show`, and `project ai-policy` remain readable in agent mode (`project show` bounds embedded usage and work-record excerpts).
+`course show COURSE_ID --with-holdings --json` compares the Course's reading list against current local holdings strictly read-only by normalized ISBN or title+author and reports matched work formats, printed-page presence (`has_printed_pages`), `bookshare_id`, and `ai_processing_permission`—with zero re-acquisition queue or DASS exporter. All `course`, `series`, and `project` mutations (`create`, `rename`, `update` including `--retain-until`/`--clear-retain-until`, `archive`, `unarchive`, `reading-*`, `override-add`, and `override-revoke`) are author-only and fail closed with `code: "policy_refused"` when `LIBRARY_AGENT_NAME` is set. `course list|show`, `series list|show`, `project list|show`, and `project ai-policy` remain readable in agent mode (`project show` bounds embedded usage and work-record excerpts).
 
 ## Project work records
 
@@ -530,16 +532,23 @@ ledger, which accounts for reservations, retries, and actual paid usage.
 
 ## Acquisition handoff
 
-`bookshare-download` owns authorization, format choice, source inspection, and
-meaningful filenames. After verified placement, follow [source-neutral intake](intake.md):
+`bookshare-download` owns authorization, strong EPUB format preference (for printed pages and chapter/page Bookshare Web Reader deep links), `inspect_book.py` pre-intake inspection, mandatory numeric `provider_id` provenance, and meaningful filenames. After verified placement, follow [source-neutral intake](intake.md):
 prepare the placed book folder and `/absolute/context.json`, then hand off the
-exact `library intake --path /absolute/book/folder --context /absolute/context.json --json`
-command for the author to submit directly without `LIBRARY_AGENT_NAME` (or via
-the Reading Room UI), because `intake` mutations are author-only in agent mode.
-Once submitted, the agent can track progress with `library intake status INTAKE_ID --json`.
+exact `library intake --path /absolute/book/folder --context /absolute/context.json --run-exact --json`
+command (adding `--ai-permission local-only` for SMU Libraries / institutional
+licenses or explicit `--ai-permission` for non-interactive PDFs) for the author
+to submit directly without `LIBRARY_AGENT_NAME` (or via the Reading Room UI),
+because `intake` mutations are author-only in agent mode.
+Once submitted, the agent can track progress with
+`library intake status INTAKE_ID --json` (checking `worker_active`, `readiness`,
+`needs_ocr`, `skipped_local_only`, and `reason_code` such as `disk_space`) or run
+synchronous zero-paid `library intake run INTAKE_ID --exact-only --json`, then
+verify via Agent CLI (`agent context`, `book`, `search --exact --with-context`,
+`read`, and `cite`, keeping `read.bookshare.org` out of citations).
 The job snapshots the user's semantic and metadata-review permissions. New
 libraries use local processing unless paid capabilities have been authorized.
-Use `--local-only` when explicitly requested; do not directly annotate generated
+Use `--local-only` when explicitly requested for one job without permanently
+marking the source `local_only`; do not directly annotate generated
 profiles as a parallel intake path. Inspect the outline and perform the bounded
 [structure check](structure.md); successful extraction alone does not establish
 chapter boundaries. Verify a distinctive passage and citation before calling it

@@ -19,7 +19,16 @@ requested count; otherwise give a compact set of strong candidates without
 padding to a quota.
 
 Use [library-search](../library-search/SKILL.md) to check the shared index's
-freshness and search current local holdings first. Synchronize when needed;
+freshness and search current local holdings first. When working from a Course
+syllabus, run `library course list --json` and
+`library course show COURSE_ID --with-holdings --json` (read-only) to match
+syllabus entries against local holdings by normalized ISBN or title+author and
+inspect each match's format, printed-page presence (`has_printed_pages`),
+`bookshare_id`, and `ai_processing_permission` before searching Bookshare.
+Start project-backed agent sessions with
+`library agent context --project PROJECT_ID --agent-name HOST_NAME --json`
+(using `antigravity`, `codex`, or `claude-code`). Synchronize with
+`library sync --exact --json` when needed;
 do not reread the entire catalog or reopen all originals. Match title,
 author/editor, edition, volume, actual coverage, and acquisition records;
 a different Bookshare ID can describe the same edition. Verify ambiguous
@@ -68,18 +77,25 @@ actual publisher front matter and contents.
 Use a concise numbered shortlist, with each item including:
 
 - Title, author/editor, edition or volume and year when verified.
-- Direct Bookshare record link and stable book ID.
+- Direct Bookshare record link and mandatory positive numeric Bookshare ID
+  (`bookshare_id` / `provider_id`, digits only—never an ISBN or URL; personal
+  `read.bookshare.org` links never enter scholarly citations).
 - Why it helps this subject or project, including a useful distinction from
   neighboring candidates.
 - Current text-format availability, or an honest availability limitation.
 - Already-local status and material edition, coverage, or Logos differences.
 
-Suggest a likely format when useful: usable text EPUB and Word are both strong
-choices, with the actual package and research needs deciding. When comparable
-editions are available, prefer an EPUB edition carrying explicit print page markers
-if Bookshare's record indicates print pagination, without maintaining a re-acquisition
-queue. Do not initiate a download just to inspect a format, and do not download
-several formats by default.
+Strongly prefer **EPUB** over Word/DOCX whenever comparable editions are
+available—especially an EPUB edition carrying explicit print page markers
+(`printPageNumbers` / `page-list`)—because EPUB uniquely enables both verified
+printed-page citation locators and exact chapter/page Bookshare Web Reader deep
+links (`read.bookshare.org/?bookshareId=<id>&href=...`), whereas Word exports
+fall back to book-level Web Reader links and lack printed page markers. Word
+remains a solid fallback when EPUB is absent or defective, or when Word
+materially preserves needed tables or notes. Do not maintain a re-acquisition
+queue or disability-services format-request exporter, do not initiate a
+download just to inspect a format, and do not download several formats by
+default.
 
 For a substantial comparison, save a concise dated shortlist in the current
 project's research area so a later request such as “download 2, 4, and 6” resolves

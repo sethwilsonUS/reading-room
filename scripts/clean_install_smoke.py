@@ -68,6 +68,22 @@ def exercise(checkout, folder):
     source = book/'Example.docx'
     write_book(source)
     before = source.read_bytes()
+    inspector = checkout / '.agents' / 'skills' / 'bookshare-download' / 'scripts' / 'inspect_book.py'
+    assert inspector.is_file()
+    inspected = subprocess.run(
+        [str(checkout / '.venv' / 'bin' / 'python'), str(inspector), str(source)],
+        cwd=folder,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    inspected_payload = json.loads(inspected.stdout)
+    assert inspected_payload['read_only'] is True
+    assert inspected_payload['all_selected_packages_valid'] is True
+    assert inspected_payload['books'][0]['format'] == 'docx'
+    assert inspected_payload['books'][0]['has_text'] is True
+    assert source.read_bytes() == before
     job = call('intake','--path',str(book),'--local-only')
     # Process only the local queue. A fake key is present to prove credentials
     # alone cannot activate either feature; all provider entrypoints fail closed.

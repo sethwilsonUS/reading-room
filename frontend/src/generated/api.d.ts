@@ -7874,7 +7874,9 @@ export interface operations {
     };
     api_course_api_courses__course_id__get: {
         parameters: {
-            query?: never;
+            query?: {
+                with_holdings?: boolean;
+            };
             header?: never;
             path: {
                 course_id: string;

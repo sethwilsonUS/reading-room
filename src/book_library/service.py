@@ -2966,9 +2966,13 @@ class Library:
         from .projects import list_courses
         return list_courses(self, include_archived=include_archived)
 
-    def course(self, course_id):
+    def course(self, course_id, *, with_holdings=False):
         from .projects import get_course
-        return get_course(self, course_id)
+        return get_course(self, course_id, with_holdings=with_holdings)
+
+    def course_holdings(self, course_id):
+        from .projects import course_reading_holdings
+        return course_reading_holdings(self, course_id)
 
     def create_course(self, *, term, title, ai_policy='', ai_policy_restrictions=None, reading_list=None, retain_until=None):
         from .projects import create_course

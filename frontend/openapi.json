@@ -3510,6 +3510,16 @@
               "type": "string",
               "title": "Course Id"
             }
+          },
+          {
+            "name": "with_holdings",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "With Holdings"
+            }
           }
         ],
         "responses": {

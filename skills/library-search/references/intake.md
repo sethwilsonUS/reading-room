@@ -18,7 +18,7 @@ preserving every source part and its actual reading order. Stage outside the
 library. Source-specific skills own acquisition, access, and package inspection;
 the library owns registration and subsequent review.
 
-The current formats are EPUB, DOCX, and PDF (text-layer PDFs everywhere, plus strictly on-device macOS Vision OCR for image-only scans on macOS). When on-device OCR is unavailable or leaves pages unrecognized, image-only scans are reported explicitly as needing OCR (with timing, low-confidence counts, and limits in `ocr_coverage` / `ocr_report`); do not call unrecognized scans or unsupported formats indexed or reviewed. New PDF intakes require `--ai-permission` (`local-only` or `external-allowed`) unless acquisition context identifies a licensed library source (which defaults to `local-only`). Keep distinct books in separate folders. Several EPUBs or PDFs, mixed formats, or source parts in multiple folders require an explicit list of
+The current formats are EPUB, DOCX, and PDF (text-layer PDFs everywhere, plus strictly on-device macOS Vision OCR for image-only scans on macOS). Strongly prefer EPUB over DOCX whenever comparable—especially EPUB editions with explicit print page markers—because EPUB enables both verified printed-page citations and exact chapter/page Bookshare Web Reader deep links (`read.bookshare.org/?bookshareId=<id>&href=...`), whereas DOCX lacks printed pages and falls back to book-level Web Reader links. When on-device OCR is unavailable or leaves pages unrecognized, image-only scans are reported explicitly as needing OCR (`readiness.text: "needs_ocr"`, `job.needs_ocr: true`, with timing, low-confidence counts, and limits in `ocr_coverage` / `ocr_report`); do not call unrecognized scans or unsupported formats indexed or reviewed. New PDF intakes in non-interactive or `--json` mode require explicit `--ai-permission` (`local-only` or `external-allowed`) unless acquisition context identifies an institutional license (such as SMU Libraries, which defaults fail-closed to `local-only`). Bookshare books default to `external-allowed` unless restricted. Keep distinct books in separate folders. Several EPUBs or PDFs, mixed formats, or source parts in multiple folders require an explicit list of
 the ordered files belonging to one book; unselected adjacent books are rejected
 to prevent accidental merging.
 
@@ -50,7 +50,12 @@ replacing illustrative paths and values with observed ones:
 ```
 
 Use `provider: "local"` when the origin is unknown; a provider ID is optional.
-Bookshare uses `provider: "bookshare"` and its actual record ID. Supplied metadata
+Bookshare requires `provider: "bookshare"` and a **mandatory positive numeric**
+`provider_id` (digits only, matching `bookshare.org/browse/book/<id>` or
+`read.bookshare.org/?bookshareId=<id>`, never an ISBN or URL; if `source_url` is
+supplied, its Bookshare ID must match `provider_id`). Never promote
+`bookshare.org` or `read.bookshare.org` links into `bibliography.url`, scholarly
+citations, or Zotero CSL-JSON exports. Supplied metadata
 is imported candidate information. Preserve distinct authors/editors/translators
 when the source establishes their roles; a combined catalog credit is only a
 display candidate. Different print and digital ISBNs need comparison, not an
@@ -77,20 +82,47 @@ Check `library doctor --json` for the root, capability settings, and accepted li
 
 ```sh
 library intake --path /absolute/book/folder --context /absolute/context.json --json
+library intake --path /absolute/book/folder --context /absolute/context.json --run-exact --json
+library intake run INTAKE_ID --exact-only --json
 library intake status INTAKE_ID --json
+library intake provenance audit --missing-only --json
+library intake provenance set WORK_ID --provider bookshare --provider-id 456789 --source-url https://www.bookshare.org/browse/book/456789 --json
 library intake pause INTAKE_ID --json
 library intake resume INTAKE_ID --json
 library intake --path /absolute/book/folder --local-only --json
 library intake --path /absolute/book/folder --ai-permission local-only --ai-permission-reason 'Licensed library copy' --ai-permission-origin institutional_license --json
+library intake --path /absolute/book/folder --ai-permission external-allowed --json
 library intake --path /absolute/book/folder --review-metadata --json
 library intake --path /absolute/book/folder --no-review-metadata --json
 library intake review INTAKE_ID --json
 ```
 
-`intake status` works in agent sessions, while `intake` mutations (`add`, `review`, `pause`, `resume`, `undo`) are author-only when `LIBRARY_AGENT_NAME` is set and fail closed with `code: "policy_refused"` so an agent session cannot alter intake authorizations or source AI processing permissions directly. In an agent session, prepare the verified book folder and `/absolute/context.json`, present the exact `library intake --path ... --context ... --json` command for the author to run directly without `LIBRARY_AGENT_NAME` (or submit in the Reading Room UI), and then track progress with `library intake status INTAKE_ID --json`. `--context` is optional for an existing local book. The path must select one
+`intake status`, `intake provenance audit`, and synchronous zero-paid
+`intake run INTAKE_ID --exact-only` work in agent sessions, while `intake`
+mutations (`add`, `review`, `pause`, `resume`, `undo`) and
+`intake provenance set` are author-only when `LIBRARY_AGENT_NAME` is set and
+fail closed with `code: "policy_refused"` so an agent session cannot alter
+intake authorizations or source AI processing permissions directly. In an agent
+session, prepare the verified book folder and `/absolute/context.json`, present
+the exact `library intake --path ... --context ... --run-exact --json` command
+for the author to run directly without `LIBRARY_AGENT_NAME` (or submit in the
+Reading Room UI), and then track progress with
+`library intake status INTAKE_ID --json`. `--run-exact` runs per-book
+incremental exact indexing synchronously without paid processing, making text
+immediately searchable even when `worker_active` is `false`. `--context` is
+optional for an existing local book. The path must select one
 book file or folder inside the library, not the entire library root. Repeating
 the request reuses its stable intake. JSON includes work identities as they
-become available, independent readiness, counts, and progress/review URLs.
+become available, independent readiness, `worker_active`, counts, and
+progress/review URLs. Distinguish `--local-only` (skips paid stages for this
+intake job only) from `--ai-permission local-only` (durable per-source
+restriction—used for SMU Libraries and institutional licenses, producing
+`skipped_local_only` on external metadata review/semantic stages, and required
+explicitly alongside `--ai-permission external-allowed` for non-interactive
+PDFs without institutional-license context; relaxing a `local_only` source
+requires `--confirm-less-restrictive`). Also surface `reason_code` when paused
+(such as `disk_space` when free space is below the safety floor) and
+`needs_ocr` for image-only scans.
 Summarize those fields; do not dump thousands of target records into the chat.
 The original acquisition context is retained. A repeat with different supplied
 metadata or evidence is rejected explicitly; use the existing guided review to
@@ -133,7 +165,13 @@ provenance. It does not edit original books. Direct `annotate` is not a second
 automatic intake path.
 
 Report acquired files, exact-search readiness, semantic readiness, review
-progress, changes saved, and questions remaining separately. Include the
-progress link. If the worker is still running, say so; the download conversation
-does not need to stay open. Verify a distinctive passage and citation when text
-is ready, retaining honest contributor and locator warnings.
+progress, `worker_active`, `skipped_local_only` / `needs_ocr` / `disk_space`
+states, changes saved, and questions remaining separately. Include the progress
+link. If the worker is still running, say so; the download conversation does not
+need to stay open. In an Agent CLI session (`--project` / `LIBRARY_PROJECT` and
+`--agent-name` / `LIBRARY_AGENT_NAME`, starting with `library agent context`),
+verify the indexed book when text is ready using `library book WORK_ID --json`
+(confirming `ai_processing_permission` and `bookshare_reader_url`),
+`library search QUERY --exact --with-context --json`, `library read PASSAGE_ID --json`,
+and `library cite PASSAGE_ID --json`, retaining honest contributor and locator
+warnings and keeping `read.bookshare.org` out of citations.

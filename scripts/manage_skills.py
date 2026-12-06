@@ -8,6 +8,10 @@ from pathlib import Path
 import sys
 
 NAMES = ('bookshare-find', 'bookshare-download', 'library-search')
+COMPANION_SCRIPTS = {
+    'bookshare-download': ('scripts/inspect_book.py',),
+    'library-search': ('scripts/library',),
+}
 CHECKOUT = Path(__file__).resolve().parents[1]
 
 
@@ -18,6 +22,13 @@ def inspect_bundle(checkout, destination, *, legacy_roots=()):
         target = destination / name
         if not (source / 'SKILL.md').is_file():
             raise ValueError(f'The source skill {name} is incomplete. Restore the checkout before installing.')
+        companions = list(COMPANION_SCRIPTS.get(name, ()))
+        for rel in companions:
+            companion = source / rel
+            if companion.is_symlink() or not companion.is_file():
+                raise ValueError(f'The source skill {name} is missing companion script {rel}. Restore the checkout before installing.')
+            if rel == 'scripts/library' and not os.access(companion, os.X_OK):
+                raise ValueError(f'The source skill {name} companion script {rel} must be executable. Restore the checkout before installing.')
         if target.is_symlink() and target.resolve() == source.resolve():
             state = 'managed'
         elif target.exists() or target.is_symlink():
@@ -28,7 +39,7 @@ def inspect_bundle(checkout, destination, *, legacy_roots=()):
                       if root != destination and ((root / name).exists() or (root / name).is_symlink())
                       and (root / name).resolve() != source.resolve()]
         records.append({'name': name, 'source': str(source.resolve()), 'destination': str(target),
-                        'state': state, 'other_installed_copies': duplicates})
+                        'state': state, 'other_installed_copies': duplicates, 'companion_scripts': companions})
     return records
 
 
@@ -70,7 +81,7 @@ def manage(action, *, checkout=CHECKOUT, destination=None, home=None, project=Fa
                     target.unlink()
             raise
         return {'installed': True, 'created': len(created), 'destination': str(destination),
-                'message': 'Skills follow this checkout. Restart Codex if discovery does not refresh. Updating this checkout updates the linked skills.'}
+                'message': 'Skills follow this checkout. Restart your agent host (Antigravity, Codex, or another .agents/skills host) if discovery does not refresh. Updating this checkout updates the linked skills.'}
     if action == 'uninstall':
         removed = []
         for item in records:
@@ -87,7 +98,7 @@ def main():
     parser.add_argument('action', choices=['check', 'install', 'status', 'uninstall'])
     location = parser.add_mutually_exclusive_group()
     location.add_argument('--destination', type=Path)
-    location.add_argument('--project', action='store_true', help='Manage checkout-local Codex discovery links instead of user-wide links')
+    location.add_argument('--project', action='store_true', help='Manage checkout-local .agents/skills discovery links for Antigravity, Codex, and compatible hosts instead of user-wide links')
     args = parser.parse_args()
     try:
         print(json.dumps(manage(args.action, destination=args.destination, project=args.project), indent=2))
