@@ -2858,25 +2858,169 @@ def _work_matches_book_filter(work_id: str, title: str, book_filter: str | None)
     return _norm_filter_text(book_filter) in _norm_filter_text(title)
 
 
+def _build_file_currency_map(
+    wdata: Mapping[str, Any],
+    cat_files: Mapping[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    lookup: dict[str, dict[str, Any]] = {}
+    raw_files = wdata.get('files')
+    if isinstance(raw_files, list):
+        for item in raw_files:
+            if isinstance(item, Mapping) and isinstance(item.get('id'), str):
+                lookup[item['id']] = dict(item)
+    if isinstance(cat_files, Mapping):
+        work_id = wdata.get('id')
+        for fid, item in cat_files.items():
+            if (
+                isinstance(fid, str)
+                and isinstance(item, Mapping)
+                and (work_id is None or item.get('work_id') == work_id)
+                and fid not in lookup
+            ):
+                lookup[fid] = dict(item)
+    return lookup
+
+
+def _is_source_file_current(
+    file_id: str | None,
+    file_lookup: Mapping[str, Mapping[str, Any]],
+    cache: dict[str, bool],
+) -> bool:
+    if not file_id or file_id not in file_lookup:
+        return True
+    if file_id in cache:
+        return cache[file_id]
+    frec = file_lookup[file_id]
+    path_str = frec.get('path')
+    if not isinstance(path_str, str) or not path_str:
+        cache[file_id] = False
+        return False
+    try:
+        st = Path(path_str).stat()
+    except OSError:
+        cache[file_id] = False
+        return False
+    is_current = st.st_size == frec.get('size') and st.st_mtime_ns == frec.get('mtime_ns')
+    cache[file_id] = is_current
+    return is_current
+
+
+def _resolve_live_match_locator(
+    lib,
+    conn: sqlite3.Connection,
+    work_id: str,
+    work_data: Mapping[str, Any],
+    section_id: str,
+    block_id: str,
+    passage_id: str | None,
+    *,
+    section_cache: dict[str, dict[str, Any]],
+    file_lookup: Mapping[str, Mapping[str, Any]],
+    live_edits: Mapping[tuple[str, str], Mapping[str, Any]],
+    fallback_locator_json: Any,
+) -> dict[str, Any]:
+    from . import block_records, citations
+
+    blk = block_records.block_by_id(conn, work_id, block_id)
+    if blk is None:
+        return _decode_scripture_locator(fallback_locator_json)
+
+    if section_id not in section_cache:
+        srow = conn.execute(
+            'SELECT title, data FROM sections WHERE id=? AND work_id=?',
+            (section_id, work_id),
+        ).fetchone()
+        sec_data: dict[str, Any] = {}
+        if srow is not None:
+            try:
+                parsed = json.loads(srow[1]) if srow[1] else {}
+                if isinstance(parsed, dict):
+                    sec_data = parsed
+            except (ValueError, TypeError):
+                sec_data = {}
+            sec_data.setdefault('title', srow[0] or '')
+        sec_data.setdefault('id', section_id)
+        section_cache[section_id] = sec_data
+    sec_data = section_cache[section_id]
+    if not sec_data.get('structure_role') and blk.get('structure_role'):
+        sec_data = {**sec_data, 'structure_role': blk['structure_role']}
+
+    section_event, sb = citations._annotation(live_edits, section_id, sec_data.get('source_bibliography'))
+    if passage_id:
+        passage_bib = live_edits.get((passage_id, 'bibliography'))
+        if passage_bib:
+            section_event, sb = citations._annotation(live_edits, passage_id, section_event)
+
+    field_events = section_event.get('field_events', {}) if isinstance(section_event, Mapping) else {}
+    std_ref_event = field_events.get('standard_reference', section_event) if isinstance(field_events, Mapping) else section_event
+    if not isinstance(std_ref_event, Mapping):
+        std_ref_event = {}
+
+    witness_targets: list[tuple[str, str]] = []
+    if passage_id:
+        witness_targets.append(('passage', passage_id))
+    urow = conn.execute('SELECT unit_id FROM unit_blocks WHERE block_id=? LIMIT 1', (block_id,)).fetchone()
+    if urow is not None and isinstance(urow[0], str) and urow[0]:
+        witness_targets.append(('unit', urow[0]))
+    if section_id:
+        witness_targets.append(('section', section_id))
+
+    source_hashes: dict[str, Any] = {}
+    fid = blk.get('file_id')
+    if isinstance(fid, str) and fid in file_lookup:
+        sha = file_lookup[fid].get('sha256')
+        if sha:
+            source_hashes[fid] = sha
+
+    locator_warnings: list[str] = []
+    return citations.resolve_locator_ladder(
+        lib,
+        [blk],
+        sec_data,
+        bib_locator=sb.get('locator') if isinstance(sb, Mapping) else None,
+        bib_standard_reference=sb.get('standard_reference') if isinstance(sb, Mapping) else None,
+        bib_standard_reference_verified=citations._verified(section_event, 'standard_reference'),
+        bib_standard_reference_evidence=str(std_ref_event.get('evidence') or ''),
+        warnings=locator_warnings,
+        work_id=work_id,
+        edition_id=work_data.get('edition_id'),
+        source_hashes=source_hashes,
+        witness_targets=witness_targets,
+        work=work_data,
+        edits=live_edits,
+    )
+
+
 def _collect_work_scripture_matches(
     conn: sqlite3.Connection,
     work_id: str,
     spans: Sequence[Mapping[str, Any]],
     *,
     source_kind: str | None,
-) -> list[dict[str, Any]]:
+    limit: int,
+    file_lookup: Mapping[str, Mapping[str, Any]],
+    probe_only: bool = False,
+    lib: Any = None,
+    work_data: Mapping[str, Any] | None = None,
+    live_edits: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], bool, int]:
     sql = (
-        'SELECT id, work_id, section_id, block_id, ordinal, source_kind, resolution_kind, '
-        'raw_text, normalized_ref, book_code, start_chapter, start_verse, '
-        'end_chapter, end_verse, start_key, end_key, open_ended, locator_json '
-        'FROM scripture_refs '
-        'WHERE work_id = ? AND book_code = ? AND start_key <= ? AND end_key >= ?'
+        'SELECT s.id, s.work_id, s.section_id, s.block_id, s.ordinal, s.source_kind, '
+        's.resolution_kind, s.raw_text, s.normalized_ref, s.book_code, '
+        's.start_chapter, s.start_verse, s.end_chapter, s.end_verse, '
+        's.start_key, s.end_key, s.open_ended, s.locator_json, b.file_id '
+        'FROM scripture_refs s '
+        'LEFT JOIN blocks b ON b.id = s.block_id '
+        'WHERE s.work_id = ? AND s.book_code = ? AND s.start_key <= ? AND s.end_key >= ?'
     )
     if source_kind is not None:
-        sql += ' AND source_kind = ?'
+        sql += ' AND s.source_kind = ?'
 
     seen_ids: set[str] = set()
-    raw_rows: list[tuple[Any, ...]] = []
+    valid_rows: list[tuple[Any, ...]] = []
+    file_currency_cache: dict[str, bool] = {}
+    stale_skipped = 0
+
     for span in spans:
         params: list[Any] = [
             work_id,
@@ -2891,17 +3035,33 @@ def _collect_work_scripture_matches(
             if row_id in seen_ids:
                 continue
             seen_ids.add(row_id)
-            raw_rows.append(row)
+            file_id = row[18]
+            if not _is_source_file_current(file_id, file_lookup, file_currency_cache):
+                stale_skipped += 1
+                continue
+            valid_rows.append(row)
 
-    if not raw_rows:
-        return []
+    if not valid_rows:
+        return [], False, stale_skipped
 
-    raw_rows.sort(key=lambda r: (r[4], r[14], r[0]))
+    if probe_only:
+        return [], True, stale_skipped
 
+    valid_rows.sort(key=lambda r: (r[4], r[14], r[0]))
+    has_more = len(valid_rows) > limit
+    winners = valid_rows[:limit]
+
+    wanted_section_ids = {r[2] for r in winners if r[2]}
     section_titles: dict[str, str] = {}
-    for sec_id, sec_title in conn.execute('SELECT id, title FROM sections WHERE work_id=?', (work_id,)):
-        section_titles[sec_id] = sec_title or ''
+    if wanted_section_ids:
+        placeholders = ','.join('?' for _ in wanted_section_ids)
+        for sec_id, sec_title in conn.execute(
+            f'SELECT id, title FROM sections WHERE work_id=? AND id IN ({placeholders})',
+            [work_id, *sorted(wanted_section_ids)],
+        ):
+            section_titles[sec_id] = sec_title or ''
 
+    section_cache: dict[str, dict[str, Any]] = {}
     passage_cache: dict[int, str | None] = {}
     matches: list[dict[str, Any]] = []
     for (
@@ -2923,20 +3083,38 @@ def _collect_work_scripture_matches(
         _end_key,
         open_ended,
         locator_json,
-    ) in raw_rows:
+        _file_id,
+    ) in winners:
         if ordinal not in passage_cache:
             prow = conn.execute(
                 'SELECT id FROM passages WHERE work_id=? AND first_ordinal<=? AND last_ordinal>=? ORDER BY ordinal LIMIT 1',
                 (work_id, ordinal, ordinal),
             ).fetchone()
             passage_cache[ordinal] = prow[0] if prow else None
+        passage_id = passage_cache[ordinal]
+        if lib is not None and work_data is not None and live_edits is not None:
+            locator = _resolve_live_match_locator(
+                lib,
+                conn,
+                work_id,
+                work_data,
+                section_id,
+                block_id,
+                passage_id,
+                section_cache=section_cache,
+                file_lookup=file_lookup,
+                live_edits=live_edits,
+                fallback_locator_json=locator_json,
+            )
+        else:
+            locator = _decode_scripture_locator(locator_json)
         matches.append({
             'id': ref_id,
             'work_id': row_work_id,
             'section_id': section_id,
             'section_title': section_titles.get(section_id, ''),
             'block_id': block_id,
-            'passage_id': passage_cache[ordinal],
+            'passage_id': passage_id,
             'source_kind': row_source_kind,
             'resolution_kind': resolution_kind,
             'raw_text': raw_text,
@@ -2947,9 +3125,9 @@ def _collect_work_scripture_matches(
             'end_chapter': end_chapter,
             'end_verse': end_verse,
             'open_ended': bool(open_ended),
-            'locator': _decode_scripture_locator(locator_json),
+            'locator': locator,
         })
-    return matches
+    return matches, has_more, stale_skipped
 
 
 def query_scripture_refs(
@@ -2959,6 +3137,7 @@ def query_scripture_refs(
     book: str | None = None,
     limit: int = 100,
     source_kind: str | None = None,
+    lib: Any = None,
 ) -> dict[str, Any]:
     """Query explicit Scripture references overlapping ``reference``, grouped by book.
 
@@ -2980,39 +3159,47 @@ def query_scripture_refs(
 
     spans = parsed_query['spans']
     warnings: list[str] = []
-    work_records: list[tuple[str, str, str, str | None, sqlite3.Connection]] = []
     missing_scripture_shards = 0
     indexed_shards = 0
+    stale_skipped_total = 0
 
+    cat_files: Mapping[str, Any] | None = None
+    live_edits: Mapping[tuple[str, str], Mapping[str, Any]] | None = None
+    if lib is not None:
+        cat = lib._catalog()
+        cat_files = cat.get('files') if isinstance(cat, Mapping) else None
+        _, live_edits = lib._effective(cat)
+
+    def _extract_work_meta(
+        work_id: str,
+        raw_title: Any,
+        raw_author: Any,
+        raw_data: Any,
+    ) -> tuple[str, str, str | None, dict[str, Any]]:
+        title = str(raw_title or '')
+        author = str(raw_author or '')
+        edition: str | None = None
+        wdata: dict[str, Any] = {}
+        try:
+            parsed = json.loads(raw_data) if raw_data else {}
+            if isinstance(parsed, dict):
+                wdata = parsed
+                meta = wdata.get('metadata')
+                if isinstance(meta, dict):
+                    raw_ed = meta.get('edition')
+                    edition = str(raw_ed) if raw_ed is not None else None
+        except (ValueError, TypeError):
+            wdata = {}
+        return title, author, edition, wdata
+
+    work_candidates: list[tuple[str, str]] = []
     if isinstance(db, ShardedConnection):
         db._ensure_open()
         for work_id in db.work_order:
             wmeta = db._works[work_id]
             title = str(wmeta.get('title', ''))
-            if not _work_matches_book_filter(work_id, title, book_filter):
-                continue
-            sdb = db.shard_for_work(work_id)
-            if not _has_scripture_refs_table(sdb):
-                missing_scripture_shards += 1
-                continue
-            indexed_shards += 1
-            wrow = sdb.execute('SELECT title, author, data FROM works WHERE id=?', (work_id,)).fetchone()
-            edition: str | None = None
-            author = str(wmeta.get('author', ''))
-            if wrow is not None:
-                title = str(wrow[0] or title)
-                author = str(wrow[1] or author)
-                try:
-                    wdata = json.loads(wrow[2]) if wrow[2] else {}
-                    if isinstance(wdata, dict):
-                        meta = wdata.get('metadata')
-                        if isinstance(meta, dict):
-                            raw_ed = meta.get('edition')
-                            edition = str(raw_ed) if raw_ed is not None else None
-                except (ValueError, TypeError):
-                    edition = None
-            work_records.append((work_id, title, author, edition, sdb))
-        index_available = not (indexed_shards == 0 and missing_scripture_shards > 0)
+            if _work_matches_book_filter(work_id, title, book_filter):
+                work_candidates.append((work_id, title))
     else:
         if not _has_scripture_refs_table(db):
             return {
@@ -3030,22 +3217,94 @@ def query_scripture_refs(
                     'run `library sync --exact` to build it.'
                 ],
             }
-        index_available = True
-        for work_id, wtitle, wauthor, wraw in db.execute('SELECT id, title, author, data FROM works'):
+        for wid, wtitle in db.execute('SELECT id, title FROM works'):
+            wid_str = str(wid)
             title = str(wtitle or '')
-            if not _work_matches_book_filter(str(work_id), title, book_filter):
+            if _work_matches_book_filter(wid_str, title, book_filter):
+                work_candidates.append((wid_str, title))
+
+    work_candidates.sort(key=lambda item: (item[1].casefold(), item[0]))
+
+    books_out: list[dict[str, Any]] = []
+    remaining = limit
+    truncated = False
+    total_matches = 0
+    is_sharded = isinstance(db, ShardedConnection)
+
+    for work_id, candidate_title in work_candidates:
+        if is_sharded:
+            conn = db.shard_for_work(work_id)
+            if not _has_scripture_refs_table(conn):
+                missing_scripture_shards += 1
                 continue
-            edition = None
-            try:
-                wdata = json.loads(wraw) if wraw else {}
-                if isinstance(wdata, dict):
-                    meta = wdata.get('metadata')
-                    if isinstance(meta, dict):
-                        raw_ed = meta.get('edition')
-                        edition = str(raw_ed) if raw_ed is not None else None
-            except (ValueError, TypeError):
-                edition = None
-            work_records.append((str(work_id), title, str(wauthor or ''), edition, db))
+            indexed_shards += 1
+            manifest_meta = db._works.get(work_id, {})
+            fallback_author = str(manifest_meta.get('author', ''))
+        else:
+            conn = db
+            fallback_author = ''
+
+        wrow = conn.execute(
+            'SELECT title, author, data FROM works WHERE id=?',
+            (work_id,),
+        ).fetchone()
+        if wrow is not None:
+            title, author, edition, wdata = _extract_work_meta(
+                work_id, wrow[0] or candidate_title, wrow[1] or fallback_author, wrow[2]
+            )
+        else:
+            title, author, edition, wdata = candidate_title, fallback_author, None, {}
+
+        wdata_with_id = {'id': work_id, **wdata}
+        file_lookup = _build_file_currency_map(wdata_with_id, cat_files)
+
+        if remaining <= 0:
+            if truncated:
+                continue
+            _, has_any, stale_count = _collect_work_scripture_matches(
+                conn,
+                work_id,
+                spans,
+                source_kind=source_kind,
+                limit=1,
+                file_lookup=file_lookup,
+                probe_only=True,
+            )
+            stale_skipped_total += stale_count
+            if has_any:
+                truncated = True
+            continue
+
+        matches, has_more, stale_count = _collect_work_scripture_matches(
+            conn,
+            work_id,
+            spans,
+            source_kind=source_kind,
+            limit=remaining,
+            file_lookup=file_lookup,
+            probe_only=False,
+            lib=lib,
+            work_data=wdata_with_id,
+            live_edits=live_edits,
+        )
+        stale_skipped_total += stale_count
+        if has_more:
+            truncated = True
+        if not matches:
+            continue
+
+        remaining -= len(matches)
+        total_matches += len(matches)
+        books_out.append({
+            'work_id': work_id,
+            'title': title,
+            'author': author,
+            'edition': edition,
+            'match_count': len(matches),
+            'matches': matches,
+        })
+
+    index_available = (not is_sharded) or not (indexed_shards == 0 and missing_scripture_shards > 0)
 
     if not index_available:
         warnings.append(
@@ -3058,37 +3317,11 @@ def query_scripture_refs(
             'run `library sync --exact` to update them.'
         )
 
-    work_records.sort(key=lambda item: (item[1].casefold(), item[0]))
-
-    books_out: list[dict[str, Any]] = []
-    remaining = limit
-    truncated = False
-    total_matches = 0
-    for work_id, title, author, edition, conn in work_records:
-        matches = _collect_work_scripture_matches(
-            conn,
-            work_id,
-            spans,
-            source_kind=source_kind,
+    if stale_skipped_total > 0:
+        warnings.append(
+            f'Skipped {stale_skipped_total} explicit Scripture match(es) from source file(s) '
+            'that changed or disappeared since the last sync; run `library sync --exact` to refresh.'
         )
-        if not matches:
-            continue
-        if remaining <= 0:
-            truncated = True
-            break
-        if len(matches) > remaining:
-            matches = matches[:remaining]
-            truncated = True
-        remaining -= len(matches)
-        total_matches += len(matches)
-        books_out.append({
-            'work_id': work_id,
-            'title': title,
-            'author': author,
-            'edition': edition,
-            'match_count': len(matches),
-            'matches': matches,
-        })
 
     if truncated:
         warnings.append(

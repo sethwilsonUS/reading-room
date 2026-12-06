@@ -63,6 +63,19 @@ def format_passage_text(result: dict[str, Any]) -> str:
             loc = match.get('locator') or {}
             loc_display = loc.get('display') or loc.get('value') or 'Locator unavailable'
             loc_rung = loc.get('rung') or 'unavailable'
+            loc_status = str(loc.get('status') or '')
+            if loc_rung == 'unavailable':
+                loc_tag = loc_rung
+            else:
+                if loc.get('verified') is True or loc_status == 'verified':
+                    verify_label = 'verified'
+                elif loc_status == 'pending_verification':
+                    verify_label = 'pending verification'
+                else:
+                    verify_label = 'unverified'
+                origin_label = str(loc.get('origin_label') or '').strip()
+                origin_part = f'; {origin_label}' if origin_label else ''
+                loc_tag = f'{loc_rung}, {verify_label}{origin_part}'
             section_title = match.get('section_title') or ''
             sec_part = f" · section: {section_title}" if section_title else ''
             passage_part = f" · passage: {match['passage_id']}" if match.get('passage_id') else ''
@@ -71,8 +84,10 @@ def format_passage_text(result: dict[str, Any]) -> str:
                 f"   - {match.get('normalized_ref', '')}{open_note} "
                 f"[{match.get('source_kind', '')}, {match.get('resolution_kind', 'explicit')}] "
                 f"from \"{match.get('raw_text', '')}\"{sec_part} "
-                f"· locator ({loc_rung}): {loc_display}{passage_part}"
+                f"· locator ({loc_tag}): {loc_display}{passage_part}"
             )
+    if result.get('bounded') and result.get('bound_reason'):
+        lines.append(f"Note (bounded excerpts): {result['bound_reason']}")
     for warning in result.get('warnings') or []:
         lines.append(f'Note: {warning}')
     return '\n'.join(lines)
@@ -80,11 +95,23 @@ def format_passage_text(result: dict[str, Any]) -> str:
 
 def run(lib: Any, args: argparse.Namespace) -> dict[str, Any]:
     """Execute ``library scripture`` commands."""
+    from .agent_checkpoint import resolve_agent_cli_checkpoint
+
     if args.scripture_action == 'passage':
-        return lib.scripture_passage(
+        checkpoint = resolve_agent_cli_checkpoint(
+            lib,
+            command_name='scripture passage',
+            readonly=True,
+        )
+        if checkpoint is not None:
+            checkpoint.enforce_project_policy('scripture passage')
+        raw = lib.scripture_passage(
             args.reference,
             book=args.book,
             limit=args.limit,
             source_kind=args.source_kind,
         )
+        if checkpoint is not None:
+            return checkpoint.apply_scripture_passage_bounds(raw)
+        return raw
     raise ValueError(f'Unknown scripture action: {args.scripture_action}')

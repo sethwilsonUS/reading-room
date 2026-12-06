@@ -1851,6 +1851,7 @@ class Library:
                 book=book,
                 limit=limit,
                 source_kind=source_kind,
+                lib=self,
             )
 
     def _hit(self,row,w):

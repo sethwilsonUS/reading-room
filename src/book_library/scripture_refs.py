@@ -54,113 +54,124 @@ class BookSpec:
     sbl_abbr: str
     canonical_order: int
     testament: str
-    max_chapter: int
-    max_verse: int
+    chapter_verses: tuple[int, ...]
     is_single_chapter: bool = False
     min_chapter: int = 1
 
+    @property
+    def max_chapter(self) -> int:
+        return len(self.chapter_verses)
+
+    @property
+    def max_verse(self) -> int:
+        return max(self.chapter_verses)
+
+    def max_verse_for_chapter(self, chapter: int) -> int | None:
+        if 1 <= chapter <= len(self.chapter_verses):
+            return self.chapter_verses[chapter - 1]
+        return None
+
 
 # Order: 39 OT + 27 NT + 18 Episcopal/NRSV Apocrypha/Deuterocanonical = 84 books.
-# Per-book max_verse values reflect the longest chapter in standard English
-# translations (KJV/RSV/NRSV/ESV) so no valid verse is ever dropped while still
-# rejecting out-of-range numbers such as page numbers or years.
+# Per-chapter verse counts reflect English Bible versification (taking the
+# upper count where standard English versions such as KJV and NRSV differ by
+# one verse, e.g. 2 Cor 13:14, Rev 12:18, 3 John 15, Acts 19:41).
 ENGLISH_BOOKS: tuple[BookSpec, ...] = (
     # Old Testament (1..39)
-    BookSpec('Gen', 'Genesis', 'Gen', 1, 'OT', 50, 67),
-    BookSpec('Exod', 'Exodus', 'Exod', 2, 'OT', 40, 51),
-    BookSpec('Lev', 'Leviticus', 'Lev', 3, 'OT', 27, 59),
-    BookSpec('Num', 'Numbers', 'Num', 4, 'OT', 36, 89),
-    BookSpec('Deut', 'Deuteronomy', 'Deut', 5, 'OT', 34, 68),
-    BookSpec('Josh', 'Joshua', 'Josh', 6, 'OT', 24, 63),
-    BookSpec('Judg', 'Judges', 'Judg', 7, 'OT', 21, 57),
-    BookSpec('Ruth', 'Ruth', 'Ruth', 8, 'OT', 4, 23),
-    BookSpec('1Sam', '1 Samuel', '1 Sam', 9, 'OT', 31, 58),
-    BookSpec('2Sam', '2 Samuel', '2 Sam', 10, 'OT', 24, 51),
-    BookSpec('1Kgs', '1 Kings', '1 Kgs', 11, 'OT', 22, 66),
-    BookSpec('2Kgs', '2 Kings', '2 Kgs', 12, 'OT', 25, 44),
-    BookSpec('1Chr', '1 Chronicles', '1 Chr', 13, 'OT', 29, 81),
-    BookSpec('2Chr', '2 Chronicles', '2 Chr', 14, 'OT', 36, 42),
-    BookSpec('Ezra', 'Ezra', 'Ezra', 15, 'OT', 10, 70),
-    BookSpec('Neh', 'Nehemiah', 'Neh', 16, 'OT', 13, 73),
-    BookSpec('Esth', 'Esther', 'Esth', 17, 'OT', 10, 32),
-    BookSpec('Job', 'Job', 'Job', 18, 'OT', 42, 42),
-    BookSpec('Ps', 'Psalms', 'Ps', 19, 'OT', 150, 176),
-    BookSpec('Prov', 'Proverbs', 'Prov', 20, 'OT', 31, 36),
-    BookSpec('Eccl', 'Ecclesiastes', 'Eccl', 21, 'OT', 12, 29),
-    BookSpec('Song', 'Song of Solomon', 'Song', 22, 'OT', 8, 17),
-    BookSpec('Isa', 'Isaiah', 'Isa', 23, 'OT', 66, 38),
-    BookSpec('Jer', 'Jeremiah', 'Jer', 24, 'OT', 52, 64),
-    BookSpec('Lam', 'Lamentations', 'Lam', 25, 'OT', 5, 66),
-    BookSpec('Ezek', 'Ezekiel', 'Ezek', 26, 'OT', 48, 63),
-    BookSpec('Dan', 'Daniel', 'Dan', 27, 'OT', 12, 49),
-    BookSpec('Hos', 'Hosea', 'Hos', 28, 'OT', 14, 23),
-    BookSpec('Joel', 'Joel', 'Joel', 29, 'OT', 3, 32),
-    BookSpec('Amos', 'Amos', 'Amos', 30, 'OT', 9, 27),
-    BookSpec('Obad', 'Obadiah', 'Obad', 31, 'OT', 1, 21, is_single_chapter=True),
-    BookSpec('Jonah', 'Jonah', 'Jonah', 32, 'OT', 4, 17),
-    BookSpec('Mic', 'Micah', 'Mic', 33, 'OT', 7, 20),
-    BookSpec('Nah', 'Nahum', 'Nah', 34, 'OT', 3, 19),
-    BookSpec('Hab', 'Habakkuk', 'Hab', 35, 'OT', 3, 20),
-    BookSpec('Zeph', 'Zephaniah', 'Zeph', 36, 'OT', 3, 20),
-    BookSpec('Hag', 'Haggai', 'Hag', 37, 'OT', 2, 23),
-    BookSpec('Zech', 'Zechariah', 'Zech', 38, 'OT', 14, 23),
-    BookSpec('Mal', 'Malachi', 'Mal', 39, 'OT', 4, 18),
+    BookSpec('Gen', 'Genesis', 'Gen', 1, 'OT', (31, 25, 24, 26, 32, 22, 24, 22, 29, 32, 32, 20, 18, 24, 21, 16, 27, 33, 38, 18, 34, 24, 20, 67, 34, 35, 46, 22, 35, 43, 55, 32, 20, 31, 29, 43, 36, 30, 23, 23, 57, 38, 34, 34, 28, 34, 31, 22, 33, 26)),
+    BookSpec('Exod', 'Exodus', 'Exod', 2, 'OT', (22, 25, 22, 31, 23, 30, 25, 32, 35, 29, 10, 51, 22, 31, 27, 36, 16, 27, 25, 26, 36, 31, 33, 18, 40, 37, 21, 43, 46, 38, 18, 35, 23, 35, 35, 38, 29, 31, 43, 38)),
+    BookSpec('Lev', 'Leviticus', 'Lev', 3, 'OT', (17, 16, 17, 35, 19, 30, 38, 36, 24, 20, 47, 8, 59, 57, 33, 34, 16, 30, 37, 27, 24, 33, 44, 23, 55, 46, 34)),
+    BookSpec('Num', 'Numbers', 'Num', 4, 'OT', (54, 34, 51, 49, 31, 27, 89, 26, 23, 36, 35, 16, 33, 45, 41, 50, 13, 32, 22, 29, 35, 41, 30, 25, 18, 65, 23, 31, 40, 16, 54, 42, 56, 29, 34, 13)),
+    BookSpec('Deut', 'Deuteronomy', 'Deut', 5, 'OT', (46, 37, 29, 49, 33, 25, 26, 20, 29, 22, 32, 32, 18, 29, 23, 22, 20, 22, 21, 20, 23, 30, 25, 22, 19, 19, 26, 68, 29, 20, 30, 52, 29, 12)),
+    BookSpec('Josh', 'Joshua', 'Josh', 6, 'OT', (18, 24, 17, 24, 15, 27, 26, 35, 27, 43, 23, 24, 33, 15, 63, 10, 18, 28, 51, 9, 45, 34, 16, 33)),
+    BookSpec('Judg', 'Judges', 'Judg', 7, 'OT', (36, 23, 31, 24, 31, 40, 25, 35, 57, 18, 40, 15, 25, 20, 20, 31, 13, 31, 30, 48, 25)),
+    BookSpec('Ruth', 'Ruth', 'Ruth', 8, 'OT', (22, 23, 18, 22)),
+    BookSpec('1Sam', '1 Samuel', '1 Sam', 9, 'OT', (28, 36, 21, 22, 12, 21, 17, 22, 27, 27, 15, 25, 23, 52, 35, 23, 58, 30, 24, 42, 15, 23, 29, 22, 44, 25, 12, 25, 11, 31, 13)),
+    BookSpec('2Sam', '2 Samuel', '2 Sam', 10, 'OT', (27, 32, 39, 12, 25, 23, 29, 18, 13, 19, 27, 31, 39, 33, 37, 23, 29, 33, 43, 26, 22, 51, 39, 25)),
+    BookSpec('1Kgs', '1 Kings', '1 Kgs', 11, 'OT', (53, 46, 28, 34, 18, 38, 51, 66, 28, 29, 43, 33, 34, 31, 34, 34, 24, 46, 21, 43, 29, 53)),
+    BookSpec('2Kgs', '2 Kings', '2 Kgs', 12, 'OT', (18, 25, 27, 44, 27, 33, 20, 29, 37, 36, 21, 21, 25, 29, 38, 20, 41, 37, 37, 21, 26, 20, 37, 20, 30)),
+    BookSpec('1Chr', '1 Chronicles', '1 Chr', 13, 'OT', (54, 55, 24, 43, 26, 81, 40, 40, 44, 14, 47, 40, 14, 17, 29, 43, 27, 17, 19, 8, 30, 19, 32, 31, 31, 32, 34, 21, 30)),
+    BookSpec('2Chr', '2 Chronicles', '2 Chr', 14, 'OT', (17, 18, 17, 22, 14, 42, 22, 18, 31, 19, 23, 16, 22, 15, 19, 14, 19, 34, 11, 37, 20, 12, 21, 27, 28, 23, 9, 27, 36, 27, 21, 33, 25, 33, 27, 23)),
+    BookSpec('Ezra', 'Ezra', 'Ezra', 15, 'OT', (11, 70, 13, 24, 17, 22, 28, 36, 15, 44)),
+    BookSpec('Neh', 'Nehemiah', 'Neh', 16, 'OT', (11, 20, 32, 23, 19, 19, 73, 18, 38, 39, 36, 47, 31)),
+    BookSpec('Esth', 'Esther', 'Esth', 17, 'OT', (22, 23, 15, 17, 14, 14, 10, 17, 32, 3)),
+    BookSpec('Job', 'Job', 'Job', 18, 'OT', (22, 13, 26, 21, 27, 30, 21, 22, 35, 22, 20, 25, 28, 22, 35, 22, 16, 21, 29, 29, 34, 30, 17, 25, 6, 14, 23, 28, 25, 31, 40, 22, 33, 37, 16, 33, 24, 41, 30, 24, 34, 17)),
+    BookSpec('Ps', 'Psalms', 'Ps', 19, 'OT', (6, 12, 8, 8, 12, 10, 17, 9, 20, 18, 7, 8, 6, 7, 5, 11, 15, 50, 14, 9, 13, 31, 6, 10, 22, 12, 14, 9, 11, 12, 24, 11, 22, 22, 28, 12, 40, 22, 13, 17, 13, 11, 5, 26, 17, 11, 9, 14, 20, 23, 19, 9, 6, 7, 23, 13, 11, 11, 17, 12, 8, 12, 11, 10, 13, 20, 7, 35, 36, 5, 24, 20, 28, 23, 10, 12, 20, 72, 13, 19, 16, 8, 18, 12, 13, 17, 7, 18, 52, 17, 16, 15, 5, 23, 11, 13, 12, 9, 9, 5, 8, 28, 22, 35, 45, 48, 43, 13, 31, 7, 10, 10, 9, 8, 18, 19, 2, 29, 176, 7, 8, 9, 4, 8, 5, 6, 5, 6, 8, 8, 3, 18, 3, 3, 21, 26, 9, 8, 24, 13, 10, 7, 12, 15, 21, 10, 20, 14, 9, 6)),
+    BookSpec('Prov', 'Proverbs', 'Prov', 20, 'OT', (33, 22, 35, 27, 23, 35, 27, 36, 18, 32, 31, 28, 25, 35, 33, 33, 28, 24, 29, 30, 31, 29, 35, 34, 28, 28, 27, 28, 27, 33, 31)),
+    BookSpec('Eccl', 'Ecclesiastes', 'Eccl', 21, 'OT', (18, 26, 22, 16, 20, 12, 29, 17, 18, 20, 10, 14)),
+    BookSpec('Song', 'Song of Solomon', 'Song', 22, 'OT', (17, 17, 11, 16, 16, 13, 13, 14)),
+    BookSpec('Isa', 'Isaiah', 'Isa', 23, 'OT', (31, 22, 26, 6, 30, 13, 25, 22, 21, 34, 16, 6, 22, 32, 9, 14, 14, 7, 25, 6, 17, 25, 18, 23, 12, 21, 13, 29, 24, 33, 9, 20, 24, 17, 10, 22, 38, 22, 8, 31, 29, 25, 28, 28, 25, 13, 15, 22, 26, 11, 23, 15, 12, 17, 13, 12, 21, 14, 21, 22, 11, 12, 19, 12, 25, 24)),
+    BookSpec('Jer', 'Jeremiah', 'Jer', 24, 'OT', (19, 37, 25, 31, 31, 30, 34, 22, 26, 25, 23, 17, 27, 22, 21, 21, 27, 23, 15, 18, 14, 30, 40, 10, 38, 24, 22, 17, 32, 24, 40, 44, 26, 22, 19, 32, 21, 28, 18, 16, 18, 22, 13, 30, 5, 28, 7, 47, 39, 46, 64, 34)),
+    BookSpec('Lam', 'Lamentations', 'Lam', 25, 'OT', (22, 22, 66, 22, 22)),
+    BookSpec('Ezek', 'Ezekiel', 'Ezek', 26, 'OT', (28, 10, 27, 17, 17, 14, 27, 18, 11, 22, 25, 28, 23, 23, 8, 63, 24, 32, 14, 49, 32, 31, 49, 27, 17, 21, 36, 26, 21, 26, 18, 32, 33, 31, 15, 38, 28, 23, 29, 49, 26, 20, 27, 31, 25, 24, 23, 35)),
+    BookSpec('Dan', 'Daniel', 'Dan', 27, 'OT', (21, 49, 30, 37, 31, 28, 28, 27, 27, 21, 45, 13)),
+    BookSpec('Hos', 'Hosea', 'Hos', 28, 'OT', (11, 23, 5, 19, 15, 11, 16, 14, 17, 15, 12, 14, 16, 9)),
+    BookSpec('Joel', 'Joel', 'Joel', 29, 'OT', (20, 32, 21)),
+    BookSpec('Amos', 'Amos', 'Amos', 30, 'OT', (15, 16, 15, 13, 27, 14, 17, 14, 15)),
+    BookSpec('Obad', 'Obadiah', 'Obad', 31, 'OT', (21,), is_single_chapter=True),
+    BookSpec('Jonah', 'Jonah', 'Jonah', 32, 'OT', (17, 10, 10, 11)),
+    BookSpec('Mic', 'Micah', 'Mic', 33, 'OT', (16, 13, 12, 13, 15, 16, 20)),
+    BookSpec('Nah', 'Nahum', 'Nah', 34, 'OT', (15, 13, 19)),
+    BookSpec('Hab', 'Habakkuk', 'Hab', 35, 'OT', (17, 20, 19)),
+    BookSpec('Zeph', 'Zephaniah', 'Zeph', 36, 'OT', (18, 15, 20)),
+    BookSpec('Hag', 'Haggai', 'Hag', 37, 'OT', (15, 23)),
+    BookSpec('Zech', 'Zechariah', 'Zech', 38, 'OT', (21, 13, 10, 14, 11, 15, 14, 23, 17, 12, 17, 14, 9, 21)),
+    BookSpec('Mal', 'Malachi', 'Mal', 39, 'OT', (14, 17, 18, 6)),
     # New Testament (40..66)
-    BookSpec('Matt', 'Matthew', 'Matt', 40, 'NT', 28, 75),
-    BookSpec('Mark', 'Mark', 'Mark', 41, 'NT', 16, 72),
-    BookSpec('Luke', 'Luke', 'Luke', 42, 'NT', 24, 80),
-    BookSpec('John', 'John', 'John', 43, 'NT', 21, 71),
-    BookSpec('Acts', 'Acts', 'Acts', 44, 'NT', 28, 60),
-    BookSpec('Rom', 'Romans', 'Rom', 45, 'NT', 16, 39),
-    BookSpec('1Cor', '1 Corinthians', '1 Cor', 46, 'NT', 16, 58),
-    BookSpec('2Cor', '2 Corinthians', '2 Cor', 47, 'NT', 13, 33),
-    BookSpec('Gal', 'Galatians', 'Gal', 48, 'NT', 6, 31),
-    BookSpec('Eph', 'Ephesians', 'Eph', 49, 'NT', 6, 33),
-    BookSpec('Phil', 'Philippians', 'Phil', 50, 'NT', 4, 30),
-    BookSpec('Col', 'Colossians', 'Col', 51, 'NT', 4, 29),
-    BookSpec('1Thess', '1 Thessalonians', '1 Thess', 52, 'NT', 5, 28),
-    BookSpec('2Thess', '2 Thessalonians', '2 Thess', 53, 'NT', 3, 18),
-    BookSpec('1Tim', '1 Timothy', '1 Tim', 54, 'NT', 6, 21),
-    BookSpec('2Tim', '2 Timothy', '2 Tim', 55, 'NT', 4, 26),
-    BookSpec('Titus', 'Titus', 'Titus', 56, 'NT', 3, 16),
-    BookSpec('Phlm', 'Philemon', 'Phlm', 57, 'NT', 1, 25, is_single_chapter=True),
-    BookSpec('Heb', 'Hebrews', 'Heb', 58, 'NT', 13, 40),
-    BookSpec('Jas', 'James', 'Jas', 59, 'NT', 5, 27),
-    BookSpec('1Pet', '1 Peter', '1 Pet', 60, 'NT', 5, 25),
-    BookSpec('2Pet', '2 Peter', '2 Pet', 61, 'NT', 3, 22),
-    BookSpec('1John', '1 John', '1 John', 62, 'NT', 5, 29),
-    BookSpec('2John', '2 John', '2 John', 63, 'NT', 1, 13, is_single_chapter=True),
-    BookSpec('3John', '3 John', '3 John', 64, 'NT', 1, 15, is_single_chapter=True),
-    BookSpec('Jude', 'Jude', 'Jude', 65, 'NT', 1, 25, is_single_chapter=True),
-    BookSpec('Rev', 'Revelation', 'Rev', 66, 'NT', 22, 29),
+    BookSpec('Matt', 'Matthew', 'Matt', 40, 'NT', (25, 23, 17, 25, 48, 34, 29, 34, 38, 42, 30, 50, 58, 36, 39, 28, 27, 35, 30, 34, 46, 46, 39, 51, 46, 75, 66, 20)),
+    BookSpec('Mark', 'Mark', 'Mark', 41, 'NT', (45, 28, 35, 41, 43, 56, 37, 38, 50, 52, 33, 44, 37, 72, 47, 20)),
+    BookSpec('Luke', 'Luke', 'Luke', 42, 'NT', (80, 52, 38, 44, 39, 49, 50, 56, 62, 42, 54, 59, 35, 35, 32, 31, 37, 43, 48, 47, 38, 71, 56, 53)),
+    BookSpec('John', 'John', 'John', 43, 'NT', (51, 25, 36, 54, 47, 71, 53, 59, 41, 42, 57, 50, 38, 31, 27, 33, 26, 40, 42, 31, 25)),
+    BookSpec('Acts', 'Acts', 'Acts', 44, 'NT', (26, 47, 26, 37, 42, 15, 60, 40, 43, 48, 30, 25, 52, 28, 41, 40, 34, 28, 41, 38, 40, 30, 35, 27, 27, 32, 44, 31)),
+    BookSpec('Rom', 'Romans', 'Rom', 45, 'NT', (32, 29, 31, 25, 21, 23, 25, 39, 33, 21, 36, 21, 14, 23, 33, 27)),
+    BookSpec('1Cor', '1 Corinthians', '1 Cor', 46, 'NT', (31, 16, 23, 21, 13, 20, 40, 13, 27, 33, 34, 31, 13, 40, 58, 24)),
+    BookSpec('2Cor', '2 Corinthians', '2 Cor', 47, 'NT', (24, 17, 18, 18, 21, 18, 16, 24, 15, 18, 33, 21, 14)),
+    BookSpec('Gal', 'Galatians', 'Gal', 48, 'NT', (24, 21, 29, 31, 26, 18)),
+    BookSpec('Eph', 'Ephesians', 'Eph', 49, 'NT', (23, 22, 21, 32, 33, 24)),
+    BookSpec('Phil', 'Philippians', 'Phil', 50, 'NT', (30, 30, 21, 23)),
+    BookSpec('Col', 'Colossians', 'Col', 51, 'NT', (29, 23, 25, 18)),
+    BookSpec('1Thess', '1 Thessalonians', '1 Thess', 52, 'NT', (10, 20, 13, 18, 28)),
+    BookSpec('2Thess', '2 Thessalonians', '2 Thess', 53, 'NT', (12, 17, 18)),
+    BookSpec('1Tim', '1 Timothy', '1 Tim', 54, 'NT', (20, 15, 16, 16, 25, 21)),
+    BookSpec('2Tim', '2 Timothy', '2 Tim', 55, 'NT', (18, 26, 17, 22)),
+    BookSpec('Titus', 'Titus', 'Titus', 56, 'NT', (16, 15, 15)),
+    BookSpec('Phlm', 'Philemon', 'Phlm', 57, 'NT', (25,), is_single_chapter=True),
+    BookSpec('Heb', 'Hebrews', 'Heb', 58, 'NT', (14, 18, 19, 16, 14, 20, 28, 13, 28, 39, 40, 29, 25)),
+    BookSpec('Jas', 'James', 'Jas', 59, 'NT', (27, 26, 18, 17, 20)),
+    BookSpec('1Pet', '1 Peter', '1 Pet', 60, 'NT', (25, 25, 22, 19, 14)),
+    BookSpec('2Pet', '2 Peter', '2 Pet', 61, 'NT', (21, 22, 18)),
+    BookSpec('1John', '1 John', '1 John', 62, 'NT', (10, 29, 24, 21, 21)),
+    BookSpec('2John', '2 John', '2 John', 63, 'NT', (13,), is_single_chapter=True),
+    BookSpec('3John', '3 John', '3 John', 64, 'NT', (15,), is_single_chapter=True),
+    BookSpec('Jude', 'Jude', 'Jude', 65, 'NT', (25,), is_single_chapter=True),
+    BookSpec('Rev', 'Revelation', 'Rev', 66, 'NT', (20, 29, 22, 11, 14, 17, 17, 13, 21, 11, 19, 18, 18, 20, 8, 21, 18, 24, 21, 15, 27, 21)),
     # Episcopal / NRSV Apocrypha & Deuterocanonical (67..84)
-    BookSpec('Tob', 'Tobit', 'Tob', 67, 'Apocrypha', 14, 25),
-    BookSpec('Jdt', 'Judith', 'Jdt', 68, 'Apocrypha', 16, 35),
-    BookSpec('AddEsth', 'Additions to Esther', 'Add Esth', 69, 'Apocrypha', 16, 25, min_chapter=1),
-    BookSpec('Wis', 'Wisdom of Solomon', 'Wis', 70, 'Apocrypha', 19, 32),
-    BookSpec('Sir', 'Sirach', 'Sir', 71, 'Apocrypha', 51, 41),
-    BookSpec('Bar', 'Baruch', 'Bar', 72, 'Apocrypha', 5, 38),
-    BookSpec('EpJer', 'Letter of Jeremiah', 'Ep Jer', 73, 'Apocrypha', 1, 73, is_single_chapter=True),
+    BookSpec('Tob', 'Tobit', 'Tob', 67, 'Apocrypha', (22, 14, 17, 21, 22, 18, 18, 21, 6, 13, 18, 22, 18, 15)),
+    BookSpec('Jdt', 'Judith', 'Jdt', 68, 'Apocrypha', (16, 28, 10, 15, 24, 21, 32, 36, 14, 23, 23, 20, 20, 19, 13, 25)),
+    BookSpec('AddEsth', 'Additions to Esther', 'Add Esth', 69, 'Apocrypha', (22, 23, 15, 17, 14, 14, 10, 17, 32, 13, 12, 6, 18, 19, 16, 24), min_chapter=1),
+    BookSpec('Wis', 'Wisdom of Solomon', 'Wis', 70, 'Apocrypha', (16, 24, 19, 20, 23, 25, 30, 21, 18, 21, 26, 27, 19, 31, 19, 29, 21, 25, 22)),
+    BookSpec('Sir', 'Sirach', 'Sir', 71, 'Apocrypha', (30, 18, 31, 31, 15, 37, 36, 19, 18, 31, 34, 18, 26, 27, 20, 30, 32, 33, 30, 32, 28, 27, 27, 34, 26, 29, 30, 26, 28, 25, 31, 24, 33, 31, 26, 31, 31, 34, 35, 30, 24, 25, 33, 23, 26, 20, 25, 25, 16, 29, 30)),
+    BookSpec('Bar', 'Baruch', 'Bar', 72, 'Apocrypha', (22, 35, 37, 37, 9)),
+    BookSpec('EpJer', 'Letter of Jeremiah', 'Ep Jer', 73, 'Apocrypha', (73,), is_single_chapter=True),
     BookSpec(
         'PrAzar',
         'Prayer of Azariah and the Song of the Three Jews',
         'Pr Azar',
         74,
         'Apocrypha',
-        1,
-        68,
+        (68,),
         is_single_chapter=True,
     ),
-    BookSpec('Sus', 'Susanna', 'Sus', 75, 'Apocrypha', 1, 64, is_single_chapter=True),
-    BookSpec('Bel', 'Bel and the Dragon', 'Bel', 76, 'Apocrypha', 1, 42, is_single_chapter=True),
-    BookSpec('1Macc', '1 Maccabees', '1 Macc', 77, 'Apocrypha', 16, 74),
-    BookSpec('2Macc', '2 Maccabees', '2 Macc', 78, 'Apocrypha', 15, 46),
-    BookSpec('1Esd', '1 Esdras', '1 Esd', 79, 'Apocrypha', 9, 96),
-    BookSpec('PrMan', 'Prayer of Manasseh', 'Pr Man', 80, 'Apocrypha', 1, 15, is_single_chapter=True),
-    BookSpec('2Esd', '2 Esdras', '2 Esd', 81, 'Apocrypha', 16, 140),
-    BookSpec('3Macc', '3 Maccabees', '3 Macc', 82, 'Apocrypha', 7, 51),
-    BookSpec('4Macc', '4 Maccabees', '4 Macc', 83, 'Apocrypha', 18, 40),
-    BookSpec('Ps151', 'Psalm 151', 'Ps 151', 84, 'Apocrypha', 1, 7, is_single_chapter=True),
+    BookSpec('Sus', 'Susanna', 'Sus', 75, 'Apocrypha', (64,), is_single_chapter=True),
+    BookSpec('Bel', 'Bel and the Dragon', 'Bel', 76, 'Apocrypha', (42,), is_single_chapter=True),
+    BookSpec('1Macc', '1 Maccabees', '1 Macc', 77, 'Apocrypha', (64, 70, 60, 61, 68, 63, 50, 32, 73, 89, 74, 53, 53, 49, 41, 24)),
+    BookSpec('2Macc', '2 Maccabees', '2 Macc', 78, 'Apocrypha', (36, 32, 40, 50, 27, 31, 42, 36, 29, 38, 38, 45, 26, 46, 39)),
+    BookSpec('1Esd', '1 Esdras', '1 Esd', 79, 'Apocrypha', (58, 30, 24, 63, 73, 34, 15, 96, 55)),
+    BookSpec('PrMan', 'Prayer of Manasseh', 'Pr Man', 80, 'Apocrypha', (15,), is_single_chapter=True),
+    BookSpec('2Esd', '2 Esdras', '2 Esd', 81, 'Apocrypha', (40, 48, 36, 52, 56, 59, 140, 63, 47, 59, 46, 51, 58, 48, 63, 78)),
+    BookSpec('3Macc', '3 Maccabees', '3 Macc', 82, 'Apocrypha', (29, 33, 30, 21, 51, 41, 23)),
+    BookSpec('4Macc', '4 Maccabees', '4 Macc', 83, 'Apocrypha', (35, 24, 21, 26, 38, 35, 23, 29, 32, 21, 27, 19, 27, 20, 32, 25, 24, 24)),
+    BookSpec('Ps151', 'Psalm 151', 'Ps 151', 84, 'Apocrypha', (7,), is_single_chapter=True),
 )
 
 BOOKS_BY_CODE: dict[str, BookSpec] = {spec.code: spec for spec in ENGLISH_BOOKS}
@@ -185,6 +196,7 @@ def english_versification_table() -> dict[str, dict[str, Any]]:
                 'min_chapter': spec.min_chapter,
                 'max_chapter': spec.max_chapter,
                 'max_verse': spec.max_verse,
+                'chapter_verses': list(spec.chapter_verses),
                 'is_single_chapter': spec.is_single_chapter,
             }
             for spec in ENGLISH_BOOKS
@@ -478,9 +490,16 @@ _POST_DISQUALIFY_RE = re.compile(
     r')',
     re.I,
 )
-_CONTINUATION_PROSE_FOLLOW_RE = re.compile(r'^\s+[a-z]{2,}(?![A-Za-z0-9]*:)')
+_CONTINUATION_PROSE_FOLLOW_RE = re.compile(
+    r'^\s+(?:reasons?|people|persons?|men|women|children|scholars?|authors?|commentators?|'
+    r'ways?|times?|years?|yrs?|months?|weeks?|days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|'
+    r'pages?|pp?\.?|vols?\.?|nos?\.?|ed\.?|edition|items?|things?|verses?|chapters?|books?|'
+    r'examples?|cases?|points?|percent|pct|ratio|odds|dollars?|cents?|miles?|km|kg|mg|cm|mm|ml|'
+    r'million|billion|thousand|hundred)\b',
+    re.I,
+)
 _CHAPTER_PREFIX_RE = re.compile(r'^(?:chapters?|chap\.?|chs?\.?)\s*', re.I)
-_VERSE_PREFIX_RE = re.compile(r'^(?:vv?\.?)\s*', re.I)
+_VERSE_PREFIX_RE = re.compile(r'^(?:vv\.\s*|vv(?=\s+\d)|v\.\s*|v(?=\s+\d))\s*', re.I)
 _NUM_OR_ROMAN_RE = re.compile(r'^(?:(\d{1,3})(?!\d)|([IVXLCDMivxlcdm]{1,10})(?![A-Za-z0-9]))')
 _VERSE_PART_RE = re.compile(r'^([a-d])(?![A-Za-z0-9])', re.I)
 _OPEN_ENDED_RE = re.compile(r'^\s*(ff?\.?)(?![A-Za-z0-9])', re.I)
@@ -619,12 +638,11 @@ def _parse_sep_and_verse(text: str, pos: int) -> tuple[int, int, str] | None:
     idx = pos + 1
     while idx < n and text[idx] in (' ', '\t'):
         idx += 1
-    # Period separator requires digits right after optional spaces (avoid consuming
-    # end-of-sentence periods like "Gen 1. Next" or "Rom 8. 2024").
-    if sep == '.':
-        num = _parse_num_token(text, idx, allow_roman=False)
-    else:
-        num = _parse_num_token(text, idx, allow_roman=False)
+    # Period separator must not consume a numbered book starting the next sentence
+    # (e.g., "See Gen 1. 1 John 4:8 also uses this image.").
+    if sep == '.' and _BOOK_RE.match(text, idx):
+        return None
+    num = _parse_num_token(text, idx, allow_roman=False)
     if num is None:
         return None
     verse, next_pos, _ = num
@@ -644,10 +662,10 @@ def _validate_bounds(
     ev: int | None,
 ) -> bool:
     if spec.code == 'Ps' and sc == 151 and ec == 151:
-        ps151 = BOOKS_BY_CODE['Ps151']
-        if sv is not None and (sv < 1 or sv > ps151.max_verse):
+        ps151_max = BOOKS_BY_CODE['Ps151'].chapter_verses[0]
+        if sv is not None and (sv < 1 or sv > ps151_max):
             return False
-        if ev is not None and (ev < 1 or ev > ps151.max_verse):
+        if ev is not None and (ev < 1 or ev > ps151_max):
             return False
         if sv is not None and ev is not None and ev < sv:
             return False
@@ -657,10 +675,12 @@ def _validate_bounds(
     if ec < spec.min_chapter or ec > spec.max_chapter or ec < sc:
         return False
     if sv is not None:
-        if sv < 1 or sv > spec.max_verse:
+        max_sv = spec.max_verse_for_chapter(sc)
+        if max_sv is None or sv < 1 or sv > max_sv:
             return False
     if ev is not None:
-        if ev < 1 or ev > spec.max_verse:
+        max_ev = spec.max_verse_for_chapter(ec)
+        if max_ev is None or ev < 1 or ev > max_ev:
             return False
     if sc == ec and sv is not None and ev is not None and ev < sv:
         return False
@@ -703,6 +723,8 @@ class _ParsedSpan:
     open_ended_marker: str
     end_pos: int
     explicit_verse_sep: bool
+    used_roman_chapter: bool = False
+    had_v_prefix: bool = False
 
 
 def _parse_single_item(
@@ -714,6 +736,7 @@ def _parse_single_item(
     verse_mode: bool,
     is_continuation: bool,
     separator: str,
+    prior_roman_chapter: bool = False,
 ) -> tuple[_ParsedSpan, int, bool] | None:
     """Parse one span item starting at ``pos``.
 
@@ -736,10 +759,17 @@ def _parse_single_item(
                 cur += len(cm.group(0))
                 had_ch_prefix = True
     else:
-        vm = _VERSE_PREFIX_RE.match(text[cur:])
-        if vm:
-            cur += len(vm.group(0))
-            had_v_prefix = True
+        skip_single_v_for_roman = (
+            separator == ';'
+            and not spec.is_single_chapter
+            and prior_roman_chapter
+            and text[cur:cur + 2].lower() == 'v.'
+        )
+        if not skip_single_v_for_roman:
+            vm = _VERSE_PREFIX_RE.match(text[cur:])
+            if vm:
+                cur += len(vm.group(0))
+                had_v_prefix = True
 
     if cur >= n or text[cur] == '\n':
         return None
@@ -788,8 +818,8 @@ def _parse_single_item(
                     elif not is_roman2:
                         ec = sc
                         ev = val2
+                        e_vpart = pm2.group(1).lower() if pm2 else ''
                         if pm2:
-                            e_vpart = pm2.group(1).lower()
                             after2 += len(pm2.group(1))
                         cur_end = after2
         next_chapter = ec
@@ -818,12 +848,13 @@ def _parse_single_item(
                         if val2 >= sv:
                             ev = val2
                             cur_end = after2
-                            if pm2 := _VERSE_PART_RE.match(text[cur_end:]):
-                                e_vpart = pm2.group(1).lower()
+                            pm2 = _VERSE_PART_RE.match(text[cur_end:])
+                            e_vpart = pm2.group(1).lower() if pm2 else ''
+                            if pm2:
                                 cur_end += len(pm2.group(1))
             next_chapter = 1
             next_verse_mode = True
-        elif is_continuation and verse_mode and active_chapter is not None and (separator == ',' or had_v_prefix):
+        elif is_continuation and active_chapter is not None and ((verse_mode and separator == ',') or had_v_prefix):
             # Verse continuation inside active_chapter (e.g., Rom 8:1, 4, 28-30).
             if is_roman1:
                 return None
@@ -850,8 +881,9 @@ def _parse_single_item(
                         elif val2 >= sv:
                             ev = val2
                             cur_end = after2
-                            if pm2 := _VERSE_PART_RE.match(text[cur_end:]):
-                                e_vpart = pm2.group(1).lower()
+                            pm2 = _VERSE_PART_RE.match(text[cur_end:])
+                            e_vpart = pm2.group(1).lower() if pm2 else ''
+                            if pm2:
                                 cur_end += len(pm2.group(1))
             next_chapter = ec
             next_verse_mode = True
@@ -919,6 +951,8 @@ def _parse_single_item(
             open_ended_marker=open_ended_marker,
             end_pos=cur_end,
             explicit_verse_sep=explicit_verse_sep or had_ch_prefix or had_v_prefix,
+            used_roman_chapter=is_roman1,
+            had_v_prefix=had_v_prefix,
         ),
         next_chapter,
         next_verse_mode,
@@ -1038,6 +1072,7 @@ def extract_scripture_references(
 
         spans: list[_ParsedSpan] = [first_span]
         span_end = first_span.end_pos
+        used_roman = first_span.used_roman_chapter
 
         # Parse comma / semicolon continuations belonging to the same book.
         while span_end < n:
@@ -1056,11 +1091,24 @@ def extract_scripture_references(
                 verse_mode=verse_mode,
                 is_continuation=True,
                 separator=sep_char,
+                prior_roman_chapter=used_roman,
             )
             if cont is None:
                 break
             cont_span, active_chapter, verse_mode = cont
-            spans.append(cont_span)
+            used_roman = used_roman or cont_span.used_roman_chapter
+            if (
+                len(spans) == 1
+                and sep_char == ','
+                and cont_span.had_v_prefix
+                and not spec.is_single_chapter
+                and spans[0].start_verse is None
+                and spans[0].start_chapter == spans[0].end_chapter
+                and not spans[0].open_ended
+            ):
+                spans = [cont_span]
+            else:
+                spans.append(cont_span)
             span_end = cont_span.end_pos
 
         full_raw = text[book_start:span_end]

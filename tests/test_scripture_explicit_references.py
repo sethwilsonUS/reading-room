@@ -553,3 +553,333 @@ def test_cli_scripture_passage_validation_and_docs_parity(tmp_path, capsys, monk
             if ns.command == 'scripture':
                 parsed_scripture_cmds += 1
     assert parsed_scripture_cmds >= 3
+
+
+def test_scripture_parser_audit_edge_cases():
+    # Per-chapter verse bounds (Apocrypha high chapters & strict OT/NT bounds)
+    assert [m.normalized_ref for m in scripture_refs.extract_scripture_references('See 1 Macc 10:89 and 2 Esd 7:140.')] == [
+        '1 Macc 10:89',
+        '2 Esd 7:140',
+    ]
+    assert scripture_refs.extract_scripture_references('Invalid Gen 1:67 and Gen 1:32.') == []
+    with pytest.raises(ValueError):
+        scripture_refs.parse_scripture_query('Gen 1:67')
+
+    # Single-chapter comma continuation with explicit verse prefix stays inside chapter
+    assert [m.normalized_ref for m in scripture_refs.extract_scripture_references('Compare Gen 1, vv. 2-4 here.')] == [
+        'Gen 1:2-4',
+    ]
+
+    # Semicolon + Roman numeral chapter continuation (including Roman 'v.')
+    assert [m.normalized_ref for m in scripture_refs.extract_scripture_references('Read II Cor. iv. 7; vi. 3.')] == [
+        '2 Cor 4:7',
+        '2 Cor 6:3',
+    ]
+    assert [m.normalized_ref for m in scripture_refs.extract_scripture_references('Read II Cor. iv. 7; v. 3.')] == [
+        '2 Cor 4:7',
+        '2 Cor 5:3',
+    ]
+
+    # Start-verse part must not leak onto bare end verse
+    assert [m.normalized_ref for m in scripture_refs.extract_scripture_references('Compare John 3:16a-17.')] == [
+        'John 3:16a-17',
+    ]
+
+    # Sentence period before numbered book does not absorb the book prefix as a verse
+    assert [
+        m.normalized_ref
+        for m in scripture_refs.extract_scripture_references('See Gen 1. 1 John 4:8 teaches love.')
+    ] == ['Gen 1', '1 John 4:8']
+
+    # Verb-initial prose after verse continuation does not drop valid verses,
+    # while explicit counted nouns do drop spurious numbers
+    assert [
+        m.normalized_ref
+        for m in scripture_refs.extract_scripture_references('John 3:16, 18 are examples.')
+    ] == ['John 3:16', 'John 3:18']
+    assert [
+        m.normalized_ref
+        for m in scripture_refs.extract_scripture_references('In Rom 8:1, 5 reasons exist.')
+    ] == ['Rom 8:1']
+
+
+def test_scripture_query_across_more_than_max_open_shards(tmp_path):
+    books_dir = tmp_path / 'books_many'
+    (books_dir / '.catalog').mkdir(parents=True, exist_ok=True)
+    catalog_books: list[dict[str, object]] = []
+    for idx in range(1, 19):  # > MAX_OPEN_SHARDS (16)
+        epub_path = _synthetic_epub(
+            books_dir / f'Vol{idx:02d}' / f'book_{idx:02d}.epub',
+            {
+                'chapter1.xhtml': (
+                    f'<h1 id="ch1">Chapter {idx}</h1>'
+                    f'<p id="p1">Synthetic note {idx} engages Rom 8:28 carefully.</p>'
+                )
+            },
+            ['chapter1.xhtml'],
+        )
+        catalog_books.append({
+            'title': f'Synthetic Volume {idx:02d}',
+            'author': 'Survey Author',
+            'folder': str(epub_path.parent),
+            'files': [{'path': str(epub_path), 'name': epub_path.name, 'format': 'epub'}],
+        })
+    (books_dir / '.catalog' / 'library.json').write_text(
+        json.dumps({'books': catalog_books}),
+        encoding='utf-8',
+    )
+    lib = Library(books_dir)
+    lib.sync(semantic=False)
+
+    full = lib.scripture_passage('Rom 8:28', limit=100)
+    assert full['total_books'] == 18
+    assert full['total_matches'] == 18
+    assert full['truncated'] is False
+
+    limited = lib.scripture_passage('Rom 8:28', limit=5)
+    assert limited['total_matches'] == 5
+    assert limited['total_books'] == 5
+    assert limited['truncated'] is True
+
+
+def test_scripture_stale_files_live_curation_and_witnesses(tmp_path, monkeypatch):
+    lib, by_title = _build_scripture_test_library(tmp_path / 'books')
+
+    # Live passage curation (Rung 3 section -> Rung 2 standard_reference) and
+    # post-index page witness (Rung 2 -> Rung 1 printed_page) without rebuild
+    before = lib.scripture_passage('Rom 8:29')
+    match = before['books'][0]['matches'][0]
+    passage_id = match['passage_id']
+    assert passage_id
+    assert match['locator']['rung'] == 'chapter_or_section'
+
+    lib.annotate(
+        passage_id,
+        {
+            'field': 'bibliography',
+            'value': {
+                'standard_reference': 'PG §1.1',
+            },
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Confirmed standard section reference on passage.',
+        },
+    )
+    with_std_ref = lib.scripture_passage('Rom 8:29')
+    s_loc = with_std_ref['books'][0]['matches'][0]['locator']
+    assert s_loc['rung'] == 'standard_reference'
+    assert s_loc['value'] == 'PG §1.1'
+    assert s_loc['verified'] is True
+
+    lib.record_page_witness({
+        'target_scope': 'passage',
+        'target_id': passage_id,
+        'page': '214',
+        'witness_identity': 'Synthetic Print Desk Copy',
+        'witness_kind': 'print_copy',
+        'edition_evidence': 'Matched synthetic 1st printing.',
+        'same_edition': True,
+        'checked_by': 'Reviewer A',
+        'checked_at': '2026-12-06',
+    })
+    with_witness = lib.scripture_passage('Rom 8:29')
+    w_loc = with_witness['books'][0]['matches'][0]['locator']
+    assert w_loc['rung'] == 'printed_page'
+    assert w_loc['origin'] == 'page_witness'
+    assert w_loc['value'] == '214'
+
+    # Stale/modified source file is hidden cleanly with warning while intact source stays visible
+    gospel_epub = tmp_path / 'books' / 'GospelNotes' / 'gospel-notes.epub'
+    gospel_epub.write_bytes(gospel_epub.read_bytes() + b'modified')
+    stale_res = lib.scripture_passage('Gen 1:28; Rom 8:29')
+    assert [b['work_id'] for b in stale_res['books']] == [by_title['Synthetic Prophets Guide']]
+    assert any('changed or disappeared' in w for w in stale_res['warnings'])
+
+    # Pre-hydration limit truncation: hydration only runs on winning limited rows
+    multi_root = tmp_path / 'books_multi'
+    (multi_root / '.catalog').mkdir(parents=True, exist_ok=True)
+    multi_docx = _synthetic_docx(
+        multi_root / 'MultiRef' / 'multi-refs.docx',
+        [
+            ('Heading1', 'Psalms Notes'),
+            'First note on Ps 23:1.',
+            'Second note on Ps 23:2.',
+            'Third note on Ps 23:3.',
+            'Fourth note on Ps 23:4.',
+        ],
+    )
+    (multi_root / '.catalog' / 'library.json').write_text(
+        json.dumps({
+            'books': [{
+                'title': 'Synthetic Multi Ref',
+                'author': 'Reader B',
+                'folder': str(multi_docx.parent),
+                'files': [{'path': str(multi_docx), 'name': multi_docx.name, 'format': 'docx'}],
+            }]
+        }),
+        encoding='utf-8',
+    )
+    lib2 = Library(multi_root)
+    lib2.sync(semantic=False)
+    hydrated_calls = 0
+    orig_resolver = exact_index._resolve_live_match_locator
+
+    def _spy_resolver(*args, **kwargs):
+        nonlocal hydrated_calls
+        hydrated_calls += 1
+        return orig_resolver(*args, **kwargs)
+
+    monkeypatch.setattr(exact_index, '_resolve_live_match_locator', _spy_resolver)
+    lim_res = lib2.scripture_passage('Ps 23', limit=2)
+    assert lim_res['total_matches'] == 2
+    assert lim_res['truncated'] is True
+    assert [m['normalized_ref'] for m in lim_res['books'][0]['matches']] == ['Ps 23:1', 'Ps 23:2']
+    assert hydrated_calls == 2
+
+
+def test_scripture_cli_agent_policy_bounds_and_text_status(tmp_path, capsys, monkeypatch):
+    from book_library import scripture_cli
+    from book_library.agent_checkpoint import PolicyRefusalError
+
+    books_dir = tmp_path / 'books_agent'
+    (books_dir / '.catalog').mkdir(parents=True, exist_ok=True)
+    agent_epub = _synthetic_epub(
+        books_dir / 'AgentNotes' / 'agent-notes.epub',
+        {
+            'chapter1.xhtml': (
+                '<h1 id="ch1">Very Long Section Heading Designed To Exceed One Hundred Characters When Combined With Reference Metadata In Bounded Agent Output</h1>'
+                '<p id="p1">First block discusses Rom 8:28 with plenty of synthetic commentary prose around the reference.</p>'
+                '<p id="p2">Second distinct block discusses Rom 8:29 with additional synthetic commentary prose that should be exhausted.</p>'
+            ),
+        },
+        ['chapter1.xhtml'],
+    )
+    (books_dir / '.catalog' / 'library.json').write_text(
+        json.dumps({
+            'books': [{
+                'title': 'Synthetic Excerpt Bounds',
+                'author': 'Agent Test Author',
+                'folder': str(agent_epub.parent),
+                'files': [{'path': str(agent_epub), 'name': agent_epub.name, 'format': 'epub'}],
+            }]
+        }),
+        encoding='utf-8',
+    )
+    lib = Library(books_dir)
+    lib.sync(semantic=False)
+    work_id = lib.books()[0]['id']
+    lib.set_ai_permission(
+        work_id,
+        'local_only',
+        reason='Synthetic license restricts excerpt length.',
+    )
+    lib.configure_agent_policy(local_only_max_excerpt_chars=100, local_only_max_blocks=1)
+
+    proj_allowed = lib.create_project(title='Allowed Research')
+    proj_no_search = lib.create_project(
+        title='No Search',
+        ai_policy_restrictions={'forbid_search': True},
+    )
+    proj_no_ai = lib.create_project(
+        title='No AI',
+        ai_policy_restrictions={'forbid_all_ai': True},
+    )
+
+    p = cli.parser()
+    monkeypatch.setenv('LIBRARY_AGENT_NAME', 'agent-tester')
+
+    # forbid_search refusal
+    monkeypatch.setenv('LIBRARY_PROJECT', proj_no_search['id'])
+    with pytest.raises(PolicyRefusalError) as exc_search:
+        cli.run(p.parse_args(['--root', str(lib.root), 'scripture', 'passage', 'Rom 8', '--json']))
+    assert exc_search.value.refusal['rule'] == 'forbid_search'
+
+    # forbid_all_ai refusal + CLI non-zero exit
+    monkeypatch.setenv('LIBRARY_PROJECT', proj_no_ai['id'])
+    with pytest.raises(PolicyRefusalError) as exc_ai:
+        cli.run(p.parse_args(['--root', str(lib.root), 'scripture', 'passage', 'Rom 8', '--json']))
+    assert exc_ai.value.refusal['rule'] == 'forbid_all_ai'
+    monkeypatch.setattr(
+        'sys.argv',
+        ['library', '--root', str(lib.root), 'scripture', 'passage', 'Rom 8', '--json'],
+    )
+    assert cli.main() != 0
+    capsys.readouterr()
+
+    # local_only excerpt bounds across raw_text, section_title, locator.evidence, and max_excerpt_blocks=1
+    monkeypatch.setenv('LIBRARY_PROJECT', proj_allowed['id'])
+    bounded = cli.run(p.parse_args(['--root', str(lib.root), 'scripture', 'passage', 'Rom 8', '--json']))
+    assert bounded['bounded'] is True
+    assert bounded['bound_reason']
+    matches = bounded['books'][0]['matches']
+    assert len(matches) == 2
+    first, second = matches
+    assert first['bounded'] is True
+    assert first['excerpt_exhausted'] is False
+    assert len(first['raw_text']) + len(first['section_title']) + len(first['locator'].get('evidence') or '') <= 100
+    assert second['bounded'] is True
+    assert second['excerpt_exhausted'] is True
+    assert second['raw_text'] == ''
+    assert second['section_title'] == ''
+    assert second['normalized_ref'] == 'Rom 8:29'
+
+    # Plain-text locator verification status rendering
+    rendered = scripture_cli.format_passage_text({
+        'query': {'normalized_ref': 'John 3:16'},
+        'versification': 'english',
+        'versification_note': 'English versification.',
+        'total_matches': 3,
+        'total_books': 1,
+        'books': [
+            {
+                'work_id': 'w1',
+                'title': 'Synthetic Status Volume',
+                'author': 'Tester',
+                'match_count': 3,
+                'matches': [
+                    {
+                        'normalized_ref': 'John 3:16',
+                        'source_kind': 'paragraph',
+                        'resolution_kind': 'explicit',
+                        'raw_text': 'John 3:16',
+                        'locator': {
+                            'rung': 'printed_page',
+                            'display': '42',
+                            'verified': True,
+                            'status': 'verified',
+                            'origin_label': 'Source page markers',
+                        },
+                    },
+                    {
+                        'normalized_ref': 'John 3:16',
+                        'source_kind': 'paragraph',
+                        'resolution_kind': 'explicit',
+                        'raw_text': 'John 3:16',
+                        'locator': {
+                            'rung': 'printed_page',
+                            'display': '43',
+                            'verified': False,
+                            'status': 'pending_verification',
+                            'origin_label': 'PDF page labels (pending verification)',
+                        },
+                    },
+                    {
+                        'normalized_ref': 'John 3:16',
+                        'source_kind': 'heading',
+                        'resolution_kind': 'explicit',
+                        'raw_text': 'John 3:16',
+                        'locator': {
+                            'rung': 'section',
+                            'display': 'Part I',
+                            'verified': False,
+                            'status': 'unverified',
+                        },
+                    },
+                ],
+            }
+        ],
+        'warnings': [],
+    })
+    assert 'locator (printed_page, verified; Source page markers): 42' in rendered
+    assert 'locator (printed_page, pending verification; PDF page labels (pending verification)): 43' in rendered
+    assert 'locator (section, unverified): Part I' in rendered
