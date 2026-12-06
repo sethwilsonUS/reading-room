@@ -160,6 +160,7 @@ _DIR_STABILITY_RETRIES = 4
 _STAGING_PREFIX = '.importing-'
 MAX_CONVERSATION_META_BYTES = 1 * 1024 * 1024  # 1 MiB ceiling for immutable meta.json
 MAX_SNAPSHOT_META_BYTES = 1 * 1024 * 1024  # 1 MiB ceiling for immutable snapshot meta.json
+MAX_BATCH_PENDING_BYTES = 8 * 1024 * 1024  # 8 MiB ceiling shared by append_batch journal write & recovery
 _EXPECTED_SNAPSHOT_META_KEYS: frozenset[str] = frozenset({
     'schema_version',
     'snapshot_id',
@@ -2969,11 +2970,12 @@ class WorkRecordStore:
             raw_batch = _read_ordinary_bytes(
                 batch_path,
                 'Work-record pending batch journal',
-                max_bytes=4 * 1024 * 1024,
+                max_bytes=MAX_BATCH_PENDING_BYTES,
             )
             batch_obj = parse_proofread_payload_json(
                 raw_batch.decode('utf-8'),
                 label='Work-record pending batch journal',
+                max_bytes=MAX_BATCH_PENDING_BYTES,
             )
             queued = batch_obj.get('entries') if isinstance(batch_obj, dict) else None
             if not isinstance(queued, list):
@@ -3605,11 +3607,15 @@ class WorkRecordStore:
                 sim_head = candidate.content_hash
                 prebuilt.append(candidate)
 
+            batch_payload = {'schema_version': SCHEMA_VERSION, 'entries': [item.to_dict() for item in prebuilt]}
+            validate_json_depth_and_utf8(batch_payload, 'Work-record pending batch journal')
+            serialized_batch_bytes = (json.dumps(batch_payload, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
+            if len(serialized_batch_bytes) > MAX_BATCH_PENDING_BYTES:
+                raise ValueError(
+                    f'Work-record pending batch journal exceeds maximum of {MAX_BATCH_PENDING_BYTES:,} bytes.'
+                )
             batch_pending_path = record_dir / BATCH_PENDING_FILENAME
-            _atomic_write_json(
-                batch_pending_path,
-                {'schema_version': SCHEMA_VERSION, 'entries': [item.to_dict() for item in prebuilt]},
-            )
+            _atomic_write_json(batch_pending_path, batch_payload)
             written: list[WorkRecordEntry] = []
             for candidate in prebuilt:
                 entry = self._append_entry_unlocked(

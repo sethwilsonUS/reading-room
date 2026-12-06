@@ -94,19 +94,21 @@ def _read_json_input(
     return parse_proofread_payload_json(inline_value, label=inline_flag)
 
 
-def _resolve_single_project_id(args, *, action_label: str) -> str:
+def _resolve_single_project_id(args, *, action_label: str = 'command') -> str | None:
     positional = args.project_id
     flagged = list(args.projects or [])
-    if len(flagged) > 1:
+    for item in flagged:
+        if not str(item).strip():
+            raise ValueError('Provide a valid project ID for --project.')
+    unique_flagged = list(dict.fromkeys(flagged))
+    if len(unique_flagged) > 1:
         raise ValueError(f'Provide only one --project ID for work-record {action_label}.')
-    if positional and flagged:
-        if positional != flagged[0]:
+    if positional and unique_flagged:
+        if positional != unique_flagged[0]:
             raise ValueError(f'Conflicting project IDs between positional argument and --project on {action_label}.')
         return positional
-    if flagged:
-        if not flagged[0].strip():
-            raise ValueError('Provide a valid project ID for --project.')
-        return flagged[0]
+    if unique_flagged:
+        return unique_flagged[0]
     if positional:
         return positional
     env_project = os.environ.get('LIBRARY_PROJECT')
@@ -114,7 +116,14 @@ def _resolve_single_project_id(args, *, action_label: str) -> str:
         if not env_project.strip():
             raise ValueError('LIBRARY_PROJECT must be a valid project ID.')
         return env_project
-    raise ValueError(f'Provide --project <id> (or project_id) for work-record {action_label}.')
+    return None
+
+
+def _require_single_project_id(args, *, action_label: str) -> str:
+    resolved = _resolve_single_project_id(args, action_label=action_label)
+    if not resolved:
+        raise ValueError(f'Provide --project <id> (or project_id) for work-record {action_label}.')
+    return resolved
 
 
 def _read_text_file(path: Path, *, label: str) -> str:
@@ -284,32 +293,6 @@ def _collect_project_ids(args) -> list[str]:
         if pid not in ids:
             ids.append(pid)
     return ids
-
-
-def _resolve_single_project_id(args) -> str | None:
-    if args.project_id:
-        for extra in args.projects or []:
-            if extra != args.project_id:
-                raise ValueError('Conflicting project IDs provided via positional argument and --project.')
-        return args.project_id
-    unique_projects = list(dict.fromkeys(pid for pid in (args.projects or []) if pid))
-    if len(unique_projects) > 1:
-        raise ValueError('Provide a single project ID for this work-record command.')
-    if unique_projects:
-        return unique_projects[0]
-    env_project = os.environ.get('LIBRARY_PROJECT')
-    if env_project is not None and env_project != '':
-        if not env_project.strip():
-            raise ValueError('LIBRARY_PROJECT must be a valid project ID.')
-        return env_project
-    return None
-
-
-def _require_single_project_id(args, *, action_label: str) -> str:
-    resolved = _resolve_single_project_id(args)
-    if not resolved:
-        raise ValueError(f'Provide a single project ID (or --project / LIBRARY_PROJECT) for work-record {action_label}.')
-    return resolved
 
 
 def run(lib, args) -> dict[str, Any]:

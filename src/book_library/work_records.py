@@ -4984,20 +4984,41 @@ def capture_proofread_draft_snapshot(
     )
     assert pre_project is not None
 
-    raw_bytes, _, _, draft_format, _, _ = read_draft_source_file(draft_path)
+    raw_bytes, pre_sha256, _, draft_format, _, _ = read_draft_source_file(draft_path)
     extract_draft_text(raw_bytes, draft_format)
 
     wr_store = work_record_store(lib)
-    archived = wr_store.archive_draft_snapshot(draft_path)
-    capture = wr_store.record_draft_capture(pre_project['id'], archived['snapshot'])
-    return {
-        'project_id': pre_project['id'],
-        'project_title': pre_project['title'],
-        'snapshot_id': capture['snapshot_id'],
-        'draft_format': capture['draft_format'],
-        'snapshot': capture,
-        'already_archived': bool(archived['already_archived']),
-    }
+    with _work_records_writer(lib):
+        from .usage_migration import recover_pending_migrations_if_needed_locked
+
+        recover_pending_migrations_if_needed_locked(lib)
+        project = _preflight_project_activity_locked(
+            lib,
+            cleaned_pid,
+            wr_store,
+            require_enabled=True,
+        )
+        assert project is not None
+        if checkpoint is not None:
+            _recheck_proofread_policy_locked(
+                lib,
+                project,
+                actor=actor,
+                command_name='snapshot-draft',
+                producer=cleaned_producer,
+            )
+        archived = wr_store.archive_draft_snapshot(draft_path)
+        if archived['snapshot']['content_sha256'] != pre_sha256:
+            raise ValueError('Draft file changed while archiving its snapshot; retry snapshot-draft.')
+        capture = wr_store.record_draft_capture(project['id'], archived['snapshot'])
+        return {
+            'project_id': project['id'],
+            'project_title': project['title'],
+            'snapshot_id': capture['snapshot_id'],
+            'draft_format': capture['draft_format'],
+            'snapshot': capture,
+            'already_archived': bool(archived['already_archived']),
+        }
 
 
 def record_proofread_pass(

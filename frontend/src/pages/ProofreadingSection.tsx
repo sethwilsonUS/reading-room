@@ -161,6 +161,13 @@ export function ProofreadingSection({
             const comments = records(pass.comments);
             const latestRec = object(pass.latest_reconciliation);
             const hasReconciliation = Object.keys(latestRec).length > 0;
+            const reconciliations = records(pass.reconciliations);
+            const confirmScopeKey = `${passId}::${
+              text(latestRec.entry_id) ||
+              text(latestRec.current_sha256) ||
+              text(latestRec.timestamp) ||
+              String(reconciliations.length)
+            }`;
             const unresolvedEdits = edits.filter(
               (edit) => edit.needs_author_confirmation === true || !text(edit.classification),
             );
@@ -394,7 +401,7 @@ export function ProofreadingSection({
                           for (let idx = 0; idx < targetEdits.length; idx += 1) {
                             const edit = targetEdits[idx];
                             const editId = text(edit.edit_id, `edit_${idx + 1}`);
-                            const key = `${passId}::${editId}`;
+                            const key = `${confirmScopeKey}::${editId}`;
                             const rawCls = text(edit.classification);
                             const defaultChoice =
                               rawCls === 'adopted' ||
@@ -424,6 +431,16 @@ export function ProofreadingSection({
                             },
                             {
                               onSuccess: () => {
+                                setConfirmChoices((prev) => {
+                                  const next = { ...prev };
+                                  const prefix = `${confirmScopeKey}::`;
+                                  for (const k of Object.keys(next)) {
+                                    if (k.startsWith(prefix)) {
+                                      delete next[k];
+                                    }
+                                  }
+                                  return next;
+                                });
                                 setConfirmPassNotes((prev) => {
                                   if ((prev[passId] ?? '') !== submittedPassNote) return prev;
                                   const next = { ...prev };
@@ -451,7 +468,7 @@ export function ProofreadingSection({
                           : unresolvedEdits
                         ).map((edit, idx) => {
                           const editId = text(edit.edit_id, `edit_${idx + 1}`);
-                          const key = `${passId}::${editId}`;
+                          const key = `${confirmScopeKey}::${editId}`;
                           const rawCls = text(edit.classification);
                           const defaultChoice =
                             rawCls === 'adopted' || rawCls === 'rejected' || rawCls === 'rewritten'

@@ -1168,3 +1168,184 @@ def test_audit_regressions_boundary_hunks_anchors_snapshot_dedup_bounds_and_reco
         decisions={f'e_{i:03d}': 'adopted' for i in range(100)},
     )
     assert confirmed_100['confirmed_count'] == 100
+
+
+def test_proofreading_review_regressions_recovery_toctou_diff_depth_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    from book_library.agent_checkpoint import PolicyRefusalError
+    from book_library.cli import main as cli_main
+    from book_library.work_record import Actor
+    from book_library.work_record.chain import build_entry
+    from book_library.work_record.proofreading import extract_draft_text, reconcile_proofread_edits
+    from book_library.work_record.store import (
+        BATCH_PENDING_FILENAME,
+        MAX_BATCH_PENDING_BYTES,
+        _atomic_write_json,
+        _lstat_optional,
+    )
+
+    root = tmp_path / 'books'
+    root.mkdir()
+    lib = Library(root)
+    proj = lib.create_project(title='Proofreading Regression Seminar')
+    lib.set_project_work_record(proj['id'], enabled=True)
+    wr_store = work_records.work_record_store(lib)
+
+    # P1 #1: Large accepted batch journal (> 2 MiB edits JSON limit, <= MAX_BATCH_PENDING_BYTES) recovers cleanly.
+    cur_v = wr_store.verify(proj['id'])
+    rec_dir = wr_store._record_dir(proj['id'])
+    sim_entries = []
+    prev_hash = cur_v.head_hash
+    seq = cur_v.entry_count
+    big_chunk = 'x' * 28_000
+    for idx in range(90):
+        seq += 1
+        entry = build_entry(
+            record_id=proj['id'],
+            seq=seq,
+            prev_hash=prev_hash,
+            actor=Actor.agent('codex-proofreader'),
+            entry_type='ai_revision',
+            category='ai_assistance',
+            summary=f'Large batch revision {idx}',
+            details={'note': big_chunk, 'edit_id': f'e_{idx:03d}'},
+        )
+        prev_hash = entry.content_hash
+        sim_entries.append(entry)
+    journal_payload = {'schema_version': 1, 'entries': [e.to_dict() for e in sim_entries]}
+    journal_bytes = (json.dumps(journal_payload, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
+    assert 2 * 1024 * 1024 < len(journal_bytes) < MAX_BATCH_PENDING_BYTES
+    _atomic_write_json(rec_dir / BATCH_PENDING_FILENAME, journal_payload)
+    recovered_large = wr_store.recover(proj['id'])
+    assert recovered_large.valid is True
+    assert recovered_large.entry_count == seq
+    assert _lstat_optional(rec_dir / BATCH_PENDING_FILENAME) is None
+
+    # append_batch refuses before writing if serialized journal would exceed MAX_BATCH_PENDING_BYTES.
+    monkeypatch.setattr('book_library.work_record.store.MAX_BATCH_PENDING_BYTES', 512)
+    with pytest.raises(ValueError, match='exceeds maximum'):
+        wr_store.append_batch(
+            proj['id'],
+            [
+                {
+                    'actor': Actor.user(),
+                    'entry_type': 'author_action',
+                    'category': 'author_work',
+                    'summary': 'A' * 600,
+                }
+            ],
+        )
+    assert _lstat_optional(rec_dir / BATCH_PENDING_FILENAME) is None
+    monkeypatch.undo()
+
+    # P1 #2: capture_proofread_draft_snapshot rechecks policy/state inside _work_records_writer.
+    snap_draft = tmp_path / 'snapshot_toctou.md'
+    snap_draft.write_text('Opening paragraph text.\n', encoding='utf-8')
+    orig_read_draft = work_records.read_draft_source_file
+    flipped = {'done': False}
+
+    def _flip_policy_during_read(*args: Any, **kwargs: Any) -> Any:
+        result = orig_read_draft(*args, **kwargs)
+        if not flipped['done']:
+            flipped['done'] = True
+            lib.update_project(proj['id'], ai_policy_restrictions={'forbid_proofreading': True})
+        return result
+
+    monkeypatch.setattr(work_records, 'read_draft_source_file', _flip_policy_during_read)
+    with pytest.raises(PolicyRefusalError) as exc_toctou:
+        lib.snapshot_proofread_draft(proj['id'], draft_path=snap_draft, agent_name='codex-proofreader')
+    assert exc_toctou.value.to_error_payload()['policy_refusal']['rule'] == 'forbid_proofreading'
+    monkeypatch.undo()
+    lib.update_project(proj['id'], ai_policy_restrictions={'forbid_proofreading': False})
+
+    # Mid-flight work-record disable during snapshot-draft refuses before archival.
+    orig_read_draft2 = work_records.read_draft_source_file
+    flipped_disable = {'done': False}
+
+    def _disable_during_read(*args: Any, **kwargs: Any) -> Any:
+        result = orig_read_draft2(*args, **kwargs)
+        if not flipped_disable['done']:
+            flipped_disable['done'] = True
+            lib.set_project_work_record(proj['id'], enabled=False)
+        return result
+
+    monkeypatch.setattr(work_records, 'read_draft_source_file', _disable_during_read)
+    with pytest.raises(ValueError, match='Enable the Project work record'):
+        lib.snapshot_proofread_draft(proj['id'], draft_path=snap_draft)
+    monkeypatch.undo()
+    lib.set_project_work_record(proj['id'], enabled=True)
+
+    # P2 #3: Large manuscript diff stays fast and bounded oversized hunks classify conservatively as ambiguous.
+    many_lines = [f'Paragraph {i}: scholarly prose line {i} remains intact.' for i in range(4_000)]
+    many_lines[10] = 'Paragraph 10: isolated teh typo here.'
+    many_lines[3990] = 'Paragraph 3990: keep original phrasing.'
+    big_v1 = extract_draft_text(('\n'.join(many_lines) + '\n').encode('utf-8'), 'md')
+    many_lines_v2 = list(many_lines)
+    many_lines_v2[10] = 'Paragraph 10: isolated the typo here.'
+    big_v2 = extract_draft_text(('\n'.join(many_lines_v2) + '\n').encode('utf-8'), 'md')
+    t0 = time.monotonic()
+    big_rec = reconcile_proofread_edits(
+        snapshot_extracted=big_v1,
+        current_extracted=big_v2,
+        edits=[
+            {'edit_id': 'ed_fast_1', 'category': 'spelling', 'before': 'teh', 'after': 'the', 'anchor': 'isolated teh typo'},
+            {'edit_id': 'ed_fast_2', 'category': 'grammar', 'before': 'original phrasing', 'after': 'revised phrasing', 'anchor': 'Paragraph 3990'},
+        ],
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 3.0
+    assert [o['classification'] for o in big_rec['outcomes']] == ['adopted', 'rejected']
+
+    monkeypatch.setattr('book_library.work_record.proofreading._MAX_DIFF_TOKEN_PRODUCT', 4)
+    huge_rec = reconcile_proofread_edits(
+        snapshot_extracted=extract_draft_text(b'Alpha beta gamma delta epsilon zeta.\n', 'txt'),
+        current_extracted=extract_draft_text(b'One two three four five six.\n', 'txt'),
+        edits=[{'edit_id': 'ed_oversized', 'category': 'grammar', 'before': 'beta gamma', 'after': 'two three'}],
+    )
+    assert huge_rec['outcomes'][0]['classification'] == 'ambiguous'
+    assert huge_rec['outcomes'][0]['reason'] == 'diff_complexity_limit_exceeded'
+    monkeypatch.undo()
+
+    # P2 #4: Deeply nested valid DOCX XML (> sys.getrecursionlimit()) works iteratively; > depth limit raises ValueError.
+    def _nested_docx_bytes(depth: int) -> bytes:
+        open_tags = ''.join('<w:sdt><w:sdtContent>' for _ in range(depth))
+        close_tags = ''.join('</w:sdtContent></w:sdt>' for _ in range(depth))
+        doc_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            f'<w:body>{open_tags}<w:p><w:r><w:t>Deeply nested body text.</w:t></w:r></w:p>{close_tags}</w:body>'
+            '</w:document>'
+        )
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w') as zf:
+            zf.writestr(
+                '[Content_Types].xml',
+                '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                '<Override PartName="/word/document.xml" '
+                'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+                '</Types>',
+            )
+            zf.writestr('word/document.xml', doc_xml)
+        return buf.getvalue()
+
+    deep_valid = extract_draft_text(_nested_docx_bytes(1_100), 'docx')
+    assert 'Deeply nested body text.' in deep_valid.body_text
+    monkeypatch.setattr('book_library.work_record.proofreading._MAX_DOCX_XML_DEPTH', 50)
+    with pytest.raises(ValueError, match='nesting depth limit exceeded'):
+        extract_draft_text(_nested_docx_bytes(60), 'docx')
+    monkeypatch.undo()
+
+    # P2 #5: Unified CLI _resolve_single_project_id handles duplicate identical, conflicting, and blank --project consistently.
+    snap_ok = _run_cli(root, 'work-record', 'snapshot-draft', proj['id'], '--project', proj['id'], '--draft', str(snap_draft))
+    assert snap_ok['project_id'] == proj['id']
+    with pytest.raises(ValueError, match='Conflicting project IDs'):
+        _run_cli(root, 'work-record', 'record-proofread', proj['id'], '--project', 'proj_other', '--agent-name', 'codex', '--draft', str(snap_draft), '--edits', '{}')
+    with pytest.raises(ValueError, match='valid project ID'):
+        _run_cli(root, 'work-record', 'reconcile-proofread', '--project', '', '--draft', str(snap_draft))
+    monkeypatch.setenv('LIBRARY_PROJECT', proj['id'])
+    snap_env = _run_cli(root, 'work-record', 'snapshot-draft', '--draft', str(snap_draft))
+    assert snap_env['project_id'] == proj['id']

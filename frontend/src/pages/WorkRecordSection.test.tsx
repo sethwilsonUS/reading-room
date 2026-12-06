@@ -3586,4 +3586,160 @@ describe('Project work record UI controls', () => {
       screen.getByText(/Author editorial decision summary \(no diff comparison recorded yet\)/),
     ).toBeInTheDocument();
   });
+
+  it('clears stale confirmation choices on confirm and when a newer reconciliation is recorded', async () => {
+    const initialPassPage = makeProjectPage({
+      work_record: {
+        proofreading_passes: [
+          {
+            pass_id: 'prpass_recheck',
+            snapshot_id: 'snap_01',
+            snapshot_date: '2026-12-05',
+            draft_format: 'txt',
+            filename: 'draft.txt',
+            content_sha256: 'a'.repeat(64),
+            byte_size: 120,
+            body_paragraph_count: 1,
+            footnote_count: 0,
+            agent_name: 'codex',
+            edits: [
+              {
+                edit_id: 'ed_01',
+                category: 'spelling',
+                before: 'teh',
+                after: 'the',
+                classification: 'ambiguous',
+                needs_author_confirmation: true,
+                confirmed: false,
+              },
+            ],
+            comments: [],
+            reconciliations: [{ entry_id: 'wre_rec_1', current_sha256: 'b'.repeat(64) }],
+            latest_reconciliation: {
+              entry_id: 'wre_rec_1',
+              current_filename: 'draft_v2.txt',
+              current_sha256: 'b'.repeat(64),
+              adopted_count: 0,
+              rejected_count: 0,
+              rewritten_count: 0,
+              ambiguous_count: 1,
+              unresolved_count: 1,
+              provisional: true,
+            },
+          },
+        ],
+      },
+    });
+    const afterConfirmPage = makeProjectPage({
+      message: 'Confirmed author editorial decisions for pass prpass_recheck.',
+      work_record: {
+        proofreading_passes: [
+          {
+            pass_id: 'prpass_recheck',
+            snapshot_id: 'snap_01',
+            snapshot_date: '2026-12-05',
+            draft_format: 'txt',
+            filename: 'draft.txt',
+            content_sha256: 'a'.repeat(64),
+            byte_size: 120,
+            body_paragraph_count: 1,
+            footnote_count: 0,
+            agent_name: 'codex',
+            edits: [
+              {
+                edit_id: 'ed_01',
+                category: 'spelling',
+                before: 'teh',
+                after: 'the',
+                classification: 'adopted',
+                needs_author_confirmation: false,
+                confirmed: true,
+              },
+            ],
+            comments: [],
+            reconciliations: [
+              { entry_id: 'wre_rec_1', current_sha256: 'b'.repeat(64) },
+              { entry_id: 'wre_conf_1' },
+            ],
+            latest_reconciliation: {
+              entry_id: 'wre_conf_1',
+              adopted_count: 1,
+              rejected_count: 0,
+              rewritten_count: 0,
+              ambiguous_count: 0,
+              unresolved_count: 0,
+              provisional: false,
+            },
+          },
+        ],
+      },
+    });
+    const afterReconcileAgainPage = makeProjectPage({
+      message: 'Reconciled proofreading pass prpass_recheck.',
+      work_record: {
+        proofreading_passes: [
+          {
+            pass_id: 'prpass_recheck',
+            snapshot_id: 'snap_01',
+            snapshot_date: '2026-12-05',
+            draft_format: 'txt',
+            filename: 'draft.txt',
+            content_sha256: 'a'.repeat(64),
+            byte_size: 120,
+            body_paragraph_count: 1,
+            footnote_count: 0,
+            agent_name: 'codex',
+            edits: [
+              {
+                edit_id: 'ed_01',
+                category: 'spelling',
+                before: 'teh',
+                after: 'the',
+                classification: 'rejected',
+                needs_author_confirmation: false,
+                confirmed: false,
+              },
+            ],
+            comments: [],
+            reconciliations: [
+              { entry_id: 'wre_rec_1', current_sha256: 'b'.repeat(64) },
+              { entry_id: 'wre_conf_1' },
+              { entry_id: 'wre_rec_2', current_sha256: 'c'.repeat(64) },
+            ],
+            latest_reconciliation: {
+              entry_id: 'wre_rec_2',
+              current_filename: 'draft_v3.txt',
+              current_sha256: 'c'.repeat(64),
+              adopted_count: 0,
+              rejected_count: 1,
+              rewritten_count: 0,
+              ambiguous_count: 0,
+              unresolved_count: 0,
+              provisional: true,
+            },
+          },
+        ],
+      },
+    });
+
+    renderWithMockFetch(<ProjectDetailPage />, initialPassPage, '/projects/project_01', (url) => {
+      if (url.endsWith('/work-record/proofread/confirm')) return Response.json(afterConfirmPage);
+      if (url.endsWith('/work-record/proofread/reconcile'))
+        return Response.json(afterReconcileAgainPage);
+      return Response.json(initialPassPage);
+    });
+
+    const selectBefore = await screen.findByLabelText(/Decision for ed_01/i);
+    fireEvent.change(selectBefore, { target: { value: 'adopted' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm editorial decisions' }));
+    await waitFor(() => expect(screen.getByText('Author confirmed')).toBeInTheDocument());
+
+    fireEvent.change(screen.getByLabelText(/Current draft path/i), {
+      target: { value: '/tmp/draft_v3.txt' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Reconcile draft changes' }));
+    await waitFor(() =>
+      expect(screen.getByLabelText(/Decision for ed_01/i)).toHaveValue('rejected'),
+    );
+  });
 });

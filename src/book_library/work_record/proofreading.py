@@ -59,7 +59,10 @@ _DOCX_MATH_T = '{http://schemas.openxmlformats.org/officeDocument/2006/math}t'
 _MAX_DOCX_MEMBERS = 100_000
 _MAX_DOCX_EXPANDED_BYTES = 256 * 1024 * 1024
 _MAX_DOCX_XML_BYTES = 64 * 1024 * 1024
+_MAX_DOCX_XML_DEPTH = 4_096
 _MAX_EDIT_PAYLOAD_BYTES = 2 * 1024 * 1024
+_MAX_DIFF_LINE_PRODUCT = 16_000_000
+_MAX_DIFF_TOKEN_PRODUCT = 2_000_000
 _TOKEN_RE = re.compile(r'\w+|[^\w\s]|\s+')
 _BLANK_LINE_SPLIT_RE = re.compile(r'\n{2,}')
 _SNAPSHOT_ID_RE = re.compile(r'^snap_[a-f0-9]{24}$')
@@ -148,13 +151,18 @@ def validate_json_depth_and_utf8(value: Any, label: str, *, max_depth: int = MAX
                 stack.append((item, next_depth))
 
 
-def parse_proofread_payload_json(raw: str, *, label: str = 'Proofread edits JSON') -> Any:
+def parse_proofread_payload_json(
+    raw: str,
+    *,
+    label: str = 'Proofread edits JSON',
+    max_bytes: int = _MAX_EDIT_PAYLOAD_BYTES,
+) -> Any:
     """Parse proofreading JSON strictly, enforcing iterative depth, constants, and UTF-8 rules."""
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError(f'{label} cannot be empty.')
     _assert_utf8_encodable(raw, label)
-    if len(raw.encode('utf-8')) > _MAX_EDIT_PAYLOAD_BYTES:
-        raise ValueError(f'{label} must be at most {_MAX_EDIT_PAYLOAD_BYTES:,} bytes.')
+    if len(raw.encode('utf-8')) > max_bytes:
+        raise ValueError(f'{label} must be at most {max_bytes:,} bytes.')
     try:
         parsed = json.loads(raw, parse_constant=_reject_json_constant, object_pairs_hook=_reject_duplicate_keys)
     except RecursionError:
@@ -442,15 +450,18 @@ def _read_docx_xml(zf: zipfile.ZipFile, member: str, names: set[str]) -> ET.Elem
         raise ValueError(f'Invalid XML in DOCX member {member}: {exc}') from None
 
 
-def _docx_paragraph_text(paragraph: ET.Element) -> str:
+def _docx_paragraph_text(paragraph: ET.Element, *, base_depth: int = 0) -> str:
     tokens: list[str] = []
-
-    def visit(element: ET.Element) -> None:
+    stack: list[tuple[ET.Element, int]] = [(paragraph, base_depth)]
+    while stack:
+        element, depth = stack.pop()
+        if depth > _MAX_DOCX_XML_DEPTH:
+            raise ValueError('DOCX XML nesting depth limit exceeded.')
         if element.tag in (_DOCX_W + 'del', _DOCX_W + 'moveFrom'):
-            return
+            continue
         if element.tag in (_DOCX_W + 't', _DOCX_MATH_T):
             tokens.append(element.text or '')
-            return
+            continue
         if element.tag == _DOCX_W + 'tab':
             tokens.append('\t')
         elif element.tag in (_DOCX_W + 'br', _DOCX_W + 'cr'):
@@ -459,10 +470,9 @@ def _docx_paragraph_text(paragraph: ET.Element) -> str:
             tokens.append('\u2011')
         elif element.tag == _DOCX_W + 'softHyphen':
             tokens.append('\u00ad')
-        for child in element:
-            visit(child)
-
-    visit(paragraph)
+        next_depth = depth + 1
+        for child in reversed(list(element)):
+            stack.append((child, next_depth))
     return ''.join(tokens).replace('\r\n', '\n').replace('\r', '\n')
 
 
@@ -474,9 +484,13 @@ def _walk_docx_container(
     segments: list[DraftSegment],
     counters: dict[str, int],
 ) -> None:
-    for child in container:
+    stack: list[tuple[ET.Element, int]] = [(child, 1) for child in reversed(list(container))]
+    while stack:
+        child, depth = stack.pop()
+        if depth > _MAX_DOCX_XML_DEPTH:
+            raise ValueError('DOCX XML nesting depth limit exceeded.')
         if child.tag == _DOCX_W + 'p':
-            text = _docx_paragraph_text(child)
+            text = _docx_paragraph_text(child, base_depth=depth)
             if text.strip():
                 counters[section] = counters.get(section, 0) + 1
                 segments.append(
@@ -492,7 +506,7 @@ def _walk_docx_container(
             for tr in child.findall(_DOCX_W + 'tr'):
                 cell_texts: list[str] = []
                 for tc in tr.findall(_DOCX_W + 'tc'):
-                    paras = [_docx_paragraph_text(p) for p in tc.iter(_DOCX_W + 'p')]
+                    paras = [_docx_paragraph_text(p, base_depth=depth + 2) for p in tc.iter(_DOCX_W + 'p')]
                     cell_texts.append('\n'.join(p for p in paras if p))
                 row_texts.append('\t'.join(cell_texts))
             table_text = '\n'.join(r for r in row_texts if r.strip())
@@ -507,13 +521,9 @@ def _walk_docx_container(
                     )
                 )
         elif child.tag not in (_DOCX_W + 'sectPr', _DOCX_W + 'del', _DOCX_W + 'moveFrom'):
-            _walk_docx_container(
-                child,
-                section=section,
-                note_id=note_id,
-                segments=segments,
-                counters=counters,
-            )
+            next_depth = depth + 1
+            for nested in reversed(list(child)):
+                stack.append((nested, next_depth))
 
 
 def extract_draft_text(raw_bytes: bytes, draft_format: str) -> ExtractedDraft:
@@ -640,45 +650,198 @@ class _CharOpcode:
     s_end: int
     c_start: int
     c_end: int
+    oversized: bool = False
 
 
-def _tokenize_with_offsets(text: str) -> list[tuple[str, int, int]]:
-    return [(m.group(0), m.start(), m.end()) for m in _TOKEN_RE.finditer(text)]
+def _tokenize_with_offsets(text: str, *, base_offset: int = 0) -> list[tuple[str, int, int]]:
+    return [(m.group(0), base_offset + m.start(), base_offset + m.end()) for m in _TOKEN_RE.finditer(text)]
+
+
+def _token_diff_span(
+    snapshot_text: str,
+    current_text: str,
+    s_start: int,
+    s_end: int,
+    c_start: int,
+    c_end: int,
+    ops: list[_CharOpcode],
+) -> None:
+    if s_start == s_end and c_start == c_end:
+        return
+    if s_start == s_end:
+        ops.append(_CharOpcode(tag='insert', s_start=s_start, s_end=s_end, c_start=c_start, c_end=c_end))
+        return
+    if c_start == c_end:
+        ops.append(_CharOpcode(tag='delete', s_start=s_start, s_end=s_end, c_start=c_start, c_end=c_end))
+        return
+    s_tokens = _tokenize_with_offsets(snapshot_text[s_start:s_end], base_offset=s_start)
+    c_tokens = _tokenize_with_offsets(current_text[c_start:c_end], base_offset=c_start)
+
+    pre = 0
+    limit = min(len(s_tokens), len(c_tokens))
+    while pre < limit and s_tokens[pre][0] == c_tokens[pre][0]:
+        pre += 1
+
+    suf = 0
+    rem = min(len(s_tokens) - pre, len(c_tokens) - pre)
+    while suf < rem and s_tokens[len(s_tokens) - 1 - suf][0] == c_tokens[len(c_tokens) - 1 - suf][0]:
+        suf += 1
+
+    if pre > 0:
+        ops.append(
+            _CharOpcode(
+                tag='equal',
+                s_start=s_start,
+                s_end=s_tokens[pre - 1][2],
+                c_start=c_start,
+                c_end=c_tokens[pre - 1][2],
+            )
+        )
+
+    s_mid_end = len(s_tokens) - suf
+    c_mid_end = len(c_tokens) - suf
+    s_mid = s_tokens[pre:s_mid_end]
+    c_mid = c_tokens[pre:c_mid_end]
+
+    mid_s0 = s_tokens[pre - 1][2] if pre > 0 else s_start
+    mid_s1 = s_tokens[s_mid_end][1] if suf > 0 else s_end
+    mid_c0 = c_tokens[pre - 1][2] if pre > 0 else c_start
+    mid_c1 = c_tokens[c_mid_end][1] if suf > 0 else c_end
+
+    if not s_mid and c_mid:
+        ops.append(_CharOpcode(tag='insert', s_start=mid_s0, s_end=mid_s1, c_start=mid_c0, c_end=mid_c1))
+    elif s_mid and not c_mid:
+        ops.append(_CharOpcode(tag='delete', s_start=mid_s0, s_end=mid_s1, c_start=mid_c0, c_end=mid_c1))
+    elif s_mid and c_mid:
+        if len(s_mid) * len(c_mid) > _MAX_DIFF_TOKEN_PRODUCT:
+            ops.append(
+                _CharOpcode(
+                    tag='replace',
+                    s_start=mid_s0,
+                    s_end=mid_s1,
+                    c_start=mid_c0,
+                    c_end=mid_c1,
+                    oversized=True,
+                )
+            )
+        else:
+            def _ms(idx: int) -> int:
+                if idx <= 0:
+                    return mid_s0
+                if idx >= len(s_mid):
+                    return mid_s1
+                return s_mid[idx][1]
+
+            def _mc(idx: int) -> int:
+                if idx <= 0:
+                    return mid_c0
+                if idx >= len(c_mid):
+                    return mid_c1
+                return c_mid[idx][1]
+
+            matcher = difflib.SequenceMatcher(
+                None,
+                [tok[0] for tok in s_mid],
+                [tok[0] for tok in c_mid],
+                autojunk=False,
+            )
+            for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                ops.append(
+                    _CharOpcode(
+                        tag=tag,  # type: ignore[arg-type]
+                        s_start=_ms(i1),
+                        s_end=_ms(i2),
+                        c_start=_mc(j1),
+                        c_end=_mc(j2),
+                    )
+                )
+
+    if suf > 0:
+        ops.append(
+            _CharOpcode(
+                tag='equal',
+                s_start=s_tokens[s_mid_end][1],
+                s_end=s_end,
+                c_start=c_tokens[c_mid_end][1],
+                c_end=c_end,
+            )
+        )
 
 
 def _compute_char_opcodes(snapshot_text: str, current_text: str) -> list[_CharOpcode]:
-    s_tokens = _tokenize_with_offsets(snapshot_text)
-    c_tokens = _tokenize_with_offsets(current_text)
-    matcher = difflib.SequenceMatcher(
-        None,
-        [tok[0] for tok in s_tokens],
-        [tok[0] for tok in c_tokens],
-        autojunk=False,
-    )
+    if not snapshot_text and not current_text:
+        return []
+    if snapshot_text == current_text:
+        return [_CharOpcode(tag='equal', s_start=0, s_end=len(snapshot_text), c_start=0, c_end=len(current_text))]
 
-    def _s_pos(token_idx: int) -> int:
-        if token_idx <= 0:
-            return 0
-        if token_idx >= len(s_tokens):
-            return len(snapshot_text)
-        return s_tokens[token_idx][1]
+    s_lines = snapshot_text.splitlines(keepends=True)
+    c_lines = current_text.splitlines(keepends=True)
 
-    def _c_pos(token_idx: int) -> int:
-        if token_idx <= 0:
-            return 0
-        if token_idx >= len(c_tokens):
-            return len(current_text)
-        return c_tokens[token_idx][1]
+    s_offsets = [0]
+    for ln in s_lines:
+        s_offsets.append(s_offsets[-1] + len(ln))
+    c_offsets = [0]
+    for ln in c_lines:
+        c_offsets.append(c_offsets[-1] + len(ln))
+
+    l_pre = 0
+    l_lim = min(len(s_lines), len(c_lines))
+    while l_pre < l_lim and s_lines[l_pre] == c_lines[l_pre]:
+        l_pre += 1
+
+    l_suf = 0
+    l_rem = min(len(s_lines) - l_pre, len(c_lines) - l_pre)
+    while l_suf < l_rem and s_lines[len(s_lines) - 1 - l_suf] == c_lines[len(c_lines) - 1 - l_suf]:
+        l_suf += 1
 
     ops: list[_CharOpcode] = []
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+    if l_pre > 0:
         ops.append(
             _CharOpcode(
-                tag=tag,  # type: ignore[arg-type]
-                s_start=_s_pos(i1),
-                s_end=_s_pos(i2),
-                c_start=_c_pos(j1),
-                c_end=_c_pos(j2),
+                tag='equal',
+                s_start=0,
+                s_end=s_offsets[l_pre],
+                c_start=0,
+                c_end=c_offsets[l_pre],
+            )
+        )
+
+    s_mid_end = len(s_lines) - l_suf
+    c_mid_end = len(c_lines) - l_suf
+    s_mid = s_lines[l_pre:s_mid_end]
+    c_mid = c_lines[l_pre:c_mid_end]
+
+    if s_mid or c_mid:
+        if len(s_mid) * len(c_mid) <= _MAX_DIFF_LINE_PRODUCT and max(len(s_mid), len(c_mid)) <= 8_000:
+            line_matcher = difflib.SequenceMatcher(None, s_mid, c_mid, autojunk=False)
+            for tag, i1, i2, j1, j2 in line_matcher.get_opcodes():
+                hs0 = s_offsets[l_pre + i1]
+                hs1 = s_offsets[l_pre + i2]
+                hc0 = c_offsets[l_pre + j1]
+                hc1 = c_offsets[l_pre + j2]
+                if tag == 'equal':
+                    ops.append(_CharOpcode(tag='equal', s_start=hs0, s_end=hs1, c_start=hc0, c_end=hc1))
+                else:
+                    _token_diff_span(snapshot_text, current_text, hs0, hs1, hc0, hc1, ops)
+        else:
+            _token_diff_span(
+                snapshot_text,
+                current_text,
+                s_offsets[l_pre],
+                s_offsets[s_mid_end],
+                c_offsets[l_pre],
+                c_offsets[c_mid_end],
+                ops,
+            )
+
+    if l_suf > 0:
+        ops.append(
+            _CharOpcode(
+                tag='equal',
+                s_start=s_offsets[s_mid_end],
+                s_end=len(snapshot_text),
+                c_start=c_offsets[c_mid_end],
+                c_end=len(current_text),
             )
         )
     return ops
@@ -891,7 +1054,7 @@ def reconcile_proofread_edits(
     inserted_fragments = [
         current_text[op.c_start:op.c_end]
         for op in opcodes
-        if op.tag in ('insert', 'replace')
+        if op.tag in ('insert', 'replace') and not op.oversized
     ]
 
     located_spans: list[tuple[int, int] | None] = []
@@ -951,7 +1114,11 @@ def reconcile_proofread_edits(
                 )
             ]
             non_equal = [op for op in intersecting if op.tag != 'equal']
-            if not non_equal:
+            if any(op.oversized for op in intersecting):
+                classification = 'ambiguous'
+                reason = 'diff_complexity_limit_exceeded'
+                observed_text = None
+            elif not non_equal:
                 classification = 'rejected'
                 reason = 'unchanged_in_current_draft'
                 observed_text = before
