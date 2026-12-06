@@ -524,26 +524,26 @@ def test_cite_selection_locator_override_and_post_curation_receipts_round_trip(t
     assert res_fake['unresolved_reason'] == 'receipt_mismatch'
 
 
-def test_citation_formatting_failure_keeps_selection_savable_and_available(tmp_path):
+def test_citation_formatting_failure_keeps_selection_savable_and_available(tmp_path, monkeypatch):
     from test_extract import ExtractTests
+    from book_library import citations
     from book_library.service import Library
 
     root = tmp_path / 'books'; root.mkdir()
     package = ExtractTests(); package.root = root
     package.epub(
-        {
-            'chapter.xhtml': (
-                '<h1>Essay</h1>'
-                '<span epub:type="pagebreak" id="p7" title="PDF page 7"/>'
-                '<p>Copper birds gather by water.</p>'
-            )
-        },
+        {'chapter.xhtml': '<h1>Essay</h1><p>Copper birds gather by water.</p>'},
         ['chapter.xhtml'],
     )
     lib = Library(root); lib.sync(semantic=False)
     hit = lib.search('copper birds', engine='exact')['direct'][0]
     unit, blocks = install_unit(lib, hit['work_id'], [hit['section_id']])
     block = next(b for b in blocks if b['text'] == 'Copper birds gather by water.')
+
+    def _boom(*args, **kwargs):
+        raise ValueError('Invalid formatted locator')
+
+    monkeypatch.setattr(citations, 'resolve_locator_ladder', _boom)
 
     saved = create_selection(lib, unit, [source_range(block)])
     assert saved['available'] is True

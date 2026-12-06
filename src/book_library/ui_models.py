@@ -176,6 +176,10 @@ class CitationData(Record):
     projects: list[dict[str, JsonValue]] = Field(default_factory=list)
     projects_error: str = ""
     message: str = ""
+    page_witness: dict[str, JsonValue] | None = None
+    witness_history: list[dict[str, JsonValue]] = Field(default_factory=list)
+    witness_saved: bool = False
+    witness_revoked: bool = False
 
 
 class UnitCitationData(Record):
@@ -189,6 +193,10 @@ class UnitCitationData(Record):
     projects: list[dict[str, JsonValue]] = Field(default_factory=list)
     projects_error: str = ""
     message: str = ""
+    page_witness: dict[str, JsonValue] | None = None
+    witness_history: list[dict[str, JsonValue]] = Field(default_factory=list)
+    witness_saved: bool = False
+    witness_revoked: bool = False
 
 
 class BibliographyData(Record):

@@ -963,4 +963,189 @@ describe('reading page behavior carried forward from server-rendered markup', ()
       fetchMock.mockRestore();
     }
   });
+
+  it('displays locator ladder provenance, distinct page-witness details, and standard_reference option on CitationPage', () => {
+    const citation = {
+      full_note: 'J. Synthetic, Synthetic Book, 42.',
+      short_note: 'Synthetic, Book, 42.',
+      bibliography: 'Synthetic, J. Synthetic Book.',
+      needs_review: false,
+      warnings: [
+        'Locator rung 1 (printed page): uses a recorded same-edition page witness rather than source page markers in this copy; verify the witness identity, edition evidence, and check date before submission.',
+      ],
+      locator: {
+        type: 'page',
+        value: '42',
+        display: '42',
+        verified: true,
+        origin: 'page_witness',
+        origin_label: 'Page witness',
+        rung: 'printed_page',
+        ladder_reason:
+          'Locator rung 1 (printed page): same-edition page witness “Logos Bible Software” checked by Jordan Reviewer on 2026-12-05.',
+        witness: {
+          witness_id: 'witness_123',
+          witness_identity: 'Logos Bible Software',
+          witness_kind: 'logos',
+          edition_evidence: 'Matched 2024 1st edition imprint.',
+          checked_by: 'Jordan Reviewer',
+          checked_at: '2026-12-05',
+          page: '42',
+        },
+      },
+    };
+    const { container } = view(
+      '/cite/p1?witness_saved=true',
+      'citation',
+      {
+        passage: {
+          id: 'p1',
+          work_id: 'w1',
+          title: 'Synthetic Book',
+          location: 'Book.docx · block 1',
+        },
+        section: { id: 's1', title: 'Chapter One' },
+        citation,
+        locator: {},
+        locator_type: '',
+        locator_value: '',
+        saved: false,
+        segment_id: '',
+        witness_saved: true,
+        page_witness: {
+          id: 'witness_123',
+          witness_identity: 'Logos Bible Software',
+          witness_kind: 'logos',
+          edition_evidence: 'Matched 2024 1st edition imprint.',
+          checked_by: 'Jordan Reviewer',
+          checked_at: '2026-12-05',
+          page: '42',
+        },
+      },
+      <CitationPage />,
+    );
+    expect(screen.getByRole('heading', { name: 'Locator ladder and provenance' })).toBeVisible();
+    expect(screen.getByText('Rung 1: Printed page')).toBeVisible();
+    expect(screen.getByText('Page witness')).toBeVisible();
+    expect(
+      screen.getByRole('heading', {
+        name: 'Recorded page witness (distinct from source page markers)',
+      }),
+    ).toBeVisible();
+    expect(screen.getByText('Logos Bible Software (logos)')).toBeVisible();
+    expect(screen.getByText('Jordan Reviewer')).toBeVisible();
+    expect(screen.getByText('2026-12-05')).toBeVisible();
+    expect(
+      screen.getByText(/Same-edition page witness recorded\. Citation formats below/i),
+    ).toBeVisible();
+    expect(
+      within(screen.getByRole('combobox', { name: 'Locator type' }))
+        .getAllByRole('option')
+        .map((opt) => opt.getAttribute('value')),
+    ).toEqual(['page', 'standard_reference', 'chapter', 'section', 'paragraph', 'verse']);
+    for (const control of container.querySelectorAll(
+      'input:not([type="hidden"]),textarea,select',
+    )) {
+      expect(control).toHaveAccessibleName();
+    }
+    expect(screen.getByRole('button', { name: 'Revoke page witness' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Record page witness' })).toBeInTheDocument();
+  });
+
+  it('hides cross-scope revoke on inherited witnesses, hides passage witness form on segments, and announces priority honestly', () => {
+    const inheritedCitation = {
+      full_note: 'J. Author, Book Title, 42.',
+      short_note: 'Author, Book Title, 42.',
+      bibliography: 'Author, J. Book Title.',
+      needs_review: false,
+      warnings: [],
+      locator: {
+        type: 'page',
+        value: '42',
+        display: '42',
+        verified: true,
+        origin: 'page_witness',
+        origin_label: 'Page witness',
+        rung: 'printed_page',
+        witness: {
+          witness_id: 'witness_sec_1',
+          target_scope: 'section',
+          target_id: 's1',
+          witness_identity: 'Logos Bible Software',
+          witness_kind: 'logos',
+          edition_evidence: 'Matched 2024 edition.',
+          checked_by: 'Jordan Reviewer',
+          checked_at: '2026-12-05',
+          page: '42',
+        },
+      },
+    };
+    const inheritedView = view(
+      '/cite/p1?segment=seg_1&witness_saved=true',
+      'citation',
+      {
+        passage: {
+          id: 'p1',
+          work_id: 'w1',
+          title: 'Book Title',
+          location: 'Book.docx · block 1',
+        },
+        section: { id: 's1', title: 'Chapter One' },
+        citation: {
+          ...inheritedCitation,
+          locator: {
+            type: 'page',
+            value: '18',
+            display: '18',
+            verified: true,
+            origin: 'source_page_markers',
+            origin_label: 'Source page markers',
+            rung: 'printed_page',
+          },
+        },
+        locator: {},
+        locator_type: '',
+        locator_value: '',
+        saved: false,
+        segment_id: 'seg_1',
+        witness_saved: true,
+        page_witness: inheritedCitation.locator.witness,
+      },
+      <CitationPage />,
+    );
+    expect(
+      screen.getByText(
+        /Citation formats below still use the higher-priority locator currently in effect/i,
+      ),
+    ).toBeVisible();
+    expect(
+      screen.getByText(/You are viewing an individual credited component segment of this passage/i),
+    ).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Revoke page witness' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Record page witness' })).toBeNull();
+    inheritedView.unmount();
+
+    view(
+      '/cite/p1',
+      'citation',
+      {
+        passage: {
+          id: 'p1',
+          work_id: 'w1',
+          title: 'Book Title',
+          location: 'Book.docx · block 1',
+        },
+        section: { id: 's1', title: 'Chapter One' },
+        citation: inheritedCitation,
+        locator: {},
+        locator_type: '',
+        locator_value: '',
+        saved: false,
+        segment_id: '',
+      },
+      <CitationPage />,
+    );
+    expect(screen.getByText(/Inherited from section/i)).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Revoke page witness' })).toBeNull();
+  });
 });

@@ -21,22 +21,20 @@ from book_library import pilot, structure
 from book_library.service import Library
 
 # Per-surface (utf8_byte_length, sha256) captured on the canonical synthetic library.
-# Updated for per-source `ai_processing_permission` (including `inferred_pdf_default`)
-# on read/review payloads, per-source local/provider engine coverage fields on
-# search semantic coverage, and structured quotation receipts (`quotation_receipt`,
-# `receipt_id`, `quotation_sha256`, `locator`, `locator_verified`) on selection
-# payloads; all underlying block records, passages, citations, and evidence spans
-# remain byte-identical.
+# Updated for EXTRACT_VERSION='3' (`doc-pagelist`/NCX page-list support), citation locator
+# ladder fields (`rung`, `origin_label`, `ladder_reason`), `standard_reference` schema support,
+# structured quotation receipts on selection payloads, and explicit ladder warnings; all
+# underlying block records and spans remain byte-identical.
 EXPECTED_SURFACE_DIGESTS: dict[str, tuple[int, str]] = {
-    'cite_epub_passage': (5401, 'be42678e4f3c511ecb54cee87e3e07269462acc9ee7c8b9143bb6d43726af6ed'),
-    'cite_psalm_commentary': (7047, 'f03a422a392b937910612cd257b453c838e3d29c97e5d85164f3682fb13fc68e'),
-    'cite_psalm_mixed': (15335, '9f75ed195a37c508193cbc0fb6f2551b2e23fed0753496b60b984e0d60b2aeac'),
-    'cite_psalm_scripture': (4574, 'dcaac37bcd9de2d2699e18ace66569a39ac96db416b964a81873eb4fda117a6e'),
-    'cite_selection_narrow': (7492, 'af173405d84125bf4c53da2b7b3e5605fa4e25361a80c838b96ab463e0b7cf5d'),
-    'cite_selection_span': (10029, '178d57031e4abd82de3a5c7eb2383b44934e7f136fb3728d0370918508a3a72f'),
-    'cite_unit_ch1': (5767, '97a5a881b5c6c86c496df72258e2f4ad4e390afb221ddb183f093b52c900e705'),
-    'contents_epub': (15502, 'dea4ca56c315d1d5460c01ad0e8c44fa45677b597425468299f915dae7c2f81c'),
-    'historical_cite': (5570, 'b410de54daeea5840c5a479305f38315707c967a3e574def58eb63825f5c3e79'),
+    'cite_epub_passage': (6181, 'e7ae96e3cec578acf8af65000b7e6263955347e2507572dbe8a23caa078a702b'),
+    'cite_psalm_commentary': (8052, '505f23bef218bda255486cf4fdc25611a8de494a880141d34120dab82cf441e6'),
+    'cite_psalm_mixed': (17279, 'a3678bd7f0a4f5a05df6fae8ad4668b30d11e3d9dd2c9f971ea9e76c6f9bd960'),
+    'cite_psalm_scripture': (5158, '1eb91077416586e919144571a721ab731267e5117d52bb9a3f35d85a978749fc'),
+    'cite_selection_narrow': (8442, 'd8892e60db213005fa1543f1ba86da2638f3b9f151d3047fc5360fc2e4e6af23'),
+    'cite_selection_span': (10984, '55ea0f6f3bb87e57c73f51b77e992059ea765e1be647d6ed7bf58251d1b27b7c'),
+    'cite_unit_ch1': (6582, '4cec313de4ad4ca26fa4ccf8430df2a2c14a61af528537ee15a0fbbcebf7236f'),
+    'contents_epub': (15502, '3eee4dfc87e80bb45366bdffd2c6977f691ea2ce1d27adb5b61b5e37b3531d7c'),
+    'historical_cite': (6338, 'eb71802422d6ebdca1fddc99462c95259fd29ac3405333914764e23f1917f850'),
     'historical_read': (4410, '223607190eaf753adf8fddb9aa920e2bd9660e5806893b6e007c5ec1e78ebb16'),
     'migrated_registry': (1466, '3b13c285c8fabb578d093f52e8a89982ff25d9f6710dea162c55318ea781a0c6'),
     'pilot_mapped': (1934, '8794107fa22502dc55f831acb1e45eac6ffbabd355837d518fd30ea50db6f0b1'),
@@ -45,10 +43,10 @@ EXPECTED_SURFACE_DIGESTS: dict[str, tuple[int, str]] = {
     'read_psalm_segmented': (6301, '09f10cc4a99cd95788b1eb8696268dbdc228220097ccf70eea9cb8647617662b'),
     'read_split_continuation': (8026, 'b34bd8c00ea01a597265078aaff9493803f13aafdae157f5e477da1f0788a1d9'),
     'read_table': (5719, 'e612b31719901d7dc38a7dfc72a2c3bd5eba78adb02f071d98703a968b3ff389'),
-    'read_unit_full': (15856, 'fb1fd52ba8b94b3b515444dc7e7659fae7c15b3a9589a1699876677c440f9d38'),
-    'read_unit_match': (15906, '6cf16cf71490604e756ba70af7a4b120f6951838ec1c547d8d5b930376049bd0'),
-    'read_unit_pagebreak': (15864, '73aa99f6c6f947d3e8fefd1d71a313cb1a4c14058a0b0ce60544c70967e74432'),
-    'read_unit_paged': (13571, '2529d46d0382137a73deb4dccaa96e19f44aa9c932150eff7fe678f177b5ef15'),
+    'read_unit_full': (15856, '74a3b5d1dba9d9f3f0ea078b8226d619de0601405877735c6849d5033fc29370'),
+    'read_unit_match': (15906, '068ac4d64d55b67c612cc3fd5a008d1103e49142703e61395e483511fc52f1d8'),
+    'read_unit_pagebreak': (15864, 'b582d9f17826f9b065f7bd59888fa6d6ccd4bdeed9f8136123743c302e8cab7e'),
+    'read_unit_paged': (13571, '5141aa9bf50d8ed123ce76e55492be7ecfb75c5de6f77462d3efc41df1dc56f2'),
     'review_docx_work': (34659, '2bec36643fc943b785b6cc3b49eecfe33869c83df4ba02f8e33ec44efab98949'),
     'review_passage': (24563, '1144d529e70bfb96535ddbff32bcda71e44887f5b4aab976d334bb380f879822'),
     'review_section': (40471, 'e24dbb1d542595143be17af30b5ade54fced0d7f965f83537c43f1b95b1e1c02'),
@@ -58,7 +56,7 @@ EXPECTED_SURFACE_DIGESTS: dict[str, tuple[int, str]] = {
     'search_scripture': (2644, '8b7aae5fa39ad84e4c6dbc30c0b7399157573c389d857f9d171f972f61924c05'),
     'search_split': (4028, '735a06eabcddf9b9902fb43129e4d4e7d46d6f35f39306da830f297b33706d71'),
     'search_table': (4758, '910cab019396fb7f88b552637dfbdbd92364ad879a1a2fc49d4d61c8c2999230'),
-    'selection_span': (6582, 'b9ac55b691b627c38dd5145c6ffd7cede83ab016d9e9326a0fecbd67c39c1c7b'),
+    'selection_span': (6872, 'e8ad55f0fcaa06524b7f312a65d814c3fc4c4b4ce9168f245c8918b2408ee45f'),
 }
 
 W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'

@@ -10,6 +10,8 @@ from urllib.parse import unquote, urlsplit
 import xml.etree.ElementTree as ET
 import zipfile
 
+from .block_records import FORBIDDEN_PAGE_LABEL_RE
+
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
@@ -446,9 +448,22 @@ class _Epub:
     def __init__(self, package: _Package, output: _Output):
         self.package, self.out = package, output
         self.note_targets: set[tuple[str, str]] = set()
-        self.page_labels: dict[tuple[str, str], str] = {}
+        self.page_labels: dict[tuple[str, str | None], str] = {}
         self.positions: dict[str, int] = {}
         self.media_types: dict[str, str] = {}
+
+    def _apply_page_label(self, label: str | None) -> str | None:
+        if not label:
+            self.out.page = None
+            return None
+        if FORBIDDEN_PAGE_LABEL_RE.search(label):
+            self.out.warn(
+                f"Ignored EPUB page marker '{label}' that names an index or layout position rather than a printed page."
+            )
+            self.out.page = None
+            return None
+        self.out.page = label
+        return label
 
     def location(self, member: str, node: ET.Element, inherited_id: str | None) -> dict:
         result = {"member": member, "element_ordinal": self.positions[member]}
@@ -473,6 +488,19 @@ class _Epub:
                 label = label or self.page_labels.get((member, element_id))
                 tokens.append({"page": label, "element_id": element_id})
                 return
+            own_id = element.get("id") or element.get(XML_ID)
+            if own_id and (member, own_id) in self.page_labels:
+                mapped_label = self.page_labels[(member, own_id)]
+                is_empty_target = (
+                    tag not in ("img", "image", "svg")
+                    and not (tag == "a" and element.get("href"))
+                    and len(element) == 0
+                    and _normalized(element.text or "") in ("", mapped_label)
+                )
+                if is_empty_target:
+                    tokens.append({"page": mapped_label, "element_id": own_id})
+                    return
+                tokens.append({"page_set": mapped_label, "element_id": own_id})
             nested_block = element is not node and tag in HTML_BLOCKS
             if nested_block:
                 tokens.append("\n")
@@ -523,7 +551,11 @@ class _Epub:
                 continue
             text = "".join(segment)
             text = text.strip(" \t\r\n") if not preserve else text.strip("\r\n")
-            if text or (number == 0 and (images or refs)):
+            if not text and "page_set" in token:
+                self._apply_page_label(token["page_set"])
+                segment = []
+                continue
+            if text or ("end" in token and number == 0 and (images or refs)):
                 block = self.out.emit(kind if text else "image", text,
                                       dict(locator, segment=number) if number else locator,
                                       level=level, note_refs=refs, image_refs=images, links=links,
@@ -532,15 +564,17 @@ class _Epub:
                     block["is_boilerplate"] = True
                 number += 1
             segment = []
+            if "page_set" in token:
+                self._apply_page_label(token["page_set"])
             if "page" in token:
-                self.out.page = token["page"] or None
+                valid_label = self._apply_page_label(token["page"])
                 page_loc = dict(locator)
                 if token["element_id"]:
                     page_loc["element_id"] = token["element_id"]
-                if token["page"]:
-                    page_loc["page"] = token["page"]
+                if valid_label:
+                    page_loc["page"] = valid_label
                 self.out.emit("pagebreak", token["page"] or "", page_loc,
-                              printed_page=bool(token["page"]), supplemental=supplemental)
+                              printed_page=bool(valid_label), supplemental=supplemental)
 
     def table(self, node: ET.Element, member: str, inherited_id: str | None,
               supplemental: bool, note_id: str | None) -> None:
@@ -573,7 +607,10 @@ class _Epub:
         if tag in IGNORED_HTML:
             return
         self.positions[member] += 1
-        element_id = node.get("id") or node.get(XML_ID) or inherited_id
+        own_id = node.get("id") or node.get(XML_ID)
+        element_id = own_id or inherited_id
+        if own_id and not _is_page(node) and (member, own_id) in self.page_labels and _local(node.tag) in HTML_BLOCKS:
+            self._apply_page_label(self.page_labels[(member, own_id)])
         if _is_note(node):
             note_id = element_id
         poem = poem or bool(re.search(r"(?:^|[\s_-])(poem|poetry|stanza|verse)(?:$|[\s_-])", node.get("class", ""), re.I))
@@ -626,6 +663,7 @@ class _Epub:
         if "META-INF/encryption.xml" in self.package.names:
             self.out.warn("EPUB encryption metadata is present; encrypted content is not decrypted.")
         documents, order, metadata_packages = {}, [], []
+        ncx_members: list[str] = []
         for rf in roots:
             opf = _resolve("", rf.get("full-path", ""))["member"]
             package = self.package.xml(opf)
@@ -653,11 +691,18 @@ class _Epub:
                 self.media_types[member] = media
                 if media.startswith("image/"):
                     self.out.image(member, media_type=media)
+                if media == "application/x-dtbncx+xml" and member in self.package.names and member not in ncx_members:
+                    ncx_members.append(member)
                 if media in ("application/xhtml+xml", "text/html"):
                     if member not in self.package.names:
                         self.out.warn(f"Missing EPUB text member: {member}")
                         continue
                     documents.setdefault(member, self.package.xml(member))
+            toc_id = spine.get("toc")
+            if toc_id and toc_id in items:
+                _, toc_target = items[toc_id]
+                if toc_target and toc_target["member"] in self.package.names and toc_target["member"] not in ncx_members:
+                    ncx_members.append(toc_target["member"])
             for ref in spine.findall(OPF + "itemref"):
                 _require(ref.get("idref") in items, "Missing EPUB spine item")
                 item, target = items[ref.get("idref")]
@@ -676,12 +721,43 @@ class _Epub:
                 element_id = node.get("id") or node.get(XML_ID)
                 if element_id and _is_note(node):
                     self.note_targets.add((member, element_id))
-                if _local(node.tag) == "nav" and "page-list" in _html_types(node):
+                if _local(node.tag) == "nav" and (_html_types(node) & {"page-list", "doc-pagelist"}):
                     for link in node.iter():
                         if _local(link.tag) == "a" and link.get("href"):
                             target = _resolve(member, link.get("href"))
-                            if target and target.get("element_id"):
-                                self.page_labels[(target["member"], target["element_id"])] = _normalized("".join(link.itertext()))
+                            label = _normalized("".join(link.itertext()))
+                            if target and label:
+                                self.page_labels.setdefault((target["member"], target.get("element_id")), label)
+        for ncx_member in ncx_members:
+            try:
+                ncx_doc = self.package.xml(ncx_member)
+            except ExtractionError as exc:
+                msg = str(exc)
+                if "Invalid XML in" in msg or "Missing package member:" in msg:
+                    self.out.warn(
+                        f"Optional NCX page list in {ncx_member} could not be parsed ({msg}); "
+                        "continuing without NCX page markers."
+                    )
+                    continue
+                raise
+            for page_list in (n for n in ncx_doc.iter() if _local(n.tag) == "pageList"):
+                for page_target in (n for n in page_list if _local(n.tag) == "pageTarget"):
+                    label_text = ""
+                    content_src = ""
+                    for child in page_target:
+                        local_tag = _local(child.tag)
+                        if local_tag == "navLabel":
+                            text_node = next((n for n in child if _local(n.tag) == "text"), None)
+                            if text_node is not None:
+                                label_text = _normalized("".join(text_node.itertext()))
+                        elif local_tag == "content" and child.get("src"):
+                            content_src = child.get("src", "")
+                    if not label_text:
+                        label_text = _normalized(page_target.get("value") or "")
+                    if content_src and label_text:
+                        target = _resolve(ncx_member, content_src)
+                        if target:
+                            self.page_labels.setdefault((target["member"], target.get("element_id")), label_text)
         for member, supplemental in order:
             if member not in documents:
                 if self.media_types.get(member, "").startswith("image/"):
@@ -693,6 +769,8 @@ class _Epub:
             _require(body is not None, f"Missing XHTML body: {member}")
             if supplemental:
                 self.out.headings, self.out.page = [], None
+            if (member, None) in self.page_labels:
+                self._apply_page_label(self.page_labels[(member, None)])
             self.positions[member] = 0
             self.walk(body, member, supplemental=supplemental)
         self.out.metadata.update(packages=metadata_packages, spine_members=[m for m, extra in order if not extra],

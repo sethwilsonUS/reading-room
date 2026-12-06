@@ -29,7 +29,7 @@ PDF page labels (`/PageLabels`) and detected printed folios are stored as unveri
 
 Source structure and contributor detection retain uncertainty. A detector supported by one book's byline pattern is not a universal authorship rule. Missing or ambiguous metadata does not make otherwise healthy text unavailable.
 
-Citations are drafts. They do not invent page numbers from extraction ordinals, silently credit anthology editors as authors, or treat a related format's ISBN as proof of edition equivalence. Resolve warnings against the copy you actually used and follow your required citation style.
+Citations are drafts. They follow the locator ladder (printed page, then standard reference, then chapter or section), explain in warnings which rung was used and why, label same-edition page witnesses distinctly from source page markers, and reject witnesses from a different edition. They do not invent page numbers from extraction ordinals, silently credit anthology editors as authors, or treat a related format's ISBN as proof of edition equivalence. Resolve warnings against the copy you actually used and follow your required citation style.
 
 Saved selections and old passage links rely on identifiable source text. Changed source bytes may leave a correction or selection unresolved. Preserving uncertainty is preferable to transferring it to a nearby passage by guesswork.
 

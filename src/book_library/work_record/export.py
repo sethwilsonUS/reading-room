@@ -207,7 +207,15 @@ def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str, str]]:
         'locator': 'Citation locator',
         'locator_type': 'Locator type',
         'locator_origin': 'Locator source',
+        'locator_rung': 'Locator rung',
         'printed_page': 'Printed page',
+        'page_witness_id': 'Page witness ID',
+        'page_witness_identity': 'Page witness identity',
+        'page_witness_kind': 'Page witness type',
+        'page_witness_edition_evidence': 'Page witness edition evidence',
+        'page_witness_checked_by': 'Page witness checked by',
+        'page_witness_checked_at': 'Page witness check date',
+        'page_witness_page': 'Witnessed printed page',
         'usage_location': 'Source context',
         'unresolved_target': 'Unresolved target reference',
         'attribution': 'Attribution',
@@ -998,10 +1006,13 @@ def _project_cli_activity_summary(
 def _locator_suffix_parts(details: dict[str, Any]) -> list[tuple[str | tuple[str, ...] | None, str]]:
     printed_page = normalize_redactable_text(str(details.get('printed_page') or ''))
     locator = normalize_redactable_text(str(details.get('locator') or ''))
+    locator_origin = normalize_redactable_text(str(details.get('locator_origin') or ''))
     if printed_page:
         keys: str | tuple[str, ...] = (
             ('printed_page', 'locator') if locator == printed_page else 'printed_page'
         )
+        if locator_origin == 'page_witness':
+            return [(None, ' (p. '), (keys, printed_page), (None, ' via page witness)')]
         return [(None, ' (p. '), (keys, printed_page), (None, ')')]
     if locator:
         return [(None, ' ('), ('locator', locator), (None, ')')]

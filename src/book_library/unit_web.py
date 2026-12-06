@@ -7,6 +7,8 @@ from urllib.parse import quote, urlencode
 from fastapi import HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
 
+from .citation_web import load_target_witnesses, parse_witness_revoke_fields
+from .page_witness import witness_payload_from_fields
 from .project_web import optional_project_choices
 from .projects import ProjectNotFoundError
 from .work_record import WorkRecordIntegrityError
@@ -209,20 +211,22 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
             projects_error=projects_error,
         )
 
-    async def citation_page(request, scope, target_id, locator=None, *, message=''):
-        citation = await call('cite_unit' if scope == 'unit' else 'cite_selection', identifier(target_id), locator=locator)
+    async def citation_page(request, scope, target_id, locator=None, *, message='', witness_saved=False, witness_revoked=False):
+        clean_target = identifier(target_id)
+        citation = await call('cite_unit' if scope == 'unit' else 'cite_selection', clean_target, locator=locator)
         multiple_components = False
         if scope == 'selection':
-            selection = await call('selection', target_id)
+            selection = await call('selection', clean_target)
             title = selection.get('title') or 'Selected source text'
-            back = '/units/' + quote(selection['unit_id'], safe='') + '?' + urlencode({'selection': target_id})
+            back = '/units/' + quote(selection['unit_id'], safe='') + '?' + urlencode({'selection': clean_target})
             multiple_components = bool(citation.get('component_citations') or citation.get('metadata_scope') == 'mixed')
         else:
-            unit = (await call('read_unit', target_id, max_chars=500))['unit']
-            title, back = unit['title'], '/units/' + quote(target_id, safe='')
+            unit = (await call('read_unit', clean_target, max_chars=500))['unit']
+            title, back = unit['title'], '/units/' + quote(clean_target, safe='')
             if hasattr(library, 'unit_has_multiple_components'):
-                multiple_components = bool(await call('unit_has_multiple_components', target_id))
+                multiple_components = bool(await call('unit_has_multiple_components', clean_target))
         projects, projects_error = await optional_project_choices(library, call)
+        active_witness, witness_history = await load_target_witnesses(library, call, scope, clean_target)
         return page(
             request,
             'unit_citation.html',
@@ -230,7 +234,7 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
             nav='books',
             citation=citation,
             scope=scope,
-            target_id=target_id,
+            target_id=clean_target,
             target_title=title,
             back_url=back,
             locator=locator or {},
@@ -238,15 +242,19 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
             projects=projects,
             projects_error=projects_error,
             message=message,
+            page_witness=active_witness,
+            witness_history=witness_history,
+            witness_saved=witness_saved,
+            witness_revoked=witness_revoked,
         )
 
     @app.get('/cite/unit/{unit_id}')
-    async def cite_unit(request: Request, unit_id: str):
-        return await citation_page(request, 'unit', unit_id)
+    async def cite_unit(request: Request, unit_id: str, witness_saved: bool = False, witness_revoked: bool = False):
+        return await citation_page(request, 'unit', unit_id, witness_saved=witness_saved, witness_revoked=witness_revoked)
 
     @app.get('/cite/selection/{selection_id}')
-    async def cite_selection(request: Request, selection_id: str):
-        return await citation_page(request, 'selection', selection_id)
+    async def cite_selection(request: Request, selection_id: str, witness_saved: bool = False, witness_revoked: bool = False):
+        return await citation_page(request, 'selection', selection_id, witness_saved=witness_saved, witness_revoked=witness_revoked)
 
     @app.get('/api/cite/unit/{unit_id}')
     async def api_cite_unit(unit_id: str):
@@ -255,6 +263,38 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
     @app.get('/api/cite/selection/{selection_id}')
     async def api_cite_selection(selection_id: str):
         return await call('cite_selection', identifier(selection_id))
+
+    @app.post('/cite/{scope}/{target_id}/page-witness')
+    async def record_target_witness(request: Request, scope: str, target_id: str):
+        if scope not in ('unit', 'selection'):
+            raise HTTPException(404, 'Unknown citation scope.')
+        clean_target = identifier(target_id)
+        data = await form(request)
+        payload = witness_payload_from_fields(data, target_scope=scope, target_id=clean_target)
+        try:
+            await call('record_page_witness', payload)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return RedirectResponse(
+            '/cite/' + scope + '/' + quote(clean_target, safe='') + '?witness_saved=true#citation-location',
+            status_code=303,
+        )
+
+    @app.post('/cite/{scope}/{target_id}/page-witness/revoke')
+    async def revoke_target_witness(request: Request, scope: str, target_id: str):
+        if scope not in ('unit', 'selection'):
+            raise HTTPException(404, 'Unknown citation scope.')
+        clean_target = identifier(target_id)
+        data = await form(request)
+        witness_id, reason, req_id = parse_witness_revoke_fields(data, identifier)
+        try:
+            await call('revoke_page_witness', witness_id, reason=reason, request_id=req_id, target_scope=scope, target_id=clean_target)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return RedirectResponse(
+            '/cite/' + scope + '/' + quote(clean_target, safe='') + '?witness_revoked=true#citation-location',
+            status_code=303,
+        )
 
     @app.post('/cite/{scope}/{target_id}/preview')
     async def preview_citation(request: Request, scope: str, target_id: str):

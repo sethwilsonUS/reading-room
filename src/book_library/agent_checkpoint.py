@@ -719,6 +719,8 @@ _WORK_RECORD_DETAIL_PROSE_FIELDS: tuple[str, ...] = (
     'description',
     'excerpt',
     'text',
+    'page_witness_edition_evidence',
+    'page_witness_identity',
 )
 
 
@@ -1504,7 +1506,23 @@ class AgentCheckpoint:
         {
             'No fixed page marker is available. This citation uses the indexed section heading; verify that heading in the source before submission.',
             'No reliable page or section locator is recorded. Extraction blocks and Word layout pages are not scholarly page numbers.',
+            'Ignored an EPUB page marker that refers to an index or layout position rather than a printed page.',
             'Ignored a PDF page label that refers to a PDF page index or layout position rather than a printed page.',
+            'A previously recorded page witness for this target does not match the current source file version and was not applied.',
+            'A previously recorded page witness no longer matches the current edition metadata and was not applied.',
+            'An active page witness exists on the root section only and was not stretched across subordinate sections in this unit; record a unit-level page witness if one edition covers the whole unit.',
+            'This passage includes unlabelled text or an ignored layout marker alongside explicit EPUB page markers; printed page coverage is incomplete and requires verification before submission.',
+            'Recorded page witnesses could not be loaded; verify page witness state before relying on this locator.',
+            'Previewing a non-page locator while printed page evidence is available on this source; prefer printed pages when available.',
+            'Locator rung 1 (printed page): uses verified printed page curation checked against this edition.',
+            'Locator rung 1 (printed page): uses explicit source page markers from this copy, rather than extraction ordinals or reflowed screen positions.',
+            'Locator rung 1 (printed page): uses a recorded same-edition page witness rather than source page markers in this copy; verify the witness identity, edition evidence, and check date before submission.',
+            'Locator rung 1 (printed page, pending verification): uses unverified PDF printed page evidence rather than raw PDF page indices.',
+            'Locator rung 1 (printed page, unverified): uses an unverified printed page candidate; verify against the source copy or a same-edition page witness.',
+            'Locator rung 2 (standard reference): no printed page markers or page witness are available for this copy, so this citation uses an edition-independent standard reference.',
+            'Locator rung 2 (standard reference, unverified): no printed page markers or page witness are available for this copy; verify this standard reference against the source text and numbering convention before submission.',
+            'Locator rung 3 (chapter or section): neither a printed page (or page witness) nor a standard reference is available for this copy, so this citation falls back to chapter or section identification.',
+            'Locator rung unavailable: no printed page, page witness, standard reference, or chapter/section heading is available. Extraction ordinals and reflowed screen positions are never used as citation locators.',
             'Printed page locator comes from PDF page labels and is pending verification against the source copy before submission.',
             'Printed page locator comes from detected printed folios and is pending verification against the source copy before submission.',
             'Printed page locator comes from PDF page labels and detected printed folios and is pending verification against the source copy before submission.',
@@ -2647,10 +2665,18 @@ class AgentCheckpoint:
                 if isinstance(container.get('source_identity'), dict)
                 else None,
             ):
-                if isinstance(loc, dict) and isinstance(loc.get('evidence'), str):
-                    if loc['evidence']:
-                        any_clipped = True
-                    loc['evidence'] = ''
+                if isinstance(loc, dict):
+                    if isinstance(loc.get('evidence'), str):
+                        if loc['evidence']:
+                            any_clipped = True
+                        loc['evidence'] = ''
+                    witness = loc.get('witness')
+                    if isinstance(witness, dict):
+                        for wfield in ('edition_evidence', 'notes'):
+                            if isinstance(witness.get(wfield), str):
+                                if witness[wfield]:
+                                    any_clipped = True
+                                witness[wfield] = ''
             provenance = container.get('provenance')
             if isinstance(provenance, dict):
                 for prov in provenance.values():
@@ -2729,6 +2755,10 @@ class AgentCheckpoint:
                 ):
                     if isinstance(loc, dict):
                         _clip_field(loc, 'evidence')
+                        witness = loc.get('witness')
+                        if isinstance(witness, dict):
+                            _clip_field(witness, 'edition_evidence')
+                            _clip_field(witness, 'notes')
                 provenance = container.get('provenance')
                 if isinstance(provenance, dict):
                     for prov in provenance.values():
@@ -4657,4 +4687,65 @@ class AgentCheckpoint:
                     should_scrub = decision.excerpt_bounded
                 scrubbed.append(self._scrub_structure_excerpts(report) if should_scrub else report)
             structure[list_key] = scrubbed
+        return result
+
+    def apply_witness_bounds(
+        self,
+        witnesses: list[dict[str, Any]],
+        *,
+        work_used_chars: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
+        """Enforce per-work policy and cumulative per-work excerpt bounds on `library page-witness list`."""
+        budget = work_used_chars if work_used_chars is not None else {}
+        bounded_list: list[dict[str, Any]] = []
+        any_bounded = False
+        bound_reasons: list[str] = []
+        for item in witnesses:
+            entry = copy.deepcopy(item)
+            work_id = entry.get('work_id')
+            if isinstance(work_id, str) and work_id.strip():
+                wid = work_id.strip()
+                decision = self.resolve_source_policy(wid)
+            else:
+                raise PolicyStateError(
+                    'Refused agent page-witness list because a witness record is missing its work_id.'
+                )
+            if decision.excerpt_bounded:
+                if decision.max_excerpt_chars is not None:
+                    remaining = max(0, decision.max_excerpt_chars - budget.get(wid, 0))
+                    clipped, used = _clip_text_fields_in_budget(
+                        entry,
+                        ('edition_evidence', 'notes', 'revocation_reason'),
+                        remaining,
+                    )
+                    budget[wid] = budget.get(wid, 0) + used
+                else:
+                    clipped = False
+                entry['bounded'] = True
+                entry['bound_reason'] = decision.bound_reason
+                entry['bound_scope'] = decision.bound_scope
+                entry['source_permission'] = decision.source_permission
+                entry['max_excerpt_chars'] = decision.max_excerpt_chars
+                any_bounded = True
+                if clipped or decision.bound_reason:
+                    if decision.bound_reason and decision.bound_reason not in bound_reasons:
+                        bound_reasons.append(decision.bound_reason)
+            else:
+                entry['bounded'] = False
+                entry['source_permission'] = decision.source_permission
+            bounded_list.append(entry)
+        result: dict[str, Any] = {
+            'witnesses': bounded_list,
+            'count': len(bounded_list),
+            'bounded': any_bounded,
+            'bound_reason': (
+                bound_reasons[0]
+                if len(bound_reasons) == 1
+                else (
+                    'One or more page witnesses belong to bounded or local-only sources; witness prose was bounded per policy.'
+                    if any_bounded
+                    else None
+                )
+            ),
+        }
         return result

@@ -242,10 +242,10 @@ test('selection exposes a quotation receipt and resolves deterministically in th
   await expect(page.getByRole('heading', { level: 2, name: 'Receipt resolved' })).toBeVisible();
   await expect(page.locator('blockquote.selection-quotation')).toHaveText('Copper birds');
 
-  const accessibility = await new AxeBuilder({ page })
+  const receiptAccessibility = await new AxeBuilder({ page })
     .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
     .analyze();
-  expect(accessibility.violations.map((v) => `${v.id}: ${v.description}`)).toEqual([]);
+  expect(receiptAccessibility.violations.map((v) => `${v.id}: ${v.description}`)).toEqual([]);
   const mainAccessibility = await new AxeBuilder({ page }).include('#main').analyze();
   expect(mainAccessibility.violations.map((v) => `${v.id}: ${v.description}`)).toEqual([]);
 
@@ -256,4 +256,74 @@ test('selection exposes a quotation receipt and resolves deterministically in th
   await page.getByRole('button', { name: 'Resolve receipt' }).click();
   await expect(page.getByRole('heading', { level: 2, name: 'Receipt unresolved' })).toBeVisible();
   await expect(page.getByRole('status').first()).toContainText('unresolved');
+});
+
+test('page witness records same-edition printed page, rejects different edition, reflows at 200% zoom, and revokes cleanly', async ({
+  page,
+  request,
+}) => {
+  const initial = await source(request);
+  await page.goto(`/cite/${initial.hit.id}`);
+  await expect(page.getByRole('heading', { name: 'Cite this passage.' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Locator ladder and provenance' })).toBeVisible();
+
+  await page
+    .getByText('Record a same-edition page witness (Logos, search-inside, or print copy)')
+    .click();
+  await page.getByLabel('Witnessed printed page', { exact: true }).fill('142');
+  await page
+    .getByLabel('Witness identity (for example, Logos Bible Software or Publisher Search Inside)')
+    .fill('Logos Bible Software');
+  await page.getByLabel('Witness type', { exact: true }).selectOption('logos');
+  await page
+    .getByLabel('Same-edition evidence (required)')
+    .fill('Verified matching 2024 synthetic edition text.');
+  await page.getByLabel('Checked by', { exact: true }).fill('Browser Reviewer');
+  await page.getByLabel('Check date (YYYY-MM-DD, optional)', { exact: true }).fill('2026-12-05');
+
+  // Submitting without confirming same-edition checkbox must be rejected clearly
+  await page.getByRole('button', { name: 'Record page witness' }).click();
+  await expect(page.getByRole('alert').filter({ hasText: /different edition/i })).toBeVisible();
+
+  // Confirm same-edition checkbox and record cleanly
+  await page
+    .getByRole('checkbox', {
+      name: /I confirmed this witness is the same edition as this source copy/i,
+    })
+    .check();
+  await page.getByRole('button', { name: 'Record page witness' }).click();
+
+  await expect(
+    page.getByRole('heading', {
+      name: 'Recorded page witness (distinct from source page markers)',
+    }),
+  ).toBeVisible();
+  await expect(page.locator('.locator-badge-witness')).toHaveText('Page witness');
+  await expect(
+    page.getByRole('textbox', { name: 'Full footnote or endnote — selectable text' }),
+  ).toHaveValue(/142/);
+
+  // 200% zoom reflow check (640px CSS viewport ~ 1280px at 200% zoom) with zero horizontal overflow
+  await page.setViewportSize({ width: 640, height: 800 });
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
+  );
+  expect(overflow).toBe(false);
+
+  const accessibility = await new AxeBuilder({ page })
+    .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+    .analyze();
+  expect(accessibility.violations.map((v) => `${v.id}: ${v.description}`)).toEqual([]);
+
+  // Revoke witness cleanly
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page
+    .getByLabel('Reason for revoking page witness (optional)', { exact: true })
+    .fill('Cleanup after browser test.');
+  await page.getByRole('button', { name: 'Revoke page witness' }).click();
+  await expect(
+    page.getByRole('heading', {
+      name: 'Recorded page witness (distinct from source page markers)',
+    }),
+  ).toHaveCount(0);
 });

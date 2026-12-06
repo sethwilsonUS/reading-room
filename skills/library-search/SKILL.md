@@ -233,8 +233,13 @@ chunk’s credit as the whole chapter’s credit. See [commands and curation](re
 for selection and receipt examples. Existing passage references remain supported through
 `library cite PASSAGE_ID --json`. Each citation operation returns a
 Chicago notes/bibliography full note, shortened note, and bibliography entry,
-with missing-field and locator warnings. Resolve those warnings from the actual
-edition before treating a draft citation as ready. Bibliographic completeness
+with missing-field and locator-ladder warnings (preferring printed page, then
+standard reference, then chapter or section—never extraction ordinals). Resolve
+those warnings from the actual edition before treating a draft citation as
+ready. When a copy lacks printed page markers, only an author-recorded
+same-edition page witness (`library page-witness record`) can establish a
+printed page; page witnesses are labeled distinctly from source page markers
+and different editions are rejected. Bibliographic completeness
 is separate from subject-profile completeness. Never replace a missing
 contributor, publisher, edition year, or printed page with a plausible guess.
 Keep chapter/poem authors, volume editors, and translators distinct; an
