@@ -50,14 +50,15 @@ local agent host:
    `LIBRARY_AGENT_NAME` in the session environment or pass `--project PROJECT_ID`
    and `--agent-name HOST_NAME` on `search`, `read`, `contents`, `read-unit`,
    `cite`, `cite-unit`, `cite-selection`, `create-selection`, `selection`,
-   `annotate`, `usage record`, and `usage list`. Explicit flags override
+   `annotate`, `quotation-check check`, `quotation-check acknowledgments`, `usage record`, and `usage list`. Explicit flags override
    environment variables when both are supplied, except that an active
    `LIBRARY_PROJECT` enforcing `forbid_all_ai` cannot be bypassed by passing a
    different `--project`.
    - `search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`,
      `cite-selection`, `create-selection`, `selection`, `selection resolve`,
-     `annotate` (`--origin codex --status provisional`), and `usage record`
-     automatically append attributed `ai_assistance` entries (and checkpoint
+     `annotate` (`--origin codex --status provisional`), `quotation-check check`,
+     and `usage record` automatically append attributed `ai_assistance` entries
+     (and checkpoint
      `agent_policy_refusal` entries) when the project's work record is enabled.
    - Exporting `LIBRARY_PROJECT` and `LIBRARY_AGENT_NAME` also binds `status`,
      `books`, `browse`, `book`, `project show`, `work-record show`,
@@ -78,7 +79,8 @@ local agent host:
      (`--offset`, `--cursor`, `--anchor`) and oversized `create-selection` calls
      refused. Top-level `bounded: true` / `bound_reason` markers appear on
      `search`, `read`, `read-unit`, `contents`, `cite*`, `create-selection`,
-     `selection`, `usage record`, `work-record show`, `correction show`, and
+     `selection`, `usage record`, `work-record show`, `correction show`,
+     `quotation-check check`, `quotation-check acknowledgments`, and
      `correction preview` (and on the refreshed `review` object from
      `correction set|evidence`); `status`, `books`/`browse`/`book`, `usage list`
      (per-item), and `project show` (nested `usage_entries`/`work_record`)
@@ -109,7 +111,7 @@ local agent host:
    `sync` without `--exact`, `focus set`, `taxonomy set`, `usage import`,
    `usage migrate-*` (`migrate-status`, `migrate-propose`, `migrate-validate`,
    `migrate-apply`, `migrate-rollback`),
-   `annotate` unless `--origin codex --status provisional`, and `correction`
+   `annotate` unless `--origin codex --status provisional`, `quotation-check acknowledge|unacknowledge`, and `correction`
    `unset|decide|recommendation|apply|discard|rebase` (or `--verified yes` /
    editing an already author-verified draft change). Only the author runs those
    directly without `--agent-name` or `LIBRARY_AGENT_NAME` set.

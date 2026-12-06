@@ -346,6 +346,15 @@ class ProjectData(Record):
     project: dict[str, JsonValue]
     usage_entries: list[dict[str, JsonValue]] = Field(default_factory=list)
     work_record: dict[str, JsonValue] = Field(default_factory=dict)
+    quotation_acknowledgments: list[dict[str, JsonValue]] = Field(default_factory=list)
+    message: str = ""
+    error: str = ""
+
+
+class QuotationCheckData(Record):
+    project: dict[str, JsonValue]
+    acknowledgments: list[dict[str, JsonValue]] = Field(default_factory=list)
+    report: dict[str, JsonValue] | None = None
     message: str = ""
     error: str = ""
 
@@ -514,6 +523,11 @@ class ProjectPage(Page):
     data: ProjectData
 
 
+class QuotationCheckPage(Page):
+    page: Literal["quotation_check"]
+    data: QuotationCheckData
+
+
 class StatusPage(Page):
     page: Literal["status"]
     data: StatusData
@@ -541,6 +555,7 @@ UiPage = Annotated[Union[
     IntakeListPage, IntakeDetailPage, TaxonomyPage, TaxonomyBooksPage,
     TaxonomyTermPage, FocusesPage, FocusPage, FocusBooksPage, MetadataPage,
     HistoryPage, ProjectsPage, CoursePage, SeriesPage, ProjectPage,
+    QuotationCheckPage,
     StatusPage, EvaluationPage, IllustrationPage, ErrorPage,
 ], Field(discriminator="page")]
 PAGE_ADAPTER = TypeAdapter(UiPage)
@@ -572,6 +587,14 @@ class WorkRecordActivityResponse(BaseModel):
     target_id: str
     message: str
     entry: dict[str, JsonValue] | None = None
+
+
+class QuotationCheckAckResponse(BaseModel):
+    ok: bool
+    message: str
+    acknowledgment: dict[str, JsonValue] | None = None
+    acknowledgments: list[dict[str, JsonValue]] = Field(default_factory=list)
+    work_record_entry: dict[str, JsonValue] | None = None
 
 
 UiResponse = Union[UiPage, UiRedirect]

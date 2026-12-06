@@ -1892,11 +1892,13 @@ function ProjectDetailContent({
   project,
   usageEntries,
   workRecord,
+  quotationAcknowledgments,
   s,
 }: {
   project: JsonObject;
   usageEntries: JsonObject[];
   workRecord: JsonObject;
+  quotationAcknowledgments: JsonObject[];
   s: ReturnType<typeof useProjectsPage>;
 }) {
   const projectId = text(project.id);
@@ -2058,6 +2060,26 @@ function ProjectDetailContent({
         </form>
       </section>
 
+      <section className="projects-section" aria-labelledby="project-quotation-check-heading">
+        <h2 id="project-quotation-check-heading">Quotation check</h2>
+        <p>
+          Check a .docx (body and footnotes, including unlinked Zotero citations), Markdown, or
+          plain-text draft against matched sources using the citation locator ladder.
+        </p>
+        <p className="hint">
+          Active discrepancy acknowledgments for this Project:{' '}
+          <strong>{quotationAcknowledgments.length}</strong>.
+        </p>
+        <p>
+          <Link
+            className="button"
+            to={`/projects/${encodeURIComponent(projectId)}/quotation-check`}
+          >
+            Check draft quotations
+          </Link>
+        </p>
+      </section>
+
       <WorkRecordSection
         key={projectId}
         project={project}
@@ -2136,6 +2158,7 @@ export function ProjectDetailPage() {
       project={project}
       usageEntries={records(s.data.usage_entries)}
       workRecord={object(s.data.work_record)}
+      quotationAcknowledgments={records(s.data.quotation_acknowledgments)}
       s={s}
     />
   );

@@ -2717,6 +2717,57 @@ class Library:
             include_revoked=include_revoked,
         )
 
+    def check_quotations(self,file_path=None,*,raw_bytes=None,text=None,fmt=None,filename='',project_id=None):
+        from .quotation_check import check_quotations
+        return check_quotations(
+            self,
+            file_path=file_path,
+            raw_bytes=raw_bytes,
+            text=text,
+            fmt=fmt,
+            filename=filename,
+            project_id=project_id,
+        )
+
+    def quotation_acknowledgments(self,project_id,*,include_revoked=False):
+        from .quotation_check import list_quotation_acknowledgments
+        return list_quotation_acknowledgments(
+            self,
+            project_id,
+            include_revoked=include_revoked,
+        )
+
+    def acknowledge_quotation_discrepancy(self,project_id,*,quote_text=None,quote_sha256=None,cited_locator=None,locator_sha256=None,issue_status,reason,draft_label='',source_work_id=None,source_passage_id=None,actor=None,producer='reading_room',request_id=None):
+        from .quotation_check import acknowledge_quotation_discrepancy
+        return acknowledge_quotation_discrepancy(
+            self,
+            project_id,
+            quote_text=quote_text,
+            quote_sha256=quote_sha256,
+            cited_locator=cited_locator,
+            locator_sha256=locator_sha256,
+            issue_status=issue_status,
+            reason=reason,
+            draft_label=draft_label,
+            source_work_id=source_work_id,
+            source_passage_id=source_passage_id,
+            actor=actor,
+            producer=producer,
+            request_id=request_id,
+        )
+
+    def revoke_quotation_acknowledgment(self,project_id,acknowledgment_id,*,reason='',actor=None,producer='reading_room',request_id=None):
+        from .quotation_check import revoke_quotation_acknowledgment
+        return revoke_quotation_acknowledgment(
+            self,
+            project_id,
+            acknowledgment_id,
+            reason=reason,
+            actor=actor,
+            producer=producer,
+            request_id=request_id,
+        )
+
     def bibliography_record(self,target_id):
         works,edits=self._effective(self._catalog())
         is_passage=False;section_id=None

@@ -52,6 +52,8 @@ const ENTRY_TYPE_LABELS: Record<string, string> = {
   read_aloud: 'Read-aloud session',
   selection_created: 'Selection created',
   quotation_verified: 'Quotation verified',
+  quotation_check_acknowledged: 'Quotation-check discrepancy acknowledged',
+  quotation_check_acknowledgment_revoked: 'Quotation-check acknowledgment reopened',
   citation_verified: 'Citation details verified',
   draft_snapshot: 'Draft snapshot',
   editorial_decision: 'Editorial decision',

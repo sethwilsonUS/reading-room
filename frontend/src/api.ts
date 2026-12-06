@@ -318,6 +318,59 @@ export async function apiSendToZotero(
   return parseZoteroSendResponse(payload);
 }
 
+export interface QuotationCheckAckResult {
+  ok: boolean;
+  message: string;
+  acknowledgment: JsonObject | null;
+  acknowledgments: JsonObject[];
+  work_record_entry: JsonObject | null;
+}
+
+function isPlainRecord(value: unknown): value is JsonObject {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+export async function apiQuotationAck(
+  path: string,
+  fields: Fields = {},
+  signal?: AbortSignal,
+): Promise<QuotationCheckAckResult> {
+  const response = await actionResponse(path, fields, signal);
+  const raw: unknown = await response.json();
+  if (signal?.aborted) {
+    throw new DOMException('The request was aborted.', 'AbortError');
+  }
+  if (!isPlainRecord(raw)) {
+    throw new ApiError('Unexpected quotation-check response from the library.', response.status);
+  }
+  if (typeof raw.ok !== 'boolean' || typeof raw.message !== 'string') {
+    throw new ApiError('Incomplete quotation-check response from the library.', response.status);
+  }
+  const rawAck = raw.acknowledgment;
+  if (rawAck !== null && rawAck !== undefined && !isPlainRecord(rawAck)) {
+    throw new ApiError('Invalid acknowledgment payload from the library.', response.status);
+  }
+  const rawList = raw.acknowledgments;
+  if (!Array.isArray(rawList) || rawList.some((entry) => !isPlainRecord(entry))) {
+    throw new ApiError('Invalid acknowledgments list from the library.', response.status);
+  }
+  const rawEntry = raw.work_record_entry;
+  if (rawEntry !== null && rawEntry !== undefined && !isPlainRecord(rawEntry)) {
+    throw new ApiError('Invalid work-record entry payload from the library.', response.status);
+  }
+  const acks: JsonObject[] = [];
+  for (const entry of rawList) {
+    if (isPlainRecord(entry)) acks.push(entry);
+  }
+  return {
+    ok: raw.ok,
+    message: raw.message,
+    acknowledgment: isPlainRecord(rawAck) ? rawAck : null,
+    acknowledgments: acks,
+    work_record_entry: isPlainRecord(rawEntry) ? rawEntry : null,
+  };
+}
+
 export async function apiDownload(
   path: string,
   fields: Fields,

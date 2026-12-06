@@ -3766,6 +3766,18 @@ def record_cli_project_activity(
             details['sent'] = bool(result.get('sent', False))
             details['status'] = _clip_line(result.get('status') or '', 60)
             details['items_sent'] = int(result.get('items_sent') or 0)
+    elif action == 'quotation-check':
+        entry_type = 'agent_action' if is_agent else 'author_action'
+        draft_name = _clip_line(ctx.get('draft_name') or result.get('draft_name') or 'Draft', 200)
+        total_q = result.get('total_quotations') if isinstance(result.get('total_quotations'), int) else 0
+        open_d = result.get('open_discrepancies_count') if isinstance(result.get('open_discrepancies_count'), int) else 0
+        summary = f'CLI ran quotation check on “{draft_name}” ({total_q} quotations, {open_d} open discrepancies).'
+        details = {
+            'cli_command': 'quotation-check',
+            'draft_name': draft_name,
+            'total_quotations': total_q,
+            'open_discrepancies_count': open_d,
+        }
         if 'bounded' in result:
             details['bounded'] = bool(result['bounded'])
     else:

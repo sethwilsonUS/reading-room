@@ -942,6 +942,11 @@ class AgentCheckpoint:
         elif command_name == 'usage_record':
             if eff['forbid_record_use']:
                 self._refuse_project_rule(command_name, 'forbid_record_use')
+        elif command_name in ('quotation-check', 'quotation-check check'):
+            if eff['forbid_search']:
+                self._refuse_project_rule(command_name, 'forbid_search')
+            if eff['forbid_reading']:
+                self._refuse_project_rule(command_name, 'forbid_reading')
 
     def resolve_search_engine(
         self,
@@ -4749,3 +4754,113 @@ class AgentCheckpoint:
             ),
         }
         return result
+
+    def apply_quotation_check_bounds(self, raw_report: dict[str, Any]) -> dict[str, Any]:
+        """Enforce per-work local-only and Project AI policy excerpt bounds on quotation-check reports."""
+        report = copy.deepcopy(raw_report)
+        items = report.get('items')
+        if not isinstance(items, list):
+            return report
+        any_bounded = False
+        bound_reasons: list[str] = []
+        budgets: dict[str, int] = {}
+
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            src = item.get('source_match')
+            if not isinstance(src, dict) or not isinstance(src.get('work_id'), str) or not src['work_id'].strip():
+                item['bounded'] = False
+                continue
+            wid = src['work_id'].strip()
+            decision = self.resolve_source_policy(wid)
+            if not decision.excerpt_bounded:
+                item['bounded'] = False
+                item['source_permission'] = decision.source_permission
+                continue
+            any_bounded = True
+            if decision.bound_reason and decision.bound_reason not in bound_reasons:
+                bound_reasons.append(decision.bound_reason)
+            if wid not in budgets:
+                budgets[wid] = decision.max_excerpt_chars if decision.max_excerpt_chars is not None else 0
+            remaining = budgets[wid]
+
+            wording = item.get('wording_check')
+            if isinstance(wording, dict) and isinstance(wording.get('matched_source_text'), str):
+                _, used = _clip_text_fields_in_budget(wording, ('matched_source_text',), remaining)
+                remaining = max(0, remaining - used)
+
+            loc_check = item.get('locator_check')
+            if isinstance(loc_check, dict):
+                src_loc = loc_check.get('source_locator')
+                if isinstance(src_loc, dict):
+                    _, used = _clip_text_fields_in_budget(src_loc, ('evidence',), remaining)
+                    remaining = max(0, remaining - used)
+                    witness = src_loc.get('witness')
+                    if isinstance(witness, dict):
+                        _, used = _clip_text_fields_in_budget(witness, ('edition_evidence', 'notes'), remaining)
+                        remaining = max(0, remaining - used)
+
+            quoted_in = item.get('quoted_in')
+            if isinstance(quoted_in, dict):
+                _, used = _clip_text_fields_in_budget(quoted_in, ('evidence',), remaining)
+                remaining = max(0, remaining - used)
+
+            budgets[wid] = remaining
+            item['bounded'] = True
+            item['bound_reason'] = decision.bound_reason
+            item['bound_scope'] = decision.bound_scope
+            item['source_permission'] = decision.source_permission
+            item['max_excerpt_chars'] = decision.max_excerpt_chars
+
+        report['bounded'] = any_bounded
+        report['bound_reason'] = (
+            bound_reasons[0]
+            if len(bound_reasons) == 1
+            else (
+                'One or more matched sources are bounded or local-only; returned source excerpts were bounded per policy.'
+                if any_bounded
+                else None
+            )
+        )
+        return report
+
+    def apply_quotation_acknowledgments_bounds(self, acknowledgments: list[dict[str, Any]]) -> dict[str, Any]:
+        """Enforce per-work policy and excerpt bounds on `library quotation-check acknowledgments`."""
+        bounded_list: list[dict[str, Any]] = []
+        any_bounded = False
+        bound_reasons: list[str] = []
+        for item in acknowledgments:
+            entry = copy.deepcopy(item)
+            work_id = entry.get('source_work_id')
+            if isinstance(work_id, str) and work_id.strip() and self._work_exists_in_catalog(work_id.strip()):
+                decision = self.resolve_source_policy(work_id.strip())
+                if decision.excerpt_bounded:
+                    max_chars = decision.max_excerpt_chars if decision.max_excerpt_chars is not None else 0
+                    _clip_text_fields_in_budget(entry, ('quote_excerpt',), max_chars)
+                    entry['bounded'] = True
+                    entry['bound_reason'] = decision.bound_reason
+                    entry['source_permission'] = decision.source_permission
+                    any_bounded = True
+                    if decision.bound_reason and decision.bound_reason not in bound_reasons:
+                        bound_reasons.append(decision.bound_reason)
+                else:
+                    entry['bounded'] = False
+                    entry['source_permission'] = decision.source_permission
+            else:
+                entry['bounded'] = False
+            bounded_list.append(entry)
+        return {
+            'acknowledgments': bounded_list,
+            'count': len(bounded_list),
+            'bounded': any_bounded,
+            'bound_reason': (
+                bound_reasons[0]
+                if len(bound_reasons) == 1
+                else (
+                    'One or more acknowledged items reference bounded or local-only sources; excerpts were bounded per policy.'
+                    if any_bounded
+                    else None
+                )
+            ),
+        }

@@ -245,6 +245,9 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             elif name in REDACTION_UI_JSON_SCHEMAS:
                 responses[413] = {"model": UiError, "description": "Request body too large"}
                 responses[415] = {"model": UiError, "description": "Unsupported request content type"}
+            elif name == "ui_run_quotation_check":
+                responses[413] = {"model": UiError, "description": "Submitted draft exceeds safety size limit"}
+                responses[415] = {"model": UiError, "description": "Unsupported request content type"}
             if name in {"ui_evaluation_judge", "ui_evaluation_refresh_candidates"}:
                 responses[409] = {"model": EvaluationPage | UiError}
             elif name == "ui_evaluation_add":
@@ -308,6 +311,10 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             ("/api/page-witnesses", "get"),
             ("/api/page-witnesses", "post"),
             ("/api/page-witnesses/{witness_id}/revoke", "post"),
+            ("/projects/{project_id}/quotation-check", "post"),
+            ("/api/ui/projects/{project_id}/quotation-check", "post"),
+            ("/api/projects/{project_id}/quotation-check/acknowledge", "post"),
+            ("/api/projects/{project_id}/quotation-check/revoke", "post"),
         ):
             op = schema.get("paths", {}).get(activity_path, {}).get(method)
             if isinstance(op, dict) and isinstance(op.get("responses"), dict):

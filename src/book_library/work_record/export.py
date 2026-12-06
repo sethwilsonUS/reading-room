@@ -1383,6 +1383,8 @@ def _entry_summary_segments(
     if has_detail_redaction and entry.entry_type in (
         'reading_marked',
         'quotation_verified',
+        'quotation_check_acknowledged',
+        'quotation_check_acknowledgment_revoked',
         'agent_quotation',
         'selection_created',
         'agent_selection',
@@ -1452,6 +1454,41 @@ def _entry_summary_segments(
                         entry.entry_id,
                         entry_map,
                     )
+            elif entry.entry_type == 'quotation_check_acknowledged':
+                draft_label = normalize_redactable_text(str(details.get('draft_label') or ''))
+                issue_status = str(details.get('issue_status') or '')
+                status_labels = {
+                    'not_in_library': 'Not in library',
+                    'embedded_quotation': 'Embedded quotation (“quoted in”)',
+                    'locator_mismatch': 'Locator mismatch',
+                    'wording_drift': 'Wording drift',
+                    'verified': 'Verified',
+                }
+                status_label = status_labels.get(issue_status, issue_status)
+                parts: list[tuple[str | None, str]] = [
+                    (None, f'Acknowledged quotation-check discrepancy ({status_label})'),
+                ]
+                if draft_label:
+                    parts.extend([(None, ' at '), ('draft_label', draft_label)])
+                parts.append((None, ' without verifying.'))
+                matched_proj = _project_template_parts(
+                    summary_text,
+                    parts,
+                    entry.entry_id,
+                    entry_map,
+                )
+            elif entry.entry_type == 'quotation_check_acknowledgment_revoked':
+                ack_id = normalize_redactable_text(str(details.get('acknowledgment_id') or ''))
+                matched_proj = _project_template_parts(
+                    summary_text,
+                    [
+                        (None, 'Reopened quotation-check discrepancy ('),
+                        ('acknowledgment_id', ack_id),
+                        (None, ').'),
+                    ],
+                    entry.entry_id,
+                    entry_map,
+                )
             elif entry.entry_type in ('quotation_verified', 'agent_quotation'):
                 if scope == 'selection':
                     first_key = 'unit_title' if unit_title else 'work_title'
