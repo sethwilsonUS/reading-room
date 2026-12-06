@@ -1102,7 +1102,7 @@ def test_pr35_regressions_cumulative_witness_budget_multifile_section_inheritanc
         'checked_by': 'Jordan Reviewer',
         'checked_at': '2026-12-05',
     })
-    lib_a.revoke_page_witness(w1['id'], reason='Revoked for multi-row budget test.')
+    lib_a.revoke_page_witness(w1['id'], reason='REVOCATION_REASON_' + ('R' * 400))
     lib_a.record_page_witness({
         'target_scope': 'section',
         'target_id': hit_1['section_id'],
@@ -1142,8 +1142,32 @@ def test_pr35_regressions_cumulative_witness_budget_multifile_section_inheritanc
     ])
     listed = cli.run(list_args)
     assert listed['count'] >= 2
-    total_chars = sum(len(w.get('edition_evidence', '')) + len(w.get('notes', '')) for w in listed['witnesses'])
+    total_chars = sum(
+        len(w.get('edition_evidence', ''))
+        + len(w.get('notes', ''))
+        + len(w.get('revocation_reason', ''))
+        for w in listed['witnesses']
+    )
     assert total_chars <= 100
+
+    # Zero-char excerpt budget clears edition_evidence, notes, and revocation_reason completely
+    from dataclasses import replace
+    from book_library.agent_checkpoint import resolve_agent_cli_checkpoint
+    cp_zero = resolve_agent_cli_checkpoint(
+        lib_a,
+        project_id=proj_a['id'],
+        agent_name='budget-agent',
+        command_name='page-witness list',
+    )
+    assert cp_zero is not None
+    orig_policy = cp_zero.resolve_source_policy(hit_1['work_id'])
+    cp_zero._source_cache[hit_1['work_id']] = replace(orig_policy, max_excerpt_chars=0)
+    zero_bounded = cp_zero.apply_witness_bounds(lib_a.page_witnesses(work_id=hit_1['work_id'], include_revoked=True))
+    assert zero_bounded['bounded'] is True
+    for w_row in zero_bounded['witnesses']:
+        assert w_row.get('edition_evidence', '') == ''
+        assert w_row.get('notes', '') == ''
+        assert w_row.get('revocation_reason', '') == ''
 
     # 2. Inherited multi-file section witness works for single-file passage, then turns stale if sibling file changes
     root_b = tmp_path / 'books_split'

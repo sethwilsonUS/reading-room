@@ -71,7 +71,13 @@ def _clean_locator(raw_locator):
     for list_key in ('source_labels', 'pdf_pages'):
         if isinstance(raw_locator.get(list_key), list):
             cleaned[list_key] = copy.deepcopy(raw_locator[list_key])
-    return cleaned or None
+    if not cleaned or (
+        cleaned.get('type') is None
+        and cleaned.get('value') is None
+        and not cleaned.get('display')
+    ):
+        return None
+    return cleaned
 
 
 def _merge_warnings(*warning_lists) -> list[str]:

@@ -784,7 +784,6 @@ describe('reading page behavior carried forward from server-rendered markup', ()
     }
   });
 
-<<<<<<< HEAD
   it('displays quotation receipt metadata on SelectionPage and resolves receipts cleanly on SelectionResolvePage', () => {
     const receipt = {
       receipt_id: 'receipt_abc123',

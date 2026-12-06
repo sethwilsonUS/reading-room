@@ -18412,6 +18412,9 @@
                           "$ref": "#/components/schemas/SelectionPage"
                         },
                         {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
                           "$ref": "#/components/schemas/CitationPage"
                         },
                         {
@@ -18487,6 +18490,7 @@
                           "read": "#/components/schemas/ReadPage",
                           "unit": "#/components/schemas/UnitPage",
                           "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
                           "citation": "#/components/schemas/CitationPage",
                           "unit_citation": "#/components/schemas/UnitCitationPage",
                           "bibliography": "#/components/schemas/BibliographyPage",
@@ -18577,6 +18581,9 @@
                           "$ref": "#/components/schemas/SelectionPage"
                         },
                         {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
                           "$ref": "#/components/schemas/CitationPage"
                         },
                         {
@@ -18652,6 +18659,7 @@
                           "read": "#/components/schemas/ReadPage",
                           "unit": "#/components/schemas/UnitPage",
                           "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
                           "citation": "#/components/schemas/CitationPage",
                           "unit_citation": "#/components/schemas/UnitCitationPage",
                           "bibliography": "#/components/schemas/BibliographyPage",
@@ -18795,6 +18803,9 @@
                           "$ref": "#/components/schemas/SelectionPage"
                         },
                         {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
                           "$ref": "#/components/schemas/CitationPage"
                         },
                         {
@@ -18870,6 +18881,7 @@
                           "read": "#/components/schemas/ReadPage",
                           "unit": "#/components/schemas/UnitPage",
                           "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
                           "citation": "#/components/schemas/CitationPage",
                           "unit_citation": "#/components/schemas/UnitCitationPage",
                           "bibliography": "#/components/schemas/BibliographyPage",
@@ -18960,6 +18972,9 @@
                           "$ref": "#/components/schemas/SelectionPage"
                         },
                         {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
                           "$ref": "#/components/schemas/CitationPage"
                         },
                         {
@@ -19035,6 +19050,7 @@
                           "read": "#/components/schemas/ReadPage",
                           "unit": "#/components/schemas/UnitPage",
                           "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
                           "citation": "#/components/schemas/CitationPage",
                           "unit_citation": "#/components/schemas/UnitCitationPage",
                           "bibliography": "#/components/schemas/BibliographyPage",
@@ -20710,6 +20726,9 @@
                           "$ref": "#/components/schemas/SelectionPage"
                         },
                         {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
                           "$ref": "#/components/schemas/CitationPage"
                         },
                         {
@@ -20785,6 +20804,7 @@
                           "read": "#/components/schemas/ReadPage",
                           "unit": "#/components/schemas/UnitPage",
                           "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
                           "citation": "#/components/schemas/CitationPage",
                           "unit_citation": "#/components/schemas/UnitCitationPage",
                           "bibliography": "#/components/schemas/BibliographyPage",
@@ -20875,6 +20895,9 @@
                           "$ref": "#/components/schemas/SelectionPage"
                         },
                         {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
                           "$ref": "#/components/schemas/CitationPage"
                         },
                         {
@@ -20950,6 +20973,7 @@
                           "read": "#/components/schemas/ReadPage",
                           "unit": "#/components/schemas/UnitPage",
                           "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
                           "citation": "#/components/schemas/CitationPage",
                           "unit_citation": "#/components/schemas/UnitCitationPage",
                           "bibliography": "#/components/schemas/BibliographyPage",
@@ -21084,6 +21108,9 @@
                           "$ref": "#/components/schemas/SelectionPage"
                         },
                         {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
                           "$ref": "#/components/schemas/CitationPage"
                         },
                         {
@@ -21159,6 +21186,7 @@
                           "read": "#/components/schemas/ReadPage",
                           "unit": "#/components/schemas/UnitPage",
                           "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
                           "citation": "#/components/schemas/CitationPage",
                           "unit_citation": "#/components/schemas/UnitCitationPage",
                           "bibliography": "#/components/schemas/BibliographyPage",
@@ -21249,6 +21277,9 @@
                           "$ref": "#/components/schemas/SelectionPage"
                         },
                         {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
                           "$ref": "#/components/schemas/CitationPage"
                         },
                         {
@@ -21324,6 +21355,7 @@
                           "read": "#/components/schemas/ReadPage",
                           "unit": "#/components/schemas/UnitPage",
                           "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
                           "citation": "#/components/schemas/CitationPage",
                           "unit_citation": "#/components/schemas/UnitCitationPage",
                           "bibliography": "#/components/schemas/BibliographyPage",

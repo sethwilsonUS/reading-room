@@ -4715,7 +4715,7 @@ class AgentCheckpoint:
                     remaining = max(0, decision.max_excerpt_chars - budget.get(wid, 0))
                     clipped, used = _clip_text_fields_in_budget(
                         entry,
-                        ('edition_evidence', 'notes'),
+                        ('edition_evidence', 'notes', 'revocation_reason'),
                         remaining,
                     )
                     budget[wid] = budget.get(wid, 0) + used

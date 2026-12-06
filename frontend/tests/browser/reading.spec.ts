@@ -326,5 +326,4 @@ test('page witness records same-edition printed page, rejects different edition,
       name: 'Recorded page witness (distinct from source page markers)',
     }),
   ).toHaveCount(0);
->>>>>>> 358f80b (Implement citation locator ladder and same-edition page witnesses)
 });
