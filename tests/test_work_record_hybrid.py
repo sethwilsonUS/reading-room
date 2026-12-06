@@ -723,6 +723,46 @@ def test_audit_regressions_summary_date_redactions_legacy_rollback_budget_whites
     assert 'CleanRevisedText44' in md_out
     assert 'CleanRevisedText44' in html_out
 
+    # Redacting details.note_category redacts both Work-note cards (confirmed & pending)
+    # and generated timeline summaries across Markdown and HTML exports.
+    pending_cat_note = store.add_work_note(
+        pid,
+        note_category='discussion',
+        text='Pending note with redacted category.',
+        note_date='2026-12-10',
+        actor=Actor.agent('codex'),
+    )
+    lib.redact_work_record_entry(
+        pid,
+        entry_id=edited_entry['entry_id'],
+        field='details.note_category',
+        start=0,
+        end=len('research'),
+        reason='Hide confirmed category',
+    )
+    lib.redact_work_record_entry(
+        pid,
+        entry_id=pending_cat_note.entry_id,
+        field='details.note_category',
+        start=0,
+        end=len('discussion'),
+        reason='Hide pending category',
+    )
+    md_cat = lib.export_work_record(pid, fmt='markdown')['content']
+    html_cat = lib.export_work_record(pid, fmt='html')['content']
+    assert '#### Work note (\\[Redacted by Author: Hide confirmed category\\]' in md_cat
+    assert '#### Pending Work note (\\[Redacted by Author: Hide pending category\\]' in md_cat
+    assert '[Redacted by Author: Hide confirmed category]' in html_cat
+    assert '[Redacted by Author: Hide pending category]' in html_cat
+    assert 'Revised Work note [research]' not in md_cat
+    assert 'Revised Work note [research]' not in html_cat
+    assert '[pending discussion]' not in md_cat
+    assert '[pending discussion]' not in html_cat
+    assert '#### Work note (Research' not in md_cat
+    assert '#### Pending Work note (Discussion' not in md_cat
+    assert 'Work note (Research' not in html_cat
+    assert 'Pending Work note (Discussion' not in html_cat
+
     # #11: multiline dismiss_work_note reason preserves newlines in details while collapsing in summary
     agent_note2 = store.add_work_note(
         pid,
@@ -833,3 +873,11 @@ def test_audit_regressions_summary_date_redactions_legacy_rollback_budget_whites
         encoding='utf-8',
     )
     assert store.verify('legacy_rec_01').valid is True
+
+    # Legacy work_note entries lacking note_id still export cleanly in Author's work.
+    from book_library.work_record import ExportContext
+    legacy_ctx = ExportContext(project_id='legacy_rec_01', project_title='Legacy Project')
+    legacy_md = store.export_markdown('legacy_rec_01', context=legacy_ctx)
+    legacy_html = store.export_html('legacy_rec_01', context=legacy_ctx)
+    assert 'Legacy unstructured note' in legacy_md.split('## AI assistance')[0]
+    assert 'Legacy unstructured note' in legacy_html.split('id="ai-assistance-heading"')[0]

@@ -1474,17 +1474,28 @@ def _entry_summary_segments(
                 next((line for line in normalize_redactable_text(raw_text).split('\n') if line.strip()), '').split()
             )
             if entry.entry_type == 'work_note':
-                prefix = f'[pending {raw_cat}] ' if entry.actor.kind == 'agent' else f'[{raw_cat}] '
+                cat_lead = '[pending ' if entry.actor.kind == 'agent' else '['
+                prefix = f'{cat_lead}{raw_cat}] '
                 source_part = f' ({raw_source})' if raw_source else ''
             elif entry.entry_type == 'work_note_confirmed':
-                prefix = f'Confirmed Work note [{raw_cat}] '
+                cat_lead = 'Confirmed Work note ['
+                prefix = f'{cat_lead}{raw_cat}] '
                 source_part = ''
             else:
-                prefix = f'Revised Work note [{raw_cat}] '
+                cat_lead = 'Revised Work note ['
+                prefix = f'{cat_lead}{raw_cat}] '
                 source_part = f' ({raw_source})' if raw_source else ''
             expected = _clip_summary_expected(f'{prefix}{raw_date}{source_part}: {first_line}')
             if summary_text == expected:
                 matched_hybrid = []
+                matched_hybrid.extend(
+                    _project_linear_redactions(
+                        entry_map.get((entry.entry_id, 'details.note_category'), []),
+                        offset=len(cat_lead),
+                        field_len=len(raw_cat),
+                        summary_len=summary_len,
+                    )
+                )
                 date_offset = len(prefix)
                 matched_hybrid.extend(
                     _project_linear_redactions(
@@ -2108,6 +2119,47 @@ def _apply_note_field_redactions(
     return rendered
 
 
+def _note_category_segments(
+    note: dict[str, Any],
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+) -> list[RedactedSegment]:
+    """Render a Work note's category label while honoring active ``details.note_category`` redactions."""
+    raw_cat = str(note.get('note_category') or '')
+    cat_label = WORK_NOTE_CATEGORY_LABELS.get(raw_cat, raw_cat)
+    redactions = _note_field_redactions(note, 'note_category', raw_cat, entry_redactions)
+    if not redactions:
+        return [RedactedSegment(kind='text', text=cat_label)] if cat_label else []
+    target = cat_label if len(cat_label) == len(raw_cat) else raw_cat
+    segments, _ = apply_redactions_to_segments(target, redactions)
+    return segments
+
+
+def _author_work_entries(
+    entries: Sequence[WorkRecordEntry],
+    notes_state: dict[str, Any],
+) -> list[WorkRecordEntry]:
+    """Return author_work timeline entries not represented by derived Work note or Evidence cards."""
+    represented_note_entry_ids = {
+        str(rev.get('entry_id') or '').strip()
+        for item in notes_state['notes']
+        for rev in (item.get('revisions') or ())
+        if isinstance(rev, dict) and str(rev.get('entry_id') or '').strip()
+    }
+    att_state = derive_evidence_attachments(entries)
+    represented_attachment_entry_ids = {
+        str(item.get('entry_id') or '').strip()
+        for item in att_state['history']
+        if isinstance(item, dict) and item.get('action') == 'attached' and str(item.get('entry_id') or '').strip()
+    }
+    return [
+        e
+        for e in entries
+        if e.category == 'author_work'
+        and e.entry_id not in represented_note_entry_ids
+        and e.entry_id not in represented_attachment_entry_ids
+    ]
+
+
 def _attachment_detail_text(
     att: LinkedAttachmentExport,
     field: str,
@@ -2247,12 +2299,7 @@ def render_markdown(
     process_attachments = [att for att in attachments if att.kind == 'process_evidence']
     external_chat_attachments = [att for att in attachments if att.kind == 'external_chat']
 
-    author_entries = [
-        e
-        for e in entries
-        if e.category == 'author_work'
-        and e.entry_type not in ('work_note', 'work_note_confirmed', 'work_note_edited', 'evidence_attached')
-    ]
+    author_entries = _author_work_entries(entries, notes_state)
     ai_entries = [e for e in entries if e.category == 'ai_assistance']
     manual_ai_entries = [e for e in ai_entries if e.entry_type == 'manual_ai_entry']
     conversation_events = [
@@ -2391,7 +2438,7 @@ def render_markdown(
                     '',
                 ])
                 continue
-            cat_label = WORK_NOTE_CATEGORY_LABELS.get(note['note_category'], note['note_category'])
+            cat_display = _segments_to_text(_note_category_segments(note, entry_redactions))
             note_date_text = _apply_note_field_redactions(note, 'note_date', note['note_date'], entry_redactions)
             note_source = _apply_note_field_redactions(note, 'source', note['source'], entry_redactions)
             note_text = _apply_note_field_redactions(note, 'text', note['text'], entry_redactions)
@@ -2403,11 +2450,11 @@ def render_markdown(
             if note.get('revision_count'):
                 origin_note += f' (revised {note["revision_count"]} {"time" if note["revision_count"] == 1 else "times"})'
             out.extend([
-                f'#### Work note ({_md_inline(cat_label)} — {_md_inline(note_date_text)})',
+                f'#### Work note ({_md_inline(cat_display)} — {_md_inline(note_date_text)})',
                 '',
                 f'- **Attribution:** {_md_inline(note["attribution"])}',
                 f'- **Origin:** {_md_inline(origin_note)}',
-                f'- **Category:** {_md_inline(cat_label)}',
+                f'- **Category:** {_md_inline(cat_display)}',
                 f'- **Date:** {_md_inline(note_date_text)}',
             ])
             if note_source:
@@ -2504,17 +2551,17 @@ def render_markdown(
                     '',
                 ])
                 continue
-            cat_label = WORK_NOTE_CATEGORY_LABELS.get(note['note_category'], note['note_category'])
+            cat_display = _segments_to_text(_note_category_segments(note, entry_redactions))
             note_date_text = _apply_note_field_redactions(note, 'note_date', note['note_date'], entry_redactions)
             note_source = _apply_note_field_redactions(note, 'source', note['source'], entry_redactions)
             note_text = _apply_note_field_redactions(note, 'text', note['text'], entry_redactions)
             agent_name = note['dictated_by']['name'] if note.get('dictated_by') else 'Agent'
             out.extend([
-                f'#### Pending Work note ({_md_inline(cat_label)} — {_md_inline(note_date_text)})',
+                f'#### Pending Work note ({_md_inline(cat_display)} — {_md_inline(note_date_text)})',
                 '',
                 f'- **Attribution:** {_md_inline(note["attribution"])}',
                 f'- **Dictated by:** Agent: {_md_inline(agent_name)}',
-                f'- **Category:** {_md_inline(cat_label)}',
+                f'- **Category:** {_md_inline(cat_display)}',
                 f'- **Date:** {_md_inline(note_date_text)}',
             ])
             if note_source:
@@ -3839,7 +3886,8 @@ def _render_html_work_note(
             f'{_html_dl(pairs)}'
             '</article></li>'
         )
-    cat_label = WORK_NOTE_CATEGORY_LABELS.get(note['note_category'], note['note_category'])
+    cat_segs = _note_category_segments(note, entry_redactions)
+    cat_display = _segments_to_text(cat_segs)
     date_segs = _apply_note_field_segments(note, 'note_date', note['note_date'], entry_redactions)
     date_display = _segments_to_text(date_segs)
     source_segs = (
@@ -3850,7 +3898,7 @@ def _render_html_work_note(
     text_segs = _apply_note_field_segments(note, 'text', note['text'], entry_redactions)
     pairs = [
         ('Attribution', note['attribution']),
-        ('Category', cat_label),
+        ('Category', _html_segments(cat_segs)),
         ('Date', _html_time_or_redacted_segments(note['note_date'], date_segs)),
     ]
     if pending:
@@ -3872,9 +3920,9 @@ def _render_html_work_note(
         ('Dictated text (unconfirmed)' if pending else 'Note text', _html_value_from_segments(text_segs))
     )
     heading = (
-        f'Pending Work note ({cat_label} — {date_display})'
+        f'Pending Work note ({cat_display} — {date_display})'
         if pending
-        else f'Work note ({cat_label} — {date_display})'
+        else f'Work note ({cat_display} — {date_display})'
     )
     return (
         f'<li id="{_esc(anchor_id)}"><article class="entry-card">'
@@ -4038,12 +4086,7 @@ def render_html(
     process_attachments = [att for att in attachments if att.kind == 'process_evidence']
     external_chat_attachments = [att for att in attachments if att.kind == 'external_chat']
 
-    author_entries = [
-        e
-        for e in entries
-        if e.category == 'author_work'
-        and e.entry_type not in ('work_note', 'work_note_confirmed', 'work_note_edited', 'evidence_attached')
-    ]
+    author_entries = _author_work_entries(entries, notes_state)
     ai_entries = [e for e in entries if e.category == 'ai_assistance']
     manual_ai_entries = [e for e in ai_entries if e.entry_type == 'manual_ai_entry']
     conversation_events = [
