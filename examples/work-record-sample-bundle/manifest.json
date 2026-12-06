@@ -1,0 +1,1227 @@
+{
+  "ai_policy": "AI Assessment Scale Level 2: AI permitted for local grammar and clarity checks with disclosure. Verify every quotation against the cited source.",
+  "attachments": [
+    {
+      "archived_at": "2026-12-06T10:59:00.590357+00:00",
+      "attached_seq": 9,
+      "attachment_id": "att_e585e02747c64cf4be004561",
+      "bundle_path": "attachments/att_e585e02747c64cf4be004561/outline-notes.md",
+      "byte_size": 265,
+      "content_sha256": "a1e38c9d690af99898917cb3f816d14df24f31e174b3c65af56d3e666dbab2b9",
+      "event_date": "2026-12-01",
+      "extension": ".md",
+      "integrity_error": "",
+      "kind": "process_evidence",
+      "raw_filename": "outline-notes.md",
+      "redacted": false,
+      "source_label": "Working outline"
+    },
+    {
+      "attachment_id": "att_4f251f67d2da451b89924b28",
+      "bundle_path": null,
+      "byte_size": 124,
+      "content_sha256": "810eea95c2687f8a1976d4cd4450d3942b511e4ac148bd95690aa70fda32b08a",
+      "kind": "external_chat",
+      "redacted": true,
+      "redaction_ids": [
+        "wre_c1fe8e4553cf4a90b854"
+      ],
+      "redaction_notice": "present in the record; content withheld in this bundle; not checkable here"
+    }
+  ],
+  "author_label": "Author",
+  "bundle_format_version": 1,
+  "chain": {
+    "entries": [
+      {
+        "content_hash": "dbab0267f457078b3086af68ffd5d1cbadc099d06b7b7115b83001410394f1c4",
+        "entry": {
+          "actor": {
+            "id": "author",
+            "kind": "user",
+            "name": "Author"
+          },
+          "attestation": "system_recorded",
+          "category": "record_event",
+          "content_hash": "dbab0267f457078b3086af68ffd5d1cbadc099d06b7b7115b83001410394f1c4",
+          "details": {
+            "enabled": true,
+            "source": "course_default"
+          },
+          "entry_id": "wre_78e8d9e94c8149958d9e",
+          "entry_type": "work_record_enabled",
+          "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+          "producer": "reading_room",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 1,
+          "summary": "Enabled Project work record.",
+          "timestamp": "2026-12-06T10:59:00.532037+00:00"
+        },
+        "entry_id": "wre_78e8d9e94c8149958d9e",
+        "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        "redacted": false,
+        "seq": 1
+      },
+      {
+        "content_hash": "e2f232ca5d73df93c4b077dcb3167545b34ade75e4b4ffbc93079defb8c5e09b",
+        "entry": {
+          "actor": {
+            "id": "author",
+            "kind": "user",
+            "name": "Author"
+          },
+          "attestation": "system_recorded",
+          "category": "author_work",
+          "content_hash": "e2f232ca5d73df93c4b077dcb3167545b34ade75e4b4ffbc93079defb8c5e09b",
+          "details": {
+            "attribution": "Example Author",
+            "locator": "sec. “A gathering”",
+            "locator_origin": "indexed_heading",
+            "locator_rung": "chapter_or_section",
+            "locator_type": "section",
+            "note": "Read \"A gathering\" closely for opening imagery.",
+            "scope": "unit",
+            "unit_id": "unit_22cf4869dd40ee8874110154",
+            "unit_title": "A gathering",
+            "verified_by_library": true,
+            "work_id": "work_f2a5637b782d4e6eafc4",
+            "work_title": "The River and the Thread"
+          },
+          "entry_id": "wre_04acbb6c1ff947879ead",
+          "entry_type": "reading_marked",
+          "prev_hash": "dbab0267f457078b3086af68ffd5d1cbadc099d06b7b7115b83001410394f1c4",
+          "producer": "reading_room",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 2,
+          "summary": "Marked reading unit as read: “A gathering” in The River and the Thread (sec. “A gathering”).",
+          "timestamp": "2026-12-06T10:59:00.544274+00:00"
+        },
+        "entry_id": "wre_04acbb6c1ff947879ead",
+        "prev_hash": "dbab0267f457078b3086af68ffd5d1cbadc099d06b7b7115b83001410394f1c4",
+        "redacted": false,
+        "seq": 2
+      },
+      {
+        "content_hash": "b2cf6d56a2d938d200ee01ef0f01837a5861545042f5767e99a2f5960dcf6742",
+        "entry": {
+          "actor": {
+            "id": "author",
+            "kind": "user",
+            "name": "Author"
+          },
+          "attestation": "system_recorded",
+          "category": "author_work",
+          "content_hash": "b2cf6d56a2d938d200ee01ef0f01837a5861545042f5767e99a2f5960dcf6742",
+          "details": {
+            "char_count": 37,
+            "locator": "sec. “A gathering”",
+            "locator_origin": "indexed_heading",
+            "locator_rung": "chapter_or_section",
+            "locator_type": "section",
+            "locator_verified": false,
+            "quotation": "Copper birds gather beside the river.",
+            "quotation_sha256": "159dd3ed4b09fc01749d3ed118decd8646141c50d064a9536958172d0d35e5a8",
+            "receipt_id": "receipt_b61842aac9fa7d1a6d79171c",
+            "scope": "selection",
+            "selection_id": "selection_ed67bc2483bfa41f40d061a2",
+            "unit_id": "unit_22cf4869dd40ee8874110154",
+            "unit_title": "A gathering",
+            "verified_by_library": true,
+            "work_id": "work_f2a5637b782d4e6eafc4",
+            "work_title": "The River and the Thread"
+          },
+          "entry_id": "wre_sel_f115173ceaa0d3d626d88c19",
+          "entry_type": "selection_created",
+          "prev_hash": "e2f232ca5d73df93c4b077dcb3167545b34ade75e4b4ffbc93079defb8c5e09b",
+          "producer": "reading_room",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 3,
+          "summary": "Created exact source selection in “A gathering” (The River and the Thread) (sec. “A gathering”).",
+          "timestamp": "2026-12-06T10:59:00.558573+00:00"
+        },
+        "entry_id": "wre_sel_f115173ceaa0d3d626d88c19",
+        "prev_hash": "e2f232ca5d73df93c4b077dcb3167545b34ade75e4b4ffbc93079defb8c5e09b",
+        "redacted": false,
+        "seq": 3
+      },
+      {
+        "content_hash": "5c2fb596ab59c75392b7d439fa4cb93b191646e6c2b2fc60b9e1e67125935cfb",
+        "entry": {
+          "actor": {
+            "id": "author",
+            "kind": "user",
+            "name": "Author"
+          },
+          "attestation": "system_recorded",
+          "category": "author_work",
+          "content_hash": "5c2fb596ab59c75392b7d439fa4cb93b191646e6c2b2fc60b9e1e67125935cfb",
+          "details": {
+            "evidence": "Checked exact wording in The River and the Thread, section \"A gathering\".",
+            "full_note": "Example Author, The River and the Thread ([publisher unverified], [year unverified]), sec. “A gathering,” Microsoft Word document.",
+            "locator": "sec. “A gathering”",
+            "locator_origin": "indexed_heading",
+            "locator_rung": "chapter_or_section",
+            "locator_type": "section",
+            "note": "Verified before drafting.",
+            "quotation": "Copper birds gather beside the river.",
+            "scope": "selection",
+            "selection_id": "selection_ed67bc2483bfa41f40d061a2",
+            "unit_id": "unit_22cf4869dd40ee8874110154",
+            "unit_title": "A gathering",
+            "verified_by_library": true,
+            "work_id": "work_f2a5637b782d4e6eafc4",
+            "work_title": "The River and the Thread"
+          },
+          "entry_id": "wre_981505c79f75497b8e6a",
+          "entry_type": "quotation_verified",
+          "prev_hash": "b2cf6d56a2d938d200ee01ef0f01837a5861545042f5767e99a2f5960dcf6742",
+          "producer": "reading_room",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 4,
+          "summary": "Verified quotation and citation for selection in “A gathering” (The River and the Thread) (sec. “A gathering”).",
+          "timestamp": "2026-12-06T10:59:00.571777+00:00"
+        },
+        "entry_id": "wre_981505c79f75497b8e6a",
+        "prev_hash": "b2cf6d56a2d938d200ee01ef0f01837a5861545042f5767e99a2f5960dcf6742",
+        "redacted": false,
+        "seq": 4
+      },
+      {
+        "content_hash": "3f03693b5ad32d09789cebd649a5dd011fcdcffa831dd852f695831dc1532a90",
+        "entry": {
+          "actor": {
+            "id": "author",
+            "kind": "user",
+            "name": "Author"
+          },
+          "attestation": "user_attested",
+          "category": "author_work",
+          "content_hash": "3f03693b5ad32d09789cebd649a5dd011fcdcffa831dd852f695831dc1532a90",
+          "details": {
+            "attested_by": "Author",
+            "attribution": "attested by author",
+            "confirmation_status": "confirmed",
+            "note_category": "reading",
+            "note_date": "2026-12-01",
+            "note_id": "wn_ab433de79ae5490da6b0",
+            "source": "Bookshare Web Reader",
+            "text": "Compared the gathering scene with Harbor Guide chapter 2 on civic hospitality."
+          },
+          "entry_id": "wre_2b6ef82dd056422fbd81",
+          "entry_type": "work_note",
+          "prev_hash": "5c2fb596ab59c75392b7d439fa4cb93b191646e6c2b2fc60b9e1e67125935cfb",
+          "producer": "reading_room",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 5,
+          "summary": "[reading] 2026-12-01 (Bookshare Web Reader): Compared the gathering scene with Harbor Guide chapter 2 on civic hospitality.",
+          "timestamp": "2026-12-06T10:59:00.575911+00:00"
+        },
+        "entry_id": "wre_2b6ef82dd056422fbd81",
+        "prev_hash": "5c2fb596ab59c75392b7d439fa4cb93b191646e6c2b2fc60b9e1e67125935cfb",
+        "redacted": false,
+        "seq": 5
+      },
+      {
+        "content_hash": "f23a80b57788f70c77b4660768b0baf41539e0ac37dca36461e89e8868e48afa",
+        "entry": {
+          "actor": {
+            "id": "agent_codex",
+            "kind": "agent",
+            "name": "codex"
+          },
+          "attestation": "system_recorded",
+          "category": "ai_assistance",
+          "content_hash": "f23a80b57788f70c77b4660768b0baf41539e0ac37dca36461e89e8868e48afa",
+          "details": {
+            "attribution": "recorded by agent, pending author confirmation",
+            "confirmation_status": "pending_confirmation",
+            "dictated_by": "codex",
+            "note_category": "drafting",
+            "note_date": "2026-12-01",
+            "note_id": "wn_ced10b00ed9546a18e8a",
+            "source": "Outline notebook",
+            "text": "Opening thesis: shared hospitality connects careful reading with neighborhood trust."
+          },
+          "entry_id": "wre_31cc622e9a0c42099815",
+          "entry_type": "work_note",
+          "prev_hash": "3f03693b5ad32d09789cebd649a5dd011fcdcffa831dd852f695831dc1532a90",
+          "producer": "agent_cli",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 6,
+          "summary": "[pending drafting] 2026-12-01 (Outline notebook): Opening thesis: shared hospitality connects careful reading with neighborhood trust.",
+          "timestamp": "2026-12-06T10:59:00.579604+00:00"
+        },
+        "entry_id": "wre_31cc622e9a0c42099815",
+        "prev_hash": "3f03693b5ad32d09789cebd649a5dd011fcdcffa831dd852f695831dc1532a90",
+        "redacted": false,
+        "seq": 6
+      },
+      {
+        "content_hash": "c24a45bebc7598515e1553887bb3a71e967804bbc0cffe509c0d0f6cc78a3c1b",
+        "entry": {
+          "actor": {
+            "id": "author",
+            "kind": "user",
+            "name": "Author"
+          },
+          "attestation": "user_attested",
+          "category": "author_work",
+          "content_hash": "c24a45bebc7598515e1553887bb3a71e967804bbc0cffe509c0d0f6cc78a3c1b",
+          "details": {
+            "attested_by": "Author",
+            "attribution": "attested by author",
+            "confirmation_status": "confirmed",
+            "note": "Confirmed after reviewing outline.",
+            "note_category": "drafting",
+            "note_date": "2026-12-01",
+            "note_id": "wn_ced10b00ed9546a18e8a",
+            "source": "Outline notebook",
+            "target_entry_id": "wre_31cc622e9a0c42099815",
+            "target_seq": 6,
+            "text": "Opening thesis: shared hospitality connects careful reading with neighborhood trust."
+          },
+          "entry_id": "wre_09ac1f6b17ec40bfb69a",
+          "entry_type": "work_note_confirmed",
+          "prev_hash": "f23a80b57788f70c77b4660768b0baf41539e0ac37dca36461e89e8868e48afa",
+          "producer": "reading_room",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 7,
+          "summary": "Confirmed Work note [drafting] 2026-12-01: Opening thesis: shared hospitality connects careful reading with neighborhood trust.",
+          "timestamp": "2026-12-06T10:59:00.583757+00:00"
+        },
+        "entry_id": "wre_09ac1f6b17ec40bfb69a",
+        "prev_hash": "f23a80b57788f70c77b4660768b0baf41539e0ac37dca36461e89e8868e48afa",
+        "redacted": false,
+        "seq": 7
+      },
+      {
+        "content_hash": "69f90e24051dde67bfabb7602844e0409baa3b7942844f930bc5ccc1c678923e",
+        "entry": {
+          "actor": {
+            "id": "author",
+            "kind": "user",
+            "name": "Author"
+          },
+          "attestation": "system_recorded",
+          "category": "author_work",
+          "content_hash": "69f90e24051dde67bfabb7602844e0409baa3b7942844f930bc5ccc1c678923e",
+          "details": {},
+          "entry_id": "wre_066e737a67214208bb4d",
+          "entry_type": "read_aloud",
+          "prev_hash": "c24a45bebc7598515e1553887bb3a71e967804bbc0cffe509c0d0f6cc78a3c1b",
+          "producer": "reading_room",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 8,
+          "summary": "Listened to \"A gathering\" using Read aloud while checking sentence rhythm.",
+          "timestamp": "2026-12-06T10:59:00.588493+00:00"
+        },
+        "entry_id": "wre_066e737a67214208bb4d",
+        "prev_hash": "c24a45bebc7598515e1553887bb3a71e967804bbc0cffe509c0d0f6cc78a3c1b",
+        "redacted": false,
+        "seq": 8
+      },
+      {
+        "content_hash": "2b577a086072464b3d04cbe735d26eb330e1e5566ccf959700c991f78aefdd20",
+        "entry": {
+          "actor": {
+            "id": "author",
+            "kind": "user",
+            "name": "Author"
+          },
+          "attestation": "user_attested",
+          "category": "author_work",
+          "content_hash": "2b577a086072464b3d04cbe735d26eb330e1e5566ccf959700c991f78aefdd20",
+          "details": {
+            "archived_at": "2026-12-06T10:59:00.590357+00:00",
+            "attachment_id": "att_e585e02747c64cf4be004561",
+            "byte_size": 265,
+            "content_sha256": "a1e38c9d690af99898917cb3f816d14df24f31e174b3c65af56d3e666dbab2b9",
+            "event_date": "2026-12-01",
+            "extension": ".md",
+            "kind": "process_evidence",
+            "raw_filename": "outline-notes.md",
+            "source_label": "Working outline",
+            "source_path": "/var/folders/fw/pry0y6795976jw5w4zb57mf00000gn/T/reading-room-sample-bundle-3yobwey7/outline-notes.md"
+          },
+          "entry_id": "wre_ab1d548006694bfbb58d",
+          "entry_type": "evidence_attached",
+          "prev_hash": "69f90e24051dde67bfabb7602844e0409baa3b7942844f930bc5ccc1c678923e",
+          "producer": "reading_room",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 9,
+          "summary": "Attached Process evidence: Working outline — outline-notes.md (2026-12-01)",
+          "timestamp": "2026-12-06T10:59:00.598374+00:00"
+        },
+        "entry_id": "wre_ab1d548006694bfbb58d",
+        "prev_hash": "69f90e24051dde67bfabb7602844e0409baa3b7942844f930bc5ccc1c678923e",
+        "redacted": false,
+        "seq": 9
+      },
+      {
+        "content_hash": "752b097881ac2807984a40f3f0d8ce9bce0e83ed9880ea2581b0b0941d6e6f68",
+        "entry": {
+          "actor": {
+            "id": "author",
+            "kind": "user",
+            "name": "Author"
+          },
+          "attestation": "system_recorded",
+          "category": "record_event",
+          "content_hash": "752b097881ac2807984a40f3f0d8ce9bce0e83ed9880ea2581b0b0941d6e6f68",
+          "details": {
+            "captured_at": "2026-12-06T10:59:00Z",
+            "delivery_claimed": false,
+            "fingerprint": "RRFP1 rec=8ef77b954c937ad6 seq=9 sha256=2b577a086072464b3d04cbe735d26eb330e1e5566ccf959700c991f78aefdd20 utc=2026-12-06T10:59:00Z",
+            "fingerprinted_hash": "2b577a086072464b3d04cbe735d26eb330e1e5566ccf959700c991f78aefdd20",
+            "fingerprinted_seq": 9,
+            "format_version": "RRFP1",
+            "note": "Milestone 1: reading notes and quotation verification complete",
+            "record_tag": "8ef77b954c937ad6",
+            "spoken_summary": "Sequence 9, December 6, 2026 at 10:59:00 UTC"
+          },
+          "entry_id": "wre_d46caf7aca1c44738269",
+          "entry_type": "record_fingerprint_shared",
+          "prev_hash": "2b577a086072464b3d04cbe735d26eb330e1e5566ccf959700c991f78aefdd20",
+          "producer": "reading_room",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 10,
+          "summary": "Produced Record fingerprint for sequence #9 (2026-12-06T10:59:00Z).",
+          "timestamp": "2026-12-06T10:59:00.603765+00:00"
+        },
+        "entry_id": "wre_d46caf7aca1c44738269",
+        "prev_hash": "2b577a086072464b3d04cbe735d26eb330e1e5566ccf959700c991f78aefdd20",
+        "redacted": false,
+        "seq": 10
+      },
+      {
+        "content_hash": "1e0a7adac60cfeab00c3da931cd404346d69a12f54be64828f00f7a739baca94",
+        "entry": {
+          "actor": {
+            "id": "agent_codex",
+            "kind": "agent",
+            "name": "codex"
+          },
+          "attestation": "system_recorded",
+          "category": "ai_assistance",
+          "content_hash": "1e0a7adac60cfeab00c3da931cd404346d69a12f54be64828f00f7a739baca94",
+          "details": {
+            "engine": "exact",
+            "hit_count": 1,
+            "query": "quiet channel"
+          },
+          "entry_id": "wre_5c62535d64ce48cd9899",
+          "entry_type": "agent_search",
+          "prev_hash": "752b097881ac2807984a40f3f0d8ce9bce0e83ed9880ea2581b0b0941d6e6f68",
+          "producer": "agent_cli",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 11,
+          "summary": "Agent CLI ran exact search for \"quiet channel\" in Harbor Guide.",
+          "timestamp": "2026-12-06T10:59:00.609624+00:00"
+        },
+        "entry_id": "wre_5c62535d64ce48cd9899",
+        "prev_hash": "752b097881ac2807984a40f3f0d8ce9bce0e83ed9880ea2581b0b0941d6e6f68",
+        "redacted": false,
+        "seq": 11
+      },
+      {
+        "content_hash": "d3dd7a18ef8d5c74a28655dd423b10584fa5783019caedea40b3c50d57b47e41",
+        "entry": {
+          "actor": {
+            "id": "author",
+            "kind": "user",
+            "name": "Author"
+          },
+          "attestation": "system_recorded",
+          "category": "ai_assistance",
+          "content_hash": "d3dd7a18ef8d5c74a28655dd423b10584fa5783019caedea40b3c50d57b47e41",
+          "details": {
+            "archive_relpath": "_conversations/conv_471a0e410c0f94332a23df3c/transcript.jsonl",
+            "assistant_response_count": 1,
+            "byte_size": 773,
+            "content_sha256": "471a0e410c0f94332a23df3cbff587e44eb1a0d78b188529ec719f5d4442a5cc",
+            "conversation_id": "conv_471a0e410c0f94332a23df3c",
+            "format": "codex",
+            "imported_at": "2026-12-06T10:59:00.614644+00:00",
+            "source_path": "/var/folders/fw/pry0y6795976jw5w4zb57mf00000gn/T/reading-room-sample-bundle-3yobwey7/sample-codex-session.jsonl",
+            "source_session_id": "sess_sample_demo_01",
+            "title": "Chicago Punctuation Check",
+            "turn_count": 2,
+            "user_prompt_count": 1
+          },
+          "entry_id": "wre_6e79e5aed716439d8638",
+          "entry_type": "conversation_linked",
+          "prev_hash": "1e0a7adac60cfeab00c3da931cd404346d69a12f54be64828f00f7a739baca94",
+          "producer": "reading_room",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 12,
+          "summary": "Linked Codex session log: Chicago Punctuation Check (conv_471a0e410c0f94332a23df3c)",
+          "timestamp": "2026-12-06T10:59:00.618692+00:00"
+        },
+        "entry_id": "wre_6e79e5aed716439d8638",
+        "prev_hash": "1e0a7adac60cfeab00c3da931cd404346d69a12f54be64828f00f7a739baca94",
+        "redacted": false,
+        "seq": 12
+      },
+      {
+        "content_hash": "ff126d4bc6a4b3ed121d788e9b55c93de1bcf9e810af33e66a3aebd695eed396",
+        "entry": {
+          "actor": {
+            "id": "author",
+            "kind": "user",
+            "name": "Author"
+          },
+          "attestation": "user_attested",
+          "category": "ai_assistance",
+          "content_hash": "ff126d4bc6a4b3ed121d788e9b55c93de1bcf9e810af33e66a3aebd695eed396",
+          "details": {
+            "archived_at": "2026-12-06T10:59:00.629598+00:00",
+            "attachment_id": "att_4f251f67d2da451b89924b28",
+            "byte_size": 124,
+            "content_sha256": "810eea95c2687f8a1976d4cd4450d3942b511e4ac148bd95690aa70fda32b08a",
+            "event_date": "2026-12-02",
+            "extension": ".txt",
+            "kind": "external_chat",
+            "raw_filename": "external-brainstorm-scratch.txt",
+            "source_label": "External web assistant scratchpad",
+            "source_path": "/var/folders/fw/pry0y6795976jw5w4zb57mf00000gn/T/reading-room-sample-bundle-3yobwey7/external-brainstorm-scratch.txt"
+          },
+          "entry_id": "wre_1e35cb8c67504706916b",
+          "entry_type": "evidence_attached",
+          "prev_hash": "d3dd7a18ef8d5c74a28655dd423b10584fa5783019caedea40b3c50d57b47e41",
+          "producer": "reading_room",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 13,
+          "summary": "Attached External chat: External web assistant scratchpad — external-brainstorm-scratch.txt (2026-12-02)",
+          "timestamp": "2026-12-06T10:59:00.642326+00:00"
+        },
+        "entry_id": "wre_1e35cb8c67504706916b",
+        "prev_hash": "d3dd7a18ef8d5c74a28655dd423b10584fa5783019caedea40b3c50d57b47e41",
+        "redacted": false,
+        "seq": 13
+      },
+      {
+        "content_hash": "e0089c443177e21e007daa8b8cd5432bfa66806729edb758e56aac311f635dd3",
+        "entry": {
+          "actor": {
+            "id": "author",
+            "kind": "user",
+            "name": "Author"
+          },
+          "attestation": "user_attested",
+          "category": "record_event",
+          "content_hash": "e0089c443177e21e007daa8b8cd5432bfa66806729edb758e56aac311f635dd3",
+          "details": {
+            "attachment_id": "att_4f251f67d2da451b89924b28",
+            "end": 124,
+            "export_scope": "instructor-share",
+            "field": "content",
+            "reason": "Scratchpad contains personal schedule unrelated to assignment",
+            "span_length": 124,
+            "span_sha256": "810eea95c2687f8a1976d4cd4450d3942b511e4ac148bd95690aa70fda32b08a",
+            "start": 0,
+            "target_kind": "attachment"
+          },
+          "entry_id": "wre_c1fe8e4553cf4a90b854",
+          "entry_type": "redaction",
+          "prev_hash": "ff126d4bc6a4b3ed121d788e9b55c93de1bcf9e810af33e66a3aebd695eed396",
+          "producer": "reading_room",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 14,
+          "summary": "Redacted span [0:124] of evidence attachment att_4f251f67d2da451b89924b28 (content) for export scope 'instructor-share'. Reason: Scratchpad contains personal schedule unrelated to assignment",
+          "timestamp": "2026-12-06T10:59:00.651910+00:00"
+        },
+        "entry_id": "wre_c1fe8e4553cf4a90b854",
+        "prev_hash": "ff126d4bc6a4b3ed121d788e9b55c93de1bcf9e810af33e66a3aebd695eed396",
+        "redacted": false,
+        "seq": 14
+      },
+      {
+        "content_hash": "66fdc5321f011b445b2f0b52de3b9d6eae1d8ff1b4083ef50f5c9d559059c5ac",
+        "entry_id": "wre_ff31c2ffbeae467a9309",
+        "prev_hash": "e0089c443177e21e007daa8b8cd5432bfa66806729edb758e56aac311f635dd3",
+        "redacted": true,
+        "redaction_ids": [
+          "wre_b73293ef5e00467a808d"
+        ],
+        "redaction_notice": "present in the record; content withheld in this bundle; not checkable here",
+        "seq": 15
+      },
+      {
+        "content_hash": "0bbc1e5308319ad1e219912c8f0523f282ad0d79174ed138dee76f36d23fea4c",
+        "entry": {
+          "actor": {
+            "id": "author",
+            "kind": "user",
+            "name": "Author"
+          },
+          "attestation": "user_attested",
+          "category": "record_event",
+          "content_hash": "0bbc1e5308319ad1e219912c8f0523f282ad0d79174ed138dee76f36d23fea4c",
+          "details": {
+            "end": 98,
+            "entry_id": "wre_ff31c2ffbeae467a9309",
+            "export_scope": "instructor-share",
+            "field": "details.description",
+            "reason": "Personal reminder unrelated to coursework",
+            "span_length": 50,
+            "span_sha256": "cb8586a59568a40ea81ec8ee18469f8ef18352778ac765866cd2d76234fe4c63",
+            "start": 48,
+            "target_kind": "entry",
+            "target_seq": 15
+          },
+          "entry_id": "wre_b73293ef5e00467a808d",
+          "entry_type": "redaction",
+          "prev_hash": "66fdc5321f011b445b2f0b52de3b9d6eae1d8ff1b4083ef50f5c9d559059c5ac",
+          "producer": "reading_room",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 16,
+          "summary": "Redacted span [48:98] of entry #15 (wre_ff31c2ffbeae467a9309, details.description) for export scope 'instructor-share'. Reason: Personal reminder unrelated to coursework",
+          "timestamp": "2026-12-06T10:59:00.671377+00:00"
+        },
+        "entry_id": "wre_b73293ef5e00467a808d",
+        "prev_hash": "66fdc5321f011b445b2f0b52de3b9d6eae1d8ff1b4083ef50f5c9d559059c5ac",
+        "redacted": false,
+        "seq": 16
+      },
+      {
+        "content_hash": "5338b1484a2609551a4b38877d5c388dceb86224ad2612b60e5dfe12ee503623",
+        "entry": {
+          "actor": {
+            "id": "author",
+            "kind": "user",
+            "name": "Author"
+          },
+          "attestation": "system_recorded",
+          "category": "author_work",
+          "content_hash": "5338b1484a2609551a4b38877d5c388dceb86224ad2612b60e5dfe12ee503623",
+          "details": {
+            "archive_relpath": "_snapshots/snap_d7f4a16cf3492394e45aa4ea/draft.bin",
+            "body_paragraph_count": 5,
+            "byte_size": 1510,
+            "captured_at": "2026-12-06T10:59:00.697213+00:00",
+            "char_count": 302,
+            "content_sha256": "d7f4a16cf3492394e45aa4eaa92fe84778d192ac35ec1a48d314bf3b8ae457e4",
+            "draft_format": "docx",
+            "expected_revision_count": 4,
+            "extracted_text_sha256": "2a41f648e0de90b60055f87792422d4d51363caed0c91f9df47ac23f566e4517",
+            "filename": "draft-v1.docx",
+            "footnote_count": 0,
+            "managed_snapshot_archive": true,
+            "pass_id": "prpass_328c9fa482b248df939f",
+            "snapshot_date": "2026-12-06",
+            "snapshot_id": "snap_d7f4a16cf3492394e45aa4ea",
+            "source_path": "/var/folders/fw/pry0y6795976jw5w4zb57mf00000gn/T/reading-room-sample-bundle-3yobwey7/draft-v1.docx"
+          },
+          "entry_id": "wre_32800665cb1140d7850b",
+          "entry_type": "draft_snapshot",
+          "prev_hash": "0bbc1e5308319ad1e219912c8f0523f282ad0d79174ed138dee76f36d23fea4c",
+          "producer": "agent_cli",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 17,
+          "summary": "Captured .docx draft snapshot (1,510 bytes) before proofreading pass prpass_328c9fa482b248df939f.",
+          "timestamp": "2026-12-06T10:59:00.738694+00:00"
+        },
+        "entry_id": "wre_32800665cb1140d7850b",
+        "prev_hash": "0bbc1e5308319ad1e219912c8f0523f282ad0d79174ed138dee76f36d23fea4c",
+        "redacted": false,
+        "seq": 17
+      },
+      {
+        "content_hash": "08025c0d2d842a0ff736638e0cce1f0d75ea717fdf68e7960497cc92828b0b7c",
+        "entry": {
+          "actor": {
+            "id": "agent_codex",
+            "kind": "agent",
+            "name": "codex"
+          },
+          "attestation": "system_recorded",
+          "category": "ai_assistance",
+          "content_hash": "08025c0d2d842a0ff736638e0cce1f0d75ea717fdf68e7960497cc92828b0b7c",
+          "details": {
+            "after": "across the quiet",
+            "anchor": "Paragraph 2",
+            "before": "across teh quiet",
+            "category": "spelling",
+            "edit_id": "edit_01",
+            "note": "Fix transposed letters.",
+            "pass_id": "prpass_328c9fa482b248df939f",
+            "revision_kind": "mechanics_edit",
+            "snapshot_id": "snap_d7f4a16cf3492394e45aa4ea"
+          },
+          "entry_id": "wre_3ef9005e90d84ef3acc9",
+          "entry_type": "ai_revision",
+          "prev_hash": "5338b1484a2609551a4b38877d5c388dceb86224ad2612b60e5dfe12ee503623",
+          "producer": "agent_cli",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 18,
+          "summary": "Proposed spelling revision (edit_01) in pass prpass_328c9fa482b248df939f.",
+          "timestamp": "2026-12-06T10:59:00.738750+00:00"
+        },
+        "entry_id": "wre_3ef9005e90d84ef3acc9",
+        "prev_hash": "5338b1484a2609551a4b38877d5c388dceb86224ad2612b60e5dfe12ee503623",
+        "redacted": false,
+        "seq": 18
+      },
+      {
+        "content_hash": "79132a26ad260d309eaf4f53f16c3ae7bd3a4158c6751a1b5ee07605702313f5",
+        "entry": {
+          "actor": {
+            "id": "agent_codex",
+            "kind": "agent",
+            "name": "codex"
+          },
+          "attestation": "system_recorded",
+          "category": "ai_assistance",
+          "content_hash": "79132a26ad260d309eaf4f53f16c3ae7bd3a4158c6751a1b5ee07605702313f5",
+          "details": {
+            "after": "transform passing strangers into neighbors",
+            "anchor": "Paragraph 3",
+            "before": "turn passing acquaintances into neighbors",
+            "category": "grammar",
+            "edit_id": "edit_02",
+            "note": "Optional word choice.",
+            "pass_id": "prpass_328c9fa482b248df939f",
+            "revision_kind": "mechanics_edit",
+            "snapshot_id": "snap_d7f4a16cf3492394e45aa4ea"
+          },
+          "entry_id": "wre_aab15354df874c8d8863",
+          "entry_type": "ai_revision",
+          "prev_hash": "08025c0d2d842a0ff736638e0cce1f0d75ea717fdf68e7960497cc92828b0b7c",
+          "producer": "agent_cli",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 19,
+          "summary": "Proposed grammar revision (edit_02) in pass prpass_328c9fa482b248df939f.",
+          "timestamp": "2026-12-06T10:59:00.738793+00:00"
+        },
+        "entry_id": "wre_aab15354df874c8d8863",
+        "prev_hash": "08025c0d2d842a0ff736638e0cce1f0d75ea717fdf68e7960497cc92828b0b7c",
+        "redacted": false,
+        "seq": 19
+      },
+      {
+        "content_hash": "79e7c3d746945eca0a43905b6f8da7447888b0b99e25bcabd8c9e9a43b4a528b",
+        "entry": {
+          "actor": {
+            "id": "agent_codex",
+            "kind": "agent",
+            "name": "codex"
+          },
+          "attestation": "system_recorded",
+          "category": "ai_assistance",
+          "content_hash": "79e7c3d746945eca0a43905b6f8da7447888b0b99e25bcabd8c9e9a43b4a528b",
+          "details": {
+            "after": "separate a quotation",
+            "anchor": "Paragraph 4",
+            "before": "seperate a quotation",
+            "category": "spelling",
+            "edit_id": "edit_03",
+            "note": "Fix spelling and clarify sentence.",
+            "pass_id": "prpass_328c9fa482b248df939f",
+            "revision_kind": "mechanics_edit",
+            "snapshot_id": "snap_d7f4a16cf3492394e45aa4ea"
+          },
+          "entry_id": "wre_1f3ea1f2c81a49f3bc95",
+          "entry_type": "ai_revision",
+          "prev_hash": "79132a26ad260d309eaf4f53f16c3ae7bd3a4158c6751a1b5ee07605702313f5",
+          "producer": "agent_cli",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 20,
+          "summary": "Proposed spelling revision (edit_03) in pass prpass_328c9fa482b248df939f.",
+          "timestamp": "2026-12-06T10:59:00.738831+00:00"
+        },
+        "entry_id": "wre_1f3ea1f2c81a49f3bc95",
+        "prev_hash": "79132a26ad260d309eaf4f53f16c3ae7bd3a4158c6751a1b5ee07605702313f5",
+        "redacted": false,
+        "seq": 20
+      },
+      {
+        "content_hash": "4a1c73263778cdcbf9f38f21eff5390c94a9e20893fb7040478602ef0e3336a4",
+        "entry": {
+          "actor": {
+            "id": "agent_codex",
+            "kind": "agent",
+            "name": "codex"
+          },
+          "attestation": "system_recorded",
+          "category": "ai_assistance",
+          "content_hash": "4a1c73263778cdcbf9f38f21eff5390c94a9e20893fb7040478602ef0e3336a4",
+          "details": {
+            "anchor": "Paragraph 1",
+            "comment": "Quotation wording matches The River and the Thread, section A gathering.",
+            "comment_id": "comment_01",
+            "pass_id": "prpass_328c9fa482b248df939f",
+            "revision_kind": "substantive_comment",
+            "snapshot_id": "snap_d7f4a16cf3492394e45aa4ea",
+            "topic": "quotation"
+          },
+          "entry_id": "wre_d58eb94fd37a450f974b",
+          "entry_type": "ai_revision",
+          "prev_hash": "79e7c3d746945eca0a43905b6f8da7447888b0b99e25bcabd8c9e9a43b4a528b",
+          "producer": "agent_cli",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 21,
+          "summary": "Substantive proofreading comment (comment_01) in pass prpass_328c9fa482b248df939f.",
+          "timestamp": "2026-12-06T10:59:00.738867+00:00"
+        },
+        "entry_id": "wre_d58eb94fd37a450f974b",
+        "prev_hash": "79e7c3d746945eca0a43905b6f8da7447888b0b99e25bcabd8c9e9a43b4a528b",
+        "redacted": false,
+        "seq": 21
+      },
+      {
+        "content_hash": "c5d9a0ac383b703ec2f72f9dd7c34414d03711a50d32c7e082d5c7467e92b65b",
+        "entry": {
+          "actor": {
+            "id": "author",
+            "kind": "user",
+            "name": "Author"
+          },
+          "attestation": "system_recorded",
+          "category": "author_work",
+          "content_hash": "c5d9a0ac383b703ec2f72f9dd7c34414d03711a50d32c7e082d5c7467e92b65b",
+          "details": {
+            "adopted_count": 1,
+            "ambiguity_notice": "Diff reconciliation observes wording matches against the snapshot and cannot independently prove editorial intent; ambiguous matches remain provisional until the author confirms editorial decisions.",
+            "ambiguous_count": 0,
+            "confirmed": false,
+            "current_byte_size": 1520,
+            "current_filename": "draft-v2.docx",
+            "current_format": "docx",
+            "current_sha256": "2677ee70351f7fa5b227fed66324a61b754a78fde4a99abfdc17de64248d91f3",
+            "decision_kind": "proofread_reconciliation",
+            "outcomes": [
+              {
+                "category": "spelling",
+                "classification": "adopted",
+                "confirmed": false,
+                "edit_id": "edit_01",
+                "needs_author_confirmation": false,
+                "observed_match_only": true,
+                "provisional": false,
+                "reason": "exact_replacement_observed"
+              },
+              {
+                "category": "grammar",
+                "classification": "rejected",
+                "confirmed": false,
+                "edit_id": "edit_02",
+                "needs_author_confirmation": false,
+                "observed_match_only": false,
+                "provisional": false,
+                "reason": "unchanged_in_current_draft"
+              },
+              {
+                "category": "spelling",
+                "classification": "rewritten",
+                "confirmed": false,
+                "edit_id": "edit_03",
+                "needs_author_confirmation": false,
+                "observed_match_only": false,
+                "provisional": false,
+                "reason": "different_text_observed"
+              }
+            ],
+            "pass_id": "prpass_328c9fa482b248df939f",
+            "provisional": false,
+            "rejected_count": 1,
+            "rewritten_count": 1,
+            "snapshot_id": "snap_d7f4a16cf3492394e45aa4ea",
+            "total_edits": 3,
+            "unresolved_count": 0
+          },
+          "entry_id": "wre_e338113257b943adb973",
+          "entry_type": "editorial_decision",
+          "prev_hash": "4a1c73263778cdcbf9f38f21eff5390c94a9e20893fb7040478602ef0e3336a4",
+          "producer": "reading_room",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 22,
+          "summary": "Reconciled proofreading pass prpass_328c9fa482b248df939f: 1 adopted, 1 rejected, 1 rewritten, 0 ambiguous.",
+          "timestamp": "2026-12-06T10:59:00.794448+00:00"
+        },
+        "entry_id": "wre_e338113257b943adb973",
+        "prev_hash": "4a1c73263778cdcbf9f38f21eff5390c94a9e20893fb7040478602ef0e3336a4",
+        "redacted": false,
+        "seq": 22
+      },
+      {
+        "content_hash": "f3257e8024fca3d4c5923ce8868bba71afb49b27b7828bf7ccb57b2116e191ff",
+        "entry": {
+          "actor": {
+            "id": "author",
+            "kind": "user",
+            "name": "Author"
+          },
+          "attestation": "system_recorded",
+          "category": "author_work",
+          "content_hash": "f3257e8024fca3d4c5923ce8868bba71afb49b27b7828bf7ccb57b2116e191ff",
+          "details": {
+            "adopted_count": 1,
+            "ambiguous_count": 0,
+            "confirmed": true,
+            "current_filename": "draft-v2.docx",
+            "current_format": "docx",
+            "current_sha256": "2677ee70351f7fa5b227fed66324a61b754a78fde4a99abfdc17de64248d91f3",
+            "decision_kind": "proofread_confirmation",
+            "outcomes": [
+              {
+                "category": "spelling",
+                "classification": "adopted",
+                "confirmed": true,
+                "confirmed_draft_sha256": "2677ee70351f7fa5b227fed66324a61b754a78fde4a99abfdc17de64248d91f3",
+                "edit_id": "edit_01",
+                "needs_author_confirmation": false,
+                "observed_match_only": false,
+                "provisional": false,
+                "reason": "author_confirmed"
+              },
+              {
+                "category": "grammar",
+                "classification": "rejected",
+                "confirmed": true,
+                "confirmed_draft_sha256": "2677ee70351f7fa5b227fed66324a61b754a78fde4a99abfdc17de64248d91f3",
+                "edit_id": "edit_02",
+                "needs_author_confirmation": false,
+                "observed_match_only": false,
+                "provisional": false,
+                "reason": "author_confirmed"
+              },
+              {
+                "category": "spelling",
+                "classification": "rewritten",
+                "confirmed": true,
+                "confirmed_draft_sha256": "2677ee70351f7fa5b227fed66324a61b754a78fde4a99abfdc17de64248d91f3",
+                "edit_id": "edit_03",
+                "needs_author_confirmation": false,
+                "observed_match_only": false,
+                "provisional": false,
+                "reason": "author_confirmed"
+              }
+            ],
+            "pass_id": "prpass_328c9fa482b248df939f",
+            "provisional": false,
+            "reconciled_entry_id": "wre_e338113257b943adb973",
+            "rejected_count": 1,
+            "rewritten_count": 1,
+            "snapshot_id": "snap_d7f4a16cf3492394e45aa4ea",
+            "total_edits": 3,
+            "unresolved_count": 0
+          },
+          "entry_id": "wre_b164e62ca3374f7a87b2",
+          "entry_type": "editorial_decision",
+          "prev_hash": "c5d9a0ac383b703ec2f72f9dd7c34414d03711a50d32c7e082d5c7467e92b65b",
+          "producer": "reading_room",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 23,
+          "summary": "Confirmed author editorial decisions for pass prpass_328c9fa482b248df939f (3 edit(s) confirmed; 0 unresolved).",
+          "timestamp": "2026-12-06T10:59:00.825059+00:00"
+        },
+        "entry_id": "wre_b164e62ca3374f7a87b2",
+        "prev_hash": "c5d9a0ac383b703ec2f72f9dd7c34414d03711a50d32c7e082d5c7467e92b65b",
+        "redacted": false,
+        "seq": 23
+      },
+      {
+        "content_hash": "2b70c7a0ce4a062c10f9efc4a3e967b6b384a43f8a83fa58cfdc823f2b891a95",
+        "entry": {
+          "actor": {
+            "id": "author",
+            "kind": "user",
+            "name": "Author"
+          },
+          "attestation": "system_recorded",
+          "category": "record_event",
+          "content_hash": "2b70c7a0ce4a062c10f9efc4a3e967b6b384a43f8a83fa58cfdc823f2b891a95",
+          "details": {
+            "acknowledged_count": 0,
+            "agent_cli_action_count": 1,
+            "blocking_count": 0,
+            "course_ai_level": "AI Assessment Scale Level 2: AI permitted for local grammar and clarity checks with disclosure",
+            "disclosure_draft": "Recorded AI-assisted activity for this project included 1 Agent CLI action via codex; 1 local proofreading pass (1 adopted, 1 rejected, 1 rewritten, 0 ambiguous); 1 attested manual AI entry (Web assistant); 1 linked agent conversation; 1 external chat evidence attachment. Recorded tool actions, proofreading decisions, and linked chat evidence are preserved in the project work record. The course AI policy notes \"AI Assessment Scale Level 2: AI permitted for local grammar and clarity checks with disclosure\" (confirm or edit this wording as needed).",
+            "draft_byte_size": 1520,
+            "draft_filename": "draft-v2.docx",
+            "draft_format": "docx",
+            "draft_sha256": "2677ee70351f7fa5b227fed66324a61b754a78fde4a99abfdc17de64248d91f3",
+            "external_chat_attachment_count": 1,
+            "has_ai_assistance": true,
+            "include_assistive_technology_disclosure": false,
+            "linked_conversation_count": 1,
+            "pending_work_note_count": 0,
+            "proofread_pass_count": 1,
+            "quotation_count": 1,
+            "quotation_open_discrepancies": 0,
+            "ready": true,
+            "total_findings": 0
+          },
+          "entry_id": "wre_dd56eaa123a74b09ac68",
+          "entry_type": "pre_submission_check",
+          "prev_hash": "f3257e8024fca3d4c5923ce8868bba71afb49b27b7828bf7ccb57b2116e191ff",
+          "producer": "reading_room",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 24,
+          "summary": "Ran pre-submission check on “draft-v2.docx”: ready (soft gate), 1 quotation(s) checked.",
+          "timestamp": "2026-12-06T10:59:00.894761+00:00"
+        },
+        "entry_id": "wre_dd56eaa123a74b09ac68",
+        "prev_hash": "f3257e8024fca3d4c5923ce8868bba71afb49b27b7828bf7ccb57b2116e191ff",
+        "redacted": false,
+        "seq": 24
+      },
+      {
+        "content_hash": "394d9afd8fcc3693500abe72d56b3de76501e200d63b0c00f7c2ce081cf4b699",
+        "entry": {
+          "actor": {
+            "id": "author",
+            "kind": "user",
+            "name": "Author"
+          },
+          "attestation": "user_attested",
+          "category": "record_event",
+          "content_hash": "394d9afd8fcc3693500abe72d56b3de76501e200d63b0c00f7c2ce081cf4b699",
+          "details": {
+            "disclosure_text": "Course AI policy level: Level 2 (AI permitted for local grammar and clarity checks with disclosure). All reading notes, selections, quotation checks, and final writing are my own. I used local Agent CLI lookups and a bring-your-own agent proofreading pass on mechanics (accepting one spelling edit, rewriting one phrasing edit, and rejecting one word-choice edit), plus a brief web assistant transition check recorded in the work record. Assistive read-aloud used while reviewing sources is excluded from generative AI counts.",
+            "has_submitted_file": false,
+            "note": "Sample bundle sealed without an attached submission file so the directory stays plain-text/HTML/Markdown/JSON.",
+            "sealed_head_hash": "2b70c7a0ce4a062c10f9efc4a3e967b6b384a43f8a83fa58cfdc823f2b891a95",
+            "sealed_head_seq": 24,
+            "submission_id": "sub_bf4b19270f5c4ed58d0a4883",
+            "submission_mode": "no_file_attached"
+          },
+          "entry_id": "entry_0acb513bbb2a4c65",
+          "entry_type": "submission_seal",
+          "prev_hash": "2b70c7a0ce4a062c10f9efc4a3e967b6b384a43f8a83fa58cfdc823f2b891a95",
+          "producer": "reading_room",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 25,
+          "summary": "Sealed submission without an attached file at record sequence #24.",
+          "timestamp": "2026-12-06T10:59:00.917295+00:00"
+        },
+        "entry_id": "entry_0acb513bbb2a4c65",
+        "prev_hash": "2b70c7a0ce4a062c10f9efc4a3e967b6b384a43f8a83fa58cfdc823f2b891a95",
+        "redacted": false,
+        "seq": 25
+      },
+      {
+        "content_hash": "38b73a2c7e0719441d5f7d34bdcc52fc12076b05056f889aa427ba12591eb65c",
+        "entry": {
+          "actor": {
+            "id": "author",
+            "kind": "user",
+            "name": "Author"
+          },
+          "attestation": "system_recorded",
+          "category": "record_event",
+          "content_hash": "38b73a2c7e0719441d5f7d34bdcc52fc12076b05056f889aa427ba12591eb65c",
+          "details": {
+            "captured_at": "2026-12-06T10:59:00Z",
+            "delivery_claimed": false,
+            "fingerprint": "RRFP1 rec=8ef77b954c937ad6 seq=25 sha256=394d9afd8fcc3693500abe72d56b3de76501e200d63b0c00f7c2ce081cf4b699 utc=2026-12-06T10:59:00Z",
+            "fingerprinted_hash": "394d9afd8fcc3693500abe72d56b3de76501e200d63b0c00f7c2ce081cf4b699",
+            "fingerprinted_seq": 25,
+            "format_version": "RRFP1",
+            "record_tag": "8ef77b954c937ad6",
+            "seal_seq": 25,
+            "spoken_summary": "Sequence 25, December 6, 2026 at 10:59:00 UTC",
+            "submission_id": "sub_bf4b19270f5c4ed58d0a4883"
+          },
+          "entry_id": "entry_863752d1fcd2465f",
+          "entry_type": "record_fingerprint_shared",
+          "prev_hash": "394d9afd8fcc3693500abe72d56b3de76501e200d63b0c00f7c2ce081cf4b699",
+          "producer": "reading_room",
+          "record_id": "project_b3b6ca705cc44c0ab08a",
+          "schema_version": 1,
+          "seq": 26,
+          "summary": "Produced post-seal Record fingerprint for sequence #25 (2026-12-06T10:59:00Z).",
+          "timestamp": "2026-12-06T10:59:00.927462+00:00"
+        },
+        "entry_id": "entry_863752d1fcd2465f",
+        "prev_hash": "394d9afd8fcc3693500abe72d56b3de76501e200d63b0c00f7c2ce081cf4b699",
+        "redacted": false,
+        "seq": 26
+      }
+    ],
+    "entry_count": 26,
+    "genesis_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "head": {
+      "checkpoint_hash": "807b36fbec5c0df23c645aecac26c937261b90f02449f5a44b51e59b41de243d",
+      "entry_count": 26,
+      "head_hash": "38b73a2c7e0719441d5f7d34bdcc52fc12076b05056f889aa427ba12591eb65c",
+      "head_seq": 26,
+      "record_id": "project_b3b6ca705cc44c0ab08a",
+      "schema_version": 1,
+      "updated_at": "2026-12-06T10:59:00.927462+00:00"
+    },
+    "head_hash": "38b73a2c7e0719441d5f7d34bdcc52fc12076b05056f889aa427ba12591eb65c",
+    "head_seq": 26
+  },
+  "content_withheld": false,
+  "export_scope": "instructor-share",
+  "files": [
+    {
+      "byte_size": 265,
+      "media_type": "text/markdown; charset=utf-8",
+      "path": "attachments/att_e585e02747c64cf4be004561/outline-notes.md",
+      "role": "evidence_attachment",
+      "sha256": "a1e38c9d690af99898917cb3f816d14df24f31e174b3c65af56d3e666dbab2b9"
+    },
+    {
+      "byte_size": 74470,
+      "media_type": "text/html; charset=utf-8",
+      "path": "index.html",
+      "role": "bundle_html",
+      "sha256": "f8a574d78143a21fa61b9fee38396f7164ee9db37ae7fabcb971694b422d2002"
+    },
+    {
+      "byte_size": 34788,
+      "media_type": "text/markdown; charset=utf-8",
+      "path": "index.md",
+      "role": "bundle_markdown",
+      "sha256": "26d5fb5ba48e03fdec1b280b42b7003b7f687ee57b967622bd94dfb084d03dc9"
+    }
+  ],
+  "generated_at": "2026-12-06T10:59:00.948924+00:00",
+  "parent_label": "Course: Civic Ethics Workshop (Spring 2027)",
+  "project_id": "project_b3b6ca705cc44c0ab08a",
+  "project_title": "Reading the River: Sample Seminar Paper",
+  "record_id": "project_b3b6ca705cc44c0ab08a",
+  "redacted_attachment_count": 1,
+  "redacted_entry_count": 1,
+  "redaction_notice_label": "present in the record; content withheld in this bundle; not checkable here",
+  "redactions": [
+    {
+      "attachment_id": "att_4f251f67d2da451b89924b28",
+      "conversation_id": "",
+      "entry_id": "",
+      "export_scope": "instructor-share",
+      "field": "content",
+      "reason": "Scratchpad contains personal schedule unrelated to assignment",
+      "redaction_id": "wre_c1fe8e4553cf4a90b854",
+      "target_kind": "attachment",
+      "turn_index": null
+    },
+    {
+      "attachment_id": "",
+      "conversation_id": "",
+      "entry_id": "wre_ff31c2ffbeae467a9309",
+      "export_scope": "instructor-share",
+      "field": "details.description",
+      "reason": "Personal reminder unrelated to coursework",
+      "redaction_id": "wre_b73293ef5e00467a808d",
+      "target_kind": "entry",
+      "turn_index": null
+    }
+  ],
+  "schema_version": 1,
+  "submission_seal": {
+    "actor": {
+      "id": "author",
+      "kind": "user",
+      "name": "Author"
+    },
+    "archive_verified": true,
+    "bundle_path": null,
+    "byte_size": null,
+    "disclosure_text": "Course AI policy level: Level 2 (AI permitted for local grammar and clarity checks with disclosure). All reading notes, selections, quotation checks, and final writing are my own. I used local Agent CLI lookups and a bring-your-own agent proofreading pass on mechanics (accepting one spelling edit, rewriting one phrasing edit, and rejecting one word-choice edit), plus a brief web assistant transition check recorded in the work record. Assistive read-aloud used while reviewing sources is excluded from generative AI counts.",
+    "extension": null,
+    "file_sha256": null,
+    "has_submitted_file": false,
+    "integrity_error": "",
+    "note": "Sample bundle sealed without an attached submission file so the directory stays plain-text/HTML/Markdown/JSON.",
+    "post_seal_fingerprint": {
+      "captured_at": "2026-12-06T10:59:00Z",
+      "entry_id": "entry_863752d1fcd2465f",
+      "fingerprint": "RRFP1 rec=8ef77b954c937ad6 seq=25 sha256=394d9afd8fcc3693500abe72d56b3de76501e200d63b0c00f7c2ce081cf4b699 utc=2026-12-06T10:59:00Z",
+      "fingerprinted_hash": "394d9afd8fcc3693500abe72d56b3de76501e200d63b0c00f7c2ce081cf4b699",
+      "fingerprinted_seq": 25,
+      "format_version": "RRFP1",
+      "record_tag": "8ef77b954c937ad6",
+      "redacted": false,
+      "seq": 26,
+      "spoken_summary": "Sequence 25, December 6, 2026 at 10:59:00 UTC",
+      "timestamp": "2026-12-06T10:59:00.927462+00:00"
+    },
+    "raw_filename": null,
+    "redacted": false,
+    "seal_entry_id": "entry_0acb513bbb2a4c65",
+    "seal_hash": "394d9afd8fcc3693500abe72d56b3de76501e200d63b0c00f7c2ce081cf4b699",
+    "seal_seq": 25,
+    "sealed_head_hash": "2b70c7a0ce4a062c10f9efc4a3e967b6b384a43f8a83fa58cfdc823f2b891a95",
+    "sealed_head_seq": 24,
+    "submission_id": "sub_bf4b19270f5c4ed58d0a4883",
+    "submission_mode": "no_file_attached",
+    "timestamp": "2026-12-06T10:59:00.917295+00:00"
+  },
+  "submission_seals": [
+    {
+      "actor": {
+        "id": "author",
+        "kind": "user",
+        "name": "Author"
+      },
+      "archive_verified": true,
+      "bundle_path": null,
+      "byte_size": null,
+      "disclosure_text": "Course AI policy level: Level 2 (AI permitted for local grammar and clarity checks with disclosure). All reading notes, selections, quotation checks, and final writing are my own. I used local Agent CLI lookups and a bring-your-own agent proofreading pass on mechanics (accepting one spelling edit, rewriting one phrasing edit, and rejecting one word-choice edit), plus a brief web assistant transition check recorded in the work record. Assistive read-aloud used while reviewing sources is excluded from generative AI counts.",
+      "extension": null,
+      "file_sha256": null,
+      "has_submitted_file": false,
+      "integrity_error": "",
+      "note": "Sample bundle sealed without an attached submission file so the directory stays plain-text/HTML/Markdown/JSON.",
+      "post_seal_fingerprint": {
+        "captured_at": "2026-12-06T10:59:00Z",
+        "entry_id": "entry_863752d1fcd2465f",
+        "fingerprint": "RRFP1 rec=8ef77b954c937ad6 seq=25 sha256=394d9afd8fcc3693500abe72d56b3de76501e200d63b0c00f7c2ce081cf4b699 utc=2026-12-06T10:59:00Z",
+        "fingerprinted_hash": "394d9afd8fcc3693500abe72d56b3de76501e200d63b0c00f7c2ce081cf4b699",
+        "fingerprinted_seq": 25,
+        "format_version": "RRFP1",
+        "record_tag": "8ef77b954c937ad6",
+        "redacted": false,
+        "seq": 26,
+        "spoken_summary": "Sequence 25, December 6, 2026 at 10:59:00 UTC",
+        "timestamp": "2026-12-06T10:59:00.927462+00:00"
+      },
+      "raw_filename": null,
+      "redacted": false,
+      "seal_entry_id": "entry_0acb513bbb2a4c65",
+      "seal_hash": "394d9afd8fcc3693500abe72d56b3de76501e200d63b0c00f7c2ce081cf4b699",
+      "seal_seq": 25,
+      "sealed_head_hash": "2b70c7a0ce4a062c10f9efc4a3e967b6b384a43f8a83fa58cfdc823f2b891a95",
+      "sealed_head_seq": 24,
+      "submission_id": "sub_bf4b19270f5c4ed58d0a4883",
+      "submission_mode": "no_file_attached",
+      "timestamp": "2026-12-06T10:59:00.917295+00:00"
+    }
+  ],
+  "verification_at_export": {
+    "entry_count": 26,
+    "head_hash": "38b73a2c7e0719441d5f7d34bdcc52fc12076b05056f889aa427ba12591eb65c",
+    "head_seq": 26,
+    "issues": [],
+    "record_id": "project_b3b6ca705cc44c0ab08a",
+    "status": "valid",
+    "valid": true
+  }
+}
