@@ -400,6 +400,49 @@ test('file:// bundle verifier HTML passes CSP, accessibility, pure-JS SHA-256 fa
   await expect(page.locator('#results-root')).not.toContainText('PASS — Bundle verified intact');
   await expect(page.locator('#files-hint')).toContainText('flat bundles');
 
+  // 6c. Stale drag-and-drop interrupted by Clear aborts cleanly on both success and failure paths.
+  for (const shouldReject of [false, true]) {
+    await page.evaluate((rejectDrop) => {
+      const dz = document.getElementById('bundle-dropzone');
+      const clearBtn = document.getElementById('clear-button');
+      if (!dz || !clearBtn) throw new Error('Missing verifier DOM elements');
+      const dropEvt = new Event('drop', { bubbles: true, cancelable: true });
+      const entryStub = {
+        isFile: true,
+        isDirectory: false,
+        name: 'manifest.json',
+        file: (onSuccess: (f: File) => void, onError: (err: Error) => void) => {
+          setTimeout(() => {
+            clearBtn.click();
+            if (rejectDrop) {
+              onError(new Error('Simulated late drop read failure'));
+            } else {
+              onSuccess(new File(['{}'], 'manifest.json', { type: 'application/json' }));
+            }
+          }, 40);
+        },
+      };
+      Object.defineProperty(dropEvt, 'dataTransfer', {
+        value: {
+          items: [
+            {
+              webkitGetAsEntry: () => entryStub,
+            },
+          ],
+        },
+      });
+      dz.dispatchEvent(dropEvt);
+    }, shouldReject);
+    await expect(liveRegion).toContainText(
+      'Cleared. Choose an unzipped bundle folder to verify it offline.',
+    );
+    await page.waitForTimeout(80);
+    await expect(liveRegion).toContainText(
+      'Cleared. Choose an unzipped bundle folder to verify it offline.',
+    );
+    await expect(page.locator('#verify-button')).toBeEnabled();
+  }
+
   // 7. Pure-JS SHA-256 fallback in a second file:// page where crypto.subtle is withheld!
   const fallbackPage = await context.newPage();
   await fallbackPage.addInitScript(() => {

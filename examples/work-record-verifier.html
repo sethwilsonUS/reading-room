@@ -2098,9 +2098,12 @@ const WorkRecordVerifier = (() => {
         continue;
       }
       let entryVerified = true;
+      const rawItemEid = typeof item.entry_id === 'string' && item.entry_id ? item.entry_id : '';
       const seqVal = toSafeNumberInt(item.seq);
       if (seqVal === null || seqVal !== idx) {
-        issues.push({ code: 'sequence_gap', message: `Expected sequence #${idx}, got ${String(item.seq)}.`, seq: idx });
+        const issSeq = { code: 'sequence_gap', message: `Expected sequence #${idx}, got ${String(item.seq)}.`, seq: idx };
+        if (rawItemEid) issSeq.entry_id = rawItemEid;
+        issues.push(issSeq);
         entryVerified = false;
       }
       let prevHash;
@@ -2109,35 +2112,43 @@ const WorkRecordVerifier = (() => {
         prevHash = validateHex64(item.prev_hash, 'Entry prev_hash');
         contentHash = validateHex64(item.content_hash, 'Entry content_hash');
       } catch (err) {
-        issues.push({ code: 'invalid_hash', message: `Entry #${idx}: ${err.message}`, seq: idx });
+        const issH = { code: 'invalid_hash', message: `Entry #${idx}: ${err.message}`, seq: idx };
+        if (rawItemEid) issH.entry_id = rawItemEid;
+        issues.push(issH);
         continue;
       }
 
       if (prevHash !== expectedPrev) {
-        issues.push({
+        const issLink = {
           code: 'chain_link_broken',
           message: `Entry #${idx} prev_hash does not match preceding content_hash.`,
           seq: idx,
-        });
+        };
+        if (rawItemEid) issLink.entry_id = rawItemEid;
+        issues.push(issLink);
         entryVerified = false;
       }
 
       if (item.redacted === true) {
+        const redEid = typeof item.entry_id === 'string' && item.entry_id.trim() ? item.entry_id : '';
         if (item.entry !== undefined && item.entry !== null) {
-          issues.push({
+          const issLeak = {
             code: 'redacted_content_leaked',
             message: `Redacted entry #${idx} must not contain raw entry content.`,
             seq: idx,
-          });
+          };
+          if (redEid) issLeak.entry_id = redEid;
+          issues.push(issLeak);
         }
         if (item.redaction_notice !== REDACTED_BUNDLE_NOTICE) {
-          issues.push({
+          const issNotice = {
             code: 'missing_redaction_notice',
             message: `Redacted entry #${idx} is missing the required redaction notice label.`,
             seq: idx,
-          });
+          };
+          if (redEid) issNotice.entry_id = redEid;
+          issues.push(issNotice);
         }
-        const redEid = typeof item.entry_id === 'string' && item.entry_id.trim() ? item.entry_id : '';
         if (!redEid) {
           issues.push({
             code: 'invalid_entry_id',
@@ -2149,6 +2160,7 @@ const WorkRecordVerifier = (() => {
             code: 'duplicate_entry_id',
             message: `Redacted entry #${idx} repeats duplicate entry_id '${redEid}'.`,
             seq: idx,
+            entry_id: redEid,
           });
         } else {
           seenEntryIds.add(redEid);
@@ -2176,7 +2188,9 @@ const WorkRecordVerifier = (() => {
       }
 
       if (item.redacted !== false) {
-        issues.push({ code: 'invalid_redacted_flag', message: `Entry #${idx} has invalid redacted flag.`, seq: idx });
+        const issFlag = { code: 'invalid_redacted_flag', message: `Entry #${idx} has invalid redacted flag.`, seq: idx };
+        if (rawItemEid) issFlag.entry_id = rawItemEid;
+        issues.push(issFlag);
         expectedPrev = contentHash;
         lastEntryWasRedacted = false;
         continue;
@@ -2187,7 +2201,9 @@ const WorkRecordVerifier = (() => {
       try {
         parsedEntry = parseWorkRecordEntry(rawEntry);
       } catch (err) {
-        issues.push({ code: 'invalid_entry_payload', message: `Entry #${idx}: ${err.message}`, seq: idx });
+        const issPay = { code: 'invalid_entry_payload', message: `Entry #${idx}: ${err.message}`, seq: idx };
+        if (rawItemEid) issPay.entry_id = rawItemEid;
+        issues.push(issPay);
         expectedPrev = contentHash;
         lastEntryWasRedacted = false;
         continue;
@@ -2198,6 +2214,7 @@ const WorkRecordVerifier = (() => {
           code: 'entry_metadata_mismatch',
           message: `Entry #${idx} wrapper entry_id disagrees with entry payload.`,
           seq: idx,
+          entry_id: parsedEntry.entry_id,
         });
         entryVerified = false;
       }
@@ -2206,6 +2223,7 @@ const WorkRecordVerifier = (() => {
           code: 'duplicate_entry_id',
           message: `Entry #${idx} repeats duplicate entry_id '${parsedEntry.entry_id}'.`,
           seq: idx,
+          entry_id: parsedEntry.entry_id,
         });
         entryVerified = false;
       } else {
@@ -2213,11 +2231,11 @@ const WorkRecordVerifier = (() => {
       }
 
       if (parsedEntry.record_id !== recordId) {
-        issues.push({ code: 'record_id_mismatch', message: `Entry #${idx} belongs to another record.`, seq: idx });
+        issues.push({ code: 'record_id_mismatch', message: `Entry #${idx} belongs to another record.`, seq: idx, entry_id: parsedEntry.entry_id });
         entryVerified = false;
       }
       if (parsedEntry.seq !== idx || parsedEntry.prev_hash !== prevHash || parsedEntry.content_hash !== contentHash) {
-        issues.push({ code: 'entry_metadata_mismatch', message: `Entry #${idx} header mismatch.`, seq: idx });
+        issues.push({ code: 'entry_metadata_mismatch', message: `Entry #${idx} header mismatch.`, seq: idx, entry_id: parsedEntry.entry_id });
         entryVerified = false;
       }
       const bodyWithoutHash = {};
@@ -2237,6 +2255,7 @@ const WorkRecordVerifier = (() => {
           code: 'entry_hash_mismatch',
           message: `Entry #${idx} content_hash failed SHA-256 recomputation.`,
           seq: idx,
+          entry_id: parsedEntry.entry_id,
         });
         entryVerified = false;
       }
@@ -2982,16 +3001,19 @@ const WorkRecordVerifier = (() => {
       chainSummary = `FAIL (${chainCauses}) — ${chainIssues[0].message}`;
     }
 
+    const unredactedSealById = new Map(unredactedSeals.map((e) => [e.entry_id, e]));
     const sealReports = [];
     for (const mSeal of sealsList) {
       if (!isPlainObject(mSeal)) continue;
       const subId = String(mSeal.submission_id || '');
       const sealSeqNum = toSafeNumberInt(mSeal.seal_seq);
       const seid = String(mSeal.seal_entry_id || '');
+      const backingSeal = seid ? unredactedSealById.get(seid) : null;
+      const backingSealSeq = backingSeal ? backingSeal.seq : sealSeqNum;
       const sealIssuesForItem = finalIssues.filter(
         (iss) =>
-          !CHAIN_ISSUE_CODES.has(iss.code) &&
-          ((seid && iss.seal_entry_id === seid) || (!seid && iss.seq === sealSeqNum)),
+          (seid && (iss.seal_entry_id === seid || iss.entry_id === seid)) ||
+          (backingSealSeq !== null && iss.seq === backingSealSeq),
       );
       if (mSeal.redacted === true) {
         const itemStatus = sealIssuesForItem.length > 0 ? 'fail' : 'withheld';
@@ -3064,7 +3086,25 @@ const WorkRecordVerifier = (() => {
     for (const att of attsList) {
       if (!isPlainObject(att)) continue;
       const aid = String(att.attachment_id || '');
+      const chainAtt = aid ? latestAttachInChain.get(aid) : null;
+      const attSeqNum = toSafeNumberInt(att.attached_seq);
+      const backingAttSeq = chainAtt ? chainAtt.seq : attSeqNum;
+      const backingAttEid = chainAtt ? chainAtt.entry_id : '';
+      const bpath = typeof att.bundle_path === 'string' ? att.bundle_path : null;
+      const attIssues = finalIssues.filter(
+        (iss) =>
+          (aid && (iss.attachment_id === aid || iss.message.includes(aid))) ||
+          (bpath && iss.message.includes(bpath)) ||
+          (backingAttEid && iss.entry_id === backingAttEid) ||
+          (backingAttSeq !== null && iss.seq === backingAttSeq),
+      );
       if (att.redacted === true) {
+        const attStatus = attIssues.length > 0 ? 'fail' : 'withheld';
+        const attCause = attIssues.length > 0 ? attIssues[0].cause : 'not in this bundle';
+        const attSummary =
+          attIssues.length > 0
+            ? `FAIL (${attCause}) — ${attIssues[0].message}`
+            : `WITHHELD (not in this bundle) — Attachment ${aid} (SHA-256 ${att.content_sha256}): ${REDACTED_BUNDLE_NOTICE}.`;
         attReports.push({
           attachment_id: aid,
           kind: typeof att.kind === 'string' ? att.kind : null,
@@ -3074,17 +3114,13 @@ const WorkRecordVerifier = (() => {
           byte_size: toSafeNumberInt(att.byte_size),
           bundle_path: null,
           redacted: true,
-          status: 'withheld',
-          cause: 'not in this bundle',
-          summary: `WITHHELD (not in this bundle) — Attachment ${aid} (SHA-256 ${att.content_sha256}): ${REDACTED_BUNDLE_NOTICE}.`,
+          status: attStatus,
+          cause: attCause,
+          summary: attSummary,
         });
         continue;
       }
-      const bpath = typeof att.bundle_path === 'string' ? att.bundle_path : null;
       const fileState = bpath ? fileStatuses.get(bpath) : null;
-      const attIssues = finalIssues.filter(
-        (iss) => (aid && iss.message.includes(aid)) || (bpath && iss.message.includes(bpath)),
-      );
       let attStatus;
       let attCause = null;
       let attMsg;
@@ -3766,12 +3802,14 @@ const WorkRecordVerifier = (() => {
     dropzone.addEventListener('drop', async (event) => {
       event.preventDefault();
       dropzone.classList.remove('is-dragover');
-      activeRunId += 1;
+      const myRun = ++activeRunId;
       loadedHandleMap = null;
       resetResultsRoot();
       setBusy(true);
+      announceStatus('Inspecting dropped bundle files locally…', '');
       try {
         const items = await collectDroppedItems(event.dataTransfer);
+        if (myRun !== activeRunId) return;
         if (items.length === 0) {
           loadedHandleMap = null;
           setBusy(false);
@@ -3782,6 +3820,7 @@ const WorkRecordVerifier = (() => {
         filesInput.value = '';
         await loadItemsAndVerify(items, 'drop');
       } catch (err) {
+        if (myRun !== activeRunId) return;
         loadedHandleMap = null;
         resetResultsRoot();
         setBusy(false);

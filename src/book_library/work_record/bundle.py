@@ -2600,10 +2600,20 @@ def format_bundle_verification_text(result: Mapping[str, Any]) -> str:
     lines: list[str] = [
         '1. Overall result',
         f'   {overall.get("headline", "Unknown")}',
+    ]
+    raw_issues = result.get('issues')
+    if isinstance(raw_issues, Sequence) and not isinstance(raw_issues, (str, bytes)) and raw_issues:
+        lines.append('   Reported issues:')
+        for iss in raw_issues:
+            if isinstance(iss, Mapping):
+                cause = str(iss.get('cause') or 'altered')
+                msg = str(iss.get('message') or '')
+                lines.append(f'   - [{cause}] {msg}')
+    lines.extend([
         '2. Chain',
         f'   {chain.get("summary", "")}',
         '3. Seal and submitted file',
-    ]
+    ])
     if not seals:
         lines.append('   No Submission seal is recorded in this bundle (not in this bundle).')
     else:
@@ -2710,41 +2720,57 @@ def verify_bundle_manifest(
             issues.append({'code': 'invalid_entry_item', 'message': f'Chain item #{idx} must be an object.'})
             continue
         entry_verified = True
+        raw_item_eid = item.get('entry_id') if isinstance(item.get('entry_id'), str) and item.get('entry_id') else ''
         seq = item.get('seq')
         if not is_strict_int(seq) or seq != idx:
-            issues.append({'code': 'sequence_gap', 'message': f'Expected sequence #{idx}, got {seq!r}.', 'seq': idx})
+            iss_seq: dict[str, Any] = {'code': 'sequence_gap', 'message': f'Expected sequence #{idx}, got {seq!r}.', 'seq': idx}
+            if raw_item_eid:
+                iss_seq['entry_id'] = raw_item_eid
+            issues.append(iss_seq)
             entry_verified = False
         try:
             prev_hash = validate_hex64(item.get('prev_hash'), 'Entry prev_hash')
             content_hash = validate_hex64(item.get('content_hash'), 'Entry content_hash')
         except ValueError as exc:
-            issues.append({'code': 'invalid_hash', 'message': f'Entry #{idx}: {exc}', 'seq': idx})
+            iss_h: dict[str, Any] = {'code': 'invalid_hash', 'message': f'Entry #{idx}: {exc}', 'seq': idx}
+            if raw_item_eid:
+                iss_h['entry_id'] = raw_item_eid
+            issues.append(iss_h)
             continue
 
         if prev_hash != expected_prev:
-            issues.append({
+            iss_link: dict[str, Any] = {
                 'code': 'chain_link_broken',
                 'message': f'Entry #{idx} prev_hash does not match preceding content_hash.',
                 'seq': idx,
-            })
+            }
+            if raw_item_eid:
+                iss_link['entry_id'] = raw_item_eid
+            issues.append(iss_link)
             entry_verified = False
 
         is_redacted = item.get('redacted')
         if is_redacted is True:
+            raw_red_eid = item.get('entry_id')
+            red_eid = raw_red_eid if isinstance(raw_red_eid, str) and raw_red_eid.strip() else ''
             if item.get('entry') is not None:
-                issues.append({
+                iss_leak: dict[str, Any] = {
                     'code': 'redacted_content_leaked',
                     'message': f'Redacted entry #{idx} must not contain raw entry content.',
                     'seq': idx,
-                })
+                }
+                if red_eid:
+                    iss_leak['entry_id'] = red_eid
+                issues.append(iss_leak)
             if item.get('redaction_notice') != REDACTED_BUNDLE_NOTICE:
-                issues.append({
+                iss_notice: dict[str, Any] = {
                     'code': 'missing_redaction_notice',
                     'message': f'Redacted entry #{idx} is missing the required redaction notice label.',
                     'seq': idx,
-                })
-            raw_red_eid = item.get('entry_id')
-            red_eid = raw_red_eid if isinstance(raw_red_eid, str) and raw_red_eid.strip() else ''
+                }
+                if red_eid:
+                    iss_notice['entry_id'] = red_eid
+                issues.append(iss_notice)
             if not red_eid:
                 issues.append({
                     'code': 'invalid_entry_id',
@@ -2756,6 +2782,7 @@ def verify_bundle_manifest(
                     'code': 'duplicate_entry_id',
                     'message': f'Redacted entry #{idx} repeats duplicate entry_id {red_eid!r}.',
                     'seq': idx,
+                    'entry_id': red_eid,
                 })
             else:
                 seen_entry_ids.add(red_eid)
@@ -2780,7 +2807,10 @@ def verify_bundle_manifest(
             continue
 
         if is_redacted is not False:
-            issues.append({'code': 'invalid_redacted_flag', 'message': f'Entry #{idx} has invalid redacted flag.', 'seq': idx})
+            iss_flag: dict[str, Any] = {'code': 'invalid_redacted_flag', 'message': f'Entry #{idx} has invalid redacted flag.', 'seq': idx}
+            if raw_item_eid:
+                iss_flag['entry_id'] = raw_item_eid
+            issues.append(iss_flag)
             expected_prev = content_hash
             last_entry_was_redacted = False
             continue
@@ -2789,7 +2819,10 @@ def verify_bundle_manifest(
         try:
             parsed_entry = WorkRecordEntry.from_dict(raw_entry)
         except ValueError as exc:
-            issues.append({'code': 'invalid_entry_payload', 'message': f'Entry #{idx}: {exc}', 'seq': idx})
+            iss_pay: dict[str, Any] = {'code': 'invalid_entry_payload', 'message': f'Entry #{idx}: {exc}', 'seq': idx}
+            if raw_item_eid:
+                iss_pay['entry_id'] = raw_item_eid
+            issues.append(iss_pay)
             expected_prev = content_hash
             last_entry_was_redacted = False
             continue
@@ -2799,6 +2832,7 @@ def verify_bundle_manifest(
                 'code': 'entry_metadata_mismatch',
                 'message': f'Entry #{idx} wrapper entry_id disagrees with entry payload.',
                 'seq': idx,
+                'entry_id': parsed_entry.entry_id,
             })
             entry_verified = False
         if parsed_entry.entry_id in seen_entry_ids:
@@ -2806,16 +2840,17 @@ def verify_bundle_manifest(
                 'code': 'duplicate_entry_id',
                 'message': f'Entry #{idx} repeats duplicate entry_id {parsed_entry.entry_id!r}.',
                 'seq': idx,
+                'entry_id': parsed_entry.entry_id,
             })
             entry_verified = False
         else:
             seen_entry_ids.add(parsed_entry.entry_id)
 
         if parsed_entry.record_id != record_id:
-            issues.append({'code': 'record_id_mismatch', 'message': f'Entry #{idx} belongs to another record.', 'seq': idx})
+            issues.append({'code': 'record_id_mismatch', 'message': f'Entry #{idx} belongs to another record.', 'seq': idx, 'entry_id': parsed_entry.entry_id})
             entry_verified = False
         if parsed_entry.seq != idx or parsed_entry.prev_hash != prev_hash or parsed_entry.content_hash != content_hash:
-            issues.append({'code': 'entry_metadata_mismatch', 'message': f'Entry #{idx} header mismatch.', 'seq': idx})
+            issues.append({'code': 'entry_metadata_mismatch', 'message': f'Entry #{idx} header mismatch.', 'seq': idx, 'entry_id': parsed_entry.entry_id})
             entry_verified = False
         recomputed = compute_content_hash({k: v for k, v in raw_entry.items() if k != 'content_hash'})
         if recomputed != content_hash:
@@ -2823,6 +2858,7 @@ def verify_bundle_manifest(
                 'code': 'entry_hash_mismatch',
                 'message': f'Entry #{idx} content_hash failed SHA-256 recomputation.',
                 'seq': idx,
+                'entry_id': parsed_entry.entry_id,
             })
             entry_verified = False
         if entry_verified:
@@ -3449,6 +3485,7 @@ def verify_bundle_manifest(
         chain_causes = ', '.join(sorted({str(i.get('cause') or 'altered') for i in chain_issues}))
         chain_summary = f'FAIL ({chain_causes}) — {chain_issues[0]["message"]}'
 
+    unredacted_seal_by_id = {e.entry_id: e for e in unredacted_seals}
     seal_reports: list[dict[str, Any]] = []
     for m_seal in seals_list:
         if not isinstance(m_seal, dict):
@@ -3456,10 +3493,16 @@ def verify_bundle_manifest(
         sub_id = str(m_seal.get('submission_id') or '')
         seal_seq = m_seal.get('seal_seq')
         seid = str(m_seal.get('seal_entry_id') or '')
+        backing_seal = unredacted_seal_by_id.get(seid) if seid else None
+        backing_seal_seq = (
+            backing_seal.seq
+            if backing_seal is not None
+            else (seal_seq if is_strict_int(seal_seq) else None)
+        )
         seal_issues_for_item = [
             iss for iss in issues
-            if iss.get('code') not in _CHAIN_ISSUE_CODES
-            and ((seid and iss.get('seal_entry_id') == seid) or (not seid and iss.get('seq') == seal_seq))
+            if (seid and (iss.get('seal_entry_id') == seid or iss.get('entry_id') == seid))
+            or (backing_seal_seq is not None and iss.get('seq') == backing_seal_seq)
         ]
         if m_seal.get('redacted') is True:
             if seal_issues_for_item:
@@ -3541,7 +3584,30 @@ def verify_bundle_manifest(
         if not isinstance(att, dict):
             continue
         aid = str(att.get('attachment_id') or '')
+        chain_att = latest_attach_in_chain.get(aid) if aid else None
+        backing_att_seq = (
+            chain_att.seq
+            if chain_att is not None
+            else (att.get('attached_seq') if is_strict_int(att.get('attached_seq')) else None)
+        )
+        backing_att_eid = chain_att.entry_id if chain_att is not None else ''
+        bpath = att.get('bundle_path')
+        att_related_issues = [
+            iss for iss in issues
+            if (aid and (iss.get('attachment_id') == aid or aid in str(iss.get('message') or '')))
+            or (isinstance(bpath, str) and bpath and bpath in str(iss.get('message') or ''))
+            or (backing_att_eid and iss.get('entry_id') == backing_att_eid)
+            or (backing_att_seq is not None and iss.get('seq') == backing_att_seq)
+        ]
         if att.get('redacted') is True:
+            if att_related_issues:
+                att_cause = str(att_related_issues[0].get('cause') or 'altered')
+                att_status = 'fail'
+                att_msg = f'FAIL ({att_cause}) — {att_related_issues[0]["message"]}'
+            else:
+                att_cause = 'not in this bundle'
+                att_status = 'withheld'
+                att_msg = f'WITHHELD (not in this bundle) — Attachment {aid} (SHA-256 {att.get("content_sha256")}): {REDACTED_BUNDLE_NOTICE}.'
             att_reports.append({
                 'attachment_id': aid,
                 'kind': att.get('kind'),
@@ -3551,18 +3617,12 @@ def verify_bundle_manifest(
                 'byte_size': att.get('byte_size'),
                 'bundle_path': None,
                 'redacted': True,
-                'status': 'withheld',
-                'cause': 'not in this bundle',
-                'summary': f'WITHHELD (not in this bundle) — Attachment {aid} (SHA-256 {att.get("content_sha256")}): {REDACTED_BUNDLE_NOTICE}.',
+                'status': att_status,
+                'cause': att_cause,
+                'summary': att_msg,
             })
             continue
-        bpath = att.get('bundle_path')
         file_state = file_statuses.get(bpath) if isinstance(bpath, str) else None
-        att_related_issues = [
-            iss for iss in issues
-            if aid and aid in str(iss.get('message') or '')
-            or (isinstance(bpath, str) and bpath and bpath in str(iss.get('message') or ''))
-        ]
         if file_state in ('missing', 'altered'):
             att_cause = file_state
             att_status = 'fail'

@@ -153,6 +153,10 @@ def test_shared_bundle_vectors_directory_and_cli_verify_bundle(
 
     if vector_id == 'tampered_seal_seq_card_fail':
         assert dir_res['report']['seals'][0]['status'] == 'fail'
+    if vector_id == 'tampered_seal_and_att_backing_entries':
+        assert dir_res['report']['seals'][0]['status'] == 'fail'
+        assert dir_res['report']['attachments'][0]['status'] == 'fail'
+        assert len(dir_res['issues']) >= 2
     if vector_id == 'tampered_entry_content':
         assert dir_res['report']['chain']['verified_unredacted_count'] == 4
 
@@ -184,6 +188,8 @@ def test_shared_bundle_vectors_directory_and_cli_verify_bundle(
         FIXED_BUNDLE_LIMITATIONS_STATEMENT,
     ):
         assert marker in out_txt
+    for iss in dir_res['issues']:
+        assert iss['message'] in out_txt
 
 
 def test_verify_bundle_manifest_allows_redacted_last_entry_without_false_timestamp_mismatch():

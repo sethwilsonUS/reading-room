@@ -60,6 +60,7 @@ interface VerifierApi {
       overall: { verdict: string; headline: string; causes: string[]; files_checked?: boolean };
       chain: { verified_unredacted_count: number };
       seals: Array<{ status: string }>;
+      attachments: Array<{ status: string }>;
       fingerprint: { summary: string; crossed_redacted_gaps?: boolean | null };
       cannot_prove: string;
     } | null;
@@ -270,6 +271,11 @@ describe('standalone HTML verifier shared vectors and parity', () => {
         }
         if (vec.id === 'tampered_seal_seq_card_fail') {
           expect(res.report?.seals[0]?.status).toBe('fail');
+        }
+        if (vec.id === 'tampered_seal_and_att_backing_entries') {
+          expect(res.report?.seals[0]?.status).toBe('fail');
+          expect(res.report?.attachments[0]?.status).toBe('fail');
+          expect(res.issues.length).toBeGreaterThanOrEqual(2);
         }
         if (vec.id === 'tampered_entry_content') {
           expect(res.report?.chain.verified_unredacted_count).toBe(4);
