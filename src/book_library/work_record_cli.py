@@ -13,7 +13,7 @@ from typing import Any
 from .agent_checkpoint import assert_author_only_cli, resolve_agent_cli_checkpoint
 from .ai_policy import read_strict_text, validate_json_depth
 from .work_record import ACTOR_KINDS, Actor, CATEGORIES, GLOBAL_EXPORT_SCOPE
-from .work_records import evaluate_work_record_retention
+from .work_records import CLI_PRODUCER, evaluate_work_record_retention
 
 MAX_TEXT_FILE_BYTES = 200_000
 _DARWIN_RENAME_EXCL = 0x00000004
@@ -131,6 +131,7 @@ def add_parsers(subparsers):
             'list-conversations',
             'redact',
             'unredact',
+            'fingerprint',
             'verify',
             'export',
             'delete',
@@ -155,7 +156,9 @@ def add_parsers(subparsers):
     wr.add_argument('--redaction', dest='redaction_id', default=None, help='Active redaction ID to remove (unredact)')
     wr.add_argument('--export-scope', dest='export_scope', default=None, help="Export scope label ('all' or a named export profile for redact / export)")
     wr.add_argument('--title', default='', help='Optional conversation title (import-conversation)')
-    wr.add_argument('--note', default='', help='Optional note (mark-read / verify-quotation / conversation link entries)')
+    wr.add_argument('--note', default='', help='Optional note (mark-read / verify-quotation / conversation link / fingerprint entries)')
+    wr.add_argument('--against', default=None, help='Record fingerprint string to verify against this Project work record (verify)')
+    wr.add_argument('--agent-name', default=None, help='Agent identity name enabling Agent CLI safeguards and attribution (overrides LIBRARY_AGENT_NAME)')
     wr.add_argument('--reason', default='', help='Optional reason recorded on conversation unlink or redaction entries')
     wr.add_argument('--resume', action='store_true', help='Recover pending records and skip targets already linked/unlinked (link-conversation / unlink-conversation)')
     wr.add_argument('--date', dest='event_date', default=None, help='Date of AI use in YYYY-MM-DD format (add-manual)')
@@ -203,6 +206,9 @@ def run(lib, args) -> dict[str, Any]:
     action = args.action
     project_id = args.project_id
 
+    if getattr(args, 'against', None) is not None and action != 'verify':
+        raise ValueError('--against is only supported on work-record verify.')
+
     if getattr(args, 'resume', False):
         if action == 'import-conversation':
             raise ValueError(
@@ -220,6 +226,7 @@ def run(lib, args) -> dict[str, Any]:
         assert_author_only_cli(
             'work-record import-conversation',
             action_label='importing or linking agent conversations',
+            agent_name=args.agent_name,
         )
         if args.conversation_file is None:
             raise ValueError('Provide --file with the path to an Antigravity transcript or Codex session log.')
@@ -240,6 +247,7 @@ def run(lib, args) -> dict[str, Any]:
         assert_author_only_cli(
             'work-record link-conversation',
             action_label='linking archived conversations to projects',
+            agent_name=args.agent_name,
         )
         if not args.conversation_id:
             raise ValueError('Provide --conversation with an archived conversation ID.')
@@ -259,6 +267,7 @@ def run(lib, args) -> dict[str, Any]:
         assert_author_only_cli(
             'work-record unlink-conversation',
             action_label='unlinking archived conversations from projects',
+            agent_name=args.agent_name,
         )
         if not args.conversation_id:
             raise ValueError('Provide --conversation with an archived conversation ID.')
@@ -282,6 +291,7 @@ def run(lib, args) -> dict[str, Any]:
         checkpoint = resolve_agent_cli_checkpoint(
             lib,
             project_id=target_project,
+            agent_name=args.agent_name,
             command_name='work-record list-conversations',
         )
         if checkpoint is not None:
@@ -291,35 +301,97 @@ def run(lib, args) -> dict[str, Any]:
         )
 
     if action == 'redact':
-        assert_author_only_cli('work-record redact', action_label='redacting Project work-record spans')
+        assert_author_only_cli(
+            'work-record redact',
+            action_label='redacting Project work-record spans',
+            agent_name=args.agent_name,
+        )
     elif action == 'unredact':
-        assert_author_only_cli('work-record unredact', action_label='removing Project work-record redactions')
+        assert_author_only_cli(
+            'work-record unredact',
+            action_label='removing Project work-record redactions',
+            agent_name=args.agent_name,
+        )
     elif action == 'delete':
-        assert_author_only_cli('work-record delete', action_label='permanently deleting a Project work record')
+        assert_author_only_cli(
+            'work-record delete',
+            action_label='permanently deleting a Project work record',
+            agent_name=args.agent_name,
+        )
 
     if not project_id:
         raise ValueError(f'Provide a project_id for work-record {action}.')
 
     if action == 'show':
-        checkpoint = resolve_agent_cli_checkpoint(lib, project_id=project_id, command_name='work-record show')
+        checkpoint = resolve_agent_cli_checkpoint(
+            lib,
+            project_id=project_id,
+            agent_name=args.agent_name,
+            command_name='work-record show',
+        )
         if checkpoint is not None:
             checkpoint.enforce_project_policy('work-record show')
             return checkpoint.apply_work_record_bounds(lib.project_work_record(project_id))
         return lib.project_work_record(project_id)
     if action == 'enable':
-        assert_author_only_cli('work-record enable', action_label='changing Project work record recording state')
+        assert_author_only_cli(
+            'work-record enable',
+            action_label='changing Project work record recording state',
+            agent_name=args.agent_name,
+        )
         return lib.set_project_work_record(project_id, enabled=True, producer=args.producer)
     if action == 'disable':
-        assert_author_only_cli('work-record disable', action_label='changing Project work record recording state')
+        assert_author_only_cli(
+            'work-record disable',
+            action_label='changing Project work record recording state',
+            agent_name=args.agent_name,
+        )
         return lib.set_project_work_record(project_id, enabled=False, producer=args.producer)
     if action == 'default':
-        assert_author_only_cli('work-record default', action_label='changing Project work record recording state')
+        assert_author_only_cli(
+            'work-record default',
+            action_label='changing Project work record recording state',
+            agent_name=args.agent_name,
+        )
         return lib.set_project_work_record(project_id, enabled=None, producer=args.producer)
+    if action == 'fingerprint':
+        checkpoint = resolve_agent_cli_checkpoint(
+            lib,
+            project_id=project_id,
+            agent_name=args.agent_name,
+            command_name='work-record fingerprint',
+        )
+        if checkpoint is not None:
+            checkpoint.enforce_project_policy('work-record fingerprint')
+            return lib.produce_work_record_fingerprint(
+                project_id,
+                note=args.note,
+                actor=checkpoint.actor,
+                producer=CLI_PRODUCER,
+            )
+        return lib.produce_work_record_fingerprint(
+            project_id,
+            note=args.note,
+            producer=args.producer,
+        )
     if action == 'verify':
-        return lib.verify_work_record(project_id)
+        checkpoint = resolve_agent_cli_checkpoint(
+            lib,
+            project_id=project_id,
+            agent_name=args.agent_name,
+            command_name='work-record verify',
+            readonly=True,
+        )
+        if checkpoint is not None:
+            checkpoint.enforce_project_policy('work-record verify')
+        return lib.verify_work_record(project_id, against=args.against)
 
     if action == 'mark-read':
-        assert_author_only_cli('work-record mark-read', action_label='marking a source as read by the author')
+        assert_author_only_cli(
+            'work-record mark-read',
+            action_label='marking a source as read by the author',
+            agent_name=args.agent_name,
+        )
         if args.selection_id is not None:
             raise ValueError('--selection is not supported for mark-read; specify --unit or --passage.')
         if args.segment_id is not None:
@@ -338,6 +410,7 @@ def run(lib, args) -> dict[str, Any]:
         assert_author_only_cli(
             'work-record verify-quotation',
             action_label='recording author quotation or citation verification',
+            agent_name=args.agent_name,
         )
         locator: dict[str, Any] | None = None
         if args.locator is not None:
@@ -362,7 +435,11 @@ def run(lib, args) -> dict[str, Any]:
         )
 
     if action == 'add-manual':
-        assert_author_only_cli('work-record add-manual', action_label='recording an author-attested Manual AI entry')
+        assert_author_only_cli(
+            'work-record add-manual',
+            action_label='recording an author-attested Manual AI entry',
+            agent_name=args.agent_name,
+        )
         if args.description is not None and args.description_file is not None:
             raise ValueError('Use either --description or --description-file, not both.')
         if args.event_date is None:
@@ -385,7 +462,11 @@ def run(lib, args) -> dict[str, Any]:
         )
 
     if action == 'add-entry':
-        assert_author_only_cli('work-record add-entry', action_label='writing manual work-record entries')
+        assert_author_only_cli(
+            'work-record add-entry',
+            action_label='writing manual work-record entries',
+            agent_name=args.agent_name,
+        )
         if args.details is not None and args.details_file is not None:
             raise ValueError('Use either --details or --details-file, not both.')
         if not args.entry_type:
@@ -532,7 +613,11 @@ def run(lib, args) -> dict[str, Any]:
         )
 
     if action == 'export':
-        assert_author_only_cli('work-record export', action_label='exporting a Project work record')
+        assert_author_only_cli(
+            'work-record export',
+            action_label='exporting a Project work record',
+            agent_name=args.agent_name,
+        )
         export_fmt = args.format_arg or 'html'
         exported = lib.export_work_record(project_id, fmt=export_fmt, export_scope=args.export_scope)
         if args.output is not None:

@@ -470,6 +470,8 @@ describe('Courses, Series, and Projects pages', () => {
           archived: false,
         },
         usage_entries: [],
+        produced_fingerprint: null,
+        fingerprint_verification: null,
         message: '',
         error: '',
       },

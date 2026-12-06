@@ -120,6 +120,11 @@ _Avoid_: external log, misc file.
 the state of the project work record at that moment. It shows what was turned in and
 the record behind it, not that the submission was received or graded.
 
+**Record fingerprint**: A shared fingerprint of the project work record's state at a
+moment, showing the record existed in that state by the time it was shared. It does
+not prove what the record contains or that it is complete.
+_Avoid_: checkpoint (the internal head record), commitment, anchor, timestamp.
+
 **Manual AI entry**: A person's own account of AI use on a platform that left no
 importable record. It is attested by the person, not verified by the library.
 

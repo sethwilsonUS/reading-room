@@ -1049,3 +1049,106 @@ test('visible export redactions, scoped exports, dark-print contrast, and course
     await fs.rm(tempDir, { recursive: true, force: true });
   }
 });
+
+test('project record fingerprint: produce, spoken summary, one-action copy live region, verify, and accessibility', async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+
+  await page.goto('/projects');
+  await page.getByRole('button', { name: 'Create a course', exact: true }).click();
+  await page.getByLabel('Term', { exact: true }).fill('Spring 2027');
+  await page.getByLabel('Course title', { exact: true }).fill('Fingerprint Ethics');
+  await page.getByRole('button', { name: 'Create course', exact: true }).click();
+  await expect(page.getByRole('status').first()).toContainText('Created course');
+
+  await page.getByRole('link', { name: 'Fingerprint Ethics', exact: true }).click();
+  await page.getByLabel('Project title', { exact: true }).fill('Confidential Essay Draft');
+  await page.getByRole('button', { name: 'Create project', exact: true }).click();
+  await expect(page.getByRole('status').first()).toContainText(
+    'Created project “Confidential Essay Draft”',
+  );
+
+  await page.getByRole('link', { name: 'Confidential Essay Draft', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Record fingerprint', level: 3 })).toBeVisible();
+
+  // Produce a Record fingerprint with an optional note.
+  await page.getByLabel(/Sharing note/i).fill('Canvas comment, Paper 1 outline');
+  const produceBtn = page.getByRole('button', { name: 'Produce Record fingerprint', exact: true });
+  await produceBtn.focus();
+  await produceBtn.click();
+
+  const fpInput = page.getByLabel('Latest Record fingerprint', { exact: true });
+  await expect(fpInput).toBeVisible();
+  const fpValue = await fpInput.inputValue();
+  expect(fpValue).toMatch(
+    /^RRFP1 rec=[a-f0-9]{16} seq=1 sha256=[a-f0-9]{64} utc=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/,
+  );
+  expect(fpValue).not.toContain('Confidential');
+  expect(fpValue).not.toContain('Fingerprint Ethics');
+  await expect(page.locator('#latest-record-fingerprint-spoken')).toContainText('Sequence 1,');
+  await expect(produceBtn).toBeFocused();
+
+  // One keyboard action copies the fingerprint and announces "Fingerprint copied" in the live region.
+  const copyBtn = page.getByRole('button', { name: 'Copy fingerprint', exact: true });
+  await copyBtn.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('status').first()).toContainText('Fingerprint copied');
+  const copiedText = await page.evaluate(() => navigator.clipboard.readText());
+  expect(copiedText).toBe(fpValue);
+
+  // Append another entry, then verify against the earlier fingerprint.
+  await page.getByLabel('Date of AI use', { exact: true }).fill('2026-12-06');
+  await page.getByLabel('AI tool or platform', { exact: true }).fill('Synthetic Notes');
+  await page.getByLabel('Description of AI assistance', { exact: true }).fill('Checked outline.');
+  await page.getByRole('button', { name: 'Add Manual AI entry', exact: true }).click();
+  await expect(page.getByRole('status').first()).toContainText('Added Manual AI entry');
+
+  await page.getByLabel('Verify against a Record fingerprint', { exact: true }).fill(fpValue);
+  const verifyBtn = page.getByRole('button', { name: 'Verify fingerprint', exact: true });
+  await verifyBtn.focus();
+  await verifyBtn.click();
+  await expect(
+    page.getByRole('heading', {
+      name: 'Fingerprint verified — matching prefix intact',
+      level: 4,
+    }),
+  ).toBeVisible();
+  await expect(page.locator('.work-record-fingerprint-result')).toContainText('2 entries');
+  await expect(page.locator('.work-record-fingerprint-result')).toContainText(fpValue);
+  await expect(verifyBtn).toBeFocused();
+
+  // Editing the verification input hides the stale verification result.
+  const verifyField = page.getByLabel('Verify against a Record fingerprint', { exact: true });
+  await verifyField.fill('');
+  await expect(page.locator('.work-record-fingerprint-result')).toHaveCount(0);
+
+  // Malformed fingerprint reports typed failure message in text and role="alert".
+  await verifyField.fill('not-a-fingerprint');
+  await verifyBtn.click();
+  await expect(
+    page.getByRole('heading', { name: 'Verification failed — Malformed fingerprint', level: 4 }),
+  ).toBeVisible();
+  await expect(page.getByRole('alert').first()).toContainText('Malformed Record fingerprint');
+
+  // Check axe across all three themes and 320px / 200% reflow.
+  for (const theme of ['paper', 'dark', 'high-contrast'] as const) {
+    await page.getByLabel('Appearance').selectOption(theme);
+    const axe = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+      .analyze();
+    expect(
+      axe.violations.map((v) => `${v.id}: ${v.description}`),
+      `fingerprint-page-${theme}`,
+    ).toEqual([]);
+  }
+  await page.getByLabel('Appearance').selectOption('paper');
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = '200%';
+  });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
+    true,
+  );
+});

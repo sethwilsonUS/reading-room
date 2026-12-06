@@ -16,6 +16,7 @@ from .work_record import (
     MAX_CONVERSATION_TITLE,
     MAX_DESCRIPTION,
     MAX_EXPORT_SCOPE,
+    MAX_FINGERPRINT_NOTE,
     MAX_LINK_NOTE,
     MAX_REDACTION_REASON,
     MAX_SOURCE_PATH,
@@ -221,6 +222,30 @@ _DELETE_WORK_RECORD_OPENAPI = _conversation_form_openapi(
     _DELETE_WORK_RECORD_FIELDS,
     required=['confirm', 'confirm_project_id'],
 )
+_PRODUCE_FINGERPRINT_FIELDS: dict[str, dict[str, Any]] = {
+    'note': {'type': 'string', 'maxLength': MAX_FINGERPRINT_NOTE},
+}
+_VERIFY_FINGERPRINT_FIELDS: dict[str, dict[str, Any]] = {
+    'against': {'type': 'string', 'maxLength': 2000},
+}
+_PRODUCE_FINGERPRINT_OPENAPI = _conversation_form_openapi(
+    _PRODUCE_FINGERPRINT_FIELDS,
+    required=[],
+)
+_VERIFY_FINGERPRINT_OPENAPI = _conversation_form_openapi(
+    _VERIFY_FINGERPRINT_FIELDS,
+    required=['against'],
+)
+FINGERPRINT_UI_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
+    'ui_produce_work_record_fingerprint': _conversation_json_action_schema(
+        _PRODUCE_FINGERPRINT_FIELDS,
+        required=[],
+    ),
+    'ui_verify_work_record_fingerprint': _conversation_json_action_schema(
+        _VERIFY_FINGERPRINT_FIELDS,
+        required=['against'],
+    ),
+}
 CONVERSATION_UI_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
     'ui_import_work_record_conversation': _conversation_json_action_schema(
         _IMPORT_CONVERSATION_FIELDS,
@@ -276,6 +301,8 @@ def register_work_record_routes(app, library, page, form, call, identifier):
         message: str = '',
         error: str = '',
         status_code: int = 200,
+        produced_fingerprint: dict[str, Any] | None = None,
+        fingerprint_verification: dict[str, Any] | None = None,
     ):
         try:
             project_item = await call('project', identifier(project_id))
@@ -292,6 +319,8 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             project=project_item,
             usage_entries=usage_entries,
             work_record=work_record,
+            produced_fingerprint=produced_fingerprint,
+            fingerprint_verification=fingerprint_verification,
             message=message,
             error=error,
         )
@@ -342,6 +371,8 @@ def register_work_record_routes(app, library, page, form, call, identifier):
         fallback_project: dict[str, Any] | None = None,
         fallback_work_record: dict[str, Any] | None = None,
         saved_entry: dict[str, Any] | None = None,
+        produced_fingerprint: dict[str, Any] | None = None,
+        fallback_latest_fingerprint: dict[str, Any] | None = None,
     ):
         """Return HTTP 200 confirmation after a durable write even if post-save refresh fails."""
         cleaned_id = identifier(project_id)
@@ -374,6 +405,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
                     'redactions': [],
                     'redaction_history': [],
                     'export_scopes': [],
+                    'latest_fingerprint': fallback_latest_fingerprint,
                     'entries': [saved_entry] if saved_entry is not None else [],
                 }
                 refresh_errors.append('work record entries')
@@ -401,6 +433,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             project=project_item,
             usage_entries=usage_entries,
             work_record=work_record,
+            produced_fingerprint=produced_fingerprint,
             message=message,
             error=refresh_warning,
         )
@@ -484,6 +517,80 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             identifier(project_id),
             error=f'Project work record verification failed: {first_issue}',
             status_code=409,
+        )
+
+    @app.post(
+        '/projects/{project_id}/work-record/fingerprint',
+        responses=deepcopy(_REDACTION_FORM_HTML_RESPONSES),
+        openapi_extra=deepcopy(_PRODUCE_FINGERPRINT_OPENAPI),
+    )
+    async def produce_work_record_fingerprint(request: Request, project_id: str):
+        data = await form(request)
+        note = clean(data.get('note', ''), MAX_FINGERPRINT_NOTE)
+        cleaned_project_id = identifier(project_id)
+        produced = await run_mutation(
+            'produce_work_record_fingerprint',
+            cleaned_project_id,
+            note=note,
+            producer='reading_room_ui',
+        )
+        produced_fp = {
+            'fingerprint': produced.get('fingerprint', ''),
+            'format_version': produced.get('format_version', 'RRFP1'),
+            'record_tag': produced.get('record_tag', ''),
+            'fingerprinted_seq': produced.get('fingerprinted_seq'),
+            'fingerprinted_hash': produced.get('fingerprinted_hash', ''),
+            'utc_time': produced.get('utc_time', ''),
+            'spoken_summary': produced.get('spoken_summary', ''),
+            'note': produced.get('note', ''),
+            'delivery_claimed': bool(produced.get('delivery_claimed', False)),
+            'entry_id': (produced.get('entry') or {}).get('entry_id', ''),
+            'entry_seq': (produced.get('entry') or {}).get('seq'),
+            'recorded_at': (produced.get('entry') or {}).get('timestamp', ''),
+            'actor': produced.get('actor'),
+        }
+        return await render_after_saved(
+            request,
+            cleaned_project_id,
+            message=str(produced.get('message') or 'Produced Record fingerprint.'),
+            saved_entry=produced.get('entry'),
+            produced_fingerprint=produced_fp,
+            fallback_latest_fingerprint=produced_fp,
+        )
+
+    @app.post(
+        '/projects/{project_id}/work-record/verify-fingerprint',
+        responses=deepcopy(_REDACTION_FORM_HTML_RESPONSES),
+        openapi_extra=deepcopy(_VERIFY_FINGERPRINT_OPENAPI),
+    )
+    async def verify_work_record_fingerprint(request: Request, project_id: str):
+        data = await form(request)
+        against = data.get('against', '')
+        if not isinstance(against, str):
+            raise HTTPException(400, 'Record fingerprint must be text.')
+        if len(against) > 2000:
+            raise HTTPException(400, 'Please keep the Record fingerprint to 2,000 characters or fewer.')
+        cleaned_project_id = identifier(project_id)
+        raw_fp_result = await run_mutation(
+            'verify_work_record',
+            cleaned_project_id,
+            against=against,
+        )
+        fp_result = {**raw_fp_result, 'submitted_fingerprint': against}
+        if fp_result.get('valid'):
+            return await render_project_view(
+                request,
+                cleaned_project_id,
+                message=str(fp_result.get('message') or 'Record fingerprint verified.'),
+                fingerprint_verification=fp_result,
+            )
+        status_code = 409 if fp_result.get('failure_code') == 'chain_tampering' else 400
+        return await render_project_view(
+            request,
+            cleaned_project_id,
+            error=str(fp_result.get('message') or 'Record fingerprint verification failed.'),
+            status_code=status_code,
+            fingerprint_verification=fp_result,
         )
 
     @app.post(
@@ -752,12 +859,20 @@ def register_work_record_routes(app, library, page, form, call, identifier):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
 
-    @app.get('/api/projects/{project_id}/work-record/verify')
-    async def api_verify_work_record(project_id: str) -> Any:
+    @app.get(
+        '/api/projects/{project_id}/work-record/verify',
+        responses=deepcopy(_PROJECT_CONVERSATIONS_RESPONSES),
+    )
+    async def api_verify_work_record(
+        project_id: str,
+        against: str | None = Query(None, max_length=2000),
+    ) -> Any:
         try:
-            return await call('verify_work_record', identifier(project_id))
+            return await call('verify_work_record', identifier(project_id), against=against)
         except ProjectNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
 
     @app.post(
         '/api/projects/{project_id}/work-record/mark-read',

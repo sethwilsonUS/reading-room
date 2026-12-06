@@ -72,6 +72,7 @@ const ENTRY_TYPE_LABELS: Record<string, string> = {
   redaction: 'Visible export redaction',
   redaction_removed: 'Visible export redaction removed',
   submission_seal: 'Submission seal',
+  record_fingerprint_shared: 'Record fingerprint',
   record_event: 'Record event',
 };
 
@@ -257,6 +258,8 @@ function getDialogFocusableElements(container: HTMLElement): HTMLElement[] {
 export function WorkRecordSection({
   project,
   workRecord,
+  producedFingerprint = null,
+  fingerprintVerification = null,
   busy,
   runAction,
   runDownload,
@@ -265,6 +268,8 @@ export function WorkRecordSection({
 }: {
   project: JsonObject;
   workRecord: JsonObject;
+  producedFingerprint?: JsonObject | null;
+  fingerprintVerification?: JsonObject | null;
   busy: boolean;
   runAction: RunAction;
   runDownload: RunDownload;
@@ -350,9 +355,18 @@ export function WorkRecordSection({
     | { kind: 'manual' }
     | { kind: 'redact' }
     | { kind: 'remove_redaction'; redactionId: string }
+    | { kind: 'produce_fingerprint' }
+    | { kind: 'verify_fingerprint' }
     | { kind: 'delete' }
     | null
   >(null);
+
+  const [fingerprintNote, setFingerprintNote] = useState('');
+  const [verifyFingerprintInput, setVerifyFingerprintInput] = useState('');
+  const [lastVerifiedInput, setLastVerifiedInput] = useState<string | null>(null);
+  const [supersededFpVer, setSupersededFpVer] = useState<JsonObject | null>(null);
+  const [copyingFingerprint, setCopyingFingerprint] = useState(false);
+  const [fingerprintCopyMessage, setFingerprintCopyMessage] = useState('');
 
   // Redaction form state
   const [redactTargetKind, setRedactTargetKind] = useState<'entry' | 'conversation_turn'>('entry');
@@ -401,15 +415,21 @@ export function WorkRecordSection({
   }, [announceError]);
 
   const mountedRef = useRef(false);
+  const copyReqIdRef = useRef(0);
   const turnsReqIdRef = useRef(0);
   const openFocusFrameRef = useRef<number | null>(null);
   const closeFocusFrameRef = useRef<number | null>(null);
   const helperFrameRef = useRef<number | null>(null);
   const dialogErrorFrameRef = useRef<number | null>(null);
+  const copyFrameRef = useRef<number | null>(null);
 
   const workRecordHeadingRef = useRef<HTMLHeadingElement>(null);
   const toggleButtonRef = useRef<HTMLButtonElement>(null);
   const verifyButtonRef = useRef<HTMLButtonElement>(null);
+  const produceFpButtonRef = useRef<HTMLButtonElement>(null);
+  const copyFpButtonRef = useRef<HTMLButtonElement>(null);
+  const fingerprintInputRef = useRef<HTMLInputElement>(null);
+  const verifyFpSubmitRef = useRef<HTMLButtonElement>(null);
   const manualSubmitRef = useRef<HTMLButtonElement>(null);
   const conversationsHeadingRef = useRef<HTMLHeadingElement>(null);
   const importSubmitRef = useRef<HTMLButtonElement>(null);
@@ -423,10 +443,12 @@ export function WorkRecordSection({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      copyReqIdRef.current += 1;
       if (openFocusFrameRef.current !== null) cancelAnimationFrame(openFocusFrameRef.current);
       if (closeFocusFrameRef.current !== null) cancelAnimationFrame(closeFocusFrameRef.current);
       if (helperFrameRef.current !== null) cancelAnimationFrame(helperFrameRef.current);
       if (dialogErrorFrameRef.current !== null) cancelAnimationFrame(dialogErrorFrameRef.current);
+      if (copyFrameRef.current !== null) cancelAnimationFrame(copyFrameRef.current);
     };
   }, []);
 
@@ -742,6 +764,131 @@ export function WorkRecordSection({
     );
   }
 
+  const producedFingerprintObj =
+    producedFingerprint &&
+    typeof producedFingerprint === 'object' &&
+    !Array.isArray(producedFingerprint) &&
+    text(producedFingerprint.fingerprint)
+      ? producedFingerprint
+      : null;
+  const latestWorkRecordFingerprintObj =
+    !verificationUnavailable &&
+    valid &&
+    workRecord.latest_fingerprint &&
+    typeof workRecord.latest_fingerprint === 'object' &&
+    !Array.isArray(workRecord.latest_fingerprint)
+      ? workRecord.latest_fingerprint
+      : null;
+  const latestFingerprintObj = producedFingerprintObj ?? latestWorkRecordFingerprintObj;
+  const latestFingerprintConcurrentNotice =
+    producedFingerprintObj !== null &&
+    latestWorkRecordFingerprintObj !== null &&
+    text(latestWorkRecordFingerprintObj.fingerprint) !== '' &&
+    text(latestWorkRecordFingerprintObj.fingerprint) !== text(producedFingerprintObj.fingerprint);
+  const latestFingerprintValue = latestFingerprintObj ? text(latestFingerprintObj.fingerprint) : '';
+  const latestFingerprintSpoken = latestFingerprintObj
+    ? text(latestFingerprintObj.spoken_summary)
+    : '';
+  const latestFingerprintUtc = latestFingerprintObj ? text(latestFingerprintObj.utc_time) : '';
+  const latestFingerprintNote = latestFingerprintObj ? text(latestFingerprintObj.note) : '';
+  const latestFingerprintActor = latestFingerprintObj ? object(latestFingerprintObj.actor) : null;
+
+  function announceCopyFeedback(message: string) {
+    if (copyFrameRef.current !== null) {
+      cancelAnimationFrame(copyFrameRef.current);
+      copyFrameRef.current = null;
+    }
+    setFingerprintCopyMessage('');
+    announceStatus?.(message);
+    if (!message) return;
+    copyFrameRef.current = requestAnimationFrame(() => {
+      copyFrameRef.current = null;
+      if (mountedRef.current) setFingerprintCopyMessage(message);
+    });
+  }
+
+  async function handleCopyFingerprint() {
+    if (!latestFingerprintValue || copyingFingerprint) return;
+    const reqId = ++copyReqIdRef.current;
+    setCopyingFingerprint(true);
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard write API is unavailable.');
+      }
+      await navigator.clipboard.writeText(latestFingerprintValue);
+      if (!mountedRef.current || copyReqIdRef.current !== reqId) return;
+      announceCopyFeedback('Fingerprint copied.');
+    } catch {
+      if (!mountedRef.current || copyReqIdRef.current !== reqId) return;
+      const active = document.activeElement;
+      const shouldFocusInput =
+        !active || active === document.body || active === copyFpButtonRef.current;
+      if (shouldFocusInput && fingerprintInputRef.current) {
+        fingerprintInputRef.current.focus();
+        fingerprintInputRef.current.select();
+      } else {
+        fingerprintInputRef.current?.select();
+      }
+      announceCopyFeedback('Fingerprint selected. Press Command+C or Control+C to copy it.');
+    } finally {
+      if (mountedRef.current && copyReqIdRef.current === reqId) {
+        setCopyingFingerprint(false);
+      }
+    }
+  }
+
+  const fpVerObj =
+    fingerprintVerification &&
+    typeof fingerprintVerification === 'object' &&
+    !Array.isArray(fingerprintVerification)
+      ? fingerprintVerification
+      : null;
+  const fpVerHasSubmitted = fpVerObj !== null && typeof fpVerObj.submitted_fingerprint === 'string';
+  const fpVerTargetInput = fpVerObj
+    ? fpVerHasSubmitted
+      ? text(fpVerObj.submitted_fingerprint)
+      : (lastVerifiedInput ?? '')
+    : '';
+  const fpVerMatchesInput =
+    fpVerObj !== null &&
+    fpVerObj !== supersededFpVer &&
+    activeConvAction?.kind !== 'verify_fingerprint' &&
+    (fpVerHasSubmitted || lastVerifiedInput !== null
+      ? verifyFingerprintInput.trim() === fpVerTargetInput.trim()
+      : true);
+  const activeFpVer = fpVerMatchesInput ? fpVerObj : null;
+  const fpVerValid = activeFpVer?.valid === true;
+  const fpVerFailureCode = activeFpVer ? text(activeFpVer.failure_code) : '';
+  const fpVerMessage = activeFpVer ? text(activeFpVer.message) : '';
+  const fpVerSpoken = activeFpVer ? text(activeFpVer.spoken_summary) : '';
+  const fpVerAddedSince =
+    activeFpVer && typeof activeFpVer.entries_added_since === 'number'
+      ? activeFpVer.entries_added_since
+      : null;
+  const fpVerSeq =
+    activeFpVer && typeof activeFpVer.fingerprinted_seq === 'number'
+      ? activeFpVer.fingerprinted_seq
+      : null;
+  const fpVerHeadSeq =
+    activeFpVer && typeof activeFpVer.current_head_seq === 'number'
+      ? activeFpVer.current_head_seq
+      : null;
+  const fpVerHeading = fpVerValid
+    ? 'Fingerprint verified — matching prefix intact'
+    : fpVerFailureCode === 'malformed_fingerprint'
+      ? 'Verification failed — Malformed fingerprint'
+      : fpVerFailureCode === 'unknown_or_other_record'
+        ? 'Verification failed — Unknown or other record'
+        : fpVerFailureCode === 'sequence_beyond_head'
+          ? 'Verification failed — Sequence beyond current head'
+          : fpVerFailureCode === 'hash_mismatch'
+            ? 'Verification failed — Hash mismatch (rebuilt or altered)'
+            : fpVerFailureCode === 'archive_verification_failed'
+              ? 'Verification failed — Linked conversation archive check failed'
+              : fpVerFailureCode === 'chain_tampering'
+                ? 'Verification failed — Chain tampering detected'
+                : 'Verification failed';
+
   const manualAiCount = number(summary.manual_ai_count);
   const agentActionCount = number(summary.agent_action_count);
   const convEventCount = number(summary.conversation_link_event_count);
@@ -996,6 +1143,280 @@ export function WorkRecordSection({
             </p>
           </form>
         )}
+      </div>
+
+      <div className="projects-subform work-record-fingerprint-panel">
+        <h3 id="work-record-fingerprint-heading">Record fingerprint</h3>
+        <p className="hint">
+          Produce a short, paste-safe single-line fingerprint of the current chain head (containing
+          only an opaque record label, sequence number, SHA-256 head hash, and UTC time—never your
+          project title, course name, or book text). Paste it into a Canvas comment or email to
+          establish when the record existed; later, verify the record against that fingerprint to
+          confirm the full current chain verifies intact and starts with that exact fingerprinted
+          prefix.
+        </p>
+
+        {archived ? (
+          <p className="hint">
+            Restore this archived project before producing a new Record fingerprint. Existing
+            fingerprints remain verifiable below.
+          </p>
+        ) : !enabled ? (
+          <p className="hint">
+            Enable the Project work record above before producing a Record fingerprint.
+          </p>
+        ) : verificationUnavailable ? (
+          <p className="hint">
+            Reload the page to refresh the work record before producing a Record fingerprint.
+          </p>
+        ) : tampered ? (
+          <p className="hint">
+            New Record fingerprints cannot be produced while hash-chain verification is failing.
+          </p>
+        ) : entryCount === 0 ? (
+          <p className="hint">Record at least one entry before producing a Record fingerprint.</p>
+        ) : (
+          <form
+            className="editor-form work-record-produce-fingerprint-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (busy) return;
+              const submittedNote = fingerprintNote;
+              setPendingConvAction({ kind: 'produce_fingerprint' });
+              void runAction(
+                `/projects/${encodedId}/work-record/fingerprint`,
+                { note: submittedNote },
+                {
+                  onSuccess: () => {
+                    setFingerprintNote((prev) => (prev === submittedNote ? '' : prev));
+                    setFingerprintCopyMessage('');
+                  },
+                  focusFallback: () => produceFpButtonRef.current ?? workRecordHeadingRef.current,
+                },
+              ).finally(() => {
+                if (mountedRef.current) {
+                  setPendingConvAction((cur) => (cur?.kind === 'produce_fingerprint' ? null : cur));
+                }
+              });
+            }}
+          >
+            <label htmlFor="work-record-fingerprint-note">
+              Sharing note{' '}
+              <span className="optional">
+                (optional — excluded from the copied fingerprint; included in work-record exports
+                unless redacted)
+              </span>
+            </label>
+            <div className="work-record-unlink-row">
+              <input
+                id="work-record-fingerprint-note"
+                type="text"
+                name="note"
+                maxLength={1000}
+                value={fingerprintNote}
+                onChange={(event) => setFingerprintNote(event.target.value)}
+                placeholder="e.g., Canvas comment, Paper 1 outline"
+              />
+              <button ref={produceFpButtonRef} type="submit" aria-disabled={busy}>
+                {activeConvAction?.kind === 'produce_fingerprint'
+                  ? 'Producing…'
+                  : 'Produce Record fingerprint'}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {latestFingerprintValue && (
+          <div className="work-record-fingerprint-output">
+            <label htmlFor="latest-record-fingerprint-value">Latest Record fingerprint</label>
+            <div className="work-record-unlink-row">
+              <input
+                ref={fingerprintInputRef}
+                id="latest-record-fingerprint-value"
+                type="text"
+                className="work-record-hash"
+                readOnly
+                value={latestFingerprintValue}
+                aria-describedby="latest-record-fingerprint-spoken"
+              />
+              <button
+                ref={copyFpButtonRef}
+                type="button"
+                className="secondary"
+                aria-disabled={copyingFingerprint}
+                onClick={() => void handleCopyFingerprint()}
+              >
+                {copyingFingerprint ? 'Copying…' : 'Copy fingerprint'}
+              </button>
+            </div>
+            <p id="latest-record-fingerprint-spoken" className="hint">
+              <strong>Spoken summary:</strong> {latestFingerprintSpoken}
+              {latestFingerprintUtc ? (
+                <>
+                  {' '}
+                  (UTC: <time dateTime={latestFingerprintUtc}>{latestFingerprintUtc}</time>)
+                </>
+              ) : null}
+            </p>
+            {latestFingerprintConcurrentNotice && (
+              <p className="hint">
+                Showing the fingerprint produced by this request (another entry was also recorded).
+              </p>
+            )}
+            {latestFingerprintNote && (
+              <p className="hint">
+                <strong>Note:</strong> {latestFingerprintNote}
+              </p>
+            )}
+            {latestFingerprintActor && text(latestFingerprintActor.kind) === 'agent' && (
+              <p className="hint">
+                Requested by Agent: {text(latestFingerprintActor.name, 'Agent')} — copy and paste it
+                yourself (the agent did not deliver it).
+              </p>
+            )}
+            {!announceStatus && (
+              <div className="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
+                {fingerprintCopyMessage}
+              </div>
+            )}
+            {fingerprintCopyMessage && <p className="hint">{fingerprintCopyMessage}</p>}
+          </div>
+        )}
+
+        <div className="work-record-verify-fingerprint-block">
+          {verificationUnavailable ? (
+            <p className="hint">
+              Reload the page to refresh the work record before verifying a Record fingerprint.
+            </p>
+          ) : (
+            <form
+              className="editor-form work-record-verify-fingerprint-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (busy) return;
+                const submittedAgainst = verifyFingerprintInput;
+                setSupersededFpVer(fpVerObj);
+                setLastVerifiedInput(submittedAgainst);
+                setPendingConvAction({ kind: 'verify_fingerprint' });
+                void runAction(
+                  `/projects/${encodedId}/work-record/verify-fingerprint`,
+                  { against: submittedAgainst },
+                  {
+                    onSuccess: () => {
+                      if (mountedRef.current) setSupersededFpVer(null);
+                    },
+                    focusFallback: () => verifyFpSubmitRef.current ?? workRecordHeadingRef.current,
+                  },
+                ).finally(() => {
+                  if (mountedRef.current) {
+                    setPendingConvAction((cur) =>
+                      cur?.kind === 'verify_fingerprint' ? null : cur,
+                    );
+                  }
+                });
+              }}
+            >
+              <label htmlFor="verify-fingerprint-against">
+                Verify against a Record fingerprint
+              </label>
+              <div className="work-record-unlink-row">
+                <input
+                  id="verify-fingerprint-against"
+                  type="text"
+                  name="against"
+                  maxLength={2000}
+                  value={verifyFingerprintInput}
+                  onChange={(event) => {
+                    const nextVal = event.target.value;
+                    setVerifyFingerprintInput(nextVal);
+                    if (fpVerObj && nextVal.trim() !== fpVerTargetInput.trim()) {
+                      setSupersededFpVer(fpVerObj);
+                    }
+                  }}
+                  placeholder="Paste RRFP1 rec=... seq=... sha256=... utc=..."
+                />
+                <button
+                  ref={verifyFpSubmitRef}
+                  type="submit"
+                  className="secondary"
+                  aria-disabled={busy}
+                >
+                  {activeConvAction?.kind === 'verify_fingerprint'
+                    ? 'Verifying…'
+                    : 'Verify fingerprint'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {activeFpVer && (
+            <aside
+              className={
+                fpVerValid
+                  ? 'notice work-record-fingerprint-result'
+                  : 'notice review-error work-record-fingerprint-result'
+              }
+              aria-labelledby="fingerprint-verification-result-heading"
+            >
+              <h4 id="fingerprint-verification-result-heading">{fpVerHeading}</h4>
+              <p>{fpVerMessage}</p>
+              <dl className="work-record-entry-meta">
+                <div>
+                  <dt>Checked fingerprint</dt>
+                  <dd>
+                    <code className="work-record-hash">
+                      {fpVerTargetInput.trim() || '(empty input)'}
+                    </code>
+                  </dd>
+                </div>
+                <div>
+                  <dt>Verification outcome</dt>
+                  <dd>
+                    {fpVerValid
+                      ? 'Passed (verified intact)'
+                      : `Failed (${fpVerFailureCode || 'error'})`}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Entry hash chain</dt>
+                  <dd>
+                    {activeFpVer.chain_valid === true
+                      ? fpVerFailureCode === 'archive_verification_failed'
+                        ? 'Entry chain intact (linked conversation archive failed verification)'
+                        : 'Verified intact'
+                      : 'Failed (chain tampering)'}
+                  </dd>
+                </div>
+                {fpVerSeq !== null && (
+                  <div>
+                    <dt>Fingerprinted sequence</dt>
+                    <dd>Sequence #{fpVerSeq}</dd>
+                  </div>
+                )}
+                {fpVerSpoken && (
+                  <div>
+                    <dt>Spoken summary</dt>
+                    <dd>{fpVerSpoken}</dd>
+                  </div>
+                )}
+                {fpVerAddedSince !== null && (
+                  <div>
+                    <dt>Chained entries following fingerprint</dt>
+                    <dd>
+                      {fpVerAddedSince} {fpVerAddedSince === 1 ? 'entry' : 'entries'}
+                    </dd>
+                  </div>
+                )}
+                {fpVerHeadSeq !== null && (
+                  <div>
+                    <dt>Current chain head</dt>
+                    <dd>Sequence #{fpVerHeadSeq}</dd>
+                  </div>
+                )}
+              </dl>
+            </aside>
+          )}
+        </div>
       </div>
 
       <div className="work-record-redactions">
@@ -2053,6 +2474,7 @@ export function WorkRecordSection({
                 entryType === 'conversation_linked' || entryType === 'conversation_unlinked';
               const isRedactionEvent =
                 entryType === 'redaction' || entryType === 'redaction_removed';
+              const isFingerprintEvent = entryType === 'record_fingerprint_shared';
               const eventDate = text(details.event_date);
               const verifiedFields = Array.isArray(details.verified_fields)
                 ? details.verified_fields.map((item) => text(item)).filter(Boolean)
@@ -2218,6 +2640,59 @@ export function WorkRecordSection({
                               </dd>
                             </div>
                           )}
+                        </>
+                      ) : isFingerprintEvent ? (
+                        <>
+                          <div>
+                            <dt>Summary</dt>
+                            <dd>{text(entry.summary)}</dd>
+                          </div>
+                          {text(details.fingerprint) && (
+                            <div>
+                              <dt>Record fingerprint</dt>
+                              <dd>
+                                <code className="work-record-hash">
+                                  {text(details.fingerprint)}
+                                </code>
+                              </dd>
+                            </div>
+                          )}
+                          {text(details.spoken_summary) && (
+                            <div>
+                              <dt>Spoken summary</dt>
+                              <dd>{text(details.spoken_summary)}</dd>
+                            </div>
+                          )}
+                          {typeof details.fingerprinted_seq === 'number' && (
+                            <div>
+                              <dt>Fingerprinted sequence</dt>
+                              <dd>Sequence #{details.fingerprinted_seq}</dd>
+                            </div>
+                          )}
+                          {text(details.fingerprinted_hash) && (
+                            <div>
+                              <dt>Fingerprinted head SHA-256</dt>
+                              <dd>
+                                <code className="work-record-hash">
+                                  {text(details.fingerprinted_hash)}
+                                </code>
+                              </dd>
+                            </div>
+                          )}
+                          {text(details.note) && (
+                            <div>
+                              <dt>Note</dt>
+                              <dd className="policy-text">{text(details.note)}</dd>
+                            </div>
+                          )}
+                          <div>
+                            <dt>Delivery claimed</dt>
+                            <dd>
+                              {details.delivery_claimed === true
+                                ? 'Yes'
+                                : 'No (author shares manually)'}
+                            </dd>
+                          </div>
                         </>
                       ) : (
                         <>

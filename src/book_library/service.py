@@ -3102,9 +3102,28 @@ class Library:
             timestamp=timestamp,
         )
 
-    def verify_work_record(self, project_id):
+    def produce_work_record_fingerprint(
+        self,
+        project_id,
+        *,
+        note='',
+        actor=None,
+        producer='reading_room',
+        timestamp=None,
+    ):
+        from .work_records import produce_work_record_fingerprint
+        return produce_work_record_fingerprint(
+            self,
+            project_id,
+            note=note,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+
+    def verify_work_record(self, project_id, *, against=None):
         from .work_records import verify_project_work_record
-        return verify_project_work_record(self, project_id)
+        return verify_project_work_record(self, project_id, against=against)
 
     def recover_work_record(self, project_id):
         from .work_records import recover_project_work_record
