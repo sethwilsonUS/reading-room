@@ -454,4 +454,136 @@ describe('PreSubmissionCheckSection', () => {
       screen.queryByRole('button', { name: 'Run pre-submission check' }),
     ).not.toBeInTheDocument();
   });
+
+  it('focuses report heading deterministically on submit and flags stale report when workRecord changes externally', async () => {
+    const cleanReport = {
+      ...buildSampleReport(),
+      ready: true,
+      findings: [],
+      counts: {
+        total_quotations: 1,
+        quotation_open_discrepancies: 0,
+        proofread_pass_count: 0,
+        proofread_ambiguous_count: 0,
+        pending_work_note_count: 0,
+        agent_cli_action_count: 0,
+        linked_conversation_count: 0,
+        external_chat_attachment_count: 0,
+        blocking_count: 0,
+        acknowledged_count: 0,
+      },
+      disclosure_draft: {
+        text: 'This draft reports no generative AI assistance. Only author-written prose was checked.',
+        sentence_count: 2,
+        course_ai_level: '',
+        include_assistive_technology_disclosure: false,
+      },
+    };
+    const nextWorkRecord = {
+      entries: [{ seq: 1, content_hash: 'hash_manual_1' }],
+      verification: { entry_count: 1, head_hash: 'hash_manual_1' },
+      pending_work_notes: [],
+      linked_conversations: [],
+      evidence_attachments: [],
+      proofreading_passes: [],
+    };
+    const baseProject = {
+      id: 'project_1',
+      title: 'Harbor Essay',
+      archived: false,
+      work_record_enabled: true,
+      include_assistive_technology_disclosure: false,
+    };
+
+    const runAction = vi.fn(
+      async (_path: string, _fields: Fields, options?: { onSuccess?: (page: UiPage) => void }) => {
+        const page: UiPage = {
+          page: 'project',
+          title: 'Harbor Essay',
+          nav: 'projects',
+          data: {
+            project: baseProject,
+            work_record: nextActiveReport === cleanReport ? {} : nextWorkRecord,
+            pre_submission_report: nextActiveReport,
+            produced_fingerprint: null,
+            fingerprint_verification: null,
+            message: 'Checked',
+            error: '',
+          },
+        };
+        options?.onSuccess?.(page);
+        return page;
+      },
+    );
+    let nextActiveReport = cleanReport;
+
+    const { rerender } = render(
+      <PreSubmissionCheckSection
+        project={baseProject}
+        workRecord={{}}
+        initialReport={null}
+        busy={false}
+        runAction={runAction}
+        announceStatus={vi.fn()}
+        announceError={vi.fn()}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText(/Or paste Markdown \/ plain-text draft/i), {
+      target: { value: 'Pure author draft prose.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Run pre-submission check' }));
+
+    const reportHeading = await screen.findByRole('heading', {
+      name: /Pre-submission report:/,
+      level: 3,
+    });
+    expect(reportHeading).toHaveFocus();
+    expect(screen.getByText('Ready (soft gate)')).toBeInTheDocument();
+    const copyBtn = screen.getByRole('button', { name: 'Copy AI disclosure' });
+    expect(copyBtn).toBeEnabled();
+
+    // External work-record mutation (e.g. Manual AI entry added in WorkRecordSection) drops initialReport -> null and updates workRecord.
+    rerender(
+      <PreSubmissionCheckSection
+        project={baseProject}
+        workRecord={nextWorkRecord}
+        initialReport={null}
+        busy={false}
+        runAction={runAction}
+        announceStatus={vi.fn()}
+        announceError={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('Stale — re-run check')).toBeInTheDocument();
+    expect(
+      screen.getByText(/Work record changed since this check — re-run before exporting\./i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Copy AI disclosure' })).toBeDisabled();
+
+    // Re-running check with matching workRecord clears the stale warning and re-enables Copy AI disclosure.
+    nextActiveReport = {
+      ...cleanReport,
+      disclosure_draft: {
+        ...cleanReport.disclosure_draft,
+        text: 'This draft records one manual AI note. Review before exporting.',
+      },
+    };
+    fireEvent.click(screen.getByRole('button', { name: 'Re-run check' }));
+    rerender(
+      <PreSubmissionCheckSection
+        project={baseProject}
+        workRecord={nextWorkRecord}
+        initialReport={null}
+        busy={false}
+        runAction={runAction}
+        announceStatus={vi.fn()}
+        announceError={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByText('Ready (soft gate)')).toBeInTheDocument());
+    expect(screen.getByRole('button', { name: 'Copy AI disclosure' })).toBeEnabled();
+  });
 });

@@ -367,6 +367,62 @@ def _should_recover_ack_wr_locked(
     return project_work_record_generation_locked(lib, project['id']) == saved_gen
 
 
+def _recover_missing_ack_wr_entries_locked(
+    lib: Any,
+    project: dict[str, Any],
+    wr_store: Any,
+    ack_events: Sequence[dict[str, Any]],
+) -> bool:
+    """Recover any interrupted ack/revoke chained work-record entries before reading state."""
+    if not project.get('work_record_enabled') or project.get('archived'):
+        return False
+    pid = str(project['id'])
+    committed_ids = {e.entry_id for e in wr_store.entries(pid)}
+    recovered = False
+    for ev in ack_events:
+        if ev.get('project_id') != pid:
+            continue
+        if not _should_recover_ack_wr_locked(lib, project, event_record=ev):
+            continue
+        ev_kind = ev.get('event')
+        ev_id = str(ev.get('acknowledgment_id') or '')
+        if not ev_id:
+            continue
+        raw_actor = ev.get('actor')
+        try:
+            ev_actor = Actor.from_dict(raw_actor) if raw_actor is not None else Actor.user()
+        except ValueError:
+            ev_actor = Actor.user()
+        ev_producer = str(ev.get('producer') or 'reading_room')
+        if ev_kind == 'acknowledge':
+            entry_id = stable('wre_psa', pid, ev_id)
+            if entry_id not in committed_ids:
+                _record_pre_sub_ack_wr_locked(
+                    lib,
+                    pid,
+                    actor=ev_actor,
+                    producer=ev_producer,
+                    ack_event=ev,
+                    entry_id=entry_id,
+                )
+                committed_ids.add(entry_id)
+                recovered = True
+        elif ev_kind == 'revoke':
+            entry_id = stable('wre_psr', pid, ev_id)
+            if entry_id not in committed_ids:
+                _record_pre_sub_revoke_wr_locked(
+                    lib,
+                    pid,
+                    actor=ev_actor,
+                    producer=ev_producer,
+                    revoke_event=ev,
+                    entry_id=entry_id,
+                )
+                committed_ids.add(entry_id)
+                recovered = True
+    return recovered
+
+
 def _record_pre_sub_ack_wr_locked(
     lib: Any,
     project_id: str,
@@ -928,8 +984,10 @@ def _reconcile_passes_against_draft(
         for outcome in reconciled['outcomes']:
             eid = str(outcome.get('edit_id') or '')
             prior_edit = edits_by_id.get(eid) or {}
+            edit_sha = str(prior_edit.get('confirmed_draft_sha256') or latest_sha or '')
+            edit_matches_draft = bool(edit_sha and edit_sha == cur_sha256)
             is_confirmed = bool(prior_edit.get('confirmed')) and (
-                same_draft_as_rec
+                edit_matches_draft
                 or prior_edit.get('classification') == outcome.get('classification')
             )
             if is_confirmed:
@@ -1138,6 +1196,9 @@ def run_pre_submission_check(
         if checkpoint is not None:
             checkpoint.recheck_pre_submission_policy_locked(live_project)
 
+        ack_events = _load_ack_events_locked(lib)
+        _recover_missing_ack_wr_entries_locked(lib, live_project, wr_store, ack_events)
+
         entries = wr_store.entries(live_project['id'])
         passes = derive_proofreading_passes(entries)
         proofread_summaries = _reconcile_passes_against_draft(
@@ -1162,7 +1223,6 @@ def run_pre_submission_check(
         except (OSError, ValueError):
             available_conv_count = 0
 
-        ack_events = _load_ack_events_locked(lib)
         pre_sub_acks = [
             it for it in _materialize_acks(ack_events, project_id=live_project['id']) if it['active']
         ]

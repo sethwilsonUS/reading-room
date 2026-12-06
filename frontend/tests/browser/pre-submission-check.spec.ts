@@ -206,6 +206,25 @@ test('pre-submission check flow, remediation to ready, assistive-tech persistenc
   await preSubAfterDocx.getByRole('button', { name: 'Save acknowledgment', exact: true }).click();
   await expect(preSubAfterDocx.getByText('Ready (soft gate)', { exact: true })).toBeVisible();
 
+  // Adding a Manual AI entry in WorkRecordSection immediately marks the pre-submission report stale.
+  await page.locator('#manual-ai-date').fill('2026-12-06');
+  await page.locator('#manual-ai-tool').fill('Synthetic Assistant');
+  await page.locator('#manual-ai-description').fill('Brainstormed synthetic outline.');
+  await page.getByRole('button', { name: 'Add Manual AI entry', exact: true }).click();
+  await expect(preSubAfterDocx.getByText('Stale — re-run check', { exact: true })).toBeVisible();
+  await expect(
+    preSubAfterDocx.getByText(/Work record changed since this check — re-run before exporting\./),
+  ).toBeVisible();
+  await expect(preSubAfterDocx.getByRole('button', { name: 'Copy AI disclosure' })).toBeDisabled();
+
+  // Re-running check updates disclosure with the new Manual AI entry and restores Ready status.
+  await preSubAfterDocx.getByRole('button', { name: 'Re-run check', exact: true }).click();
+  await expect(preSubAfterDocx.getByText('Ready (soft gate)', { exact: true })).toBeVisible();
+  await expect(preSubAfterDocx.getByRole('button', { name: 'Copy AI disclosure' })).toBeEnabled();
+  await expect(preSubAfterDocx.getByLabel(/AI disclosure draft \(2–4 sentences/i)).toHaveValue(
+    /Synthetic Assistant/,
+  );
+
   // Verify heading hierarchy has zero skipped levels (e.g., h2 -> h4).
   const headingLevels = await page.evaluate(() =>
     Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, h6')).map((el) =>

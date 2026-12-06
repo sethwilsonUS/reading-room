@@ -5544,6 +5544,24 @@ def confirm_proofread_decisions(
         if unknown:
             raise ValueError(f"Unknown edit ID(s) for pass {cleaned_pass_id!r}: {', '.join(unknown)}.")
 
+        prior_rec = target_pass.get('latest_reconciliation')
+        bound_draft_sha256 = cleaned_draft_sha256 or ''
+        if not bound_draft_sha256 and isinstance(prior_rec, dict) and prior_rec.get('current_sha256'):
+            bound_draft_sha256 = str(prior_rec['current_sha256'])
+        latest_psc = next(
+            (
+                e
+                for e in reversed(entries_snapshot)
+                if e.entry_type == 'pre_submission_check'
+                and isinstance(e.details, dict)
+                and isinstance(e.details.get('draft_sha256'), str)
+                and e.details.get('draft_sha256')
+            ),
+            None,
+        )
+        if not bound_draft_sha256 and latest_psc is not None and isinstance(latest_psc.details, dict):
+            bound_draft_sha256 = str(latest_psc.details['draft_sha256'])
+
         merged_outcomes: list[dict[str, Any]] = []
         counts: dict[str, int] = {cls: 0 for cls in PROOFREAD_CLASSIFICATIONS}
         for edit in target_pass['edits']:
@@ -5553,16 +5571,28 @@ def confirm_proofread_decisions(
                 confirmed = True
                 needs_conf = False
                 reason = 'author_confirmed'
+                edit_draft_sha = bound_draft_sha256
             else:
-                cls = str(edit.get('classification') or 'pending')
-                confirmed = bool(edit.get('confirmed', False))
-                needs_conf = (not confirmed) or (cls in ('ambiguous', 'pending', '')) or bool(
-                    edit.get('needs_author_confirmation', False)
+                prior_edit_sha = str(edit.get('confirmed_draft_sha256') or '')
+                stale_from_different_draft = bool(
+                    bound_draft_sha256 and prior_edit_sha and prior_edit_sha != bound_draft_sha256
                 )
-                reason = str(edit.get('reason') or ('awaiting_reconciliation' if cls == 'pending' else ''))
+                cls = str(edit.get('classification') or 'pending')
+                if stale_from_different_draft:
+                    confirmed = False
+                    needs_conf = True
+                    reason = 'draft_changed_since_confirmation'
+                    edit_draft_sha = ''
+                else:
+                    confirmed = bool(edit.get('confirmed', False))
+                    needs_conf = (not confirmed) or (cls in ('ambiguous', 'pending', '')) or bool(
+                        edit.get('needs_author_confirmation', False)
+                    )
+                    reason = str(edit.get('reason') or ('awaiting_reconciliation' if cls == 'pending' else ''))
+                    edit_draft_sha = prior_edit_sha if confirmed else ''
             if cls in counts:
                 counts[cls] += 1
-            merged_outcomes.append({
+            out_item: dict[str, Any] = {
                 'edit_id': eid,
                 'category': edit['category'],
                 'classification': cls,
@@ -5571,14 +5601,16 @@ def confirm_proofread_decisions(
                 'provisional': needs_conf,
                 'observed_match_only': False if confirmed else (cls == 'adopted'),
                 'confirmed': confirmed,
-            })
+            }
+            if edit_draft_sha:
+                out_item['confirmed_draft_sha256'] = edit_draft_sha
+            merged_outcomes.append(out_item)
 
         unresolved_count = sum(
             1
             for o in merged_outcomes
             if (not o['confirmed']) or o['classification'] in ('ambiguous', 'pending', '')
         )
-        prior_rec = target_pass.get('latest_reconciliation')
         details: dict[str, Any] = {
             'pass_id': cleaned_pass_id,
             'snapshot_id': target_pass.get('snapshot_id') or '',
@@ -5598,30 +5630,15 @@ def confirm_proofread_decisions(
                 details['current_filename'] = str(prior_rec['current_filename'])
             if prior_rec.get('current_format'):
                 details['current_format'] = str(prior_rec['current_format'])
-            if prior_rec.get('current_sha256'):
-                details['current_sha256'] = str(prior_rec['current_sha256'])
             if prior_rec.get('entry_id'):
                 details['reconciled_entry_id'] = str(prior_rec['entry_id'])
-        if cleaned_draft_sha256 is not None:
-            details['current_sha256'] = cleaned_draft_sha256
-        elif not details.get('current_sha256'):
-            latest_psc = next(
-                (
-                    e
-                    for e in reversed(entries_snapshot)
-                    if e.entry_type == 'pre_submission_check'
-                    and isinstance(e.details, dict)
-                    and isinstance(e.details.get('draft_sha256'), str)
-                    and e.details.get('draft_sha256')
-                ),
-                None,
-            )
-            if latest_psc is not None and isinstance(latest_psc.details, dict):
-                details['current_sha256'] = str(latest_psc.details['draft_sha256'])
-                if not details.get('current_filename') and latest_psc.details.get('draft_filename'):
-                    details['current_filename'] = str(latest_psc.details['draft_filename'])
-                if not details.get('current_format') and latest_psc.details.get('draft_format'):
-                    details['current_format'] = str(latest_psc.details['draft_format'])
+        if bound_draft_sha256:
+            details['current_sha256'] = bound_draft_sha256
+        if not details.get('current_filename') and latest_psc is not None and isinstance(latest_psc.details, dict):
+            if latest_psc.details.get('draft_filename'):
+                details['current_filename'] = str(latest_psc.details['draft_filename'])
+            if not details.get('current_format') and latest_psc.details.get('draft_format'):
+                details['current_format'] = str(latest_psc.details['draft_format'])
         if cleaned_note:
             details['note'] = cleaned_note
 

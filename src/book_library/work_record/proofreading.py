@@ -1457,11 +1457,15 @@ def derive_proofreading_passes(entries: Sequence[WorkRecordEntry]) -> list[dict[
                     target_edit['confirmed'] = is_edit_confirmed
                     if is_edit_confirmed:
                         target_edit['needs_author_confirmation'] = False
+                        target_edit['confirmed_draft_sha256'] = str(
+                            out.get('confirmed_draft_sha256') or rec.get('current_sha256') or ''
+                        )
                     else:
                         target_edit['needs_author_confirmation'] = (
                             bool(out.get('needs_author_confirmation', False))
                             or target_edit.get('classification') in ('ambiguous', 'pending', '')
                         )
+                        target_edit['confirmed_draft_sha256'] = ''
         result.append(item)
     return result
 

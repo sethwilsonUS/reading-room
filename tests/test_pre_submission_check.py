@@ -1011,3 +1011,182 @@ def test_audit_regressions_negation_bounds_sha_binding_recovery_and_hydration(tm
         res_page = client.get(f'/api/ui/projects/{pid}')
         assert res_page.status_code == 200
         assert 'pre_submission_acknowledgments' not in res_page.json()['data']
+
+
+def test_post_review_regressions_negation_bounds_sha_recovery(tmp_path: Path) -> None:
+    from book_library.work_record.pre_submission import extract_course_ai_level
+
+    lib = _seed_library(tmp_path)
+
+    # 1. Negation/prohibition precedence in extract_course_ai_level.
+    assert (
+        extract_course_ai_level('No use of AI is permitted for writing.')
+        == 'No use of AI is permitted for writing'
+    )
+    assert (
+        extract_course_ai_level('Do not use generative AI on any draft.')
+        == 'Do not use generative AI on any draft'
+    )
+    assert (
+        extract_course_ai_level('Generative AI is not permitted for prose.')
+        == 'Generative AI is not permitted for prose'
+    )
+
+    course = lib.create_course(
+        title='Policy Seminar',
+        term='Spring 2027',
+        ai_policy='No use of AI is permitted for writing.',
+    )
+    p = lib.create_project(
+        title='Policy & Bounds',
+        course_id=course['id'],
+    )
+    pid = p['id']
+    lib.set_project_work_record(pid, enabled=True)
+
+    # 2. Bounds clipping covers work_notes.pending[*].revisions[*] as well as findings.
+    lib.configure_agent_policy(local_only_max_excerpt_chars=100)
+    lib.update_project(pid, ai_policy_restrictions={'max_excerpt_chars': 100})
+    long_note = 'Long agent dictation excerpt ' + ('x' * 300)
+    lib.add_work_note(
+        pid,
+        note_category='drafting',
+        text=long_note,
+        actor={'kind': 'agent', 'id': 'codex-cli', 'name': 'codex-cli'},
+        producer='agent_cli',
+    )
+    clean_draft = tmp_path / 'clean.md'
+    clean_draft.write_text('My own sentence without quotations.\n', encoding='utf-8')
+    bounded = lib.pre_submission_check(
+        pid,
+        file_path=clean_draft,
+        agent_name='codex-cli',
+        producer='agent_cli',
+    )
+    assert (
+        bounded['disclosure_draft']['course_ai_level'] == 'No use of AI is permitted for writing'
+    )
+    assert bounded.get('bounded') is True
+    pending_notes = bounded['sections']['work_notes']['pending']
+    assert pending_notes
+    for rev in pending_notes[0].get('revisions') or []:
+        assert len(rev.get('text') or '') <= 100
+
+    # 3. Two-edit pass: per-edit confirmed_draft_sha256 does not bleed across edits on draft v2.
+    p3 = lib.create_project(title='Per-Edit SHA Isolation')
+    p3_id = p3['id']
+    lib.set_project_work_record(p3_id, enabled=True)
+    base = tmp_path / 'p3_base.md'
+    base.write_text(
+        'Alpha token one and Alpha token two.\nBeta token one and Beta token two.\n',
+        encoding='utf-8',
+    )
+    snap = lib.snapshot_proofread_draft(p3_id, draft_path=base, agent_name='codex-cli')
+    pp = lib.record_proofread_pass(
+        p3_id,
+        agent_name='codex-cli',
+        snapshot_id=snap['snapshot']['snapshot_id'],
+        edits_payload={
+            'edits': [
+                {
+                    'edit_id': 'ed_alpha',
+                    'anchor': 'Line 1',
+                    'category': 'grammar',
+                    'before': 'Alpha token',
+                    'after': 'Alpha next',
+                    'note': 'Clarity A',
+                },
+                {
+                    'edit_id': 'ed_beta',
+                    'anchor': 'Line 2',
+                    'category': 'grammar',
+                    'before': 'Beta token',
+                    'after': 'Beta next',
+                    'note': 'Clarity B',
+                },
+            ]
+        },
+        producer='agent_cli',
+    )
+    v1 = tmp_path / 'p3_v1.md'
+    v1.write_text(
+        'Alpha token one and Alpha next two.\nBeta token one and Beta next two.\n',
+        encoding='utf-8',
+    )
+    v2 = tmp_path / 'p3_v2.md'
+    v2.write_text(
+        'Updated header.\nAlpha token one and Alpha next two.\nBeta token one and Beta next two.\n',
+        encoding='utf-8',
+    )
+    r1 = lib.pre_submission_check(p3_id, file_path=v1)
+    assert r1['sections']['proofreading']['passes'][0]['ambiguous_count'] == 2
+    lib.confirm_proofread_decisions(
+        p3_id,
+        pass_id=pp['pass_id'],
+        decisions={'ed_alpha': 'rewritten'},
+        checked_draft_sha256=r1['draft']['sha256'],
+    )
+    r1_after = lib.pre_submission_check(p3_id, file_path=v1)
+    assert r1_after['sections']['proofreading']['passes'][0]['ambiguous_count'] == 1
+
+    # Draft v2 starts with both edits ambiguous again; confirming ed_beta on v2 must NOT inherit ed_alpha's v1 confirmation!
+    r2_before = lib.pre_submission_check(p3_id, file_path=v2)
+    assert r2_before['sections']['proofreading']['passes'][0]['ambiguous_count'] == 2
+    lib.confirm_proofread_decisions(
+        p3_id,
+        pass_id=pp['pass_id'],
+        decisions={'ed_beta': 'adopted'},
+        checked_draft_sha256=r2_before['draft']['sha256'],
+    )
+    r2_after = lib.pre_submission_check(p3_id, file_path=v2)
+    outcomes_v2 = {
+        o['edit_id']: o['classification']
+        for o in r2_after['sections']['proofreading']['passes'][0]['outcomes']
+    }
+    assert outcomes_v2 == {'ed_alpha': 'ambiguous', 'ed_beta': 'adopted'}
+    assert r2_after['sections']['proofreading']['passes'][0]['ambiguous_count'] == 1
+
+    # 4. Recover interrupted pre-submission acknowledgment and revocation work-record entries before checking.
+    p4 = lib.create_project(title='Recover Ack Entries')
+    p4_id = p4['id']
+    lib.set_project_work_record(p4_id, enabled=True)
+    p4_wr = lib.project_work_record(p4_id)
+    gen = int((p4_wr.get('project') or {}).get('work_record_generation') or 0)
+    from book_library.pre_submission_check import pre_submission_acknowledgments_path
+
+    ack_path = pre_submission_acknowledgments_path(lib)
+    orphan_ack = {
+        'event': 'acknowledge',
+        'acknowledgment_id': 'psa_0000000000000001',
+        'project_id': p4_id,
+        'finding_kind': 'missing_ai_chat_evidence',
+        'target_key': 'record:missing_ai_chat_evidence',
+        'target_sha256': 'c' * 64,
+        'reason': 'Interrupted before work-record append',
+        'request_id': None,
+        'created_at': '2026-12-06T00:00:00Z',
+        'work_record_enabled_at_event': True,
+        'work_record_generation': gen,
+    }
+    orphan_revoke = {
+        'event': 'revoke',
+        'acknowledgment_id': 'psa_0000000000000002',
+        'target_acknowledgment_id': 'psa_0000000000000001',
+        'project_id': p4_id,
+        'request_id': None,
+        'revoked_at': '2026-12-06T00:01:00Z',
+        'work_record_enabled_at_event': True,
+        'work_record_generation': gen,
+    }
+    with ack_path.open('a', encoding='utf-8') as fh:
+        fh.write(json.dumps(orphan_ack) + '\n')
+        fh.write(json.dumps(orphan_revoke) + '\n')
+
+    r4 = tmp_path / 'p4.md'
+    r4.write_text('Simple clean sentence.\n', encoding='utf-8')
+    lib.pre_submission_check(p4_id, file_path=r4)
+    wr = lib.project_work_record(p4_id)
+    entry_types = [e.get('entry_type') for e in wr['entries']]
+    assert 'pre_submission_acknowledged' in entry_types
+    assert 'pre_submission_acknowledgment_revoked' in entry_types
+    assert lib.verify_work_record(p4_id)['valid'] is True

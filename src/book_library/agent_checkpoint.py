@@ -5505,34 +5505,80 @@ class AgentCheckpoint:
                     for p in pr_sec['passes']:
                         if not isinstance(p, dict):
                             continue
+                        _, p_used = _clip_text_fields_in_budget(p, ('error',), remaining)
+                        remaining = max(0, remaining - p_used)
                         if isinstance(p.get('outcomes'), list):
                             for outcome in p['outcomes']:
                                 if isinstance(outcome, dict):
                                     _, o_used = _clip_text_fields_in_budget(
                                         outcome,
-                                        ('observed_text', 'before', 'after', 'note'),
+                                        ('observed_text', 'before', 'after', 'note', 'reason', 'anchor', 'context'),
                                         remaining,
                                     )
                                     remaining = max(0, remaining - o_used)
+                        if isinstance(p.get('edits'), list):
+                            for edit_item in p['edits']:
+                                if isinstance(edit_item, dict):
+                                    _, ed_used = _clip_text_fields_in_budget(
+                                        edit_item,
+                                        ('before', 'after', 'anchor', 'context', 'note', 'observed_text', 'reason'),
+                                        remaining,
+                                    )
+                                    remaining = max(0, remaining - ed_used)
                         if isinstance(p.get('comments'), list):
                             for comment in p['comments']:
                                 if isinstance(comment, dict):
                                     _, c_used = _clip_text_fields_in_budget(
                                         comment,
-                                        ('text', 'note'),
+                                        ('text', 'note', 'comment', 'anchor', 'topic'),
                                         remaining,
                                     )
                                     remaining = max(0, remaining - c_used)
+                        rec_targets: list[dict[str, Any]] = []
+                        if isinstance(p.get('reconciliations'), list):
+                            rec_targets.extend(r for r in p['reconciliations'] if isinstance(r, dict))
+                        if isinstance(p.get('latest_reconciliation'), dict):
+                            rec_targets.append(p['latest_reconciliation'])
+                        for rec_item in rec_targets:
+                            _, r_used = _clip_text_fields_in_budget(rec_item, ('note',), remaining)
+                            remaining = max(0, remaining - r_used)
+                            if isinstance(rec_item.get('outcomes'), list):
+                                for rec_out in rec_item['outcomes']:
+                                    if isinstance(rec_out, dict):
+                                        _, ro_used = _clip_text_fields_in_budget(
+                                            rec_out,
+                                            ('observed_text', 'before', 'after', 'note', 'reason'),
+                                            remaining,
+                                        )
+                                        remaining = max(0, remaining - ro_used)
                 wn_sec = sections.get('work_notes')
                 if isinstance(wn_sec, dict) and isinstance(wn_sec.get('pending'), list):
                     for note_item in wn_sec['pending']:
                         if isinstance(note_item, dict):
                             _, n_used = _clip_text_fields_in_budget(
                                 note_item,
-                                ('text', 'source'),
+                                ('text', 'source', 'dismiss_reason', 'confirmation_note'),
                                 remaining,
                             )
                             remaining = max(0, remaining - n_used)
+                            revs = note_item.get('revisions')
+                            if isinstance(revs, list):
+                                for rev in revs:
+                                    if isinstance(rev, dict):
+                                        _, rev_used = _clip_text_fields_in_budget(
+                                            rev,
+                                            ('text', 'source', 'note'),
+                                            remaining,
+                                        )
+                                        remaining = max(0, remaining - rev_used)
+                rc_sec = sections.get('record_completeness')
+                if isinstance(rc_sec, dict):
+                    _, rc_used = self._bound_attachment_lists_in_budget(
+                        rc_sec,
+                        (('linked_attachments', ('source_label', 'note')), ('linked_conversations', ('title',))),
+                        remaining,
+                    )
+                    remaining = max(0, rc_used)
 
             entry = result.get('work_record_entry')
             if isinstance(entry, dict):

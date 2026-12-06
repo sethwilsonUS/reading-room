@@ -55,6 +55,41 @@ function isPlainRecord(value: unknown): value is JsonObject {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
+function getWorkRecordSnapshotKey(project: JsonObject, workRecord: JsonObject): string {
+  const entries = records(workRecord.entries);
+  const lastEntry = entries.length > 0 ? entries[entries.length - 1] : null;
+  const verification = object(workRecord.verification);
+  return [
+    text(project.id),
+    project.archived === true ? '1' : '0',
+    project.work_record_enabled === true ? '1' : '0',
+    project.include_assistive_technology_disclosure === true ? '1' : '0',
+    text(project.ai_policy),
+    text(project.course_ai_policy),
+    String(entries.length),
+    text(lastEntry?.seq),
+    text(lastEntry?.content_hash, text(lastEntry?.entry_id)),
+    text(verification.entry_count),
+    text(verification.head_hash),
+    String(records(workRecord.pending_work_notes).length),
+    String(records(workRecord.linked_conversations).length),
+    String(records(workRecord.evidence_attachments).length),
+    String(records(workRecord.proofreading_passes).length),
+  ].join('|');
+}
+
+function snapshotKeyFromPage(
+  page: UiPage | undefined,
+  fallbackProject: JsonObject,
+  fallbackWorkRecord: JsonObject,
+): string {
+  const data = page && isPlainRecord(page.data) ? page.data : null;
+  const nextProject = data && isPlainRecord(data.project) ? data.project : fallbackProject;
+  const nextWorkRecord =
+    data && isPlainRecord(data.work_record) ? data.work_record : fallbackWorkRecord;
+  return getWorkRecordSnapshotKey(nextProject, nextWorkRecord);
+}
+
 function countSentences(draftText: string): number {
   return draftText
     .trim()
@@ -544,10 +579,14 @@ export function PreSubmissionCheckSection({
   const encodedId = encodeURIComponent(projectId);
   const archived = project.archived === true;
   const includeAssistivePref = project.include_assistive_technology_disclosure === true;
+  const currentSnapshotKey = getWorkRecordSnapshotKey(project, workRecord);
 
   const [report, setReport] = useState<JsonObject | null>(
     isPlainRecord(initialReport) ? initialReport : null,
   );
+  const [checkedSnapshotKey, setCheckedSnapshotKey] = useState(currentSnapshotKey);
+  const [expectedSnapshotKeys, setExpectedSnapshotKeys] = useState<string[]>([]);
+  const [reportFocusTick, setReportFocusTick] = useState(0);
   const [draftFilename, setDraftFilename] = useState('');
   const [draftFormat, setDraftFormat] = useState('auto');
   const [draftBase64, setDraftBase64] = useState('');
@@ -565,6 +604,7 @@ export function PreSubmissionCheckSection({
   const [localError, setLocalError] = useState('');
 
   const mountedRef = useRef(false);
+  const pendingReportFocusRef = useRef(false);
   const copyReqIdRef = useRef(0);
   const ackAbortRef = useRef<AbortController | null>(null);
   const fileReadIdRef = useRef(0);
@@ -593,10 +633,40 @@ export function PreSubmissionCheckSection({
   useEffect(() => {
     if (isPlainRecord(initialReport)) {
       setReport(initialReport);
+      setCheckedSnapshotKey(currentSnapshotKey);
+      setExpectedSnapshotKeys([]);
       setDisclosureText(text(object(initialReport.disclosure_draft).text));
       setDisclosureEdited(false);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- sync snapshot only when server delivers a fresh initialReport
   }, [initialReport]);
+
+  useEffect(() => {
+    if (
+      currentSnapshotKey !== checkedSnapshotKey &&
+      expectedSnapshotKeys.includes(currentSnapshotKey)
+    ) {
+      setCheckedSnapshotKey(currentSnapshotKey);
+      setExpectedSnapshotKeys([]);
+    }
+  }, [checkedSnapshotKey, currentSnapshotKey, expectedSnapshotKeys]);
+
+  function recordExpectedSnapshot(nextKey: string) {
+    if (nextKey === currentSnapshotKey) {
+      setCheckedSnapshotKey(nextKey);
+      setExpectedSnapshotKeys([]);
+      return;
+    }
+    setExpectedSnapshotKeys((prev) =>
+      prev.includes(nextKey) ? prev : [...prev.slice(-7), nextKey],
+    );
+  }
+
+  useLayoutEffect(() => {
+    if (!pendingReportFocusRef.current || !report) return;
+    pendingReportFocusRef.current = false;
+    reportHeadingRef.current?.focus({ preventScroll: false });
+  }, [report, reportFocusTick]);
 
   const effectiveBusy = busy || localBusy;
 
@@ -664,18 +734,16 @@ export function PreSubmissionCheckSection({
         const data = isPlainRecord(page.data) ? page.data : null;
         const nextReport =
           data && isPlainRecord(data.pre_submission_report) ? data.pre_submission_report : null;
+        recordExpectedSnapshot(snapshotKeyFromPage(page, project, workRecord));
         if (nextReport) {
+          pendingReportFocusRef.current = true;
           setReport(nextReport);
+          setReportFocusTick((n) => n + 1);
           setDisclosureText(text(object(nextReport.disclosure_draft).text));
           setDisclosureEdited(false);
         }
-        requestAnimationFrame(() => {
-          if (mountedRef.current) {
-            reportHeadingRef.current?.focus({ preventScroll: false });
-          }
-        });
       },
-      focusFallback: () => sectionHeadingRef.current,
+      focusFallback: () => reportHeadingRef.current ?? sectionHeadingRef.current,
     });
   }
 
@@ -962,7 +1030,8 @@ export function PreSubmissionCheckSection({
       `/projects/${encodedId}/work-record/notes/confirm`,
       { note_id: noteId },
       {
-        onSuccess: () => {
+        onSuccess: (page) => {
+          recordExpectedSnapshot(snapshotKeyFromPage(page, project, workRecord));
           setReport((cur) => {
             if (!cur) return cur;
             const nextFindings = records(cur.findings).filter(
@@ -991,7 +1060,8 @@ export function PreSubmissionCheckSection({
       `/projects/${encodedId}/work-record/notes/dismiss`,
       { note_id: noteId, reason },
       {
-        onSuccess: () => {
+        onSuccess: (page) => {
+          recordExpectedSnapshot(snapshotKeyFromPage(page, project, workRecord));
           setReport((cur) => {
             if (!cur) return cur;
             const nextFindings = records(cur.findings).filter(
@@ -1029,21 +1099,19 @@ export function PreSubmissionCheckSection({
       fields.checked_draft_sha256 = checkedDraftSha256;
     }
     await runAction(`/projects/${encodedId}/work-record/proofread/confirm`, fields, {
-      onSuccess: () => {
-        let updatedGenerated = '';
-        setReport((cur) => {
-          if (!cur) return cur;
-          const nextFindings = records(cur.findings).filter((item) => {
-            if (text(item.kind) !== 'proofread_ambiguous_edit') return true;
-            const t = object(item.target);
-            return !(text(t.pass_id) === passId && text(t.edit_id) === editId);
-          });
-          const next = recomputeReportReadiness(cur, nextFindings, {
-            proofreadDecision: { passId, editId, decision },
-          });
-          updatedGenerated = text(object(next.disclosure_draft).text);
-          return next;
+      onSuccess: (page) => {
+        recordExpectedSnapshot(snapshotKeyFromPage(page, project, workRecord));
+        if (!report) return;
+        const nextFindings = records(report.findings).filter((item) => {
+          if (text(item.kind) !== 'proofread_ambiguous_edit') return true;
+          const t = object(item.target);
+          return !(text(t.pass_id) === passId && text(t.edit_id) === editId);
         });
+        const nextReport = recomputeReportReadiness(report, nextFindings, {
+          proofreadDecision: { passId, editId, decision },
+        });
+        const updatedGenerated = text(object(nextReport.disclosure_draft).text);
+        setReport(nextReport);
         if (!disclosureEdited && updatedGenerated) {
           setDisclosureText(updatedGenerated);
         }
@@ -1058,7 +1126,14 @@ export function PreSubmissionCheckSection({
       `/projects/${encodedId}/work-record/pre-submission-check/assistive-tech`,
       { enabled: nextEnabled ? 'true' : 'false' },
       {
-        onSuccess: () => {
+        onSuccess: (page) => {
+          recordExpectedSnapshot(
+            snapshotKeyFromPage(
+              page,
+              { ...project, include_assistive_technology_disclosure: nextEnabled },
+              workRecord,
+            ),
+          );
           if (report) {
             const disc = object(report.disclosure_draft);
             const updatedGenerated = toggleAssistiveSentenceInDraft(text(disc.text), nextEnabled);
@@ -1082,6 +1157,12 @@ export function PreSubmissionCheckSection({
   }
 
   function handleCopyDisclosure() {
+    if (isReportStale) {
+      const msg = 'Work record changed since this check — re-run before copying disclosure.';
+      setLocalError(msg);
+      announceError(msg);
+      return;
+    }
     const textToCopy = disclosureText.trim();
     if (!textToCopy) return;
     if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
@@ -1122,6 +1203,11 @@ export function PreSubmissionCheckSection({
   const generatedDisclosure = text(disclosureObj.text);
   const courseAiLevel = text(disclosureObj.course_ai_level);
   const ready = reportObj?.ready === true;
+  const isReportStale = Boolean(
+    reportObj &&
+    currentSnapshotKey !== checkedSnapshotKey &&
+    !expectedSnapshotKeys.includes(currentSnapshotKey),
+  );
   const pendingWorkNotesLive = records(workRecord.pending_work_notes);
 
   return (
@@ -1232,17 +1318,26 @@ export function PreSubmissionCheckSection({
       {reportObj ? (
         <div className="pre-submission-report">
           <div
-            className={`pre-submission-gate-banner ${ready ? 'pre-submission-gate-banner--ready' : 'pre-submission-gate-banner--review'}`}
+            className={`pre-submission-gate-banner ${isReportStale ? 'pre-submission-gate-banner--review' : ready ? 'pre-submission-gate-banner--ready' : 'pre-submission-gate-banner--review'}`}
           >
             <h3 ref={reportHeadingRef} id="pre-submission-report-heading" tabIndex={-1}>
               Pre-submission report: {text(object(reportObj.draft).filename, 'Draft')}
             </h3>
             <p className="pre-submission-gate-status">
               <span className="status-badge">
-                {ready ? 'Ready (soft gate)' : 'Review recommended (soft gate)'}
+                {isReportStale
+                  ? 'Stale — re-run check'
+                  : ready
+                    ? 'Ready (soft gate)'
+                    : 'Review recommended (soft gate)'}
               </span>{' '}
               <span>{text(reportObj.soft_gate_notice)}</span>
             </p>
+            {isReportStale ? (
+              <p className="notice review-error">
+                Work record changed since this check — re-run before exporting.
+              </p>
+            ) : null}
             <p className="hint">{text(reportObj.spoken_summary)}</p>
           </div>
 
@@ -1361,6 +1456,12 @@ export function PreSubmissionCheckSection({
 
           <div className="pre-submission-subsection pre-submission-disclosure">
             <h3>Editable AI disclosure draft ({countSentences(disclosureText)} sentences)</h3>
+            {isReportStale ? (
+              <p className="notice review-error">
+                Disclosure draft may be outdated because the work record changed — re-run the
+                pre-submission check before copying.
+              </p>
+            ) : null}
             {courseAiLevel ? (
               <p className="notice policy-box">
                 <strong>Course AI policy wording echoed (confirm or edit):</strong> “{courseAiLevel}
@@ -1384,6 +1485,7 @@ export function PreSubmissionCheckSection({
                 ref={copyButtonRef}
                 type="button"
                 className="secondary"
+                disabled={isReportStale}
                 onClick={handleCopyDisclosure}
               >
                 Copy AI disclosure
@@ -1392,6 +1494,7 @@ export function PreSubmissionCheckSection({
                 <button
                   type="button"
                   className="secondary"
+                  disabled={isReportStale}
                   onClick={() => {
                     setDisclosureText(generatedDisclosure);
                     setDisclosureEdited(false);

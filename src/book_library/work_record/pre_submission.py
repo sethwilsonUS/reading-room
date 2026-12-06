@@ -83,9 +83,10 @@ _AGENT_CLI_ACTION_ENTRY_TYPES: frozenset[str] = frozenset({
 })
 
 # Explicit course AI-use level/category phrases only; never infer a taxonomy or compute a score.
-# Negated/prohibition forms precede positive permission patterns so "No AI is permitted..."
-# never strips its leading negation.
-_COURSE_AI_LEVEL_PATTERNS: tuple[re.Pattern[str], ...] = (
+# Structured scale headings run first, then clause-level negation/prohibition patterns,
+# then positive permissions ONLY inside clauses free of prohibition words so
+# phrases like "No use of AI is permitted for writing." never invert negation into permission.
+_COURSE_AI_SCALE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r'\b((?:AI\s+Assessment\s+Scale|AIAS)\s*(?:[-:—–]\s*)?Level\s+[0-9A-Za-z]+'
         r'(?:\s*[:—–-]\s*[^.\n;]{1,120})?)',
@@ -101,27 +102,47 @@ _COURSE_AI_LEVEL_PATTERNS: tuple[re.Pattern[str], ...] = (
         r'\s*[:—–-]\s*[^.\n;]{2,140})',
         re.IGNORECASE,
     ),
+)
+
+_COURSE_AI_PROHIBITION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r'\b(No\s+(?:generative\s+)?AI\s+(?:tools?\s+)?(?:(?:is|are)\s+)?'
-        r'(?:permitted|allowed|use(?:d)?)(?:\s+[^.\n;]{1,100})?)',
+        r'\b(No\s+(?:use\s+of\s+)?(?:generative\s+)?AI\b(?:\s+[^.\n;]{1,120})?)',
         re.IGNORECASE,
     ),
     re.compile(
-        r'\b((?:generative\s+)?AI\s+(?:tools?\s+)?(?:is|are)\s+(?:not\s+(?:permitted|allowed)|'
-        r'prohibited|forbidden)(?:\s+[^.\n;]{1,100})?)',
+        r'\b((?:Do\s+not|Never)\s+(?:use|rely\s+on|submit)\s+(?:generative\s+)?AI\b(?:\s+[^.\n;]{1,120})?)',
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r'\b((?:generative\s+)?AI\s+(?:tools?\s+|use\s+)?(?:is|are)\s+(?:not\s+(?:permitted|allowed)|'
+        r'prohibited|forbidden)(?:\s+[^.\n;]{1,120})?)',
         re.IGNORECASE,
     ),
     re.compile(
         r'\b((?:generative\s+)?AI\s+(?:tools?\s+)?(?:prohibited|forbidden|not\s+permitted|not\s+allowed)'
-        r'(?:\s+[^.\n;]{1,100})?)',
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r'(?<!\bno\s)(?<!\bnot\s)\b((?:generative\s+)?AI\s+(?:tools?\s+)?(?:(?:is|are)\s+)?'
-        r'(?:permitted|allowed|restricted)\s+(?:only\s+)?(?:for|to|in)\s+[^.\n;]{2,120})',
+        r'(?:\s+[^.\n;]{1,120})?)',
         re.IGNORECASE,
     ),
 )
+
+_COURSE_AI_PERMISSION_PATTERN = re.compile(
+    r'\b((?:generative\s+)?AI\s+(?:tools?\s+)?(?:(?:is|are)\s+)?'
+    r'(?:permitted|allowed|restricted)\s+(?:only\s+)?(?:for|to|in)\s+[^.\n;]{2,120})',
+    re.IGNORECASE,
+)
+
+_CLAUSE_NEGATION_RE = re.compile(
+    r'\b(no|not|never|prohibit(?:ed)?|forbid(?:den)?|ban(?:ned)?|disallow(?:ed)?|'
+    r'must\s+not|may\s+not|cannot|can\'t|don\'t|do\s+not|without)\b',
+    re.IGNORECASE,
+)
+
+
+def _clip_policy_phrase(raw: str) -> str:
+    extracted = raw.strip().rstrip('.,;: ')
+    if len(extracted) > 180:
+        extracted = extracted[:177].rstrip() + '...'
+    return extracted
 
 
 def extract_course_ai_level(policy_text: str | None) -> str | None:
@@ -131,12 +152,26 @@ def extract_course_ai_level(policy_text: str | None) -> str | None:
     cleaned = re.sub(r'\s+', ' ', policy_text).strip()
     if not cleaned:
         return None
-    for pattern in _COURSE_AI_LEVEL_PATTERNS:
+    for pattern in _COURSE_AI_SCALE_PATTERNS:
         match = pattern.search(cleaned)
         if match:
-            extracted = match.group(1).strip().rstrip('.,;: ')
-            if len(extracted) > 180:
-                extracted = extracted[:177].rstrip() + '...'
+            extracted = _clip_policy_phrase(match.group(1))
+            if extracted:
+                return extracted
+    clauses = [part.strip() for part in re.split(r'[.;!\n]+', cleaned) if part.strip()]
+    for clause in clauses:
+        for pattern in _COURSE_AI_PROHIBITION_PATTERNS:
+            match = pattern.search(clause)
+            if match:
+                extracted = _clip_policy_phrase(match.group(1))
+                if extracted:
+                    return extracted
+    for clause in clauses:
+        if _CLAUSE_NEGATION_RE.search(clause):
+            continue
+        match = _COURSE_AI_PERMISSION_PATTERN.search(clause)
+        if match:
+            extracted = _clip_policy_phrase(match.group(1))
             if extracted:
                 return extracted
     return None
