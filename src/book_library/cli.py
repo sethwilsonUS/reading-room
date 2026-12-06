@@ -577,7 +577,7 @@ def run(args):
                 return checkpoint.apply_selection_bounds(raw,source_policy)
             return lib.create_selection(args.unit_id,ranges_payload,project_id=project_id,producer=CLI_PRODUCER)
         case 'selection':
-            from .agent_checkpoint import lookup_receipt_work_id, lookup_selection_work_id
+            from .agent_checkpoint import PolicyStateError, lookup_receipt_work_id, lookup_selection_work_id
             from .ai_policy import read_strict_text
             from .work_records import CLI_PRODUCER, record_cli_project_activity
             project_id,actor,checkpoint=_prepare_cli_context(lib,args)
@@ -603,9 +603,12 @@ def run(args):
                     raise ValueError('Provide a quotation receipt ID, selection ID, JSON receipt, or --file to resolve.')
                 if checkpoint is not None:
                     checkpoint.enforce_project_policy('selection')
-                    work_id=lookup_receipt_work_id(lib,receipt_input)
+                    preliminary_wid=lookup_receipt_work_id(lib,receipt_input)
                     raw=lib.resolve_selection_receipt(receipt_input)
-                    resolved_wid=work_id or str(raw.get('work_id') or '')
+                    canonical_wid=str(raw.get('work_id') or '').strip()
+                    if preliminary_wid and canonical_wid and preliminary_wid != canonical_wid:
+                        raise PolicyStateError('Resolved quotation receipt work_id disagrees with saved selection lookup.')
+                    resolved_wid=canonical_wid or (preliminary_wid or '')
                     if resolved_wid:
                         source_policy=checkpoint.resolve_source_policy(resolved_wid)
                         result=checkpoint.apply_selection_bounds(raw,source_policy)
@@ -634,9 +637,12 @@ def run(args):
                 raise ValueError('--file is only valid with `library selection resolve`.')
             if checkpoint is not None:
                 checkpoint.enforce_project_policy('selection')
-                work_id=lookup_selection_work_id(lib,args.target)
+                preliminary_wid=lookup_selection_work_id(lib,args.target)
                 raw=lib.selection(args.target)
-                resolved_wid=work_id or str(raw.get('work_id') or '')
+                canonical_wid=str(raw.get('work_id') or '').strip()
+                if preliminary_wid and canonical_wid and preliminary_wid != canonical_wid:
+                    raise PolicyStateError('Resolved selection work_id disagrees with saved selection lookup.')
+                resolved_wid=canonical_wid or (preliminary_wid or '')
                 source_policy=checkpoint.resolve_source_policy(resolved_wid)
                 result=checkpoint.apply_selection_bounds(raw,source_policy)
             else:

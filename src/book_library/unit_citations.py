@@ -74,6 +74,22 @@ def _clean_locator(raw_locator):
     return cleaned or None
 
 
+def _merge_warnings(*warning_lists) -> list[str]:
+    return list(dict.fromkeys(
+        str(w) for wl in warning_lists for w in (wl or []) if isinstance(w, str) and w.strip()
+    ))
+
+
+def _safe_selection_citation(lib, saved: dict) -> tuple[dict | None, list[str]]:
+    """Format selection citation without letting locator-formatter errors break selection retrieval."""
+    try:
+        return _cite_selection_data(lib, saved), []
+    except _SelectionResolutionError:
+        raise
+    except ValueError as exc:
+        return None, [f'Citation locator could not be formatted for this selection: {exc}']
+
+
 def _extract_receipt_citation_fields(citation: dict | None) -> dict:
     if not isinstance(citation, dict):
         return {
@@ -400,7 +416,7 @@ def create_selection(
                 lib, project_id, actor=actor, producer=producer, _writer_held=True
             )
             if project is not None:
-                citation = _cite_selection_data(lib, result)
+                citation, _ = _safe_selection_citation(lib, result)
                 prepared = work_records.prepare_selection_activity(
                     lib,
                     project['id'],
@@ -436,8 +452,12 @@ def create_selection(
                   'source_anchors': [{'block_id': r['block_id'], 'locator': lookup[r['block_id']]['locator'],
                                       'text_sha256': _hash(lookup[r['block_id']]['text'])} for r in ranges],
                   'created_at': now(), 'offset_unit': 'unicode_code_points'}
-        citation = _cite_selection_data(lib, record)
+        citation, citation_warnings = _safe_selection_citation(lib, record)
         receipt_meta = _extract_receipt_citation_fields(citation)
+        if citation_warnings:
+            receipt_meta['locator_warnings'] = _merge_warnings(
+                receipt_meta['locator_warnings'], citation_warnings
+            )[:20]
         record.update(receipt_meta)
         from .pdf_ocr import summarize_blocks_ocr
         sel_ocr = summarize_blocks_ocr(chosen)
@@ -460,6 +480,8 @@ def create_selection(
                     )
                 if ocr_warnings:
                     extra_ocr['warnings'] = ocr_warnings
+        if citation_warnings:
+            extra_ocr['warnings'] = _merge_warnings(extra_ocr.get('warnings'), citation_warnings)
         diagnostics = {
             'reason': None,
             'source_checked': True,
@@ -548,10 +570,13 @@ def selection(lib, selection_id):
     result['quotation_sha256'] = quotation_sha256
     result['receipt_id'] = receipt_id
     citation = None
+    coordinates_checked = False
+    fingerprint_checked = False
     try:
         unit, work, blocks, _ = _load_unit(lib, record['unit_id'])
         ranges, chosen = _ranges(blocks, record['source_ranges'])
         files = _verify_files(lib, work, chosen, record['source_identity']['source_hashes'])
+        coordinates_checked = True
         lookup = {b['id']: b for b in blocks}
         if any(_hash(lookup[a['block_id']]['text']) != a['text_sha256'] or lookup[a['block_id']]['locator'] != a['locator']
                for a in record['source_anchors']):
@@ -565,9 +590,14 @@ def selection(lib, selection_id):
                 'Saved selection text no longer matches its exact source coordinates.',
                 reason='fingerprint_mismatch',
             )
+        fingerprint_checked = True
         result.update(available=True, source_files=files)
-        citation = _cite_selection_data(lib, result)
+        citation, citation_warnings = _safe_selection_citation(lib, result)
         receipt_meta = _extract_receipt_citation_fields(citation)
+        if citation_warnings:
+            receipt_meta['locator_warnings'] = _merge_warnings(
+                receipt_meta['locator_warnings'], citation_warnings
+            )[:20]
         result.update(receipt_meta)
         from .pdf_ocr import summarize_blocks_ocr
         sel_ocr = summarize_blocks_ocr(chosen)
@@ -592,6 +622,8 @@ def selection(lib, selection_id):
                         *result.get('warnings', []),
                         *ocr_warnings,
                     ]))
+        if citation_warnings:
+            result['warnings'] = _merge_warnings(result.get('warnings'), citation_warnings)
         diagnostics = {
             'reason': None,
             'source_checked': True,
@@ -622,8 +654,8 @@ def selection(lib, selection_id):
         diagnostics = {
             'reason': reason,
             'source_checked': True,
-            'fingerprint_matched': reason not in {'fingerprint_mismatch', 'anchors_changed', 'source_changed', 'unit_unavailable'},
-            'coordinates_matched': reason not in {'coordinates_invalid', 'unit_unavailable', 'source_changed'},
+            'fingerprint_matched': fingerprint_checked,
+            'coordinates_matched': coordinates_checked,
             'locator_verified': bool(saved_locator and saved_locator.get('verified') is True),
         }
         quotation_receipt = _build_quotation_receipt(
@@ -646,6 +678,153 @@ def selection(lib, selection_id):
         )
     result['links'] = _selection_links(lib, record['unit_id'], canonical_id)
     return result
+
+
+def _is_bounded_preview(preview: str, full: str) -> bool:
+    if preview in ('', '…') or preview == full or full.startswith(preview):
+        return True
+    if preview.endswith('…') and full.startswith(preview[:-1]):
+        return True
+    return False
+
+
+def _locator_matches_expected(claimed_loc, expected_loc, *, bounded: bool) -> bool:
+    if claimed_loc is None:
+        return expected_loc is None
+    if not isinstance(claimed_loc, dict) or expected_loc is None:
+        return False
+    if claimed_loc.get('type') != expected_loc.get('type') or claimed_loc.get('value') != expected_loc.get('value'):
+        return False
+    for key, val in claimed_loc.items():
+        if key == 'evidence':
+            exp_ev = expected_loc.get('evidence')
+            if not isinstance(val, str) or not isinstance(exp_ev, str):
+                return False
+            if bounded:
+                if not _is_bounded_preview(val, exp_ev):
+                    return False
+            elif val != exp_ev:
+                return False
+        elif key not in expected_loc or val != expected_loc[key]:
+            return False
+    return True
+
+
+def _component_locators_match(claimed_comps, expected_comps: list[dict], *, bounded: bool) -> bool:
+    if not isinstance(claimed_comps, list):
+        return False
+    if not bounded:
+        if len(claimed_comps) != len(expected_comps):
+            return False
+        for c, e in zip(claimed_comps, expected_comps):
+            if not isinstance(c, dict):
+                return False
+            if (
+                c.get('metadata_scope') != e.get('metadata_scope')
+                or c.get('text_type') != e.get('text_type')
+                or c.get('attribution') != e.get('attribution')
+                or type(c.get('locator_verified')) is not bool
+                or c.get('locator_verified') != e.get('locator_verified')
+                or c.get('source_ranges') != e.get('source_ranges')
+                or not _locator_matches_expected(c.get('locator'), e.get('locator'), bounded=False)
+            ):
+                return False
+        return True
+    if len(claimed_comps) > len(expected_comps):
+        return False
+    for c, e in zip(claimed_comps, expected_comps):
+        if not isinstance(c, dict):
+            return False
+        if (
+            c.get('metadata_scope') != e.get('metadata_scope')
+            or c.get('text_type') != e.get('text_type')
+            or c.get('attribution') != e.get('attribution')
+            or type(c.get('locator_verified')) is not bool
+            or c.get('locator_verified') != e.get('locator_verified')
+            or not _locator_matches_expected(c.get('locator'), e.get('locator'), bounded=True)
+        ):
+            return False
+        c_ranges = c.get('source_ranges')
+        e_ranges = e.get('source_ranges') or []
+        if not isinstance(c_ranges, list) or c_ranges != e_ranges[:len(c_ranges)]:
+            return False
+    return True
+
+
+def _live_selection_meta(lib, record: dict) -> dict | None:
+    try:
+        unit, work, blocks, _ = _load_unit(lib, record['unit_id'])
+        _, chosen = _ranges(blocks, record['source_ranges'])
+        _verify_files(lib, work, chosen, record['source_identity']['source_hashes'])
+        lookup = {b['id']: b for b in blocks}
+        if any(_hash(lookup[a['block_id']]['text']) != a['text_sha256'] or lookup[a['block_id']]['locator'] != a['locator']
+               for a in record['source_anchors']):
+            return None
+        reconstructed = '\n\n'.join(b['text'] for b in chosen)
+        if reconstructed != record['quotation'] or _hash(reconstructed) != _record_quotation_sha256(record):
+            return None
+        citation, _ = _safe_selection_citation(lib, {**record, 'available': True})
+        return _extract_receipt_citation_fields(citation)
+    except ValueError:
+        return None
+
+
+def _meta_mismatches(
+    claimed: dict,
+    inner: dict,
+    meta: dict,
+    *,
+    is_wrapped: bool,
+    is_citation_payload: bool,
+    bounded: bool,
+) -> list[str]:
+    errs: list[str] = []
+    if 'attribution' in inner or ('attribution' in claimed and not is_wrapped):
+        claimed_attr = inner['attribution'] if 'attribution' in inner else claimed.get('attribution')
+        if claimed_attr != meta['attribution']:
+            errs.append('Receipt attribution does not match the selection.')
+    if 'metadata_scope' in inner or ('metadata_scope' in claimed and not is_wrapped):
+        claimed_scope = inner['metadata_scope'] if 'metadata_scope' in inner else claimed.get('metadata_scope')
+        if claimed_scope != meta['metadata_scope']:
+            errs.append('Receipt metadata_scope does not match the selection.')
+    expected_loc = meta['citation_locator']
+    expected_verified = bool(expected_loc and expected_loc.get('verified') is True)
+    if 'locator_verified' in inner or ('locator_verified' in claimed and not is_citation_payload):
+        claimed_ver = inner['locator_verified'] if 'locator_verified' in inner else claimed.get('locator_verified')
+        if type(claimed_ver) is not bool or claimed_ver != expected_verified:
+            errs.append('Receipt locator_verified does not match the selection.')
+    loc_candidates = []
+    if is_citation_payload:
+        if 'locator' in inner:
+            loc_candidates.append(inner['locator'])
+        if 'citation_locator' in claimed:
+            loc_candidates.append(claimed['citation_locator'])
+    else:
+        if 'locator' in inner:
+            loc_candidates.append(inner['locator'])
+        elif 'locator' in claimed:
+            loc_candidates.append(claimed['locator'])
+        if 'citation_locator' in claimed:
+            loc_candidates.append(claimed['citation_locator'])
+    for claimed_loc in loc_candidates:
+        if claimed_loc is not None and not isinstance(claimed_loc, dict):
+            errs.append('Receipt locator must be an object.')
+            break
+        if not _locator_matches_expected(claimed_loc, expected_loc, bounded=bounded):
+            if expected_loc is None and isinstance(claimed_loc, dict):
+                errs.append('Receipt claims a citation locator, which is absent on the saved selection.')
+            elif isinstance(claimed_loc, dict) and claimed_loc.get('verified') is True and not expected_verified:
+                errs.append('Receipt claims a verified citation locator, which is not verified for this selection.')
+            else:
+                errs.append('Receipt citation locator does not match the saved selection locator.')
+            break
+    if 'component_locators' in inner or ('component_locators' in claimed and not is_citation_payload):
+        claimed_comps = (
+            inner['component_locators'] if 'component_locators' in inner else claimed.get('component_locators')
+        )
+        if not _component_locators_match(claimed_comps, meta['component_locators'], bounded=bounded):
+            errs.append('Receipt component_locators do not match the selection.')
+    return errs
 
 
 def resolve_selection_receipt(lib, receipt):
@@ -699,9 +878,13 @@ def resolve_selection_receipt(lib, receipt):
         return selection(lib, record['id'])
 
     # Validate structured/JSON receipt payload against saved selection and live source.
-    inner = claimed.get('quotation_receipt') if isinstance(claimed.get('quotation_receipt'), dict) else claimed
-    if 'quotation_receipt' in claimed and not isinstance(claimed.get('quotation_receipt'), dict):
+    is_wrapped = 'quotation_receipt' in claimed
+    if is_wrapped and not isinstance(claimed.get('quotation_receipt'), dict):
         raise ValueError('quotation_receipt must be a JSON object.')
+    inner = claimed['quotation_receipt'] if is_wrapped else claimed
+    is_citation_payload = (
+        is_wrapped and isinstance(claimed.get('citation_id'), str) and bool(claimed['citation_id'].strip())
+    )
     claimed_receipt_id = inner.get('receipt_id', claimed.get('receipt_id'))
     claimed_selection_id = inner.get('selection_id', claimed.get('selection_id', claimed.get('id')))
     if claimed_receipt_id is not None and (not isinstance(claimed_receipt_id, str) or not claimed_receipt_id.strip()):
@@ -743,13 +926,57 @@ def resolve_selection_receipt(lib, receipt):
     mismatches = []
     fingerprint_matched = True
     coordinates_matched = True
+    is_bounded_receipt = bool(inner.get('bounded') is True or claimed.get('bounded') is True)
+
+    if is_wrapped:
+        shared_pairs = [
+            ('receipt_id', 'receipt_id', False, False),
+            ('selection_id', 'selection_id', False, False),
+            ('id', 'selection_id', False, False),
+            ('target_id', 'selection_id', False, False),
+            ('work_id', 'work_id', False, True),
+            ('unit_id', 'unit_id', False, True),
+            ('work_title', 'work_title', False, False),
+            ('unit_title', 'unit_title', False, False),
+            ('target_scope', 'target_scope', False, False),
+            ('quotation_sha256', 'quotation_sha256', True, False),
+            ('offset_unit', 'offset_unit', False, True),
+            ('attribution', 'attribution', False, False),
+            ('metadata_scope', 'metadata_scope', False, False),
+            ('citation_locator', 'locator', False, False),
+        ]
+        if not is_citation_payload:
+            shared_pairs.extend([
+                ('title', 'unit_title', False, False),
+                ('locator', 'locator', False, False),
+                ('locator_verified', 'locator_verified', False, False),
+                ('component_locators', 'component_locators', False, False),
+            ])
+        for outer_k, inner_k, fp_flag, coord_flag in shared_pairs:
+            if outer_k in claimed and inner_k in inner and claimed[outer_k] != inner[inner_k]:
+                mismatches.append(f'Outer {outer_k} does not match nested quotation_receipt.{inner_k}.')
+                if fp_flag:
+                    fingerprint_matched = False
+                if coord_flag:
+                    coordinates_matched = False
+
+    for scope_val in (inner.get('target_scope'), claimed.get('target_scope')):
+        if scope_val is not None and scope_val != 'selection':
+            mismatches.append('Receipt target_scope must be selection.')
 
     if 'receipt_id' in inner or 'receipt_id' in claimed:
         if not isinstance(claimed_receipt_id, str) or claimed_receipt_id.strip() != saved_receipt_id:
             mismatches.append('Receipt ID does not match the saved selection.')
-    if 'selection_id' in inner or 'selection_id' in claimed or 'id' in claimed:
-        if not isinstance(claimed_selection_id, str) or claimed_selection_id.strip() != record['id']:
-            mismatches.append('Selection ID does not match the saved selection.')
+    if 'selection_id' in inner or 'selection_id' in claimed or 'id' in claimed or 'target_id' in claimed:
+        for sel_key_val in (
+            inner.get('selection_id'),
+            claimed.get('selection_id'),
+            claimed.get('id'),
+            claimed.get('target_id'),
+        ):
+            if sel_key_val is not None and (not isinstance(sel_key_val, str) or sel_key_val.strip() != record['id']):
+                mismatches.append('Selection ID does not match the saved selection.')
+                break
 
     if 'work_id' in inner or 'work_id' in claimed:
         claimed_work_id = inner['work_id'] if 'work_id' in inner else claimed.get('work_id')
@@ -763,20 +990,31 @@ def resolve_selection_receipt(lib, receipt):
             mismatches.append('Receipt unit_id does not match the saved selection.')
             coordinates_matched = False
 
+    if 'work_title' in inner or 'work_title' in claimed:
+        claimed_wt = inner['work_title'] if 'work_title' in inner else claimed.get('work_title')
+        if claimed_wt != record.get('work_title', ''):
+            mismatches.append('Receipt work_title does not match the saved selection.')
+
+    if 'unit_title' in inner or 'unit_title' in claimed or (not is_citation_payload and 'title' in claimed):
+        for ut_key, ut_src in (('unit_title', inner), ('unit_title', claimed), ('title', claimed)):
+            if ut_key == 'title' and is_citation_payload:
+                continue
+            if ut_key in ut_src and ut_src[ut_key] != record.get('title', ''):
+                mismatches.append('Receipt unit_title does not match the saved selection.')
+                break
+
     fp = inner.get('content_fingerprint') if isinstance(inner.get('content_fingerprint'), dict) else {}
     if 'content_fingerprint' in inner and not isinstance(inner.get('content_fingerprint'), dict):
         mismatches.append('Receipt content_fingerprint must be an object.')
         fingerprint_matched = False
-    has_sha = 'quotation_sha256' in fp or 'quotation_sha256' in inner or 'quotation_sha256' in claimed
-    if has_sha:
-        claimed_sha = (
-            fp['quotation_sha256']
-            if 'quotation_sha256' in fp
-            else (inner['quotation_sha256'] if 'quotation_sha256' in inner else claimed.get('quotation_sha256'))
-        )
-        if claimed_sha != saved_sha:
+    if 'algorithm' in fp and fp['algorithm'] != 'sha256':
+        mismatches.append('Receipt content_fingerprint.algorithm must be sha256.')
+        fingerprint_matched = False
+    for sha_src in (fp, inner, claimed):
+        if 'quotation_sha256' in sha_src and sha_src['quotation_sha256'] != saved_sha:
             mismatches.append('Receipt content fingerprint (quotation_sha256) does not match the saved selection.')
             fingerprint_matched = False
+            break
     if 'char_count' in fp and (type(fp['char_count']) is not int or fp['char_count'] != len(record['quotation'])):
         mismatches.append('Receipt char_count does not match the saved selection.')
         fingerprint_matched = False
@@ -785,7 +1023,11 @@ def resolve_selection_receipt(lib, receipt):
         coordinates_matched = False
     if 'quotation' in claimed:
         if isinstance(claimed.get('quotation'), str):
-            if _hash(claimed['quotation']) != saved_sha:
+            if is_bounded_receipt:
+                if not _is_bounded_preview(claimed['quotation'], record['quotation']):
+                    mismatches.append('Bounded quotation preview does not match a prefix of the saved selection.')
+                    fingerprint_matched = False
+            elif _hash(claimed['quotation']) != saved_sha:
                 mismatches.append('Supplied quotation text does not match the saved selection fingerprint.')
                 fingerprint_matched = False
         else:
@@ -796,7 +1038,22 @@ def resolve_selection_receipt(lib, receipt):
     if 'source_coordinates' in inner and not isinstance(inner.get('source_coordinates'), dict):
         mismatches.append('Receipt source_coordinates must be an object.')
         coordinates_matched = False
-    is_bounded_receipt = bool(inner.get('bounded') is True or claimed.get('bounded') is True)
+    if 'work_id' in coords and coords['work_id'] != record['work_id']:
+        mismatches.append('Receipt source_coordinates.work_id does not match the saved selection.')
+        coordinates_matched = False
+    if 'unit_id' in coords and coords['unit_id'] != record['unit_id']:
+        mismatches.append('Receipt source_coordinates.unit_id does not match the saved selection.')
+        coordinates_matched = False
+    expected_offset_unit = record.get('offset_unit', 'unicode_code_points')
+    for ou_src in (coords, inner, claimed):
+        if 'offset_unit' in ou_src and ou_src['offset_unit'] != expected_offset_unit:
+            mismatches.append('Receipt offset_unit does not match the saved selection.')
+            coordinates_matched = False
+            break
+
+    if is_wrapped and 'source_ranges' in claimed and 'source_ranges' in coords and claimed['source_ranges'] != coords['source_ranges']:
+        mismatches.append('Outer source_ranges does not match nested source_coordinates.source_ranges.')
+        coordinates_matched = False
     if 'source_ranges' in coords or 'source_ranges' in claimed:
         claimed_ranges = coords['source_ranges'] if 'source_ranges' in coords else claimed.get('source_ranges')
         if is_bounded_receipt and isinstance(claimed_ranges, list) and claimed_ranges:
@@ -807,45 +1064,88 @@ def resolve_selection_receipt(lib, receipt):
             mismatches.append('Receipt source_ranges do not match the saved selection.')
             coordinates_matched = False
 
-    has_hashes = 'source_hashes' in coords or (
-        isinstance(claimed.get('source_identity'), dict) and 'source_hashes' in claimed['source_identity']
-    )
-    if has_hashes:
-        claimed_hashes = (
-            coords['source_hashes']
-            if 'source_hashes' in coords
-            else claimed['source_identity']['source_hashes']
-        )
-        if claimed_hashes != record['source_identity']['source_hashes']:
+    outer_hashes_present = isinstance(claimed.get('source_identity'), dict) and 'source_hashes' in claimed['source_identity']
+    if outer_hashes_present:
+        outer_si = claimed['source_identity']
+        if 'work_id' in outer_si and outer_si['work_id'] != record['work_id']:
+            mismatches.append('Outer source_identity.work_id does not match the saved selection.')
+            coordinates_matched = False
+        if 'unit_id' in outer_si and outer_si['unit_id'] != record['unit_id']:
+            mismatches.append('Outer source_identity.unit_id does not match the saved selection.')
+            coordinates_matched = False
+        outer_hashes = outer_si['source_hashes']
+        if isinstance(outer_hashes, dict):
+            if is_wrapped and 'source_hashes' in coords and outer_hashes != coords['source_hashes']:
+                mismatches.append('Outer source_identity.source_hashes does not match nested source_coordinates.source_hashes.')
+                coordinates_matched = False
+            if outer_hashes != record['source_identity']['source_hashes']:
+                mismatches.append('Receipt source file hashes do not match the saved selection.')
+                coordinates_matched = False
+        elif is_citation_payload and isinstance(outer_hashes, list):
+            outer_files = outer_si.get('files')
+            expected_hashes = record['source_identity']['source_hashes']
+            if not isinstance(outer_files, list) or len(outer_files) != len(outer_hashes):
+                mismatches.append('Outer citation source_identity files do not match source_hashes.')
+                coordinates_matched = False
+            else:
+                file_map = {
+                    f.get('file_id'): f.get('sha256')
+                    for f in outer_files
+                    if isinstance(f, dict) and isinstance(f.get('file_id'), str)
+                }
+                if file_map != expected_hashes or sorted(outer_hashes) != sorted(expected_hashes.values()):
+                    mismatches.append('Citation source file hashes do not match the saved selection.')
+                    coordinates_matched = False
+        else:
+            mismatches.append('Receipt source file hashes do not match the saved selection.')
+            coordinates_matched = False
+    if 'source_hashes' in coords:
+        if coords['source_hashes'] != record['source_identity']['source_hashes']:
             mismatches.append('Receipt source file hashes do not match the saved selection.')
             coordinates_matched = False
 
-    if 'source_anchors' in coords or 'source_anchors' in claimed:
-        claimed_anchors = coords['source_anchors'] if 'source_anchors' in coords else claimed.get('source_anchors')
+    if is_wrapped and not is_bounded_receipt and 'source_anchors' in claimed and 'source_anchors' in coords:
+        if claimed['source_anchors'] != coords['source_anchors']:
+            mismatches.append('Outer source_anchors does not match nested source_coordinates.source_anchors.')
+            coordinates_matched = False
+    anchor_checks = []
+    if 'source_anchors' in coords:
+        anchor_checks.append(coords['source_anchors'])
+    if 'source_anchors' in claimed and (not is_wrapped or is_bounded_receipt):
+        anchor_checks.append(claimed['source_anchors'])
+    for claimed_anchors in anchor_checks:
         if is_bounded_receipt and isinstance(claimed_anchors, list) and claimed_anchors:
             if claimed_anchors != record['source_anchors'][:len(claimed_anchors)]:
                 mismatches.append('Bounded receipt source_anchors do not match the saved selection.')
                 coordinates_matched = False
+                break
         elif claimed_anchors != record['source_anchors']:
             mismatches.append('Receipt source_anchors do not match the saved selection.')
             coordinates_matched = False
+            break
 
-    saved_locator = _clean_locator(record.get('citation_locator'))
-    if 'locator' in inner or 'locator' in claimed:
-        claimed_locator = inner['locator'] if 'locator' in inner else claimed.get('locator')
-        if claimed_locator is None:
-            if saved_locator is not None:
-                mismatches.append('Receipt citation locator does not match the saved selection locator.')
-        elif not isinstance(claimed_locator, dict):
-            mismatches.append('Receipt locator must be an object.')
-        elif saved_locator is not None:
-            if (
-                claimed_locator.get('type') != saved_locator.get('type')
-                or claimed_locator.get('value') != saved_locator.get('value')
-            ):
-                mismatches.append('Receipt citation locator does not match the saved selection locator.')
-            if claimed_locator.get('verified') is True and saved_locator.get('verified') is not True:
-                mismatches.append('Receipt claims a verified citation locator, which is not verified for this selection.')
+    saved_meta = {
+        'attribution': str(record.get('attribution') or ''),
+        'metadata_scope': str(record.get('metadata_scope') or 'section'),
+        'citation_locator': _clean_locator(record.get('citation_locator')),
+        'component_locators': copy.deepcopy(record.get('component_locators') or []),
+    }
+    saved_locator = saved_meta['citation_locator']
+    live_meta = _live_selection_meta(lib, record)
+    valid_metas = [saved_meta] + ([live_meta] if live_meta is not None else [])
+    meta_errors = [
+        _meta_mismatches(
+            claimed,
+            inner,
+            meta,
+            is_wrapped=is_wrapped,
+            is_citation_payload=is_citation_payload,
+            bounded=is_bounded_receipt,
+        )
+        for meta in valid_metas
+    ]
+    if all(errs for errs in meta_errors):
+        mismatches.extend(min(meta_errors, key=len))
 
     if mismatches:
         saved_copy = copy.deepcopy(record)
@@ -1123,11 +1423,14 @@ def _cite_selection_data(lib, saved, locator=None):
     quotation_sha256 = _record_quotation_sha256(saved)
     receipt_id = _record_receipt_id(saved)
     if quotation_sha256 and receipt_id:
+        receipt_citation = decorated
+        if locator is not None:
+            receipt_citation, _ = _safe_selection_citation(lib, saved)
         decorated['receipt_id'] = receipt_id
         decorated['quotation_sha256'] = quotation_sha256
         decorated['quotation_receipt'] = _build_quotation_receipt(
             {**saved, 'quotation_sha256': quotation_sha256, 'receipt_id': receipt_id},
-            citation=decorated,
+            citation=receipt_citation,
             resolved=True,
         )
     return decorated

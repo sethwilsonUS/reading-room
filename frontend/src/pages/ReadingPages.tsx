@@ -1740,7 +1740,25 @@ function SelectionResolveContent({ data }: { data: DataRecord }) {
   const initialResolution = data.resolution ? record(data.resolution) : null;
   const [receiptInput, setReceiptInput] = useState(initialQuery);
   const [announcement, setAnnouncement] = useState('');
-  const resolution = initialResolution;
+  const [hidePriorResolution, setHidePriorResolution] = useState(false);
+  const resolution = !hidePriorResolution ? initialResolution : null;
+  const receiptObj =
+    resolution && resolution.quotation_receipt ? record(resolution.quotation_receipt) : null;
+  const combinedWarnings = resolution
+    ? (() => {
+        const base = array(resolution.warnings);
+        const seen = new Set(base.map((item) => text(item)).filter(Boolean));
+        const extra = array(receiptObj?.locator_warnings ?? resolution.locator_warnings).filter(
+          (item) => {
+            const label = text(item);
+            if (!label || seen.has(label)) return false;
+            seen.add(label);
+            return true;
+          },
+        );
+        return [...base, ...extra];
+      })()
+    : [];
   const isResolved =
     resolution !== null && resolution.resolved !== false && resolution.available !== false;
   const selectionId = resolution ? text(resolution.selection_id) || text(resolution.id) : '';
@@ -1764,9 +1782,16 @@ function SelectionResolveContent({ data }: { data: DataRecord }) {
       </div>
       <LocalForm
         action="/selections/resolve"
-        onStart={() => setAnnouncement('Resolving quotation receipt…')}
-        onError={() => setAnnouncement('')}
+        onStart={() => {
+          setHidePriorResolution(true);
+          setAnnouncement('Resolving quotation receipt…');
+        }}
+        onError={() => {
+          setHidePriorResolution(true);
+          setAnnouncement('');
+        }}
         onSaved={(page) => {
+          setHidePriorResolution(false);
           const nextData = page ? record(page.data) : {};
           const nextRes = nextData.resolution ? record(nextData.resolution) : null;
           if (!nextRes) {
@@ -1809,6 +1834,7 @@ function SelectionResolveContent({ data }: { data: DataRecord }) {
           {Boolean(resolution.quotation) && (
             <blockquote className="selection-quotation">{text(resolution.quotation)}</blockquote>
           )}
+          <Limitations value={combinedWarnings} />
           <QuotationReceiptDetails data={resolution} headingId="resolved-receipt-heading" />
           {isResolved && selectionId ? (
             <div className="reading-toolbar">

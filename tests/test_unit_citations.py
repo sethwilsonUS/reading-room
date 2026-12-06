@@ -1,4 +1,5 @@
 """Exact quotations preserve scope, Unicode offsets, and source identity."""
+import copy
 import json
 import sqlite3
 
@@ -401,3 +402,165 @@ def test_removed_unit_leaves_quotation_receipt_explicitly_unresolved(tmp_path):
     assert unresolved['unresolved_reason'] == 'unit_unavailable'
     assert unresolved['quotation'] == 'Café'
     assert unresolved['quotation_receipt']['source_coordinates']['unit_id'] == unit
+
+
+def test_resolve_receipt_rejects_contradictory_provenance_and_unclaimed_locator(tmp_path):
+    from test_extract import ExtractTests
+    from book_library.service import Library
+    from book_library.unit_citations import resolve_selection_receipt
+
+    root = tmp_path / 'books'; root.mkdir()
+    package = ExtractTests(); package.root = root
+    package.epub(
+        {
+            'chapter.xhtml': (
+                '<span epub:type="pagebreak" id="p7" title="PDF page 7"/>'
+                '<p>Copper birds gather by water in winter.</p>'
+            )
+        },
+        ['chapter.xhtml'],
+    )
+    lib = Library(root); lib.sync(semantic=False)
+    hit = lib.search('copper birds', engine='exact')['direct'][0]
+    unit, blocks = install_unit(lib, hit['work_id'], [hit['section_id']])
+    saved = create_selection(lib, unit, [source_range(blocks[0], 0, 12)])
+    receipt = copy.deepcopy(saved['quotation_receipt'])
+    assert receipt['locator'] is None
+
+    # Fabricated locator when selection has no source locator must fail.
+    with_fake_locator = {
+        **receipt,
+        'locator': {'type': 'page', 'value': '999', 'verified': True},
+    }
+    res_loc = resolve_selection_receipt(lib, with_fake_locator)
+    assert res_loc['resolved'] is False
+    assert res_loc['unresolved_reason'] == 'receipt_mismatch'
+
+    # Contradictory nested/envelope provenance fields must fail.
+    bad_cases = [
+        {**receipt, 'work_title': 'Wrong Work Title'},
+        {**receipt, 'unit_title': 'Wrong Unit Title'},
+        {**receipt, 'attribution': 'Forged Author'},
+        {**receipt, 'metadata_scope': 'book'},
+        {
+            **receipt,
+            'content_fingerprint': {**receipt['content_fingerprint'], 'algorithm': 'md5'},
+        },
+        {
+            **receipt,
+            'source_coordinates': {**receipt['source_coordinates'], 'work_id': 'work_other'},
+        },
+        {
+            **receipt,
+            'source_coordinates': {**receipt['source_coordinates'], 'unit_id': 'unit_other'},
+        },
+        {
+            **receipt,
+            'source_coordinates': {**receipt['source_coordinates'], 'offset_unit': 'utf8_bytes'},
+        },
+        {
+            **copy.deepcopy(saved),
+            'work_id': 'work_mismatch',
+        },
+    ]
+    for bad in bad_cases:
+        res = resolve_selection_receipt(lib, bad)
+        assert res['resolved'] is False
+        assert res['unresolved_reason'] == 'receipt_mismatch'
+
+
+def test_cite_selection_locator_override_and_post_curation_receipts_round_trip(tmp_path):
+    from book_library.unit_citations import resolve_selection_receipt
+
+    lib, hit, unit, blocks, _ = fixture(tmp_path)
+    saved = create_selection(lib, unit, [source_range(blocks[0], 0, 9)])
+
+    # cite-selection --locator override must produce a round-trippable canonical receipt.
+    cited = lib.cite_selection(saved['id'], locator={'type': 'page', 'value': '42', 'verified': False})
+    assert cited['locator']['value'] == '42'
+    assert resolve_selection_receipt(lib, cited['quotation_receipt'])['resolved'] is True
+    assert resolve_selection_receipt(lib, cited)['resolved'] is True
+
+    # Curating bibliography/locator after selection creation preserves compatibility for both old and new receipts.
+    verified_book(lib, hit)
+    bib(lib, hit['section_id'], {
+        'type': 'chapter',
+        'title': 'Edited Chapter',
+        'authors': [{'given': 'A.', 'family': 'Editor'}],
+        'locator': page('77'),
+    })
+    assert resolve_selection_receipt(lib, saved['quotation_receipt'])['resolved'] is True
+    post_edit_sel = lib.selection(saved['id'])
+    assert post_edit_sel['locator']['value'] == '77'
+    assert resolve_selection_receipt(lib, post_edit_sel['quotation_receipt'])['resolved'] is True
+
+
+def test_citation_formatting_failure_keeps_selection_savable_and_available(tmp_path):
+    from test_extract import ExtractTests
+    from book_library.service import Library
+
+    root = tmp_path / 'books'; root.mkdir()
+    package = ExtractTests(); package.root = root
+    package.epub(
+        {
+            'chapter.xhtml': (
+                '<h1>Essay</h1>'
+                '<span epub:type="pagebreak" id="p7" title="PDF page 7"/>'
+                '<p>Copper birds gather by water.</p>'
+            )
+        },
+        ['chapter.xhtml'],
+    )
+    lib = Library(root); lib.sync(semantic=False)
+    hit = lib.search('copper birds', engine='exact')['direct'][0]
+    unit, blocks = install_unit(lib, hit['work_id'], [hit['section_id']])
+    block = next(b for b in blocks if b['text'] == 'Copper birds gather by water.')
+
+    saved = create_selection(lib, unit, [source_range(block)])
+    assert saved['available'] is True
+    assert saved['resolved'] is True
+    assert saved['status'] == 'resolved'
+    assert saved['locator'] is None
+    assert saved['locator_verified'] is False
+    assert any('Citation locator could not be formatted' in w for w in saved['warnings'])
+
+    reloaded = lib.selection(saved['id'])
+    assert reloaded['available'] is True
+    assert reloaded['resolved'] is True
+    assert reloaded['locator'] is None
+    assert reloaded['locator_verified'] is False
+    assert any('Citation locator could not be formatted' in w for w in reloaded['warnings'])
+
+
+def test_bounded_preview_receipt_resolution_and_aborted_range_diagnostics(tmp_path):
+    from book_library.unit_citations import resolve_selection_receipt
+
+    lib, hit, unit, blocks, _ = fixture(tmp_path)
+    saved = create_selection(lib, unit, [source_range(blocks[0], 0, 9)])
+
+    bounded_valid = {
+        **copy.deepcopy(saved),
+        'bounded': True,
+        'quotation': saved['quotation'][:4] + '…',
+    }
+    res_ok = resolve_selection_receipt(lib, bounded_valid)
+    assert res_ok['resolved'] is True
+
+    bounded_tampered = {
+        **copy.deepcopy(saved),
+        'bounded': True,
+        'quotation': 'Altered…',
+    }
+    res_bad = resolve_selection_receipt(lib, bounded_tampered)
+    assert res_bad['resolved'] is False
+    assert res_bad['unresolved_reason'] == 'receipt_mismatch'
+
+    # Deleting selected block causes `_ranges` to abort with `coordinates_invalid` before hashing.
+    with open_sqlite(work_shard_path(lib, hit['work_id'])) as db:
+        db.execute('DELETE FROM unit_blocks WHERE block_id=?', (blocks[0]['id'],))
+        db.execute('DELETE FROM blocks WHERE id=?', (blocks[0]['id'],))
+    aborted = lib.selection(saved['id'])
+    assert aborted['resolved'] is False
+    assert aborted['unresolved_reason'] == 'coordinates_invalid'
+    assert aborted['diagnostics']['coordinates_matched'] is False
+    assert aborted['diagnostics']['fingerprint_matched'] is False

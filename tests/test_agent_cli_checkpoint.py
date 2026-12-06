@@ -4960,3 +4960,127 @@ def test_agent_quotation_receipt_resolve_enforces_local_only_bounds_policy_and_u
     assert unresolved_agent['status'] == 'unresolved'
     assert unresolved_agent['unresolved_reason'] in {'anchors_changed', 'coordinates_invalid'}
     assert tail not in json.dumps(unresolved_agent)
+
+
+def test_agent_selection_resolve_canonical_policy_lookup_and_all_bounded_evidence_copies(
+    synth_library, monkeypatch, capsys
+):
+    import copy
+    from book_library.agent_checkpoint import Actor, AgentCheckpoint, lookup_receipt_work_id
+
+    root = synth_library['root']
+    lib = synth_library['lib']
+    ext_sel_id = synth_library['ext_selection_id']
+    local_sel_id = synth_library['local_selection_id']
+    local_wid = synth_library['local_work_id']
+
+    course = lib.create_course(term='Spring 2027', title='Receipt Bounds Audit')
+    proj = lib.create_project(title='Receipt Bounds Essay', course_id=course['id'])
+    agent_env = {'LIBRARY_AGENT_NAME': 'codex', 'LIBRARY_PROJECT': proj['id']}
+
+    # 1. Bounded CLI `selection` payload round-trips cleanly through `selection resolve --file`.
+    bounded_sel = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['selection', local_sel_id],
+        env=agent_env,
+    )
+    assert bounded_sel['bounded'] is True
+    bounded_file = root / 'bounded_sel.json'
+    bounded_file.write_text(json.dumps(bounded_sel), encoding='utf-8')
+    resolved_from_bounded = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['selection', 'resolve', '--file', str(bounded_file)],
+        env=agent_env,
+    )
+    assert resolved_from_bounded['resolved'] is True
+    assert resolved_from_bounded['bounded'] is True
+
+    # 2. Precedence on wrapped payload matches resolver: nested `selection_id` wins over outer `id` / `receipt_id`.
+    local_human = _run_json(monkeypatch, capsys, root, ['selection', local_sel_id])
+    mixed_payload = {
+        'id': ext_sel_id,
+        'work_id': synth_library['ext_work_id'],
+        'quotation_receipt': {
+            **copy.deepcopy(local_human['quotation_receipt']),
+        },
+    }
+    assert lookup_receipt_work_id(lib, mixed_payload) == local_wid
+    mixed_file = root / 'mixed_sel.json'
+    mixed_file.write_text(json.dumps(mixed_payload), encoding='utf-8')
+    resolved_mixed = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['selection', 'resolve', '--file', str(mixed_file)],
+        env=agent_env,
+    )
+    assert resolved_mixed['bounded'] is True
+    assert resolved_mixed['work_id'] == local_wid
+    assert resolved_mixed['resolved'] is False
+    assert resolved_mixed['unresolved_reason'] == 'receipt_mismatch'
+
+    # Preliminary/returned work_id disagreement fails closed in agent mode.
+    monkeypatch.setattr(
+        'book_library.agent_checkpoint.lookup_receipt_work_id',
+        lambda _lib, _receipt: synth_library['ext_work_id'],
+    )
+    disagreed = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['selection', 'resolve', local_sel_id],
+        env=agent_env,
+        expect_code=1,
+    )
+    assert disagreed['code'] == 'policy_state_error'
+
+    # 3. `apply_selection_bounds` clips top-level `citation_locator`, `component_locators`,
+    #    `locator_warnings`, and non-static `warnings` alongside `locator` and `quotation_receipt`.
+    cp = AgentCheckpoint(lib, actor=Actor.agent('codex'), project=lib.project(proj['id']))
+    local_policy = cp.resolve_source_policy(local_wid)
+    secret_ev = 'Curated secret folio note ' + ('z' * 500)
+    secret_warn = 'Segment notes on chapter 1: ' + ('w' * 500)
+    synthetic_raw = {
+        **copy.deepcopy(local_human),
+        'locator': {'type': 'page', 'value': '12', 'verified': True, 'evidence': secret_ev},
+        'citation_locator': {'type': 'page', 'value': '12', 'verified': True, 'evidence': secret_ev},
+        'component_locators': [
+            {
+                'metadata_scope': 'segment',
+                'text_type': 'prose',
+                'attribution': 'Author',
+                'locator_verified': True,
+                'locator': {'type': 'page', 'value': '12', 'verified': True, 'evidence': secret_ev},
+                'source_ranges': copy.deepcopy(local_human['source_ranges']),
+            }
+        ],
+        'locator_warnings': [secret_warn],
+        'warnings': [secret_warn],
+        'quotation_receipt': {
+            **copy.deepcopy(local_human['quotation_receipt']),
+            'locator': {'type': 'page', 'value': '12', 'verified': True, 'evidence': secret_ev},
+            'component_locators': [
+                {
+                    'metadata_scope': 'segment',
+                    'text_type': 'prose',
+                    'attribution': 'Author',
+                    'locator_verified': True,
+                    'locator': {'type': 'page', 'value': '12', 'verified': True, 'evidence': secret_ev},
+                    'source_ranges': copy.deepcopy(local_human['source_ranges']),
+                }
+            ],
+            'locator_warnings': [secret_warn],
+        },
+    }
+    bounded_all = cp.apply_selection_bounds(synthetic_raw, local_policy)
+    dumped = json.dumps(bounded_all)
+    assert 'z' * 80 not in dumped
+    assert 'w' * 80 not in dumped
+    assert bounded_all['citation_locator']['evidence'] == bounded_all['locator']['evidence']
+    assert bounded_all['component_locators'] == bounded_all['quotation_receipt']['component_locators']
+    assert bounded_all['locator_warnings'] == bounded_all['quotation_receipt']['locator_warnings']
+    assert bounded_all['quotation_receipt']['bounded'] is True
