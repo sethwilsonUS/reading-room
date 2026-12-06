@@ -48,13 +48,13 @@ local agent host:
 2. **Keep `--project` / `LIBRARY_PROJECT` and `--agent-name` / `LIBRARY_AGENT_NAME`
    active on every library command:** export `LIBRARY_PROJECT` and
    `LIBRARY_AGENT_NAME` in the session environment or pass `--project PROJECT_ID`
-   and `--agent-name HOST_NAME` on `search`, `read`, `contents`, `read-unit`,
+   and `--agent-name HOST_NAME` on `search`, `scripture passage`, `read`, `contents`, `read-unit`,
    `cite`, `cite-unit`, `cite-selection`, `create-selection`, `selection`,
    `annotate`, `quotation-check check`, `quotation-check acknowledgments`, `usage record`, `usage list`, and agent-dictated `work-record add-note`. Explicit flags override
    environment variables when both are supplied, except that an active
    `LIBRARY_PROJECT` enforcing `forbid_all_ai` cannot be bypassed by passing a
    different `--project`.
-   - `search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`,
+   - `search`, `scripture passage`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`,
      `cite-selection`, `create-selection`, `selection`, `selection resolve`,
      `annotate` (`--origin codex --status provisional`), `quotation-check check`,
      `usage record`, and agent-dictated `work-record add-note` (attributed as
@@ -79,7 +79,7 @@ local agent host:
      `max_excerpt_blocks` (default 600 characters / 3 blocks), with continuation
      (`--offset`, `--cursor`, `--anchor`) and oversized `create-selection` calls
      refused. Top-level `bounded: true` / `bound_reason` markers appear on
-     `search`, `read`, `read-unit`, `contents`, `cite*`, `create-selection`,
+     `search`, `scripture passage`, `read`, `read-unit`, `contents`, `cite*`, `create-selection`,
      `selection`, `usage record`, `work-record show`, `correction show`,
      `quotation-check check`, `quotation-check acknowledgments`, and
      `correction preview` (and on the refreshed `review` object from

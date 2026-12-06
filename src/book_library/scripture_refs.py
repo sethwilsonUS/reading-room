@@ -1,12 +1,12 @@
-"""Explicit Scripture reference parser and English-versification normalizer.
+"""Explicit and contextual Scripture reference parser and English-versification normalizer.
 
 Pure-stdlib parser covering the 66 Protestant canonical books and standard
 Episcopal/NRSV Apocrypha/Deuterocanonical books across full names, SBL,
 Chicago, and traditional abbreviations.
 
 Uses English Bible chapter and verse numbering exclusively; Hebrew and
-Septuagint versification mapping and contextual/unmarked reference resolution
-remain deferred.
+Septuagint versification mapping and unmarked Scripture allusions remain
+deferred.
 """
 from __future__ import annotations
 
@@ -20,7 +20,8 @@ VERSIFICATION_NOTE = (
     'Uses English Bible chapter and verse numbering; '
     'Hebrew and Septuagint versification mapping is deferred.'
 )
-SCRIPTURE_INDEX_VERSION = '1'
+SCRIPTURE_INDEX_VERSION = '3'
+RESOLUTION_KINDS = ('explicit', 'inferred')
 
 MAX_SCRIPTURE_QUERY_CHARS = 500
 _MAX_GLOBAL_VERSE = 176
@@ -498,17 +499,76 @@ _CONTINUATION_PROSE_FOLLOW_RE = re.compile(
     r'million|billion|thousand|hundred)\b',
     re.I,
 )
-_CHAPTER_PREFIX_RE = re.compile(r'^(?:chapters?|chap\.?|chs?\.?)\s*', re.I)
-_VERSE_PREFIX_RE = re.compile(r'^(?:vv\.\s*|vv(?=\s+\d)|v\.\s*|v(?=\s+\d))\s*', re.I)
+_EXPLICIT_CHAPTER_PREFIX_RE = re.compile(
+    r'^(?:chapters?\s+|chaps?\.?\s*|chs?\.?\s*)',
+    re.I,
+)
+_CHAPTER_PREFIX_RE = re.compile(
+    r'^(?:chapters?\s+|chaps?\.\s*|chaps?(?=\s+\d|\s+[IVXLCDM])|chs?\.\s*|chs?(?=\s+\d|\s+[IVXLCDM]))\s*',
+    re.I,
+)
+_VERSE_PREFIX_RE = re.compile(
+    r'^(?:verses?\s+|vv\.\s*|vv(?=\s+\d)|v\.\s*|v(?=\s+\d))\s*',
+    re.I,
+)
 _NUM_OR_ROMAN_RE = re.compile(r'^(?:(\d{1,3})(?!\d)|([IVXLCDMivxlcdm]{1,10})(?![A-Za-z0-9]))')
 _VERSE_PART_RE = re.compile(r'^([a-d])(?![A-Za-z0-9])', re.I)
 _OPEN_ENDED_RE = re.compile(r'^\s*(ff?\.?)(?![A-Za-z0-9])', re.I)
 _RANGE_DASH_RE = re.compile(r'^\s*[-–—−]\s*')
+_HEADING_BOOK_CUE_RE = re.compile(
+    r'(?:(?:book|gospel|epistle|letter|prophecy|commentary|notes|studies|lectures|sermons|homilies)\s+(?:of|to|on|according\s+to)\s+(?:the\s+)?|according\s+to\s+)$',
+    re.I,
+)
+_BOOK_ANCHOR_PRE_DISQUALIFY_RE = re.compile(
+    r'(?:ancient|early|modern|classical|pagan|imperial|roman|greek)\s+$',
+    re.I,
+)
+_BOOK_ANCHOR_GENTILIC_LEFT_RE = re.compile(
+    r'(?:^|\s)(?:the|among|against|toward|with|for)\s+$',
+    re.I,
+)
+_BOOK_ANCHOR_GENTILIC_RIGHT_RE = re.compile(
+    r'^\s+(?:empire|imperial|republic|army|armies|legion|legions|law|laws|citizens?|citizenship|'
+    r'rulers?|emperors?|provinces?|soldiers?|world|customs?|society|history|politics?|'
+    r'in\s+(?:the|their|this|rome|greece|palestine|asia)|'
+    r'and\s+(?:their|other|the\s+(?:greeks|jews|gentiles|christians|barbar)|'
+    r'greeks|jews|gentiles|christians))\b',
+    re.I,
+)
+_CONTEXT_MARKER_RE = re.compile(
+    r'(?<![A-Za-z0-9_])(?:'
+    r'(?P<ch>chapters?\s+|chaps?\.\s*|chaps?(?=\s+\d|\s+[IVXLCDM])|chs?\.\s*|chs?(?=\s+\d|\s+[IVXLCDM]))'
+    r'|(?P<v>verses?\s+|vv\.\s*|vv(?=\s+\d)|v\.\s*|v(?=\s+\d))'
+    r')',
+    re.I,
+)
+_CONTEXT_PRE_DISQUALIFY_RE = re.compile(
+    r'(?:vol\.?|ed\.?|rev\.?|no\.?|art\.?|sec\.?|§)\s+$',
+    re.I,
+)
+_CONTEXT_TRAILING_QUALIFIER_RE = re.compile(
+    r'^\s+(?:of|in|from)\s+(?:the\s+|this\s+|that\s+|our\s+|my\s+|his\s+|her\s+|their\s+|a\s+|an\s+)?'
+    r'(?:'
+    r'poem|stanza|canto|sonnet|hymn|ode|song|ballad|'
+    r'book|volume|vol\.?|monograph|study|thesis|dissertation|work|treatise|essay|paper|article|report|guide|manual|'
+    r'novel|story|play|act|scene|drama|dialogue|speech|sermon|homily|letter|epistle|'
+    r'section|sec\.?|part|division|appendix|preface|introduction|prologue|epilogue|footnote|note|'
+    r'code|statute|constitution|charter|bylaws?|rule|canon|decree|edict|law|'
+    r'chapters?|chaps?\.?|chs?\.?'
+    r')\b',
+    re.I,
+)
+_CONTEXT_PREP_FOLLOW_RE = re.compile(r'^\s+(?:of|in|from)\s+(?:the\s+)?', re.I)
+_CONTEXT_AND_NEXT_RE = re.compile(r'^\s*(?:,\s*and|and)\s+(?=\d)', re.I)
+_CONTEXT_AND_CHAPTER_RE = re.compile(
+    r'^\s*(?:,\s*and|and)\s+(?=(?:\d|[IVXLCDM]+(?![A-Za-z0-9])))',
+    re.I,
+)
 
 
 @dataclass(frozen=True)
 class ScriptureReference:
-    """Normalized explicit Scripture reference span using English versification."""
+    """Normalized explicit or contextual Scripture reference span using English versification."""
 
     raw_text: str
     normalized_ref: str
@@ -528,6 +588,10 @@ class ScriptureReference:
     versification: str = VERSIFICATION
     char_start: int = 0
     char_end: int = 0
+    inferred_from_ref: str | None = None
+    inferred_from_block_id: str | None = None
+    inferred_from_heading: str | None = None
+    inferred_chain_block_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -547,7 +611,33 @@ class ScriptureReference:
             **({'end_verse_part': self.end_verse_part} if self.end_verse_part else {}),
             'resolution_kind': self.resolution_kind,
             'versification': self.versification,
+            **({'inferred_from_ref': self.inferred_from_ref} if self.inferred_from_ref is not None else {}),
+            **({'inferred_from_block_id': self.inferred_from_block_id} if self.inferred_from_block_id is not None else {}),
+            **({'inferred_from_heading': self.inferred_from_heading} if self.inferred_from_heading is not None else {}),
         }
+
+
+@dataclass(frozen=True)
+class ScriptureContextAnchor:
+    """Preceding unambiguous book/chapter anchor within a section or reading unit."""
+
+    book_code: str
+    chapter: int | None
+    ref_label: str
+    block_id: str | None = None
+    heading_text: str | None = None
+    ancestor_block_ids: tuple[str, ...] = ()
+
+
+def _merge_anchor_chain(anchor: ScriptureContextAnchor) -> tuple[str, ...]:
+    """Return deduplicated upstream dependency block IDs anchored by ``anchor``."""
+    chain: list[str] = []
+    for bid in anchor.ancestor_block_ids:
+        if bid and bid not in chain:
+            chain.append(bid)
+    if anchor.block_id and anchor.block_id not in chain:
+        chain.append(anchor.block_id)
+    return tuple(chain)
 
 
 def make_range_keys(
@@ -737,6 +827,7 @@ def _parse_single_item(
     is_continuation: bool,
     separator: str,
     prior_roman_chapter: bool = False,
+    allow_compact_chapter: bool = True,
 ) -> tuple[_ParsedSpan, int, bool] | None:
     """Parse one span item starting at ``pos``.
 
@@ -754,7 +845,8 @@ def _parse_single_item(
                 cur += len(vm.group(0))
                 had_v_prefix = True
         else:
-            cm = _CHAPTER_PREFIX_RE.match(text[cur:])
+            ch_re = _EXPLICIT_CHAPTER_PREFIX_RE if allow_compact_chapter else _CHAPTER_PREFIX_RE
+            cm = ch_re.match(text[cur:])
             if cm:
                 cur += len(cm.group(0))
                 had_ch_prefix = True
@@ -790,8 +882,8 @@ def _parse_single_item(
         first_vpart = pm1.group(1).lower()
         after1 += len(pm1.group(1))
 
-    # Check for chapter:verse separator after val1 (only if val1 had no verse part).
-    sep_verse = None if first_vpart else _parse_sep_and_verse(text, after1)
+    # Check for chapter:verse separator after val1 (only if val1 had no verse part and no explicit v./verse prefix).
+    sep_verse = None if (first_vpart or had_v_prefix) else _parse_sep_and_verse(text, after1)
 
     if sep_verse is not None:
         # Explicit chapter:verse item!
@@ -876,11 +968,16 @@ def _parse_single_item(
                     num2 = _parse_num_token(text, after_dash, allow_roman=False)
                     if num2 is not None:
                         val2, after2, _ = num2
-                        sep2 = _parse_sep_and_verse(text, after2)
+                        allow_cross_ch_colon = (
+                            not spec.is_single_chapter
+                            and (not had_v_prefix or (after2 < n and text[after2] == ':'))
+                        )
+                        sep2 = _parse_sep_and_verse(text, after2) if allow_cross_ch_colon else None
                         if sep2 is not None:
-                            # Continuation like `8:1, 4-9:2` (rare) -> treat as ch:v range
+                            # Continuation like `8, vv. 31-9:2` or `8:1, 4-9:2` -> cross-chapter range.
                             ec = val2
                             ev, cur_end, e_vpart = sep2
+                            explicit_verse_sep = True
                         elif val2 >= sv:
                             ev = val2
                             cur_end = after2
@@ -1116,51 +1213,570 @@ def extract_scripture_references(
 
         full_raw = text[book_start:span_end]
         for sp in spans:
-            eff_spec = spec
-            eff_sc = sp.start_chapter
-            eff_ec = sp.end_chapter
-            if spec.code == 'Ps' and eff_sc == 151 and eff_ec == 151:
-                eff_spec = BOOKS_BY_CODE['Ps151']
-                eff_sc = 1
-                eff_ec = 1
-            s_key, e_key = make_range_keys(
-                eff_sc, sp.start_verse, eff_ec, sp.end_verse
-            )
-            norm_ref = _format_normalized_ref(
-                eff_spec,
-                eff_sc,
-                sp.start_verse,
-                eff_ec,
-                sp.end_verse,
-                start_verse_part=sp.start_verse_part,
-                end_verse_part=sp.end_verse_part,
-                open_ended_marker=sp.open_ended_marker,
-            )
             results.append(
-                ScriptureReference(
+                _build_ref_from_span(
+                    spec,
+                    sp,
                     raw_text=full_raw,
-                    normalized_ref=norm_ref,
-                    book_code=eff_spec.code,
-                    book_name=eff_spec.name,
-                    start_chapter=eff_sc,
-                    start_verse=sp.start_verse,
-                    end_chapter=eff_ec,
-                    end_verse=sp.end_verse,
-                    start_key=s_key,
-                    end_key=e_key,
-                    open_ended=sp.open_ended,
-                    open_ended_marker=sp.open_ended_marker,
-                    start_verse_part=sp.start_verse_part,
-                    end_verse_part=sp.end_verse_part,
-                    resolution_kind='explicit',
-                    versification=VERSIFICATION,
                     char_start=book_start,
                     char_end=span_end,
+                    resolution_kind='explicit',
                 )
             )
         pos = span_end
 
     return results
+
+
+def _build_ref_from_span(
+    spec: BookSpec,
+    sp: _ParsedSpan,
+    *,
+    raw_text: str,
+    char_start: int,
+    char_end: int,
+    resolution_kind: str,
+    inferred_from_ref: str | None = None,
+    inferred_from_block_id: str | None = None,
+    inferred_from_heading: str | None = None,
+    inferred_chain_block_ids: tuple[str, ...] = (),
+) -> ScriptureReference:
+    eff_spec = spec
+    eff_sc = sp.start_chapter
+    eff_ec = sp.end_chapter
+    if spec.code == 'Ps' and eff_sc == 151 and eff_ec == 151:
+        eff_spec = BOOKS_BY_CODE['Ps151']
+        eff_sc = 1
+        eff_ec = 1
+    s_key, e_key = make_range_keys(eff_sc, sp.start_verse, eff_ec, sp.end_verse)
+    norm_ref = _format_normalized_ref(
+        eff_spec,
+        eff_sc,
+        sp.start_verse,
+        eff_ec,
+        sp.end_verse,
+        start_verse_part=sp.start_verse_part,
+        end_verse_part=sp.end_verse_part,
+        open_ended_marker=sp.open_ended_marker,
+    )
+    return ScriptureReference(
+        raw_text=raw_text,
+        normalized_ref=norm_ref,
+        book_code=eff_spec.code,
+        book_name=eff_spec.name,
+        start_chapter=eff_sc,
+        start_verse=sp.start_verse,
+        end_chapter=eff_ec,
+        end_verse=sp.end_verse,
+        start_key=s_key,
+        end_key=e_key,
+        open_ended=sp.open_ended,
+        open_ended_marker=sp.open_ended_marker,
+        start_verse_part=sp.start_verse_part,
+        end_verse_part=sp.end_verse_part,
+        resolution_kind=resolution_kind,
+        versification=VERSIFICATION,
+        char_start=char_start,
+        char_end=char_end,
+        inferred_from_ref=inferred_from_ref,
+        inferred_from_block_id=inferred_from_block_id,
+        inferred_from_heading=inferred_from_heading,
+        inferred_chain_block_ids=inferred_chain_block_ids,
+    )
+
+
+def _overlaps_spans(pos: int, covered: Sequence[tuple[int, int]]) -> bool:
+    return any(start <= pos < end for start, end in covered)
+
+
+def _extract_book_heading_anchors(
+    text: str,
+    covered_spans: Sequence[tuple[int, int]],
+) -> list[tuple[int, int, str]]:
+    """Return ``(char_start, char_end, book_code)`` for unambiguous book-only heading cues."""
+    anchors: list[tuple[int, int, str]] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        match = _BOOK_RE.search(text, pos)
+        if not match:
+            break
+        b_start, b_end = match.start(), match.end()
+        if _overlaps_spans(b_start, covered_spans) or _has_bad_left_boundary(text, b_start):
+            pos = b_start + 1
+            continue
+        raw_book = match.group('book')
+        lookup_key = re.sub(r'\s+', ' ', raw_book).replace('.', '').strip().upper()
+        meta = _ALIAS_LOOKUP.get(lookup_key)
+        if meta is None:
+            pos = b_end
+            continue
+        book_code, tier, _req_period = meta
+        left_ctx = text[max(0, b_start - 48):b_start]
+        right_ctx = text[b_end:min(n, b_end + 48)]
+        has_book_cue = bool(_HEADING_BOOK_CUE_RE.search(left_ctx))
+        if tier == _TIER_PERIOD_VERSE:
+            pos = b_end
+            continue
+        if tier == _TIER_CONTEXT:
+            if not has_book_cue:
+                pos = b_end
+                continue
+        else:
+            if _BOOK_ANCHOR_PRE_DISQUALIFY_RE.search(left_ctx):
+                pos = b_end
+                continue
+            if not has_book_cue and (
+                _BOOK_ANCHOR_GENTILIC_LEFT_RE.search(left_ctx)
+                or _BOOK_ANCHOR_GENTILIC_RIGHT_RE.search(right_ctx)
+            ):
+                pos = b_end
+                continue
+        anchors.append((b_start, b_end, book_code))
+        pos = b_end
+    if len({a[2] for a in anchors}) != 1:
+        return []
+    return anchors
+
+
+def _contextual_disqualifier_skip_end(
+    text: str,
+    pos: int,
+    anchor_book_code: str,
+) -> tuple[bool, int | None]:
+    """Return ``(disqualified, skip_until_pos)`` for trailing non-biblical qualifiers."""
+    qm = _CONTEXT_TRAILING_QUALIFIER_RE.match(text[pos:])
+    if qm:
+        skip_end = pos + len(qm.group(0))
+        if re.search(r'(?:chapters?|chaps?\.?|chs?\.?)$', qm.group(0), re.I):
+            num_m = re.match(r'\s+(?:\d{1,3}|[IVXLCDMivxlcdm]{1,10})\b', text[skip_end:])
+            if num_m:
+                return True, skip_end + len(num_m.group(0))
+        return True, None
+    pm = _CONTEXT_PREP_FOLLOW_RE.match(text[pos:])
+    if pm:
+        after_prep = pos + len(pm.group(0))
+        bm = _BOOK_RE.match(text, after_prep)
+        if bm:
+            raw_book = bm.group('book')
+            lookup_key = re.sub(r'\s+', ' ', raw_book).replace('.', '').strip().upper()
+            meta = _ALIAS_LOOKUP.get(lookup_key)
+            if meta is not None and meta[0] != anchor_book_code:
+                return True, None
+    return False, None
+
+
+def _parse_contextual_phrase(
+    text: str,
+    m_start: int,
+    *,
+    is_chapter_marker: bool,
+    anchor: ScriptureContextAnchor,
+) -> tuple[list[_ParsedSpan], int] | None:
+    spec = BOOKS_BY_CODE.get(anchor.book_code)
+    if spec is None:
+        return None
+    if _has_bad_left_boundary(text, m_start):
+        return None
+    left_ctx = text[max(0, m_start - 16):m_start]
+    if _CONTEXT_PRE_DISQUALIFY_RE.search(left_ctx):
+        return None
+
+    n = len(text)
+    if is_chapter_marker:
+        if spec.is_single_chapter:
+            return None
+        first = _parse_single_item(
+            text,
+            m_start,
+            spec,
+            active_chapter=None,
+            verse_mode=False,
+            is_continuation=False,
+            separator='',
+            allow_compact_chapter=False,
+        )
+        if first is None:
+            return None
+        first_span, active_chapter, verse_mode = first
+        disq, skip_end = _contextual_disqualifier_skip_end(text, first_span.end_pos, anchor.book_code)
+        if disq:
+            return ([], skip_end) if skip_end is not None else None
+        if not first_span.explicit_verse_sep and _CONTINUATION_PROSE_FOLLOW_RE.match(text[first_span.end_pos:]):
+            return None
+        spans: list[_ParsedSpan] = [first_span]
+        span_end = first_span.end_pos
+        used_roman = first_span.used_roman_chapter
+        while span_end < n:
+            sep_m = re.match(r'^([,;])\s*', text[span_end:])
+            if sep_m:
+                sep_char = sep_m.group(1)
+                next_start = span_end + len(sep_m.group(0))
+                if next_start < n and not _starts_with_book_alias(text, next_start):
+                    if not (_CONTEXT_MARKER_RE.match(text, next_start) and not _VERSE_PREFIX_RE.match(text[next_start:])):
+                        cont = _parse_single_item(
+                            text,
+                            next_start,
+                            spec,
+                            active_chapter=active_chapter,
+                            verse_mode=verse_mode,
+                            is_continuation=True,
+                            separator=sep_char,
+                            prior_roman_chapter=used_roman,
+                            allow_compact_chapter=False,
+                        )
+                        if cont is not None:
+                            cont_span, active_chapter, verse_mode = cont
+                            c_disq, c_skip = _contextual_disqualifier_skip_end(
+                                text, cont_span.end_pos, anchor.book_code
+                            )
+                            if c_disq:
+                                return ([], c_skip) if c_skip is not None else None
+                            used_roman = used_roman or cont_span.used_roman_chapter
+                            if (
+                                len(spans) == 1
+                                and sep_char == ','
+                                and cont_span.had_v_prefix
+                                and spans[0].start_verse is None
+                                and spans[0].start_chapter == spans[0].end_chapter
+                                and not spans[0].open_ended
+                            ):
+                                spans = [cont_span]
+                            else:
+                                spans.append(cont_span)
+                            span_end = cont_span.end_pos
+                            continue
+                if sep_char == ',':
+                    and_m = _CONTEXT_AND_CHAPTER_RE.match(text[span_end:])
+                    if and_m:
+                        next_start = span_end + len(and_m.group(0))
+                        if next_start < n and not _starts_with_book_alias(text, next_start):
+                            cont = _parse_single_item(
+                                text,
+                                next_start,
+                                spec,
+                                active_chapter=active_chapter,
+                                verse_mode=verse_mode,
+                                is_continuation=True,
+                                separator=',',
+                                prior_roman_chapter=used_roman,
+                                allow_compact_chapter=False,
+                            )
+                            if cont is not None:
+                                cont_span, active_chapter, verse_mode = cont
+                                c_disq, c_skip = _contextual_disqualifier_skip_end(
+                                    text, cont_span.end_pos, anchor.book_code
+                                )
+                                if c_disq:
+                                    return ([], c_skip) if c_skip is not None else None
+                                used_roman = used_roman or cont_span.used_roman_chapter
+                                spans.append(cont_span)
+                                span_end = cont_span.end_pos
+                                continue
+                break
+            and_m = _CONTEXT_AND_CHAPTER_RE.match(text[span_end:])
+            if and_m:
+                next_start = span_end + len(and_m.group(0))
+                if next_start < n and not _starts_with_book_alias(text, next_start):
+                    cont = _parse_single_item(
+                        text,
+                        next_start,
+                        spec,
+                        active_chapter=active_chapter,
+                        verse_mode=verse_mode,
+                        is_continuation=True,
+                        separator=',',
+                        prior_roman_chapter=used_roman,
+                        allow_compact_chapter=False,
+                    )
+                    if cont is not None:
+                        cont_span, active_chapter, verse_mode = cont
+                        c_disq, c_skip = _contextual_disqualifier_skip_end(
+                            text, cont_span.end_pos, anchor.book_code
+                        )
+                        if c_disq:
+                            return ([], c_skip) if c_skip is not None else None
+                        used_roman = used_roman or cont_span.used_roman_chapter
+                        spans.append(cont_span)
+                        span_end = cont_span.end_pos
+                        continue
+            break
+        return spans, span_end
+
+    # Verse-only contextual marker (`v.`, `vv.`, `verse`, `verses`).
+    if anchor.chapter is None:
+        return None
+    first = _parse_single_item(
+        text,
+        m_start,
+        spec,
+        active_chapter=anchor.chapter,
+        verse_mode=True,
+        is_continuation=True,
+        separator=',',
+    )
+    if first is None:
+        return None
+    first_span, active_chapter, verse_mode = first
+    if first_span.start_verse is None:
+        return None
+    disq, skip_end = _contextual_disqualifier_skip_end(text, first_span.end_pos, anchor.book_code)
+    if disq:
+        return ([], skip_end) if skip_end is not None else None
+    if _CONTINUATION_PROSE_FOLLOW_RE.match(text[first_span.end_pos:]):
+        return None
+    spans = [first_span]
+    span_end = first_span.end_pos
+    while span_end < n:
+        sep_m = re.match(r'^([,;])\s*', text[span_end:])
+        if sep_m:
+            sep_char = sep_m.group(1)
+            next_start = span_end + len(sep_m.group(0))
+            if next_start < n and not _starts_with_book_alias(text, next_start):
+                if _CONTEXT_MARKER_RE.match(text, next_start) and not _VERSE_PREFIX_RE.match(text[next_start:]):
+                    break
+                cont = _parse_single_item(
+                    text,
+                    next_start,
+                    spec,
+                    active_chapter=active_chapter,
+                    verse_mode=True,
+                    is_continuation=True,
+                    separator=',',
+                )
+                if cont is not None:
+                    cont_span, active_chapter, verse_mode = cont
+                    if cont_span.start_verse is not None and not _CONTINUATION_PROSE_FOLLOW_RE.match(text[cont_span.end_pos:]):
+                        c_disq, c_skip = _contextual_disqualifier_skip_end(
+                            text, cont_span.end_pos, anchor.book_code
+                        )
+                        if c_disq:
+                            return ([], c_skip) if c_skip is not None else None
+                        spans.append(cont_span)
+                        span_end = cont_span.end_pos
+                        continue
+            # Also support ", and <verse>" at the tail of a comma list.
+            if sep_char == ',':
+                and_m = _CONTEXT_AND_NEXT_RE.match(text[span_end:])
+                if and_m:
+                    next_start = span_end + len(and_m.group(0))
+                    if next_start < n and not _starts_with_book_alias(text, next_start):
+                        cont = _parse_single_item(
+                            text,
+                            next_start,
+                            spec,
+                            active_chapter=active_chapter,
+                            verse_mode=True,
+                            is_continuation=True,
+                            separator=',',
+                        )
+                        if cont is not None:
+                            cont_span, active_chapter, verse_mode = cont
+                            if cont_span.start_verse is not None and not _CONTINUATION_PROSE_FOLLOW_RE.match(text[cont_span.end_pos:]):
+                                c_disq, c_skip = _contextual_disqualifier_skip_end(
+                                    text, cont_span.end_pos, anchor.book_code
+                                )
+                                if c_disq:
+                                    return ([], c_skip) if c_skip is not None else None
+                                spans.append(cont_span)
+                                span_end = cont_span.end_pos
+                                continue
+            break
+        and_m = _CONTEXT_AND_NEXT_RE.match(text[span_end:])
+        if and_m:
+            next_start = span_end + len(and_m.group(0))
+            if next_start < n and not _starts_with_book_alias(text, next_start):
+                cont = _parse_single_item(
+                    text,
+                    next_start,
+                    spec,
+                    active_chapter=active_chapter,
+                    verse_mode=True,
+                    is_continuation=True,
+                    separator=',',
+                )
+                if cont is not None:
+                    cont_span, active_chapter, verse_mode = cont
+                    if cont_span.start_verse is not None and not _CONTINUATION_PROSE_FOLLOW_RE.match(text[cont_span.end_pos:]):
+                        c_disq, c_skip = _contextual_disqualifier_skip_end(
+                            text, cont_span.end_pos, anchor.book_code
+                        )
+                        if c_disq:
+                            return ([], c_skip) if c_skip is not None else None
+                        spans.append(cont_span)
+                        span_end = cont_span.end_pos
+                        continue
+        break
+    return spans, span_end
+
+
+def _anchor_chapter_from_ref(ref: ScriptureReference) -> int | None:
+    if ref.start_chapter == ref.end_chapter:
+        return ref.end_chapter
+    spec = BOOKS_BY_CODE.get(ref.book_code)
+    if spec is not None and spec.is_single_chapter:
+        return 1
+    return None
+
+
+def extract_block_scripture_references(
+    text: str,
+    *,
+    source_kind: str = 'paragraph',
+    anchor: ScriptureContextAnchor | None = None,
+    block_id: str | None = None,
+    current_heading: str | None = None,
+) -> tuple[list[ScriptureReference], ScriptureContextAnchor | None]:
+    """Extract explicit and contextual ``inferred`` Scripture references from one block.
+
+    Explicit references always retain ``resolution_kind='explicit'`` and update
+    the active context anchor. Contextual references (``v. 25``, ``vv. 19-31``,
+    ``verse 12``, ``verses 4-8``, ``ch. 5``, ``chap. 8:1-4``) resolve from the
+    nearest preceding unambiguous anchor and carry ``resolution_kind='inferred'``
+    with explicit ``inferred_from_*`` provenance.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return [], anchor
+
+    explicit_refs = extract_scripture_references(text, source_kind=source_kind)
+    explicit_spans = sorted({(r.char_start, r.char_end) for r in explicit_refs})
+    explicit_by_start: dict[int, list[ScriptureReference]] = {}
+    for ref in explicit_refs:
+        explicit_by_start.setdefault(ref.char_start, []).append(ref)
+
+    heading_label = (
+        text.strip()
+        if source_kind == 'heading'
+        else (current_heading.strip() if isinstance(current_heading, str) and current_heading.strip() else None)
+    )
+
+    events: list[tuple[int, int, str, Any]] = []
+    for start_pos, group in explicit_by_start.items():
+        events.append((start_pos, 0, 'explicit', group))
+
+    if source_kind == 'heading':
+        for b_start, b_end, book_code in _extract_book_heading_anchors(text, explicit_spans):
+            events.append((b_start, 1, 'book_heading', (b_end, book_code)))
+
+    for m in _CONTEXT_MARKER_RE.finditer(text):
+        m_start = m.start()
+        if _overlaps_spans(m_start, explicit_spans):
+            continue
+        events.append((m_start, 2, 'context', bool(m.group('ch'))))
+
+    events.sort(key=lambda item: (item[0], item[1]))
+
+    results: list[ScriptureReference] = []
+    cur_anchor = anchor
+    consumed_until = -1
+    heading_explicit_targets: set[tuple[str, int | None]] = set()
+    heading_book_targets: set[str] = set()
+    heading_ctx_ch_targets: set[tuple[str, int | None]] = set()
+
+    for pos, _prio, kind, payload in events:
+        if pos < consumed_until:
+            continue
+        if kind == 'explicit':
+            group = payload
+            for ref in group:
+                results.append(ref)
+                ch_target = _anchor_chapter_from_ref(ref)
+                if source_kind == 'heading':
+                    heading_explicit_targets.add((ref.book_code, ch_target))
+                cur_anchor = ScriptureContextAnchor(
+                    book_code=ref.book_code,
+                    chapter=ch_target,
+                    ref_label=ref.normalized_ref,
+                    block_id=block_id,
+                    heading_text=heading_label,
+                    ancestor_block_ids=(),
+                )
+                consumed_until = max(consumed_until, ref.char_end)
+        elif kind == 'book_heading':
+            b_end, book_code = payload
+            spec = BOOKS_BY_CODE[book_code]
+            if source_kind == 'heading':
+                heading_book_targets.add(book_code)
+            cur_anchor = ScriptureContextAnchor(
+                book_code=book_code,
+                chapter=1 if spec.is_single_chapter else None,
+                ref_label=spec.sbl_abbr,
+                block_id=block_id,
+                heading_text=heading_label,
+                ancestor_block_ids=(),
+            )
+            consumed_until = max(consumed_until, b_end)
+        elif kind == 'context':
+            if cur_anchor is None:
+                continue
+            is_ch = bool(payload)
+            parsed = _parse_contextual_phrase(
+                text,
+                pos,
+                is_chapter_marker=is_ch,
+                anchor=cur_anchor,
+            )
+            if parsed is None:
+                continue
+            spans, span_end = parsed
+            if not spans:
+                consumed_until = max(consumed_until, span_end)
+                continue
+            spec = BOOKS_BY_CODE[cur_anchor.book_code]
+            raw_phrase = text[pos:span_end]
+            dep_chain = _merge_anchor_chain(cur_anchor)
+            last_inferred: ScriptureReference | None = None
+            for sp in spans:
+                ref = _build_ref_from_span(
+                    spec,
+                    sp,
+                    raw_text=raw_phrase,
+                    char_start=pos,
+                    char_end=span_end,
+                    resolution_kind='inferred',
+                    inferred_from_ref=cur_anchor.ref_label,
+                    inferred_from_block_id=cur_anchor.block_id,
+                    inferred_from_heading=cur_anchor.heading_text,
+                    inferred_chain_block_ids=dep_chain,
+                )
+                results.append(ref)
+                if source_kind == 'heading' and is_ch:
+                    heading_ctx_ch_targets.add((ref.book_code, _anchor_chapter_from_ref(ref)))
+                last_inferred = ref
+            consumed_until = span_end
+            if is_ch and last_inferred is not None:
+                cur_anchor = ScriptureContextAnchor(
+                    book_code=last_inferred.book_code,
+                    chapter=_anchor_chapter_from_ref(last_inferred),
+                    ref_label=last_inferred.normalized_ref,
+                    block_id=block_id,
+                    heading_text=cur_anchor.heading_text or heading_label,
+                    ancestor_block_ids=dep_chain,
+                )
+
+    if source_kind == 'heading':
+        explicit_books = {bc for bc, _ch in heading_explicit_targets}
+        ctx_ch_books = {bc for bc, _ch in heading_ctx_ch_targets}
+        all_heading_books = explicit_books | heading_book_targets | ctx_ch_books
+        combined_ch_targets = heading_explicit_targets | heading_ctx_ch_targets
+        if len(all_heading_books) > 1 or len(combined_ch_targets) > 1:
+            cur_anchor = None
+
+    return results, cur_anchor
+
+
+def validate_resolution_kind_filter(resolution_kind: str | None) -> str:
+    """Validate and normalize ``resolution_kind`` filter (``'all'``, ``'explicit'``, or ``'inferred'``)."""
+    if resolution_kind is None:
+        return 'all'
+    if not isinstance(resolution_kind, str):
+        raise ValueError("Resolution kind must be 'all', 'explicit', or 'inferred'.")
+    cleaned = resolution_kind.strip().lower()
+    if not cleaned:
+        return 'all'
+    if cleaned not in ('all', 'explicit', 'inferred'):
+        raise ValueError("Resolution kind must be 'all', 'explicit', or 'inferred'.")
+    return cleaned
 
 
 def validate_scripture_query_text(query: str) -> str:

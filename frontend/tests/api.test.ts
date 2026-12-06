@@ -1,5 +1,11 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { apiDownload, apiGet, parseZoteroSendResponse, queryClient } from '../src/api';
+import {
+  apiDownload,
+  apiGet,
+  parseScripturePassageResponse,
+  parseZoteroSendResponse,
+  queryClient,
+} from '../src/api';
 afterEach(() => vi.unstubAllGlobals());
 it('follows local read-only redirect envelopes without posting', async () => {
   const fetcher = vi
@@ -125,4 +131,155 @@ it('cancels apiDownload cleanly when aborted before link activation', async () =
   } finally {
     clickSpy.mockRestore();
   }
+});
+
+it('validates Scripture passage responses at runtime and rejects malformed or missing fields', () => {
+  const valid = {
+    query: {
+      raw_text: 'Rom 8:25',
+      normalized_ref: 'Rom 8:25',
+      versification: 'english',
+      versification_note: 'Uses English Bible chapter and verse numbering.',
+    },
+    versification: 'english',
+    versification_note: 'Uses English Bible chapter and verse numbering.',
+    resolution_kinds: ['explicit', 'inferred'],
+    resolution_kind_filter: 'all',
+    text_type_filter: null,
+    source_kind_filter: null,
+    index_available: true,
+    total_matches: 1,
+    explicit_matches: 0,
+    inferred_matches: 1,
+    total_books: 1,
+    truncated: false,
+    books: [
+      {
+        work_id: 'w1',
+        title: 'Synthetic Romans',
+        author: 'Scholar',
+        edition: null,
+        match_count: 1,
+        explicit_count: 0,
+        inferred_count: 1,
+        matches: [
+          {
+            id: 's1',
+            work_id: 'w1',
+            section_id: 'sec1',
+            section_title: 'Romans 8',
+            block_id: 'b1',
+            passage_id: 'p1',
+            unit_id: 'u1',
+            source_kind: 'paragraph',
+            resolution_kind: 'inferred',
+            raw_text: 'v. 25',
+            normalized_ref: 'Rom 8:25',
+            book_code: 'Rom',
+            start_chapter: 8,
+            start_verse: 25,
+            end_chapter: 8,
+            end_verse: 25,
+            open_ended: false,
+            text_type: 'commentary',
+            text_type_label: 'Commentary',
+            text_type_status: 'confirmed',
+            inferred_from_ref: 'Rom 8',
+            inferred_from_block_id: 'b0',
+            inferred_from_heading: 'Romans 8',
+            spot_check_url: '/read/p1',
+            locator: {
+              type: 'page',
+              value: '42',
+              display: '42',
+              verified: true,
+              status: 'verified',
+              origin: 'source_page_markers',
+              origin_label: 'Source page markers',
+              rung: 'printed_page',
+              ladder_reason: '',
+              evidence: '',
+            },
+          },
+        ],
+        text_type_groups: [
+          {
+            text_type: 'commentary',
+            text_type_label: 'Commentary',
+            match_count: 1,
+            explicit_count: 0,
+            inferred_count: 1,
+            matches: [
+              {
+                id: 's1',
+                work_id: 'w1',
+                section_id: 'sec1',
+                section_title: 'Romans 8',
+                block_id: 'b1',
+                passage_id: 'p1',
+                unit_id: 'u1',
+                source_kind: 'paragraph',
+                resolution_kind: 'inferred',
+                raw_text: 'v. 25',
+                normalized_ref: 'Rom 8:25',
+                book_code: 'Rom',
+                start_chapter: 8,
+                start_verse: 25,
+                end_chapter: 8,
+                end_verse: 25,
+                open_ended: false,
+                text_type: 'commentary',
+                text_type_label: 'Commentary',
+                text_type_status: 'confirmed',
+                inferred_from_ref: 'Rom 8',
+                inferred_from_block_id: 'b0',
+                inferred_from_heading: 'Romans 8',
+                spot_check_url: '/read/p1',
+                locator: {
+                  type: 'page',
+                  value: '42',
+                  display: '42',
+                  verified: true,
+                  status: 'verified',
+                  origin: 'source_page_markers',
+                  origin_label: 'Source page markers',
+                  rung: 'printed_page',
+                  ladder_reason: '',
+                  evidence: '',
+                },
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    warnings: [],
+  };
+
+  expect(parseScripturePassageResponse(valid).total_matches).toBe(1);
+  expect(() => parseScripturePassageResponse({ ...valid, total_matches: '1' })).toThrow(
+    'Scripture passage response could not be read',
+  );
+  expect(() =>
+    parseScripturePassageResponse({
+      ...valid,
+      books: [
+        {
+          ...valid.books[0],
+          matches: [{ ...valid.books[0].matches[0], resolution_kind: 'allusion' }],
+        },
+      ],
+    }),
+  ).toThrow('Scripture match entry could not be read');
+  expect(() =>
+    parseScripturePassageResponse({
+      ...valid,
+      books: [
+        {
+          ...valid.books[0],
+          matches: [{ ...valid.books[0].matches[0], locator: { display: '42' } }],
+        },
+      ],
+    }),
+  ).toThrow('Scripture passage locator could not be read');
 });

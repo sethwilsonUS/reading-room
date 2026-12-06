@@ -4436,4 +4436,193 @@
       box-shadow: none;
     }
   }
+  .scripture-passage-page {
+    min-width: 0;
+  }
+  .scripture-versification-note {
+    margin-top: 0.5rem;
+  }
+  .scripture-search-form {
+    margin-bottom: 1.5rem;
+  }
+  .scripture-filters-grid {
+    margin-top: 0.5rem;
+  }
+  .scripture-form-actions {
+    margin-top: 1rem;
+  }
+  .scripture-results-summary {
+    margin-bottom: 1.5rem;
+  }
+  .scripture-warnings {
+    margin-bottom: 1.25rem;
+  }
+  .scripture-books-list {
+    display: flex;
+    flex-direction: column;
+    gap: 1.75rem;
+  }
+  .scripture-book-group {
+    padding: 1.35rem 1.45rem;
+    border: 1px solid var(--line);
+    border-top: 3px solid var(--teal);
+    border-radius: 3px;
+    background: var(--paper-light);
+    min-width: 0;
+  }
+  .scripture-book-header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 0.65rem 1.25rem;
+    padding-bottom: 0.75rem;
+    border-bottom: 1px solid var(--soft-line);
+    margin-bottom: 1rem;
+  }
+  .scripture-book-header h2 {
+    margin-bottom: 0.25rem;
+    font-size: clamp(1.35rem, 2.5vw, 1.8rem);
+  }
+  .scripture-book-header h2 a {
+    color: var(--ink);
+    text-decoration: none;
+  }
+  .scripture-book-header h2 a:hover {
+    text-decoration: underline;
+  }
+  .scripture-book-meta {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.25rem;
+  }
+  .scripture-book-meta .hint {
+    margin: 0;
+  }
+  .scripture-text-type-group + .scripture-text-type-group {
+    margin-top: 1.35rem;
+  }
+  .scripture-text-type-heading {
+    font-size: 1.15rem;
+    margin-bottom: 0.75rem;
+    color: var(--teal-dark);
+  }
+  .scripture-match-list {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+  }
+  .scripture-match-item + .scripture-match-item {
+    margin-top: 0.9rem;
+  }
+  .scripture-match-card {
+    padding: 1rem 1.1rem;
+    border: 1px solid var(--soft-line);
+    border-left: 4px solid var(--line);
+    border-radius: 2px;
+    background: var(--paper);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .scripture-match-header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 0.45rem 0.75rem;
+    margin-bottom: 0.45rem;
+  }
+  .scripture-match-ref {
+    margin: 0;
+    font-size: 1.05rem;
+  }
+  .scripture-source-kind {
+    color: var(--muted);
+    font-size: 0.9rem;
+  }
+  .scripture-match-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+  .scripture-badge {
+    display: inline-block;
+    padding: 0.14rem 0.55rem;
+    border: 1.5px solid var(--line);
+    border-radius: 3px;
+    background: var(--wash);
+    color: var(--ink);
+    font-size: 0.85rem;
+    font-weight: 700;
+  }
+  .scripture-badge-explicit {
+    border-color: var(--teal);
+  }
+  .scripture-badge-inferred {
+    border-style: dashed;
+    border-color: var(--focus);
+  }
+  .scripture-badge-verify-verified {
+    border-color: var(--teal);
+  }
+  .scripture-badge-verify-pending,
+  .scripture-badge-verify-unverified {
+    border-color: var(--focus);
+  }
+  .scripture-raw-snippet,
+  .scripture-provenance,
+  .scripture-locator-line {
+    margin: 0 0 0.45rem;
+    font-size: 0.94rem;
+  }
+  .scripture-section-line {
+    margin: 0 0 0.45rem;
+  }
+  .scripture-match-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.65rem 1.25rem;
+    margin-top: 0.65rem;
+  }
+  @media (max-width: 600px) {
+    .scripture-filters-grid {
+      grid-template-columns: 1fr;
+    }
+    .scripture-book-group {
+      padding: 1rem;
+    }
+  }
+  @media screen {
+    :root[data-theme='high-contrast'] .scripture-book-group,
+    :root[data-theme='high-contrast'] .scripture-match-card,
+    :root[data-theme='high-contrast'] .scripture-badge {
+      border: 2px solid var(--control-border);
+      box-shadow: none;
+    }
+  }
+  @media (forced-colors: active) {
+    .scripture-book-group,
+    .scripture-match-card,
+    .scripture-badge {
+      border: 2px solid ButtonText;
+    }
+  }
+  @media print {
+    .scripture-search-form,
+    .scripture-match-actions {
+      display: none !important;
+    }
+    .scripture-books-list {
+      display: block;
+    }
+    .scripture-book-group,
+    .scripture-match-card,
+    .scripture-badge {
+      background: #ffffff;
+      color: #000000;
+      border: 1.5px solid #000000;
+    }
+  }
 }

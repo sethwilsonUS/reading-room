@@ -18,6 +18,7 @@ import { ErrorMessage, FragmentLink } from './ui';
 
 const navigation = [
   ['/', 'Search'],
+  ['/scripture', 'Scripture'],
   ['/books', 'The shelves'],
   ['/projects', 'Courses & projects'],
   ['/intake', 'Book intake'],
@@ -223,6 +224,12 @@ export const router = createBrowserRouter([
       {
         path: '/search',
         lazy: async () => ({ Component: (await import('./pages/SearchPage')).SearchPage }),
+      },
+      {
+        path: '/scripture',
+        lazy: async () => ({
+          Component: (await import('./pages/ScripturePassagePage')).ScripturePassagePage,
+        }),
       },
       {
         path: '/books',

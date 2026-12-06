@@ -3921,6 +3921,58 @@ def record_cli_project_activity(
             details['sent'] = bool(result.get('sent', False))
             details['status'] = _clip_line(result.get('status') or '', 60)
             details['items_sent'] = int(result.get('items_sent') or 0)
+    elif action == 'scripture passage':
+        entry_type = 'agent_search' if is_agent else 'author_action'
+        query_obj = result.get('query') if isinstance(result.get('query'), dict) else {}
+        ref_text = _clip_line(
+            ctx.get('reference') or query_obj.get('normalized_ref') or query_obj.get('raw_text') or '',
+            300,
+        )
+        ref_preview = _clip_line(ref_text, 160)
+        total_matches = int(result.get('total_matches') or 0)
+        explicit_matches = int(result.get('explicit_matches') or 0)
+        inferred_matches = int(result.get('inferred_matches') or 0)
+        total_books = int(result.get('total_books') or 0)
+        books = result.get('books') or []
+        work_ids = [
+            _clip_line(b['work_id'], 160)
+            for b in books
+            if isinstance(b, dict) and b.get('work_id')
+        ]
+        passage_ids: list[str] = []
+        seen_pids: set[str] = set()
+        for b in books:
+            if not isinstance(b, dict):
+                continue
+            for m in b.get('matches') or []:
+                if not isinstance(m, dict):
+                    continue
+                pid = _clip_line(m.get('passage_id') or '', 160)
+                if pid and pid not in seen_pids:
+                    seen_pids.add(pid)
+                    passage_ids.append(pid)
+        summary = (
+            f'CLI scripture passage lookup for "{ref_preview}" '
+            f'({total_matches} match(es) across {total_books} book(s); '
+            f'{explicit_matches} explicit, {inferred_matches} inferred).'
+        )
+        details = {
+            'cli_command': 'scripture passage',
+            'reference': ref_text,
+            'book': _clip_line(ctx.get('book'), 200) or None,
+            'work_id': _clip_line(ctx.get('work_id'), 160) or None,
+            'text_type': _clip_line(ctx.get('text_type'), 60) or None,
+            'resolution_kind': _clip_line(ctx.get('resolution_kind') or 'all', 20),
+            'source_kind': _clip_line(ctx.get('source_kind'), 40) or None,
+            'total_matches': total_matches,
+            'explicit_matches': explicit_matches,
+            'inferred_matches': inferred_matches,
+            'total_books': total_books,
+            'work_ids': work_ids[:MAX_LOGGED_PASSAGE_IDS],
+            'passage_ids': passage_ids[:MAX_LOGGED_PASSAGE_IDS],
+        }
+        if 'bounded' in result:
+            details['bounded'] = bool(result['bounded'])
     elif action == 'quotation-check':
         entry_type = 'agent_action' if is_agent else 'author_action'
         draft_name = _clip_line(ctx.get('draft_name') or result.get('draft_name') or 'Draft', 200)

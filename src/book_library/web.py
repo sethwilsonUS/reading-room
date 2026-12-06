@@ -887,5 +887,7 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
     register_work_record_routes(app, library, page, form, call, _identifier)
     from .evaluation_web import register_evaluation_routes
     register_evaluation_routes(app, library, page, form, call, _identifier)
+    from .scripture_web import register_scripture_routes
+    register_scripture_routes(app, library, page, call, _identifier)
     install_ui_routes(app, frontend_dir or HERE / "frontend_dist")
     return app

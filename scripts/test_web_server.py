@@ -58,13 +58,66 @@ with ZipFile(bks_epub, "w") as zf:
 bks_docx = docx(root / "Cedar Bridge" / "Cedar.docx", [
     ("Heading1", "Cedar Bridge"), "Cedar bridge archives preserve local ferry schedules.",
 ])
+scripture_epub = root / "Romans Reflections" / "Romans.epub"
+scripture_epub.parent.mkdir(parents=True, exist_ok=True)
+with ZipFile(scripture_epub, "w") as zf:
+    zf.writestr("mimetype", "application/epub+zip")
+    zf.writestr(
+        "META-INF/container.xml",
+        '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+        '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+        "</container>",
+    )
+    zf.writestr(
+        "OEBPS/content.opf",
+        '<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        "<dc:title>Romans Reflections</dc:title><dc:creator>Hannah Mercer</dc:creator>"
+        "</metadata>"
+        '<manifest><item id="ch1" href="xhtml/rom08.xhtml" media-type="application/xhtml+xml"/>'
+        '<item id="ch2" href="xhtml/civic.xhtml" media-type="application/xhtml+xml"/></manifest>'
+        '<spine><itemref idref="ch1"/><itemref idref="ch2"/></spine>'
+        "</package>",
+    )
+    zf.writestr(
+        "OEBPS/xhtml/rom08.xhtml",
+        '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/ops">'
+        "<head><title>Romans Reflections</title></head>"
+        '<body><h1 id="rom8">Romans 8</h1>'
+        '<p id="p_exp"><span epub:type="pagebreak" id="p88" title="88"/>'
+        "Paul opens Rom 8:1 with assurance of grace.</p>"
+        '<h2 id="sub_hope">Waiting in Hope</h2>'
+        '<p id="p_inf">In v. 25 we wait with patience; see also vv. 19–31.</p></body></html>',
+    )
+    zf.writestr(
+        "OEBPS/xhtml/civic.xhtml",
+        '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/ops">'
+        "<head><title>Romans Reflections</title></head>"
+        '<body><h1 id="civ">Chapter 2: Civic Notes</h1>'
+        "<p>In v. 25 of the civic bylaws, no biblical anchor applies.</p></body></html>",
+    )
+local_homilies = docx(root / "Local Homilies" / "Homilies.docx", [
+    ("Heading1", "Sermon on Patience"), "Compare Rom 8:25 on patient hope.",
+])
 (root / ".catalog").mkdir()
 (root / ".catalog" / "library.json").write_text(json.dumps({"books": [
     {"title": "The River and the Thread", "author": "Jane Doe", "folder": str(source.parent), "files": [{"path": str(source), "name": source.name, "format": "docx"}]},
     {"title": "Harbor Lanterns", "author": "Jordan Vale", "bookshare_id": "5551234", "folder": str(bks_epub.parent), "files": [{"path": str(bks_epub), "name": bks_epub.name, "format": "epub"}]},
     {"title": "Cedar Bridge", "author": "Morgan Reed", "bookshare_id": "5559876", "folder": str(bks_docx.parent), "files": [{"path": str(bks_docx), "name": bks_docx.name, "format": "docx"}]},
+    {"title": "Romans Reflections", "author": "Hannah Mercer", "bookshare_id": "5554321", "folder": str(scripture_epub.parent), "files": [{"path": str(scripture_epub), "name": scripture_epub.name, "format": "epub"}]},
+    {"title": "Local Homilies", "author": "Samuel Hart", "folder": str(local_homilies.parent), "files": [{"path": str(local_homilies), "name": local_homilies.name, "format": "docx"}]},
 ]}))
 library = Library(root)
+library.sync(semantic=False)
+_romans_work = next(b for b in library.books() if b["title"] == "Romans Reflections")
+with library._db() as _db:
+    for _pid, _ptext in _db.shard_for_work(_romans_work["id"]).execute(
+        "SELECT id, text FROM passages WHERE work_id=?", (_romans_work["id"],)
+    ):
+        if "Rom 8:1" in _ptext:
+            library.annotate(_pid, {"field": "text_type", "value": "scripture", "evidence": "Primary Scripture heading and verse.", "status": "confirmed"})
+        elif "v. 25 we wait" in _ptext:
+            library.annotate(_pid, {"field": "text_type", "value": "commentary", "evidence": "Commentary exposition.", "status": "confirmed"})
 library.sync(semantic=False)
 sample_intake = library.intake(source.parent, review_metadata=False)
 from book_library import intake as intake_module

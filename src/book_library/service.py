@@ -1842,15 +1842,28 @@ class Library:
             if k in ('subject','form') and norm(v) not in [norm(t) for t in w.get('profile',{}).get(k+'s',[])]: return False
         return True
 
-    def scripture_passage(self, reference, *, book=None, limit=100, source_kind=None):
-        """Return explicit indexed Scripture references covering ``reference``, grouped by book."""
+    def scripture_passage(
+        self,
+        reference,
+        *,
+        book=None,
+        work_id=None,
+        limit=100,
+        source_kind=None,
+        text_type=None,
+        resolution_kind=None,
+    ):
+        """Return explicit and contextual indexed Scripture references covering ``reference``, grouped by book."""
         with self._db() as db:
             return exact_index.query_scripture_refs(
                 db,
                 reference,
                 book=book,
+                work_id=work_id,
                 limit=limit,
                 source_kind=source_kind,
+                text_type=text_type,
+                resolution_kind=resolution_kind,
                 lib=self,
             )
 

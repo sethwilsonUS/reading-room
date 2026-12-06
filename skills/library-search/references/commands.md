@@ -17,6 +17,8 @@ library agent policy status --json
 library status --json
 library sync --exact --json
 library search 'water and belonging' --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_NAME" --mode balanced --json
+library scripture passage "Rom 8:25" --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_NAME" --json
+library scripture passage "Rom 8:25" --text-type commentary --resolution-kind inferred --json
 library search 'group dynamics' --mode exploratory --json
 library search 'exact words from a passage' --filter form=poem --json
 library read PASSAGE_ID --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_NAME" --context 3 --json
@@ -84,13 +86,13 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
   `agent_defaults`. It fails if the target Project is archived.
 - **Session tracking flags, logging scope, and environment variables:** pass
   `--project` / `LIBRARY_PROJECT` and `--agent-name` / `LIBRARY_AGENT_NAME` on
-  `search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`,
+  `search`, `scripture passage`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`,
   `cite-selection`, `create-selection`, `selection`, `annotate`
   (`--origin codex --status provisional`), `usage record`, and `usage list`
   (and on `agent context`). Explicit CLI flags override environment variables,
   except that an active `LIBRARY_PROJECT` with `forbid_all_ai` cannot be
   bypassed by passing another `--project`.
-  - **Automatically logged to enabled Project work records:** `search`, `read`,
+  - **Automatically logged to enabled Project work records:** `search`, `scripture passage`, `read`,
     `contents`, `read-unit`, `cite`, `cite-unit`, `cite-selection`,
     `create-selection`, `selection`, `selection resolve`, `annotate`,
     `quotation-check check`, and `usage record` append attributed
@@ -141,7 +143,7 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
   `read-unit --cursor`, `read-unit --anchor`) and oversized `create-selection`
   requests are refused with `code: "policy_refused"`.
   - **Top-level `bounded` / `bound_reason` markers:** emitted directly on
-    `search`, `read`, `read-unit`, `contents`, `cite`, `cite-unit`,
+    `search`, `scripture passage`, `read`, `read-unit`, `contents`, `cite`, `cite-unit`,
     `cite-selection`, `create-selection`, `selection`, `usage record`,
     `work-record show`, `correction show`, `quotation-check check`,
     `quotation-check acknowledgments`, and `correction preview` (and on the

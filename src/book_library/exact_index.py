@@ -29,6 +29,7 @@ import stat
 import threading
 from typing import Any
 import unicodedata
+from urllib.parse import parse_qs, quote, urlsplit
 
 from .storage import (
     ClosingConnection,
@@ -77,7 +78,7 @@ CREATE TABLE outline_nodes(id TEXT PRIMARY KEY,work_id TEXT,parent_id TEXT,ordin
 CREATE TABLE reading_units(id TEXT PRIMARY KEY,work_id TEXT,node_id TEXT,title TEXT,ordinal INTEGER,data TEXT) WITHOUT ROWID;
 CREATE TABLE unit_blocks(unit_id TEXT,block_id TEXT,ordinal INTEGER,role TEXT,PRIMARY KEY(unit_id,block_id)) WITHOUT ROWID;
 CREATE INDEX unit_blocks_block ON unit_blocks(block_id);
-CREATE TABLE scripture_refs(id TEXT PRIMARY KEY,work_id TEXT NOT NULL,section_id TEXT NOT NULL,block_id TEXT NOT NULL,ordinal INTEGER NOT NULL,source_kind TEXT NOT NULL,resolution_kind TEXT NOT NULL DEFAULT 'explicit',raw_text TEXT NOT NULL,normalized_ref TEXT NOT NULL,book_code TEXT NOT NULL,start_chapter INTEGER NOT NULL,start_verse INTEGER,end_chapter INTEGER NOT NULL,end_verse INTEGER,start_key INTEGER NOT NULL,end_key INTEGER NOT NULL,open_ended INTEGER NOT NULL DEFAULT 0,locator_json TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE scripture_refs(id TEXT PRIMARY KEY,work_id TEXT NOT NULL,section_id TEXT NOT NULL,block_id TEXT NOT NULL,ordinal INTEGER NOT NULL,source_kind TEXT NOT NULL,resolution_kind TEXT NOT NULL DEFAULT 'explicit',raw_text TEXT NOT NULL,normalized_ref TEXT NOT NULL,book_code TEXT NOT NULL,start_chapter INTEGER NOT NULL,start_verse INTEGER,end_chapter INTEGER NOT NULL,end_verse INTEGER,start_key INTEGER NOT NULL,end_key INTEGER NOT NULL,open_ended INTEGER NOT NULL DEFAULT 0,locator_json TEXT NOT NULL,inferred_from_ref TEXT,inferred_from_block_id TEXT,inferred_from_heading TEXT,inferred_chain_block_ids TEXT) WITHOUT ROWID;
 CREATE INDEX scripture_refs_range ON scripture_refs(book_code,start_key,end_key);
 CREATE INDEX scripture_refs_block ON scripture_refs(block_id);
 '''
@@ -496,9 +497,9 @@ def populate_work_scripture_refs(
     *,
     edits: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
 ) -> int:
-    """Extract and index explicit Scripture references from normalized work blocks."""
+    """Extract and index explicit and contextual Scripture references from normalized work blocks."""
     from . import block_records, citations
-    from .scripture_refs import extract_scripture_references
+    from .scripture_refs import ScriptureContextAnchor, extract_block_scripture_references
 
     sections_by_id: dict[str, dict[str, Any]] = {}
     for sec_id, sec_title, sec_raw_data in db.execute(
@@ -512,9 +513,25 @@ def populate_work_scripture_refs(
         sec_data.setdefault('title', sec_title or '')
         sections_by_id[sec_id] = sec_data
 
+    unit_by_block: dict[str, str] = {}
+    for blk_id, uid_val in db.execute('SELECT block_id, unit_id FROM unit_blocks'):
+        if isinstance(blk_id, str) and isinstance(uid_val, str) and uid_val:
+            unit_by_block[blk_id] = uid_val
+
+    # Stack entries: (heading_path, section_id, unit_id, is_heading_anchor, anchor)
+    anchor_stack: list[tuple[tuple[str, ...], str, str | None, bool, ScriptureContextAnchor | None]] = []
+    prev_unit_id: str | None = None
+    prev_sec_id: str | None = None
+    prev_file_id: str | None = None
+
     rows: list[tuple[Any, ...]] = []
     for blk in block_records.iter_blocks_for_work(db, work_id):
         kind = blk.get('kind')
+        if kind == 'pagebreak':
+            loc = blk.get('locator') if isinstance(blk.get('locator'), Mapping) else {}
+            if blk.get('unreadable_page') or loc.get('break_type') == 'pdf_unreadable_page':
+                anchor_stack.clear()
+            continue
         if kind not in ('heading', 'paragraph'):
             continue
         if blk.get('is_boilerplate') or blk.get('is_navigation'):
@@ -522,12 +539,67 @@ def populate_work_scripture_refs(
         text = blk.get('text')
         if not isinstance(text, str) or not text.strip():
             continue
-        refs = extract_scripture_references(text, source_kind=kind)
+
+        sec_id = str(blk.get('section_id') or '')
+        block_id = str(blk.get('id') or '')
+        unit_id = unit_by_block.get(block_id)
+        file_id = str(blk.get('file_id') or '')
+        raw_hp = blk.get('heading_path') or ()
+        hp = tuple(str(h).strip() for h in raw_hp if isinstance(h, str) and h.strip())
+
+        if prev_file_id is not None and file_id != prev_file_id:
+            if unit_id is None or unit_id != prev_unit_id:
+                anchor_stack.clear()
+
+        if kind == 'heading' or sec_id != prev_sec_id or unit_id != prev_unit_id:
+            kept: list[tuple[tuple[str, ...], str, str | None, bool, ScriptureContextAnchor]] = []
+            for a_hp, a_sec, a_unit, a_is_heading, a_val in anchor_stack:
+                if unit_id is not None and a_unit is not None and unit_id != a_unit:
+                    continue
+                same_unit = unit_id is not None and a_unit == unit_id
+                same_section = a_sec == sec_id
+                hp_prefix = bool(a_hp and hp and len(a_hp) <= len(hp) and hp[:len(a_hp)] == a_hp)
+                if a_is_heading:
+                    if hp_prefix or (same_unit and not hp and not a_hp):
+                        kept.append((a_hp, a_sec, a_unit, a_is_heading, a_val))
+                else:
+                    if same_section or (same_unit and (hp_prefix or (not hp and not a_hp))):
+                        kept.append((a_hp, a_sec, a_unit, a_is_heading, a_val))
+            anchor_stack = kept
+
+        prev_unit_id = unit_id
+        prev_sec_id = sec_id
+        prev_file_id = file_id
+
+        sec = sections_by_id.get(sec_id, {})
+        sec_title = str(sec.get('title') or '').strip()
+        current_heading = hp[-1] if hp else (sec_title if sec_title and sec_title != 'Front matter' else None)
+        active_anchor = anchor_stack[-1][4] if anchor_stack else None
+
+        refs, next_anchor = extract_block_scripture_references(
+            text,
+            source_kind=kind,
+            anchor=active_anchor,
+            block_id=block_id,
+            current_heading=current_heading,
+        )
+        if next_anchor != active_anchor:
+            is_h = kind == 'heading'
+            if is_h:
+                anchor_stack = [
+                    entry for entry in anchor_stack
+                    if not (entry[0] == hp and entry[3])
+                ]
+            else:
+                anchor_stack = [
+                    entry for entry in anchor_stack
+                    if entry[3] or entry[0] != hp or entry[1] != sec_id
+                ]
+            anchor_stack.append((hp, sec_id, unit_id, is_h, next_anchor))
+
         if not refs:
             continue
 
-        sec_id = str(blk.get('section_id') or '')
-        sec = sections_by_id.get(sec_id, {})
         if not sec.get('structure_role') and blk.get('structure_role'):
             sec = {**sec, 'structure_role': blk['structure_role']}
 
@@ -562,9 +634,22 @@ def populate_work_scripture_refs(
         ordinal = raw_ord if _is_strict_int(raw_ord) else (
             blk.get('ordinal') if _is_strict_int(blk.get('ordinal')) else 0
         )
-        block_id = str(blk.get('id') or '')
         for idx, ref in enumerate(refs):
-            ref_id = stable('sref', work_id, block_id, idx, ref.book_code, ref.start_key, ref.end_key)
+            ref_id = stable(
+                'sref',
+                work_id,
+                block_id,
+                idx,
+                ref.resolution_kind,
+                ref.book_code,
+                ref.start_key,
+                ref.end_key,
+            )
+            chain_json = (
+                json.dumps(list(ref.inferred_chain_block_ids), ensure_ascii=False, separators=(',', ':'))
+                if ref.inferred_chain_block_ids
+                else None
+            )
             rows.append((
                 ref_id,
                 work_id,
@@ -584,11 +669,15 @@ def populate_work_scripture_refs(
                 ref.end_key,
                 1 if ref.open_ended else 0,
                 locator_json,
+                ref.inferred_from_ref,
+                ref.inferred_from_block_id,
+                ref.inferred_from_heading,
+                chain_json,
             ))
 
     if rows:
         db.executemany(
-            'INSERT INTO scripture_refs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            'INSERT INTO scripture_refs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
             rows,
         )
     return len(rows)
@@ -2838,6 +2927,164 @@ def _has_scripture_refs_table(conn: sqlite3.Connection) -> bool:
     )
 
 
+def _scripture_refs_columns(conn: sqlite3.Connection) -> set[str]:
+    return {str(row[1]) for row in conn.execute('PRAGMA table_info(scripture_refs)')}
+
+
+def _format_text_type_label(text_type: str) -> str:
+    return text_type.replace('_', ' ').capitalize()
+
+
+def _resolve_match_text_type(
+    conn: sqlite3.Connection,
+    work_id: str,
+    section_id: str,
+    block_id: str,
+    passage_id: str | None,
+    *,
+    live_edits: Mapping[tuple[str, str], Mapping[str, Any]] | None,
+    section_tt_cache: dict[str, tuple[str, str]],
+    passage_tt_cache: dict[str, tuple[str, str]],
+    block_tt_cache: dict[str, str],
+    passage_seg_cache: dict[str, dict[str, tuple[str, str]]],
+) -> tuple[str, str]:
+    """Return normalized ``(text_type, text_type_status)`` for a Scripture match block."""
+    from . import block_records, passage_segments
+    from .passage_segments import TEXT_TYPES
+
+    valid_types = frozenset(TEXT_TYPES)
+
+    if live_edits and passage_id:
+        if passage_id not in passage_seg_cache:
+            seg_map: dict[str, tuple[str, str]] = {}
+            seg_ev = live_edits.get((passage_id, 'segments'))
+            if isinstance(seg_ev, Mapping) and isinstance(seg_ev.get('value'), list):
+                prow = conn.execute(
+                    'SELECT first_ordinal, last_ordinal FROM passages WHERE id=? AND work_id=? LIMIT 1',
+                    (passage_id, work_id),
+                ).fetchone()
+                if prow is not None:
+                    p_blocks = block_records.blocks_in_range(conn, work_id, prow[0], prow[1])
+                    try:
+                        segs = passage_segments.segments_for_passage(passage_id, live_edits, p_blocks)
+                    except (ValueError, KeyError, TypeError):
+                        segs = []
+                    for seg in segs:
+                        cand_tt = str(seg.get('text_type') or '').strip()
+                        ev = seg.get('event')
+                        ev_status = str((ev if isinstance(ev, Mapping) else seg_ev).get('status') or 'provisional')
+                        if cand_tt in valid_types:
+                            for sb in seg.get('blocks') or ():
+                                if isinstance(sb, Mapping):
+                                    sb_id = str(sb.get('id') or '').strip()
+                                    if sb_id:
+                                        seg_map[sb_id] = (cand_tt, ev_status)
+            passage_seg_cache[passage_id] = seg_map
+
+        seg_hit = passage_seg_cache[passage_id].get(block_id)
+        if seg_hit is not None:
+            return seg_hit
+
+        p_tt_ev = live_edits.get((passage_id, 'text_type'))
+        if isinstance(p_tt_ev, Mapping):
+            cand_tt = str(p_tt_ev.get('value') or '').strip()
+            if cand_tt in valid_types:
+                return cand_tt, str(p_tt_ev.get('status') or 'provisional')
+
+    if live_edits and section_id:
+        s_tt_ev = live_edits.get((section_id, 'text_type'))
+        if isinstance(s_tt_ev, Mapping):
+            cand_tt = str(s_tt_ev.get('value') or '').strip()
+            if cand_tt in valid_types:
+                return cand_tt, str(s_tt_ev.get('status') or 'provisional')
+
+    if block_id not in block_tt_cache:
+        blk = block_records.block_by_id(conn, work_id, block_id)
+        blk_tt = str((blk or {}).get('text_type') or '').strip()
+        block_tt_cache[block_id] = blk_tt if blk_tt in valid_types else ''
+    blk_tt = block_tt_cache[block_id]
+
+    p_tt = ''
+    p_status = 'unknown'
+    if passage_id:
+        if passage_id not in passage_tt_cache:
+            prow = conn.execute(
+                'SELECT data FROM passages WHERE id=? AND work_id=? LIMIT 1',
+                (passage_id, work_id),
+            ).fetchone()
+            parsed_tt = ''
+            parsed_status = 'unknown'
+            if prow is not None and prow[0]:
+                try:
+                    pdata = json.loads(prow[0])
+                    if isinstance(pdata, Mapping):
+                        cand = str(pdata.get('text_type') or '').strip()
+                        if cand in valid_types:
+                            parsed_tt = cand
+                        parsed_status = str(pdata.get('text_type_status') or 'unknown')
+                except (ValueError, TypeError):
+                    pass
+            passage_tt_cache[passage_id] = (parsed_tt, parsed_status)
+        p_tt, p_status = passage_tt_cache[passage_id]
+
+    s_tt = ''
+    s_status = 'unknown'
+    if section_id:
+        if section_id not in section_tt_cache:
+            bs_row = conn.execute(
+                'SELECT text_type FROM block_sections WHERE section_id=? AND work_id=? LIMIT 1',
+                (section_id, work_id),
+            ).fetchone()
+            cand_s = str(bs_row[0] or '').strip() if bs_row is not None else ''
+            if cand_s not in valid_types:
+                srow = conn.execute(
+                    'SELECT data FROM sections WHERE id=? AND work_id=? LIMIT 1',
+                    (section_id, work_id),
+                ).fetchone()
+                if srow is not None and srow[0]:
+                    try:
+                        sdata = json.loads(srow[0])
+                        if isinstance(sdata, Mapping):
+                            bib = sdata.get('bibliography')
+                            if isinstance(bib, Mapping) and bib.get('type') == 'scripture':
+                                cand_s = 'scripture'
+                    except (ValueError, TypeError):
+                        pass
+            section_tt_cache[section_id] = (cand_s if cand_s in valid_types else '', 'unknown')
+        s_tt, s_status = section_tt_cache[section_id]
+
+    resolved_tt = blk_tt or p_tt or s_tt or 'unknown'
+    if resolved_tt not in valid_types:
+        resolved_tt = 'unknown'
+    resolved_status = p_status if p_tt == resolved_tt else (s_status if s_tt == resolved_tt else 'unknown')
+    if resolved_tt == 'unknown':
+        resolved_status = 'unknown'
+    return resolved_tt, resolved_status
+
+
+def _group_matches_by_text_type(matches: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    from .passage_segments import TEXT_TYPES
+
+    order_map = {tt: idx for idx, tt in enumerate(TEXT_TYPES)}
+    grouped: dict[str, list[Mapping[str, Any]]] = {}
+    for match in matches:
+        tt = str(match.get('text_type') or 'unknown')
+        grouped.setdefault(tt, []).append(match)
+    ordered_keys = sorted(grouped.keys(), key=lambda tt: (order_map.get(tt, len(TEXT_TYPES)), tt))
+    groups_out: list[dict[str, Any]] = []
+    for tt in ordered_keys:
+        grp_matches = list(grouped[tt])
+        groups_out.append({
+            'text_type': tt,
+            'text_type_label': _format_text_type_label(tt),
+            'match_count': len(grp_matches),
+            'explicit_count': sum(1 for m in grp_matches if m.get('resolution_kind') == 'explicit'),
+            'inferred_count': sum(1 for m in grp_matches if m.get('resolution_kind') == 'inferred'),
+            'matches': grp_matches,
+        })
+    return groups_out
+
+
 def _decode_scripture_locator(raw_json: Any) -> dict[str, Any]:
     if not isinstance(raw_json, str) or not raw_json.strip():
         return dict(_UNAVAILABLE_SCRIPTURE_LOCATOR)
@@ -2997,6 +3244,8 @@ def _collect_work_scripture_matches(
     spans: Sequence[Mapping[str, Any]],
     *,
     source_kind: str | None,
+    resolution_kind_filter: str = 'all',
+    text_type_filter: str | None = None,
     limit: int,
     file_lookup: Mapping[str, Mapping[str, Any]],
     probe_only: bool = False,
@@ -3004,20 +3253,39 @@ def _collect_work_scripture_matches(
     work_data: Mapping[str, Any] | None = None,
     live_edits: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], bool, int]:
+    from . import block_records, bookshare_links
+
+    cols = _scripture_refs_columns(conn)
+    has_inferred_cols = {'inferred_from_ref', 'inferred_from_block_id', 'inferred_from_heading'}.issubset(cols)
+    has_chain_col = 'inferred_chain_block_ids' in cols
+    inferred_select = (
+        's.inferred_from_ref, s.inferred_from_block_id, s.inferred_from_heading'
+        if has_inferred_cols
+        else 'NULL AS inferred_from_ref, NULL AS inferred_from_block_id, NULL AS inferred_from_heading'
+    )
+    chain_select = (
+        's.inferred_chain_block_ids'
+        if has_chain_col
+        else 'NULL AS inferred_chain_block_ids'
+    )
     sql = (
         'SELECT s.id, s.work_id, s.section_id, s.block_id, s.ordinal, s.source_kind, '
         's.resolution_kind, s.raw_text, s.normalized_ref, s.book_code, '
         's.start_chapter, s.start_verse, s.end_chapter, s.end_verse, '
-        's.start_key, s.end_key, s.open_ended, s.locator_json, b.file_id '
+        f's.start_key, s.end_key, s.open_ended, s.locator_json, {inferred_select}, '
+        f'b.file_id, {chain_select} '
         'FROM scripture_refs s '
         'LEFT JOIN blocks b ON b.id = s.block_id '
         'WHERE s.work_id = ? AND s.book_code = ? AND s.start_key <= ? AND s.end_key >= ?'
     )
     if source_kind is not None:
         sql += ' AND s.source_kind = ?'
+    if resolution_kind_filter in ('explicit', 'inferred'):
+        sql += ' AND s.resolution_kind = ?'
 
     seen_ids: set[str] = set()
-    valid_rows: list[tuple[Any, ...]] = []
+    candidate_rows: list[tuple[tuple[Any, ...], tuple[str, ...]]] = []
+    all_dep_ids: set[str] = set()
     file_currency_cache: dict[str, bool] = {}
     stale_skipped = 0
 
@@ -3030,19 +3298,138 @@ def _collect_work_scripture_matches(
         ]
         if source_kind is not None:
             params.append(source_kind)
+        if resolution_kind_filter in ('explicit', 'inferred'):
+            params.append(resolution_kind_filter)
         for row in conn.execute(sql, params):
             row_id = row[0]
             if row_id in seen_ids:
                 continue
             seen_ids.add(row_id)
-            file_id = row[18]
+            file_id = row[21]
             if not _is_source_file_current(file_id, file_lookup, file_currency_cache):
                 stale_skipped += 1
                 continue
-            valid_rows.append(row)
+            dep_ids: list[str] = []
+            raw_chain = row[22]
+            if has_chain_col and isinstance(raw_chain, str) and raw_chain.strip():
+                try:
+                    parsed_chain = json.loads(raw_chain)
+                    if isinstance(parsed_chain, list):
+                        for item in parsed_chain:
+                            if isinstance(item, str) and item and item not in dep_ids:
+                                dep_ids.append(item)
+                except (ValueError, TypeError):
+                    pass
+            inferred_block_id = row[19] if has_inferred_cols else None
+            if isinstance(inferred_block_id, str) and inferred_block_id and inferred_block_id not in dep_ids:
+                dep_ids.append(inferred_block_id)
+            all_dep_ids.update(dep_ids)
+            candidate_rows.append((row, tuple(dep_ids)))
+
+    # For pre-v3 shards lacking inferred_chain_block_ids, walk upstream inferred_from_block_id
+    # links across scripture_refs with cycle/depth protection so chained anchors still verify cleanly.
+    if not has_chain_col and has_inferred_cols and all_dep_ids:
+        legacy_upstream: dict[str, list[str]] = {}
+        frontier = set(all_dep_ids)
+        visited_blocks: set[str] = set()
+        for _depth in range(16):
+            pending = sorted(frontier - visited_blocks)
+            if not pending:
+                break
+            visited_blocks.update(pending)
+            next_frontier: set[str] = set()
+            for offset in range(0, len(pending), 500):
+                chunk = pending[offset:offset + 500]
+                placeholders = ','.join('?' for _ in chunk)
+                for blk_id, anc_id in conn.execute(
+                    f'SELECT block_id, inferred_from_block_id FROM scripture_refs '
+                    f'WHERE work_id=? AND block_id IN ({placeholders}) AND inferred_from_block_id IS NOT NULL',
+                    [work_id, *chunk],
+                ):
+                    if isinstance(anc_id, str) and anc_id:
+                        legacy_upstream.setdefault(blk_id, []).append(anc_id)
+                        if anc_id not in visited_blocks:
+                            next_frontier.add(anc_id)
+            frontier = next_frontier
+        if legacy_upstream:
+            expanded_rows: list[tuple[tuple[Any, ...], tuple[str, ...]]] = []
+            for row, dep_ids in candidate_rows:
+                expanded = list(dep_ids)
+                queue = list(dep_ids)
+                seen_dep = set(dep_ids)
+                while queue:
+                    cur = queue.pop(0)
+                    for anc_id in legacy_upstream.get(cur, ()):
+                        if anc_id not in seen_dep:
+                            seen_dep.add(anc_id)
+                            expanded.append(anc_id)
+                            queue.append(anc_id)
+                all_dep_ids.update(expanded)
+                expanded_rows.append((row, tuple(expanded)))
+            candidate_rows = expanded_rows
+
+    dep_block_files: dict[str, str | None] = {}
+    if all_dep_ids:
+        dep_list = sorted(all_dep_ids)
+        for offset in range(0, len(dep_list), 500):
+            chunk = dep_list[offset:offset + 500]
+            placeholders = ','.join('?' for _ in chunk)
+            for blk_id, blk_file_id in conn.execute(
+                f'SELECT id, file_id FROM blocks WHERE work_id=? AND id IN ({placeholders})',
+                [work_id, *chunk],
+            ):
+                dep_block_files[blk_id] = blk_file_id
+
+    valid_rows: list[tuple[Any, ...]] = []
+    for row, dep_ids in candidate_rows:
+        if any(
+            (dep_id not in dep_block_files)
+            or not _is_source_file_current(dep_block_files[dep_id], file_lookup, file_currency_cache)
+            for dep_id in dep_ids
+        ):
+            stale_skipped += 1
+            continue
+        valid_rows.append(row)
 
     if not valid_rows:
         return [], False, stale_skipped
+
+    passage_cache: dict[int, str | None] = {}
+    section_tt_cache: dict[str, tuple[str, str]] = {}
+    passage_tt_cache: dict[str, tuple[str, str]] = {}
+    block_tt_cache: dict[str, str] = {}
+    passage_seg_cache: dict[str, dict[str, tuple[str, str]]] = {}
+
+    def _passage_for_ordinal(ordinal_val: int) -> str | None:
+        if ordinal_val not in passage_cache:
+            prow = conn.execute(
+                'SELECT id FROM passages WHERE work_id=? AND first_ordinal<=? AND last_ordinal>=? ORDER BY ordinal LIMIT 1',
+                (work_id, ordinal_val, ordinal_val),
+            ).fetchone()
+            passage_cache[ordinal_val] = prow[0] if prow else None
+        return passage_cache[ordinal_val]
+
+    if text_type_filter is not None:
+        filtered_rows: list[tuple[Any, ...]] = []
+        for row in valid_rows:
+            passage_id = _passage_for_ordinal(row[4])
+            tt, _ = _resolve_match_text_type(
+                conn,
+                work_id,
+                row[2],
+                row[3],
+                passage_id,
+                live_edits=live_edits,
+                section_tt_cache=section_tt_cache,
+                passage_tt_cache=passage_tt_cache,
+                block_tt_cache=block_tt_cache,
+                passage_seg_cache=passage_seg_cache,
+            )
+            if tt == text_type_filter:
+                filtered_rows.append(row)
+        valid_rows = filtered_rows
+        if not valid_rows:
+            return [], False, stale_skipped
 
     if probe_only:
         return [], True, stale_skipped
@@ -3061,8 +3448,22 @@ def _collect_work_scripture_matches(
         ):
             section_titles[sec_id] = sec_title or ''
 
+    has_bookshare = (
+        work_data is not None
+        and bookshare_links.work_bookshare_id(work_data) is not None
+    )
+    epub_spine_hrefs = (
+        bookshare_links.load_work_epub_spine_hrefs(
+            conn,
+            lib.state if lib is not None else None,
+            work_data,
+        )
+        if has_bookshare
+        else None
+    )
+
     section_cache: dict[str, dict[str, Any]] = {}
-    passage_cache: dict[int, str | None] = {}
+    unit_cache: dict[str, str | None] = {}
     matches: list[dict[str, Any]] = []
     for (
         ref_id,
@@ -3083,15 +3484,21 @@ def _collect_work_scripture_matches(
         _end_key,
         open_ended,
         locator_json,
+        inferred_from_ref,
+        inferred_from_block_id,
+        inferred_from_heading,
         _file_id,
+        _chain_json,
     ) in winners:
-        if ordinal not in passage_cache:
-            prow = conn.execute(
-                'SELECT id FROM passages WHERE work_id=? AND first_ordinal<=? AND last_ordinal>=? ORDER BY ordinal LIMIT 1',
-                (work_id, ordinal, ordinal),
+        passage_id = _passage_for_ordinal(ordinal)
+        if block_id not in unit_cache:
+            urow = conn.execute(
+                'SELECT unit_id FROM unit_blocks WHERE block_id=? LIMIT 1',
+                (block_id,),
             ).fetchone()
-            passage_cache[ordinal] = prow[0] if prow else None
-        passage_id = passage_cache[ordinal]
+            unit_cache[block_id] = str(urow[0]) if (urow is not None and isinstance(urow[0], str) and urow[0]) else None
+        unit_id = unit_cache[block_id]
+
         if lib is not None and work_data is not None and live_edits is not None:
             locator = _resolve_live_match_locator(
                 lib,
@@ -3108,13 +3515,60 @@ def _collect_work_scripture_matches(
             )
         else:
             locator = _decode_scripture_locator(locator_json)
-        matches.append({
+
+        resolved_tt, resolved_tt_status = _resolve_match_text_type(
+            conn,
+            work_id,
+            section_id,
+            block_id,
+            passage_id,
+            live_edits=live_edits,
+            section_tt_cache=section_tt_cache,
+            passage_tt_cache=passage_tt_cache,
+            block_tt_cache=block_tt_cache,
+            passage_seg_cache=passage_seg_cache,
+        )
+        sec_title = section_titles.get(section_id, '')
+        if passage_id:
+            spot_check_url = f"/read/{quote(passage_id, safe='')}"
+        elif unit_id:
+            spot_check_url = f"/units/{quote(unit_id, safe='')}"
+        else:
+            spot_check_url = f"/books/{quote(row_work_id, safe='')}"
+
+        reader_extras: dict[str, Any] = {}
+        if has_bookshare and work_data is not None:
+            blk_for_link = block_records.block_by_id(conn, work_id, block_id)
+            reader_url = bookshare_links.resolve_block_bookshare_reader_url(
+                conn,
+                lib.state if lib is not None else None,
+                work_data,
+                blk_for_link,
+                epub_spine_hrefs=epub_spine_hrefs,
+            )
+            if reader_url:
+                reader_extras['bookshare_reader_url'] = reader_url
+                href_vals = parse_qs(urlsplit(reader_url).query).get('href')
+                if href_vals and href_vals[0]:
+                    reader_extras['bookshare_reader_href'] = href_vals[0]
+                    reader_extras['bookshare_reader_scope'] = 'anchor' if '#' in href_vals[0] else 'chapter'
+                else:
+                    reader_extras['bookshare_reader_scope'] = 'book'
+                cue_title = sec_title or str(work_data.get('title') or '').strip()
+                reader_extras['bookshare_reader_label'] = (
+                    f'Open in Bookshare Reader ({cue_title})'
+                    if cue_title
+                    else 'Open in Bookshare Reader'
+                )
+
+        match_item: dict[str, Any] = {
             'id': ref_id,
             'work_id': row_work_id,
             'section_id': section_id,
-            'section_title': section_titles.get(section_id, ''),
+            'section_title': sec_title,
             'block_id': block_id,
             'passage_id': passage_id,
+            'unit_id': unit_id,
             'source_kind': row_source_kind,
             'resolution_kind': resolution_kind,
             'raw_text': raw_text,
@@ -3125,8 +3579,18 @@ def _collect_work_scripture_matches(
             'end_chapter': end_chapter,
             'end_verse': end_verse,
             'open_ended': bool(open_ended),
+            'text_type': resolved_tt,
+            'text_type_label': _format_text_type_label(resolved_tt),
+            'text_type_status': resolved_tt_status,
+            'spot_check_url': spot_check_url,
             'locator': locator,
-        })
+            **reader_extras,
+        }
+        if resolution_kind == 'inferred':
+            match_item['inferred_from_ref'] = inferred_from_ref
+            match_item['inferred_from_block_id'] = inferred_from_block_id
+            match_item['inferred_from_heading'] = inferred_from_heading
+        matches.append(match_item)
     return matches, has_more, stale_skipped
 
 
@@ -3135,31 +3599,54 @@ def query_scripture_refs(
     reference: str,
     *,
     book: str | None = None,
+    work_id: str | None = None,
     limit: int = 100,
     source_kind: str | None = None,
+    text_type: str | None = None,
+    resolution_kind: str | None = None,
     lib: Any = None,
 ) -> dict[str, Any]:
-    """Query explicit Scripture references overlapping ``reference``, grouped by book.
+    """Query explicit and contextual Scripture references overlapping ``reference``, grouped by book.
 
     Supports both :class:`ShardedConnection` and legacy SQLite connections, and
-    degrades gracefully when an older exact index lacks ``scripture_refs``.
+    degrades gracefully when an older exact index lacks ``scripture_refs`` or
+    contextual provenance columns.
     """
+    from . import bookshare_links
+    from .passage_segments import validate_text_type
     from .scripture_refs import (
         VERSIFICATION,
         VERSIFICATION_NOTE,
         parse_scripture_query,
+        validate_resolution_kind_filter,
     )
 
     parsed_query = parse_scripture_query(reference)
     book_filter = _validate_book_filter(book)
+    work_id_filter = _validate_book_filter(work_id)
     if not _is_strict_int(limit) or not 1 <= limit <= _MAX_SCRIPTURE_LIMIT:
         raise ValueError(f'Limit must be an integer between 1 and {_MAX_SCRIPTURE_LIMIT}.')
     if source_kind is not None and source_kind not in _SCRIPTURE_SOURCE_KINDS:
         raise ValueError("Source kind must be 'heading' or 'paragraph'.")
+    clean_text_type: str | None = None
+    if text_type is not None:
+        if not isinstance(text_type, str):
+            raise ValueError('Text type filter must be a string.')
+        stripped_tt = text_type.strip()
+        if stripped_tt:
+            validate_text_type(stripped_tt)
+            clean_text_type = stripped_tt
+    clean_resolution_kind = validate_resolution_kind_filter(resolution_kind)
+    active_resolution_kinds = (
+        ['explicit', 'inferred']
+        if clean_resolution_kind == 'all'
+        else [clean_resolution_kind]
+    )
 
     spans = parsed_query['spans']
     warnings: list[str] = []
     missing_scripture_shards = 0
+    legacy_context_shards = 0
     indexed_shards = 0
     stale_skipped_total = 0
 
@@ -3171,7 +3658,7 @@ def query_scripture_refs(
         _, live_edits = lib._effective(cat)
 
     def _extract_work_meta(
-        work_id: str,
+        wid: str,
         raw_title: Any,
         raw_author: Any,
         raw_data: Any,
@@ -3195,20 +3682,27 @@ def query_scripture_refs(
     work_candidates: list[tuple[str, str]] = []
     if isinstance(db, ShardedConnection):
         db._ensure_open()
-        for work_id in db.work_order:
-            wmeta = db._works[work_id]
+        for wid in db.work_order:
+            if work_id_filter is not None and wid != work_id_filter:
+                continue
+            wmeta = db._works[wid]
             title = str(wmeta.get('title', ''))
-            if _work_matches_book_filter(work_id, title, book_filter):
-                work_candidates.append((work_id, title))
+            if _work_matches_book_filter(wid, title, book_filter):
+                work_candidates.append((wid, title))
     else:
         if not _has_scripture_refs_table(db):
             return {
                 'query': parsed_query,
                 'versification': VERSIFICATION,
                 'versification_note': VERSIFICATION_NOTE,
-                'resolution_kinds': ['explicit'],
+                'resolution_kinds': active_resolution_kinds,
+                'resolution_kind_filter': clean_resolution_kind,
+                'text_type_filter': clean_text_type,
+                'source_kind_filter': source_kind,
                 'index_available': False,
                 'total_matches': 0,
+                'explicit_matches': 0,
+                'inferred_matches': 0,
                 'total_books': 0,
                 'truncated': False,
                 'books': [],
@@ -3219,6 +3713,8 @@ def query_scripture_refs(
             }
         for wid, wtitle in db.execute('SELECT id, title FROM works'):
             wid_str = str(wid)
+            if work_id_filter is not None and wid_str != work_id_filter:
+                continue
             title = str(wtitle or '')
             if _work_matches_book_filter(wid_str, title, book_filter):
                 work_candidates.append((wid_str, title))
@@ -3229,33 +3725,38 @@ def query_scripture_refs(
     remaining = limit
     truncated = False
     total_matches = 0
+    explicit_matches = 0
+    inferred_matches = 0
     is_sharded = isinstance(db, ShardedConnection)
 
-    for work_id, candidate_title in work_candidates:
+    for wid, candidate_title in work_candidates:
         if is_sharded:
-            conn = db.shard_for_work(work_id)
+            conn = db.shard_for_work(wid)
             if not _has_scripture_refs_table(conn):
                 missing_scripture_shards += 1
                 continue
             indexed_shards += 1
-            manifest_meta = db._works.get(work_id, {})
+            manifest_meta = db._works.get(wid, {})
             fallback_author = str(manifest_meta.get('author', ''))
         else:
             conn = db
             fallback_author = ''
 
+        if 'inferred_from_ref' not in _scripture_refs_columns(conn):
+            legacy_context_shards += 1
+
         wrow = conn.execute(
             'SELECT title, author, data FROM works WHERE id=?',
-            (work_id,),
+            (wid,),
         ).fetchone()
         if wrow is not None:
             title, author, edition, wdata = _extract_work_meta(
-                work_id, wrow[0] or candidate_title, wrow[1] or fallback_author, wrow[2]
+                wid, wrow[0] or candidate_title, wrow[1] or fallback_author, wrow[2]
             )
         else:
             title, author, edition, wdata = candidate_title, fallback_author, None, {}
 
-        wdata_with_id = {'id': work_id, **wdata}
+        wdata_with_id = {'id': wid, **wdata}
         file_lookup = _build_file_currency_map(wdata_with_id, cat_files)
 
         if remaining <= 0:
@@ -3263,12 +3764,15 @@ def query_scripture_refs(
                 continue
             _, has_any, stale_count = _collect_work_scripture_matches(
                 conn,
-                work_id,
+                wid,
                 spans,
                 source_kind=source_kind,
+                resolution_kind_filter=clean_resolution_kind,
+                text_type_filter=clean_text_type,
                 limit=1,
                 file_lookup=file_lookup,
                 probe_only=True,
+                live_edits=live_edits,
             )
             stale_skipped_total += stale_count
             if has_any:
@@ -3277,9 +3781,11 @@ def query_scripture_refs(
 
         matches, has_more, stale_count = _collect_work_scripture_matches(
             conn,
-            work_id,
+            wid,
             spans,
             source_kind=source_kind,
+            resolution_kind_filter=clean_resolution_kind,
+            text_type_filter=clean_text_type,
             limit=remaining,
             file_lookup=file_lookup,
             probe_only=False,
@@ -3295,14 +3801,25 @@ def query_scripture_refs(
 
         remaining -= len(matches)
         total_matches += len(matches)
-        books_out.append({
-            'work_id': work_id,
+        book_explicit = sum(1 for m in matches if m.get('resolution_kind') == 'explicit')
+        book_inferred = sum(1 for m in matches if m.get('resolution_kind') == 'inferred')
+        explicit_matches += book_explicit
+        inferred_matches += book_inferred
+        book_reader_url = bookshare_links.work_bookshare_reader_url(wdata_with_id)
+        book_dict: dict[str, Any] = {
+            'work_id': wid,
             'title': title,
             'author': author,
             'edition': edition,
             'match_count': len(matches),
+            'explicit_count': book_explicit,
+            'inferred_count': book_inferred,
             'matches': matches,
-        })
+            'text_type_groups': _group_matches_by_text_type(matches),
+        }
+        if book_reader_url:
+            book_dict['bookshare_reader_url'] = book_reader_url
+        books_out.append(book_dict)
 
     index_available = (not is_sharded) or not (indexed_shards == 0 and missing_scripture_shards > 0)
 
@@ -3316,10 +3833,15 @@ def query_scripture_refs(
             f'{missing_scripture_shards} indexed book(s) lack Scripture reference data; '
             'run `library sync --exact` to update them.'
         )
+    elif legacy_context_shards > 0:
+        warnings.append(
+            f'{legacy_context_shards} indexed book(s) use an older Scripture index without contextual (inferred) reference data; '
+            'run `library sync --exact` to update them.'
+        )
 
     if stale_skipped_total > 0:
         warnings.append(
-            f'Skipped {stale_skipped_total} explicit Scripture match(es) from source file(s) '
+            f'Skipped {stale_skipped_total} Scripture match(es) from source file(s) '
             'that changed or disappeared since the last sync; run `library sync --exact` to refresh.'
         )
 
@@ -3333,9 +3855,14 @@ def query_scripture_refs(
         'query': parsed_query,
         'versification': VERSIFICATION,
         'versification_note': VERSIFICATION_NOTE,
-        'resolution_kinds': ['explicit'],
+        'resolution_kinds': active_resolution_kinds,
+        'resolution_kind_filter': clean_resolution_kind,
+        'text_type_filter': clean_text_type,
+        'source_kind_filter': source_kind,
         'index_available': index_available,
         'total_matches': total_matches,
+        'explicit_matches': explicit_matches,
+        'inferred_matches': inferred_matches,
         'total_books': len(books_out),
         'truncated': truncated,
         'books': books_out,
