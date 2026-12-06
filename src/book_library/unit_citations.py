@@ -769,6 +769,81 @@ def _live_selection_meta(lib, record: dict) -> dict | None:
         return None
 
 
+class _HistoricalLibraryView:
+    """Read-only library proxy evaluating effective curation at a historical curation prefix."""
+
+    def __init__(self, lib, events: list[dict]) -> None:
+        self._lib = lib
+        self._events = events
+
+    def __getattr__(self, name):
+        return getattr(self._lib, name)
+
+    def _curation(self):
+        return self._events
+
+    def _effective(self, cat):
+        return type(self._lib)._effective(self, cat)
+
+
+def _historical_curation_meta_matches(
+    lib,
+    record: dict,
+    claimed: dict,
+    inner: dict,
+    *,
+    is_wrapped: bool,
+    is_citation_payload: bool,
+    bounded: bool,
+) -> bool:
+    """Check whether claimed citation metadata matches a real earlier curation state."""
+    try:
+        unit, _, blocks, sections = _load_unit(lib, record['unit_id'])
+        _, chosen = _ranges(blocks, record['source_ranges'])
+    except ValueError:
+        return False
+    selected_sec_ids = {b['section_id'] for b in chosen}
+    with lib._db() as db:
+        passage_ids = {
+            pid
+            for pid, sec_id, first_ord, last_ord in db.execute(
+                'SELECT id, section_id, first_ordinal, last_ordinal FROM passages WHERE work_id=?',
+                (unit['work_id'],),
+            )
+            if sec_id in selected_sec_ids
+            and any(first_ord <= b['global_ordinal'] <= last_ord for b in chosen)
+        }
+    relevant_targets = {record['work_id'], record['unit_id'], *sections.keys(), *passage_ids}
+    all_curation = lib._curation()
+    relevant_indices = [
+        idx
+        for idx, ev in enumerate(all_curation)
+        if isinstance(ev, dict)
+        and (ev.get('operation') == 'retract' or ev.get('target_id') in relevant_targets)
+    ]
+    if not relevant_indices:
+        return False
+    # Check newest-first across bounded recent history plus the pre-curation empty baseline.
+    prefix_slices: list[list[dict]] = [
+        all_curation[: idx + 1] for idx in reversed(relevant_indices[-64:])
+    ]
+    prefix_slices.append([])
+    for events_prefix in prefix_slices:
+        view = _HistoricalLibraryView(lib, events_prefix)
+        citation, _ = _safe_selection_citation(view, {**record, 'available': True})
+        hist_meta = _extract_receipt_citation_fields(citation)
+        if not _meta_mismatches(
+            claimed,
+            inner,
+            hist_meta,
+            is_wrapped=is_wrapped,
+            is_citation_payload=is_citation_payload,
+            bounded=bounded,
+        ):
+            return True
+    return False
+
+
 def _meta_mismatches(
     claimed: dict,
     inner: dict,
@@ -1145,7 +1220,16 @@ def resolve_selection_receipt(lib, receipt):
         for meta in valid_metas
     ]
     if all(errs for errs in meta_errors):
-        mismatches.extend(min(meta_errors, key=len))
+        if not _historical_curation_meta_matches(
+            lib,
+            record,
+            claimed,
+            inner,
+            is_wrapped=is_wrapped,
+            is_citation_payload=is_citation_payload,
+            bounded=is_bounded_receipt,
+        ):
+            mismatches.extend(min(meta_errors, key=len))
 
     if mismatches:
         saved_copy = copy.deepcopy(record)

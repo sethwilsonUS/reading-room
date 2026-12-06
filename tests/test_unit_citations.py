@@ -494,6 +494,35 @@ def test_cite_selection_locator_override_and_post_curation_receipts_round_trip(t
     assert post_edit_sel['locator']['value'] == '77'
     assert resolve_selection_receipt(lib, post_edit_sel['quotation_receipt'])['resolved'] is True
 
+    # Multiple subsequent curation edits keep all earlier genuinely issued receipts resolvable
+    # while still rejecting fabricated unclaimed locators.
+    bib(lib, hit['section_id'], {
+        'type': 'chapter',
+        'title': 'Edited Chapter',
+        'authors': [{'given': 'A.', 'family': 'Editor'}],
+        'locator': page('42'),
+    })
+    issued_p42 = lib.selection(saved['id'])
+    cited_p42 = lib.cite_selection(saved['id'])
+    bib(lib, hit['section_id'], {
+        'type': 'chapter',
+        'title': 'Revised Chapter',
+        'authors': [{'given': 'B.', 'family': 'Reviser'}],
+        'locator': page('43'),
+    })
+    assert resolve_selection_receipt(lib, saved['quotation_receipt'])['resolved'] is True
+    assert resolve_selection_receipt(lib, issued_p42)['resolved'] is True
+    assert resolve_selection_receipt(lib, issued_p42['quotation_receipt'])['resolved'] is True
+    assert resolve_selection_receipt(lib, cited_p42['quotation_receipt'])['resolved'] is True
+
+    fabricated = {
+        **copy.deepcopy(issued_p42['quotation_receipt']),
+        'locator': {'type': 'page', 'value': '999', 'verified': True},
+    }
+    res_fake = resolve_selection_receipt(lib, fabricated)
+    assert res_fake['resolved'] is False
+    assert res_fake['unresolved_reason'] == 'receipt_mismatch'
+
 
 def test_citation_formatting_failure_keeps_selection_savable_and_available(tmp_path):
     from test_extract import ExtractTests

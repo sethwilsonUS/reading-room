@@ -5024,18 +5024,19 @@ def test_agent_selection_resolve_canonical_policy_lookup_and_all_bounded_evidenc
     assert resolved_mixed['unresolved_reason'] == 'receipt_mismatch'
 
     # Preliminary/returned work_id disagreement fails closed in agent mode.
-    monkeypatch.setattr(
-        'book_library.agent_checkpoint.lookup_receipt_work_id',
-        lambda _lib, _receipt: synth_library['ext_work_id'],
-    )
-    disagreed = _run_json(
-        monkeypatch,
-        capsys,
-        root,
-        ['selection', 'resolve', local_sel_id],
-        env=agent_env,
-        expect_code=1,
-    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            'book_library.agent_checkpoint.lookup_receipt_work_id',
+            lambda _lib, _receipt: synth_library['ext_work_id'],
+        )
+        disagreed = _run_json(
+            monkeypatch,
+            capsys,
+            root,
+            ['selection', 'resolve', local_sel_id],
+            env=agent_env,
+            expect_code=1,
+        )
     assert disagreed['code'] == 'policy_state_error'
 
     # 3. `apply_selection_bounds` clips top-level `citation_locator`, `component_locators`,
@@ -5084,3 +5085,51 @@ def test_agent_selection_resolve_canonical_policy_lookup_and_all_bounded_evidenc
     assert bounded_all['component_locators'] == bounded_all['quotation_receipt']['component_locators']
     assert bounded_all['locator_warnings'] == bounded_all['quotation_receipt']['locator_warnings']
     assert bounded_all['quotation_receipt']['bounded'] is True
+
+    # 4. Tight char budget that exhausts `remaining` mid-way through `locator.evidence` keeps
+    #    `locator`, `citation_locator`, and `quotation_receipt.locator` identical and round-trips.
+    short_human = lib.create_selection(
+        local_human['unit_id'],
+        [
+            {
+                'block_id': local_human['source_ranges'][0]['block_id'],
+                'start': 0,
+                'end': 85,
+            }
+        ],
+    )
+    assert len(short_human['locator']['evidence']) > 25
+    tight_budget = 100
+    tight_course = lib.create_course(
+        term='Spring 2027',
+        title='Tight Locator Budget',
+        ai_policy_restrictions={'max_excerpt_chars': tight_budget},
+    )
+    tight_proj = lib.create_project(title='Tight Budget Essay', course_id=tight_course['id'])
+    tight_env = {'LIBRARY_AGENT_NAME': 'codex', 'LIBRARY_PROJECT': tight_proj['id']}
+
+    tight_sel = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['selection', short_human['id']],
+        env=tight_env,
+    )
+    assert tight_sel['bounded'] is True
+    assert tight_sel['locator']['evidence']
+    assert tight_sel['citation_locator']['evidence'] == tight_sel['locator']['evidence']
+    assert tight_sel['quotation_receipt']['locator']['evidence'] == tight_sel['locator']['evidence']
+
+    tight_file = root / 'tight_sel.json'
+    tight_file.write_text(json.dumps(tight_sel), encoding='utf-8')
+    tight_resolved = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['selection', 'resolve', '--file', str(tight_file)],
+        env=tight_env,
+    )
+    assert tight_resolved['resolved'] is True
+    assert tight_resolved['bounded'] is True
+    assert tight_resolved['citation_locator']['evidence'] == tight_resolved['locator']['evidence']
+    assert tight_resolved['quotation_receipt']['locator']['evidence'] == tight_resolved['locator']['evidence']

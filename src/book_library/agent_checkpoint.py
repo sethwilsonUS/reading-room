@@ -2617,10 +2617,20 @@ class AgentCheckpoint:
                             any_clipped = True
 
         def _unlink_locator_copies(container: dict[str, Any]) -> None:
+            if isinstance(container.get('locator'), dict):
+                container['locator'] = copy.deepcopy(container['locator'])
+            if isinstance(container.get('citation_locator'), dict):
+                container['citation_locator'] = copy.deepcopy(container['citation_locator'])
             for parent_key in ('metadata', 'source_identity'):
                 parent = container.get(parent_key)
                 if isinstance(parent, dict) and isinstance(parent.get('locator'), dict):
                     parent['locator'] = copy.deepcopy(parent['locator'])
+            rcpt = container.get('quotation_receipt')
+            if isinstance(rcpt, dict):
+                if isinstance(rcpt.get('locator'), dict):
+                    rcpt['locator'] = copy.deepcopy(rcpt['locator'])
+                if isinstance(rcpt.get('component_locators'), list):
+                    rcpt['component_locators'] = copy.deepcopy(rcpt['component_locators'])
 
         def _clear_cite_prose(container: dict[str, Any]) -> None:
             nonlocal any_clipped
@@ -4374,20 +4384,31 @@ class AgentCheckpoint:
                 result['quotation'] = _clip_or_clear(result['quotation'])
             _, wr_used = self._bound_attached_work_record_entry(result, remaining)
             remaining = max(0, remaining - wr_used)
-            clipped_evidence_cache: dict[str, str] = {}
-
-            def _bound_locator_evidence(loc: Any) -> None:
-                if isinstance(loc, dict) and isinstance(loc.get('evidence'), str):
-                    raw_ev = loc['evidence']
-                    if raw_ev not in clipped_evidence_cache:
-                        clipped_evidence_cache[raw_ev] = _clip_or_clear(raw_ev)
-                    loc['evidence'] = clipped_evidence_cache[raw_ev]
-
             rcpt = result.get('quotation_receipt')
             if isinstance(rcpt, dict):
                 rcpt['bounded'] = True
                 for prose_key in ('quotation', 'excerpt'):
                     rcpt.pop(prose_key, None)
+                if isinstance(rcpt.get('locator'), dict):
+                    rcpt['locator'] = copy.deepcopy(rcpt['locator'])
+            if isinstance(result.get('locator'), dict):
+                result['locator'] = copy.deepcopy(result['locator'])
+            if isinstance(result.get('citation_locator'), dict):
+                result['citation_locator'] = copy.deepcopy(result['citation_locator'])
+
+            visited_locator_ids: set[int] = set()
+            clipped_evidence_cache: dict[str, str] = {}
+
+            def _bound_locator_evidence(loc: Any) -> None:
+                if not isinstance(loc, dict) or id(loc) in visited_locator_ids:
+                    return
+                visited_locator_ids.add(id(loc))
+                if isinstance(loc.get('evidence'), str):
+                    raw_ev = loc['evidence']
+                    if raw_ev not in clipped_evidence_cache:
+                        clipped_evidence_cache[raw_ev] = _clip_or_clear(raw_ev)
+                    loc['evidence'] = clipped_evidence_cache[raw_ev]
+
             _bound_locator_evidence(result.get('locator'))
             _bound_locator_evidence(result.get('citation_locator'))
             if isinstance(rcpt, dict):
