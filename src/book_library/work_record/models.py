@@ -616,20 +616,6 @@ def validate_multiline(value: Any, label: str, *, maximum: int, required: bool =
     return cleaned
 
 
-def validate_preserved_line(value: Any, label: str, *, maximum: int, required: bool = False) -> str:
-    """Validate single-line text without stripping leading or trailing whitespace."""
-    if not isinstance(value, str):
-        raise ValueError(f'{label} must be text.')
-    _assert_utf8_encodable(value, label)
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-        raise ValueError(f'{label} cannot contain control characters or line breaks.')
-    if required and not value:
-        raise ValueError(f'{label} is required.')
-    if len(value) > maximum:
-        raise ValueError(f'{label} must be at most {maximum:,} characters.')
-    return value
-
-
 def validate_iso_date(value: Any, label: str = 'Date') -> str:
     if not isinstance(value, str):
         raise ValueError(f'{label} must be in YYYY-MM-DD format.')
