@@ -38,11 +38,14 @@ from .work_record import (
     MAX_ATTACHMENT_SOURCE_LABEL,
     MAX_CONVERSATION_TITLE,
     MAX_DESCRIPTION,
+    MAX_DISCLOSURE_TEXT,
     MAX_EXPORT_SCOPE,
     MAX_FINGERPRINT_NOTE,
     MAX_LINK_NOTE,
     MAX_REDACTION_REASON,
     MAX_SOURCE_PATH,
+    MAX_SUBMISSION_BYTES,
+    MAX_SUBMISSION_NOTE,
     MAX_TOOL,
     MAX_WORK_NOTE_COMMENT,
     MAX_WORK_NOTE_SOURCE,
@@ -455,6 +458,24 @@ HYBRID_UI_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
         required=['attachment_id'],
     ),
 }
+_SEAL_SUBMISSION_FIELDS: dict[str, dict[str, Any]] = {
+    'disclosure_text': {'type': 'string', 'minLength': 1, 'maxLength': MAX_DISCLOSURE_TEXT},
+    'source_path': {'type': 'string', 'maxLength': MAX_SOURCE_PATH},
+    'submitted_filename': {'type': 'string', 'maxLength': 255},
+    'submitted_base64': {'type': 'string', 'maxLength': MAX_QUOTATION_UPLOAD_BODY},
+    'note': {'type': 'string', 'maxLength': MAX_SUBMISSION_NOTE},
+    'no_file': {'type': 'string', 'enum': ['true', 'false', '1', '0', 'on', 'off', 'yes', 'no', '']},
+}
+_SEAL_SUBMISSION_OPENAPI = _conversation_form_openapi(
+    _SEAL_SUBMISSION_FIELDS,
+    required=['disclosure_text'],
+)
+SUBMISSION_UI_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
+    'ui_seal_work_record_submission': _conversation_json_action_schema(
+        _SEAL_SUBMISSION_FIELDS,
+        required=['disclosure_text'],
+    ),
+}
 
 _NONNEG_INT_RE = re.compile(r'^(0|[1-9][0-9]{0,8})$')
 
@@ -554,6 +575,20 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             headers={'Content-Disposition': f'attachment; filename="{exported["filename"]}"'},
         )
 
+    async def build_bundle_response(project_id: str, export_scope: str = '') -> Response:
+        cleaned_scope = clean(export_scope, MAX_EXPORT_SCOPE) if export_scope else ''
+        exported = await run_mutation(
+            'export_submission_bundle',
+            identifier(project_id),
+            fmt='zip',
+            export_scope=cleaned_scope or None,
+        )
+        return Response(
+            exported['zip_bytes'],
+            media_type=exported['media_type'],
+            headers={'Content-Disposition': f'attachment; filename="{exported["filename"]}"'},
+        )
+
     async def render_after_saved(
         request: Request,
         project_id: str,
@@ -564,6 +599,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
         saved_entry: dict[str, Any] | None = None,
         produced_fingerprint: dict[str, Any] | None = None,
         fallback_latest_fingerprint: dict[str, Any] | None = None,
+        fallback_latest_submission: dict[str, Any] | None = None,
     ):
         """Return HTTP 200 confirmation after a durable write even if post-save refresh fails."""
         cleaned_id = identifier(project_id)
@@ -603,6 +639,8 @@ def register_work_record_routes(app, library, page, form, call, identifier):
                     'redactions': [],
                     'redaction_history': [],
                     'export_scopes': [],
+                    'submissions': [fallback_latest_submission] if fallback_latest_submission is not None else [],
+                    'latest_submission': fallback_latest_submission,
                     'latest_fingerprint': fallback_latest_fingerprint,
                     'entries': [saved_entry] if saved_entry is not None else [],
                 }
@@ -1205,6 +1243,107 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             project_id,
             data.get('format', 'html'),
             export_scope=data.get('export_scope', ''),
+        )
+
+    @app.get('/projects/{project_id}/work-record/export-bundle')
+    async def export_submission_bundle(
+        project_id: str,
+        export_scope: str = Query('', max_length=MAX_EXPORT_SCOPE),
+    ):
+        return await build_bundle_response(project_id, export_scope=export_scope)
+
+    @app.post('/projects/{project_id}/work-record/export-bundle')
+    async def download_submission_bundle(request: Request, project_id: str):
+        data = await form(request)
+        return await build_bundle_response(
+            project_id,
+            export_scope=data.get('export_scope', ''),
+        )
+
+    @app.post(
+        '/projects/{project_id}/work-record/seal-submission',
+        responses=deepcopy(_REDACTION_FORM_HTML_RESPONSES),
+        openapi_extra=deepcopy(_SEAL_SUBMISSION_OPENAPI),
+    )
+    async def seal_work_record_submission(request: Request, project_id: str):
+        content_type = request.headers.get('content-type', '').split(';')[0].strip().lower()
+        if content_type == 'application/json':
+            data = await _parse_quotation_upload_form(request)
+        elif content_type == 'application/x-www-form-urlencoded':
+            data = await form(request)
+        else:
+            raise HTTPException(415, 'Submit this form using the Reading Room controls.')
+
+        cleaned_project_id = identifier(project_id)
+        disclosure_text = data.get('disclosure_text', '')
+        note = clean(data.get('note', ''), MAX_SUBMISSION_NOTE)
+        raw_source_path = data.get('source_path', '').strip()
+        if len(raw_source_path) > MAX_SOURCE_PATH:
+            raise HTTPException(400, f'Please keep this field to {MAX_SOURCE_PATH:,} characters or fewer.')
+        raw_b64 = data.get('submitted_base64', '')
+        submitted_filename = data.get('submitted_filename', '').strip()[:255]
+        raw_no_file = data.get('no_file', '').strip().lower()
+        no_file = raw_no_file in ('true', '1', 'on', 'yes')
+
+        file_bytes: bytes | None = None
+        if raw_b64:
+            if len(raw_b64) > MAX_QUOTATION_UPLOAD_BODY:
+                raise HTTPException(413, 'The submitted file exceeds the safety size limit.')
+            try:
+                file_bytes = base64.b64decode(raw_b64, validate=True)
+            except (binascii.Error, ValueError):
+                raise HTTPException(400, 'The uploaded submission file could not be decoded.') from None
+            if len(file_bytes) > MAX_SUBMISSION_BYTES:
+                raise HTTPException(413, f'The submitted file exceeds the {MAX_SUBMISSION_BYTES:,}-byte safety limit.')
+        if no_file and (raw_source_path or file_bytes is not None):
+            raise HTTPException(400, 'Choose either submitting without a file or attaching a .docx/.pdf file, not both.')
+
+        sealed = await run_mutation(
+            'seal_work_record_submission',
+            cleaned_project_id,
+            disclosure_text=disclosure_text,
+            source_path=None if (no_file or file_bytes is not None) else (raw_source_path or None),
+            file_bytes=None if no_file else file_bytes,
+            filename=submitted_filename or None,
+            note=note,
+            producer='reading_room_ui',
+        )
+        fp_entry = sealed['fingerprint_entry']
+        fp_details = fp_entry.get('details', {})
+        fallback_fp = {
+            'entry_id': fp_entry['entry_id'],
+            'seq': fp_entry['seq'],
+            'timestamp': fp_entry['timestamp'],
+            'fingerprint': sealed['fingerprint'],
+            'spoken_summary': sealed['spoken_summary'],
+            'captured_at': fp_details.get('captured_at', ''),
+            'fingerprinted_seq': sealed['fingerprinted_seq'],
+            'fingerprinted_hash': sealed['fingerprinted_hash'],
+            'record_tag': fp_details.get('record_tag', ''),
+            'current_head_seq': fp_entry['seq'],
+            'current_head_hash': fp_entry['content_hash'],
+            'entries_added_since': 1,
+            'head_verified': True,
+        }
+        produced_fp = {
+            'project_id': cleaned_project_id,
+            'project_title': sealed.get('project_title', cleaned_project_id),
+            'fingerprint': sealed['fingerprint'],
+            'spoken_summary': sealed['spoken_summary'],
+            'fingerprinted_seq': sealed['fingerprinted_seq'],
+            'fingerprinted_hash': sealed['fingerprinted_hash'],
+            'utc_time': fp_details.get('captured_at', ''),
+            'entry': fp_entry,
+            'message': sealed['message'],
+        }
+        return await render_after_saved(
+            request,
+            cleaned_project_id,
+            message=sealed['message'],
+            saved_entry=sealed['seal_entry'],
+            produced_fingerprint=produced_fp,
+            fallback_latest_fingerprint=fallback_fp,
+            fallback_latest_submission=sealed['submission'],
         )
 
     @app.post(

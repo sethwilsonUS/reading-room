@@ -89,6 +89,7 @@ AUTHOR_ONLY_ENTRY_TYPES: frozenset[str] = frozenset({
     'policy_override_recorded',
     'policy_override_revoked',
     'author_action',
+    'submission_seal',
 })
 
 EXPECTED_ENTRY_KEYS: frozenset[str] = frozenset({
@@ -172,6 +173,15 @@ MAX_ATTACHMENT_NOTE = 2_000
 MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
 MAX_ATTACHMENT_META_BYTES = 1 * 1024 * 1024
 
+ALLOWED_SUBMISSION_EXTENSIONS: frozenset[str] = frozenset({'.docx', '.pdf'})
+SUBMISSION_MODES: tuple[str, ...] = ('file_attached', 'no_file_attached')
+MAX_SUBMISSION_BYTES = 50 * 1024 * 1024
+MAX_SUBMISSION_META_BYTES = 1 * 1024 * 1024
+MAX_DISCLOSURE_TEXT = 8_000
+MAX_SUBMISSION_NOTE = 2_000
+BUNDLE_FORMAT_VERSION = 1
+REDACTED_BUNDLE_NOTICE = 'present in the record; content withheld in this bundle; not checkable here'
+
 PROOFREAD_CATEGORIES: tuple[str, ...] = ('spelling', 'grammar', 'punctuation', 'turabian')
 PROOFREAD_CLASSIFICATIONS: tuple[str, ...] = ('adopted', 'rejected', 'rewritten', 'ambiguous')
 DRAFT_FORMATS: tuple[str, ...] = ('docx', 'md', 'txt')
@@ -196,6 +206,7 @@ _EXPORT_SCOPE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$')
 _TOOL_CALL_ARGS_FIELD_RE = re.compile(r'^tool_call\.(0|[1-9][0-9]*)\.args$')
 _CONV_ID_RE = re.compile(r'^conv_[a-f0-9]{24}$')
 _ATT_ID_RE = re.compile(r'^att_[a-f0-9]{24}$')
+_SUB_ID_RE = re.compile(r'^sub_[a-f0-9]{24}$')
 RECORD_EVENT_ENTRY_TYPES: frozenset[str] = frozenset({
     'work_record_enabled',
     'work_record_disabled',
@@ -367,6 +378,21 @@ def validate_attachment_extension(value: Any) -> str:
 def validate_attachment_id(value: Any) -> str:
     if not isinstance(value, str) or not _ATT_ID_RE.fullmatch(value):
         raise ValueError('Invalid evidence attachment identifier (expected att_<24 hex chars>).')
+    return value
+
+
+def validate_submission_extension(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError('Submitted work must be a .docx or .pdf file.')
+    cleaned = value.strip().lower()
+    if cleaned not in ALLOWED_SUBMISSION_EXTENSIONS:
+        raise ValueError('Unsupported submitted file type. Supported extensions: .docx, .pdf.')
+    return cleaned
+
+
+def validate_submission_id(value: Any) -> str:
+    if not isinstance(value, str) or not _SUB_ID_RE.fullmatch(value):
+        raise ValueError('Invalid submission seal identifier (expected sub_<24 hex chars>).')
     return value
 
 
@@ -668,6 +694,44 @@ def validate_entry_semantics(
             raise ValueError("A pre_submission_acknowledgment_revoked entry must carry attestation 'system_recorded'.")
         payload = details if isinstance(details, dict) else {}
         validate_identifier(payload.get('acknowledgment_id'), 'pre-submission acknowledgment')
+    elif strict_author_types and entry_type == 'submission_seal':
+        if actor.kind != 'user':
+            raise ValueError('Sealing a project submission requires a user actor, not an agent.')
+        if category != 'record_event':
+            raise ValueError("A submission_seal entry must belong to category 'record_event'.")
+        if attestation != 'user_attested':
+            raise ValueError("A submission_seal entry must carry attestation 'user_attested'.")
+        payload = details if isinstance(details, dict) else {}
+        validate_submission_id(payload.get('submission_id'))
+        sealed_head_seq = payload.get('sealed_head_seq')
+        if not is_strict_int(sealed_head_seq) or sealed_head_seq < 0:
+            raise ValueError('Submission seal sealed_head_seq must be a non-negative integer.')
+        validate_hex64(payload.get('sealed_head_hash'), 'Sealed work-record head SHA-256')
+        has_file = payload.get('has_submitted_file')
+        if not isinstance(has_file, bool):
+            raise ValueError('Submission seal requires a boolean has_submitted_file flag.')
+        expected_mode = 'file_attached' if has_file else 'no_file_attached'
+        if payload.get('submission_mode') != expected_mode:
+            raise ValueError(f'Submission seal submission_mode must be {expected_mode!r}.')
+        validate_multiline(
+            payload.get('disclosure_text'),
+            'Finalized AI disclosure statement',
+            maximum=MAX_DISCLOSURE_TEXT,
+            required=True,
+        )
+        if 'note' in payload and payload['note'] is not None:
+            validate_multiline(payload['note'], 'Submission note', maximum=MAX_SUBMISSION_NOTE, required=False)
+        if has_file:
+            validate_submission_extension(payload.get('extension'))
+            validate_hex64(payload.get('file_sha256'), 'Submitted file SHA-256')
+            raw_size = payload.get('byte_size')
+            if not is_strict_int(raw_size) or raw_size < 1 or raw_size > MAX_SUBMISSION_BYTES:
+                raise ValueError('Submitted file byte_size must be a valid positive integer.')
+            validate_preserved_line(payload.get('raw_filename'), 'Submitted filename', maximum=255, required=True)
+        else:
+            for forbidden in ('extension', 'file_sha256', 'byte_size', 'raw_filename'):
+                if payload.get(forbidden) is not None:
+                    raise ValueError(f'Submission seal without an attached file cannot specify {forbidden}.')
 
 
 def validate_line(value: Any, label: str, *, maximum: int, required: bool = False) -> str:

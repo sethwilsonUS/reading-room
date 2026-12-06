@@ -1776,6 +1776,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/projects/{project_id}/work-record/export-bundle": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Export Submission Bundle */
+        get: operations["export_submission_bundle_projects__project_id__work_record_export_bundle_get"];
+        put?: never;
+        /** Download Submission Bundle */
+        post: operations["download_submission_bundle_projects__project_id__work_record_export_bundle_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{project_id}/work-record/seal-submission": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Seal Work Record Submission */
+        post: operations["seal_work_record_submission_projects__project_id__work_record_seal_submission_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/projects/{project_id}/work-record/proofread/record": {
         parameters: {
             query?: never;
@@ -3754,6 +3789,41 @@ export interface paths {
         put?: never;
         /** Ui Download Work Record */
         post: operations["ui_download_work_record_post_projects_project_id_work_record_export"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/projects/{project_id}/work-record/export-bundle": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Ui Export Submission Bundle */
+        get: operations["ui_export_submission_bundle_get_projects_project_id_work_record_export_bundle"];
+        put?: never;
+        /** Ui Download Submission Bundle */
+        post: operations["ui_download_submission_bundle_post_projects_project_id_work_record_export_bundle"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/projects/{project_id}/work-record/seal-submission": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Ui Seal Work Record Submission */
+        post: operations["ui_seal_work_record_submission_post_projects_project_id_work_record_seal_submission"];
         delete?: never;
         options?: never;
         head?: never;
@@ -10181,6 +10251,176 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    export_submission_bundle_projects__project_id__work_record_export_bundle_get: {
+        parameters: {
+            query?: {
+                export_scope?: string;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    download_submission_bundle_projects__project_id__work_record_export_bundle_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    seal_work_record_submission_projects__project_id__work_record_seal_submission_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description CSRF token matching the session cookie (required for application/json submissions) */
+                "X-CSRF-Token"?: string;
+            };
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/x-www-form-urlencoded": {
+                    /** @description CSRF token matching the session cookie (required for form submissions) */
+                    csrf: string;
+                    disclosure_text: string;
+                    source_path?: string;
+                    submitted_filename?: string;
+                    submitted_base64?: string;
+                    note?: string;
+                    /** @enum {string} */
+                    no_file?: "true" | "false" | "1" | "0" | "on" | "off" | "yes" | "no" | "";
+                };
+                "application/json": {
+                    /** Fields */
+                    fields: {
+                        disclosure_text: string | string[];
+                        source_path?: string | string[];
+                        submitted_filename?: string | string[];
+                        submitted_base64?: string | string[];
+                        note?: string | string[];
+                        no_file?: ("true" | "false" | "1" | "0" | "on" | "off" | "yes" | "no" | "") | string[];
+                    } & {
+                        [key: string]: string | string[];
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Invalid redaction target, offsets, scope, or deletion confirmation */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": string;
+                };
+            };
+            /** @description CSRF or origin check failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": string;
+                };
+            };
+            /** @description Unknown project or archived conversation */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": string;
+                };
+            };
+            /** @description Tampered Project work record or conversation archive */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": string;
+                };
+            };
+            /** @description Request body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": string;
+                };
+            };
+            /** @description Unsupported request content type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": string;
                 };
             };
         };
@@ -19640,6 +19880,243 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ui_export_submission_bundle_get_projects_project_id_work_record_export_bundle: {
+        parameters: {
+            query?: {
+                export_scope?: string;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": (components["schemas"]["SearchPage"] | components["schemas"]["BooksPage"] | components["schemas"]["BookPage"] | components["schemas"]["ReadPage"] | components["schemas"]["UnitPage"] | components["schemas"]["SelectionPage"] | components["schemas"]["SelectionResolvePage"] | components["schemas"]["CitationPage"] | components["schemas"]["UnitCitationPage"] | components["schemas"]["BibliographyPage"] | components["schemas"]["ReviewPage"] | components["schemas"]["IntakeListPage"] | components["schemas"]["IntakeDetailPage"] | components["schemas"]["TaxonomyPage"] | components["schemas"]["TaxonomyBooksPage"] | components["schemas"]["TaxonomyTermPage"] | components["schemas"]["FocusesPage"] | components["schemas"]["FocusPage"] | components["schemas"]["FocusBooksPage"] | components["schemas"]["MetadataPage"] | components["schemas"]["HistoryPage"] | components["schemas"]["ProjectsPage"] | components["schemas"]["CoursePage"] | components["schemas"]["SeriesPage"] | components["schemas"]["ProjectPage"] | components["schemas"]["QuotationCheckPage"] | components["schemas"]["StatusPage"] | components["schemas"]["EvaluationPage"] | components["schemas"]["IllustrationPage"] | components["schemas"]["ErrorPage"]) | components["schemas"]["UiRedirect"] | components["schemas"]["UiError"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ui_download_submission_bundle_post_projects_project_id_work_record_export_bundle: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Fields */
+                    fields?: {
+                        [key: string]: string | string[];
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": (components["schemas"]["SearchPage"] | components["schemas"]["BooksPage"] | components["schemas"]["BookPage"] | components["schemas"]["ReadPage"] | components["schemas"]["UnitPage"] | components["schemas"]["SelectionPage"] | components["schemas"]["SelectionResolvePage"] | components["schemas"]["CitationPage"] | components["schemas"]["UnitCitationPage"] | components["schemas"]["BibliographyPage"] | components["schemas"]["ReviewPage"] | components["schemas"]["IntakeListPage"] | components["schemas"]["IntakeDetailPage"] | components["schemas"]["TaxonomyPage"] | components["schemas"]["TaxonomyBooksPage"] | components["schemas"]["TaxonomyTermPage"] | components["schemas"]["FocusesPage"] | components["schemas"]["FocusPage"] | components["schemas"]["FocusBooksPage"] | components["schemas"]["MetadataPage"] | components["schemas"]["HistoryPage"] | components["schemas"]["ProjectsPage"] | components["schemas"]["CoursePage"] | components["schemas"]["SeriesPage"] | components["schemas"]["ProjectPage"] | components["schemas"]["QuotationCheckPage"] | components["schemas"]["StatusPage"] | components["schemas"]["EvaluationPage"] | components["schemas"]["IllustrationPage"] | components["schemas"]["ErrorPage"]) | components["schemas"]["UiRedirect"] | components["schemas"]["UiError"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ui_seal_work_record_submission_post_projects_project_id_work_record_seal_submission: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Fields */
+                    fields: {
+                        disclosure_text: string | string[];
+                        source_path?: string | string[];
+                        submitted_filename?: string | string[];
+                        submitted_base64?: string | string[];
+                        note?: string | string[];
+                        no_file?: ("true" | "false" | "1" | "0" | "on" | "off" | "yes" | "no" | "") | string[];
+                    } & {
+                        [key: string]: string | string[];
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": (components["schemas"]["SearchPage"] | components["schemas"]["BooksPage"] | components["schemas"]["BookPage"] | components["schemas"]["ReadPage"] | components["schemas"]["UnitPage"] | components["schemas"]["SelectionPage"] | components["schemas"]["SelectionResolvePage"] | components["schemas"]["CitationPage"] | components["schemas"]["UnitCitationPage"] | components["schemas"]["BibliographyPage"] | components["schemas"]["ReviewPage"] | components["schemas"]["IntakeListPage"] | components["schemas"]["IntakeDetailPage"] | components["schemas"]["TaxonomyPage"] | components["schemas"]["TaxonomyBooksPage"] | components["schemas"]["TaxonomyTermPage"] | components["schemas"]["FocusesPage"] | components["schemas"]["FocusPage"] | components["schemas"]["FocusBooksPage"] | components["schemas"]["MetadataPage"] | components["schemas"]["HistoryPage"] | components["schemas"]["ProjectsPage"] | components["schemas"]["CoursePage"] | components["schemas"]["SeriesPage"] | components["schemas"]["ProjectPage"] | components["schemas"]["QuotationCheckPage"] | components["schemas"]["StatusPage"] | components["schemas"]["EvaluationPage"] | components["schemas"]["IllustrationPage"] | components["schemas"]["ErrorPage"]) | components["schemas"]["UiRedirect"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": (components["schemas"]["SearchPage"] | components["schemas"]["BooksPage"] | components["schemas"]["BookPage"] | components["schemas"]["ReadPage"] | components["schemas"]["UnitPage"] | components["schemas"]["SelectionPage"] | components["schemas"]["SelectionResolvePage"] | components["schemas"]["CitationPage"] | components["schemas"]["UnitCitationPage"] | components["schemas"]["BibliographyPage"] | components["schemas"]["ReviewPage"] | components["schemas"]["IntakeListPage"] | components["schemas"]["IntakeDetailPage"] | components["schemas"]["TaxonomyPage"] | components["schemas"]["TaxonomyBooksPage"] | components["schemas"]["TaxonomyTermPage"] | components["schemas"]["FocusesPage"] | components["schemas"]["FocusPage"] | components["schemas"]["FocusBooksPage"] | components["schemas"]["MetadataPage"] | components["schemas"]["HistoryPage"] | components["schemas"]["ProjectsPage"] | components["schemas"]["CoursePage"] | components["schemas"]["SeriesPage"] | components["schemas"]["ProjectPage"] | components["schemas"]["QuotationCheckPage"] | components["schemas"]["StatusPage"] | components["schemas"]["EvaluationPage"] | components["schemas"]["IllustrationPage"] | components["schemas"]["ErrorPage"]) | components["schemas"]["UiRedirect"] | components["schemas"]["UiError"];
+                };
+            };
+            /** @description Request body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unsupported request content type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
                 };
             };
         };

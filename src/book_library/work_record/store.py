@@ -51,6 +51,14 @@ from .conversations import (
     validate_link_note,
     validate_source_path_string,
 )
+from .bundle import (
+    BUNDLE_HTML_FILENAME,
+    BUNDLE_MANIFEST_FILENAME,
+    BUNDLE_MARKDOWN_FILENAME,
+    build_bundle_contents,
+    build_bundle_zip_bytes,
+    safe_bundle_filename,
+)
 from .export import is_entry_chain_tampered, render_html, render_markdown, safe_export_filename, summarize_entries
 from .fingerprint import (
     FINGERPRINT_FORMAT_VERSION,
@@ -91,6 +99,19 @@ from .proofreading import (
     validate_json_depth_and_utf8,
     validate_snapshot_id,
 )
+from .submission import (
+    ArchivedSubmission,
+    SUBMISSIONS_DIRNAME,
+    SUBMISSION_META_FILENAME,
+    SUBMISSION_RAW_FILENAME,
+    SubmissionNotFoundError,
+    derive_submission_seals,
+    read_submission_source_file,
+    submission_id_from_uuid,
+    validate_disclosure_text,
+    validate_submission_note,
+    validate_submitted_upload,
+)
 from .models import (
     Actor,
     ExportContext,
@@ -100,7 +121,11 @@ from .models import (
     MAX_ATTACHMENT_META_BYTES,
     MAX_ATTACHMENT_SOURCE_LABEL,
     MAX_DESCRIPTION,
+    MAX_DISCLOSURE_TEXT,
     MAX_DRAFT_BYTES,
+    MAX_SUBMISSION_BYTES,
+    MAX_SUBMISSION_META_BYTES,
+    MAX_SUBMISSION_NOTE,
     MAX_SUMMARY,
     MAX_TOOL,
     MAX_WORK_NOTE_COMMENT,
@@ -125,6 +150,8 @@ from .models import (
     validate_multiline,
     validate_preserved_line,
     validate_producer,
+    validate_submission_extension,
+    validate_submission_id,
     validate_timestamp,
     validate_work_note_category,
 )
@@ -1522,6 +1549,53 @@ class WorkRecordStore:
                 raise ValueError('Invalid evidence attachment archive path.')
         return att_dir
 
+    def _fsync_submission_dirs(self, sub_project_dir: Path) -> None:
+        """Flush submission archive roots and project directory to stable storage."""
+        self._ensure_store_ready(allow_pre_upgrade=False)
+        sub_root = sub_project_dir.parent
+        root_fp = _dir_fingerprint((sub_root, sub_root.parent))
+        if _ready_marker_state(sub_root, root_fp, 'Submission archive directory') != 'valid':
+            self._sync_child_dir_ready(sub_root, 'Submission archive directory')
+        proj_fp = _dir_fingerprint((sub_project_dir, sub_root))
+        if _ready_marker_state(sub_project_dir, proj_fp, 'Project submission archive directory') != 'valid':
+            self._sync_child_dir_ready(sub_project_dir, 'Project submission archive directory')
+        _fsync_dir(sub_project_dir)
+
+    def _submissions_root(self) -> Path:
+        _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
+        sub_root = self.base_dir / SUBMISSIONS_DIRNAME
+        _assert_ordinary_dir(sub_root, 'Submission archive directory')
+        if self.base_dir.exists():
+            resolved_base = self.base_dir.resolve()
+            resolved_root = (resolved_base / SUBMISSIONS_DIRNAME).resolve()
+            if resolved_root.parent != resolved_base:
+                raise ValueError('Invalid submission archive directory path.')
+        return sub_root
+
+    def _submissions_project_dir(self, record_id: str) -> Path:
+        cleaned = validate_identifier(record_id, 'record')
+        sub_root = self._submissions_root()
+        proj_dir = sub_root / cleaned
+        _assert_ordinary_dir(proj_dir, 'Project submission archive directory')
+        if sub_root.exists():
+            resolved_root = sub_root.resolve()
+            resolved_child = (resolved_root / cleaned).resolve()
+            if resolved_child.parent != resolved_root:
+                raise ValueError('Invalid project submission archive directory path.')
+        return proj_dir
+
+    def _submission_dir(self, record_id: str, submission_id: str) -> Path:
+        cleaned_sid = validate_submission_id(submission_id)
+        proj_dir = self._submissions_project_dir(record_id)
+        sub_dir = proj_dir / cleaned_sid
+        _assert_ordinary_dir(sub_dir, 'Archived submission directory')
+        if proj_dir.exists():
+            resolved_proj = proj_dir.resolve()
+            resolved_child = (resolved_proj / cleaned_sid).resolve()
+            if resolved_child.parent != resolved_proj:
+                raise ValueError('Invalid submission archive path.')
+        return sub_dir
+
     def _conversations_root(self) -> Path:
         _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
         conv_root = self.base_dir / CONVERSATIONS_DIRNAME
@@ -1677,6 +1751,10 @@ class WorkRecordStore:
     def _read_attachments_synchronized(self, record_id: str, reader: Callable[[Path], _T]) -> _T:
         """Read ``_attachments/<record_id>/`` safely against concurrent first-attach lock creation."""
         return self._read_dir_synchronized(self._attachments_project_dir(record_id), reader)
+
+    def _read_submissions_synchronized(self, record_id: str, reader: Callable[[Path], _T]) -> _T:
+        """Read ``_submissions/<record_id>/`` safely against concurrent first-seal lock creation."""
+        return self._read_dir_synchronized(self._submissions_project_dir(record_id), reader)
 
     def _read_chain_only_synchronized(self, record_id: str, record_dir: Path) -> tuple[VerificationResult, list[WorkRecordEntry]]:
         """Read a record's hash chain safely against concurrent first-append lock creation."""
@@ -2250,6 +2328,317 @@ class WorkRecordStore:
             )
         return meta, raw_bytes, None, ''
 
+    def _inspect_submission_archive(
+        self,
+        record_id: str,
+        submission_id: str,
+        *,
+        expected_sha256: str | None = None,
+        expected_byte_size: int | None = None,
+        expected_seal_seq: int | None = None,
+        expected_seal_entry_id: str | None = None,
+        expected_sealed_head_seq: int | None = None,
+        expected_sealed_head_hash: str | None = None,
+        expected_extension: str | None = None,
+        expected_raw_filename: str | None = None,
+        expected_disclosure_text: str | None = None,
+        expected_note: str | None = None,
+        expected_sealed_at: str | None = None,
+    ) -> tuple[ArchivedSubmission | None, bytes | None, str | None, str]:
+        """Verify an archived submitted file directory on disk without mutating anything."""
+        try:
+            cleaned_record_id = validate_identifier(record_id, 'record')
+            cleaned_sid = validate_submission_id(submission_id)
+            sub_dir = self._submission_dir(cleaned_record_id, cleaned_sid)
+            sub_dir_st = _lstat_optional(sub_dir)
+        except (OSError, ValueError) as exc:
+            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+            return None, None, 'submission_archive_corrupt', detail
+
+        if sub_dir_st is None:
+            return (
+                None,
+                None,
+                'missing_submission_archive',
+                f'Archived submission file for {cleaned_sid!r} is missing.',
+            )
+
+        raw_path = sub_dir / SUBMISSION_RAW_FILENAME
+        meta_path = sub_dir / SUBMISSION_META_FILENAME
+        try:
+            _assert_ordinary_file(raw_path, 'Archived submission file')
+            _assert_ordinary_file(meta_path, 'Archived submission metadata')
+        except (OSError, ValueError) as exc:
+            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+            return None, None, 'submission_archive_corrupt', detail
+
+        try:
+            raw_bytes = _read_ordinary_bytes(
+                raw_path,
+                'Archived submission file',
+                max_bytes=MAX_SUBMISSION_BYTES,
+            )
+        except FileNotFoundError:
+            return (
+                None,
+                None,
+                'missing_submission_archive',
+                f'Archived submission file for {cleaned_sid!r} is missing.',
+            )
+        except _ArchiveSizeExceededError as exc:
+            return (
+                None,
+                None,
+                'submission_size_mismatch',
+                f'Archived submission {cleaned_sid!r} failed size check: {exc}',
+            )
+        except (OSError, ValueError) as exc:
+            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+            return (
+                None,
+                None,
+                'submission_archive_corrupt',
+                f'Could not read archived submission {cleaned_sid!r} ({detail}).',
+            )
+
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        actual_size = len(raw_bytes)
+
+        try:
+            meta_raw = _read_ordinary_bytes(
+                meta_path,
+                'Archived submission metadata',
+                max_bytes=MAX_SUBMISSION_META_BYTES,
+            )
+            meta_obj = parse_strict_json(meta_raw.decode('utf-8'))
+            meta = ArchivedSubmission.from_dict(meta_obj)
+        except FileNotFoundError:
+            return (
+                None,
+                raw_bytes,
+                'submission_archive_corrupt',
+                f'Archived metadata file for submission {cleaned_sid!r} is missing.',
+            )
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+            return (
+                None,
+                raw_bytes,
+                'submission_archive_corrupt',
+                f'Archived metadata for submission {cleaned_sid!r} is invalid: {detail}',
+            )
+
+        if meta.submission_id != cleaned_sid or meta.record_id != cleaned_record_id:
+            return (
+                meta,
+                raw_bytes,
+                'submission_archive_corrupt',
+                f'Archived submission metadata does not match {cleaned_record_id!r}/{cleaned_sid!r}.',
+            )
+        if actual_sha != meta.file_sha256:
+            return (
+                meta,
+                raw_bytes,
+                'submission_hash_mismatch',
+                f'Archived submission file {cleaned_sid!r} does not match its recorded SHA-256 digest.',
+            )
+        if actual_size != meta.byte_size:
+            return (
+                meta,
+                raw_bytes,
+                'submission_size_mismatch',
+                f'Archived submission file byte size for {cleaned_sid!r} does not match its recorded metadata.',
+            )
+        if expected_sha256 is not None and actual_sha != expected_sha256:
+            return (
+                meta,
+                raw_bytes,
+                'submission_hash_mismatch',
+                f'Archived submission file {cleaned_sid!r} does not match its chained work-record SHA-256 digest.',
+            )
+        if expected_byte_size is not None and actual_size != expected_byte_size:
+            return (
+                meta,
+                raw_bytes,
+                'submission_size_mismatch',
+                f'Archived submission file byte size for {cleaned_sid!r} does not match its chained work-record entry.',
+            )
+        if expected_seal_seq is not None and meta.seal_seq != expected_seal_seq:
+            return (
+                meta,
+                raw_bytes,
+                'submission_meta_mismatch',
+                f'Archived submission seal_seq for {cleaned_sid!r} does not match its chained work-record entry.',
+            )
+        if expected_seal_entry_id and meta.seal_entry_id != expected_seal_entry_id:
+            return (
+                meta,
+                raw_bytes,
+                'submission_meta_mismatch',
+                f'Archived submission seal_entry_id for {cleaned_sid!r} does not match its chained work-record entry.',
+            )
+        if expected_sealed_head_seq is not None and meta.sealed_head_seq != expected_sealed_head_seq:
+            return (
+                meta,
+                raw_bytes,
+                'submission_meta_mismatch',
+                f'Archived submission sealed_head_seq for {cleaned_sid!r} does not match its chained work-record entry.',
+            )
+        if expected_sealed_head_hash and meta.sealed_head_hash != expected_sealed_head_hash:
+            return (
+                meta,
+                raw_bytes,
+                'submission_meta_mismatch',
+                f'Archived submission sealed_head_hash for {cleaned_sid!r} does not match its chained work-record entry.',
+            )
+        if expected_extension and meta.extension != expected_extension:
+            return (
+                meta,
+                raw_bytes,
+                'submission_meta_mismatch',
+                f'Archived submission extension for {cleaned_sid!r} does not match its chained work-record entry.',
+            )
+        if expected_raw_filename and meta.raw_filename != expected_raw_filename:
+            return (
+                meta,
+                raw_bytes,
+                'submission_meta_mismatch',
+                f'Archived submission filename for {cleaned_sid!r} does not match its chained work-record entry.',
+            )
+        if expected_disclosure_text is not None and meta.disclosure_text != expected_disclosure_text:
+            return (
+                meta,
+                raw_bytes,
+                'submission_meta_mismatch',
+                f'Archived submission disclosure_text for {cleaned_sid!r} does not match its chained work-record entry.',
+            )
+        if expected_note is not None and meta.note != expected_note:
+            return (
+                meta,
+                raw_bytes,
+                'submission_meta_mismatch',
+                f'Archived submission note for {cleaned_sid!r} does not match its chained work-record entry.',
+            )
+        if expected_sealed_at and meta.sealed_at != expected_sealed_at:
+            return (
+                meta,
+                raw_bytes,
+                'submission_meta_mismatch',
+                f'Archived submission timestamp for {cleaned_sid!r} does not match its chained work-record entry.',
+            )
+        return meta, raw_bytes, None, ''
+
+    def _verify_referenced_submissions(
+        self,
+        record_id: str,
+        entries: list[WorkRecordEntry],
+    ) -> list[VerificationIssue]:
+        issues: list[VerificationIssue] = []
+        to_check: list[
+            tuple[int, str, str, int, str, int, str, str, str, str, str, str]
+        ] = []
+        seen_sub_ids: set[str] = set()
+
+        for entry in entries:
+            if entry.entry_type != 'submission_seal':
+                continue
+            details = entry.details
+            try:
+                if entry.actor.kind != 'user':
+                    raise ValueError('submission_seal actor must be user.')
+                if entry.category != 'record_event':
+                    raise ValueError('submission_seal category must be record_event.')
+                if entry.attestation != 'user_attested':
+                    raise ValueError('submission_seal attestation must be user_attested.')
+                sid = validate_submission_id(details.get('submission_id'))
+                if sid in seen_sub_ids:
+                    raise ValueError(f'duplicate submission_id {sid!r}.')
+                seen_sub_ids.add(sid)
+                sealed_head_seq = details.get('sealed_head_seq')
+                if not is_strict_int(sealed_head_seq) or sealed_head_seq != entry.seq - 1:
+                    raise ValueError('sealed_head_seq does not match preceding entry sequence.')
+                sealed_head_hash = validate_hex64(details.get('sealed_head_hash'), 'Sealed pre-seal head SHA-256')
+                if sealed_head_hash != entry.prev_hash:
+                    raise ValueError('sealed_head_hash does not match preceding entry hash.')
+                has_file = details.get('has_submitted_file')
+                if not isinstance(has_file, bool):
+                    raise ValueError('has_submitted_file must be a boolean.')
+                expected_mode = 'file_attached' if has_file else 'no_file_attached'
+                if details.get('submission_mode') != expected_mode:
+                    raise ValueError(f'submission_mode must be {expected_mode!r}.')
+                disclosure_text = validate_disclosure_text(details.get('disclosure_text'))
+                note_text = validate_submission_note(details.get('note'))
+                if has_file:
+                    ext = validate_submission_extension(details.get('extension'))
+                    sha = validate_hex64(details.get('file_sha256'), 'Submitted file SHA-256')
+                    byte_size = details.get('byte_size')
+                    if not is_strict_int(byte_size) or byte_size < 1 or byte_size > MAX_SUBMISSION_BYTES:
+                        raise ValueError('invalid byte_size.')
+                    raw_fn = validate_preserved_line(details.get('raw_filename'), 'Submitted filename', maximum=255, required=True)
+                    to_check.append((
+                        entry.seq,
+                        sid,
+                        sha,
+                        byte_size,
+                        entry.entry_id,
+                        sealed_head_seq,
+                        sealed_head_hash,
+                        ext,
+                        raw_fn,
+                        disclosure_text,
+                        note_text,
+                        entry.timestamp,
+                    ))
+            except ValueError as exc:
+                issues.append(
+                    VerificationIssue(
+                        code='invalid_submission_seal',
+                        message=f'Submission seal entry #{entry.seq} is malformed: {exc}',
+                        seq=entry.seq,
+                    )
+                )
+
+        if not to_check:
+            return issues
+
+        def _check_all(_sub_root: Path) -> list[VerificationIssue]:
+            archive_issues: list[VerificationIssue] = []
+            for (
+                seq,
+                sid,
+                exp_sha,
+                exp_size,
+                exp_entry_id,
+                exp_head_seq,
+                exp_head_hash,
+                exp_ext,
+                exp_fn,
+                exp_disclosure,
+                exp_note,
+                exp_sealed_at,
+            ) in to_check:
+                _, _, code, message = self._inspect_submission_archive(
+                    record_id,
+                    sid,
+                    expected_sha256=exp_sha,
+                    expected_byte_size=exp_size,
+                    expected_seal_seq=seq,
+                    expected_seal_entry_id=exp_entry_id,
+                    expected_sealed_head_seq=exp_head_seq,
+                    expected_sealed_head_hash=exp_head_hash,
+                    expected_extension=exp_ext,
+                    expected_raw_filename=exp_fn,
+                    expected_disclosure_text=exp_disclosure,
+                    expected_note=exp_note,
+                    expected_sealed_at=exp_sealed_at,
+                )
+                if code is not None:
+                    archive_issues.append(VerificationIssue(code=code, message=message, seq=seq))
+            return archive_issues
+
+        issues.extend(self._read_submissions_synchronized(record_id, _check_all))
+        return issues
+
     _STRUCTURED_WORK_NOTE_KEYS: frozenset[str] = frozenset({
         'note_id',
         'note_date',
@@ -2797,8 +3186,9 @@ class WorkRecordStore:
         conv_issues, conv_cache = self._verify_referenced_conversations_with_cache(parsed)
         att_issues, att_cache = self._verify_referenced_attachments_with_cache(record_id, parsed)
         snap_issues = self._verify_referenced_snapshots(parsed)
+        sub_issues = self._verify_referenced_submissions(record_id, parsed)
         redaction_issues = self._verify_active_redactions(record_id, parsed, conv_cache, att_cache)
-        extra_issues = work_note_issues + conv_issues + att_issues + snap_issues + redaction_issues
+        extra_issues = work_note_issues + conv_issues + att_issues + snap_issues + sub_issues + redaction_issues
         if extra_issues:
             all_issues = result.issues + tuple(extra_issues)
             result = VerificationResult(
@@ -3444,6 +3834,27 @@ class WorkRecordStore:
         }
         notes_state = derive_work_notes(parsed)
         redaction_state = derive_redactions(parsed)
+        sub_state = derive_submission_seals(parsed)
+        sub_issues_by_seq = {
+            issue.seq: issue.message
+            for issue in result.issues
+            if issue.seq is not None and (
+                issue.code == 'invalid_submission_seal'
+                or issue.code.startswith(('submission_', 'missing_submission_'))
+            )
+        }
+        enriched_submissions: list[dict[str, Any]] = []
+        for sub_item in sub_state['submissions']:
+            copy_item = dict(sub_item)
+            sub_err = sub_issues_by_seq.get(sub_item['seq'])
+            if sub_err:
+                copy_item['archive_verified'] = False
+                copy_item['integrity_error'] = sub_err
+            else:
+                copy_item['archive_verified'] = True
+                copy_item['integrity_error'] = ''
+            enriched_submissions.append(copy_item)
+        latest_submission = enriched_submissions[-1] if enriched_submissions else None
         return {
             'record_id': cleaned,
             'verification': result.to_dict(),
@@ -3474,6 +3885,8 @@ class WorkRecordStore:
             'redactions': redaction_state['active'],
             'redaction_history': redaction_state['history'],
             'export_scopes': redaction_state['export_scopes'],
+            'submissions': enriched_submissions,
+            'latest_submission': latest_submission,
             'has_record_files': has_record_files,
             'entries': [entry.to_dict() for entry in parsed],
         }
@@ -3538,6 +3951,11 @@ class WorkRecordStore:
                 f"Entry type {cleaned_entry_type!r} cannot be recorded via append(); "
                 'use attach_evidence() or unlink_evidence() instead.'
             )
+        if cleaned_entry_type == 'submission_seal':
+            raise ValueError(
+                "Entry type 'submission_seal' cannot be recorded via append(); "
+                'use seal_submission() instead.'
+            )
         record_dir = self._record_dir(cleaned)
         with self._write_lock(record_dir):
             verification, parsed = self._recover_pending_unlocked(cleaned, record_dir)
@@ -3572,6 +3990,11 @@ class WorkRecordStore:
                 raise ValueError(
                     f"Entry type {cleaned_entry_type!r} cannot be recorded via append_batch(); "
                     'use redact_entry(), redact_conversation_turn(), or remove_redaction() instead.'
+                )
+            if cleaned_entry_type == 'submission_seal':
+                raise ValueError(
+                    "Entry type 'submission_seal' cannot be recorded via append_batch(); "
+                    'use seal_submission() instead.'
                 )
         record_dir = self._record_dir(cleaned)
         with self._write_lock(record_dir):
@@ -4840,6 +5263,351 @@ class WorkRecordStore:
             raise AttachmentNotFoundError(f'Archived evidence attachment {cleaned_aid!r} was not found.')
         if code is not None or meta is None or raw_bytes is None:
             raise WorkRecordIntegrityError(msg or f'Archived evidence attachment {cleaned_aid!r} failed verification.')
+        return meta, raw_bytes
+
+    def seal_submission(
+        self,
+        record_id: str,
+        *,
+        disclosure_text: str,
+        source_path: Path | str | None = None,
+        file_bytes: bytes | None = None,
+        filename: str | None = None,
+        note: str = '',
+        actor: Actor | dict[str, Any] | None = None,
+        producer: str = 'work_record',
+        timestamp: str | None = None,
+        max_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        """Archive an optional submitted ``.docx``/``.pdf``, seal the record, and mint a post-seal fingerprint."""
+        cleaned_record_id = validate_identifier(record_id, 'record')
+        resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
+        if resolved_actor.kind != 'user':
+            raise ValueError('Sealing a project submission requires a user actor, not an agent.')
+        cleaned_producer = validate_producer(producer)
+        cleaned_disclosure = validate_disclosure_text(disclosure_text)
+        cleaned_note = validate_submission_note(note)
+        cleaned_timestamp = (
+            validate_timestamp(timestamp, 'Submission seal timestamp') if timestamp is not None else None
+        )
+
+        has_source_path = source_path is not None and str(source_path).strip() != ''
+        if has_source_path and file_bytes is not None:
+            raise ValueError('Provide either a submitted file path or uploaded file bytes, not both.')
+
+        raw_bytes: bytes | None = None
+        file_sha256: str | None = None
+        recorded_source_path = ''
+        raw_filename: str | None = None
+        extension: str | None = None
+        has_submitted_file = False
+
+        if has_source_path:
+            assert source_path is not None
+            raw_bytes, file_sha256, recorded_source_path, raw_filename, extension = read_submission_source_file(
+                source_path,
+                max_bytes=max_bytes,
+            )
+            has_submitted_file = True
+        elif file_bytes is not None:
+            if not isinstance(filename, str) or not filename.strip():
+                raise ValueError('Uploaded submitted work requires a filename ending in .docx or .pdf.')
+            raw_bytes, file_sha256, raw_filename, extension = validate_submitted_upload(
+                file_bytes,
+                filename,
+                max_bytes=max_bytes,
+            )
+            has_submitted_file = True
+
+        sub_id = submission_id_from_uuid(uuid.uuid4().hex)
+        seal_entry_id = f'entry_{uuid.uuid4().hex[:16]}'
+        fp_entry_id = f'entry_{uuid.uuid4().hex[:16]}'
+        while fp_entry_id == seal_entry_id:
+            fp_entry_id = f'entry_{uuid.uuid4().hex[:16]}'
+        seal_ts = cleaned_timestamp or utc_now()
+        submission_mode: Literal['file_attached', 'no_file_attached'] = (
+            'file_attached' if has_submitted_file else 'no_file_attached'
+        )
+
+        record_dir = self._record_dir(cleaned_record_id)
+        _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
+        _assert_ordinary_dir(record_dir, 'Work-record directory')
+
+        sub_dir: Path | None = None
+        archived: ArchivedSubmission | None = None
+        append_attempted = False
+
+        try:
+            with self._write_lock(record_dir):
+                verification, parsed = self._recover_pending_unlocked(cleaned_record_id, record_dir)
+                if not verification.valid:
+                    first_msg = (
+                        verification.issues[0].message
+                        if verification.issues
+                        else 'Hash-chain verification failed.'
+                    )
+                    raise WorkRecordIntegrityError(
+                        f'Cannot seal submission on tampered work record {cleaned_record_id!r}: {first_msg}',
+                        verification=verification,
+                    )
+
+                pre_seal_seq = verification.head_seq
+                pre_seal_hash = verification.head_hash
+                seal_seq = pre_seal_seq + 1
+
+                if has_submitted_file:
+                    assert raw_bytes is not None
+                    assert file_sha256 is not None
+                    assert raw_filename is not None
+                    assert extension is not None
+                    archived = ArchivedSubmission(
+                        schema_version=SCHEMA_VERSION,
+                        submission_id=sub_id,
+                        record_id=cleaned_record_id,
+                        sealed_at=seal_ts,
+                        seal_seq=seal_seq,
+                        seal_entry_id=seal_entry_id,
+                        sealed_head_seq=pre_seal_seq,
+                        sealed_head_hash=pre_seal_hash,
+                        has_submitted_file=True,
+                        submission_mode='file_attached',
+                        extension=extension,
+                        file_sha256=file_sha256,
+                        byte_size=len(raw_bytes),
+                        raw_filename=raw_filename,
+                        source_path=recorded_source_path,
+                        disclosure_text=cleaned_disclosure,
+                        note=cleaned_note,
+                        archived_at=seal_ts,
+                    )
+                    sub_project_dir = self._submissions_project_dir(cleaned_record_id)
+                    sub_dir = self._submission_dir(cleaned_record_id, sub_id)
+                    with self._write_lock(sub_project_dir):
+                        sub_project_dir.mkdir(parents=True, exist_ok=True)
+                        _assert_ordinary_dir(sub_project_dir, 'Project submission archive directory')
+                        if _lstat_optional(sub_dir) is not None:
+                            raise ValueError(f'Archived submission {sub_id!r} already exists.')
+                        staging_dir = sub_project_dir / f'.staging-{sub_id}-{uuid.uuid4().hex[:8]}'
+                        staging_dir.mkdir(mode=0o700)
+                        try:
+                            staged_raw = staging_dir / SUBMISSION_RAW_FILENAME
+                            staged_meta = staging_dir / SUBMISSION_META_FILENAME
+                            raw_fd = _open_ordinary_file(
+                                staged_raw,
+                                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                                'Staged submission file',
+                                mode=0o600,
+                            )
+                            with os.fdopen(raw_fd, 'wb') as raw_stream:
+                                os.fchmod(raw_stream.fileno(), 0o600)
+                                raw_stream.write(raw_bytes)
+                                raw_stream.flush()
+                                os.fsync(raw_stream.fileno())
+                            meta_fd = _open_ordinary_file(
+                                staged_meta,
+                                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                                'Staged submission metadata',
+                                mode=0o600,
+                            )
+                            with os.fdopen(meta_fd, 'w', encoding='utf-8') as meta_stream:
+                                os.fchmod(meta_stream.fileno(), 0o600)
+                                json.dump(archived.to_dict(), meta_stream, ensure_ascii=False, indent=2, sort_keys=True)
+                                meta_stream.write('\n')
+                                meta_stream.flush()
+                                os.fsync(meta_stream.fileno())
+                            _fsync_dir(staging_dir)
+                            os.rename(staging_dir, sub_dir)
+                            self._fsync_submission_dirs(sub_project_dir)
+                        finally:
+                            if _lstat_optional(staging_dir) is not None:
+                                shutil.rmtree(staging_dir, ignore_errors=True)
+
+                seal_details: dict[str, Any] = {
+                    'submission_id': sub_id,
+                    'sealed_head_seq': pre_seal_seq,
+                    'sealed_head_hash': pre_seal_hash,
+                    'has_submitted_file': has_submitted_file,
+                    'submission_mode': submission_mode,
+                    'disclosure_text': cleaned_disclosure,
+                }
+                if cleaned_note:
+                    seal_details['note'] = cleaned_note
+                if has_submitted_file:
+                    assert extension is not None
+                    assert file_sha256 is not None
+                    assert raw_bytes is not None
+                    assert raw_filename is not None
+                    seal_details['extension'] = extension
+                    seal_details['file_sha256'] = file_sha256
+                    seal_details['byte_size'] = len(raw_bytes)
+                    seal_details['raw_filename'] = raw_filename
+                    if recorded_source_path:
+                        seal_details['source_path'] = recorded_source_path
+                    seal_details['archived_at'] = seal_ts
+                    summary_text = (
+                        f'Sealed submission ({raw_filename}, SHA-256 {file_sha256[:12]}…) '
+                        f'at record sequence #{pre_seal_seq}.'
+                    )
+                else:
+                    summary_text = (
+                        f'Sealed submission without an attached file at record sequence #{pre_seal_seq}.'
+                    )
+                if len(summary_text) > MAX_SUMMARY:
+                    summary_text = summary_text[: MAX_SUMMARY - 1].rstrip() + '…'
+
+                seal_candidate = build_entry(
+                    record_id=cleaned_record_id,
+                    seq=seal_seq,
+                    prev_hash=pre_seal_hash,
+                    actor=resolved_actor,
+                    entry_type='submission_seal',
+                    summary=summary_text,
+                    category='record_event',
+                    details=seal_details,
+                    producer=cleaned_producer,
+                    attestation='user_attested',
+                    timestamp=seal_ts,
+                    entry_id=seal_entry_id,
+                )
+
+                fp_ts = cleaned_timestamp if cleaned_timestamp is not None else utc_now()
+                utc_time = format_utc_fingerprint_time(fp_ts)
+                record_tag = compute_record_tag(cleaned_record_id)
+                fingerprint_str = format_record_fingerprint(
+                    record_tag=record_tag,
+                    head_seq=seal_candidate.seq,
+                    head_hash=seal_candidate.content_hash,
+                    timestamp=utc_time,
+                )
+                spoken_summary = format_spoken_summary(head_seq=seal_candidate.seq, utc_time=utc_time)
+                fp_details: dict[str, Any] = {
+                    'fingerprint': fingerprint_str,
+                    'format_version': FINGERPRINT_FORMAT_VERSION,
+                    'record_tag': record_tag,
+                    'fingerprinted_seq': seal_candidate.seq,
+                    'fingerprinted_hash': seal_candidate.content_hash,
+                    'captured_at': utc_time,
+                    'spoken_summary': spoken_summary,
+                    'delivery_claimed': False,
+                    'submission_id': sub_id,
+                    'seal_seq': seal_candidate.seq,
+                }
+                fp_candidate = build_entry(
+                    record_id=cleaned_record_id,
+                    seq=seal_candidate.seq + 1,
+                    prev_hash=seal_candidate.content_hash,
+                    actor=resolved_actor,
+                    entry_type='record_fingerprint_shared',
+                    summary=f'Produced post-seal Record fingerprint for sequence #{seal_candidate.seq} ({utc_time}).',
+                    category='record_event',
+                    details=fp_details,
+                    producer=cleaned_producer,
+                    attestation='system_recorded',
+                    timestamp=fp_ts,
+                    entry_id=fp_entry_id,
+                )
+
+                prebuilt = [seal_candidate, fp_candidate]
+                batch_payload = {
+                    'schema_version': SCHEMA_VERSION,
+                    'entries': [item.to_dict() for item in prebuilt],
+                }
+                validate_json_depth_and_utf8(batch_payload, 'Work-record pending batch journal')
+                serialized_batch = (json.dumps(batch_payload, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
+                if len(serialized_batch) > MAX_BATCH_PENDING_BYTES:
+                    raise ValueError(
+                        f'Work-record pending batch journal exceeds maximum of {MAX_BATCH_PENDING_BYTES:,} bytes.'
+                    )
+                batch_pending_path = record_dir / BATCH_PENDING_FILENAME
+                _atomic_write_json(batch_pending_path, batch_payload)
+                append_attempted = True
+
+                cur_verification = verification
+                cur_parsed = list(parsed)
+                written: list[WorkRecordEntry] = []
+                for candidate in prebuilt:
+                    entry = self._append_entry_unlocked(
+                        cleaned_record_id,
+                        record_dir,
+                        cur_verification,
+                        cur_parsed,
+                        actor=candidate.actor,
+                        entry_type=candidate.entry_type,
+                        summary=candidate.summary,
+                        category=candidate.category,
+                        details=candidate.details,
+                        producer=candidate.producer,
+                        attestation=candidate.attestation,
+                        timestamp=candidate.timestamp,
+                        entry_id=candidate.entry_id,
+                    )
+                    written.append(entry)
+                    cur_parsed.append(entry)
+                    cur_verification = VerificationResult(
+                        record_id=cleaned_record_id,
+                        valid=True,
+                        status='valid',
+                        entry_count=entry.seq,
+                        head_seq=entry.seq,
+                        head_hash=entry.content_hash,
+                        issues=(),
+                    )
+                batch_pending_path.unlink(missing_ok=True)
+                _fsync_dir(record_dir)
+        except Exception:
+            if sub_dir is not None and _lstat_optional(sub_dir) is not None:
+                if not append_attempted:
+                    shutil.rmtree(sub_dir, ignore_errors=True)
+                else:
+                    definitive_no_commit = False
+                    try:
+                        has_pending = (
+                            _lstat_optional(record_dir / PENDING_FILENAME) is not None
+                            or _lstat_optional(record_dir / BATCH_PENDING_FILENAME) is not None
+                        )
+                        log_path = record_dir / LOG_FILENAME
+                        if not has_pending:
+                            has_log, raw_log = _read_optional_ordinary_bytes(log_path, 'Work-record log file')
+                            if not has_log or sub_id.encode('utf-8') not in (raw_log or b''):
+                                definitive_no_commit = True
+                    except OSError:
+                        definitive_no_commit = False
+                    if definitive_no_commit:
+                        shutil.rmtree(sub_dir, ignore_errors=True)
+            raise
+
+        seal_entry_obj, fp_entry_obj = written
+        derived = derive_submission_seals([seal_entry_obj, fp_entry_obj])
+        latest_sub = dict(derived['latest_submission']) if derived['latest_submission'] else {}
+        latest_sub['archive_verified'] = True
+        latest_sub['integrity_error'] = ''
+        return {
+            'record_id': cleaned_record_id,
+            'submission_id': sub_id,
+            'submission': latest_sub,
+            'archived_submission': archived.to_dict() if archived is not None else None,
+            'seal_entry': seal_entry_obj.to_dict(),
+            'fingerprint_entry': fp_entry_obj.to_dict(),
+            'fingerprint': fingerprint_str,
+            'spoken_summary': spoken_summary,
+            'fingerprinted_seq': seal_entry_obj.seq,
+            'fingerprinted_hash': seal_entry_obj.content_hash,
+            'sealed_head_seq': pre_seal_seq,
+            'sealed_head_hash': pre_seal_hash,
+        }
+
+    def read_submission_bytes(self, record_id: str, submission_id: str) -> tuple[ArchivedSubmission, bytes]:
+        """Return verified metadata and byte-identical archived bytes for a submitted file."""
+        cleaned_record_id = validate_identifier(record_id, 'record')
+        cleaned_sid = validate_submission_id(submission_id)
+        meta, raw_bytes, code, msg = self._read_submissions_synchronized(
+            cleaned_record_id,
+            lambda _root: self._inspect_submission_archive(cleaned_record_id, cleaned_sid),
+        )
+        if code == 'missing_submission_archive':
+            raise SubmissionNotFoundError(f'Archived submission file {cleaned_sid!r} was not found.')
+        if code is not None or meta is None or raw_bytes is None:
+            raise WorkRecordIntegrityError(msg or f'Archived submission {cleaned_sid!r} failed verification.')
         return meta, raw_bytes
 
     def get_attachment_text(self, record_id: str, attachment_id: str) -> dict[str, Any]:
@@ -6693,25 +7461,24 @@ class WorkRecordStore:
             'archived_conversations_retained': True,
         }
 
-    def export(
+    def _prepare_export_state(
         self,
-        record_id: str,
+        cleaned: str,
         *,
-        fmt: str = 'html',
         context: ExportContext | None = None,
         export_scope: str | None = None,
-    ) -> dict[str, Any]:
-        """Render a readable HTML or Markdown timeline export together with verification state."""
-        cleaned_fmt = fmt.strip().lower()
-        if cleaned_fmt == 'md':
-            cleaned_fmt = 'markdown'
-        if cleaned_fmt not in ('html', 'markdown'):
-            raise ValueError("Export format must be 'html' or 'markdown'.")
-
+    ) -> tuple[
+        VerificationResult,
+        list[WorkRecordEntry],
+        list[LinkedConversationExport],
+        list[LinkedAttachmentExport],
+        ExportContext,
+        str,
+        list[ActiveRedaction],
+    ]:
         raw_scope = export_scope if export_scope is not None else (context.export_scope if context else GLOBAL_EXPORT_SCOPE)
         resolved_scope = validate_export_scope(raw_scope, allow_empty=True)
 
-        cleaned = validate_identifier(record_id, 'record')
         record_dir = self._record_dir(cleaned)
         _assert_ordinary_dir(record_dir, 'Work-record directory')
         if _lstat_optional(record_dir) is None:
@@ -6832,6 +7599,41 @@ class WorkRecordStore:
                 linked_conversation_ids=rendered_conv_ids,
                 linked_attachment_ids=rendered_att_ids,
             )
+        return (
+            verification,
+            parsed,
+            linked_exports,
+            linked_attachments,
+            ctx,
+            resolved_scope,
+            applicable_redactions,
+        )
+
+    def export(
+        self,
+        record_id: str,
+        *,
+        fmt: str = 'html',
+        context: ExportContext | None = None,
+        export_scope: str | None = None,
+    ) -> dict[str, Any]:
+        """Render a readable HTML or Markdown timeline export together with verification state."""
+        cleaned_fmt = fmt.strip().lower()
+        if cleaned_fmt == 'md':
+            cleaned_fmt = 'markdown'
+        if cleaned_fmt not in ('html', 'markdown'):
+            raise ValueError("Export format must be 'html' or 'markdown'.")
+
+        cleaned = validate_identifier(record_id, 'record')
+        (
+            verification,
+            parsed,
+            linked_exports,
+            linked_attachments,
+            ctx,
+            resolved_scope,
+            applicable_redactions,
+        ) = self._prepare_export_state(cleaned, context=context, export_scope=export_scope)
         content = (
             render_html(
                 parsed,
@@ -6860,6 +7662,92 @@ class WorkRecordStore:
             'media_type': 'text/html; charset=utf-8' if cleaned_fmt == 'html' else 'text/markdown; charset=utf-8',
             'content': content,
             'verification': verification.to_dict(),
+        }
+
+    def export_bundle(
+        self,
+        record_id: str,
+        *,
+        fmt: str = 'zip',
+        context: ExportContext | None = None,
+        export_scope: str | None = None,
+    ) -> dict[str, Any]:
+        """Build a self-contained offline submission bundle (directory files and/or ``.zip``)."""
+        cleaned_fmt = (fmt or 'zip').strip().lower()
+        if cleaned_fmt not in ('zip', 'dir'):
+            raise ValueError("Bundle export format must be 'zip' or 'dir'.")
+
+        cleaned = validate_identifier(record_id, 'record')
+        (
+            verification,
+            parsed,
+            linked_exports,
+            linked_attachments,
+            ctx,
+            resolved_scope,
+            applicable_redactions,
+        ) = self._prepare_export_state(cleaned, context=context, export_scope=export_scope)
+
+        withhold_content = is_entry_chain_tampered(verification)
+        redacted_att_ids = {
+            r.attachment_id for r in applicable_redactions if r.target_kind == 'attachment' and r.attachment_id
+        }
+        redacted_entry_ids = {
+            r.entry_id for r in applicable_redactions if r.target_kind == 'entry' and r.entry_id
+        }
+
+        attachment_files: dict[str, tuple[bytes, str]] = {}
+        if not withhold_content:
+            for att in linked_attachments:
+                aid = att.attachment_id
+                if att.integrity_error or aid in redacted_att_ids or (
+                    bool(att.attached_entry_id) and att.attached_entry_id in redacted_entry_ids
+                ):
+                    continue
+                try:
+                    meta, raw_bytes = self.read_attachment_bytes(cleaned, aid)
+                    attachment_files[aid] = (raw_bytes, meta.raw_filename)
+                except (AttachmentNotFoundError, WorkRecordIntegrityError):
+                    continue
+
+        submission_files: dict[str, tuple[bytes, str]] = {}
+        sub_state = derive_submission_seals(parsed)
+        if not withhold_content:
+            for sub in sub_state['submissions']:
+                if not sub.get('has_submitted_file'):
+                    continue
+                sid = str(sub['submission_id'])
+                seal_eid = str(sub['entry_id'])
+                if seal_eid in redacted_entry_ids:
+                    continue
+                try:
+                    sub_meta, raw_bytes = self.read_submission_bytes(cleaned, sid)
+                    submission_files[sid] = (raw_bytes, sub_meta.raw_filename)
+                except (SubmissionNotFoundError, WorkRecordIntegrityError):
+                    continue
+
+        bundle_data = build_bundle_contents(
+            parsed,
+            verification,
+            context=ctx,
+            linked_conversations=linked_exports,
+            linked_attachments=linked_attachments,
+            attachment_files=attachment_files,
+            submission_files=submission_files,
+            export_scope=resolved_scope,
+        )
+        zip_bytes = (
+            build_bundle_zip_bytes(bundle_data['files'], timestamp=ctx.generated_at)
+            if cleaned_fmt == 'zip'
+            else b''
+        )
+        filename = safe_bundle_filename(cleaned, ctx.project_title, cleaned_fmt)
+        return {
+            **bundle_data,
+            'format': cleaned_fmt,
+            'filename': filename,
+            'media_type': 'application/zip' if cleaned_fmt == 'zip' else 'application/x-directory',
+            'zip_bytes': zip_bytes,
         }
 
     def export_html(

@@ -1023,6 +1023,24 @@ def main():
         print(result['message'])
         if result.get('spoken_summary'):
             print(f"Spoken summary: {result['spoken_summary']}")
+    elif args.command=='work-record' and args.action=='seal-submission':
+        print(result['message'])
+        sub=result.get('submission') or {}
+        if sub.get('has_submitted_file'):
+            print(f"Submitted file SHA-256: {sub.get('file_sha256')}")
+        else:
+            print('Submission mode: Submitted without an attached file (no_file_attached)')
+        print(f"Post-seal Record fingerprint (for LMS comment): {result['fingerprint']}")
+        print(f"Spoken summary: {result['spoken_summary']}")
+    elif args.command=='work-record' and args.action=='export-bundle':
+        targets=[]
+        if result.get('output_zip'):
+            targets.append(f"zip {result['output_zip']} ({result.get('zip_bytes_written', 0):,} bytes)")
+        if result.get('output_dir'):
+            targets.append(f"directory {result['output_dir']} ({result.get('dir_bytes_written', 0):,} bytes)")
+        print(f"Exported submission bundle ({result.get('file_count', 0)} files) to {', '.join(targets)}")
+        if result.get('active_redaction_count'):
+            print(f"Visible redactions applied: {result['active_redaction_count']} (hashes only)")
     elif args.command=='cite':
         keys={'note':'full_note','short':'short_note','bibliography':'bibliography'}
         if args.format in keys:print(result[keys[args.format]])

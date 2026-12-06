@@ -220,6 +220,11 @@ ARCHIVE_ONLY_ISSUE_CODES: frozenset[str] = frozenset({
     'missing_snapshot_archive',
     'snapshot_hash_mismatch',
     'snapshot_size_mismatch',
+    'submission_archive_corrupt',
+    'missing_submission_archive',
+    'submission_hash_mismatch',
+    'submission_size_mismatch',
+    'submission_meta_mismatch',
 })
 
 _TAMPERED_ENTRY_WITHHELD_NOTICE = (
@@ -401,6 +406,14 @@ def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str, str]]:
         'target_key': 'Finding target key',
         'target_sha256': 'Finding target SHA-256',
         'finding_label': 'Finding label',
+        'submission_id': 'Submission seal ID',
+        'sealed_head_seq': 'Sealed pre-seal head sequence',
+        'sealed_head_hash': 'Sealed pre-seal head SHA-256',
+        'has_submitted_file': 'Submitted file attached',
+        'submission_mode': 'Submission mode',
+        'file_sha256': 'Submitted file SHA-256',
+        'disclosure_text': 'Finalized AI disclosure statement',
+        'seal_seq': 'Submission seal sequence',
     }
     is_conv_entry = entry.entry_type in ('conversation_linked', 'conversation_unlinked')
     ordered_keys = [

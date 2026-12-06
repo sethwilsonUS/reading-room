@@ -254,6 +254,15 @@ def _validate_mapping(container: Any, key: str) -> dict[str, dict[str, Any]]:
                 raise PolicyConfigurationError(
                     f'Project {item_id!r} in private projects store has an invalid work_record_enabled flag.'
                 )
+            if 'submitted' in record and record['submitted'] is not None and not isinstance(record['submitted'], bool):
+                raise PolicyConfigurationError(
+                    f'Project {item_id!r} in private projects store has an invalid submitted flag.'
+                )
+            for opt_str_key in ('submitted_at', 'latest_submission_id'):
+                if opt_str_key in record and record[opt_str_key] is not None and not isinstance(record[opt_str_key], str):
+                    raise PolicyConfigurationError(
+                        f'Project {item_id!r} in private projects store has an invalid {opt_str_key}.'
+                    )
             if (
                 'include_assistive_technology_disclosure' in record
                 and not isinstance(record['include_assistive_technology_disclosure'], bool)
@@ -556,6 +565,11 @@ def _decorate_project(store: dict[str, Any], project: dict[str, Any]) -> dict[st
     item['include_assistive_technology_disclosure'] = bool(
         item.get('include_assistive_technology_disclosure', False)
     )
+    item['submitted'] = bool(item.get('submitted', False))
+    raw_sub_at = item.get('submitted_at')
+    item['submitted_at'] = raw_sub_at if isinstance(raw_sub_at, str) and raw_sub_at.strip() else None
+    raw_sub_id = item.get('latest_submission_id')
+    item['latest_submission_id'] = raw_sub_id if isinstance(raw_sub_id, str) and raw_sub_id.strip() else None
     return item
 
 
@@ -563,7 +577,7 @@ def _project_summary(store: dict[str, Any], project_id: str) -> dict[str, Any]:
     raw = store['projects'].get(project_id)
     if raw is None:
         return {'id': project_id, 'title': '', 'archived': False, 'missing': True, 'work_record_enabled': False,
-                'parent_type': None, 'parent_id': None, 'parent_title': '', 'parent_term': '', 'parent_archived': False}
+                'submitted': False, 'parent_type': None, 'parent_id': None, 'parent_title': '', 'parent_term': '', 'parent_archived': False}
     decorated = _decorate_project(store, raw)
     return {
         'id': decorated['id'],
@@ -571,6 +585,7 @@ def _project_summary(store: dict[str, Any], project_id: str) -> dict[str, Any]:
         'archived': decorated['archived'],
         'missing': False,
         'work_record_enabled': decorated['work_record_enabled'],
+        'submitted': decorated['submitted'],
         'parent_type': decorated['parent_type'],
         'parent_id': decorated['parent_id'],
         'parent_title': decorated['parent_title'],

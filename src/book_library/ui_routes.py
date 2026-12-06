@@ -35,6 +35,7 @@ from .work_record_web import (
     HYBRID_UI_JSON_SCHEMAS,
     PRE_SUBMISSION_UI_JSON_SCHEMAS,
     REDACTION_UI_JSON_SCHEMAS,
+    SUBMISSION_UI_JSON_SCHEMAS,
 )
 
 COOKIE = "book_library_csrf"
@@ -108,7 +109,9 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
     app.router.routes.clear()
     public_resources = {
         "source_image", "work_cover", "export_citation", "export_verified_citation",
-        "export_work_record", "download_work_record", "review_state",
+        "export_work_record", "download_work_record",
+        "export_submission_bundle", "download_submission_bundle",
+        "review_state",
     }
     public_pages: list[APIRoute] = []
     ui_routes: list[APIRoute] = []
@@ -138,6 +141,7 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
         binary = route.name in {
             "source_image", "work_cover", "export_citation", "export_verified_citation",
             "export_work_record", "download_work_record",
+            "export_submission_bundle", "download_submission_bundle",
         }
         status_only = route.path.endswith("/state")
         response_model = None if binary or status_only else UiResponse
@@ -237,7 +241,10 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
                                 name,
                                 HYBRID_UI_JSON_SCHEMAS.get(
                                     name,
-                                    PRE_SUBMISSION_UI_JSON_SCHEMAS.get(name, _UI_ACTION_SCHEMA),
+                                    PRE_SUBMISSION_UI_JSON_SCHEMAS.get(
+                                        name,
+                                        SUBMISSION_UI_JSON_SCHEMAS.get(name, _UI_ACTION_SCHEMA),
+                                    ),
                                 ),
                             ),
                         ),
@@ -264,6 +271,7 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
                 or name in FINGERPRINT_UI_JSON_SCHEMAS
                 or name in HYBRID_UI_JSON_SCHEMAS
                 or name in PRE_SUBMISSION_UI_JSON_SCHEMAS
+                or name in SUBMISSION_UI_JSON_SCHEMAS
             ):
                 responses[413] = {"model": UiError, "description": "Request body too large"}
                 responses[415] = {"model": UiError, "description": "Unsupported request content type"}
@@ -333,6 +341,7 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             ("/projects/{project_id}/work-record/delete", "post"),
             ("/projects/{project_id}/work-record/fingerprint", "post"),
             ("/projects/{project_id}/work-record/verify-fingerprint", "post"),
+            ("/projects/{project_id}/work-record/seal-submission", "post"),
             ("/projects/{project_id}/ai-policy/overrides", "post"),
             ("/projects/{project_id}/ai-policy/overrides/revoke", "post"),
             ("/projects/{project_id}/work-record/proofread/record", "post"),
@@ -362,6 +371,7 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             ("/api/ui/projects/{project_id}/work-record/delete", "post"),
             ("/api/ui/projects/{project_id}/work-record/fingerprint", "post"),
             ("/api/ui/projects/{project_id}/work-record/verify-fingerprint", "post"),
+            ("/api/ui/projects/{project_id}/work-record/seal-submission", "post"),
             ("/api/ui/projects/{project_id}/work-record/proofread/record", "post"),
             ("/api/ui/projects/{project_id}/work-record/proofread/reconcile", "post"),
             ("/api/ui/projects/{project_id}/work-record/proofread/confirm", "post"),

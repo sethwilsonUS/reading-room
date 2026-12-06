@@ -4912,6 +4912,95 @@ def export_project_work_record(
     }
 
 
+def seal_project_submission(
+    lib,
+    project_id: str,
+    *,
+    disclosure_text: str,
+    source_path: Path | str | None = None,
+    file_bytes: bytes | None = None,
+    filename: str | None = None,
+    note: str = '',
+    actor: Actor | dict[str, Any] | None = None,
+    producer: str = 'reading_room',
+    timestamp: str | None = None,
+    max_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Mark an active project submitted, archive the optional file, seal the chain, and mint a post-seal fingerprint."""
+    resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
+    if resolved_actor.kind != 'user':
+        raise ValueError('Marking a project submitted and sealing it requires a user actor, not an agent.')
+    cleaned_producer = validate_producer(producer)
+    wr_store = work_record_store(lib)
+    with _work_records_writer(lib):
+        project = _prepare_writable_work_record_locked(lib, project_id, wr_store)
+        result = wr_store.seal_submission(
+            project['id'],
+            disclosure_text=disclosure_text,
+            source_path=source_path,
+            file_bytes=file_bytes,
+            filename=filename,
+            note=note,
+            actor=resolved_actor,
+            producer=cleaned_producer,
+            timestamp=timestamp,
+            max_bytes=max_bytes,
+        )
+        store = load_store(lib)
+        raw_project = store['projects'].get(project['id'])
+        if raw_project is not None:
+            sealed_ts = str(result['seal_entry']['timestamp'])
+            raw_project['submitted'] = True
+            raw_project['submitted_at'] = sealed_ts
+            raw_project['latest_submission_id'] = result['submission_id']
+            raw_project['updated_at'] = sealed_ts
+            _save_store(lib, store)
+
+    sub = result['submission']
+    if sub.get('has_submitted_file'):
+        msg = (
+            f"Marked “{project['title']}” submitted and sealed {sub.get('raw_filename')} "
+            f"(SHA-256 {str(sub.get('file_sha256') or '')[:12]}…) with post-seal Record fingerprint."
+        )
+    else:
+        msg = (
+            f"Marked “{project['title']}” submitted without an attached file "
+            "and sealed the work record with post-seal Record fingerprint."
+        )
+    return {
+        **result,
+        'project_id': project['id'],
+        'project_title': project['title'],
+        'enabled': True,
+        'submitted': True,
+        'submitted_at': result['seal_entry']['timestamp'],
+        'message': msg,
+    }
+
+
+def export_project_submission_bundle(
+    lib,
+    project_id: str,
+    *,
+    fmt: str = 'zip',
+    export_scope: str | None = None,
+) -> dict[str, Any]:
+    """Export a self-contained offline submission bundle (.zip or directory files)."""
+    project = get_project(lib, project_id)
+    exported = work_record_store(lib).export_bundle(
+        project['id'],
+        fmt=fmt,
+        context=build_export_context(project),
+        export_scope=export_scope,
+    )
+    return {
+        **exported,
+        'project_id': project['id'],
+        'project_title': project['title'],
+        'enabled': bool(project.get('work_record_enabled')),
+    }
+
+
 def _recheck_proofread_policy_locked(
     lib,
     project: dict[str, Any],
