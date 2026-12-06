@@ -3944,4 +3944,151 @@
       display: none !important;
     }
   }
+  .quotation-check-page {
+    min-width: 0;
+  }
+  .quotation-check-form input,
+  .quotation-check-form select,
+  .quotation-check-form textarea {
+    max-width: 100%;
+    min-width: 0;
+  }
+  .quotation-summary-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(11rem, 100%), 1fr));
+    gap: 0.75rem;
+    margin: 0 0 1.25rem;
+    padding: 0.9rem 1rem;
+    border: 1px solid var(--line);
+    background: var(--paper-light);
+  }
+  .quotation-summary-grid > div {
+    min-width: 0;
+  }
+  .quotation-summary-grid dt {
+    font-size: 0.88rem;
+    color: var(--muted);
+  }
+  .quotation-summary-grid dd {
+    margin: 0.15rem 0 0;
+    font-size: 1.2rem;
+    font-weight: 700;
+  }
+  .quotation-report-list,
+  .quotation-ack-history {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    display: grid;
+    gap: 1rem;
+  }
+  .quotation-check-item,
+  .quotation-ack-history-item {
+    padding: 1rem 1.1rem;
+    border: 1px solid var(--line);
+    border-left: 5px solid var(--line);
+    background: var(--paper-light);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .quotation-check-item--not_in_library,
+  .quotation-check-item--embedded_quotation,
+  .quotation-check-item--locator_mismatch {
+    border-left-color: var(--focus);
+  }
+  .quotation-check-item--wording_drift {
+    border-left-color: var(--binding);
+  }
+  .quotation-check-item--verified,
+  .quotation-check-item--acknowledged {
+    border-left-color: var(--teal);
+  }
+  .quotation-check-item-header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 0.5rem 0.75rem;
+    margin-bottom: 0.6rem;
+  }
+  .quotation-check-item-header h3 {
+    margin: 0;
+    min-width: 0;
+  }
+  .quotation-check-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+  .quotation-status-badge {
+    display: inline-block;
+    padding: 0.14rem 0.55rem;
+    border: 1.5px solid var(--line);
+    border-radius: 3px;
+    background: var(--wash);
+    color: var(--ink);
+    font-weight: 700;
+    font-size: 0.88rem;
+  }
+  .quotation-status-badge--not_in_library,
+  .quotation-status-badge--embedded_quotation,
+  .quotation-status-badge--locator_mismatch {
+    border-color: var(--focus);
+  }
+  .quotation-status-badge--verified,
+  .quotation-status-badge--acknowledged {
+    border-color: var(--teal);
+  }
+  .quotation-draft-quote {
+    margin: 0.35rem 0 0.65rem;
+    padding-left: 0.85rem;
+    border-left: 3px solid var(--soft-line);
+    font-family: var(--reading-font);
+  }
+  .quotation-diff-list {
+    margin: 0.4rem 0 0.6rem;
+    padding-left: 1.25rem;
+  }
+  .quotation-ack-form {
+    margin-top: 0.75rem;
+  }
+  @media screen {
+    :root[data-theme='high-contrast'] .quotation-summary-grid,
+    :root[data-theme='high-contrast'] .quotation-check-item,
+    :root[data-theme='high-contrast'] .quotation-ack-history-item,
+    :root[data-theme='high-contrast'] .quotation-status-badge {
+      border: 2px solid var(--control-border);
+      box-shadow: none;
+    }
+  }
+  @media (forced-colors: active) {
+    .quotation-summary-grid,
+    .quotation-check-item,
+    .quotation-ack-history-item,
+    .quotation-status-badge {
+      border: 2px solid ButtonText;
+    }
+  }
+  @media print {
+    .quotation-check-upload-section,
+    .quotation-ack-actions,
+    .quotation-ack-form,
+    .quotation-ack-summary button,
+    .quotation-ack-history-item button {
+      display: none !important;
+    }
+    .quotation-summary-grid,
+    .quotation-report-list,
+    .quotation-ack-history {
+      display: block;
+    }
+    .quotation-summary-grid,
+    .quotation-check-item,
+    .quotation-ack-history-item,
+    .quotation-status-badge {
+      background: #ffffff;
+      color: #000000;
+      border: 1.5px solid #000000;
+    }
+  }
 }

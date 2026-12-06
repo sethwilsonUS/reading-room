@@ -481,10 +481,10 @@ def resolve_usage_work_id(
     """Resolve ``work_id`` for a usage event across explicit IDs and ``(target_scope, target_id)``."""
     if not isinstance(event, dict):
         return None
-    work_id = event.get('work_id')
+    work_id = event.get('work_id') or event.get('source_work_id')
     if isinstance(work_id, str) and work_id.strip():
         return work_id.strip()
-    passage_id = event.get('passage_id')
+    passage_id = event.get('passage_id') or event.get('source_passage_id')
     if isinstance(passage_id, str) and passage_id.strip():
         found = lookup_passage_work_id(lib, passage_id.strip())
         if found:
@@ -713,6 +713,7 @@ def _resolve_work_record_entry_work_id(
 _USAGE_PROSE_FIELDS: tuple[str, ...] = ('quotation', 'evidence', 'notes')
 _WORK_RECORD_DETAIL_PROSE_FIELDS: tuple[str, ...] = (
     'quotation',
+    'quote_excerpt',
     'evidence',
     'note',
     'evidence_preview',
@@ -942,6 +943,11 @@ class AgentCheckpoint:
         elif command_name == 'usage_record':
             if eff['forbid_record_use']:
                 self._refuse_project_rule(command_name, 'forbid_record_use')
+        elif command_name in ('quotation-check', 'quotation-check check'):
+            if eff['forbid_search']:
+                self._refuse_project_rule(command_name, 'forbid_search')
+            if eff['forbid_reading']:
+                self._refuse_project_rule(command_name, 'forbid_reading')
 
     def resolve_search_engine(
         self,
@@ -3898,7 +3904,15 @@ class AgentCheckpoint:
             else:
                 has_unresolved = missing_in_catalog or bool(details.get('unresolved_target')) or any(
                     isinstance(details.get(key), str) and details[key].strip()
-                    for key in ('work_id', 'passage_id', 'unit_id', 'selection_id', 'target_id')
+                    for key in (
+                        'work_id',
+                        'passage_id',
+                        'unit_id',
+                        'selection_id',
+                        'target_id',
+                        'source_work_id',
+                        'source_passage_id',
+                    )
                 )
                 has_prose = any(
                     isinstance(details.get(f), str) and bool(details.get(f))
@@ -4749,3 +4763,389 @@ class AgentCheckpoint:
             ),
         }
         return result
+
+    @staticmethod
+    def _format_bounded_diff_summary(differences: list[Any], *, omitted_source: bool = False) -> str:
+        parts: list[str] = []
+        for diff in differences[:6]:
+            if not isinstance(diff, dict):
+                continue
+            kind = str(diff.get('kind') or '')
+            src = str(diff.get('source') or '')
+            dft = str(diff.get('draft') or '')
+            if kind == 'replace':
+                if src:
+                    parts.append(f'Replaced “{src}” with “{dft}”')
+                else:
+                    parts.append(f'Replaced source wording with “{dft}”')
+            elif kind == 'insert':
+                parts.append(f'Inserted “{dft}” not in source')
+            elif kind == 'delete':
+                if src:
+                    parts.append(f'Omitted “{src}” without ellipsis')
+                else:
+                    parts.append('Omitted source wording without ellipsis')
+        if len(differences) > 6:
+            parts.append(f'and {len(differences) - 6} more difference(s)')
+        if not parts and omitted_source:
+            return 'Source wording differences omitted per policy.'
+        return '; '.join(parts) + ('.' if parts else '')
+
+    def _allowed_source_text_for_blocks(self, work_id: str, passage_id: str, allowed_block_ids: list[str], fallback_text: str) -> str:
+        """Return source wording limited to ``allowed_block_ids`` when a block cap truncates a multi-block match."""
+        if not allowed_block_ids or not passage_id:
+            return ''
+        from . import block_records
+        try:
+            with self.lib._db() as db:
+                row = db.execute(
+                    'SELECT work_id, first_ordinal, last_ordinal FROM passages WHERE id = ? AND work_id = ?',
+                    (passage_id, work_id),
+                ).fetchone()
+                if row is None:
+                    return ''
+                p_blocks = block_records.blocks_in_range(db, work_id, row['first_ordinal'], row['last_ordinal'])
+        except (ValueError, KeyError):
+            return ''
+        allowed_set = set(allowed_block_ids)
+        kept = [
+            ' '.join(str(b.get('text') or '').split())
+            for b in p_blocks
+            if b.get('id') in allowed_set and b.get('kind') != 'pagebreak' and not b.get('is_boilerplate')
+        ]
+        joined = ' '.join(part for part in kept if part).strip()
+        if not joined:
+            return ''
+        return joined if len(joined) <= len(fallback_text) else fallback_text[:len(joined)]
+
+    def _resolve_ack_policy_bucket(
+        self,
+        ack_entry: dict[str, Any],
+        *,
+        fallback_work_id: str | None = None,
+    ) -> tuple[bool, str, int | None, int | None, str | None, str]:
+        """Resolve effective policy bucket and char/block caps for a quotation acknowledgment."""
+        eff = self.effective_restrictions
+        proj_require_local = bool(eff['require_local_only'])
+        proj_chars = eff['max_excerpt_chars']
+        proj_blocks = eff['max_excerpt_blocks']
+        lib_chars = self.agent_settings['local_only_max_excerpt_chars']
+        lib_blocks = self.agent_settings['local_only_max_blocks']
+
+        raw_wid = ack_entry.get('source_work_id')
+        wid_str = raw_wid.strip() if isinstance(raw_wid, str) and raw_wid.strip() else ''
+        effective_wid = wid_str or (fallback_work_id.strip() if isinstance(fallback_work_id, str) and fallback_work_id.strip() else '')
+
+        if effective_wid and self._work_exists_in_catalog(effective_wid):
+            decision = self.resolve_source_policy(effective_wid)
+            return (
+                decision.excerpt_bounded,
+                effective_wid,
+                decision.max_excerpt_chars,
+                decision.max_excerpt_blocks,
+                decision.bound_reason,
+                decision.source_permission,
+            )
+        if effective_wid:
+            init_chars = min(lib_chars, proj_chars) if proj_chars is not None else lib_chars
+            init_blocks = min(lib_blocks, proj_blocks) if proj_blocks is not None else lib_blocks
+            return (
+                True,
+                '__unresolved__',
+                init_chars,
+                init_blocks,
+                'Bounded excerpt enforced because the acknowledged work could not be verified in the catalog.',
+                'local_only',
+            )
+        if proj_require_local or proj_chars is not None or proj_blocks is not None:
+            if proj_require_local:
+                init_chars = min(lib_chars, proj_chars) if proj_chars is not None else lib_chars
+                init_blocks = min(lib_blocks, proj_blocks) if proj_blocks is not None else lib_blocks
+            else:
+                init_chars = proj_chars
+                init_blocks = proj_blocks
+            return (
+                True,
+                '__project_fallback__',
+                init_chars,
+                init_blocks,
+                'Bounded excerpt enforced by Project AI policy.',
+                'local_only' if proj_require_local else 'default',
+            )
+        return (False, '', None, None, None, 'default')
+
+    def _bound_ack_dict_in_budgets(
+        self,
+        ack_entry: dict[str, Any],
+        *,
+        char_budgets: dict[str, int | None],
+        block_budgets: dict[str, int | None],
+        bound_reasons: list[str],
+        fallback_work_id: str | None = None,
+    ) -> bool:
+        """Apply shared per-work char and block budgets to an acknowledgment or expired_acknowledgment dict."""
+        is_bounded, bucket_key, init_chars, init_blocks, reason, source_perm = self._resolve_ack_policy_bucket(
+            ack_entry,
+            fallback_work_id=fallback_work_id,
+        )
+        has_excerpt = isinstance(ack_entry.get('quote_excerpt'), str) and bool(ack_entry['quote_excerpt'])
+        if not is_bounded:
+            ack_entry['bounded'] = False
+            ack_entry['source_permission'] = source_perm
+            return False
+
+        if bucket_key not in char_budgets:
+            char_budgets[bucket_key] = init_chars
+        if bucket_key not in block_budgets:
+            block_budgets[bucket_key] = init_blocks
+        rem_chars = char_budgets[bucket_key]
+        rem_blocks = block_budgets[bucket_key]
+        if rem_blocks is not None and has_excerpt:
+            if rem_blocks <= 0:
+                ack_entry['quote_excerpt'] = ''
+            else:
+                block_budgets[bucket_key] = rem_blocks - 1
+        if rem_chars is not None and isinstance(ack_entry.get('quote_excerpt'), str) and ack_entry['quote_excerpt']:
+            _, used = _clip_text_fields_in_budget(ack_entry, ('quote_excerpt',), rem_chars)
+            char_budgets[bucket_key] = max(0, rem_chars - used)
+        ack_entry['bounded'] = True
+        ack_entry['bound_reason'] = reason
+        ack_entry['source_permission'] = source_perm
+        ack_entry['max_excerpt_chars'] = init_chars
+        ack_entry['max_excerpt_blocks'] = init_blocks
+        if reason and reason not in bound_reasons:
+            bound_reasons.append(reason)
+        return True
+
+    def apply_quotation_check_bounds(self, raw_report: dict[str, Any]) -> dict[str, Any]:
+        """Enforce per-work local-only and Project AI policy excerpt bounds on quotation-check reports."""
+        report = copy.deepcopy(raw_report)
+        items = report.get('items')
+        if not isinstance(items, list):
+            return report
+        any_bounded = False
+        bound_reasons: list[str] = []
+        char_budgets: dict[str, int | None] = {}
+        block_budgets: dict[str, int | None] = {}
+
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            src = item.get('source_match')
+            wid = src['work_id'].strip() if isinstance(src, dict) and isinstance(src.get('work_id'), str) and src['work_id'].strip() else ''
+
+            if not wid:
+                item['bounded'] = False
+                for nested_key in ('acknowledgment', 'expired_acknowledgment'):
+                    nested_ack = item.get(nested_key)
+                    if isinstance(nested_ack, dict):
+                        if self._bound_ack_dict_in_budgets(
+                            nested_ack,
+                            char_budgets=char_budgets,
+                            block_budgets=block_budgets,
+                            bound_reasons=bound_reasons,
+                        ):
+                            any_bounded = True
+                            item['bounded'] = True
+                continue
+
+            decision = self.resolve_source_policy(wid)
+            if not decision.excerpt_bounded:
+                item['bounded'] = False
+                item['source_permission'] = decision.source_permission
+                for nested_key in ('acknowledgment', 'expired_acknowledgment'):
+                    nested_ack = item.get(nested_key)
+                    if isinstance(nested_ack, dict):
+                        if self._bound_ack_dict_in_budgets(
+                            nested_ack,
+                            char_budgets=char_budgets,
+                            block_budgets=block_budgets,
+                            bound_reasons=bound_reasons,
+                            fallback_work_id=wid,
+                        ):
+                            any_bounded = True
+                            item['bounded'] = True
+                continue
+
+            any_bounded = True
+            if decision.bound_reason and decision.bound_reason not in bound_reasons:
+                bound_reasons.append(decision.bound_reason)
+            if wid not in char_budgets:
+                char_budgets[wid] = decision.max_excerpt_chars
+            if wid not in block_budgets:
+                block_budgets[wid] = decision.max_excerpt_blocks
+
+            rem_chars = char_budgets[wid]
+            rem_blocks = block_budgets[wid]
+            block_ids = [bid for bid in (src.get('block_ids') or []) if isinstance(bid, str) and bid]
+
+            wording = item.get('wording_check')
+            had_source_text = isinstance(wording, dict) and isinstance(wording.get('matched_source_text'), str) and bool(wording['matched_source_text'])
+            item_blocks = max(1, len(block_ids)) if had_source_text else 0
+            source_clipped_by_blocks = False
+            block_allowed_source = str(wording.get('matched_source_text') or '') if isinstance(wording, dict) else ''
+
+            if rem_blocks is not None and item_blocks > 0:
+                if rem_blocks <= 0:
+                    source_clipped_by_blocks = True
+                    block_allowed_source = ''
+                    if isinstance(wording, dict):
+                        wording['matched_source_text'] = ''
+                    block_budgets[wid] = 0
+                    rem_blocks = 0
+                elif item_blocks > rem_blocks:
+                    source_clipped_by_blocks = True
+                    allowed_ids = block_ids[:rem_blocks]
+                    passage_id = str(src.get('passage_id') or '').strip()
+                    block_allowed_source = self._allowed_source_text_for_blocks(
+                        wid,
+                        passage_id,
+                        allowed_ids,
+                        str(wording.get('matched_source_text') or '') if isinstance(wording, dict) else '',
+                    )
+                    if isinstance(wording, dict):
+                        wording['matched_source_text'] = block_allowed_source
+                    block_budgets[wid] = 0
+                    rem_blocks = 0
+                else:
+                    block_budgets[wid] = rem_blocks - item_blocks
+                    rem_blocks = block_budgets[wid]
+
+            if isinstance(wording, dict):
+                source_clipped_by_chars = False
+                if rem_chars is not None and isinstance(wording.get('matched_source_text'), str):
+                    source_clipped_by_chars, used = _clip_text_fields_in_budget(wording, ('matched_source_text',), rem_chars)
+                    rem_chars = max(0, rem_chars - used)
+
+                diffs = wording.get('differences')
+                if isinstance(diffs, list) and diffs:
+                    omitted_any_diff_source = False
+                    for diff in diffs:
+                        if not isinstance(diff, dict):
+                            continue
+                        if isinstance(diff.get('source'), str) and diff['source']:
+                            # Enforce block membership FIRST even when char budget also applies
+                            if source_clipped_by_blocks and (
+                                not block_allowed_source or str(diff['source']) not in block_allowed_source
+                            ):
+                                diff['source'] = ''
+                                omitted_any_diff_source = True
+                                continue
+                            if source_clipped_by_chars:
+                                diff['source'] = ''
+                                omitted_any_diff_source = True
+                                continue
+                            if rem_chars is not None:
+                                diff_clipped, used = _clip_text_fields_in_budget(diff, ('source',), rem_chars)
+                                rem_chars = max(0, rem_chars - used)
+                                omitted_any_diff_source = omitted_any_diff_source or diff_clipped
+                    if wording.get('diff_summary') or omitted_any_diff_source or source_clipped_by_chars or source_clipped_by_blocks:
+                        wording['diff_summary'] = self._format_bounded_diff_summary(
+                            diffs,
+                            omitted_source=omitted_any_diff_source or source_clipped_by_chars or source_clipped_by_blocks,
+                        )
+                elif isinstance(wording.get('diff_summary'), str) and wording['diff_summary']:
+                    if (rem_blocks is not None and rem_blocks <= 0 and source_clipped_by_blocks) or rem_chars == 0:
+                        wording['diff_summary'] = 'Source wording differences omitted per policy.'
+                    elif rem_chars is not None:
+                        _, used = _clip_text_fields_in_budget(wording, ('diff_summary',), rem_chars)
+                        rem_chars = max(0, rem_chars - used)
+
+            zero_block_cap = decision.max_excerpt_blocks is not None and (
+                (block_budgets[wid] == 0 and item_blocks == 0)
+                or (rem_blocks == 0 and source_clipped_by_blocks and not (isinstance(wording, dict) and wording.get('matched_source_text')))
+            )
+
+            loc_check = item.get('locator_check')
+            if isinstance(loc_check, dict):
+                src_loc = loc_check.get('source_locator')
+                if isinstance(src_loc, dict):
+                    if zero_block_cap:
+                        if isinstance(src_loc.get('evidence'), str):
+                            src_loc['evidence'] = ''
+                    elif rem_chars is not None:
+                        _, used = _clip_text_fields_in_budget(src_loc, ('evidence',), rem_chars)
+                        rem_chars = max(0, rem_chars - used)
+                    witness = src_loc.get('witness')
+                    if isinstance(witness, dict):
+                        if zero_block_cap:
+                            for wf in ('edition_evidence', 'notes'):
+                                if isinstance(witness.get(wf), str):
+                                    witness[wf] = ''
+                        elif rem_chars is not None:
+                            _, used = _clip_text_fields_in_budget(witness, ('edition_evidence', 'notes'), rem_chars)
+                            rem_chars = max(0, rem_chars - used)
+
+            quoted_in = item.get('quoted_in')
+            if isinstance(quoted_in, dict):
+                if zero_block_cap:
+                    if isinstance(quoted_in.get('evidence'), str):
+                        quoted_in['evidence'] = ''
+                elif rem_chars is not None:
+                    _, used = _clip_text_fields_in_budget(quoted_in, ('evidence',), rem_chars)
+                    rem_chars = max(0, rem_chars - used)
+
+            char_budgets[wid] = rem_chars
+
+            for nested_key in ('acknowledgment', 'expired_acknowledgment'):
+                nested_ack = item.get(nested_key)
+                if isinstance(nested_ack, dict):
+                    self._bound_ack_dict_in_budgets(
+                        nested_ack,
+                        char_budgets=char_budgets,
+                        block_budgets=block_budgets,
+                        bound_reasons=bound_reasons,
+                        fallback_work_id=wid,
+                    )
+
+            item['bounded'] = True
+            item['bound_reason'] = decision.bound_reason
+            item['bound_scope'] = decision.bound_scope
+            item['source_permission'] = decision.source_permission
+            item['max_excerpt_chars'] = decision.max_excerpt_chars
+            item['max_excerpt_blocks'] = decision.max_excerpt_blocks
+
+        report['bounded'] = any_bounded
+        report['bound_reason'] = (
+            bound_reasons[0]
+            if len(bound_reasons) == 1
+            else (
+                'One or more matched sources are bounded or local-only; returned source excerpts were bounded per policy.'
+                if any_bounded
+                else None
+            )
+        )
+        return report
+
+    def apply_quotation_acknowledgments_bounds(self, acknowledgments: list[dict[str, Any]]) -> dict[str, Any]:
+        """Enforce per-work policy and shared excerpt bounds on `library quotation-check acknowledgments`."""
+        bounded_list: list[dict[str, Any]] = []
+        any_bounded = False
+        bound_reasons: list[str] = []
+        char_budgets: dict[str, int | None] = {}
+        block_budgets: dict[str, int | None] = {}
+
+        for item in acknowledgments:
+            entry = copy.deepcopy(item)
+            if self._bound_ack_dict_in_budgets(
+                entry,
+                char_budgets=char_budgets,
+                block_budgets=block_budgets,
+                bound_reasons=bound_reasons,
+            ):
+                any_bounded = True
+            bounded_list.append(entry)
+        return {
+            'acknowledgments': bounded_list,
+            'count': len(bounded_list),
+            'bounded': any_bounded,
+            'bound_reason': (
+                bound_reasons[0]
+                if len(bound_reasons) == 1
+                else (
+                    'One or more acknowledged items reference bounded or local-only sources; excerpts were bounded per policy.'
+                    if any_bounded
+                    else None
+                )
+            ),
+        }

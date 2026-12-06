@@ -13,7 +13,7 @@ def _add_project_tracking_args(cmd):
 def parser():
     p=argparse.ArgumentParser(prog='library',description='Local book research: exact sources, explicit connections.')
     p.add_argument('--root',type=Path); sub=p.add_subparsers(dest='command',required=True)
-    from . import agent_cli, correction_cli, evaluation_cli, local_embeddings_cli, onboarding, page_witness_cli, paid_cli, project_cli, work_record_cli, zotero_export
+    from . import agent_cli, correction_cli, evaluation_cli, local_embeddings_cli, onboarding, page_witness_cli, paid_cli, project_cli, quotation_check_cli, work_record_cli, zotero_export
     onboarding.add_parsers(sub)
     paid_cli.add_parsers(sub)
     correction_cli.add_parser(sub)
@@ -24,6 +24,7 @@ def parser():
     agent_cli.add_parsers(sub)
     zotero_export.add_zotero_parser(sub)
     page_witness_cli.add_parsers(sub)
+    quotation_check_cli.add_parsers(sub)
     sync=sub.add_parser('sync'); sync.add_argument('--path'); sync.add_argument('--rebuild',action='store_true'); sync.add_argument('--exact',action='store_true',help='Update exact index only; leave semantic work pending')
     intake=sub.add_parser('intake',help='Prepare a book using your saved optional AI choices')
     intake.add_argument('action',nargs='?',choices=['add','status','pause','resume','undo','review'],default='add')
@@ -285,6 +286,9 @@ def run(args):
     if args.command=='page-witness':
         from . import page_witness_cli
         return page_witness_cli.run(lib,args)
+    if args.command=='quotation-check':
+        from . import quotation_check_cli
+        return quotation_check_cli.run(lib,args)
     match args.command:
         case 'sync':
             if not args.exact:
@@ -937,6 +941,9 @@ def main():
     if result is None: return 0
     if as_json:
         print(json.dumps(result,ensure_ascii=False,indent=2))
+    elif args.command=='quotation-check' and args.qc_action=='check':
+        from .quotation_check_cli import format_report_text
+        print(format_report_text(result))
     elif args.command=='work-record' and args.action=='export' and 'content' in result:
         sys.stdout.write(result['content'])
     elif args.command=='zotero':

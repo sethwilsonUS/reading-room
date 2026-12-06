@@ -91,6 +91,19 @@ Direct send talks strictly to Zotero on localhost (`127.0.0.1`, `localhost`, or 
 
 Exact quotation selection currently uses mouse highlighting in the interface (or `create-selection` in the CLI). Select contiguous source text, choose **Cite selected text**, and confirm the reconstructed quotation and its **quotation receipt** (`receipt_id`, content fingerprint, source coordinates, and citation locator). Saved selections preserve source coordinates and fingerprints; a changed source leaves the selection and receipt explicitly **unresolved** (verify via `selection resolve RECEIPT` or `/selections/resolve` in the interface) instead of silently moving it to similar wording. A dedicated keyboard/screen-reader range-selection workflow is not part of this preview. Passage and whole-unit citations remain separate routes.
 
+## Check quotations in drafts
+
+Open **Check draft quotations** from any Project page (`/projects/PROJECT_ID/quotation-check`) or run `library quotation-check` to compare a `.docx` draft (including exported Google Docs files with body paragraphs, footnotes/endnotes, and rendered/unlinked Zotero citations), a Markdown draft, or a plain-text draft against matched copies in the library:
+
+```sh
+./bin/library quotation-check check --file draft.docx --project PROJECT_ID --json
+./bin/library quotation-check acknowledge --project PROJECT_ID --quote "Quoted sentence." --locator "42" --status wording_drift --reason "Retained emphasis from seminar handout." --json
+./bin/library quotation-check acknowledgments --project PROJECT_ID --json
+./bin/library quotation-check unacknowledge ACK_ID --project PROJECT_ID --json
+```
+
+Matching runs strictly locally without paid API calls, tolerates permitted scholarly alterations (smart quotes, ellipses, and bracketed insertions), and reports any other wording differences precisely. Locators are checked against the citation locator ladder (`printed page` → `standard reference` → `chapter/section`, with recorded same-edition **page witnesses** labelled distinctly and extraction ordinals/PDF page indices rejected). Embedded quotations detected from a source's own quotation and attribution evidence are reported as `"quoted in"` cases. Results are ordered worst-first (`not in library`, `embedded quotation`, `locator mismatch`, `wording drift`, `verified`). Recording a reason-carrying acknowledgment closes a discrepancy against the Project without verifying it and expires automatically whenever the quoted text or cited locator changes.
+
 ## Correct information and verify evidence
 
 Use **Review and edit information** from a book, section, or citation. The review explains what a change affects and shows its evidence. Book publication details belong to the book review; a section's contributor belongs to that section's scope.

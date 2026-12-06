@@ -55,6 +55,8 @@ library local-embed restricted --json
 library local-embed restricted --disable --json
 library semantic enable --engine local:qwen3-embedding-0.6b --json
 library eval status --json
+library quotation-check check --file draft.docx --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_NAME" --json
+library quotation-check acknowledgments --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_NAME" --json
 library eval run --engine semantic --engine hybrid --engine hybrid_rerank --json
 library eval run --plan-comparison --local-candidate qwen3-embedding-0.6b --reranker lexical --json
 library serve
@@ -89,10 +91,10 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
   bypassed by passing another `--project`.
   - **Automatically logged to enabled Project work records:** `search`, `read`,
     `contents`, `read-unit`, `cite`, `cite-unit`, `cite-selection`,
-    `create-selection`, `selection`, `selection resolve`, `annotate`, and
-    `usage record` append attributed `ai_assistance` entries (and checkpoint
-    `agent_policy_refusal` entries when refused) whenever the project's work
-    record is enabled.
+    `create-selection`, `selection`, `selection resolve`, `annotate`,
+    `quotation-check check`, and `usage record` append attributed
+    `ai_assistance` entries (and checkpoint `agent_policy_refusal` entries when
+    refused) whenever the project's work record is enabled.
   - **Policy-checked and excerpt-bounded without appending allowed timeline
     entries:** exporting `LIBRARY_PROJECT` and `LIBRARY_AGENT_NAME` also binds
     `status`, `books`, `browse`, `book`, `project show`, `work-record show`,
@@ -140,7 +142,8 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
   - **Top-level `bounded` / `bound_reason` markers:** emitted directly on
     `search`, `read`, `read-unit`, `contents`, `cite`, `cite-unit`,
     `cite-selection`, `create-selection`, `selection`, `usage record`,
-    `work-record show`, `correction show`, and `correction preview` (and on the
+    `work-record show`, `correction show`, `quotation-check check`,
+    `quotation-check acknowledgments`, and `correction preview` (and on the
     refreshed `review` object returned by `correction set` and
     `correction evidence`).
   - **Nested scrubbing/bounding (no top-level `bounded` key):** `status`
@@ -177,7 +180,7 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
   `hybrid enable|disable`, `review enable|disable`, `intake` mutations (`add`,
   `review`, `pause`, `resume`, `undo`), `sync` without `--exact`, `focus set`,
   `taxonomy set`, `usage import`, `eval extract|list|show|add|judge|review|run`,
-  `eval baseline --import|--from-file`, `annotate` unless `--origin codex --status provisional`, and
+  `eval baseline --import|--from-file`, `quotation-check acknowledge|unacknowledge`, `annotate` unless `--origin codex --status provisional`, and
   `correction unset|decide|recommendation|apply|discard|rebase` (plus
   `correction set|evidence --verified yes` and modifying an already
   author-verified draft field). Use `library sync --exact --json` inside an

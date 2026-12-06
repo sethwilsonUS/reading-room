@@ -128,6 +128,11 @@ def register_project_routes(app, library, page, form, call, identifier):
             raise HTTPException(404, str(exc)) from None
         usage_entries = await call('usage', limit=100, project_id=project_item['id'])
         work_record = await call('project_work_record', project_item['id'])
+        quotation_acks = (
+            await call('quotation_acknowledgments', project_item['id'], include_revoked=False)
+            if hasattr(library, 'quotation_acknowledgments')
+            else []
+        )
         return page(
             request,
             'project.html',
@@ -136,6 +141,7 @@ def register_project_routes(app, library, page, form, call, identifier):
             project=project_item,
             usage_entries=usage_entries,
             work_record=work_record,
+            quotation_acknowledgments=quotation_acks,
             message=message,
             error=error,
         )

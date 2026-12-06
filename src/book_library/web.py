@@ -34,6 +34,7 @@ LOG = logging.getLogger(__name__)
 HERE = Path(__file__).parent
 COOKIE = "book_library_csrf"
 MAX_BODY = 32_768
+_QUOTATION_CHECK_UPLOAD_PATH_RE = re.compile(r"^/(?:api/ui/)?projects/[A-Za-z0-9_.:-]+/quotation-check$")
 MODES = ("focused", "balanced", "exploratory")
 FACET_FIELDS = {"subjects", "disciplines", "themes", "motifs", "questions", "forms", "people", "places", "works", "artworks", "biblical_references", "periods", "cultures", "traditions", "media", "approaches"}
 EDIT_FIELDS = sorted(FACET_FIELDS | {"title", "author", "attribution", "notes"})
@@ -131,8 +132,14 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
             if _origin(source) != _origin(str(request.url)):
                 return secure_response(error_response(request, 403, "Open the reading room on this computer and submit the form again.", "Request not accepted"))
             try:
+                from .quotation_check_web import MAX_QUOTATION_UPLOAD_BODY
+                body_limit = (
+                    MAX_QUOTATION_UPLOAD_BODY
+                    if _QUOTATION_CHECK_UPLOAD_PATH_RE.fullmatch(request.url.path)
+                    else MAX_BODY
+                )
                 length = int(request.headers.get("content-length", "0"))
-                if length < 0 or length > MAX_BODY:
+                if length < 0 or length > body_limit:
                     raise ValueError
             except ValueError:
                 return secure_response(error_response(request, 413, "Please shorten the submitted information and try again.", "Form too large"))
@@ -865,6 +872,8 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
     register_intake_routes(app, library, page, form, call, _identifier)
     from .project_web import register_project_routes
     register_project_routes(app, library, page, form, call, _identifier)
+    from .quotation_check_web import register_quotation_check_routes
+    register_quotation_check_routes(app, library, page, form, call, _identifier)
     from .work_record_web import register_work_record_routes
     register_work_record_routes(app, library, page, form, call, _identifier)
     from .evaluation_web import register_evaluation_routes
