@@ -980,7 +980,7 @@ class AgentCheckpoint:
         elif command_name == 'usage_record':
             if eff['forbid_record_use']:
                 self._refuse_project_rule(command_name, 'forbid_record_use')
-        elif command_name in ('quotation-check', 'quotation-check check'):
+        elif command_name in ('quotation-check', 'quotation-check check', 'work-record pre-submission-check'):
             if eff['forbid_search']:
                 self._refuse_project_rule(command_name, 'forbid_search')
             if eff['forbid_reading']:

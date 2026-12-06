@@ -7990,6 +7990,1141 @@
         }
       }
     },
+    "/projects/{project_id}/work-record/pre-submission-check": {
+      "post": {
+        "summary": "Run Pre Submission Check Ui",
+        "operationId": "run_pre_submission_check_ui_projects__project_id__work_record_pre_submission_check_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": false,
+            "description": "CSRF token matching the session cookie (required for application/json submissions)",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid redaction target, offsets, scope, or deletion confirmation",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "CSRF or origin check failed",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown project or archived conversation",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Tampered Project work record or conversation archive",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported request content type",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "csrf": {
+                    "type": "string",
+                    "description": "CSRF token matching the session cookie (required for form submissions)"
+                  },
+                  "draft_filename": {
+                    "type": "string",
+                    "maxLength": 300
+                  },
+                  "draft_format": {
+                    "type": "string",
+                    "enum": [
+                      "auto",
+                      "docx",
+                      "markdown",
+                      "md",
+                      "txt"
+                    ],
+                    "default": "auto"
+                  },
+                  "draft_base64": {
+                    "type": "string"
+                  },
+                  "draft_text": {
+                    "type": "string"
+                  },
+                  "draft_path": {
+                    "type": "string",
+                    "maxLength": 2000
+                  },
+                  "include_assistive_tech": {
+                    "type": "string",
+                    "maxLength": 16
+                  }
+                },
+                "required": [
+                  "csrf"
+                ]
+              }
+            },
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "fields": {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      ]
+                    },
+                    "maxProperties": 200,
+                    "title": "Fields",
+                    "type": "object",
+                    "properties": {
+                      "draft_filename": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 300
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      },
+                      "draft_format": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "auto",
+                              "docx",
+                              "markdown",
+                              "md",
+                              "txt"
+                            ],
+                            "default": "auto"
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      },
+                      "draft_base64": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      },
+                      "draft_text": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      },
+                      "draft_path": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 2000
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      },
+                      "include_assistive_tech": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 16
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    "required": []
+                  }
+                },
+                "title": "UiAction",
+                "type": "object",
+                "required": [
+                  "fields"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{project_id}/work-record/pre-submission-check": {
+      "post": {
+        "summary": "Api Run Pre Submission Check",
+        "operationId": "api_run_pre_submission_check_api_projects__project_id__work_record_pre_submission_check_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": false,
+            "description": "CSRF token matching the session cookie (required for application/json submissions)",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreSubmissionCheckResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request, unsupported scope, or unavailable project store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "CSRF or origin check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown project or target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Tampered Project work record",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "csrf": {
+                    "type": "string",
+                    "description": "CSRF token matching the session cookie (required for form submissions)"
+                  },
+                  "draft_filename": {
+                    "type": "string",
+                    "maxLength": 300
+                  },
+                  "draft_format": {
+                    "type": "string",
+                    "enum": [
+                      "auto",
+                      "docx",
+                      "markdown",
+                      "md",
+                      "txt"
+                    ],
+                    "default": "auto"
+                  },
+                  "draft_base64": {
+                    "type": "string"
+                  },
+                  "draft_text": {
+                    "type": "string"
+                  },
+                  "draft_path": {
+                    "type": "string",
+                    "maxLength": 2000
+                  },
+                  "include_assistive_tech": {
+                    "type": "string",
+                    "maxLength": 16
+                  }
+                },
+                "required": [
+                  "csrf"
+                ]
+              }
+            },
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "fields": {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      ]
+                    },
+                    "maxProperties": 200,
+                    "title": "Fields",
+                    "type": "object",
+                    "properties": {
+                      "draft_filename": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 300
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      },
+                      "draft_format": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "auto",
+                              "docx",
+                              "markdown",
+                              "md",
+                              "txt"
+                            ],
+                            "default": "auto"
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      },
+                      "draft_base64": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      },
+                      "draft_text": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      },
+                      "draft_path": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 2000
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      },
+                      "include_assistive_tech": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 16
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    "required": []
+                  }
+                },
+                "title": "UiAction",
+                "type": "object",
+                "required": [
+                  "fields"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/projects/{project_id}/work-record/pre-submission-check/assistive-tech": {
+      "post": {
+        "summary": "Set Assistive Tech Disclosure",
+        "operationId": "set_assistive_tech_disclosure_projects__project_id__work_record_pre_submission_check_assistive_tech_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": false,
+            "description": "CSRF token matching the session cookie (required for application/json submissions)",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid redaction target, offsets, scope, or deletion confirmation",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "CSRF or origin check failed",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown project or archived conversation",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Tampered Project work record or conversation archive",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported request content type",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "csrf": {
+                    "type": "string",
+                    "description": "CSRF token matching the session cookie (required for form submissions)"
+                  },
+                  "enabled": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 16
+                  }
+                },
+                "required": [
+                  "csrf",
+                  "enabled"
+                ]
+              }
+            },
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "fields": {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      ]
+                    },
+                    "maxProperties": 200,
+                    "title": "Fields",
+                    "type": "object",
+                    "properties": {
+                      "enabled": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 16
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "minItems": 1
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "enabled"
+                    ]
+                  }
+                },
+                "title": "UiAction",
+                "type": "object",
+                "required": [
+                  "fields"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{project_id}/work-record/pre-submission-check/acknowledge": {
+      "post": {
+        "summary": "Api Acknowledge Pre Submission",
+        "operationId": "api_acknowledge_pre_submission_api_projects__project_id__work_record_pre_submission_check_acknowledge_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": false,
+            "description": "CSRF token matching the session cookie (required for application/json submissions)",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotationCheckAckResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request, unsupported scope, or unavailable project store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "CSRF or origin check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown project or target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Tampered Project work record",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "csrf": {
+                    "type": "string",
+                    "description": "CSRF token matching the session cookie (required for form submissions)"
+                  },
+                  "finding_kind": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120
+                  },
+                  "target_key": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 300
+                  },
+                  "target_sha256": {
+                    "type": "string",
+                    "minLength": 64,
+                    "maxLength": 64
+                  },
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2000
+                  },
+                  "finding_label": {
+                    "type": "string",
+                    "maxLength": 300
+                  },
+                  "request_id": {
+                    "type": "string",
+                    "maxLength": 160
+                  }
+                },
+                "required": [
+                  "csrf",
+                  "finding_kind",
+                  "target_key",
+                  "target_sha256",
+                  "reason"
+                ]
+              }
+            },
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "fields": {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      ]
+                    },
+                    "maxProperties": 200,
+                    "title": "Fields",
+                    "type": "object",
+                    "properties": {
+                      "finding_kind": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 120
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "minItems": 1
+                          }
+                        ]
+                      },
+                      "target_key": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 300
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "minItems": 1
+                          }
+                        ]
+                      },
+                      "target_sha256": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "minLength": 64,
+                            "maxLength": 64
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "minItems": 1
+                          }
+                        ]
+                      },
+                      "reason": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 2000
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "minItems": 1
+                          }
+                        ]
+                      },
+                      "finding_label": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 300
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      },
+                      "request_id": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 160
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "finding_kind",
+                      "target_key",
+                      "target_sha256",
+                      "reason"
+                    ]
+                  }
+                },
+                "title": "UiAction",
+                "type": "object",
+                "required": [
+                  "fields"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{project_id}/work-record/pre-submission-check/revoke": {
+      "post": {
+        "summary": "Api Revoke Pre Submission Ack",
+        "operationId": "api_revoke_pre_submission_ack_api_projects__project_id__work_record_pre_submission_check_revoke_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": false,
+            "description": "CSRF token matching the session cookie (required for application/json submissions)",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotationCheckAckResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request, unsupported scope, or unavailable project store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "CSRF or origin check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown project or target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Tampered Project work record",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "csrf": {
+                    "type": "string",
+                    "description": "CSRF token matching the session cookie (required for form submissions)"
+                  },
+                  "acknowledgment_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 160
+                  },
+                  "reason": {
+                    "type": "string",
+                    "maxLength": 2000
+                  },
+                  "request_id": {
+                    "type": "string",
+                    "maxLength": 160
+                  }
+                },
+                "required": [
+                  "csrf",
+                  "acknowledgment_id"
+                ]
+              }
+            },
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "fields": {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      ]
+                    },
+                    "maxProperties": 200,
+                    "title": "Fields",
+                    "type": "object",
+                    "properties": {
+                      "acknowledgment_id": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 160
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "minItems": 1
+                          }
+                        ]
+                      },
+                      "reason": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 2000
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      },
+                      "request_id": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 160
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "acknowledgment_id"
+                    ]
+                  }
+                },
+                "title": "UiAction",
+                "type": "object",
+                "required": [
+                  "fields"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/work-record/conversations": {
       "get": {
         "summary": "Api Work Record Conversations",
@@ -51274,6 +52409,810 @@
         }
       }
     },
+    "/api/ui/projects/{project_id}/work-record/pre-submission-check": {
+      "post": {
+        "summary": "Ui Run Pre Submission Check Ui",
+        "operationId": "ui_run_pre_submission_check_ui_post_projects_project_id_work_record_pre_submission_check",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/SearchPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/BooksPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/BookPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ReadPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/UnitPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/SelectionPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/CitationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/UnitCitationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/BibliographyPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ReviewPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/IntakeListPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/IntakeDetailPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TaxonomyPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TaxonomyBooksPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TaxonomyTermPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/FocusesPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/FocusPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/FocusBooksPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/MetadataPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/HistoryPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ProjectsPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/CoursePage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/SeriesPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ProjectPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/QuotationCheckPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/StatusPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/EvaluationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/IllustrationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ErrorPage"
+                        }
+                      ],
+                      "discriminator": {
+                        "propertyName": "page",
+                        "mapping": {
+                          "search": "#/components/schemas/SearchPage",
+                          "books": "#/components/schemas/BooksPage",
+                          "book": "#/components/schemas/BookPage",
+                          "read": "#/components/schemas/ReadPage",
+                          "unit": "#/components/schemas/UnitPage",
+                          "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
+                          "citation": "#/components/schemas/CitationPage",
+                          "unit_citation": "#/components/schemas/UnitCitationPage",
+                          "bibliography": "#/components/schemas/BibliographyPage",
+                          "review": "#/components/schemas/ReviewPage",
+                          "intake_list": "#/components/schemas/IntakeListPage",
+                          "intake_detail": "#/components/schemas/IntakeDetailPage",
+                          "taxonomy": "#/components/schemas/TaxonomyPage",
+                          "taxonomy_books": "#/components/schemas/TaxonomyBooksPage",
+                          "taxonomy_term": "#/components/schemas/TaxonomyTermPage",
+                          "focuses": "#/components/schemas/FocusesPage",
+                          "focus": "#/components/schemas/FocusPage",
+                          "focus-books": "#/components/schemas/FocusBooksPage",
+                          "metadata": "#/components/schemas/MetadataPage",
+                          "history": "#/components/schemas/HistoryPage",
+                          "projects": "#/components/schemas/ProjectsPage",
+                          "course": "#/components/schemas/CoursePage",
+                          "series": "#/components/schemas/SeriesPage",
+                          "project": "#/components/schemas/ProjectPage",
+                          "quotation_check": "#/components/schemas/QuotationCheckPage",
+                          "status": "#/components/schemas/StatusPage",
+                          "evaluation": "#/components/schemas/EvaluationPage",
+                          "illustration": "#/components/schemas/IllustrationPage",
+                          "error": "#/components/schemas/ErrorPage"
+                        }
+                      }
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiRedirect"
+                    }
+                  ],
+                  "title": "Response Ui Run Pre Submission Check Ui Post Projects Project Id Work Record Pre Submission Check"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/SearchPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/BooksPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/BookPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ReadPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/UnitPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/SelectionPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/CitationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/UnitCitationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/BibliographyPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ReviewPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/IntakeListPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/IntakeDetailPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TaxonomyPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TaxonomyBooksPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TaxonomyTermPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/FocusesPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/FocusPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/FocusBooksPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/MetadataPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/HistoryPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ProjectsPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/CoursePage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/SeriesPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ProjectPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/QuotationCheckPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/StatusPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/EvaluationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/IllustrationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ErrorPage"
+                        }
+                      ],
+                      "discriminator": {
+                        "propertyName": "page",
+                        "mapping": {
+                          "search": "#/components/schemas/SearchPage",
+                          "books": "#/components/schemas/BooksPage",
+                          "book": "#/components/schemas/BookPage",
+                          "read": "#/components/schemas/ReadPage",
+                          "unit": "#/components/schemas/UnitPage",
+                          "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
+                          "citation": "#/components/schemas/CitationPage",
+                          "unit_citation": "#/components/schemas/UnitCitationPage",
+                          "bibliography": "#/components/schemas/BibliographyPage",
+                          "review": "#/components/schemas/ReviewPage",
+                          "intake_list": "#/components/schemas/IntakeListPage",
+                          "intake_detail": "#/components/schemas/IntakeDetailPage",
+                          "taxonomy": "#/components/schemas/TaxonomyPage",
+                          "taxonomy_books": "#/components/schemas/TaxonomyBooksPage",
+                          "taxonomy_term": "#/components/schemas/TaxonomyTermPage",
+                          "focuses": "#/components/schemas/FocusesPage",
+                          "focus": "#/components/schemas/FocusPage",
+                          "focus-books": "#/components/schemas/FocusBooksPage",
+                          "metadata": "#/components/schemas/MetadataPage",
+                          "history": "#/components/schemas/HistoryPage",
+                          "projects": "#/components/schemas/ProjectsPage",
+                          "course": "#/components/schemas/CoursePage",
+                          "series": "#/components/schemas/SeriesPage",
+                          "project": "#/components/schemas/ProjectPage",
+                          "quotation_check": "#/components/schemas/QuotationCheckPage",
+                          "status": "#/components/schemas/StatusPage",
+                          "evaluation": "#/components/schemas/EvaluationPage",
+                          "illustration": "#/components/schemas/IllustrationPage",
+                          "error": "#/components/schemas/ErrorPage"
+                        }
+                      }
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiRedirect"
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiError"
+                    }
+                  ],
+                  "title": "Response 409 Ui Run Pre Submission Check Ui Post Projects Project Id Work Record Pre Submission Check"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "fields": {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      ]
+                    },
+                    "maxProperties": 200,
+                    "title": "Fields",
+                    "type": "object"
+                  }
+                },
+                "title": "UiAction",
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ui/projects/{project_id}/work-record/pre-submission-check/assistive-tech": {
+      "post": {
+        "summary": "Ui Set Assistive Tech Disclosure",
+        "operationId": "ui_set_assistive_tech_disclosure_post_projects_project_id_work_record_pre_submission_check_assistive_tech",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/SearchPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/BooksPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/BookPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ReadPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/UnitPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/SelectionPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/CitationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/UnitCitationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/BibliographyPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ReviewPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/IntakeListPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/IntakeDetailPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TaxonomyPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TaxonomyBooksPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TaxonomyTermPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/FocusesPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/FocusPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/FocusBooksPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/MetadataPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/HistoryPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ProjectsPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/CoursePage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/SeriesPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ProjectPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/QuotationCheckPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/StatusPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/EvaluationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/IllustrationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ErrorPage"
+                        }
+                      ],
+                      "discriminator": {
+                        "propertyName": "page",
+                        "mapping": {
+                          "search": "#/components/schemas/SearchPage",
+                          "books": "#/components/schemas/BooksPage",
+                          "book": "#/components/schemas/BookPage",
+                          "read": "#/components/schemas/ReadPage",
+                          "unit": "#/components/schemas/UnitPage",
+                          "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
+                          "citation": "#/components/schemas/CitationPage",
+                          "unit_citation": "#/components/schemas/UnitCitationPage",
+                          "bibliography": "#/components/schemas/BibliographyPage",
+                          "review": "#/components/schemas/ReviewPage",
+                          "intake_list": "#/components/schemas/IntakeListPage",
+                          "intake_detail": "#/components/schemas/IntakeDetailPage",
+                          "taxonomy": "#/components/schemas/TaxonomyPage",
+                          "taxonomy_books": "#/components/schemas/TaxonomyBooksPage",
+                          "taxonomy_term": "#/components/schemas/TaxonomyTermPage",
+                          "focuses": "#/components/schemas/FocusesPage",
+                          "focus": "#/components/schemas/FocusPage",
+                          "focus-books": "#/components/schemas/FocusBooksPage",
+                          "metadata": "#/components/schemas/MetadataPage",
+                          "history": "#/components/schemas/HistoryPage",
+                          "projects": "#/components/schemas/ProjectsPage",
+                          "course": "#/components/schemas/CoursePage",
+                          "series": "#/components/schemas/SeriesPage",
+                          "project": "#/components/schemas/ProjectPage",
+                          "quotation_check": "#/components/schemas/QuotationCheckPage",
+                          "status": "#/components/schemas/StatusPage",
+                          "evaluation": "#/components/schemas/EvaluationPage",
+                          "illustration": "#/components/schemas/IllustrationPage",
+                          "error": "#/components/schemas/ErrorPage"
+                        }
+                      }
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiRedirect"
+                    }
+                  ],
+                  "title": "Response Ui Set Assistive Tech Disclosure Post Projects Project Id Work Record Pre Submission Check Assistive Tech"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/SearchPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/BooksPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/BookPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ReadPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/UnitPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/SelectionPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/CitationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/UnitCitationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/BibliographyPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ReviewPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/IntakeListPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/IntakeDetailPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TaxonomyPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TaxonomyBooksPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TaxonomyTermPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/FocusesPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/FocusPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/FocusBooksPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/MetadataPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/HistoryPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ProjectsPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/CoursePage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/SeriesPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ProjectPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/QuotationCheckPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/StatusPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/EvaluationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/IllustrationPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ErrorPage"
+                        }
+                      ],
+                      "discriminator": {
+                        "propertyName": "page",
+                        "mapping": {
+                          "search": "#/components/schemas/SearchPage",
+                          "books": "#/components/schemas/BooksPage",
+                          "book": "#/components/schemas/BookPage",
+                          "read": "#/components/schemas/ReadPage",
+                          "unit": "#/components/schemas/UnitPage",
+                          "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
+                          "citation": "#/components/schemas/CitationPage",
+                          "unit_citation": "#/components/schemas/UnitCitationPage",
+                          "bibliography": "#/components/schemas/BibliographyPage",
+                          "review": "#/components/schemas/ReviewPage",
+                          "intake_list": "#/components/schemas/IntakeListPage",
+                          "intake_detail": "#/components/schemas/IntakeDetailPage",
+                          "taxonomy": "#/components/schemas/TaxonomyPage",
+                          "taxonomy_books": "#/components/schemas/TaxonomyBooksPage",
+                          "taxonomy_term": "#/components/schemas/TaxonomyTermPage",
+                          "focuses": "#/components/schemas/FocusesPage",
+                          "focus": "#/components/schemas/FocusPage",
+                          "focus-books": "#/components/schemas/FocusBooksPage",
+                          "metadata": "#/components/schemas/MetadataPage",
+                          "history": "#/components/schemas/HistoryPage",
+                          "projects": "#/components/schemas/ProjectsPage",
+                          "course": "#/components/schemas/CoursePage",
+                          "series": "#/components/schemas/SeriesPage",
+                          "project": "#/components/schemas/ProjectPage",
+                          "quotation_check": "#/components/schemas/QuotationCheckPage",
+                          "status": "#/components/schemas/StatusPage",
+                          "evaluation": "#/components/schemas/EvaluationPage",
+                          "illustration": "#/components/schemas/IllustrationPage",
+                          "error": "#/components/schemas/ErrorPage"
+                        }
+                      }
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiRedirect"
+                    },
+                    {
+                      "$ref": "#/components/schemas/UiError"
+                    }
+                  ],
+                  "title": "Response 409 Ui Set Assistive Tech Disclosure Post Projects Project Id Work Record Pre Submission Check Assistive Tech"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Request body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported request content type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "fields": {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      ]
+                    },
+                    "maxProperties": 200,
+                    "title": "Fields",
+                    "type": "object",
+                    "properties": {
+                      "enabled": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 16
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "minItems": 1
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "enabled"
+                    ]
+                  }
+                },
+                "title": "UiAction",
+                "type": "object",
+                "required": [
+                  "fields"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/ui/evaluation": {
       "get": {
         "summary": "Ui Evaluation Page",
@@ -54022,6 +55961,107 @@
         "title": "MetadataPage",
         "type": "object"
       },
+      "PreSubmissionCheckResponse": {
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "title": "Project Id"
+          },
+          "project_title": {
+            "type": "string",
+            "title": "Project Title",
+            "default": ""
+          },
+          "ready": {
+            "type": "boolean",
+            "title": "Ready"
+          },
+          "ready_status": {
+            "type": "string",
+            "title": "Ready Status"
+          },
+          "soft_gate": {
+            "type": "boolean",
+            "title": "Soft Gate",
+            "default": true
+          },
+          "blocks_submission": {
+            "type": "boolean",
+            "title": "Blocks Submission",
+            "default": false
+          },
+          "soft_gate_notice": {
+            "type": "string",
+            "title": "Soft Gate Notice",
+            "default": ""
+          },
+          "counts": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "type": "object",
+            "title": "Counts"
+          },
+          "findings": {
+            "items": {
+              "additionalProperties": {
+                "$ref": "#/components/schemas/JsonValue"
+              },
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Findings"
+          },
+          "sections": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "type": "object",
+            "title": "Sections"
+          },
+          "disclosure_draft": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "type": "object",
+            "title": "Disclosure Draft"
+          },
+          "spoken_summary": {
+            "type": "string",
+            "title": "Spoken Summary",
+            "default": ""
+          },
+          "work_record_recorded": {
+            "type": "boolean",
+            "title": "Work Record Recorded",
+            "default": false
+          },
+          "work_record_entry": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/JsonValue"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Work Record Entry"
+          }
+        },
+        "additionalProperties": {
+          "$ref": "#/components/schemas/JsonValue"
+        },
+        "type": "object",
+        "required": [
+          "project_id",
+          "ready",
+          "ready_status"
+        ],
+        "title": "PreSubmissionCheckResponse"
+      },
       "ProjectData": {
         "additionalProperties": {
           "$ref": "#/components/schemas/JsonValue"
@@ -54060,6 +56100,31 @@
             },
             "title": "Quotation Acknowledgments",
             "type": "array"
+          },
+          "pre_submission_acknowledgments": {
+            "items": {
+              "additionalProperties": {
+                "$ref": "#/components/schemas/JsonValue"
+              },
+              "type": "object"
+            },
+            "title": "Pre Submission Acknowledgments",
+            "type": "array"
+          },
+          "pre_submission_report": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/JsonValue"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pre Submission Report"
           },
           "produced_fingerprint": {
             "anyOf": [

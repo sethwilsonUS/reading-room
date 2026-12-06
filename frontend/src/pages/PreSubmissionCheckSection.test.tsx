@@ -1,0 +1,444 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Fields, JsonObject, UiPage } from '../api';
+import * as api from '../api';
+import { PreSubmissionCheckSection } from './PreSubmissionCheckSection';
+
+const ASSISTIVE_SENTENCE =
+  'I used assistive technology to read and write; it did not generate content.';
+
+function buildSampleReport(overrides: Partial<JsonObject> = {}): JsonObject {
+  return {
+    project_id: 'project_1',
+    project_title: 'Harbor Essay',
+    ready: false,
+    ready_status: 'needs_review',
+    soft_gate: true,
+    blocks_submission: false,
+    soft_gate_notice:
+      'Review recommended before submission; ready status is a soft gate and never blocks export.',
+    draft: {
+      filename: 'draft.docx',
+      format: 'docx',
+      sha256: 'a'.repeat(64),
+      byte_size: 1200,
+    },
+    counts: {
+      total_findings: 4,
+      blocking_count: 4,
+      acknowledged_count: 0,
+      expired_acknowledgment_count: 0,
+      total_quotations: 2,
+      quotation_open_discrepancies: 1,
+      quotation_acknowledged: 0,
+      proofread_pass_count: 1,
+      pending_work_note_count: 1,
+      agent_cli_action_count: 2,
+      manual_ai_count: 0,
+      linked_conversation_count: 0,
+      external_chat_attachment_count: 0,
+      process_evidence_attachment_count: 0,
+      read_aloud_count: 1,
+    },
+    findings: [
+      {
+        finding_id: 'q_1',
+        section: 'quotations',
+        kind: 'mismatch',
+        severity: 'critical',
+        severity_rank: 10,
+        blocking: true,
+        acknowledged: false,
+        acknowledgment: null,
+        expired_acknowledgment: null,
+        title: 'Quotation issue (Wording mismatch) — Body p. 1',
+        summary: 'Draft says "Silver birds" while source says "Copper birds".',
+        remediation: ['Fix the quotation or acknowledge with a reason.'],
+        remediation_kind: 'quotation',
+        target: {
+          item_id: 'q1',
+          draft_location: 'Body p. 1',
+          quote_text: 'Silver birds',
+          quote_sha256: 'b'.repeat(64),
+          cited_locator: 'Chapter 1',
+          locator_sha256: 'c'.repeat(64),
+          issue_status: 'mismatch',
+          source_work_id: 'work_1',
+          source_passage_id: 'pas_1',
+        },
+      },
+      {
+        finding_id: 'pr_ambig_pass_1_ed_1',
+        section: 'proofreading',
+        kind: 'proofread_ambiguous_edit',
+        severity: 'medium',
+        severity_rank: 30,
+        blocking: true,
+        acknowledged: false,
+        acknowledgment: null,
+        expired_acknowledgment: null,
+        title: 'Ambiguous proofreading outcome (pass_1, ed_1)',
+        summary: 'Proposed grammar edit ed_1 is ambiguous in the current draft.',
+        remediation: ['Confirm adopted, rejected, or rewritten.'],
+        remediation_kind: 'proofread_confirm',
+        target: {
+          pass_id: 'pass_1',
+          edit_id: 'ed_1',
+          before: 'Repeated phrase',
+          after: 'Revised phrase',
+          category: 'grammar',
+          finding_kind: 'proofread_ambiguous_edit',
+          target_key: 'pass:pass_1:edit:ed_1',
+          target_sha256: 'd'.repeat(64),
+        },
+      },
+      {
+        finding_id: 'wn_note_1',
+        section: 'work_notes',
+        kind: 'pending_work_note',
+        severity: 'medium',
+        severity_rank: 40,
+        blocking: true,
+        acknowledged: false,
+        acknowledgment: null,
+        expired_acknowledgment: null,
+        title: 'Unconfirmed agent-dictated Work note (Drafting)',
+        summary: 'Agent recorded provisional note requiring author confirmation.',
+        remediation: ['Confirm Work note as your work or dismiss it.'],
+        remediation_kind: 'work_note',
+        target: {
+          note_id: 'note_1',
+        },
+      },
+      {
+        finding_id: 'rec_missing_chat',
+        section: 'record_completeness',
+        kind: 'missing_ai_chat_evidence',
+        severity: 'warning',
+        severity_rank: 50,
+        blocking: true,
+        acknowledged: false,
+        acknowledgment: null,
+        expired_acknowledgment: null,
+        title: 'No linked AI conversation or external chat evidence',
+        summary: 'Recorded 2 Agent CLI action(s), but no conversation or external chat is linked.',
+        remediation: ['Link a conversation/attachment or acknowledge with reason.'],
+        remediation_kind: 'acknowledge_only',
+        target: {
+          finding_kind: 'missing_ai_chat_evidence',
+          target_key: 'record:missing_ai_chat_evidence',
+          target_sha256: 'e'.repeat(64),
+        },
+      },
+    ],
+    sections: {
+      quotations: {},
+      proofreading: {
+        pass_count: 1,
+        passes: [
+          {
+            pass_id: 'pass_1',
+            agent_name: 'codex-cli',
+            adopted_count: 1,
+            rejected_count: 1,
+            rewritten_count: 0,
+            ambiguous_count: 1,
+          },
+        ],
+      },
+      work_notes: {
+        pending_count: 1,
+      },
+      record_completeness: {
+        agent_cli_action_count: 2,
+        proofread_pass_count: 1,
+        manual_ai_count: 0,
+        linked_conversation_count: 0,
+        external_chat_attachment_count: 0,
+        read_aloud_count: 1,
+        has_ai_assistance: true,
+      },
+    },
+    disclosure_draft: {
+      text: 'I authored the thesis, structure, and final wording while using recorded Agent CLI assistance. The course syllabus AI policy notes "AI Assessment Scale Level 2" (confirm or edit this wording as needed).',
+      sentence_count: 2,
+      has_ai_assistance: true,
+      course_ai_level: 'AI Assessment Scale Level 2',
+      include_assistive_technology_disclosure: false,
+    },
+    spoken_summary: '2 Agent CLI actions recorded; 4 blocking items flagged.',
+    ...overrides,
+  };
+}
+
+describe('PreSubmissionCheckSection', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('renders all five sections, course AI level echo, read-aloud exclusion note, and empty-submit guard', () => {
+    const runAction = vi.fn().mockResolvedValue(undefined);
+    const announceStatus = vi.fn();
+    const announceError = vi.fn();
+
+    render(
+      <PreSubmissionCheckSection
+        project={{
+          id: 'project_1',
+          title: 'Harbor Essay',
+          archived: false,
+          include_assistive_technology_disclosure: false,
+        }}
+        workRecord={{ pending_work_notes: [{ note_id: 'note_1' }] }}
+        initialReport={buildSampleReport()}
+        busy={false}
+        runAction={runAction}
+        announceStatus={announceStatus}
+        announceError={announceError}
+      />,
+    );
+
+    expect(screen.getByRole('heading', { name: 'Pre-submission check' })).toBeInTheDocument();
+    expect(screen.getByText('Review recommended (soft gate)')).toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', { name: 'Severity-ordered findings (4)' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', { name: 'Reconciled proofreading pass outcomes' }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Record completeness' })).toBeInTheDocument();
+    expect(screen.getByText(/excluded from AI tallies/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/AI Assessment Scale Level 2/).length).toBeGreaterThanOrEqual(1);
+    expect(document.body.textContent ?? '').not.toContain('MCP');
+
+    // Assistive tech toggle is off by default.
+    const toggle = screen.getByLabelText(
+      /Include optional assistive-technology disclosure sentence/i,
+    );
+    expect(toggle).not.toBeChecked();
+
+    // Submitting without file/text validates client-side and calls announceError.
+    fireEvent.click(screen.getByRole('button', { name: 'Run pre-submission check' }));
+    expect(runAction).not.toHaveBeenCalled();
+    expect(announceError).toHaveBeenCalledWith(
+      expect.stringMatching(/Choose a \.docx, \.md, or \.txt/i),
+    );
+  });
+
+  it('submits pasted draft, edits/resets/copies disclosure, and toggles assistive-technology sentence', async () => {
+    const updatedReport = buildSampleReport();
+    const runAction = vi.fn(
+      async (path: string, _fields: Fields, options?: { onSuccess?: (page: UiPage) => void }) => {
+        const page: UiPage = {
+          page: 'project',
+          title: 'Harbor Essay',
+          nav: 'projects',
+          data: {
+            project: {
+              id: 'project_1',
+              include_assistive_technology_disclosure: path.endsWith('/assistive-tech'),
+            },
+            pre_submission_report: updatedReport,
+            produced_fingerprint: null,
+            fingerprint_verification: null,
+            message: 'Saved',
+            error: '',
+          },
+        };
+        options?.onSuccess?.(page);
+        return page;
+      },
+    );
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    render(
+      <PreSubmissionCheckSection
+        project={{
+          id: 'project_1',
+          title: 'Harbor Essay',
+          archived: false,
+          include_assistive_technology_disclosure: false,
+        }}
+        workRecord={{}}
+        initialReport={buildSampleReport()}
+        busy={false}
+        runAction={runAction}
+        announceStatus={vi.fn()}
+        announceError={vi.fn()}
+      />,
+    );
+
+    const pasteBox = screen.getByLabelText(/Or paste Markdown \/ plain-text draft/i);
+    fireEvent.change(pasteBox, { target: { value: '"Copper birds gather beside the river."' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Run pre-submission check' }));
+
+    expect(runAction).toHaveBeenCalledWith(
+      '/projects/project_1/work-record/pre-submission-check',
+      expect.objectContaining({
+        draft_text: '"Copper birds gather beside the river."',
+        draft_filename: 'draft.md',
+      }),
+      expect.any(Object),
+    );
+
+    // Toggle assistive technology preference ON.
+    const toggle = screen.getByLabelText(
+      /Include optional assistive-technology disclosure sentence/i,
+    );
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(runAction).toHaveBeenCalledWith(
+        '/projects/project_1/work-record/pre-submission-check/assistive-tech',
+        { enabled: 'true' },
+        expect.any(Object),
+      );
+    });
+
+    const disclosureBox = screen.getByLabelText(/AI disclosure draft \(2–4 sentences/i);
+    if (!(disclosureBox instanceof HTMLTextAreaElement)) {
+      throw new Error('Expected textarea element for disclosure draft');
+    }
+    expect(disclosureBox.value).toContain(ASSISTIVE_SENTENCE);
+
+    // Custom edit + copy + reset.
+    fireEvent.change(disclosureBox, { target: { value: 'Edited disclosure paragraph.' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Copy AI disclosure' }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('Edited disclosure paragraph.'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reset to generated draft' }));
+    expect(disclosureBox.value).toContain('I authored the thesis');
+  });
+
+  it('remediates findings (work note confirm, proofread confirm, quotation/pre-sub ack & reopen) to ready state', async () => {
+    const ackSpy = vi.spyOn(api, 'apiQuotationAck').mockImplementation(async (path: string) => ({
+      ok: true,
+      message: path.endsWith('/revoke') ? 'Reopened finding.' : 'Acknowledged finding.',
+      acknowledgment: {
+        acknowledgment_id: 'ack_99',
+        reason: 'Intentional test paraphrase',
+        active: !path.endsWith('/revoke'),
+      },
+      acknowledgments: [],
+      work_record_entry: null,
+    }));
+
+    const runAction = vi.fn(
+      async (_path: string, _fields: Fields, options?: { onSuccess?: (page: UiPage) => void }) => {
+        const page: UiPage = {
+          page: 'project',
+          title: 'Harbor Essay',
+          nav: 'projects',
+          data: {
+            project: { id: 'project_1' },
+            work_record: { pending_work_notes: [] },
+            pre_submission_report: null,
+            produced_fingerprint: null,
+            fingerprint_verification: null,
+            message: 'Updated',
+            error: '',
+          },
+        };
+        options?.onSuccess?.(page);
+        return page;
+      },
+    );
+
+    const announceStatus = vi.fn();
+
+    render(
+      <PreSubmissionCheckSection
+        project={{
+          id: 'project_1',
+          title: 'Harbor Essay',
+          archived: false,
+          include_assistive_technology_disclosure: false,
+        }}
+        workRecord={{ pending_work_notes: [{ note_id: 'note_1' }] }}
+        initialReport={buildSampleReport()}
+        busy={false}
+        runAction={runAction}
+        announceStatus={announceStatus}
+        announceError={vi.fn()}
+      />,
+    );
+
+    // 1. Confirm work note.
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Work note as my work' }));
+    await waitFor(() =>
+      expect(runAction).toHaveBeenCalledWith(
+        '/projects/project_1/work-record/notes/confirm',
+        { note_id: 'note_1' },
+        expect.any(Object),
+      ),
+    );
+
+    // 2. Confirm ambiguous proofreading edit as rewritten.
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm rewritten' }));
+    await waitFor(() =>
+      expect(runAction).toHaveBeenCalledWith(
+        '/projects/project_1/work-record/proofread/confirm',
+        expect.objectContaining({
+          pass_id: 'pass_1',
+          decisions_json: JSON.stringify({ ed_1: 'rewritten' }),
+        }),
+        expect.any(Object),
+      ),
+    );
+
+    // 3. Acknowledge both ackable findings (quotation mismatch + missing chat evidence).
+    const ackTriggers = screen.getAllByRole('button', { name: 'Acknowledge with reason' });
+    expect(ackTriggers.length).toBe(2);
+
+    fireEvent.click(ackTriggers[0]);
+    fireEvent.change(screen.getByLabelText(/Reason for acknowledging/i), {
+      target: { value: 'Intentional test paraphrase' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save acknowledgment' }));
+    await waitFor(() => expect(ackSpy).toHaveBeenCalledTimes(1));
+
+    // Second ack trigger.
+    fireEvent.click(screen.getByRole('button', { name: 'Acknowledge with reason' }));
+    fireEvent.change(screen.getByLabelText(/Reason for acknowledging/i), {
+      target: { value: 'Reviewed local CLI notes directly' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save acknowledgment' }));
+    await waitFor(() => expect(ackSpy).toHaveBeenCalledTimes(2));
+
+    // All blocking items resolved -> Ready (soft gate)!
+    expect(screen.getByText('Ready (soft gate)')).toBeInTheDocument();
+
+    // Reopening one acknowledged finding flips ready back to review recommended.
+    const reopenButtons = screen.getAllByRole('button', { name: 'Reopen finding' });
+    fireEvent.click(reopenButtons[0]);
+    await waitFor(() => expect(ackSpy).toHaveBeenCalledTimes(3));
+    expect(screen.getByText('Review recommended (soft gate)')).toBeInTheDocument();
+  });
+
+  it('hides draft upload controls when project is archived', () => {
+    render(
+      <PreSubmissionCheckSection
+        project={{ id: 'project_1', title: 'Archived Essay', archived: true }}
+        workRecord={{}}
+        initialReport={null}
+        busy={false}
+        runAction={vi.fn()}
+        announceStatus={vi.fn()}
+        announceError={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.getByText(
+        /This project is archived\. Restore it before running a new pre-submission check\./i,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Run pre-submission check' }),
+    ).not.toBeInTheDocument();
+  });
+});

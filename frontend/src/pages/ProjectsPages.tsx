@@ -12,6 +12,7 @@ import {
   type UiPage,
 } from '../api';
 import { DefinitionList, humanize, number, object, records, text } from './AdminShared';
+import { PreSubmissionCheckSection } from './PreSubmissionCheckSection';
 import { WorkRecordSection } from './WorkRecordSection';
 
 function LiveRegions({ status, error }: { status: string; error: string }) {
@@ -2117,6 +2118,7 @@ function ProjectDetailContent({
   usageEntries,
   workRecord,
   quotationAcknowledgments,
+  preSubmissionReport,
   producedFingerprint,
   fingerprintVerification,
   s,
@@ -2125,6 +2127,7 @@ function ProjectDetailContent({
   usageEntries: JsonObject[];
   workRecord: JsonObject;
   quotationAcknowledgments: JsonObject[];
+  preSubmissionReport: JsonObject | null;
   producedFingerprint: JsonObject | null;
   fingerprintVerification: JsonObject | null;
   s: ReturnType<typeof useProjectsPage>;
@@ -2315,6 +2318,17 @@ function ProjectDetailContent({
         </p>
       </section>
 
+      <PreSubmissionCheckSection
+        key={`presub-${projectId}`}
+        project={project}
+        workRecord={workRecord}
+        initialReport={preSubmissionReport}
+        busy={s.busy}
+        runAction={s.runAction}
+        announceStatus={s.announceStatus}
+        announceError={s.announceError}
+      />
+
       <WorkRecordSection
         key={projectId}
         project={project}
@@ -2397,6 +2411,11 @@ export function ProjectDetailPage() {
   const rawFpVer = s.data.fingerprint_verification;
   const fingerprintVerification =
     rawFpVer && typeof rawFpVer === 'object' && !Array.isArray(rawFpVer) ? rawFpVer : null;
+  const rawPreSubReport = s.data.pre_submission_report;
+  const preSubmissionReport =
+    rawPreSubReport && typeof rawPreSubReport === 'object' && !Array.isArray(rawPreSubReport)
+      ? rawPreSubReport
+      : null;
   return (
     <ProjectDetailContent
       key={text(project.id)}
@@ -2404,6 +2423,7 @@ export function ProjectDetailPage() {
       usageEntries={records(s.data.usage_entries)}
       workRecord={object(s.data.work_record)}
       quotationAcknowledgments={records(s.data.quotation_acknowledgments)}
+      preSubmissionReport={preSubmissionReport}
       producedFingerprint={producedFingerprint}
       fingerprintVerification={fingerprintVerification}
       s={s}

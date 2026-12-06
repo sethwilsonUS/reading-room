@@ -156,6 +156,7 @@ _ALLOWED_TARGET_UPDATE_KEYS = frozenset({
     'course_id',
     'series_id',
     'work_record_enabled',
+    'include_assistive_technology_disclosure',
     'retain_until',
     'updated_at',
 })
@@ -602,14 +603,15 @@ def _validate_pending_activity_item(raw: Any, *, expected_project_id: str | None
     resolved_actor = Actor.from_dict(payload['actor'])
     cleaned_entry_type = validate_entry_type(payload['entry_type'])
     cleaned_attestation = validate_attestation(payload['attestation'])
+    cleaned_details = validate_details(payload['details'])
     cleaned_category = _resolve_validated_category(
         actor=resolved_actor,
         entry_type=cleaned_entry_type,
         category=payload['category'],
         attestation=cleaned_attestation,
+        details=cleaned_details,
     )
     cleaned_summary = validate_line(payload['summary'], 'Entry summary', maximum=MAX_SUMMARY, required=True)
-    cleaned_details = validate_details(payload['details'])
     cleaned_producer = validate_producer(payload['producer'])
     raw_ts = payload['timestamp']
     cleaned_timestamp = validate_timestamp(raw_ts, 'Entry timestamp') if raw_ts is not None else None
@@ -1439,6 +1441,7 @@ def _toggle_and_update_project_locked(
     course_id: Any = _UNSET,
     series_id: Any = _UNSET,
     enabled: Any = _UNSET,
+    include_assistive_technology_disclosure: Any = _UNSET,
     retain_until: Any = _UNSET,
     producer: str = 'reading_room',
     include_work_record: bool = False,
@@ -1474,6 +1477,7 @@ def _toggle_and_update_project_locked(
             course_id=course_id,
             series_id=series_id,
             work_record_enabled=enabled,
+            include_assistive_technology_disclosure=include_assistive_technology_disclosure,
             retain_until=retain_until,
         )
         effective_after = bool(after_decorated['work_record_enabled'])
@@ -1514,6 +1518,10 @@ def _toggle_and_update_project_locked(
             target_updates['series_id'] = candidate_project['series_id']
         if enabled is not _UNSET:
             target_updates['work_record_enabled'] = candidate_project['work_record_enabled']
+        if include_assistive_technology_disclosure is not _UNSET:
+            target_updates['include_assistive_technology_disclosure'] = candidate_project[
+                'include_assistive_technology_disclosure'
+            ]
         if retain_until is not _UNSET:
             target_updates['retain_until'] = candidate_project['retain_until']
 
@@ -1731,6 +1739,7 @@ def update_project_with_work_record(
     course_id: Any = _UNSET,
     series_id: Any = _UNSET,
     work_record_enabled: Any = _UNSET,
+    include_assistive_technology_disclosure: Any = _UNSET,
     retain_until: Any = _UNSET,
     producer: str = 'reading_room',
 ) -> dict[str, Any]:
@@ -1745,6 +1754,7 @@ def update_project_with_work_record(
         course_id=course_id,
         series_id=series_id,
         enabled=work_record_enabled,
+        include_assistive_technology_disclosure=include_assistive_technology_disclosure,
         retain_until=retain_until,
         producer=producer,
     )
@@ -1880,6 +1890,7 @@ def _resolve_validated_category(
     entry_type: str,
     category: str | None,
     attestation: str,
+    details: dict[str, Any] | None = None,
 ) -> str:
     resolved_category = (
         validate_category(category)
@@ -1891,6 +1902,7 @@ def _resolve_validated_category(
         category=resolved_category,
         entry_type=entry_type,
         attestation=attestation,
+        details=details,
     )
     return resolved_category
 
@@ -2038,6 +2050,7 @@ def record_project_activity(
         entry_type=cleaned_entry_type,
         category=category,
         attestation=cleaned_attestation,
+        details=cleaned_details,
     )
     cleaned_timestamp = validate_timestamp(timestamp, 'Entry timestamp') if timestamp is not None else None
     cleaned_entry_id = validate_identifier(entry_id, 'work-record entry') if entry_id is not None else None
@@ -2145,6 +2158,15 @@ def record_project_entry(
         raise ValueError(
             f"Entry type {cleaned_type!r} cannot be added manually via add-entry; "
             'use attach-evidence or unlink-evidence instead.'
+        )
+    if cleaned_type in (
+        'pre_submission_check',
+        'pre_submission_acknowledged',
+        'pre_submission_acknowledgment_revoked',
+    ):
+        raise ValueError(
+            f"Entry type {cleaned_type!r} cannot be recorded via add-entry; "
+            'use work-record pre-submission-check instead.'
         )
     recorded = record_project_activity(
         lib,
@@ -2648,18 +2670,20 @@ def _validated_activity_payload(
     resolved_actor = Actor.from_dict(actor)
     cleaned_entry_type = validate_entry_type(entry_type)
     cleaned_attestation = validate_attestation(attestation)
+    cleaned_details = validate_details(details)
     resolved_category = _resolve_validated_category(
         actor=resolved_actor,
         entry_type=cleaned_entry_type,
         category=category,
         attestation=cleaned_attestation,
+        details=cleaned_details,
     )
     return {
         'actor': resolved_actor,
         'entry_type': cleaned_entry_type,
         'category': resolved_category,
         'summary': validate_line(summary, 'Entry summary', maximum=MAX_SUMMARY, required=True),
-        'details': validate_details(details),
+        'details': cleaned_details,
         'producer': validate_producer(producer),
         'attestation': cleaned_attestation,
         'require_enabled': require_enabled,

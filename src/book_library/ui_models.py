@@ -347,6 +347,8 @@ class ProjectData(Record):
     usage_entries: list[dict[str, JsonValue]] = Field(default_factory=list)
     work_record: dict[str, JsonValue] = Field(default_factory=dict)
     quotation_acknowledgments: list[dict[str, JsonValue]] = Field(default_factory=list)
+    pre_submission_acknowledgments: list[dict[str, JsonValue]] = Field(default_factory=list)
+    pre_submission_report: dict[str, JsonValue] | None = None
     produced_fingerprint: dict[str, JsonValue] | None = None
     fingerprint_verification: dict[str, JsonValue] | None = None
     message: str = ""
@@ -596,6 +598,23 @@ class QuotationCheckAckResponse(BaseModel):
     message: str
     acknowledgment: dict[str, JsonValue] | None = None
     acknowledgments: list[dict[str, JsonValue]] = Field(default_factory=list)
+    work_record_entry: dict[str, JsonValue] | None = None
+
+
+class PreSubmissionCheckResponse(Record):
+    project_id: str
+    project_title: str = ""
+    ready: bool
+    ready_status: str
+    soft_gate: bool = True
+    blocks_submission: bool = False
+    soft_gate_notice: str = ""
+    counts: dict[str, JsonValue] = Field(default_factory=dict)
+    findings: list[dict[str, JsonValue]] = Field(default_factory=list)
+    sections: dict[str, JsonValue] = Field(default_factory=dict)
+    disclosure_draft: dict[str, JsonValue] = Field(default_factory=dict)
+    spoken_summary: str = ""
+    work_record_recorded: bool = False
     work_record_entry: dict[str, JsonValue] | None = None
 
 

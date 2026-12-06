@@ -133,6 +133,11 @@ def register_project_routes(app, library, page, form, call, identifier):
             if hasattr(library, 'quotation_acknowledgments')
             else []
         )
+        pre_sub_acks = (
+            await call('pre_submission_acknowledgments', project_item['id'], include_revoked=False)
+            if hasattr(library, 'pre_submission_acknowledgments')
+            else []
+        )
         return page(
             request,
             'project.html',
@@ -142,6 +147,7 @@ def register_project_routes(app, library, page, form, call, identifier):
             usage_entries=usage_entries,
             work_record=work_record,
             quotation_acknowledgments=quotation_acks,
+            pre_submission_acknowledgments=pre_sub_acks,
             message=message,
             error=error,
         )

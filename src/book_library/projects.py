@@ -254,6 +254,13 @@ def _validate_mapping(container: Any, key: str) -> dict[str, dict[str, Any]]:
                 raise PolicyConfigurationError(
                     f'Project {item_id!r} in private projects store has an invalid work_record_enabled flag.'
                 )
+            if (
+                'include_assistive_technology_disclosure' in record
+                and not isinstance(record['include_assistive_technology_disclosure'], bool)
+            ):
+                raise PolicyConfigurationError(
+                    f'Project {item_id!r} in private projects store has an invalid include_assistive_technology_disclosure flag.'
+                )
             if 'work_record_generation' in record:
                 raw_gen = record['work_record_generation']
                 if isinstance(raw_gen, bool) or not isinstance(raw_gen, int) or raw_gen < 0:
@@ -546,6 +553,9 @@ def _decorate_project(store: dict[str, Any], project: dict[str, Any]) -> dict[st
         item['work_record_enabled'] = False
         item['work_record_override'] = None
         item['work_record_source'] = 'default'
+    item['include_assistive_technology_disclosure'] = bool(
+        item.get('include_assistive_technology_disclosure', False)
+    )
     return item
 
 
@@ -1585,12 +1595,15 @@ def _build_project_record_locked(
     ai_policy: str = '',
     ai_policy_restrictions: dict[str, Any] | None = None,
     work_record_enabled: bool | None = None,
+    include_assistive_technology_disclosure: bool = False,
     retain_until: str | None = None,
     project_id: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Validate and construct a new project record in memory (caller holds writer lock)."""
     if work_record_enabled is not None and not isinstance(work_record_enabled, bool):
         raise ValueError('Project work_record_enabled must be true, false, or null (default).')
+    if not isinstance(include_assistive_technology_disclosure, bool):
+        raise ValueError('Project include_assistive_technology_disclosure must be true or false.')
     cleaned_title = _clean_line(title, 'Project title', maximum=MAX_TITLE, required=True)
     cleaned_description = _clean_multiline(description, 'Project description', maximum=MAX_DESCRIPTION)
     cleaned_policy = _clean_multiline(ai_policy, 'Project AI policy', maximum=MAX_AI_POLICY)
@@ -1609,6 +1622,7 @@ def _build_project_record_locked(
         'ai_policy_restrictions': cleaned_restrictions,
         'ai_policy_overrides': [],
         'work_record_enabled': work_record_enabled,
+        'include_assistive_technology_disclosure': include_assistive_technology_disclosure,
         'retain_until': cleaned_retain,
         'archived': False,
         'archived_at': None,
@@ -1629,6 +1643,7 @@ def _apply_project_update_locked(
     course_id: Any = _UNSET,
     series_id: Any = _UNSET,
     work_record_enabled: Any = _UNSET,
+    include_assistive_technology_disclosure: Any = _UNSET,
     retain_until: Any = _UNSET,
 ) -> dict[str, Any]:
     """Validate and apply metadata updates onto an in-memory project record (caller holds writer lock)."""
@@ -1643,6 +1658,11 @@ def _apply_project_update_locked(
     cleaned_retain = _clean_optional_date(retain_until, 'Project retention date') if retain_until is not _UNSET else _UNSET
     if work_record_enabled is not _UNSET and work_record_enabled is not None and not isinstance(work_record_enabled, bool):
         raise ValueError('Project work_record_enabled must be true, false, or null (default).')
+    if (
+        include_assistive_technology_disclosure is not _UNSET
+        and not isinstance(include_assistive_technology_disclosure, bool)
+    ):
+        raise ValueError('Project include_assistive_technology_disclosure must be true or false.')
     if course_id is not _UNSET or series_id is not _UNSET:
         target_course = None if course_id is _UNSET else (course_id or None)
         target_series = None if series_id is _UNSET else (series_id or None)
@@ -1665,6 +1685,8 @@ def _apply_project_update_locked(
         project['ai_policy_restrictions'] = cleaned_restrictions
     if work_record_enabled is not _UNSET:
         project['work_record_enabled'] = work_record_enabled
+    if include_assistive_technology_disclosure is not _UNSET:
+        project['include_assistive_technology_disclosure'] = include_assistive_technology_disclosure
     if cleaned_retain is not _UNSET:
         project['retain_until'] = cleaned_retain
     project['updated_at'] = now()
@@ -1712,6 +1734,7 @@ def update_project(
     course_id: Any = _UNSET,
     series_id: Any = _UNSET,
     work_record_enabled: Any = _UNSET,
+    include_assistive_technology_disclosure: Any = _UNSET,
     retain_until: Any = _UNSET,
     producer: str = 'reading_room',
 ) -> dict[str, Any]:
@@ -1727,6 +1750,7 @@ def update_project(
             course_id=course_id,
             series_id=series_id,
             work_record_enabled=work_record_enabled,
+            include_assistive_technology_disclosure=include_assistive_technology_disclosure,
             retain_until=retain_until,
             producer=producer,
         )
@@ -1752,7 +1776,41 @@ def update_project(
             ai_policy_restrictions=ai_policy_restrictions,
             course_id=course_id,
             series_id=series_id,
+            include_assistive_technology_disclosure=include_assistive_technology_disclosure,
             retain_until=retain_until,
+        )
+        _save_store(lib, store)
+        return decorated
+
+
+def set_project_assistive_technology_disclosure(
+    lib,
+    project_id: str,
+    *,
+    enabled: bool,
+) -> dict[str, Any]:
+    """Persist a project's optional assistive-technology disclosure toggle (off by default)."""
+    if not isinstance(enabled, bool):
+        raise ValueError('Assistive-technology disclosure setting must be true or false.')
+    cleaned_id = _clean_id(project_id, 'project')
+    with _projects_writer(lib):
+        store = load_store(lib)
+        project = _require_project(store, cleaned_id)
+        if project.get('archived'):
+            raise ValueError('Cannot update pre-submission disclosure settings on an archived project. Restore the project first.')
+        from .work_records import (
+            _flush_pending_activities_locked,
+            _flush_pending_governance_locked,
+            work_record_store,
+        )
+        wr_store = work_record_store(lib)
+        if project.get('work_record_pending_delete') or project.get('work_record_pending_event'):
+            _flush_pending_governance_locked(lib, store, project, wr_store)
+        _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
+        decorated = _apply_project_update_locked(
+            store,
+            project,
+            include_assistive_technology_disclosure=enabled,
         )
         _save_store(lib, store)
         return decorated

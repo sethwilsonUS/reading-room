@@ -214,6 +214,9 @@ def add_parsers(subparsers):
             'record-proofread',
             'reconcile-proofread',
             'confirm-proofread',
+            'pre-submission-check',
+            'acknowledge-pre-submission',
+            'unacknowledge-pre-submission',
         ],
         help='Work-record action to run',
     )
@@ -229,7 +232,27 @@ def add_parsers(subparsers):
     wr.add_argument('--file', dest='conversation_file', type=Path, default=None, help='Path to transcript JSONL (import-conversation) or evidence file .md/.txt/.json/.html/.pdf (attach-evidence)')
     wr.add_argument('--conversation', '--conversation-id', dest='conversation_id', default=None, help='Archived conversation ID (link-conversation / unlink-conversation / redact / record-proofread)')
     wr.add_argument('--attachment', '--attachment-id', dest='attachment_id', default=None, help='Archived evidence attachment ID (unlink-evidence / redact / record-proofread)')
-    wr.add_argument('--draft', dest='draft_path', type=Path, default=None, help='Path to exported .docx, .md, or .txt draft (snapshot-draft / record-proofread / reconcile-proofread)')
+    wr.add_argument('--draft', dest='draft_path', type=Path, default=None, help='Path to exported .docx, .md, or .txt draft (snapshot-draft / record-proofread / reconcile-proofread / pre-submission-check)')
+    assistive_group = wr.add_mutually_exclusive_group()
+    assistive_group.add_argument(
+        '--include-assistive-tech',
+        dest='include_assistive_tech',
+        action='store_true',
+        default=None,
+        help='Turn on and remember the optional neutral assistive-technology disclosure sentence for this Project (pre-submission-check, author-only)',
+    )
+    assistive_group.add_argument(
+        '--no-include-assistive-tech',
+        dest='include_assistive_tech',
+        action='store_false',
+        help='Turn off and remember omitting the optional assistive-technology disclosure sentence for this Project (pre-submission-check, author-only)',
+    )
+    wr.add_argument('--finding-kind', default=None, help='Pre-submission finding kind to acknowledge (acknowledge-pre-submission)')
+    wr.add_argument('--target-key', default=None, help='Pre-submission finding target key (acknowledge-pre-submission)')
+    wr.add_argument('--target-sha256', default=None, help='Pre-submission finding target SHA-256 (acknowledge-pre-submission)')
+    wr.add_argument('--finding-label', default='', help='Optional pre-submission finding label (acknowledge-pre-submission)')
+    wr.add_argument('--acknowledgment-id', default=None, help='Pre-submission acknowledgment ID to reopen (unacknowledge-pre-submission)')
+    wr.add_argument('--request-id', default=None, help='Optional idempotency request ID')
     wr.add_argument('--snapshot', dest='snapshot_id', default=None, help='Baseline snapshot ID from snapshot-draft (record-proofread)')
     wr.add_argument('--edits', default=None, help='Structured proofreading JSON payload or "-" to read from stdin (record-proofread)')
     wr.add_argument('--edits-file', type=Path, default=None, help='UTF-8 JSON file of structured proofreading edits and comments (record-proofread)')
@@ -501,6 +524,77 @@ def run(lib, args) -> dict[str, Any]:
             decisions=decisions_payload,
             note=args.note or '',
             producer=args.producer,
+        )
+
+    if action == 'pre-submission-check':
+        target_project = _require_single_project_id(args, action_label='pre-submission-check')
+        resolved_agent = explicit_agent if explicit_agent is not None else os.environ.get('LIBRARY_AGENT_NAME')
+        if resolved_agent is not None and not str(resolved_agent).strip():
+            raise ValueError('Agent name cannot be blank.')
+        if resolved_agent:
+            if args.include_assistive_tech is not None:
+                assert_author_only_cli(
+                    'work-record pre-submission-check --include-assistive-tech',
+                    action_label='changing assistive-technology disclosure preferences',
+                    agent_name=str(resolved_agent),
+                )
+            checkpoint = resolve_agent_cli_checkpoint(
+                lib,
+                project_id=target_project,
+                agent_name=str(resolved_agent),
+                command_name='work-record pre-submission-check',
+            )
+            assert checkpoint is not None
+            checkpoint.enforce_project_policy('work-record pre-submission-check')
+        if args.draft_path is None:
+            raise ValueError('Provide --draft with the path to an exported .docx, .md, or .txt draft file.')
+        return lib.pre_submission_check(
+            target_project,
+            file_path=args.draft_path,
+            agent_name=str(resolved_agent) if resolved_agent else None,
+            include_assistive_tech=args.include_assistive_tech,
+            producer=CLI_PRODUCER if resolved_agent else args.producer,
+        )
+
+    if action == 'acknowledge-pre-submission':
+        assert_author_only_cli(
+            'work-record acknowledge-pre-submission',
+            action_label='acknowledging a pre-submission finding',
+            agent_name=explicit_agent,
+        )
+        target_project = _require_single_project_id(args, action_label='acknowledge-pre-submission')
+        if not args.finding_kind or not args.target_key or not args.target_sha256:
+            raise ValueError('Provide --finding-kind, --target-key, and --target-sha256 to acknowledge a pre-submission finding.')
+        if not args.reason or not args.reason.strip():
+            raise ValueError('Provide --reason explaining why you are acknowledging this pre-submission finding.')
+        return lib.acknowledge_pre_submission_finding(
+            target_project,
+            finding_kind=args.finding_kind,
+            target_key=args.target_key,
+            target_sha256=args.target_sha256,
+            reason=args.reason,
+            finding_label=args.finding_label or '',
+            actor=_resolve_actor(args),
+            producer=args.producer,
+            request_id=args.request_id,
+        )
+
+    if action == 'unacknowledge-pre-submission':
+        assert_author_only_cli(
+            'work-record unacknowledge-pre-submission',
+            action_label='reopening a pre-submission acknowledgment',
+            agent_name=explicit_agent,
+        )
+        target_project = _require_single_project_id(args, action_label='unacknowledge-pre-submission')
+        if not args.acknowledgment_id:
+            raise ValueError('Provide --acknowledgment-id to reopen a pre-submission acknowledgment.')
+        return lib.revoke_pre_submission_acknowledgment(
+            target_project,
+            args.acknowledgment_id,
+            reason=args.reason or '',
+            actor=_resolve_actor(args),
+            producer=args.producer,
+            request_id=args.request_id,
         )
 
     if action == 'redact':

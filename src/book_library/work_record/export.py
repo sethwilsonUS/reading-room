@@ -96,6 +96,12 @@ def summarize_entries(entries: list[WorkRecordEntry]) -> dict[str, Any]:
             'evidence_attached',
         )
     ]
+    agent_cli_action_entries = [
+        e
+        for e in ai_entries
+        if e.entry_type
+        in ('agent_search', 'agent_read', 'agent_selection', 'agent_citation', 'agent_action')
+    ]
     proofread_pass_ids = {
         str(e.details.get('pass_id')).strip()
         for e in entries
@@ -131,6 +137,8 @@ def summarize_entries(entries: list[WorkRecordEntry]) -> dict[str, Any]:
         'ai_assistance_count': len(ai_entries),
         'manual_ai_count': len(manual_ai_entries),
         'agent_action_count': len(agent_entries),
+        'agent_cli_action_count': len(agent_cli_action_entries),
+        'read_aloud_count': author_type_counts.get('read_aloud', 0),
         'conversation_link_event_count': len(conversation_events),
         'linked_conversation_count': len(conversation_links['linked']),
         'work_note_confirmed_count': work_notes_state['counts']['confirmed'],
@@ -371,6 +379,28 @@ def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str, str]]:
         'confirmed': 'Author confirmed',
         'ambiguity_notice': 'Reconciliation boundary notice',
         'outcomes': 'Reconciled outcomes',
+        'draft_filename': 'Checked draft filename',
+        'draft_sha256': 'Checked draft SHA-256',
+        'draft_byte_size': 'Checked draft byte size',
+        'ready': 'Pre-submission ready (soft gate)',
+        'blocking_count': 'Unacknowledged blocking findings',
+        'acknowledged_count': 'Acknowledged findings',
+        'total_findings': 'Total flagged findings',
+        'quotation_count': 'Quotations checked',
+        'quotation_open_discrepancies': 'Open quotation discrepancies',
+        'proofread_pass_count': 'Proofreading passes checked',
+        'pending_work_note_count': 'Unconfirmed agent-dictated Work notes',
+        'agent_cli_action_count': 'Agent CLI actions',
+        'linked_conversation_count': 'Linked conversations',
+        'external_chat_attachment_count': 'External chat attachments',
+        'has_ai_assistance': 'Recorded AI assistance present',
+        'include_assistive_technology_disclosure': 'Include assistive technology sentence',
+        'course_ai_level': 'Course AI policy level wording',
+        'disclosure_draft': 'Generated AI disclosure draft',
+        'finding_kind': 'Finding kind',
+        'target_key': 'Finding target key',
+        'target_sha256': 'Finding target SHA-256',
+        'finding_label': 'Finding label',
     }
     is_conv_entry = entry.entry_type in ('conversation_linked', 'conversation_unlinked')
     ordered_keys = [
@@ -2366,6 +2396,12 @@ def render_markdown(
             'evidence_attached',
         )
     ]
+    agent_cli_action_entries = [
+        e
+        for e in ai_entries
+        if e.entry_type
+        in ('agent_search', 'agent_read', 'agent_selection', 'agent_citation', 'agent_action')
+    ]
     redacted_manual_tools = (
         []
         if withhold_content
@@ -4159,6 +4195,12 @@ def render_html(
             'work_note',
             'evidence_attached',
         )
+    ]
+    agent_cli_action_entries = [
+        e
+        for e in ai_entries
+        if e.entry_type
+        in ('agent_search', 'agent_read', 'agent_selection', 'agent_citation', 'agent_action')
     ]
     redacted_manual_tools = (
         []

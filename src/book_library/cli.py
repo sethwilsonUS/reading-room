@@ -996,6 +996,9 @@ def main():
     elif args.command=='quotation-check' and args.qc_action=='check':
         from .quotation_check_cli import format_report_text
         print(format_report_text(result))
+    elif args.command=='work-record' and args.action=='pre-submission-check':
+        from .work_record import format_pre_submission_text
+        print(format_pre_submission_text(result))
     elif args.command=='work-record' and args.action=='export' and 'content' in result:
         sys.stdout.write(result['content'])
     elif args.command=='zotero':
