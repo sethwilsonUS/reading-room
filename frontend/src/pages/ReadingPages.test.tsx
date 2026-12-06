@@ -596,7 +596,6 @@ describe('reading page behavior carried forward from server-rendered markup', ()
     expect(screen.queryByText(/Exact-text search only/i)).toBeNull();
   });
 
-<<<<<<< HEAD
   it('sends book records to local Zotero with graceful unavailable feedback and downloads CSL-JSON', async () => {
     const user = userEvent.setup();
     const unavailablePayload = {
